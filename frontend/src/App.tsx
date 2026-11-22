@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, BookOpen, Command, Menu, Moon, Sun } from "lucide-react";
 import { useTheme } from "./theme";
+import { useLanguage } from "./i18n";
 import {
   ApiError,
   getAccess,
@@ -58,17 +59,25 @@ import { retryBootGet, settleActiveBootEffect } from "./boot";
 import { useBootRecovery } from "./useBootRecovery";
 import type {
   AccessResponse,
+  EventReplayRow,
   FactorMetadataMap,
   SamplePortfolio,
   SampleScenario,
   ScenarioResult,
-  ScenarioRunResponse
+  ScenarioRunResponse,
+  SupportedLanguage
 } from "./types";
+import type { SessionRunEntry } from "./panels/CompareArea";
 
 // Lazy so react-markdown + the methodology renderer stay out of the first-load
 // chunk; the drawer opens on click, so a one-frame Suspense gap is invisible.
 const MethodologyDrawer = lazy(() =>
   import("./MethodologyDrawer").then((m) => ({ default: m.MethodologyDrawer }))
+);
+
+// Side-by-side comparison studio stays out of the initial JS bundle until opened.
+const CompareArea = lazy(() =>
+  import("./panels/CompareArea").then((m) => ({ default: m.CompareArea }))
 );
 
 // Admin-only surfaces. A visitor — essentially all traffic — can never open any
@@ -85,22 +94,29 @@ const SaveScenarioDialog = lazy(() =>
 
 /** Top-level workbench areas. Persistent chrome (topbar, disclaimer, banners,
  * rail, footer) stays OUTSIDE the tabs; each area owns one job. */
-type AreaKey = "scenario" | "book" | "library";
+type AreaKey = "scenario" | "book" | "compare" | "library";
 
 function initialArea(): AreaKey {
   if (typeof window === "undefined") return "scenario";
   const view = new URLSearchParams(window.location.search).get("view");
-  return view === "book" ? "book" : view === "library" ? "library" : "scenario";
+  return view === "book"
+    ? "book"
+    : view === "compare"
+      ? "compare"
+      : view === "library"
+        ? "library"
+        : "scenario";
 }
 
 export default function App() {
   const { theme, toggleTheme } = useTheme();
+  const { lang, ja, toggleLang, t } = useLanguage();
   const { access, isAdmin, sessionExpired, applyAccess, refreshAccess } = useAccessSession();
   const [portfolios, setPortfolios] = useState<SamplePortfolio[]>([]);
   const [scenarios, setScenarios] = useState<SampleScenario[]>([]);
   const [factorMeta, setFactorMeta] = useState<FactorMetadataMap>({});
   const [portfolioKey, setPortfolioKey] = useState("us_tech_growth");
-  const [scenarioKey, setScenarioKey] = useState("china_tariffs");
+  const [scenarioKey, setScenarioKey] = useState("ai_capex_unwind");
   const [scenarioDraftMode, setScenarioDraftMode] = useState<ScenarioDraftMode>("sample");
   const [portfolioMode, setPortfolioMode] = useState<PortfolioMode>("sample");
   const [customName, setCustomName] = useState("Custom Book");
@@ -126,8 +142,12 @@ export default function App() {
   const [resultEnvelope, setResultEnvelope] = useState<ScenarioRunResponse | null>(null);
   const [resultOrigin, setResultOrigin] = useState<ResultOrigin>(null);
   const [canonicalSnapshot, setCanonicalSnapshot] = useState<ScenarioResult | null>(null);
+  const [runHistory, setRunHistory] = useState<SessionRunEntry[]>([]);
   const [savedReloadKey, setSavedReloadKey] = useState(0);
-  const [methodology, setMethodology] = useState("");
+  const [methodologyByLang, setMethodologyByLang] = useState<
+    Partial<Record<SupportedLanguage, string>>
+  >({});
+  const methodology = methodologyByLang[lang] ?? "";
   const [error, setError] = useState<ApiError | string | null>(null);
   const [bootSerial, setBootSerial] = useState(0);
   const [bootFailed, setBootFailed] = useState(false);
@@ -302,7 +322,7 @@ export default function App() {
       if (!bootSeededRef.current) {
         bootSeededRef.current = true;
         setPortfolioKey(portfolioResponse[0]?.key ?? "us_tech_growth");
-        setScenarioKey(scenarioResponse[0]?.key ?? "china_tariffs");
+        setScenarioKey(scenarioResponse[0]?.key ?? "ai_capex_unwind");
         setScenarioText(scenarioResponse[0]?.text ?? "");
         setScenarioDraftMode("sample");
       }
@@ -346,14 +366,13 @@ export default function App() {
   }, [bootSerial]);
 
   // Fetch the methodology document only once the drawer has actually been opened.
-  // `methodologyMounted` is a one-way latch, so this runs at most once per app
-  // life and never on a boot the user spends entirely on the scenario screen.
+  // Cached per language so switching EN ↔ JA fetches the matching document lazily.
   useEffect(() => {
-    if (!methodologyMounted || methodology) return;
+    if (!methodologyMounted || methodologyByLang[lang]) return;
     let active = true;
-    getMethodology()
+    getMethodology(lang)
       .then((text) => {
-        if (active) setMethodology(text);
+        if (active) setMethodologyByLang((prev) => ({ ...prev, [lang]: text }));
       })
       // Same posture as the old boot `.catch(() => "")`: the drawer renders its
       // empty state rather than the whole app failing over a docs fetch.
@@ -361,14 +380,16 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [methodologyMounted, methodology]);
+  }, [methodologyMounted, lang, methodologyByLang]);
 
   useEffect(() => {
     const selected = scenarios.find((scenario) => scenario.key === scenarioKey);
     if (selected && scenarioDraftMode === "sample") {
-      setScenarioText(selected.text);
+      const nextText =
+        lang === "ja" ? ja?.samples[selected.key]?.text ?? selected.text : selected.text;
+      setScenarioText(nextText);
     }
-  }, [scenarioDraftMode, scenarioKey, scenarios]);
+  }, [scenarioDraftMode, scenarioKey, scenarios, lang, ja]);
 
   // Keep ?view= linkable without a router: scenario is the clean default URL.
   useEffect(() => {
@@ -461,16 +482,65 @@ export default function App() {
     }
   }
 
+  function pushSessionHistory(envelope: ScenarioRunResponse) {
+    const rawText = envelope.result.scenario_text.trim();
+    const label = rawText.length > 48 ? `${rawText.slice(0, 47).trimEnd()}…` : rawText;
+    const entry: SessionRunEntry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      label,
+      capturedAt: new Date().toISOString(),
+      envelope
+    };
+    setRunHistory((prev) => {
+      const last = prev[prev.length - 1];
+      if (
+        last &&
+        last.envelope.result.scenario_text === envelope.result.scenario_text &&
+        last.envelope.result.portfolio_name === envelope.result.portfolio_name &&
+        last.envelope.result.portfolio_pnl.total_pnl === envelope.result.portfolio_pnl.total_pnl &&
+        (last.envelope.result.language ?? "en") === (envelope.result.language ?? "en")
+      ) {
+        return prev;
+      }
+      return [...prev.slice(-9), entry];
+    });
+  }
+
   function handleScenarioSeed(key: string) {
     const scenario = scenarios.find((item) => item.key === key);
     setScenarioKey(key);
     setScenarioDraftMode("sample");
-    if (scenario) setScenarioText(scenario.text);
+    if (scenario) {
+      setScenarioText(
+        lang === "ja" ? ja?.samples[scenario.key]?.text ?? scenario.text : scenario.text
+      );
+    }
   }
 
   function handleScenarioTextChange(text: string) {
     setScenarioText(text);
-    setScenarioDraftMode(text.trim() === selectedScenario?.text.trim() ? "sample" : "custom");
+    const trimmed = text.trim();
+    const matchesSample =
+      trimmed === selectedScenario?.text.trim() ||
+      (lang === "ja" &&
+        selectedScenario != null &&
+        trimmed === ja?.samples[selectedScenario.key]?.text.trim());
+    setScenarioDraftMode(matchesSample ? "sample" : "custom");
+  }
+
+  function handleSeedFromEvent(event: EventReplayRow) {
+    const draft =
+      lang === "ja"
+        ? `過去の「${event.name}」（${event.start_date}〜${event.end_date}）に類似した市場ショックが現在の市場環境で再発した場合のストレスシナリオ。`
+        : `A contemporary replay of a stress episode similar to ${event.name} (${event.start_date} to ${event.end_date}), hitting the same market transmission channels under current conditions.`;
+    setScenarioText(draft);
+    setScenarioDraftMode("custom");
+    prepareProgrammaticNavigation("scenario");
+    setActiveArea("scenario");
+    requestAnimationFrame(() => {
+      scenarioTextareaRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+      scenarioTextareaRef.current?.focus();
+    });
   }
 
   // The run payload the controller streams: admins send the full form;
@@ -478,6 +548,7 @@ export default function App() {
   function buildRunPayload() {
     if (!access) return null;
     const sharesMode = portfolioMode === "custom" && customUnits === "shares";
+    const langField = lang === "ja" ? { language: "ja" as const } : {};
     const baseAdmin = {
       scenario_text: scenarioText || selectedScenario?.text,
       portfolio_key: portfolioMode === "sample" ? portfolioKey : undefined,
@@ -498,18 +569,21 @@ export default function App() {
       // close. The latest close (the default) means "live" — send undefined so
       // the backend takes the search-grounded path.
       as_of_date:
-        asOfDate && asOfDate !== access.latest_market_date ? asOfDate : undefined
+        asOfDate && asOfDate !== access.latest_market_date ? asOfDate : undefined,
+      ...langField
     };
     return isAdmin
       ? baseAdmin
       : scenarioDraftMode === "custom"
         ? {
             scenario_text: scenarioText.trim(),
-            portfolio_key: portfolioKey
+            portfolio_key: portfolioKey,
+            ...langField
           }
         : {
             sample_scenario_key: scenarioKey,
-            portfolio_key: portfolioKey
+            portfolio_key: portfolioKey,
+            ...langField
           };
   }
 
@@ -520,6 +594,7 @@ export default function App() {
     setResultEnvelope(response);
     setResultOrigin("live");
     setCanonicalSnapshot(response.result);
+    pushSessionHistory(response);
     // A fixed expanded card in a now-hidden sub-tab would strand its global modal
     // state (scroll-lock, html flag, window Esc) invisibly — collapse it before
     // the Drivers snap hides whatever tab it lived in.
@@ -564,6 +639,7 @@ export default function App() {
   function handleAdjustmentResult(response: ScenarioRunResponse) {
     setResultEnvelope(response);
     setResultOrigin("live");
+    pushSessionHistory(response);
   }
 
   // Rebuild the whole composer from any result (the saved-scenario iteration
@@ -646,54 +722,60 @@ export default function App() {
   const commandActions: CommandAction[] = [
     {
       id: "run",
-      label: "Run scenario",
+      label: t("Run scenario"),
       hint: "Enter",
       run: () => {
         setActiveArea("scenario");
         void handleRun();
       }
     },
-    { id: "area-scenario", label: "Go to Scenario", run: () => setActiveArea("scenario") },
-    { id: "area-book", label: "Go to Your book", run: () => setActiveArea("book") },
-    { id: "setup", label: "Open portfolio & access setup", run: focusSetup },
-    { id: "methodology", label: "Open methodology", run: () => openMethodology() },
+    { id: "area-scenario", label: t("Go to Scenario"), run: () => setActiveArea("scenario") },
+    { id: "area-book", label: t("Go to Your book"), run: () => setActiveArea("book") },
+    { id: "area-compare", label: t("Go to Compare"), run: () => setActiveArea("compare") },
+    { id: "setup", label: t("Open portfolio & access setup"), run: focusSetup },
+    { id: "methodology", label: t("Open methodology"), run: () => openMethodology() },
+    {
+      id: "language",
+      label: lang === "en" ? t("Switch to Japanese (日本語)") : t("Switch to English"),
+      run: toggleLang
+    },
     {
       id: "theme",
-      label: theme === "dark" ? "Switch to light theme" : "Switch to dark theme",
+      label: theme === "dark" ? t("Switch to light theme") : t("Switch to dark theme"),
       run: toggleTheme
     }
   ];
   if (resultEnvelope) {
     commandActions.push({
       id: "toggle-units",
-      label: "Toggle dollars / percent view",
+      label: t("Toggle dollars / percent view"),
       run: () => setDisplayMode(displayMode === "usd" ? "pct" : "usd")
     });
   }
   if (isAdmin && resultEnvelope?.reproducibility) {
-    commandActions.push({ id: "save", label: "Save scenario", run: openSaveDialog });
+    commandActions.push({ id: "save", label: t("Save scenario"), run: openSaveDialog });
   }
   if (isAdmin && resultEnvelope) {
     commandActions.push({
       id: "decompose",
-      label: "Run theme sensitivity",
+      label: t("Run theme sensitivity"),
       run: () => void handleDecompose()
     });
   }
   if (isAdmin) {
     commandActions.push({
       id: "area-library",
-      label: "Go to Library",
+      label: t("Go to Library"),
       run: () => setActiveArea("library")
     });
     commandActions.push({
       id: "ops",
-      label: "Open operations console",
+      label: t("Open operations console"),
       run: openOpsDrawer
     });
     commandActions.push({
       id: "lock",
-      label: "Lock (return to visitor mode)",
+      label: t("Lock (return to visitor mode)"),
       run: () => {
         void lock().then((response) => applyAccess(response, { intentional: true }));
       }
@@ -841,20 +923,44 @@ export default function App() {
       onReplay={handleEventsReplay}
       unavailableReason={
         portfolioMode === "custom" && customUnits === "shares"
-          ? "The free book analytics need weights — switch the custom editor to Weights."
+          ? lang === "ja"
+            ? "無料ポートフォリオ分析はウェイト指定が必要です。カスタム設定を「ウェイト」に切り替えてください。"
+            : "The free book analytics need weights — switch the custom editor to Weights."
           : null
       }
       factorMeta={factorMeta}
+      nav={parseNav(navInput)}
+      onSeedFromEvent={handleSeedFromEvent}
     />
+  );
+
+  const compareArea = (
+    <Suspense fallback={null}>
+      <CompareArea
+        history={runHistory}
+        factorMeta={factorMeta}
+        nav={parseNav(navInput)}
+        onOpenEnvelope={(env) => {
+          setResultEnvelope(env);
+          setResultOrigin(env.cache_key ? "live" : "saved");
+          setCanonicalSnapshot(env.result);
+          prepareProgrammaticNavigation("scenario", "drivers");
+          setActiveArea("scenario");
+          setResultsTab("drivers");
+        }}
+      />
+    </Suspense>
   );
 
   const libraryArea = (
     <section className="library-area" aria-labelledby="library-area-heading">
-      <h2 id="library-area-heading" className="area-heading">Library</h2>
+      <h2 id="library-area-heading" className="area-heading">
+        {t("Library")}
+      </h2>
       <CollapsibleCard
         className="panel-shell"
-        title="Saved scenarios"
-        summary="browse, reopen, tag-filter"
+        title={t("Saved scenarios")}
+        summary={t("browse, reopen, tag-filter")}
       >
         <SavedScenariosPanel
           key={`saved-${adminDataEpoch}`}
@@ -863,6 +969,7 @@ export default function App() {
             setResultEnvelope(env);
             setResultOrigin("saved");
             setCanonicalSnapshot(env.result);
+            pushSessionHistory(env);
             // Collapse any expanded card before this snap hides the Library area
             // (it would otherwise strand the card's global modal state invisibly).
             prepareProgrammaticNavigation("scenario", "drivers");
@@ -880,8 +987,8 @@ export default function App() {
 
       <CollapsibleCard
         className="panel-shell"
-        title="Saved portfolios & snapshots"
-        summary="named books · dated snapshots"
+        title={t("Saved portfolios & snapshots")}
+        summary={t("named books · dated snapshots")}
       >
         <Suspense fallback={null}>
           <PortfolioHistoryPanel
@@ -911,14 +1018,23 @@ export default function App() {
   );
 
   const areaItems: TabItem<AreaKey>[] = [
-    { key: "scenario", label: "Scenario", content: scenarioArea, busy: isRunning || isDecomposing },
-    { key: "book", label: "Your book", content: bookArea },
-    ...(isAdmin ? [{ key: "library" as const, label: "Library", content: libraryArea }] : [])
+    { key: "scenario", label: t("Scenario"), content: scenarioArea, busy: isRunning || isDecomposing },
+    { key: "book", label: t("Your book"), content: bookArea },
+    {
+      key: "compare",
+      label: runHistory.length >= 2 ? `${t("Compare")} (${runHistory.length})` : t("Compare"),
+      content: compareArea
+    },
+    ...(isAdmin ? [{ key: "library" as const, label: t("Library"), content: libraryArea }] : [])
   ];
   const effectiveArea: AreaKey = areaItems.some((item) => item.key === activeArea)
     ? activeArea
     : "scenario";
   const isScenarioArea = effectiveArea === "scenario";
+  const localizedPortfolioName =
+    selectedPortfolio && lang === "ja"
+      ? ja?.portfolios[selectedPortfolio.key]?.name ?? selectedPortfolio.name
+      : selectedPortfolio?.name;
 
   // Surface every completed run: scroll to results when the user is looking,
   // else a visual-only toast + a scroll deferred until they return. Placed AFTER
@@ -943,7 +1059,7 @@ export default function App() {
   return (
     <main className="app-shell">
       <a className="skip-link" href="#workbench">
-        Skip to workbench
+        {t("Skip to workbench")}
       </a>
       <div className="visually-hidden" role="status" aria-live="polite">
         {runAnnouncement}
@@ -956,28 +1072,38 @@ export default function App() {
             <button
               className="methodology-btn rail-toggle-btn"
               onClick={openRailDrawer}
-              aria-label="Open portfolio and access setup"
-              title="Open portfolio and access setup"
+              aria-label={t("Open portfolio and access setup")}
+              title={t("Open portfolio and access setup")}
             >
               <Menu size={18} />
             </button>
             <div>
-              <h1>Portfolio scenario explorer</h1>
+              <h1>{t("Portfolio scenario explorer")}</h1>
             </div>
           </div>
           <div className="status-strip">
             <span className="status-chip access-mode-chip">
-              {access ? (isAdmin ? "admin" : "Demo mode") : "loading"}
+              {access ? (isAdmin ? t("admin") : t("Demo mode")) : t("loading")}
             </span>
-            <span className="status-chip portfolio-name" title={selectedPortfolio?.name}>
-              {selectedPortfolio?.name ?? "No portfolio"}
+            <span className="status-chip portfolio-name" title={localizedPortfolioName}>
+              {localizedPortfolioName ?? t("No portfolio")}
             </span>
+            <button
+              className="methodology-btn lang-btn"
+              onClick={toggleLang}
+              title={lang === "en" ? t("Switch language to Japanese") : t("Switch language to English")}
+              aria-label={
+                lang === "en" ? t("Switch language to Japanese") : t("Switch language to English")
+              }
+            >
+              <span className="lang-btn-code">{lang === "en" ? "日本語" : "EN"}</span>
+            </button>
             {isAdmin ? (
               <button
                 className="methodology-btn ops-btn"
                 onClick={openOpsDrawer}
-                title="Operations console"
-                aria-label="Open operations console"
+                title={t("Operations console")}
+                aria-label={t("Open operations console")}
               >
                 <Activity size={16} />
               </button>
@@ -985,24 +1111,24 @@ export default function App() {
             <button
               className="methodology-btn cmdk-btn"
               onClick={openCommandPalette}
-              title="Command palette (Ctrl/⌘ + K)"
-              aria-label="Open command palette"
+              title={t("Command palette (Ctrl/⌘ + K)")}
+              aria-label={t("Open command palette")}
             >
               <Command size={16} />
             </button>
             <button
               className="methodology-btn"
               onClick={toggleTheme}
-              title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-              aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+              title={theme === "dark" ? t("Switch to light theme") : t("Switch to dark theme")}
+              aria-label={theme === "dark" ? t("Switch to light theme") : t("Switch to dark theme")}
             >
               {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
             </button>
             <button
               className="methodology-btn"
               onClick={() => openMethodology()}
-              title="Open methodology"
-              aria-label="Open methodology"
+              title={t("Open methodology")}
+              aria-label={t("Open methodology")}
             >
               <BookOpen size={16} />
             </button>
@@ -1010,15 +1136,16 @@ export default function App() {
         </header>
 
         <div className="notice">
-          Hypothetical stress tool; not a forecast, not investment advice, not regulatory stress
-          testing, not a substitute for institutional risk management.
+          {t(
+            "Hypothetical stress tool; not a forecast, not investment advice, not regulatory stress testing, not a substitute for institutional risk management."
+          )}
         </div>
 
         {sessionExpired && !isAdmin ? (
           <div className="notice session-banner" role="alert">
-            <span>Admin session expired — unlock again to continue using admin features.</span>
+            <span>{t("Admin session expired — unlock again to continue using admin features.")}</span>
             <button type="button" className="ghost-button" onClick={focusUnlock}>
-              Unlock
+              {t("Unlock")}
             </button>
           </div>
         ) : null}
@@ -1030,14 +1157,14 @@ export default function App() {
         <Tabs
           className="area-tabs"
           idBase="area"
-          ariaLabel="Workbench areas"
+          ariaLabel={t("Workbench areas")}
           items={areaItems}
           active={effectiveArea}
           onChange={setActiveArea}
         />
 
         <footer className="app-footer">
-          nami — scenario explorer · educational/research use only
+          {t("nami — scenario explorer · educational/research use only")}
         </footer>
       </section>
 

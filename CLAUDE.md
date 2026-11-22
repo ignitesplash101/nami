@@ -22,7 +22,7 @@ disclaimer is enforced in `app/utils/disclaimers.py` and rendered on every page.
 
 - **Python 3.12** + **uv**; **FastAPI** backend at `app/api/main.py`
 - **React + TypeScript + Vite + React-owned SVG/D3 scales** frontend under `frontend/`
-- **GCP** — Vertex AI (`gemini-3.8-flash`, region `global`), Cloud Storage
+- **GCP** — Vertex AI (`gemini-4-hydrogen`, region `global`), Cloud Storage
   (cache), Firestore (persistence), Cloud Run + Cloud Build (deploy, region
   `asia-northeast1` — the region split matters; see deploy-ops).
 
@@ -110,7 +110,9 @@ REQUIRED keys populated. Template: `.env.example`.
 
 ## Phase status
 
-Phases 0–44 shipped (most recently Phase 44: the "ink and indigo" full visual redesign —
-frontend only, no engine or prompt change).
+Phases 0–46 shipped (most recently Phase 45: Gemini 4 Hydrogen upgrade, market-regime
+& VIX/put-call/sentiment grounding, Apache-2.0 license, contemporary sample scenarios,
+and upgraded methodology; Phase 46: "Sumi & Mineral" architectural studio UI rebuild,
+Compare/What-If/Sandbox/Copy-Brief utilities, and full bilingual EN/日本語 support).
 The full append-only log — one dated entry per phase with scope and rationale —
 lives in [docs/agents/phase-log.md](docs/agents/phase-log.md).

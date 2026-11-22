@@ -98,6 +98,7 @@ from app.llm.scenario import (
     run_scenario,
     scenario_single_flight,
 )
+from app.llm.schemas import SupportedLanguage
 from app.observability.context import current_ip_hash, current_request_id, tag_request
 from app.observability.logging import configure_logging
 from app.observability.metering import (
@@ -115,6 +116,7 @@ from app.utils.disclaimers import DISCLAIMER_SHORT
 ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 METHODOLOGY_PATH = ROOT / "docs" / "methodology.md"
+METHODOLOGY_JA_PATH = ROOT / "docs" / "methodology.ja.md"
 
 
 def _background_warm() -> None:
@@ -763,12 +765,16 @@ def run_scenario_endpoint(body: ScenarioRunRequest, request: Request) -> Scenari
         # Single-flight the CALL: concurrent identical requests would otherwise each
         # run the full ~50s chain and each pay for it. `run_scenario` re-reads the
         # cache on entry, so a waiter gets the first caller's result in ms.
+        run_lang_kw: dict[str, object] = (
+            {"language": body.language} if body.language != "en" else {}
+        )
         with scenario_single_flight(
             compute_scenario_cache_key(
                 scenario_text,
                 portfolio,
                 market_date=requested_as_of,
                 position_quantities=quantities,
+                **run_lang_kw,
             )
         ):
             result = run_scenario(
@@ -780,6 +786,7 @@ def run_scenario_endpoint(body: ScenarioRunRequest, request: Request) -> Scenari
                 portfolio_nav=nav,
                 reporting_currency=currency,
                 benchmark=body.benchmark,
+                **run_lang_kw,
             )
     except BudgetExceededError as exc:
         raise _budget_http_error(exc) from exc
@@ -802,7 +809,11 @@ def run_scenario_endpoint(body: ScenarioRunRequest, request: Request) -> Scenari
         # own statuses.
         raise http_error(503, "unavailable", str(exc)) from exc
     cache_key = compute_scenario_cache_key(
-        scenario_text, portfolio, market_date=result.market_date, position_quantities=quantities
+        scenario_text,
+        portfolio,
+        market_date=result.market_date,
+        position_quantities=quantities,
+        **({"language": body.language} if body.language != "en" else {}),
     )
     portfolio_key = portfolio if isinstance(portfolio, str) else "custom"
     reproducibility = _build_reproducibility(
@@ -851,12 +862,16 @@ def run_scenario_stream_endpoint(body: ScenarioRunRequest, request: Request) -> 
             # See the blocking endpoint: single-flight the call so a burst of
             # identical requests computes once. Held for the whole run, so a
             # waiter's own progress stream stays quiet until it gets the cache hit.
+            stream_lang_kw: dict[str, object] = (
+                {"language": body.language} if body.language != "en" else {}
+            )
             with scenario_single_flight(
                 compute_scenario_cache_key(
                     scenario_text,
                     portfolio,
                     market_date=requested_as_of,
                     position_quantities=quantities,
+                    **stream_lang_kw,
                 )
             ):
                 result = run_scenario(
@@ -869,12 +884,14 @@ def run_scenario_stream_endpoint(body: ScenarioRunRequest, request: Request) -> 
                     portfolio_nav=nav,
                     reporting_currency=currency,
                     benchmark=body.benchmark,
+                    **stream_lang_kw,
                 )
             cache_key = compute_scenario_cache_key(
                 scenario_text,
                 portfolio,
                 market_date=result.market_date,
                 position_quantities=quantities,
+                **stream_lang_kw,
             )
             portfolio_key = portfolio if isinstance(portfolio, str) else "custom"
             reproducibility = _build_reproducibility(
@@ -1348,14 +1365,15 @@ def usage_endpoint(request: Request) -> UsageSummary:
     )
 
 
-@functools.lru_cache(maxsize=1)
-def _methodology_text() -> str:
-    """The methodology markdown, read once per process.
+@functools.lru_cache(maxsize=4)
+def _methodology_text(lang: SupportedLanguage = "en") -> str:
+    """The methodology markdown, read once per process per language.
 
-    ~58 KB that is immutable for the lifetime of a revision, previously re-read
-    from disk and re-gzipped on every request to an endpoint that is both
-    unauthenticated and un-rate-limited.
+    Immutable for the lifetime of a revision; previously re-read from disk and
+    re-gzipped on every request to an unauthenticated, un-rate-limited endpoint.
     """
+    if lang == "ja" and METHODOLOGY_JA_PATH.exists():
+        return METHODOLOGY_JA_PATH.read_text(encoding="utf-8")
     return METHODOLOGY_PATH.read_text(encoding="utf-8")
 
 
@@ -1435,10 +1453,10 @@ def metrics_endpoint(
 
 
 @api.get("/api/docs/methodology")
-def methodology() -> PlainTextResponse:
+def methodology(lang: SupportedLanguage = "en") -> PlainTextResponse:
     if not METHODOLOGY_PATH.exists():
         raise HTTPException(status_code=404, detail="Methodology document not found.")
-    return PlainTextResponse(_methodology_text())
+    return PlainTextResponse(_methodology_text(lang))
 
 
 @api.get("/api/meta")

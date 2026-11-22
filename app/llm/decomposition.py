@@ -23,17 +23,18 @@ def decomposition_cache_key(
     market_date: date,
     model_id: str,
     prompt_version: str,
+    language: str = "en",
 ) -> str:
-    payload = json.dumps(
-        {
-            "scenario_text": scenario_text.strip().lower(),
-            "portfolio_key": portfolio_key,
-            "market_date": market_date.isoformat(),
-            "model_id": model_id,
-            "prompt_version": prompt_version,
-        },
-        sort_keys=True,
-    )
+    payload_obj: dict[str, object] = {
+        "scenario_text": scenario_text.strip().lower(),
+        "portfolio_key": portfolio_key,
+        "market_date": market_date.isoformat(),
+        "model_id": model_id,
+        "prompt_version": prompt_version,
+    }
+    if language and language != "en":
+        payload_obj["language"] = language
+    payload = json.dumps(payload_obj, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -46,6 +47,7 @@ def decompose_scenario(
     portfolio_key: str,
     model_id: str,
     ttl_hours: int = 7 * 24,
+    language: str = "en",
 ) -> list[str]:
     """Return 2-4 self-contained sub-narratives. Raises if Gemini returns out-of-range N."""
     key = decomposition_cache_key(
@@ -54,6 +56,7 @@ def decompose_scenario(
         market_date=market_date,
         model_id=model_id,
         prompt_version=PROMPT_VERSION,
+        language=language,
     )
 
     cached = cache.get_json(key, ttl_hours=ttl_hours)
@@ -67,7 +70,11 @@ def decompose_scenario(
     ):
         sub_narratives = [s.strip() for s in cached_subs]
     else:
-        out = client.decompose(scenario_text)
+        out = (
+            client.decompose(scenario_text, language=language)
+            if language != "en"
+            else client.decompose(scenario_text)
+        )
         sub_narratives = [s.strip() for s in out.sub_narratives if s.strip()]
         cache.put_json(key, {"sub_narratives": sub_narratives})
 

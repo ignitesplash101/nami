@@ -16,3 +16,10 @@ capital, or compliance decisions.
 """
 
 FOOTER = "nami — scenario explorer · educational/research use only"
+
+DISCLAIMER_SHORT_JA = (
+    "教育・研究用ツール — 投資助言、規制ストレステスト、予測、"
+    "または機関投資家向けリスク管理の代替ではありません。"
+)
+
+FOOTER_JA = "nami — シナリオ・エクスプローラー · 教育・研究用途限定"

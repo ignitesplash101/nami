@@ -9,6 +9,7 @@ analogs / periphery but recomputed factor shocks and P&L.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import math
 import statistics
@@ -34,6 +35,7 @@ from app.factors.analogs import (
     load_events,
     summarize_events,
 )
+from app.factors.regime import build_market_regime_context, fetch_regime_indicators
 from app.factors.regression import (
     MIN_REGRESSION_WEEKS,
     REGRESSION_ESTIMATOR_ID,
@@ -65,6 +67,7 @@ from app.llm.schemas import (
     ScenarioResult,
     SeverityLadder,
     ShockAdjustment,
+    SupportedLanguage,
     TickerRegressionQuality,
 )
 from app.llm.validation import MIN_ENVELOPE_COUNT_FOR_BAND_CHECK
@@ -98,6 +101,17 @@ Unused on the blocking path.
 
 def _noop(_stage: str, _status: str) -> None:
     pass
+
+
+def _supports_kwarg(fn: Callable[..., object], name: str) -> bool:
+    """True if `fn` accepts keyword argument `name` (or **kwargs)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
 class ScenarioCacheUnavailable(RuntimeError):
@@ -194,6 +208,7 @@ def compute_scenario_cache_key(
     config: Config | None = None,
     market_date: date | None = None,
     position_quantities: dict[str, float] | None = None,
+    language: SupportedLanguage = "en",
 ) -> str:
     """Compute the cache key the same way `run_scenario` does.
 
@@ -227,6 +242,7 @@ def compute_scenario_cache_key(
         position_quantities=position_quantities,
         structured_thinking_level=config.structured_thinking_level,
         selection_thinking_level=config.selection_thinking_level,
+        language=language,
     )
 
 
@@ -716,6 +732,7 @@ def run_scenario(
     reporting_currency: str | None = None,
     pinned_event_ids: list[str] | None = None,
     benchmark: str | None = None,
+    language: SupportedLanguage = "en",
 ) -> ScenarioResult:
     """End-to-end pipeline.
 
@@ -795,6 +812,7 @@ def run_scenario(
         pinned_event_ids=pinned_event_ids,
         structured_thinking_level=config.structured_thinking_level,
         selection_thinking_level=config.selection_thinking_level,
+        language=language,
     )
 
     if not skip_cache:
@@ -870,10 +888,12 @@ def run_scenario(
     # Live runs pass end=None and let the helper anchor on today.
     yf_end = (effective_as_of + timedelta(days=1)) if is_backdated else None
 
-    # Hoist yfinance to overlap with the Gemini chain. Backdated runs MUST
-    # bypass the warm cache (it keys only on lookback_weeks and always returns
-    # current data) — call the underlying fetch directly with end=.
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    # Fetch portfolio prices, benchmark, factor history, and VIX/TNX regime
+    # indicators in parallel BEFORE the LLM calls so analog selection, narrative
+    # grounding, and shock extraction all see point-in-time starting levels
+    # (VIX regime, term structure, macro trends, and held-ticker drawdowns).
+    # Backdated runs bypass the warm cache and pass `end=yf_end` everywhere.
+    with ThreadPoolExecutor(max_workers=4) as pool:
         progress("market", "start")
         portfolio_future = pool.submit(
             fetch_weekly_prices,
@@ -904,6 +924,26 @@ def run_scenario(
                 get_factor_returns_with_history,
                 lookback_weeks=config.beta_lookback_weeks,
             )
+        regime_future = pool.submit(
+            fetch_regime_indicators,
+            end=yf_end,
+            fetch_fn=fetch_weekly_prices,
+        )
+
+        ticker_prices = portfolio_future.result()
+        factor_returns, factor_history = factors_future.result()
+        regime_prices = regime_future.result()
+        market_context = (
+            build_market_regime_context(
+                as_of_date=effective_as_of,
+                factor_returns=factor_returns,
+                ticker_prices=ticker_prices,
+                portfolio_holdings=portfolio_obj.holdings,
+                regime_prices=regime_prices,
+            )
+            or None
+        )
+        progress("market", "done")
 
         progress("analogs", "start")
         if pinned_event_ids is not None:
@@ -918,7 +958,12 @@ def run_scenario(
                 for eid in selected_ids
             ]
         else:
-            analog_out = gemini.select_analogs(scenario_text, analog_summaries)
+            select_kw: dict[str, object] = {}
+            if language != "en" and _supports_kwarg(gemini.select_analogs, "language"):
+                select_kw["language"] = language
+            if market_context and _supports_kwarg(gemini.select_analogs, "market_context"):
+                select_kw["market_context"] = market_context
+            analog_out = gemini.select_analogs(scenario_text, analog_summaries, **select_kw)
             selected_events = analog_out.selected_events
             selected_ids = [a.event_id for a in selected_events]
         # Guard against the selector hallucinating an event id outside the
@@ -951,6 +996,11 @@ def run_scenario(
         progress("envelope", "done")
 
         progress("narrative", "start")
+        propose_kw: dict[str, object] = {}
+        if language != "en" and _supports_kwarg(gemini.propose_shocks_with_retry, "language"):
+            propose_kw["language"] = language
+        if market_context and _supports_kwarg(gemini.propose_shocks_with_retry, "market_context"):
+            propose_kw["market_context"] = market_context
         if use_analog_only:
             # Backdated OR pinned-decomposition: ground the narrative in the selected
             # analog events only (no Google Search). Build the full event payload.
@@ -975,6 +1025,7 @@ def run_scenario(
                 as_of_date=effective_as_of,
                 selected_analog_events=selected_analog_events,
                 per_event_returns=per_event_returns,
+                **propose_kw,
             )
         else:
             shock_out, citations = gemini.propose_shocks_with_retry(
@@ -984,12 +1035,9 @@ def run_scenario(
                 envelope=envelope,
                 events_registry=events,
                 per_event_returns=per_event_returns,
+                **propose_kw,
             )
         progress("narrative", "done")
-
-        ticker_prices = portfolio_future.result()
-        factor_returns, factor_history = factors_future.result()
-        progress("market", "done")
 
     # Non-USD listings (e.g. `.T`) are converted to USD returns BEFORE beta
     # estimation so betas absorb FX exposure and active return vs a USD
@@ -1082,6 +1130,7 @@ def run_scenario(
         # are deliberately left None here and attached post-retrieval, never cached.
         position_quantities=dict(position_quantities) if position_quantities else None,
         reporting_currency=(reporting_currency or "USD") if position_quantities else None,
+        language=language,
     )
 
     # Persist the return-space canonical only (no NAV / dollars / marks / benchmark).
@@ -1206,6 +1255,9 @@ def adjust_scenario_shocks(
             }
             for f in FACTORS.values()
         ]
+        edit_lang_kw: dict[str, object] = (
+            {"language": canonical.language} if canonical.language != "en" else {}
+        )
         patch = gemini.propose_shock_edit(
             prior_factor_shocks=[
                 {"factor": fs.factor, "shock": fs.shock, "reasoning": fs.reasoning}
@@ -1214,6 +1266,7 @@ def adjust_scenario_shocks(
             adjustment_text=adjustment_text or "",
             envelope=envelope_df,
             factor_universe_descriptions=factor_universe_desc,
+            **edit_lang_kw,
         )
         if patch.scope == "rerun_required":
             raise RuntimeError(

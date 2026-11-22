@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date
+from typing import Any
 
 import pandas as pd
 
@@ -168,13 +169,13 @@ class GeminiClient:
                 ) from exc
             raise
 
-    def decompose(self, scenario_text: str) -> DecompositionOutput:
+    def decompose(self, scenario_text: str, *, language: str = "en") -> DecompositionOutput:
         """Split a scenario into 2-4 self-contained sub-narratives. No grounding.
 
         Used by `compute_narrative_shapley` to enumerate 2^N subset evaluations for
         per-sub-narrative Shapley attribution.
         """
-        user_msg = format_decomposition_user_message(scenario_text)
+        user_msg = format_decomposition_user_message(scenario_text, language=language)
         response = self._generate_content(
             contents=user_msg,
             config=self._types.GenerateContentConfig(
@@ -187,9 +188,19 @@ class GeminiClient:
         return DecompositionOutput.model_validate_json(response.text)
 
     def select_analogs(
-        self, scenario_text: str, event_summaries: list[dict]
+        self,
+        scenario_text: str,
+        event_summaries: list[dict],
+        *,
+        market_context: dict[str, Any] | None = None,
+        language: str = "en",
     ) -> AnalogSelectionOutput:
-        user_msg = format_analog_selection_user_message(scenario_text, event_summaries)
+        user_msg = format_analog_selection_user_message(
+            scenario_text,
+            event_summaries,
+            market_context=market_context,
+            language=language,
+        )
         response = self._generate_content(
             contents=user_msg,
             config=self._types.GenerateContentConfig(
@@ -214,6 +225,8 @@ class GeminiClient:
         as_of_date: date | None = None,
         selected_analog_events: list[dict] | None = None,
         per_event_returns: list[dict] | None = None,
+        market_context: dict[str, Any] | None = None,
+        language: str = "en",
     ) -> tuple[ShockProposalOutput, list[Citation]]:
         del events_registry  # currently unused; reserved for future cross-checks
 
@@ -231,6 +244,8 @@ class GeminiClient:
                 envelope=envelope,
                 factor_universe_descriptions=factor_universe_descriptions,
                 portfolio=portfolio,
+                market_context=market_context,
+                language=language,
             )
         else:
             narrative, citations = self._grounded_narrative(
@@ -238,6 +253,8 @@ class GeminiClient:
                 envelope=envelope,
                 factor_universe_descriptions=factor_universe_descriptions,
                 portfolio=portfolio,
+                market_context=market_context,
+                language=language,
             )
             if not citations:
                 raise RuntimeError(
@@ -254,6 +271,8 @@ class GeminiClient:
                 portfolio=portfolio,
                 prior_errors=prior_errors if attempt > 0 else None,
                 per_event_returns=per_event_returns,
+                market_context=market_context,
+                language=language,
             )
             shock_output = shock_output.model_copy(update={"narrative": narrative})
 
@@ -276,6 +295,8 @@ class GeminiClient:
         envelope: pd.DataFrame,
         factor_universe_descriptions: list[dict],
         portfolio: Portfolio,
+        market_context: dict[str, Any] | None = None,
+        language: str = "en",
     ) -> tuple[str, list[Citation]]:
         """Backdated narrative path: NO Google Search. Narrative is grounded
         in the selected analog events and the envelope only. Returns empty
@@ -288,6 +309,8 @@ class GeminiClient:
             envelope=envelope,
             factor_universe_descriptions=factor_universe_descriptions,
             portfolio_holdings=portfolio.holdings,
+            market_context=market_context,
+            language=language,
         )
         response = self._generate_content(
             contents=user_msg,
@@ -305,6 +328,8 @@ class GeminiClient:
         envelope: pd.DataFrame,
         factor_universe_descriptions: list[dict],
         portfolio: Portfolio,
+        market_context: dict[str, Any] | None = None,
+        language: str = "en",
     ) -> tuple[str, list[Citation]]:
         """Call 2a: current-market narrative with Google Search grounding, no schema."""
         user_msg = format_grounded_narrative_user_message(
@@ -312,6 +337,8 @@ class GeminiClient:
             envelope=envelope,
             factor_universe_descriptions=factor_universe_descriptions,
             portfolio_holdings=portfolio.holdings,
+            market_context=market_context,
+            language=language,
         )
         response = self._generate_content(
             contents=user_msg,
@@ -329,6 +356,7 @@ class GeminiClient:
         adjustment_text: str,
         envelope: pd.DataFrame,
         factor_universe_descriptions: list[dict],
+        language: str = "en",
     ) -> ShockEditPatch:
         """Patch-only adjustment call: returns a ShockEditPatch, no Google Search.
 
@@ -340,6 +368,7 @@ class GeminiClient:
             adjustment_text=adjustment_text,
             envelope=envelope,
             factor_universe_descriptions=factor_universe_descriptions,
+            language=language,
         )
         response = self._generate_content(
             contents=user_msg,
@@ -361,6 +390,8 @@ class GeminiClient:
         portfolio: Portfolio,
         prior_errors: list[str] | None = None,
         per_event_returns: list[dict] | None = None,
+        market_context: dict[str, Any] | None = None,
+        language: str = "en",
     ) -> ShockProposalOutput:
         """Call 2b: schema-bound shock extraction from the grounded narrative, no tools."""
         user_msg = format_shock_extraction_user_message(
@@ -370,6 +401,8 @@ class GeminiClient:
             portfolio_holdings=portfolio.holdings,
             prior_errors=prior_errors,
             per_event_returns=per_event_returns,
+            market_context=market_context,
+            language=language,
         )
         response = self._generate_content(
             contents=user_msg,

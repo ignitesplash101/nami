@@ -1,0 +1,435 @@
+import type { JaBundle } from "./index";
+
+export const JA_BUNDLE: JaBundle = {
+  strings: {
+    // Shell & Topbar
+    "Skip to workbench": "ワークベンチへスキップ",
+    "Portfolio scenario explorer": "ポートフォリオ・シナリオ分析",
+    "Hypothetical stress explorer": "仮想ストレス・エクスプローラー",
+    "Demo mode": "デモモード",
+    "admin": "管理者",
+    "loading": "読込中",
+    "No portfolio": "ポートフォリオ未選択",
+    "Open portfolio and access setup": "ポートフォリオ・アクセス設定を開く",
+    "Open operations console": "運用コンソールを開く",
+    "Operations console": "運用コンソール",
+    "Open command palette": "コマンドパレットを開く",
+    "Command palette (Ctrl/⌘ + K)": "コマンドパレット (Ctrl/⌘ + K)",
+    "Switch to light theme": "ライトテーマへ切替",
+    "Switch to dark theme": "ダークテーマへ切替",
+    "Open methodology": "メソドロジーを開く",
+    "Methodology": "メソドロジー",
+    "Switch language to Japanese": "日本語に切り替え",
+    "Switch language to English": "英語に切り替え",
+    "Hypothetical stress tool; not a forecast, not investment advice, not regulatory stress testing, not a substitute for institutional risk management.":
+      "仮想ストレス分析ツールです。予測、投資助言、規制ストレステスト、または機関投資家向けリスク管理の代替ではありません。",
+    "nami — scenario explorer · educational/research use only":
+      "nami — シナリオ・エクスプローラー · 教育・研究用途限定",
+    "Admin session expired — unlock again to continue using admin features.":
+      "管理者セッションの有効期限が切れました。管理機能を利用するには再度ロック解除してください。",
+    "Unlock": "解除",
+
+    // Workbench Areas
+    "Workbench areas": "ワークベンチ領域",
+    "Scenario": "シナリオ",
+    "Your book": "ポートフォリオ",
+    "Compare": "並列比較",
+    "Library": "ライブラリ",
+
+    // Rail & Portfolio
+    "Portfolio": "ポートフォリオ",
+    "Portfolio source": "ポートフォリオ種別",
+    "Sample": "サンプル",
+    "Custom": "カスタム",
+    "Sample book": "サンプル・ポートフォリオ",
+    "Portfolio name": "ポートフォリオ名",
+    "Benchmark (optional)": "ベンチマーク（任意）",
+    "Holding units": "保有単位",
+    "Weights": "ウェイト",
+    "Shares (MTM)": "株数 (MTM)",
+    "Ticker": "ティッカー",
+    "Shares": "株数",
+    "Weight": "ウェイト",
+    "Add row": "行を追加",
+    "Add cash": "キャッシュ追加",
+    "Validate": "検証",
+    "Enter share counts. nami marks each position to the as-of close, converts to USD, and derives weights — true mark-to-market.":
+      "株数を入力してください。基準日終値と為替でUSD時価評価し、時価ウェイトを導出します（時価評価MTM）。",
+    "Weights may be decimals near 1.0 or percentages near 100.":
+      "ウェイトは合計1.0の小数、または100%表記で入力できます。",
+    "No holdings available.": "保有銘柄がありません。",
+    "Top {count} · {coverage} of book": "上位 {count} 銘柄 · 全体の {coverage}",
+    "+{count} more": "他 {count} 銘柄",
+    "Largest holdings": "上位保有銘柄",
+    "Benchmark:": "ベンチマーク:",
+
+    // Access Panel
+    "Admin mode": "管理者モード",
+    "Visitor mode": "ビジターモード",
+    "Unrestricted controls are enabled for this browser session.":
+      "このブラウザセッションでは全管理機能が有効です。",
+    "Visitors can run any scenario on the sample portfolios.":
+      "ビジターモードではサンプル・ポートフォリオに対して任意シナリオを実行できます。",
+    "Return to visitor mode": "ビジターモードに戻る",
+    "Admin passcode": "管理者パスコード",
+
+    // Scenario Composer
+    "Author or seed a stress narrative": "ストレスシナリオを作成・選択",
+    "Explore a stress narrative": "ストレスシナリオを探索",
+    "Example scenarios": "サンプルシナリオ",
+    "Scenario text": "シナリオ内容",
+    "Seeded from {name}": "元シナリオ: {name}",
+    "Describe a market shock in plain English.":
+      "想定する市場ショックを自然言語で記述してください（日本語・英語どちらでも可）。",
+    "Run hypothetical stress": "仮想ストレスを実行",
+    "Running pipeline...": "パイプライン実行中...",
+
+    // Run Progress
+    "Cache hit": "キャッシュヒット",
+    "Loaded a previously computed result for this scenario.":
+      "同一条件の計算済み結果をキャッシュから読み込みました。",
+    "Checking cache": "キャッシュ照会中",
+    "Fetching market data": "マーケットデータ取得中",
+    "Selecting historical analogs": "過去類似イベントを選定中",
+    "Computing analog envelope": "実証エンベロープを計算中",
+    "Grounding narrative in recent news": "最新ニュースで根拠を検証中",
+    "Estimating factor betas": "ファクターベータを推定中",
+    "Computing attribution": "寄与度分解を計算中",
+    "Cancel run": "実行をキャンセル",
+    "Cancelling stops this view; the server may still finish and warm the cache, so retrying can be instant.":
+      "キャンセルすると表示を停止します。サーバー側の計算が完了してキャッシュに保存された場合、再実行は即座に返ります。",
+
+    // Results Empty & Answer Band
+    "No scenario run yet": "まだシナリオは実行されていません",
+    "Describe a market shock in plain English above — or tap an example — and run it. nami models what it could do to this portfolio and shows the evidence behind every number.":
+      "上のフォームに市場ショックを入力するかサンプルを選択して実行してください。ポートフォリオへの仮想影響と、すべての数値の根拠を可視化します。",
+    "Or explore this book first — free factor profile & event replay →":
+      "まずは無料でポートフォリオ分析・過去イベント再現を試す →",
+    "Every run shows how the shock travels: the move on each market driver, what that driver did in matched historical events, and what it does to this portfolio.":
+      "実行ごとにショックの波及経路を表示します。各ドライバーの変動幅、過去類似局面での実績、そしてポートフォリオ損益への影響を一覧できます。",
+    "Impact summary": "インパクト要約",
+    "Portfolio P&L": "ポートフォリオ損益",
+    "Top driver": "最大ドライバー",
+    "Active vs {ticker}": "対 {ticker} アクティブ",
+    "relative to the benchmark": "ベンチマーク対比",
+    "Evidence": "根拠データ",
+    "{analogs} historical events · {citations} sources": "類似イベント {analogs} 件 · 参照ソース {citations} 件",
+    "single-name noise": "個別銘柄ノイズ",
+    "of the portfolio": "ポートフォリオ比",
+    "of the P&L": "損益への寄与",
+    "{value} on {nav}": "{nav} に対し {value}",
+
+    // Evidence Block
+    "Evidence & bounds": "根拠とレンジ境界",
+    "Scenario (base)": "シナリオ（ベース）",
+    "±1σ idio dispersion": "±1σ 固有リスク分散",
+    "Envelope bounds": "エンベロープ境界",
+    "Analog replay": "類似イベント・リプレイ",
+    "{n} analogs": "類似 {n} 件",
+    "{n} banded": "帯域適用 {n} 件",
+    "{n} held": "固定 {n} 件",
+    "Per-analog replay detail ({n})": "類似イベント別リプレイ内訳（{n} 件）",
+    "{covered}/{total} factors": "{covered}/{total} ファクター",
+    "The ±1σ idiosyncratic band is a dispersion floor — not a confidence interval. ":
+      "±1σ 固有リスク帯域は分散の下限（フロア）であり、信頼区間ではありません。",
+    "Envelope bounds push each banded shock to its adverse (or favorable) analog-envelope edge — an evidence-base bound, not a joint scenario. ":
+      "エンベロープ境界は帯域対象ショックを不利側・有利側端点へ振った根拠範囲であり、同時発生シナリオではありません。",
+    "Analog rows push each selected event's realized factor moves through this book's current betas — historical replay, not a forecast.":
+      "類似イベント行は過去局面の実現ファクター変動を現在ベータに通した歴史リプレイであり、予測ではありません。",
+
+    // Results Toolbar & Quick What-If
+    "Result actions": "結果操作",
+    "Save scenario": "シナリオ保存",
+    "Copy brief": "要約コピー",
+    "Brief copied": "コピー済み",
+    "Export all": "一括エクスポート",
+    "Preparing export…": "出力準備中…",
+    "Adjust shocks": "ショック調整",
+    "Edit & re-run": "編集して再実行",
+    "Portfolio value": "運用額 (NAV)",
+    "stressed": "ストレス後",
+    "marked": "時価評価済",
+    "Quick What-If": "クイック感度分析",
+    "Severity scale": "ショック倍率",
+    "Cash cushion": "キャッシュ緩衝",
+    "What-If P&L": "試算 P&L",
+    "What-If NAV": "試算ストレス後 NAV",
+    "Drawdown buffered": "損失軽減効果",
+    "Reset": "リセット",
+    "Instant linear what-if overlay — canonical results and exports remain unchanged.":
+      "線形近似による即時クライアント試算です。正規結果およびエクスポート内容は変更されません。",
+
+    // Results Sub-tabs
+    "Drivers": "主要ドライバー",
+    "Positions": "銘柄・構成",
+    "Story": "根拠・解説",
+    "Adjust": "ショック調整",
+    "Advanced": "高度な分析",
+    "What drove the P&L": "損益の主要ドライバー",
+    "Each driver's scenario move, checked against matched historical events, and its effect on this portfolio":
+      "各ドライバーの想定変動幅（過去類似実績と照合）とポートフォリオ損益への影響",
+    "Systematic contribution waterfall — explicit conditional Shapley":
+      "システマティック寄与ウォーターフォール（明示ショック条件付きShapley）",
+    "Move → effect": "変動 → 影響",
+    "Waterfall": "ウォーターフォール",
+    "By group": "グループ別",
+    "How the attribution works →": "寄与度分解の仕組みを読む →",
+    "Factor shocks and attribution": "ファクターショックと寄与度一覧",
+    "Factor": "ファクター",
+    "Shock": "ショック幅",
+    "P&L contrib": "P&L寄与",
+    "Reasoning": "根拠・理由",
+    "Which holdings take the hit": "影響を受ける保有銘柄",
+    "Each holding's effect on the portfolio, largest first":
+      "ポートフォリオ損益への影響が大きい順の銘柄別内訳",
+    "Name-level contribution": "銘柄別寄与度",
+    "Periphery": "個別ショック",
+    "Total": "合計",
+    "Position valuation — original → stressed": "ポジション評価額（現在 → ストレス後）",
+    "Value": "評価額",
+    "Stressed": "ストレス後",
+    "Mark": "評価価格",
+    "Narrative & analog evidence": "シナリオ解説と類似イベント根拠",
+    "Grounded narrative": "根拠付きナラティブ",
+    "Historical analogs": "過去類似イベント",
+    "Event": "イベント",
+    "Window": "対象期間",
+    "Why relevant": "選定理由",
+    "Which themes matter most": "主要テーマ感応度（実験的）",
+    "Run theme sensitivity": "テーマ感応度を実行",
+    "Cancel": "キャンセル",
+    "Sub-narrative": "サブテーマ",
+    "Shapley P&L": "Shapley P&L",
+    "Relative": "構成比",
+
+    // Transmission & Holding Charts
+    "Driver": "ドライバー",
+    "Scenario move": "想定変動",
+    "Effect on your P&L": "損益への影響",
+    "Beyond every matched event": "全類似実績を超過",
+    "Show all {n} drivers": "全 {n} ドライバーを表示",
+    "Show the largest drivers only": "主要ドライバーのみ表示",
+    "Market drivers": "市場ファクター計",
+    "Company-specific": "個別銘柄計",
+    "Unreconciled": "未照合差額",
+    "Modeled total": "モデル化合計",
+    "One matched historical event": "過去類似イベント実績",
+    "Typical range (p10–p90)": "典型レンジ (p10–p90)",
+    "Each move is scaled to its own history; effects share one scale.":
+      "想定変動は各ファクター固有スケール、損益影響は共通スケールで表示。",
+    "Company-specific part": "個別ショック寄与分",
+    "Show all {n} holdings": "全 {n} 銘柄を表示",
+    "Show the largest only": "上位銘柄のみ表示",
+
+    // Book Area, Profile, Event Replay & Factor Sandbox
+    "Current book": "選択中のポートフォリオ",
+    "Free, no LLM": "無料・LLM不使用",
+    "Pre-run analytics": "事前ポートフォリオ分析",
+    "Pure engine math, no LLM call.": "ファクターエンジンのみで計算（LLM呼び出しなし）。",
+    "Book profile": "ファクター分析",
+    "Event replay": "過去イベント再現",
+    "Stress sandbox": "ストレス試算",
+    "Profile this book": "ファクター分析を実行",
+    "Replay every historical event": "全過去イベントを再現",
+    "Computing…": "計算中…",
+    "Loading historical events…": "過去イベント読込中…",
+    "Filter events by keyword…": "イベント名・タグで検索…",
+    "All tags": "すべて",
+    "Explore similar": "類似シナリオ作成",
+    "Days": "日数",
+    "Modeled P&L": "モデル化 P&L",
+    "Coverage": "カバー率",
+    "Instant factor stress sandbox": "即時ファクター・ストレス試算",
+    "Dial hypothetical shocks against this book's estimated factor betas. Zero LLM calls, unbanded inputs.":
+      "推定済みポートフォリオ・ベータに任意の仮設ショックを適用して即時試算します（LLM不使用・エンベロープ制約なし）。",
+    "Estimated factor P&L": "試算ファクター P&L",
+    "Clear shocks": "ショックをクリア",
+    "Equity Crash": "株式急落",
+    "Rates Surge": "金利急騰",
+    "Oil & Inflation": "原油・インフレ急伸",
+    "Flight to Quality": "質への逃避",
+    "Run Book profile first to load this portfolio's factor betas for instant stress testing.":
+      "まず「ファクター分析」を実行してポートフォリオ・ベータを算出すると、即時ストレス試算が利用できます。",
+
+    // Compare Area
+    "Side-by-side comparison": "シナリオ並列比較",
+    "Compare any two scenarios from this session across headline P&L, drivers, and holdings — zero extra LLM calls.":
+      "このセッションで実行・閲覧した任意の2つのシナリオについて、損益・ドライバー・銘柄別の差分を並べて比較します（追加LLMコスト不要）。",
+    "Run or open at least two scenarios to compare them side by side.":
+      "並列比較するには、シナリオを2回以上実行（またはライブラリから閲覧）してください。",
+    "Scenario A": "シナリオ A",
+    "Scenario B": "シナリオ B",
+    "Swap A ↔ B": "A と B を入替",
+    "Open in Results": "結果画面で開く",
+    "Delta (B − A)": "差分 (B − A)",
+    "Factor attribution comparison": "ファクター寄与の比較",
+    "Holding impact comparison": "銘柄別影響の比較",
+    "Shock A": "ショック A",
+    "Shock B": "ショック B",
+    "Contrib A": "寄与 A",
+    "Contrib B": "寄与 B",
+    "Impact A": "影響 A",
+    "Impact B": "影響 B",
+    "Active return": "アクティブリターン",
+    "Analog median": "類似中央値",
+    "Recent session runs ({n})": "このセッションの履歴（{n} 件）",
+
+    // Library
+    "Saved scenarios": "保存済みシナリオ",
+    "Saved portfolios & snapshots": "保存済みポートフォリオ & スナップショット",
+    "browse, reopen, tag-filter": "閲覧・再表示・タグ絞り込み",
+    "named books · dated snapshots": "名前付きポートフォリオ · 日付スナップショット",
+
+    // Command Palette
+    "Run scenario": "シナリオを実行",
+    "Go to Scenario": "シナリオ画面へ",
+    "Go to Your book": "ポートフォリオ分析へ",
+    "Go to Compare": "並列比較へ",
+    "Go to Library": "ライブラリへ",
+    "Open portfolio & access setup": "ポートフォリオ・アクセス設定を開く",
+    "Toggle dollars / percent view": "ドル / パーセント表示を切替",
+    "Lock (return to visitor mode)": "ロック（ビジターモードへ戻る）",
+    "Switch to Japanese (日本語)": "日本語に切り替え",
+    "Switch to English": "英語 (English) に切り替え"
+  },
+  factors: {
+    SPY: { short: "米国大型株", full: "米国大型株" },
+    ACWI: { short: "世界株式", full: "グローバル株式" },
+    EFA: { short: "先進国株(除米)", full: "米国除く先進国株式" },
+    XLK: { short: "米テクノロジー", full: "米国テクノロジー" },
+    XLF: { short: "米金融", full: "米国金融" },
+    XLE: { short: "米エネルギー", full: "米国エネルギー" },
+    XLV: { short: "米ヘルスケア", full: "米国ヘルスケア" },
+    XLI: { short: "米資本財", full: "米国資本財" },
+    XLY: { short: "米一般消費財", full: "米国一般消費財" },
+    XLP: { short: "米生活必需品", full: "米国生活必需品" },
+    XLU: { short: "米公益", full: "米国公益事業" },
+    XLB: { short: "米素材", full: "米国素材" },
+    XLRE: { short: "米不動産", full: "米国不動産" },
+    XLC: { short: "米通信サービス", full: "米国コミュニケーション" },
+    MTUM: { short: "モメンタム", full: "モメンタム株" },
+    QUAL: { short: "クオリティ", full: "クオリティ株" },
+    VLUE: { short: "バリュー", full: "バリュー株" },
+    SIZE: { short: "小型株", full: "小型株ティルト" },
+    USMV: { short: "低ボラティリティ", full: "低ボラティリティ株" },
+    TNX: { short: "米10年債利回り", full: "米国10年債利回り" },
+    DXY: { short: "米ドル指数", full: "米ドル指数" },
+    VIX: { short: "株式ボラティリティ", full: "株式ボラティリティ" },
+    OIL: { short: "原油価格", full: "原油価格" },
+    HYG: { short: "ハイイールド債", full: "ハイイールド債券" },
+    GLD: { short: "金 (ゴールド)", full: "金（ゴールド）" },
+    SHY: { short: "短期米国債", full: "短期米国債" }
+  },
+  samples: {
+    ai_capex_unwind: {
+      name: "AI投資失速・バリュエーション調整",
+      text: "ハイパースケーラーのAIインフラ投資が収益化未達を受けて急減速し、循環取引への懸念が浮上。高PERのテック・クラウド・半導体株が急落し、ディフェンシブ銘柄へ資金が逃避する。"
+    },
+    sovereign_yield_shock: {
+      name: "財政懸念・長期金利急騰ショック",
+      text: "巨額の財政赤字と欧米国債入札の不調から長期金利のタームプレミアムが急上昇。デュレーションの長いグロース株、不動産、高レバレッジ銘柄に強い売り圧力がかかる。"
+    },
+    china_tariffs: {
+      name: "対中関税・貿易分断の激化",
+      text: "米国が中国からの輸入品に60%の包括関税を発表し報復的な輸出規制が拡大。長期化する貿易分断によりグローバルなテック供給網が混乱し、半導体および輸出関連株が最も大きな打撃を受ける。"
+    },
+    energy_geopolitical_shock: {
+      name: "地政学リスク・原油供給ショック",
+      text: "地政学紛争の激化により主要エネルギー輸送路が寸断され原油価格が急騰、インフレ期待が再燃する。エネルギー株が上昇する一方、航空・資本財・一般消費財が大きく下落する。"
+    },
+    private_credit_spillover: {
+      name: "プライベートクレジット・NBFI流動性逼迫",
+      text: "高金利のリファイナンス負担によりノンバンク金融機関やプライベートクレジット・ファンドで解約制限と評価損が発生。ハイイールド債スプレッドが急拡大し、金融株と小型株へ波及する。"
+    },
+    sticky_inflation_hike: {
+      name: "粘着インフレ・中銀の再利上げ懸念",
+      text: "コアインフレが中銀目標を上回って再加速し、FRBとECBが利下げを停止して再利上げを示唆。過剰流動性が収縮し、債券利回り上昇とともに株式マルチプルが圧縮される。"
+    },
+    yen_carry_unwind: {
+      name: "日銀利上げ・円キャリー巻き戻し",
+      text: "日本銀行のサプライズ利上げを契機に、世界的な円調達キャリートレードの巻き戻しが発生。急激な円高とともにレバレッジ解消売りが広がり、日本の輸出関連株が大きく下落する。"
+    },
+    banking_stress: {
+      name: "米地銀・金融セクター不安",
+      text: "米国の中堅銀行複数行が相次いで破綻し預金流出が拡大。FRBが緊急流動性供給で介入する中、金融セクターに強い売り圧力がかかる。"
+    },
+    covid_pandemic: {
+      name: "パンデミック急拡大ショック",
+      text: "世界的なパンデミックが突如再拡大し、主要経済圏で30日間のロックダウンが実施され、全資産クラスでリスクオフの投げ売りが発生する。"
+    }
+  },
+  portfolios: {
+    msci_world: {
+      name: "MSCI ワールド（先進国大型株プロキシ）",
+      description: "先進国大型株（米国および米国上場ADR）の時価総額加重ポートフォリオ"
+    },
+    us_tech_growth: {
+      name: "米国テック・グロース",
+      description: "大型テクノロジー・半導体銘柄の時価総額加重ポートフォリオ"
+    },
+    defensive_mix: {
+      name: "ディフェンシブ構成",
+      description: "生活必需品・公益・ヘルスケア大型株の時価総額加重ポートフォリオ"
+    },
+    japan_equity: {
+      name: "日本株大型（.T 銘柄）",
+      description: "日本を代表する大型株の時価総額加重ポートフォリオ（東証上場 .T 銘柄）"
+    }
+  },
+  tags: {
+    "trade-war": "貿易摩擦",
+    pandemic: "パンデミック",
+    inflation: "インフレ",
+    geopolitical: "地政学",
+    banking: "銀行・金融",
+    energy: "エネルギー",
+    "central-bank": "中央銀行",
+    currency: "為替",
+    technology: "テクノロジー",
+    volatility: "ボラティリティ",
+    credit: "クレジット",
+    disaster: "災害"
+  },
+  glossary: {
+    singleNameNoise: {
+      term: "個別銘柄ノイズ (±1σ)",
+      plain: "市場全体のファクターでは説明しきれない、個別銘柄独自の値動きによる振れ幅の目安です。",
+      detail:
+        "ファクターモデル推定値の周囲における ±1σ 固有リスク分散（類似イベント期間中央値へスケーリング）。独立性仮定の下での分散フロアであり、シナリオ全体の信頼区間ではありません。"
+    },
+    historicalEvents: {
+      term: "過去類似イベント",
+      plain: "今回のシナリオと市場メカニズムが近い過去のストレス局面。実績変動がショック幅の上下限を規定します。",
+      detail: "各選定イベントの実現ファクターリターンから実証エンベロープ（平均・p10・p90）を算出します。"
+    },
+    rSquaredAdj: {
+      term: "自由度調整済み R²",
+      plain: "この銘柄の週次リターンを26ファクターがどれだけ説明できているかの指標です（高いほど説明力が高い）。",
+      detail: "標準化リッジ回帰の有効自由度 p_eff を用いた調整済み決定係数。説明力が極めて低い場合は負値になり得ます。"
+    },
+    idioVolWeekly: {
+      term: "週次固有ボラティリティ",
+      plain: "ファクターで説明されない、この銘柄特有の標準的な週次振れ幅です。",
+      detail: "回帰残差の週次標準偏差（年率換算前）。"
+    },
+    scenarioMove: {
+      term: "想定変動（ショック幅）",
+      plain: "シナリオが各市場ドライバーに与える変動幅（ポートフォリオに依存しない共通値）。白抜き丸は過去類似局面での実績です。",
+      detail:
+        "エピソード全体の累積変化率。網掛け帯域は観測件数3件以上のときの p10–p90 エンベロープ。各行はファクター固有スケールで描画されます。"
+    },
+    pnlEffect: {
+      term: "損益への影響",
+      plain: "そのドライバーの変動が保有構成を通じてポートフォリオ損益へ与えた寄与。全行共通スケールで長さを直接比較できます。",
+      detail:
+        "明示ショック条件付きShapley寄与度。合計はファクター由来P&Lに厳密一致し、未ショックファクターは常に0です。個別銘柄行は ウェイト × 個別ショック です。",
+      naiveDetail:
+        "条件付きShapleyが利用できないため、単純代数（露出 × ショック）を表示しています。"
+    },
+    portfolioBeta: {
+      term: "ポートフォリオ・ベータ",
+      plain: "各ファクターが1%動いたときにこのポートフォリオがどれだけ動くかの感応度です。",
+      detail: "Σ ウェイト × ベータ。シナリオ実行時に各ファクターショックに乗じられる係数そのものです。"
+    }
+  }
+};

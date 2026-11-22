@@ -24,13 +24,13 @@ The orchestrator runs Call 1 with the pre-fetched event registry, then *parallel
 
 ## 2. Why grounding and `response_schema` can't share a call
 
-Documented in [`app/llm/gemini_client.py`](../app/llm/gemini_client.py) docstring lines 1–9: when Gemini Flash (observed on 3.5 Flash) receives both a `tools=[google_search]` config and a `response_schema=...` config, **it frequently honors the schema and skips the search tool**. The result is valid JSON with no `grounding_metadata` — i.e., the narrative looks current but isn't actually sourced. The split is retained unchanged on Gemini 3.8 Flash.
+Documented in [`app/llm/gemini_client.py`](../app/llm/gemini_client.py) docstring lines 1–9: when Gemini Flash (observed on 3.5 Flash) receives both a `tools=[google_search]` config and a `response_schema=...` config, **it frequently honors the schema and skips the search tool**. The result is valid JSON with no `grounding_metadata` — i.e., the narrative looks current but isn't actually sourced. The split is retained unchanged on Gemini 4 Hydrogen (`gemini-4-hydrogen`).
 
 The fix is the Call 2a / Call 2b split:
 - **Call 2a** runs with `tools=[google_search]` and *no* schema → forces a real search → returns free text + citations
 - **Call 2b** runs with the schema and *no* tools → forces structured extraction → returns the typed `ShockProposalOutput`
 
-Both calls omit deprecated sampling parameters; schema-constrained calls may use the supported `LOW`, `MEDIUM`, or `HIGH` thinking levels. The orchestrator stitches them back together via `model_copy(update={"narrative": narrative})`. The pipeline raises `RuntimeError` if Call 2a returns empty citations — no fallback, no silent ungrounded path ([`gemini_client.py`](../app/llm/gemini_client.py)).
+Both calls omit deprecated sampling parameters; schema-constrained calls may use the supported `LOW`, `MEDIUM`, `HIGH`, or `XHIGH` thinking levels on `gemini-4-hydrogen` (`MINIMAL` is rejected). The orchestrator stitches them back together via `model_copy(update={"narrative": narrative})`. The pipeline raises `RuntimeError` if Call 2a returns empty citations — no fallback, no silent ungrounded path ([`gemini_client.py`](../app/llm/gemini_client.py)).
 
 This is documented in code, not just docs. Reviewers can grep for the assertion.
 
@@ -38,7 +38,7 @@ This is documented in code, not just docs. Reviewers can grep for the assertion.
 
 ## 3. `PROMPT_VERSION` as the cache-invalidation lever
 
-Defined in [`app/llm/prompts.py::PROMPT_VERSION`](../app/llm/prompts.py) — currently `"v11"`. The version is mixed into the scenario cache key:
+Defined in [`app/llm/prompts.py::PROMPT_VERSION`](../app/llm/prompts.py) — currently `"v12"`. The version is mixed into the scenario cache key:
 
 ```python
 # app/utils/hashing.py::scenario_cache_key
@@ -62,6 +62,7 @@ The full version history is in the file header. Highlights:
 - v8 → v9: shock-units/horizon contract in the extraction prompt (cumulative episode total returns, not weekly) + honest rule-4 wording (the reasoning-based envelope escape hatch never existed in code), per-event envelope payload + window lengths, 2–5 analog cardinality enforced post-hoc, periphery hard band ±0.75, horizon-neutral factor descriptions, `ScenarioResult` gained `regression_quality` + `analog_event_returns`, and `.T`-suffix ticker returns are USD-converted before beta estimation. Engine-math changes (standardized ridge, per-ticker masks) are keyed separately via the new `regression_spec` cache-key component — that lever, not `PROMPT_VERSION`, owns estimator/alpha/lookback changes from here on.
 - v9 → v10: factor-universe breadth. Four new factors enter the LLM payload — `EFA` (developed ex-US equities), `HYG` (high-yield credit), `GLD` (gold), `SHY` (short-duration Treasuries), all decimal price returns with horizon-neutral descriptions — and rule 7's overlap enumeration gains `EFA`. The event registry grew 17 → 31 with four new tags (`technology`, `volatility`, `credit`, `disaster`); registry edits ride `events_version`, but the new factor descriptions alone require the prompt bump.
 - v10 → v11: grounded-narrative source quality. Google Search grounding now prefers official public-market sources, academic/institutional research, and major news, while discouraging broker marketing, retail/crypto sites, SEO explainers, and Wikipedia when stronger evidence exists. This is guidance, not an allowlist.
+- v11 → v12: bilingual (`en`/`ja`) narrative and reasoning output (`ScenarioResult.language`, folded into `scenario_cache_key` only when `!= "en"`, structured identifiers strictly canonical ASCII) plus point-in-time market regime & sentiment grounding (`app/factors/regime.py` supplies VIX level/percentile/term structure, macro trends, and held-ticker drawdowns strictly `<= effective_as_of` across analog selection, narrative grounding, and shock extraction; live Search explicitly checks VIX, equity/total put-call ratios, and market sentiment/positioning; directional discipline permits relief rallies and post-selloff rebounds alongside downside stresses).
 
 ML-systems framing: this is *experiment versioning*. The prompt, model, data, and code determine cache identity even though an uncached model call is not bit-deterministic. Bump the version when any input to that contract changes.
 

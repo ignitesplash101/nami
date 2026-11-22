@@ -1,9 +1,13 @@
+import { useLanguage } from "../i18n";
 import { KnowYourBook } from "../KnowYourBook";
-import type { BookProfile, EventsReplay, FactorMetadataMap, SamplePortfolio } from "../types";
+import type {
+  BookProfile,
+  EventReplayRow,
+  EventsReplay,
+  FactorMetadataMap,
+  SamplePortfolio
+} from "../types";
 
-/** The "Your book" area: one analytics card with responsive portfolio context.
- * Data state lives in App (useFreeAnalytics) so it survives area switches and
- * clears on book changes. */
 export function BookArea({
   selectedPortfolio,
   isCustomBook,
@@ -16,7 +20,9 @@ export function BookArea({
   onProfile,
   onReplay,
   unavailableReason,
-  factorMeta
+  factorMeta,
+  nav = null,
+  onSeedFromEvent
 }: {
   selectedPortfolio?: SamplePortfolio;
   isCustomBook: boolean;
@@ -30,17 +36,28 @@ export function BookArea({
   onReplay: () => void;
   unavailableReason: string | null;
   factorMeta: FactorMetadataMap;
+  nav?: number | null;
+  onSeedFromEvent?: (event: EventReplayRow) => void;
 }) {
-  const name = isCustomBook ? customName || "Custom book" : selectedPortfolio?.name ?? "—";
+  const { lang, ja, t } = useLanguage();
+  const jaPort =
+    !isCustomBook && selectedPortfolio && lang === "ja"
+      ? ja?.portfolios[selectedPortfolio.key]
+      : undefined;
+  const name = isCustomBook
+    ? customName || (lang === "ja" ? "カスタム・ポートフォリオ" : "Custom book")
+    : jaPort?.name ?? selectedPortfolio?.name ?? "—";
   const description = isCustomBook
-    ? "Your custom holdings — edit them in the portfolio setup."
-    : selectedPortfolio?.description ?? "";
+    ? lang === "ja"
+      ? "カスタム保有銘柄 — サイドバーのポートフォリオ設定から編集できます。"
+      : "Your custom holdings — edit them in the portfolio setup."
+    : jaPort?.description ?? selectedPortfolio?.description ?? "";
   const benchmark = isCustomBook
     ? customBenchmark?.trim() || null
     : selectedPortfolio?.benchmark ?? null;
   return (
-    <section className="book-area" aria-label="Your book">
-      <h2 className="area-heading">Your book</h2>
+    <section className="book-area" aria-label={t("Your book")}>
+      <h2 className="area-heading">{t("Your book")}</h2>
       <KnowYourBook
         bookName={name}
         bookDescription={description}
@@ -53,6 +70,8 @@ export function BookArea({
         onReplay={onReplay}
         unavailableReason={unavailableReason}
         factorMeta={factorMeta}
+        nav={nav}
+        onSeedFromEvent={onSeedFromEvent}
       />
     </section>
   );

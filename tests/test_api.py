@@ -249,3 +249,42 @@ def test_portfolio_validation_matches_weight_rules(client):
     body = valid.json()
     assert body["ok"]
     assert body["normalized_holdings"] == {"AAPL": 0.6, "MSFT": 0.4}
+
+
+def test_methodology_endpoint_supports_en_and_ja(client):
+    en_res = client.get("/api/docs/methodology")
+    assert en_res.status_code == 200
+    assert "# Methodology" in en_res.text
+
+    ja_res = client.get("/api/docs/methodology?lang=ja")
+    assert ja_res.status_code == 200
+    assert "メソドロジー" in ja_res.text
+    assert "<!-- slug: factor-universe -->" in ja_res.text
+    assert "<!-- slug: factor-attribution -->" in ja_res.text
+
+    bad_res = client.get("/api/docs/methodology?lang=fr")
+    assert bad_res.status_code == 422
+
+
+def test_visitor_can_run_scenario_in_japanese(client, monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_run_scenario(scenario_text, portfolio, **kwargs):
+        captured["scenario_text"] = scenario_text
+        captured["language"] = kwargs.get("language")
+        return _fake_result(scenario_text).model_copy(update={"language": "ja"})
+
+    monkeypatch.setattr("app.api.main.run_scenario", fake_run_scenario)
+
+    response = client.post(
+        "/api/scenarios/run",
+        json={
+            "sample_scenario_key": "china_tariffs",
+            "portfolio_key": "us_tech_growth",
+            "language": "ja",
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured["language"] == "ja"
+    assert response.json()["result"]["language"] == "ja"

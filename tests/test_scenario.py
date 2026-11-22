@@ -1073,3 +1073,50 @@ def test_single_flight_releases_its_key_map():
         with scenario_single_flight(f"key-{i}"):
             pass
     assert len(scenario_module._inflight) == before
+
+
+def test_run_scenario_threads_japanese_language_and_separates_cache(monkeypatch):
+    _patch_market_layer(monkeypatch)
+    seen: dict[str, str] = {}
+
+    class _LangMockGemini(_MockGeminiClient):
+        def select_analogs(
+            self, scenario_text, event_summaries, *, market_context=None, language="en"
+        ):
+            seen["select"] = language
+            if market_context is not None:
+                seen["has_market_context"] = "yes"
+            return super().select_analogs(scenario_text, event_summaries)
+
+        def propose_shocks_with_retry(self, *, language="en", market_context=None, **kwargs):
+            seen["propose"] = language
+            if market_context is not None:
+                seen["propose_market_context"] = "yes"
+            return super().propose_shocks_with_retry(**kwargs)
+
+    cache = InMemoryCache()
+    res_en = run_scenario(
+        "Tariff escalation shock",
+        "us_tech_growth",
+        config=_config(),
+        gemini=_LangMockGemini(),
+        cache=cache,
+        market_date=date(2026, 5, 25),
+        language="en",
+    )
+    res_ja = run_scenario(
+        "Tariff escalation shock",
+        "us_tech_growth",
+        config=_config(),
+        gemini=_LangMockGemini(),
+        cache=cache,
+        market_date=date(2026, 5, 25),
+        language="ja",
+    )
+    assert res_en.language == "en"
+    assert res_ja.language == "ja"
+    assert seen["select"] == "ja"
+    assert seen["propose"] == "ja"
+    assert seen.get("has_market_context") == "yes"
+    assert seen.get("propose_market_context") == "yes"
+    assert len(cache.store) == 2

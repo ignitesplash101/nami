@@ -1,0 +1,297 @@
+import { useMemo, useState } from "react";
+import { ArrowLeftRight, ExternalLink } from "lucide-react";
+import {
+  formatCurrency,
+  formatPercent,
+  formatSignedCurrency,
+  selectedFactorAttribution,
+  selectMainAttribution
+} from "../charts";
+import { factorDisplayName } from "../factors";
+import { useLanguage } from "../i18n";
+import { TableScroll } from "../TableScroll";
+import type { FactorMetadataMap, ScenarioRunResponse } from "../types";
+
+export interface SessionRunEntry {
+  id: string;
+  label: string;
+  capturedAt: string;
+  envelope: ScenarioRunResponse;
+}
+
+function signedPct(value: number): string {
+  return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
+}
+
+/** Client-side side-by-side scenario comparison studio. Lazy-loaded via React.lazy
+ * from App.tsx so it adds zero bytes to the initial JS bundle. */
+export function CompareArea({
+  history,
+  factorMeta,
+  nav,
+  onOpenEnvelope
+}: {
+  history: SessionRunEntry[];
+  factorMeta: FactorMetadataMap;
+  nav: number | null;
+  onOpenEnvelope: (envelope: ScenarioRunResponse) => void;
+}) {
+  const { lang, ja, t } = useLanguage();
+  const [selectedA, setSelectedA] = useState<string>("");
+  const [selectedB, setSelectedB] = useState<string>("");
+
+  const entryA = useMemo(() => {
+    if (!history.length) return null;
+    return history.find((item) => item.id === selectedA) ?? history[history.length - 1];
+  }, [history, selectedA]);
+
+  const entryB = useMemo(() => {
+    if (history.length < 2) return null;
+    const found = history.find((item) => item.id === selectedB);
+    if (found && found.id !== entryA?.id) return found;
+    return history.find((item) => item.id !== entryA?.id) ?? history[0];
+  }, [history, selectedB, entryA]);
+
+  const factorDiffs = useMemo(() => {
+    if (!entryA || !entryB) return [];
+    const resA = entryA.envelope.result;
+    const resB = entryB.envelope.result;
+    const attrA = selectedFactorAttribution(resA, selectMainAttribution(resA).method);
+    const attrB = selectedFactorAttribution(resB, selectMainAttribution(resB).method);
+    const shockA = Object.fromEntries(resA.factor_shocks.map((fs) => [fs.factor, fs.shock]));
+    const shockB = Object.fromEntries(resB.factor_shocks.map((fs) => [fs.factor, fs.shock]));
+    const keys = Array.from(
+      new Set([...Object.keys(attrA), ...Object.keys(attrB), ...Object.keys(shockA), ...Object.keys(shockB)])
+    );
+    return keys
+      .map((key) => {
+        const sA = shockA[key] ?? 0;
+        const sB = shockB[key] ?? 0;
+        const cA = attrA[key] ?? 0;
+        const cB = attrB[key] ?? 0;
+        const jaFactor = lang === "ja" ? ja?.factors[key] : undefined;
+        const label = jaFactor ? `${jaFactor.full} (${key})` : factorDisplayName(factorMeta, key);
+        return { key, label, sA, sB, cA, cB, delta: cB - cA };
+      })
+      .filter((row) => Math.abs(row.cA) > 1e-6 || Math.abs(row.cB) > 1e-6 || Math.abs(row.sA) > 1e-6 || Math.abs(row.sB) > 1e-6)
+      .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+  }, [entryA, entryB, factorMeta, lang, ja]);
+
+  const holdingDiffs = useMemo(() => {
+    if (!entryA || !entryB) return [];
+    const mapA = entryA.envelope.result.portfolio_pnl.by_ticker_total;
+    const mapB = entryB.envelope.result.portfolio_pnl.by_ticker_total;
+    const keys = Array.from(new Set([...Object.keys(mapA), ...Object.keys(mapB)]));
+    return keys
+      .map((ticker) => {
+        const a = mapA[ticker] ?? 0;
+        const b = mapB[ticker] ?? 0;
+        return { ticker, a, b, delta: b - a };
+      })
+      .sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta));
+  }, [entryA, entryB]);
+
+  if (history.length < 2 || !entryA || !entryB) {
+    return (
+      <section className="compare-area" aria-label={t("Compare")}>
+        <div className="result-card compare-empty">
+          <h2>{t("Side-by-side comparison")}</h2>
+          <p className="muted">
+            {t(
+              "Compare any two scenarios from this session across headline P&L, drivers, and holdings — zero extra LLM calls."
+            )}
+          </p>
+          <p className="compare-empty-note">
+            {t("Run or open at least two scenarios to compare them side by side.")}
+          </p>
+          {history.length === 1 ? (
+            <p className="muted">{t("Recent session runs ({n})", { n: history.length })}: {history[0].label}</p>
+          ) : null}
+        </div>
+      </section>
+    );
+  }
+
+  const resA = entryA.envelope.result;
+  const resB = entryB.envelope.result;
+  const pnlA = resA.portfolio_pnl.total_pnl;
+  const pnlB = resB.portfolio_pnl.total_pnl;
+  const deltaPnl = pnlB - pnlA;
+  const currency = resA.reporting_currency ?? "USD";
+
+  return (
+    <section className="compare-area" aria-label={t("Compare")}>
+      <div className="result-card compare-header-card">
+        <div className="card-heading">
+          <div>
+            <h2>{t("Side-by-side comparison")}</h2>
+            <p className="muted card-subtitle">
+              {t(
+                "Compare any two scenarios from this session across headline P&L, drivers, and holdings — zero extra LLM calls."
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="ghost-button"
+            onClick={() => {
+              const prevA = entryA.id;
+              const prevB = entryB.id;
+              setSelectedA(prevB);
+              setSelectedB(prevA);
+            }}
+          >
+            <ArrowLeftRight size={14} aria-hidden="true" /> {t("Swap A ↔ B")}
+          </button>
+        </div>
+
+        <div className="compare-selectors">
+          <div className="compare-slot">
+            <label>
+              <span>{t("Scenario A")}</span>
+              <select value={entryA.id} onChange={(e) => setSelectedA(e.target.value)}>
+                {history.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label} ({signedPct(item.envelope.result.portfolio_pnl.total_pnl)})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="ghost-button compare-open-btn"
+              onClick={() => onOpenEnvelope(entryA.envelope)}
+            >
+              <ExternalLink size={13} aria-hidden="true" /> {t("Open in Results")}
+            </button>
+          </div>
+
+          <div className="compare-slot">
+            <label>
+              <span>{t("Scenario B")}</span>
+              <select value={entryB.id} onChange={(e) => setSelectedB(e.target.value)}>
+                {history.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label} ({signedPct(item.envelope.result.portfolio_pnl.total_pnl)})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="ghost-button compare-open-btn"
+              onClick={() => onOpenEnvelope(entryB.envelope)}
+            >
+              <ExternalLink size={13} aria-hidden="true" /> {t("Open in Results")}
+            </button>
+          </div>
+        </div>
+
+        <div className="compare-kpi-grid">
+          <div className="compare-kpi">
+            <span className="compare-kpi-label">{t("Scenario A")} · {t("Portfolio P&L")}</span>
+            <strong className={pnlA < 0 ? "down" : "up"}>{signedPct(pnlA)}</strong>
+            {nav != null ? (
+              <span className="muted">
+                {formatSignedCurrency(pnlA * nav, currency)} → {formatCurrency(nav * (1 + pnlA), currency)}
+              </span>
+            ) : null}
+          </div>
+          <div className="compare-kpi">
+            <span className="compare-kpi-label">{t("Scenario B")} · {t("Portfolio P&L")}</span>
+            <strong className={pnlB < 0 ? "down" : "up"}>{signedPct(pnlB)}</strong>
+            {nav != null ? (
+              <span className="muted">
+                {formatSignedCurrency(pnlB * nav, currency)} → {formatCurrency(nav * (1 + pnlB), currency)}
+              </span>
+            ) : null}
+          </div>
+          <div className="compare-kpi is-delta">
+            <span className="compare-kpi-label">{t("Delta (B − A)")}</span>
+            <strong className={deltaPnl < 0 ? "down" : deltaPnl > 0 ? "up" : ""}>
+              {signedPct(deltaPnl)}
+            </strong>
+            {nav != null ? (
+              <span className="muted">{formatSignedCurrency(deltaPnl * nav, currency)}</span>
+            ) : null}
+          </div>
+          <div className="compare-kpi">
+            <span className="compare-kpi-label">{t("Active return")} / {t("Analog median")}</span>
+            <span className="compare-kpi-pair">
+              A: {resA.active_return != null ? signedPct(resA.active_return) : "—"} ·{" "}
+              {resA.analog_replay ? signedPct(resA.analog_replay.median_pnl) : "—"}
+            </span>
+            <span className="compare-kpi-pair">
+              B: {resB.active_return != null ? signedPct(resB.active_return) : "—"} ·{" "}
+              {resB.analog_replay ? signedPct(resB.analog_replay.median_pnl) : "—"}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="compare-tables">
+        <div className="result-card">
+          <h3>{t("Factor attribution comparison")}</h3>
+          <TableScroll>
+            <table>
+              <thead>
+                <tr>
+                  <th>{t("Factor")}</th>
+                  <th className="num">{t("Shock A")}</th>
+                  <th className="num">{t("Shock B")}</th>
+                  <th className="num">{t("Contrib A")}</th>
+                  <th className="num">{t("Contrib B")}</th>
+                  <th className="num">{t("Delta (B − A)")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {factorDiffs.map((row) => (
+                  <tr key={row.key}>
+                    <td>{row.label}</td>
+                    <td className="num">{row.sA ? signedPct(row.sA) : "—"}</td>
+                    <td className="num">{row.sB ? signedPct(row.sB) : "—"}</td>
+                    <td className="num">{signedPct(row.cA)}</td>
+                    <td className="num">{signedPct(row.cB)}</td>
+                    <td className={`num ${row.delta < 0 ? "loss" : row.delta > 0 ? "gain" : ""}`}>
+                      {signedPct(row.delta)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableScroll>
+        </div>
+
+        <div className="result-card">
+          <h3>{t("Holding impact comparison")}</h3>
+          <TableScroll>
+            <table>
+              <thead>
+                <tr>
+                  <th>{t("Ticker")}</th>
+                  <th className="num">{t("Impact A")}</th>
+                  <th className="num">{t("Impact B")}</th>
+                  <th className="num">{t("Delta (B − A)")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {holdingDiffs.map((row) => (
+                  <tr key={row.ticker}>
+                    <td>{row.ticker}</td>
+                    <td className="num">{signedPct(row.a)}</td>
+                    <td className="num">{signedPct(row.b)}</td>
+                    <td className={`num ${row.delta < 0 ? "loss" : row.delta > 0 ? "gain" : ""}`}>
+                      {signedPct(row.delta)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableScroll>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export default CompareArea;

@@ -19,6 +19,7 @@ import type {
   ScenarioRunResponse,
   SseProgressEvent,
   StatusResponse,
+  SupportedLanguage,
   TickerMetadata,
   UsageSummary
 } from "./types";
@@ -312,6 +313,8 @@ export interface RunScenarioPayload {
   // Benchmark ticker for relative (active) return. Custom books must pass one;
   // sample books fall back to their own assigned benchmark server-side.
   benchmark?: string;
+  // Output language for LLM narrative / reasoning ("en" | "ja").
+  language?: SupportedLanguage;
 }
 
 export function runScenario(payload: RunScenarioPayload): Promise<ScenarioRunResponse> {
@@ -622,10 +625,11 @@ export function listPortfolioSnapshots(
   );
 }
 
-export async function getMethodology(): Promise<string> {
+export async function getMethodology(lang: SupportedLanguage = "en"): Promise<string> {
+  const url = lang === "ja" ? "/api/docs/methodology?lang=ja" : "/api/docs/methodology";
   let response: Response;
   try {
-    response = await fetch("/api/docs/methodology", { credentials: "same-origin" });
+    response = await fetch(url, { credentials: "same-origin" });
   } catch (exc) {
     throw ApiError.network(exc);
   }

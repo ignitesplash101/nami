@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       limit:
-        description: "Warm at most N combinations (0 = all)"
+        description: "Warm at most N combinations (0 = all; scheduled default 16 keeps daily spend steady)"
         required: false
-        default: "0"
+        default: "16"
 
 # Never let two warms overlap — a slow run must not be joined by the next day's.
 concurrency:
@@ -42,4 +42,4 @@ jobs:
         run: |
           python scripts/prewarm_samples.py \
             --base-url "${{ vars.NAMI_BASE_URL }}" \
-            --limit "${{ github.event.inputs.limit || 0 }}"
+            --limit "${{ github.event.inputs.limit || 16 }}"

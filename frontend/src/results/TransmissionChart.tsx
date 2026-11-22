@@ -3,6 +3,7 @@ import { ChevronDown } from "lucide-react";
 import { formatPercent, formatSignedCurrency } from "../charts";
 import { GLOSSARY } from "../copy/glossary";
 import { InfoTip } from "../copy/InfoTip";
+import { useLanguage } from "../i18n";
 import type { TransmissionModel, TransmissionRow } from "../impact";
 
 function signedPercent(value: number, digits = 2): string {
@@ -15,12 +16,6 @@ const SEVERITY_COPY: Record<TransmissionRow["severity"], string | null> = {
   none: null
 };
 
-/** Scenario → P&L transmission: for every driver, the move the scenario applies
- * (against that driver's realized moves in each matched historical event) and
- * what the move does to this portfolio. Plain token CSS on percent positions —
- * no chart runtime — so it renders on the first results paint. The strip column
- * is scaled per row (each driver against its own history); the effect column
- * shares ONE scale so bar lengths compare directly. */
 export function TransmissionChart({
   model,
   showDollars,
@@ -33,10 +28,10 @@ export function TransmissionChart({
   showDollars: boolean;
   nav: number | null;
   currency: string;
-  /** True when the result carries no conditional attribution (naive fallback). */
   degraded: boolean;
   initialRows: number;
 }) {
+  const { lang, ja, t } = useLanguage();
   const [expanded, setExpanded] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
   const idBase = useId();
@@ -45,6 +40,8 @@ export function TransmissionChart({
     dollars ? formatSignedCurrency(value * (nav ?? 0), currency) : signedPercent(value);
   const visibleRows = showAll ? model.rows : model.rows.slice(0, initialRows);
   const hiddenCount = model.rows.length - visibleRows.length;
+  const moveGlossary = (lang === "ja" && ja?.glossary.scenarioMove) || GLOSSARY.scenarioMove;
+  const effectGlossary = (lang === "ja" && ja?.glossary.pnlEffect) || GLOSSARY.pnlEffect;
 
   if (!model.rows.length) {
     return (
@@ -57,9 +54,9 @@ export function TransmissionChart({
   return (
     <div className="tx-chart" role="group" aria-label="How the scenario reaches this portfolio">
       <div className="tx-head" aria-hidden="true">
-        <span className="tx-head-name">Driver</span>
-        <span className="tx-head-shock">Scenario move</span>
-        <span className="tx-head-impact">Effect on your P&amp;L</span>
+        <span className="tx-head-name">{t("Driver")}</span>
+        <span className="tx-head-shock">{t("Scenario move")}</span>
+        <span className="tx-head-impact">{t("Effect on your P&L")}</span>
       </div>
       <ol className="tx-rows">
         {visibleRows.map((row) => {
@@ -72,7 +69,12 @@ export function TransmissionChart({
                 .map((analog) => signedPercent(analog.value, 1))
                 .join(", ")}`
             : "";
-          const severity = SEVERITY_COPY[row.severity];
+          const severityKey = SEVERITY_COPY[row.severity];
+          const severity = severityKey ? t(severityKey) : null;
+          const localizedLabel =
+            lang === "ja" && row.kind === "factor" && ja?.factors[row.key]
+              ? `${ja.factors[row.key].short} (${row.key})`
+              : row.label;
           return (
             <li key={row.id} className={`tx-row ${row.kind}${open ? " is-open" : ""}`}>
               <button
@@ -80,11 +82,11 @@ export function TransmissionChart({
                 className="tx-row-button"
                 aria-expanded={open}
                 aria-controls={detailId}
-                aria-label={`${row.label}: scenario move ${signedPercent(row.shock, 1)}${analogSpan}; effect on P&L ${fmtEffect(row.contribution)}. ${open ? "Hide" : "Show"} reasoning.`}
+                aria-label={`${localizedLabel}: scenario move ${signedPercent(row.shock, 1)}${analogSpan}; effect on P&L ${fmtEffect(row.contribution)}. ${open ? "Hide" : "Show"} reasoning.`}
                 onClick={() => setExpanded(open ? null : row.id)}
               >
                 <span className="tx-name">
-                  <span className="tx-label">{row.label}</span>
+                  <span className="tx-label">{localizedLabel}</span>
                   <span className="tx-group">
                     {row.groupLabel}
                     {severity ? <span className="tx-severity">{severity}</span> : null}
@@ -147,16 +149,22 @@ export function TransmissionChart({
                   </ul>
                 ) : row.kind === "single-name" ? (
                   <p className="muted">
-                    A company-specific move on top of the market drivers; no historical event
-                    measures it.
+                    {lang === "ja"
+                      ? "市場ドライバーに上乗せされる個別銘柄固有の変動です（過去イベントによる帯域はありません）。"
+                      : "A company-specific move on top of the market drivers; no historical event measures it."}
                   </p>
                 ) : (
-                  <p className="muted">No matched event covers this driver.</p>
+                  <p className="muted">
+                    {lang === "ja"
+                      ? "このドライバーをカバーする類似イベントがありません。"
+                      : "No matched event covers this driver."}
+                  </p>
                 )}
                 {row.range ? (
                   <p className="muted">
-                    Typical matched-event range (p10–p90): {signedPercent(row.range.low, 1)} to{" "}
-                    {signedPercent(row.range.high, 1)}.
+                    {lang === "ja"
+                      ? `典型的な類似イベント範囲 (p10–p90): ${signedPercent(row.range.low, 1)} 〜 ${signedPercent(row.range.high, 1)}`
+                      : `Typical matched-event range (p10–p90): ${signedPercent(row.range.low, 1)} to ${signedPercent(row.range.high, 1)}.`}
                   </p>
                 ) : null}
               </div>
@@ -171,49 +179,50 @@ export function TransmissionChart({
           aria-expanded={showAll}
           onClick={() => setShowAll((value) => !value)}
         >
-          {showAll ? "Show the largest drivers only" : `Show all ${model.rows.length} drivers`}
+          {showAll
+            ? t("Show the largest drivers only")
+            : t("Show all {n} drivers", { n: model.rows.length })}
         </button>
       ) : null}
       <dl className="tx-totals">
         <div>
-          <dt>Market drivers</dt>
+          <dt>{t("Market drivers")}</dt>
           <dd>{fmtEffect(model.factorTotal)}</dd>
         </div>
         <div>
-          <dt>Company-specific</dt>
+          <dt>{t("Company-specific")}</dt>
           <dd>{fmtEffect(model.singleNameTotal)}</dd>
         </div>
         {model.residual !== 0 ? (
           <div>
-            <dt>Unreconciled</dt>
+            <dt>{t("Unreconciled")}</dt>
             <dd>{fmtEffect(model.residual)}</dd>
           </div>
         ) : null}
         <div className="tx-total">
-          <dt>Modeled total</dt>
+          <dt>{t("Modeled total")}</dt>
           <dd>{fmtEffect(model.total)}</dd>
         </div>
       </dl>
       <div className="tx-legend">
         <span className="tx-key">
-          <span className="tx-key-shock" aria-hidden="true" /> Scenario move
+          <span className="tx-key-shock" aria-hidden="true" /> {t("Scenario move")}
         </span>
         {model.analogCount ? (
           <span className="tx-key">
-            <span className="tx-key-analog" aria-hidden="true" /> One matched historical event
+            <span className="tx-key-analog" aria-hidden="true" /> {t("One matched historical event")}
           </span>
         ) : null}
         <span className="tx-key">
-          <span className="tx-key-range" aria-hidden="true" /> Typical range (p10–p90)
+          <span className="tx-key-range" aria-hidden="true" /> {t("Typical range (p10–p90)")}
         </span>
         <span className="tx-key-note">
-          Each move is scaled to its own history; effects share one scale.
+          {t("Each move is scaled to its own history; effects share one scale.")}
           <InfoTip label="About the scenario move">
-            {GLOSSARY.scenarioMove.plain} {GLOSSARY.scenarioMove.detail}
+            {moveGlossary.plain} {moveGlossary.detail}
           </InfoTip>
           <InfoTip label="About the effect on your P&L">
-            {GLOSSARY.pnlEffect.plain}{" "}
-            {degraded ? GLOSSARY.pnlEffect.naiveDetail : GLOSSARY.pnlEffect.detail}
+            {effectGlossary.plain} {degraded ? effectGlossary.naiveDetail : effectGlossary.detail}
           </InfoTip>
         </span>
       </div>

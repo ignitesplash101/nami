@@ -148,3 +148,9 @@ def test_market_cache_key_distinguishes_raw_from_adjusted():
     assert adj == market_cache_key(
         ["AAPL"], interval="1d", start="2024-01-01", end="2024-01-10", auto_adjust=True
     )
+
+
+def test_scenario_cache_key_language_behavior():
+    base = _base_kwargs()
+    assert scenario_cache_key(**base) == scenario_cache_key(**base, language="en")
+    assert scenario_cache_key(**base) != scenario_cache_key(**base, language="ja")

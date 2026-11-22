@@ -1,4 +1,5 @@
 export type AccessMode = "visitor" | "admin";
+export type SupportedLanguage = "en" | "ja";
 
 export interface Permissions {
   custom_portfolio: boolean;
@@ -223,6 +224,7 @@ export interface ScenarioResult {
   benchmark_ticker?: string | null;
   benchmark_pnl?: PortfolioPnL | null;
   active_return?: number | null;
+  language?: SupportedLanguage;
 }
 
 export interface ScenarioReproducibility {

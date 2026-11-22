@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+SupportedLanguage = Literal["en", "ja"]
+
 
 class AnalogSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -376,3 +378,7 @@ class ScenarioResult(BaseModel):
     benchmark_ticker: str | None = None
     benchmark_pnl: PortfolioPnL | None = None
     active_return: float | None = None
+
+    # Narrative / reasoning output language (bilingual EN/JA support).
+    # Defaults to "en" so all pre-v12 cached and Firestore records deserialize.
+    language: SupportedLanguage = "en"

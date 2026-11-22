@@ -1,3 +1,4 @@
+import { useLanguage } from "./i18n";
 import type { SsePipelineStage } from "./types";
 
 const STAGE_LABELS: Record<Exclude<SsePipelineStage, "done" | "error" | "cache_hit">, string> = {
@@ -41,11 +42,12 @@ export function RunProgress({
   cacheHit,
   onCancel
 }: RunProgressProps) {
+  const { t } = useLanguage();
   if (cacheHit) {
     return (
       <div className="run-progress cache-hit">
-        <span className="badge">Cache hit</span>
-        <p className="muted">Loaded a previously computed result for this scenario.</p>
+        <span className="badge">{t("Cache hit")}</span>
+        <p className="muted">{t("Loaded a previously computed result for this scenario.")}</p>
       </div>
     );
   }
@@ -59,7 +61,7 @@ export function RunProgress({
           return (
             <li key={stage} className={className} aria-current={isActive ? "step" : undefined}>
               <span className="dot" />
-              <span className="label">{STAGE_LABELS[stage]}</span>
+              <span className="label">{t(STAGE_LABELS[stage])}</span>
             </li>
           );
         })}
@@ -67,11 +69,12 @@ export function RunProgress({
       {onCancel ? (
         <div className="run-cancel-row">
           <button type="button" className="ghost-button" onClick={onCancel}>
-            Cancel run
+            {t("Cancel run")}
           </button>
           <span className="muted">
-            Cancelling stops this view; the server may still finish and warm the cache, so
-            retrying can be instant.
+            {t(
+              "Cancelling stops this view; the server may still finish and warm the cache, so retrying can be instant."
+            )}
           </span>
         </div>
       ) : null}

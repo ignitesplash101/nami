@@ -2,6 +2,7 @@ import type { RefObject } from "react";
 import { AsOfDatePicker } from "../AsOfDatePicker";
 import { ChoiceGroup } from "../ChoiceGroup";
 import type { ScenarioDraftMode } from "../holdings";
+import { useLanguage } from "../i18n";
 import type { AccessResponse, SampleScenario } from "../types";
 
 export function ScenarioPanel({
@@ -35,20 +36,25 @@ export function ScenarioPanel({
   asOfDate: string;
   setAsOfDate: (v: string) => void;
   latestClose: string;
-  // Forwarded so App can focus the composer after an "Edit & re-run" hydration.
   textareaRef?: RefObject<HTMLTextAreaElement>;
 }) {
+  const { lang, ja, t } = useLanguage();
   const isAdmin = access?.access_mode === "admin";
   const canEditText = Boolean(access);
   const chipScenarios = scenarios;
-  const seededFrom =
-    scenarioDraftMode === "custom" && selectedScenario ? selectedScenario.name : null;
+  const seededName =
+    selectedScenario && lang === "ja"
+      ? ja?.samples[selectedScenario.key]?.name ?? selectedScenario.name
+      : selectedScenario?.name;
+  const seededFrom = scenarioDraftMode === "custom" && seededName ? seededName : null;
   const runDisabled = isRunning || !scenarioText.trim();
   const customChoice = "__custom__";
   const scenarioChoice = scenarioDraftMode === "custom" ? customChoice : scenarioKey;
   return (
     <section className="scenario-card">
-      <h2>{isAdmin ? "Author or seed a stress narrative" : "Explore a stress narrative"}</h2>
+      <h2>
+        {isAdmin ? t("Author or seed a stress narrative") : t("Explore a stress narrative")}
+      </h2>
       {chipScenarios.length ? (
         <div className="scenario-chips-wrap">
           <ChoiceGroup
@@ -61,19 +67,25 @@ export function ScenarioPanel({
               else onSelectScenario(choice);
             }}
             options={[
-              ...chipScenarios.map((scenario) => ({
-                key: scenario.key,
-                label: scenario.name,
-                title: scenario.text
-              })),
-              { key: customChoice, label: "Custom" }
+              ...chipScenarios.map((scenario) => {
+                const localized = lang === "ja" ? ja?.samples[scenario.key] : undefined;
+                return {
+                  key: scenario.key,
+                  label: localized?.name ?? scenario.name,
+                  title: localized?.text ?? scenario.text
+                };
+              }),
+              { key: customChoice, label: t("Custom") }
             ]}
           />
         </div>
       ) : null}
       <div className="scenario-grid visitor-scenario-grid">
         <label className="scenario-text">
-          Scenario text {seededFrom ? <span className="field-note">Seeded from {seededFrom}</span> : null}
+          {t("Scenario text")}{" "}
+          {seededFrom ? (
+            <span className="field-note">{t("Seeded from {name}", { name: seededFrom })}</span>
+          ) : null}
           <textarea
             ref={textareaRef}
             className="scenario-text-input"
@@ -87,7 +99,7 @@ export function ScenarioPanel({
             }}
             enterKeyHint="go"
             disabled={!canEditText}
-            placeholder="Describe a market shock in plain English."
+            placeholder={t("Describe a market shock in plain English.")}
           />
         </label>
       </div>
@@ -101,7 +113,7 @@ export function ScenarioPanel({
           />
         ) : null}
         <button className="primary-button" onClick={onRun} disabled={runDisabled}>
-          {isRunning ? "Running pipeline..." : "Run hypothetical stress"}
+          {isRunning ? t("Running pipeline...") : t("Run hypothetical stress")}
         </button>
       </div>
     </section>

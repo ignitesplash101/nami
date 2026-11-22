@@ -29,6 +29,7 @@ import { Tabs } from "../Tabs";
 import type { TabItem } from "../Tabs";
 import { fullscreenChartHeight, useFullscreen, useViewportHeight } from "../useFullscreen";
 import { useMediaQuery } from "../useMediaQuery";
+import { useLanguage } from "../i18n";
 import { RiskDiagnostics } from "./AttributionControl";
 import { ExposureBreakdown } from "./ExposureBreakdown";
 import { HoldingImpactChart } from "./HoldingImpactChart";
@@ -37,6 +38,7 @@ import { SortableTh } from "./primitives";
 import { ScenarioReadout } from "./ScenarioReadout";
 import { TransmissionChart } from "./TransmissionChart";
 import { WaterfallChart } from "./WaterfallChart";
+import { WhatIfStrip } from "./WhatIfStrip";
 import type { FactorMetadataMap, ScenarioResult, ScenarioRunResponse } from "../types";
 
 /** Results sub-tabs: the answer band (readout, evidence, toolbar, NAV metric)
@@ -132,12 +134,14 @@ export function ResultsPanel({
   // Hooks live ABOVE the empty-state early return so the hook list is stable
   // across the null→result transition (the old in-App version relied on the
   // zero-hooks mount-dispatcher loophole; same rendered output, safer order).
+  const { lang, ja, t } = useLanguage();
   const isPhone = useMediaQuery("(max-width: 640px)");
   // Viewport-height bands: phone keeps a dense 320px horizontal canvas; short
   // laptops drop to 360; tall monitors get 480 instead of wasting space.
   const isShortViewport = useMediaQuery("(max-height: 720px)");
   const isTallViewport = useMediaQuery("(min-height: 900px)");
   const [reproCopied, setReproCopied] = useState(false);
+  const [briefCopied, setBriefCopied] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [internalTab, setInternalTab] = useState<ResultsTabKey>("drivers");
   const activeTab = resultsTab ?? internalTab;
@@ -265,10 +269,10 @@ export function ResultsPanel({
         <section
           ref={scrollRef}
           className="empty-results results-skeleton"
-          aria-label="Scenario results"
+          aria-label={t("Scenario results")}
           aria-busy="true"
         >
-          <span className="visually-hidden">Running scenario…</span>
+          <span className="visually-hidden">{t("Running pipeline...")}</span>
           <div className="skeleton-block" style={{ height: 96 }} />
           <div className="skeleton-block" style={{ height: 48 }} />
           <div className="skeleton-block" style={{ height: 320 }} />
@@ -277,17 +281,18 @@ export function ResultsPanel({
       );
     }
     return (
-      <section ref={scrollRef} className="empty-results onboarding-empty" aria-label="Scenario results">
+      <section ref={scrollRef} className="empty-results onboarding-empty" aria-label={t("Scenario results")}>
         <BarChart3 size={18} aria-hidden="true" />
         <div>
-          <h3>No scenario run yet</h3>
+          <h3>{t("No scenario run yet")}</h3>
           <p className="empty-invite">
-            Describe a market shock in plain English above — or tap an example — and run it. nami
-            models what it could do to this portfolio and shows the evidence behind every number.
+            {t(
+              "Describe a market shock in plain English above — or tap an example — and run it. nami models what it could do to this portfolio and shows the evidence behind every number."
+            )}
           </p>
           {onOpenBook ? (
             <button type="button" className="ghost-button empty-book-cta" onClick={onOpenBook}>
-              Or explore this book first — free factor profile &amp; event replay →
+              {t("Or explore this book first — free factor profile & event replay →")}
             </button>
           ) : null}
         </div>
@@ -346,6 +351,23 @@ export function ResultsPanel({
     }
   }
 
+  async function copyBrief() {
+    try {
+      const { buildExecutiveBrief } = await import("./copyBrief");
+      const markdown = buildExecutiveBrief({
+        envelope: committedEnvelope,
+        factorMeta,
+        nav,
+        lang
+      });
+      await navigator.clipboard.writeText(markdown);
+      setBriefCopied(true);
+      setTimeout(() => setBriefCopied(false), 1800);
+    } catch {
+      // Clipboard unavailable (insecure origin) — no-op.
+    }
+  }
+
   async function copyReproducibility() {
     const repro = reproducibility;
     if (!repro) return;
@@ -368,17 +390,19 @@ export function ResultsPanel({
   const resultsTabItems: TabItem<ResultsTabKey>[] = [
     {
       key: "drivers",
-      label: "Drivers",
+      label: t("Drivers"),
       content: (
         <>
           <div className="result-card waterfall-card fullscreen-surface" ref={waterfallCardRef}>
             <div className="card-heading">
               <div>
-                <h3>What drove the P&amp;L</h3>
+                <h3>{t("What drove the P&L")}</h3>
                 <p className="muted card-subtitle">
                   {driversView === "transmission"
-                    ? "Each driver's scenario move, checked against matched historical events, and its effect on this portfolio"
-                    : "Systematic contribution waterfall — explicit conditional Shapley"}
+                    ? t(
+                        "Each driver's scenario move, checked against matched historical events, and its effect on this portfolio"
+                      )
+                    : t("Systematic contribution waterfall — explicit conditional Shapley")}
                 </p>
               </div>
               <div className="card-heading-actions">
@@ -390,17 +414,17 @@ export function ResultsPanel({
                   options={[
                     {
                       key: "transmission",
-                      label: "Move → effect",
+                      label: t("Move → effect"),
                       title: "Each driver's scenario move beside its effect on this portfolio"
                     },
                     {
                       key: "waterfall",
-                      label: "Waterfall",
+                      label: t("Waterfall"),
                       title: "One bar per shocked factor, stacked into the total"
                     },
                     {
                       key: "group",
-                      label: "By group",
+                      label: t("By group"),
                       title:
                         "The same numbers rolled up into market / sector / style / macro"
                     }
@@ -446,13 +470,13 @@ export function ResultsPanel({
                 className="guide-link"
                 onClick={() => onOpenMethodology("factor-attribution")}
               >
-                How the attribution works →
+                {t("How the attribution works →")}
               </button>
             </div>
           </div>
           <CollapsibleCard
             className="table-card"
-            title="Factor shocks and attribution"
+            title={t("Factor shocks and attribution")}
             summary={summarizeFactorTable(result, factorMeta)}
             fullscreenable
             surface="factor shocks"
@@ -461,29 +485,33 @@ export function ResultsPanel({
             <table>
               <thead>
                 <tr>
-                  <th>Factor</th>
-                  <th className="num">Shock</th>
-                  <th className="num">P&L contrib</th>
-                  <th>Reasoning</th>
+                  <th>{t("Factor")}</th>
+                  <th className="num">{t("Shock")}</th>
+                  <th className="num">{t("P&L contrib")}</th>
+                  <th>{t("Reasoning")}</th>
                 </tr>
               </thead>
               <tbody>
-                {factorRows.map((row) => (
-                  <tr key={row.factor} className={row.isCorrelationCredit ? "diagnostic-row" : ""}>
-                    <td>
-                      <button
-                        className="factor-link"
-                        onClick={() => onOpenMethodology("factor-universe")}
-                        title={factorDescription(factorMeta, row.factor)}
-                      >
-                        {row.factorLabel}
-                      </button>
-                    </td>
-                    <td className="num">{formatPercent(row.shockApplied)}</td>
-                    <td className="num">{formatPercent(row.contribution)}</td>
-                    <td>{row.reasoning}</td>
-                  </tr>
-                ))}
+                {factorRows.map((row) => {
+                  const jaFactor = lang === "ja" ? ja?.factors[row.factor] : undefined;
+                  const label = jaFactor ? `${jaFactor.full} (${row.factor})` : row.factorLabel;
+                  return (
+                    <tr key={row.factor} className={row.isCorrelationCredit ? "diagnostic-row" : ""}>
+                      <td>
+                        <button
+                          className="factor-link"
+                          onClick={() => onOpenMethodology("factor-universe")}
+                          title={factorDescription(factorMeta, row.factor)}
+                        >
+                          {label}
+                        </button>
+                      </td>
+                      <td className="num">{formatPercent(row.shockApplied)}</td>
+                      <td className="num">{formatPercent(row.contribution)}</td>
+                      <td>{row.reasoning}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
             </TableScroll>
@@ -493,16 +521,16 @@ export function ResultsPanel({
     },
     {
       key: "positions",
-      label: "Positions",
+      label: t("Positions"),
       content: (
         <>
           {holding ? (
             <div className="result-card holding-card">
               <div className="card-heading">
                 <div>
-                  <h3>Which holdings take the hit</h3>
+                  <h3>{t("Which holdings take the hit")}</h3>
                   <p className="muted card-subtitle">
-                    Each holding&apos;s effect on the portfolio, largest first
+                    {t("Each holding's effect on the portfolio, largest first")}
                   </p>
                 </div>
               </div>
@@ -518,7 +546,7 @@ export function ResultsPanel({
           <ExposureBreakdown result={result} />
           <CollapsibleCard
             className="table-card"
-            title="Name-level contribution"
+            title={t("Name-level contribution")}
             summary={summarizeNameTable(result)}
             fullscreenable
             surface="name-level contribution"
@@ -527,11 +555,11 @@ export function ResultsPanel({
             <table>
               <thead>
                 <tr>
-                  <th>Ticker</th>
-                  <th className="num">Weight</th>
-                  <th className="num">Factor</th>
-                  <th className="num">Periphery</th>
-                  <th className="num">Total</th>
+                  <th>{t("Ticker")}</th>
+                  <th className="num">{t("Weight")}</th>
+                  <th className="num">{t("Factor")}</th>
+                  <th className="num">{t("Periphery")}</th>
+                  <th className="num">{t("Total")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -556,13 +584,13 @@ export function ResultsPanel({
           </CollapsibleCard>
           {hasNav ? (
             <CollapsibleCard
-              title="Position valuation — original → stressed"
+              title={t("Position valuation — original → stressed")}
               summary={
                 stressedNav != null
                   ? `NAV ${formatCurrency(nav ?? 0, currency)} → ${formatCurrency(
                       stressedNav,
                       currency
-                    )} stressed`
+                    )} ${t("stressed")}`
                   : undefined
               }
               fullscreenable
@@ -572,12 +600,12 @@ export function ResultsPanel({
                 <table className="valuation-table">
                   <thead>
                     <tr>
-                      {sortHeader("Ticker", "ticker", false)}
-                      {sortHeader("Weight", "weight")}
-                      {isMarked ? sortHeader("Shares", "shares") : null}
-                      {isMarked ? sortHeader("Mark", "mark") : null}
-                      {sortHeader("Value", "value")}
-                      {sortHeader("Stressed", "stressed")}
+                      {sortHeader(t("Ticker"), "ticker", false)}
+                      {sortHeader(t("Weight"), "weight")}
+                      {isMarked ? sortHeader(t("Shares"), "shares") : null}
+                      {isMarked ? sortHeader(t("Mark"), "mark") : null}
+                      {sortHeader(t("Value"), "value")}
+                      {sortHeader(t("Stressed"), "stressed")}
                       {sortHeader("Δ$", "delta")}
                       {sortHeader("Δ%", "deltaPct")}
                     </tr>
@@ -611,7 +639,9 @@ export function ResultsPanel({
                 </p>
               ) : (
                 <p className="muted">
-                  Notional dollar view — sample weights × the portfolio value (positions are not marked).
+                  {lang === "ja"
+                    ? "名目ドル表示 — サンプルウェイト × 運用額（時価評価ではありません）。"
+                    : "Notional dollar view — sample weights × the portfolio value (positions are not marked)."}
                 </p>
               )}
             </CollapsibleCard>
@@ -621,11 +651,11 @@ export function ResultsPanel({
     },
     {
       key: "story",
-      label: "Story",
+      label: t("Story"),
       content: (
         <CollapsibleCard
           className="narrative"
-          title="Narrative & analog evidence"
+          title={t("Narrative & analog evidence")}
           summary={
             result.narrative.length > 90 ? `${result.narrative.slice(0, 89)}…` : result.narrative
           }
@@ -634,7 +664,7 @@ export function ResultsPanel({
         >
           <div className="two-column narrative-columns">
             <div className="narrative-inner">
-              <h4>Grounded narrative</h4>
+              <h4>{t("Grounded narrative")}</h4>
               <p>{result.narrative}</p>
               <div className="citation-list">
                 {result.citations.map((citation) => (
@@ -645,14 +675,14 @@ export function ResultsPanel({
               </div>
             </div>
             <div className="analogs-inner">
-              <h4>Historical analogs</h4>
+              <h4>{t("Historical analogs")}</h4>
               <TableScroll>
                 <table>
                   <thead>
                     <tr>
-                      <th>Event</th>
-                      <th>Window</th>
-                      <th>Why relevant</th>
+                      <th>{t("Event")}</th>
+                      <th>{t("Window")}</th>
+                      <th>{t("Why relevant")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -678,7 +708,7 @@ export function ResultsPanel({
       ? [
           {
             key: "adjust" as const,
-            label: "Adjust",
+            label: t("Adjust"),
             content: (
               <AdjustmentPanel
                 envelope={envelope}
@@ -696,13 +726,13 @@ export function ResultsPanel({
       ? [
           {
             key: "advanced" as const,
-            label: "Advanced",
+            label: t("Advanced"),
             content: (
               <>
               <MethodologyDiagnostics result={result} factorMeta={factorMeta} />
               <CollapsibleCard
-                eyebrow="Experimental"
-                title="Which themes matter most"
+                eyebrow={lang === "ja" ? "実験的機能" : "Experimental"}
+                title={t("Which themes matter most")}
                 summary={
                   result.narrative_shapley
                     ? `${result.narrative_shapley.contributions.length} themes decomposed`
@@ -722,11 +752,11 @@ export function ResultsPanel({
                         ? decomposeProgress
                           ? `Testing themes… ${decomposeProgress.done}/${decomposeProgress.total}`
                           : "Testing themes…"
-                        : "Run theme sensitivity"}
+                        : t("Run theme sensitivity")}
                     </button>
                     {isDecomposing && onCancelDecompose ? (
                       <button className="ghost-button" onClick={onCancelDecompose}>
-                        Cancel
+                        {t("Cancel")}
                       </button>
                     ) : null}
                   </div>
@@ -738,10 +768,10 @@ export function ResultsPanel({
                       <thead>
                         <tr>
                           <th>#</th>
-                          <th>Sub-narrative</th>
-                          <th className="num">Shapley P&L</th>
+                          <th>{t("Sub-narrative")}</th>
+                          <th className="num">{t("Shapley P&L")}</th>
                           {hasNav ? <th className="num">$</th> : null}
-                          <th className="num">Relative</th>
+                          <th className="num">{t("Relative")}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -807,26 +837,35 @@ export function ResultsPanel({
         />
       </div>
       <div className="results-toolbar">
-        <div className="results-toolbar-actions" role="group" aria-label="Result actions">
+        <div className="results-toolbar-actions" role="group" aria-label={t("Result actions")}>
           {canSave ? (
             <button className="ghost-button" onClick={onSave}>
-              <Save size={14} /> Save scenario
+              <Save size={14} /> {t("Save scenario")}
             </button>
           ) : null}
           <button
             type="button"
             className="ghost-button"
+            onClick={() => void copyBrief()}
+            aria-label={briefCopied ? t("Brief copied") : t("Copy brief")}
+          >
+            {briefCopied ? <Check size={14} /> : <Copy size={14} />}{" "}
+            {briefCopied ? t("Brief copied") : t("Copy brief")}
+          </button>
+          <button
+            type="button"
+            className="ghost-button"
             onClick={() => void exportAllResults()}
             disabled={exportBusy}
-            aria-label="Export all results"
+            aria-label={lang === "ja" ? "結果をすべてエクスポート" : "Export all results"}
           >
-            <Download size={14} /> {exportBusy ? "Preparing export…" : "Export all"}
+            <Download size={14} /> {exportBusy ? t("Preparing export…") : t("Export all")}
           </button>
           {/* Same gate as the Adjust tab (showAdjust) so it can never target a
               missing tab; hidden once that tab is already active. */}
           {showAdjust && safeTab !== "adjust" ? (
             <button type="button" className="ghost-button" onClick={() => changeTab("adjust")}>
-              <SlidersHorizontal size={14} /> Adjust shocks
+              <SlidersHorizontal size={14} /> {t("Adjust shocks")}
             </button>
           ) : null}
           {onEditRerun ? (
@@ -836,18 +875,18 @@ export function ResultsPanel({
               onClick={() => onEditRerun(result)}
               title="Rebuild the composer from this result — text, portfolio, benchmark, and as-of"
             >
-              <PencilLine size={14} /> Edit &amp; re-run
+              <PencilLine size={14} /> {t("Edit & re-run")}
             </button>
           ) : null}
         </div>
         <div className="results-toolbar-display" role="group" aria-label="Value and display">
           {isMarked ? (
             <span className="muted nav-marked" title="Marked to the as-of close + FX">
-              NAV <code>{formatCurrency(result.portfolio_nav ?? 0, currency)}</code> · marked
+              NAV <code>{formatCurrency(result.portfolio_nav ?? 0, currency)}</code> · {t("marked")}
             </span>
           ) : (
             <label className="nav-knob">
-              <span>Portfolio value</span>
+              <span>{t("Portfolio value")}</span>
               <input
                 value={navInput}
                 onChange={(event) => {
@@ -865,7 +904,7 @@ export function ResultsPanel({
             <span
               className={`nav-stressed ${result.portfolio_pnl.total_pnl >= 0 ? "up" : "down"}`}
             >
-              → {formatCurrency(stressedNav, currency)} stressed
+              → {formatCurrency(stressedNav, currency)} {t("stressed")}
             </span>
           ) : null}
           {hasNav ? (
@@ -898,6 +937,12 @@ export function ResultsPanel({
         ) : null}
         </div>
       </div>
+      <WhatIfStrip
+        key={`${result.market_date}:${result.scenario_text}:${result.portfolio_pnl.total_pnl}`}
+        totalPnl={result.portfolio_pnl.total_pnl}
+        nav={nav}
+        currency={currency}
+      />
       <Tabs
         className="results-tabs"
         idBase="results"
@@ -915,10 +960,11 @@ export function ResultsPanel({
  * before the first run. Decorative only — no values, so it can never be read
  * as a forecast; hidden on phones, where the empty state stays one sentence. */
 function TransmissionPreview() {
+  const { lang, t } = useLanguage();
   const rows = [
-    { label: "Market", shock: 30, analogs: [18, 44, 62], range: [22, 58], effect: 78 },
-    { label: "Sector", shock: 38, analogs: [26, 52, 70], range: [30, 64], effect: 52 },
-    { label: "Macro", shock: 72, analogs: [20, 48, 66], range: [36, 62], effect: 26 }
+    { label: lang === "ja" ? "市場" : "Market", shock: 30, analogs: [18, 44, 62], range: [22, 58], effect: 78 },
+    { label: lang === "ja" ? "セクター" : "Sector", shock: 38, analogs: [26, 52, 70], range: [30, 64], effect: 52 },
+    { label: lang === "ja" ? "マクロ" : "Macro", shock: 72, analogs: [20, 48, 66], range: [36, 62], effect: 26 }
   ];
   return (
     <figure className="tx-preview" aria-hidden="true">
@@ -948,8 +994,9 @@ function TransmissionPreview() {
         ))}
       </div>
       <figcaption>
-        Every run shows how the shock travels: the move on each market driver, what that driver
-        did in matched historical events, and what it does to this portfolio.
+        {t(
+          "Every run shows how the shock travels: the move on each market driver, what that driver did in matched historical events, and what it does to this portfolio."
+        )}
       </figcaption>
     </figure>
   );

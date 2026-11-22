@@ -8,14 +8,13 @@ import {
   formatSignedCurrency
 } from "./charts";
 import { FullscreenButton } from "./FullscreenButton";
+import { useLanguage } from "./i18n";
 import type { AnalogEvent, ScenarioResult } from "./types";
 import { useFullscreen } from "./useFullscreen";
 
-/** One "Evidence & bounds" surface replacing the three stacked evidence strips
- *  (±1σ idio framing, analog replay range, severity ladder): every range on a
- *  shared axis, one merged honesty caption (each phrase verbatim), per-analog
- *  rows behind a disclosure. Old cached payloads render whichever layers they
- *  carry; with none, the block renders nothing ("not computed", never zero). */
+/** One "Evidence & bounds" surface: every uncertainty layer on a shared axis,
+ * one merged honesty caption (each English phrase verbatim, faithfully localized
+ * in Japanese), per-analog rows behind a disclosure. */
 export function EvidenceBlock({
   result,
   analogEvents,
@@ -29,12 +28,7 @@ export function EvidenceBlock({
   nav: number | null;
   currency: string;
 }) {
-  // Hooks called unconditionally, ABOVE the `!gauge` early return below — the
-  // gauge is data-dependent (absent on older/thin payloads) and a hook must
-  // never be gated by a value computed from props. Note the failure mode is
-  // SILENT: a pre-hook early return consumes zero hooks, which React's
-  // "Rendered fewer hooks" check cannot detect — it wipes the hook state and
-  // orphans effect cleanups instead of throwing (test-pinned).
+  const { lang, t } = useLanguage();
   const ref = useRef<HTMLElement>(null);
   const fs = useFullscreen(ref, { surface: "evidence and bounds" });
   const gauge = buildEvidenceGauge(result);
@@ -43,7 +37,6 @@ export function EvidenceBlock({
     showDollars && nav != null
       ? formatSignedCurrency(nav * value, currency)
       : formatPercent(value);
-  // Bands are magnitudes — never render them with a sign.
   const fmtAbs = (value: number) =>
     showDollars && nav != null
       ? formatCurrency(nav * Math.abs(value), currency)
@@ -56,6 +49,8 @@ export function EvidenceBlock({
   const replayRows = buildAnalogReplayRows(result, analogEvents);
   const ladder = result.severity_ladder;
   const band = result.pnl_uncertainty;
+  const rangeSep = lang === "ja" ? " 〜 " : " to ";
+  const medianWord = lang === "ja" ? "中央値" : "median";
 
   return (
     <section
@@ -64,14 +59,14 @@ export function EvidenceBlock({
       aria-label="Evidence and bounds"
     >
       <div className="evidence-head">
-        <p className="readout-eyebrow">Evidence &amp; bounds</p>
+        <p className="readout-eyebrow">{t("Evidence & bounds")}</p>
         <FullscreenButton controller={fs} surface="evidence and bounds" />
       </div>
 
       <ul className="evidence-rows">
         <li>
           <span className="evidence-row-label">
-            <span className="evidence-swatch base" aria-hidden="true" /> Scenario (base)
+            <span className="evidence-swatch base" aria-hidden="true" /> {t("Scenario (base)")}
           </span>
           <EvidenceTrack zeroPct={gauge.zero.pct} basePct={gauge.base.pct}>
             <span className="evidence-point" style={{ left: `${gauge.base.pct}%` }} />
@@ -83,7 +78,7 @@ export function EvidenceBlock({
         {band && gauge.idio ? (
           <li>
             <span className="evidence-row-label">
-              <span className="evidence-swatch idio" aria-hidden="true" /> ±1σ idio dispersion
+              <span className="evidence-swatch idio" aria-hidden="true" /> {t("±1σ idio dispersion")}
             </span>
             <EvidenceTrack zeroPct={gauge.zero.pct} basePct={gauge.base.pct}>
               <span
@@ -100,9 +95,10 @@ export function EvidenceBlock({
         {ladder && gauge.ladder ? (
           <li className="is-range">
             <span className="evidence-row-label">
-              <span className="evidence-swatch ladder" aria-hidden="true" /> Envelope bounds
+              <span className="evidence-swatch ladder" aria-hidden="true" /> {t("Envelope bounds")}
               <span className="evidence-row-note">
-                {ladder.n_banded} banded{ladder.n_held > 0 ? ` · ${ladder.n_held} held` : ""}
+                {t("{n} banded", { n: ladder.n_banded })}
+                {ladder.n_held > 0 ? ` · ${t("{n} held", { n: ladder.n_held })}` : ""}
               </span>
             </span>
             <EvidenceTrack zeroPct={gauge.zero.pct} basePct={gauge.base.pct}>
@@ -116,7 +112,7 @@ export function EvidenceBlock({
             </EvidenceTrack>
             <span className="evidence-row-value">
               <span className={tone(ladder.worst_pnl)}>{fmt(ladder.worst_pnl)}</span>
-              {" to "}
+              {rangeSep}
               <span className={tone(ladder.best_pnl)}>{fmt(ladder.best_pnl)}</span>
             </span>
           </li>
@@ -124,8 +120,8 @@ export function EvidenceBlock({
         {gauge.replay && replayRows ? (
           <li className="is-range">
             <span className="evidence-row-label">
-              <span className="evidence-swatch replay" aria-hidden="true" /> Analog replay
-              <span className="evidence-row-note">{replayRows.length} analogs</span>
+              <span className="evidence-swatch replay" aria-hidden="true" /> {t("Analog replay")}
+              <span className="evidence-row-note">{t("{n} analogs", { n: replayRows.length })}</span>
             </span>
             <EvidenceTrack zeroPct={gauge.zero.pct} basePct={gauge.base.pct}>
               <span
@@ -152,9 +148,9 @@ export function EvidenceBlock({
             <span className="evidence-row-value">
               <span className={tone(gauge.replay.min)}>{fmt(gauge.replay.min)}</span>
               {replayRows.length > 2 ? (
-                <> / median {fmt(gauge.replay.median)}</>
+                <> / {medianWord} {fmt(gauge.replay.median)}</>
               ) : null}
-              {" to "}
+              {rangeSep}
               <span className={tone(gauge.replay.max)}>{fmt(gauge.replay.max)}</span>
             </span>
           </li>
@@ -180,14 +176,14 @@ export function EvidenceBlock({
 
       {replayRows && replayRows.length ? (
         <details className="evidence-analogs">
-          <summary>Per-analog replay detail ({replayRows.length})</summary>
+          <summary>{t("Per-analog replay detail ({n})", { n: replayRows.length })}</summary>
           <ul className="replay-events">
             {replayRows.map((row) => (
               <li key={row.eventId}>
                 <span className="replay-event-name">{row.name}</span>
                 <span className={`replay-event-pnl ${tone(row.pnl)}`}>{fmt(row.pnl)}</span>
                 <span className="replay-coverage">
-                  {row.covered}/{row.total} factors
+                  {t("{covered}/{total} factors", { covered: row.covered, total: row.total })}
                 </span>
               </li>
             ))}
@@ -197,21 +193,23 @@ export function EvidenceBlock({
 
       <p className="replay-caption">
         {band
-          ? "The ±1σ idiosyncratic band is a dispersion floor — not a confidence interval. "
+          ? t("The ±1σ idiosyncratic band is a dispersion floor — not a confidence interval. ")
           : ""}
         {ladder
-          ? "Envelope bounds push each banded shock to its adverse (or favorable) analog-envelope edge — an evidence-base bound, not a joint scenario. "
+          ? t(
+              "Envelope bounds push each banded shock to its adverse (or favorable) analog-envelope edge — an evidence-base bound, not a joint scenario. "
+            )
           : ""}
         {gauge.replay
-          ? "Analog rows push each selected event's realized factor moves through this book's current betas — historical replay, not a forecast."
+          ? t(
+              "Analog rows push each selected event's realized factor moves through this book's current betas — historical replay, not a forecast."
+            )
           : ""}
       </p>
     </section>
   );
 }
 
-/** One shared-axis track: zero and the scenario base are drawn on every row so
- * the eye can run a straight line from the point estimate through each range. */
 function EvidenceTrack({
   zeroPct,
   basePct,

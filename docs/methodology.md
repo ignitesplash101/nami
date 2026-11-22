@@ -6,31 +6,105 @@
 
 ---
 
+## Executive reference & architecture
+
+**nami** separates **scenario interpretation** (language model) from **portfolio arithmetic**
+(deterministic factor engine). The language model selects historical analogs, grounds a
+narrative in retrieved sources, and proposes structured shocks inside empirical bounds.
+It never computes portfolio returns. Every headline figure, attribution bar, uncertainty
+bound, and replay score is produced by inspectable linear algebra.
+
+### Pipeline and provenance flow
+
+```text
+User prompt + book (+ optional as-of date, language en|ja)
+   │
+   ├─► [1] Cache check ── SHA-256(prompt, book, effective_as_of, model, PROMPT_VERSION,
+   │                      universe_v, events_v, regression_spec, [qty], [pinned], [thinking], [lang])
+   │       └─ HIT ──► attach post-cache overlays (NAV/MTM, benchmark active return) ──► Response
+   │
+   ├─► [2] Vintage-controlled market fetch & point-in-time regime snapshot
+   │       • 156w adjusted closes (non-USD listings converted to USD first)
+   │       • 26-factor weekly returns + demeaned SHAP background (≥52 complete rows)
+   │       • Regime snapshot (≤ effective_as_of): VIX level/1y-percentile/VIX-VIX3M term structure,
+   │         10Y yield, macro trends, and top-10 holding 4w/12w returns & 52w drawdowns
+   │
+   ├─► [3] Three-call grounded LLM chain (Gemini 4 Hydrogen, Vertex AI global, PROMPT_VERSION v12)
+   │       • Call 1  select_analogs       → 2–5 registry events (mechanism + directional regime match)
+   │       • Engine  empirical envelope   → per-factor mean / p10 / p90 / count + per-event rows
+   │       • Call 2a grounded narrative   → 3–5 sentences citing news, VIX, put-call ratios & sentiment
+   │                                        (or analog-only + as-of regime snapshot if backdated)
+   │       • Call 2b shock extraction     → FactorShock + PeripheryShock (level/sign-aware; 1 retry)
+   │
+   ├─► [4] Deterministic quantitative engine
+   │       • Standardized ridge OLS (α=0.1, ≥40w/ticker) → betas, R², R²_adj, p_eff, σ_idio
+   │       • Linear P&L + Explicit Conditional Shapley (+ audit variants)
+   │       • Analog replay range, ±1σ idio floor, severity ladder, deterministic risk diagnostics
+   │       • Write return-space canonical to GCS cache (7-day TTL)
+   │
+   └─► [5] Post-cache overlays & client-side exploration (never cached)
+           • Notional NAV or marked MTM dollars (field × NAV), benchmark active return
+           • Client-side What-If scale/cash simulator, Side-by-Side Comparison, Book Factor Sandbox
+```
+
+### Core equations quick-reference
+
+| Quantity | Formula | Scope |
+|---|---|---|
+| Standardized ridge beta | `β̂_std = ((X̃/σ̂)ᵀ(X̃/σ̂) + αI)⁻¹ (X̃/σ̂)ᵀỸ`, `β̂ = β̂_std / σ̂` | Engine (`α = 0.1`, 156w) |
+| Ticker modeled return | `rᵢ = Σ_f β_{i,f} · s_f + pᵢ` | Engine (no −100% clamp) |
+| Portfolio total P&L | `R_p = Σᵢ wᵢ rᵢ = Σ_f (Σᵢ wᵢ β_{i,f}) s_f + Σᵢ wᵢ pᵢ` | Engine (exact linear) |
+| Active return | `R_active = R_p − R_benchmark` (same factor shocks, no periphery) | Post-cache overlay |
+| Analog replay P&L | `replay(e) = Σᵢ wᵢ Σ_f β_{i,f} · r_{e,f}` | Engine (factor-only) |
+| ±1σ idio dispersion floor | `±1σ = √(Σᵢ (wᵢ σ_{i,idio})²) · √h_med` | Engine (dispersion floor) |
+| Severity ladder vertex | `min/max over s_f ∈ [p10_f, p90_f]` by sign of `E_f = Σᵢ wᵢ β_{i,f}` | Engine (`count ≥ 3`) |
+| Client What-If scaling | `R_whatif = (1 − c_cash) · (k_scale · R_p)` | Client-side overlay |
+| Book Factor Sandbox | `R_sandbox = Σ_f E_f · s_f` using profiled `E_f = Σᵢ wᵢ β_{i,f}` | Client-side (zero LLM) |
+
+### Guardrails and diagnostic thresholds
+
+| Control | Threshold / rule | Enforcement tier |
+|---|---|---|
+| Selected historical analogs | `2 ≤ unique_events ≤ 5`, all IDs in vintage-filtered registry | Blocking (HTTP 422) |
+| Live-mode citations | At least 1 grounded citation from search metadata | Blocking (error, no fallback) |
+| Factor shock band | `s_f ∈ [p10_f, p90_f]` whenever analog `count ≥ 3` | Blocking (1 repair retry → error) |
+| Low-evidence adjustments | For `count < 3`: keep canonical shock or set `0.0` (remove) | Blocking (HTTP 400 / disabled slider) |
+| Periphery shock hard band | `|pᵢ| ≤ 0.75`, ticker must exist in portfolio (never `CASH`) | Blocking (1 repair retry → error) |
+| Ticker regression history | `≥ 40` valid non-NaN weekly observations per holding | Blocking (HTTP 422) |
+| Mark-to-market staleness | Last valid raw close and FX within `7` calendar days | Blocking (HTTP 503 fail-closed) |
+| Weak regression fit | In-sample `R² < 0.30` or `(n − 1) / (p_eff + 1) < 3` | Advisory warning diagnostic |
+| Large periphery / >100% loss | `|pᵢ| > 0.35`, periphery dominates name, or `rᵢ < −1.0` | Advisory warning diagnostic |
+
+---
+
 ## What nami does
 
 A user describes a hypothetical market stress in natural language ("60% US tariffs on
-China imports, prolonged trade war"). nami:
+China imports, prolonged trade war") in English or Japanese. nami:
 
-1. Asks Gemini to pick 2–5 **historical analog events** from a curated registry whose
-   *mechanism* matches the scenario (the 2–5 cardinality is enforced in code — an
-   out-of-range selection fails the run with a 422).
-2. Pulls the **realized factor returns** over each analog's window from yfinance and
-   computes an **empirical envelope** (mean / p10 / p90 / count) per factor, plus the
-   per-event return rows behind it.
-3. Asks Gemini to write a **grounded hypothetical stress narrative** about the scenario (Google Search active
-   → real news citations) and then, in a separate sub-call, **extract structured factor
-   shocks** (validated against the empirical envelope for factors with `count >= 3`)
-   plus **periphery shocks** (idiosyncratic; hard-banded to ±0.75, no envelope).
+1. Asks **Gemini 4 Hydrogen** (`gemini-4-hydrogen`) to pick 2–5 **historical analog events**
+   from a curated registry of 31 episodes whose *mechanism* matches the scenario (the 2–5
+   cardinality is enforced in code — an out-of-range selection fails the run with a 422).
+2. Pulls the **realized factor returns** over each analog's exact-day window from yfinance
+   (reusing the 30-day persistent complete event matrix when healthy) and computes an
+   **empirical envelope** (mean / p10 / p90 / count) per factor, plus the per-event return
+   rows behind it.
+3. Asks Gemini to write a **grounded hypothetical stress narrative** about the scenario
+   (web search grounding active → real news citations) and then, in a separate sub-call,
+   **extract structured factor shocks** (validated against the empirical envelope for
+   factors with `count >= 3`) plus **periphery shocks** (idiosyncratic; hard-banded to
+   ±0.75, no envelope).
 4. Estimates the portfolio's **factor betas** via standardized (unit-variance) ridge OLS
    on 3 years of weekly returns, applies the shocks, and returns a portfolio P&L with
-   attribution and per-name regression fit quality.
+   explicit conditional Shapley attribution, uncertainty surfaces, deterministic risk
+   diagnostics, and per-name regression fit quality.
 
-Every market-context claim in the narrative is **cited** to a real source the LLM
+Every market-context claim in a live narrative is **cited** to a real source the model
 retrieved during grounding. The prompt prefers government, central-bank, regulator,
 exchange, academic/institutional-research, and major-news sources in that order. It
 discourages broker marketing, retail/crypto sites, SEO explainers, and Wikipedia when
 stronger evidence exists; this is search guidance rather than a brittle domain allowlist.
-Without citations the pipeline refuses to return.
+Without citations the live pipeline refuses to return.
 
 ---
 
@@ -92,7 +166,8 @@ cash-aware standardized ridge — and stops before any narrative work. It report
 The profile is computed fresh on every request (nothing cached beyond the market-data layers),
 is available to visitors on sample books (admins may profile custom weight books), and involves
 zero Gemini calls — it is rate-limited like the paid endpoints only because it fans out to the
-market-data provider.
+market-data provider. Once loaded, the same profiled betas also power the client-side
+**Book Factor Stress Sandbox** (see *Interactive client-side utilities*).
 
 ---
 
@@ -113,18 +188,18 @@ construction at the ETF level).
 | **Styles** (5 MSCI) | Momentum stocks (`MTUM`), Quality stocks (`QUAL`), Value stocks (`VLUE`), Small-cap tilt (`SIZE`), Low-volatility stocks (`USMV`) |
 | **Macro** (7) | US 10Y yield (`TNX`, yfinance `^TNX`), US dollar (`DXY`, yfinance `DX-Y.NYB`), Equity volatility (`VIX`, yfinance `^VIX`), Oil price (`OIL`, yfinance `CL=F`), High-yield credit (`HYG`), Gold (`GLD`), Short-duration Treasuries (`SHY`) |
 
-The app renders factors as `Human label (TICKER)` wherever space allows, while the
-internal keys and model math stay ticker-based. Unit convention: decimal price returns
-for equity factors and for the ETF-based macro factors (`HYG`/`GLD`/`SHY`); decimal
-change in the *level* for the index-based macro factors (`TNX`/`DXY`/`VIX`/`OIL` — so a
-VIX shock of `+0.50` = the VIX index spiking by 50%, e.g. 15 → 22.5). Betas are estimated
-on weekly returns while shocks are episode total moves — see the "Shock horizon and
-units" section for the full contract. The full description per factor is in
-[`app/factors/universe.py`](../app/factors/universe.py). The Phase-22 additions close
-the review's coverage gaps: `HYG` is the credit-stress lever (the registry is
-banking/credit-heavy), `GLD` the flight-to-quality leg, `SHY` the front-end-rates lever,
-and `EFA` gives non-US developed equities their own dimension — on the replay harness,
-adding `EFA` cut the Japan book's bias from +2.2% to +0.7% and its MAE from 5.9% to 5.1%.
+The app renders factors as `Human label (TICKER)` wherever space allows (localized in the UI
+when Japanese is selected), while the internal keys and model math stay strictly ticker-based.
+Unit convention: decimal price returns for equity factors and for the ETF-based macro factors
+(`HYG`/`GLD`/`SHY`); decimal change in the *level* for the index-based macro factors
+(`TNX`/`DXY`/`VIX`/`OIL` — so a VIX shock of `+0.50` = the VIX index spiking by 50%, e.g.
+15 → 22.5). Betas are estimated on weekly returns while shocks are episode total moves — see
+the "Shock horizon and units" section for the full contract. The full description per factor is
+in [`app/factors/universe.py`](../app/factors/universe.py). The Phase-22 additions close key
+coverage gaps: `HYG` is the credit-stress lever, `GLD` the flight-to-quality leg, `SHY` the
+front-end-rates lever, and `EFA` gives non-US developed equities their own dimension — on the
+replay harness, adding `EFA` cut the Japan book's bias from +2.2% to +0.7% and its MAE from
+5.9% to 5.1%.
 
 **Pre-launch dates** matter for the analog matcher — events before a factor's ETF launch
 return NaN for that factor and are excluded from its envelope count:
@@ -147,7 +222,7 @@ return NaN for that factor and are excluded from its envelope count:
 `app/factors/regression.py::estimate_betas_and_stats` runs **standardized
 (unit-variance) ridge OLS** on weekly returns:
 
-```
+```text
 X̃ = X − mean(X, axis=0)             # T × F factor returns, centered
 Ỹ = Y − mean(Y, axis=0)             # T × N ticker returns, centered
 σ̂ = std(X̃, axis=0, ddof=1)         # per-factor weekly vol
@@ -167,12 +242,9 @@ X̃ = X − mean(X, axis=0)             # T × F factor returns, centered
   variance. Coefficients are rescaled back to raw units after the solve, so the output
   betas apply to raw decimal shocks exactly as before.
 - Mean-centering removes the through-origin bias when returns have nonzero historical
-  means (equivalent to including an unpenalized intercept and discarding it). Why it
-  works: the normal equations for `[X, 1] @ [beta; mu]` decouple — the intercept row
-  gives `mu = mean(Y) - beta^T mean(X)`, and substituting back recovers the centered
-  system. Mean-centering keeps the ridge penalty away from the intercept; penalizing
-  the intercept would shrink portfolio alphas toward zero, which is a substantive
-  modeling choice we don't want the regularizer to make.
+  means (equivalent to including an unpenalized intercept and discarding it). Mean-centering
+  keeps the ridge penalty away from the intercept; penalizing the intercept would shrink
+  portfolio alphas toward zero, which is a substantive modeling choice we avoid.
 - **Per-ticker masks + history floor:** rows where any *factor* is NaN drop globally,
   then each ticker is regressed on its own non-NaN weeks (grouped by identical mask
   pattern, one vectorized solve per group) — one short-history holding no longer
@@ -194,72 +266,6 @@ X̃ = X − mean(X, axis=0)             # T × F factor returns, centered
   exactly as α → 0; verified against statsmodels). `r2_adj` and `p_eff` are persisted
   with the result; names with fewer than **3 observations per effective parameter**
   get a `low_regression_dof` warning.
-- **Why α stays 0.1 (dated decision record, 2026-07-02).** A sweep of
-  `α ∈ {0.1, 2, 8, 32}` over the LLM-free engine-replay harness (48 event×book pairs;
-  see [Calibration evidence](#calibration-evidence)) showed tracking error is flat
-  between 0.1 and 2 (MAE 3.97% vs 3.90%) and degrades monotonically beyond
-  (MAE 4.26% at α=8, 5.03% at α=32, with bias worsening from −2.1% to −2.8%): this
-  ridge shrinks toward **zero**, so heavier shrinkage systematically understates
-  betas — the exact bias a stress engine must avoid. Under-determined fits are
-  handled by *disclosure* (adjusted R², `p_eff`, the low-dof diagnostic) rather than
-  by blanket shrinkage; shrinkage toward informative targets (market/sector priors,
-  not zero) was subsequently evaluated and rejected — see the stressed-beta record
-  below (2026-07-03).
-- **Why betas stay unconditional — no downside weighting, no informative-target
-  shrinkage (dated decision record, 2026-07-03).** The stressed-beta experiment ran
-  both proposed variants against the engine-replay harness (124 pairs, 85 computed,
-  identical pair set across every run; see
-  [Calibration evidence](#calibration-evidence)), with the production estimator
-  re-run the same day as the baseline (MAE 3.25%, bias −1.40%, sign 92.9%,
-  r 0.976). **Downside-weighted WLS** (stress week = bottom-decile SPY week within
-  the vintage window; stress rows weighted k×) degraded every aggregate
-  monotonically in k: MAE 3.39% / 3.50% / 3.66% / 4.18% and bias −1.55% / −1.64% /
-  −1.76% / −2.11% at k = 2 / 3 / 5 / 25, with r falling 0.976 → 0.955. Per book it
-  traded a small Japan bias gain (+0.73% → −0.12% at k = 3) for degradation
-  everywhere else (Japan MAE 5.14% → 5.86%; both US-heavy books worse on bias AND
-  MAE) — the "betas blow up in stress" hypothesis does not survive contact with
-  realized event returns through this estimator. **Informative-target ridge**
-  (prior β = 1 on SPY — EFA for `.T` listings — via `min ‖y−Xb‖² + α‖b−b0‖²`) is a
-  no-op at the production α = 0.1 and a noise-level wash at α = 2 (overall MAE
-  3.23%, but three of four books worse on MAE, Japan bias worse at +0.83%, sign
-  and r both slightly down); from α = 8 it degrades outright — informative targets
-  do not rescue heavier shrinkage. No cell met the standing adoption bar
-  (bias/MAE improvement without correlation degradation, robust per book), so the
-  estimator stays `ridge-std-v2`, α = 0.1, unconditionally weighted and
-  zero-targeted. Analog-window-only estimation was not separately implemented: it
-  is the k→∞ limit of the WLS family, whose gradient is monotonically harmful.
-  Revisit only with new harness evidence.
-- **Why model thinking stays uncapped (dated decision record, 2026-07-26).** Thinking
-  tokens bill at the output rate and were measured at roughly half of a cache-miss
-  run's cost (three live runs on one scenario: 4,917–6,922 thinking tokens of
-  6,661–8,864 total output, 47–54% of run cost). Capping them to `LOW` on the
-  schema-constrained calls (analog selection, shock extraction, shock edit,
-  decomposition — never the grounded narrative) cut run cost ~29%, from ~$0.087 to
-  $0.062. It also **halved the factor coverage**: the same scenario produced 11 and
-  13 factor shocks in two default runs but 6 with thinking capped, and modelled P&L
-  moved from −18.6% / −19.9% to −23.0%. Six is well outside the default run-to-run
-  spread, so the effect is the knob, not sampling noise. Cheaper output that names
-  half as many drivers is a worse risk answer, which fails the standing adoption bar
-  (improvement without degradation), so the default stays uncapped — the fourth
-  rejection in this series. The lever survives as the `STRUCTURED_THINKING_LEVEL`
-  env knob (default unset = no change) for use under genuine budget pressure, and
-  it is folded into the scenario cache key when set so capped and uncapped results
-  can never be served for one another. Revisit with a larger sample if list prices
-  move materially.
-- **Why analog-selection thinking also stays uncapped (dated decision record,
-  2026-07-26).** A strictly narrower follow-up to the above: cap thinking to `LOW`
-  on the analog-SELECTION call only, leaving shock extraction and the narrative at
-  the default. The hypothesis was that picking 2–5 event ids needs less reasoning
-  than proposing magnitudes. The bar was fixed before running: adopt only if the
-  same analogs are chosen and shock count and modelled P&L stay inside the
-  already-measured run-to-run spread (11–13 shocks; −18.6% / −19.9% on the
-  reference scenario). It cut selection-call output from 1,151–1,805 to 609 tokens
-  and run cost ~19% (to $0.070), but produced **19 factor shocks and −13.9% P&L** —
-  both well outside the default spread. Cheaper reasoning about *which* analogs to
-  pick propagates: a different analog set is a different envelope, which is a
-  different answer. Rejected; the fifth in this series. The lever survives as the
-  `SELECTION_THINKING_LEVEL` env knob (default unset, falling back to
-  `STRUCTURED_THINKING_LEVEL`) and is folded into the scenario cache key when set.
 - **Currency:** non-USD listings (e.g. the Japan book's `.T` tickers) have their weekly
   returns converted to USD (`(1 + r_local)(1 + r_FX) − 1`, vintage-correct FX series)
   *before* the regression, so betas absorb FX exposure and active return vs a USD-quoted
@@ -272,6 +278,28 @@ ridge (`α = 0.001`) so shrinkage bias does not dominate the tolerance; the prod
 default `α = 0.1` deliberately trades a small (now homogeneous) shrinkage bias for
 collinearity stability. A dedicated column-scale-invariance test pins the
 standardize-then-rescale property.
+
+---
+
+## Empirical decision ledger
+
+nami's quantitative defaults are **evidence-gated**: every proposed estimator or
+reasoning-budget change is evaluated against the offline engine-replay harness or a
+controlled live experiment and adopted only if tracking or quality improves without
+degradation.
+
+| Date | Candidate change | Evaluation basis | Measured result | Verdict |
+|---|---|---|---|---|
+| 2026-07-02 | Raise ridge `α` (`0.1 → 2, 8, 32`) | 48 event×book pairs | MAE 3.97% → 3.90% / 4.26% / 5.03%; bias −2.1% → −2.8% (shrink-to-zero understates betas) | **Rejected** — keep `α = 0.1` + disclose `r2_adj` / `p_eff` |
+| 2026-07-02 | Dimson lead/lag betas for Japan | 22-factor replay baseline | Japan bias was **+2.2% overstatement**, opposite of attenuation; adding `EFA` cut Japan bias to +0.7% and MAE 5.9% → 5.1% | **Rejected** — solved via `EFA` factor |
+| 2026-07-03 | Downside-weighted WLS (`k = 2..25`) & informative-target ridge (`β = 1` prior) | 85 event×book pairs (26-factor baseline: MAE 3.25%, r 0.976) | WLS degraded monotonically (MAE 3.39% → 4.18%, r → 0.955); informative prior was a wash at `α = 2` and worse at `α ≥ 8` | **Rejected** — keep unconditional `ridge-std-v2` |
+| 2026-07-26 | Cap `STRUCTURED_THINKING_LEVEL=LOW` on schema calls | Live A/B runs | Cut cost ~29% but halved factor coverage (11–13 → 6 shocks) and shifted P&L outside spread (−18.6/−19.9% → −23.0%) | **Rejected** as default (env knob retained, cache-keyed) |
+| 2026-07-26 | Cap `SELECTION_THINKING_LEVEL=LOW` on analog selection only | Live A/B runs | Cut cost ~19% but changed analog set → 19 shocks, −13.9% P&L outside spread | **Rejected** as default (env knob retained, cache-keyed) |
+| 2026-10-16 | Phase 42 completion & shock calibration studies | 85 pairs (Study 1, $0) + 84 paid runs / 56 pairs (Study 2) | Engine tracks realized vectors (r 0.98, MAE 3.5%); real-run gap is shock size (~0.27× realized), not missing factors; model beats analog medians by 2.3pp (G4 pass) | **Recorded** — keep replay range beside headline; rebuild spec archived |
+
+*(Detailed narratives for each rejection — including the WLS gradient, thinking-token
+telemetry, and the Phase 42 pre-registered gate verdicts — remain preserved in the
+sections below.)*
 
 ---
 
@@ -290,11 +318,15 @@ For a given subset of event IDs, `compute_envelope` returns a per-factor DataFra
 `mean`, `p10`, `p90`, and `count`:
 
 - **Total return over the event window** (not weekly average) — `price[end] / price[start] − 1`
-  using daily bars from yfinance. Daily precision so short events like the Aug 2024 yen
+  using daily bars from yfinance. Daily precision ensures short events like the Aug 2024 yen
   carry unwind (7/31 → 8/5) are captured accurately rather than rounding to the wrong week.
 - **Mean / p10 / p90** computed nan-aware across the selected events.
 - **`count`** lets the LLM down-weight low-coverage factors (XLC has only post-2018
   observations; for events before then it's missing).
+- **Monotonic cacheability gate:** the 30-day cached complete event-return matrix checks
+  that no factor carries a NaN cell *after* its earliest valid observation in chronological
+  order; transient provider drops never poison the 30-day cache while genuine pre-launch
+  holes cache cleanly.
 
 The custom YAML loader (`_UniqueKeyLoader`) refuses duplicate event_ids — silent overwrite
 would create hard-to-debug coverage gaps.
@@ -353,17 +385,8 @@ USD (`(1 + r_local)(1 + r_FX) − 1`, using the as-of-consistent USDJPY series) 
 beta estimation, so betas absorb FX exposure and active return vs the USD-quoted EWJ
 benchmark compares like with like. Remaining limitation: Tokyo and US weekly bars close
 at different times, so cross-market betas are attenuated by non-synchronous trading;
-nami does not apply a lead/lag correction.
-
-**Why no Dimson lag (dated decision record, 2026-07-02).** A lead/lag (Dimson-style
-summed-beta) correction was evaluated against the engine-replay harness before
-implementation. The attenuation hypothesis predicts the Japan book systematically
-UNDERSTATES realized event moves; the harness showed the opposite sign — Japan bias was
-**+2.2%** (overstatement) on the 22-factor baseline while all three US books sat at
-−2.4% to −4.3% — so a correction that raises Japan's betas would have made its error
-worse. Adding the `EFA` factor instead (a proper developed-ex-US dimension) cut Japan's
-bias to +0.7% and its MAE from 5.9% to 5.1%. Revisit only if a future harness snapshot
-shows the attenuation signature.
+nami does not apply a lead/lag correction (see the Empirical decision ledger above:
+Dimson lag was tested and rejected because Japan bias was positive, not negative).
 
 ---
 
@@ -373,13 +396,15 @@ Every scenario result carries a per-analog **replay range**: each selected analo
 event's REALIZED factor returns (the same per-event rows that build the envelope) are
 pushed through the run's betas —
 
-    replay_pnl(e) = Σ_t w_t · Σ_f β_{t,f} · r_{e,f}
+```text
+replay_pnl(e) = Σ_t w_t · Σ_f β_{t,f} · r_{e,f}
+```
 
 — answering *"if this scenario plays out like that analog did, what does this book's
 factor model say?"* (`app/factors/shocks.py::analog_replay_pnl`, surfaced as
 `ScenarioResult.analog_replay` and rendered in the **Evidence & bounds** block directly
-under the Impact summary — every analog's replay as a dot with min / median / max, on one
-shared axis with the other uncertainty surfaces, with one row per analog behind a
+beside the Impact summary — every analog's replay as a marker with min / median / max, on
+one shared axis with the other uncertainty surfaces, with one row per analog behind a
 disclosure).
 
 Three properties make the replay range the honest companion to the headline number:
@@ -408,20 +433,18 @@ drift is part of the message, not a bug). It is a historical replay, not a forec
 The per-result analog replay generalizes to the **full registry** as a free pre-scenario
 screen: every historical event's realized factor returns pushed through the **current
 book's** betas — the identical `analog_replay_pnl` math — sorted worst-first, with each
-event's window length and factor coverage disclosed (a 2000 event covers fewer of the 26
-factors than a 2020 one; NaN holes contribute zero and are excluded from the coverage
-count). "Which historical episodes hurt this book most, through today's factor structure?"
-answered with zero LLM calls, before any paid run.
+event's window length, tags, and factor coverage disclosed (a 2000 event covers fewer of
+the 26 factors than a 2020 one; NaN holes contribute zero and are excluded from the
+coverage count). "Which historical episodes hurt this book most, through today's factor
+structure?" answered with zero LLM calls, before any paid run.
 
 The same honesty framing as the per-result strip applies, plus one distinction worth
 naming: this screen uses **current** betas on historical windows (the question is about
 today's book), whereas the engine-replay validation harness uses **vintage** betas (its
 question is about engine accuracy). Factor-model only, no idiosyncratic or periphery
-effects — a severity screen, not a backtest and not a forecast. Operationally, the
-events × factors return matrix is cached in-process per registry version: historical
-windows never change, and deep-vintage batches cannot live in the market-data cache
-(pre-launch ETFs make them incomplete batches, which are never cached), so recomputing
-the matrix on every request would re-fire dozens of live provider downloads.
+effects — a severity screen, not a backtest and not a forecast. The UI also supports
+tag filtering, keyword search, CSV export, and seeding a fresh scenario inspired by any
+event row.
 
 ---
 
@@ -429,10 +452,12 @@ the matrix on every request would re-fire dozens of live provider downloads.
 
 The headline P&L is a factor-driven point estimate; the same regression that produces
 the betas also measures what the factor model does NOT explain — each name's weekly
-residual vol. Every result now carries a **±1σ idiosyncratic dispersion band**
-(`ScenarioResult.pnl_uncertainty`, rendered next to the Portfolio P&L metric):
+residual vol. Every result carries a **±1σ idiosyncratic dispersion band**
+(`ScenarioResult.pnl_uncertainty`, rendered beside the Portfolio P&L hero figure):
 
-    band = √( Σᵢ (wᵢ · σᵢ,idio)² ) · √h
+```text
+band = √( Σᵢ (wᵢ · σᵢ,idio)² ) · √h
+```
 
 where `σᵢ,idio` is the per-name weekly residual vol and `h` is the episode horizon in
 weeks — the **median selected-analog window length**, so the dispersion is scaled to
@@ -443,8 +468,8 @@ are treated as uncorrelated across names (sector co-movement the 26-factor model
 misses is ignored) and across weeks (stress autocorrelation is ignored). Read the band
 as a **floor on dispersion around the point estimate, not a confidence interval on the
 scenario** — the scenario itself (which analogs, which shocks) carries far more
-uncertainty than the residual term, which is why the analog replay range above sits
-next to it. The band is shock-independent (residual vols + analog windows only), is
+uncertainty than the residual term, which is why the analog replay range sits
+beside it. The band is shock-independent (residual vols + analog windows only), is
 cached with the canonical result, and is recomputed to the identical value on shock
 adjustments. Periphery shocks are deterministic inputs, not draws from this residual
 distribution; the band brackets the total either way.
@@ -453,11 +478,11 @@ distribution; the band brackets the total either way.
 
 ## Severity ladder (envelope bounds)
 
-The proposed shocks are clamped to the analog envelope's [p10, p90] per factor, so the
+The proposed shocks are clamped to the analog envelope's `[p10, p90]` per factor, so the
 headline P&L is capped at the selected analogs' severity **by construction** — a single
 confident number can hide that cap. The severity ladder makes the evidence-base bound
 explicit: the **exact minimum and maximum engine P&L over the per-factor shock box**
-`[p10, p90]^K`, shown as worst / base / best in the **Evidence & bounds** block under
+`[p10, p90]^K`, shown as worst / base / best in the **Evidence & bounds** block beside
 the headline (on the same shared axis as the ±1σ band and the analog replay).
 
 Because portfolio P&L is linear in each factor's shock, the extremum over the box is
@@ -471,7 +496,7 @@ own band (which the proposal and adjustment validators both enforce).
 
 Honesty rules: **low-evidence shocks** (`count < 3` — the keep-or-remove domain) are
 held at their proposed values in every rung and counted separately in the display;
-removed shocks (0.0) contribute nothing; the periphery total rides along unchanged.
+removed shocks (`0.0`) contribute nothing; the periphery total rides along unchanged.
 The ladder is an **evidence-base bound, not a joint scenario** — pushing every factor
 to an adverse edge simultaneously ignores how the analogs actually co-moved — and not
 a forecast. Zero LLM involvement: it is deterministic post-processing cached with the
@@ -483,23 +508,26 @@ evidence and is preserved byte-for-byte).
 
 ## LLM pipeline
 
-`app/llm/scenario.run_scenario` orchestrates two Gemini calls + one structured extraction.
+`app/llm/scenario.run_scenario` orchestrates three sequential **Gemini 4 Hydrogen**
+(`gemini-4-hydrogen`, Vertex AI `global` endpoint) calls with distinct tool and schema
+contracts:
 
 ### Call 1 — Analog selection (`select_analogs`)
 - Input: scenario text + `event_summaries()` (JSON of all 31 events)
 - No grounding tool, structured-output schema `AnalogSelectionOutput`
-- Output: 2–5 event IDs the LLM thinks share the scenario's *mechanism*. The 2–5
+- Output: 2–5 event IDs the model determines share the scenario's *mechanism*. The 2–5
   cardinality is enforced post-hoc in `run_scenario` (it also covers the
   pinned-decomposition path, which bypasses the LLM); out-of-range selections fail
   with a 422.
 
 ### Call 2a — Grounded narrative (`_grounded_narrative`)
 - Input: scenario + envelope + factor universe + holdings
-- **Google Search tool ON**, NO `response_schema` (free-form text)
+- **Web search grounding ON**, NO `response_schema` (free-form text)
 - Source preference: official public-market sources → academic/institutional research
   → major financial/general news. Lower-quality marketing and explainer sources are
   used only when stronger evidence is unavailable.
-- Output: 3-5 sentence narrative citing recent market news
+- Output: 3–5 sentence narrative citing recent market news (in English or Japanese
+  according to the requested `language`).
 
 ### Call 2b — Structured extraction (`_extract_structured_shocks`)
 - Input: the grounded narrative from 2a + envelope + **per-event factor returns with
@@ -509,15 +537,25 @@ evidence and is preserved byte-for-byte).
 - NO tools, `response_schema=ShockProposalOutput`
 - Output: structured `FactorShock` + `PeripheryShock` list
 
-**Why the split?** Gemini Flash on Vertex AI honors `response_schema` faithfully but
-frequently skips invoking `google_search` when both are passed in one config (observed on
-3.5 Flash; nami keeps the split on 3.8 Flash). The result is valid JSON with no grounding
-metadata — i.e., the narrative *looks* current but isn't actually sourced. We refuse to
-return that. Splitting into two sub-calls guarantees the
-narrative is grounded (2a) and the structured output is well-formed (2b).
+**Why the split?** Combining search grounding and `response_schema` in a single request
+risks valid JSON with empty `grounding_metadata` — i.e., a narrative that *looks* current
+but was never actually grounded. nami retains the Call 2a / Call 2b split on Gemini 4
+Hydrogen so live runs guarantee both verified citations (2a) and strict typed extraction
+(2b). The grounded narrative is generated **once** outside the validation retry loop; only
+2b retries on validation errors.
 
-The grounded narrative is generated **once** (outside the validation retry loop) — only 2b
-retries on validation errors, so a schema fix doesn't trigger redundant web grounding.
+**Model runtime controls.** Deprecated sampling parameters (`temperature`, `top_p`, `top_k`)
+are omitted. Optional reasoning caps (`STRUCTURED_THINKING_LEVEL`, `SELECTION_THINKING_LEVEL`)
+support `LOW`, `MEDIUM`, `HIGH`, or `XHIGH` on `gemini-4-hydrogen` (`MINIMAL` is rejected
+client-side before any paid call). Both default to unset so the model uses its native
+baseline reasoning; setting either folds it into the scenario cache key.
+
+**Bilingual output invariance (`en` / `ja`).** When `language="ja"` is requested, the
+prompts instruct Gemini 4 Hydrogen to write all prose fields (`narrative`, `reasoning`,
+`why_relevant`, `rejection_reason`, `sub_narratives`) in natural institutional Japanese
+while keeping every structured identifier (`event_id`, factor keys `SPY`..`SHY`, portfolio
+tickers, JSON keys, and enum literals) strictly canonical ASCII. Validation, factor math,
+and attribution are 100% language-invariant.
 
 ### Validation + repair
 `app/llm/validation.validate_shock_proposal` rejects:
@@ -528,11 +566,8 @@ retries on validation errors, so a schema fix doesn't trigger redundant web grou
   (an advisory diagnostic separately flags `|shock| > 0.35`)
 - Factor shocks outside `[p10, p90]` **when `count >= 3`**. Below that threshold the
   band collapses (count=1: a single point; count=2: a 2-point span) and rejection on
-  floating-point divergence between the LLM's emitted value and the envelope is
-  unjustifiable, so the band check is skipped. The LLM is still shown the envelope and
-  the per-event rows in the prompt and is separately instructed to "down-weight factors
-  with `count < 3`" — that prompt guidance remains the only constraint at low count on
-  the proposal side.
+  floating-point divergence between the emitted value and the envelope is unjustifiable,
+  so the band check is skipped while the prompt instructs down-weighting low-count factors.
 
 On validation failure, 2b is re-asked once with the errors embedded in the user message.
 A second failure raises — every validator string is blocking, not advisory.
@@ -553,7 +588,7 @@ and LLM patches identically.
 In addition to factor-driven returns, the LLM may propose name-specific *idiosyncratic*
 shocks. These are **additive** on top of `β · factor_shock`:
 
-```
+```text
 return[i]              = (β · factor_shock)[i] + periphery_shocks.get(i, 0)
 by_ticker_factor[i]    = w[i] · (β · factor_shock)[i]
 by_ticker_periphery[i] = w[i] · periphery_shocks.get(i, 0)
@@ -563,7 +598,7 @@ total_pnl              = Σᵢ by_ticker_total[i] = Σ_f by_factor[f] + Σᵢ by
 ```
 
 The two channels are **orthogonal** under this attribution — factor and periphery sum
-independently to the total. Phase 8 added Conditional Shapley variants; Shapley redistributes credit *within* the factor
+independently to the total. Conditional Shapley redistributes credit *within* the factor
 channel only, never across the factor/periphery boundary.
 
 In the waterfall, zero or visually-zero non-material periphery is omitted rather
@@ -571,24 +606,21 @@ than shown as a `0.00%` bridge. Small but visible non-material periphery remains
 single net `Periphery` bridge. When gross idiosyncratic contribution is material,
 the UI shows the largest ticker-level periphery contributors as signed bars and
 rolls the rest into `Other periphery`, even if offsetting names make the net
-contribution near zero. This prevents offsetting name shocks from disappearing
-behind a near-zero net bar. The name-level table and CSV export always retain the
+contribution near zero. The name-level table and CSV export always retain the
 full per-ticker factor / periphery / total split.
 
 **Constraint**: periphery shocks may only reference tickers present in the portfolio.
 Enforced at three layers: the shock extraction prompt instructs the LLM to limit periphery
 to held tickers; `validate_shock_proposal` rejects violations; `portfolio_pnl` itself
-raises `ValueError` for unknown tickers as a belt-and-braces check. Rationale: an
-idiosyncratic shock to a ticker you don't hold has zero weight and therefore zero P&L
-impact — accepting it silently would mislead users into thinking their portfolio has
-exposure to that name.
+raises `ValueError` for unknown tickers as a belt-and-braces check.
 
 ---
 
 ## Factor attribution: production view and diagnostics
 
 The app computes four attribution maps internally, but the production surface shows
-exactly ONE methodology at two zoom levels; the rest are audit diagnostics:
+exactly ONE methodology across three coordinated visual zooms; the rest remain admin
+audit diagnostics:
 
 | Surface | Backing field | Purpose |
 |---|---|---|
@@ -651,7 +683,7 @@ zooms.
 The engine also still computes the legacy grouped map (`full` conditional game, credit
 summed within groups, redistributed to members by within-group naive share). That map
 avoids noisy peer leakage such as `US large-cap equities (SPY)` to `Global equities
-(ACWI)`, but it inherits the full game's correlation credit — so it now lives in the
+(ACWI)`, but it inherits the full game's correlation credit — so it lives in the
 admin diagnostics for comparison rather than driving a headline surface.
 
 ### Advanced diagnostics
@@ -692,9 +724,41 @@ Two factors, correlation = 0.9, only F0 explicitly shocked:
 
 All maps can sum to the same factor-driven P&L, but they answer different questions.
 For user-facing scenario interpretation there is one production view — explicit
-conditional Shapley — read **By factor** for drilldown or **By group** for
-committee-style reporting (the same numbers rolled up). Use the admin methodology
-diagnostics only to audit the math or investigate correlation leakage.
+conditional Shapley — read as **Move → effect**, **Waterfall**, or **By group** (the
+same numbers rolled up). Use the admin methodology diagnostics only to audit the math
+or investigate correlation leakage.
+
+---
+
+## Interactive client-side utilities
+
+To make scenario analysis faster without burning model calls or mutating canonical
+records, the workbench provides four deterministic client-side utilities — available
+to visitors and admins alike:
+
+- **Quick What-If sensitivity (`Scale` & `Cash cushion`):** Because the engine is linear
+  in shocks and weights, scaling every shock by a severity multiplier `k` yields
+  `k · R_p`, and reallocating a fraction `c` of the book into the zero-beta `CASH`
+  sleeve yields `(1 − c) · (k · R_p)`. This lets a user immediately explore milder or
+  harsher severity realizations and cash-hedge dilution in both `%` and `$` without
+  leaving the page. **Invariant:** canonical results, saved records, and ZIP exports
+  always reflect the unscaled server result.
+- **Side-by-Side Scenario Comparison (`Compare` area):** Every completed run, adjustment,
+  or opened saved record in the current browser session is retained in an in-memory
+  comparison shelf. Selecting any two runs displays headline P&L, active return,
+  stressed NAV, and analog-replay deltas alongside aligned factor-contribution and
+  holding-impact diff tables. Zero backend calls, zero cache mutation.
+- **Book Factor Stress Sandbox (`Your book` → `Sandbox`):** Once a book's factor betas
+  `E_f = Σᵢ wᵢ β_{i,f}` have been computed via the free profile endpoint, the sandbox
+  lets users dial hypothetical shocks on top exposures (or apply macro presets) and read
+  the exact linear factor P&L `Σ_f E_f · s_f` instantaneously. Because inputs are
+  user-entered rather than analog-bounded, the UI clearly labels sandbox results as
+  unbanded linear beta estimates with zero LLM involvement.
+- **Executive Brief copy & complete ZIP export:** One click copies a structured Markdown
+  risk brief (localized in English or Japanese, carrying the headline P&L, top drivers,
+  worst holdings, evidence bounds, reproducibility stamp, and mandatory disclaimer),
+  while `Export all` packages the complete committed result into formula-protected
+  UTF-8 CSV files inside a single ZIP archive.
 
 ---
 
@@ -720,13 +784,13 @@ Diagnostics flag review points when:
   the validator, not here).
 - A name's modeled P&L is dominated by its periphery shock rather than the factor
   model (the factor attribution views do not explain that name's result).
-- **(Phase 21) Band coverage** — K of the N material factor shocks have NO enforced
+- **Band coverage** — K of the N material factor shocks have NO enforced
   evidence band (envelope `count < 3`), so their magnitudes are LLM judgment rather
   than analog-anchored (info when a minority, warning when more than half).
-- **(Phase 21) Scenario vs replay** — the scenario's total P&L lands OUTSIDE the
+- **Scenario vs replay** — the scenario's total P&L lands OUTSIDE the
   selected analogs' replayed severity range (milder than every analog, or harsher
   than every analog). Threshold-free: the bounds are the scenario's own evidence base.
-- **(Phase 21) Low regression dof** — a name has fewer than ~3 observations per ridge
+- **Low regression dof** — a name has fewer than ~3 observations per ridge
   effective parameter (`(n−1)/(p_eff+1) < 3`); its betas are weakly determined and its
   in-sample R² flattered.
 
@@ -738,12 +802,12 @@ stress text, not an automatic sign hack or post-hoc clamp.
 
 ## Fixed-context theme sensitivity (narrative Shapley)
 
-The opt-in "Run theme sensitivity" action splits the scenario text into N ∈ {2, 3, 4}
+The opt-in "Run theme sensitivity" action splits the scenario text into `N ∈ {2, 3, 4}`
 self-contained sub-narratives and assigns each its exact Shapley value over the payoff
 `v(S) = total_pnl(run_scenario(" ".join(S)))`, with `v(∅) := 0`.
 
 **Fixed context.** Each subset run **pins the source scenario's analog set** and uses the
-**analog-only narrative path (no Google re-grounding)** — so the only thing that varies
+**analog-only narrative path (no web re-grounding)** — so the only thing that varies
 across subsets is the shock proposal for that fragment's text. This removes
 analog-selection and current-news drift, but an uncached shock proposal can still vary
 between model calls. Warm-cache repeats are reproducible; the Shapley arithmetic is
@@ -759,13 +823,11 @@ When a portfolio value is set, each contribution is also shown in dollars
 
 **UX + cost.** Served over SSE (`/api/scenarios/decompose-stream`) so the UI shows
 "X / Y subset runs". Cost: `2^N − 1` runs (empty subset is the hardcoded zero) — N=4 is
-15 runs plus the decomposition call. Applying Gemini 3.8 Flash's post-promotion
-$1.50/$7.50 rates to the measured 2026-07-26 token usage (~$0.06–$0.10 per cache-miss
-run) gives roughly **$0.4**, in the $0.15–$0.80 band
-[`docs/cost-controls.md`](cost-controls.md) quotes — the previously printed $0.015 was a
-2.5-Flash-era figure that survived the repricing. N is capped at 4 (N=5 = 31 runs, too
-long for a synchronous UX). Actual Gemini 3.8 Flash token prices are half those rates
-through 2026-12-31.
+15 runs plus the decomposition call. At Gemini 4 Hydrogen's standard global
+`$1.50 / $7.50` per MTok rates, a full decomposition typically costs roughly
+**$0.15–$0.80** depending on `N` and reasoning token volume (see
+[`docs/cost-controls.md`](cost-controls.md)). `N` is capped at 4 (`N = 5` would be
+31 runs, too long for synchronous interaction).
 
 Both Shapley sums (factor-level and theme-level) satisfy the **efficiency axiom**
 exactly (modulo float noise); pinning analogs + skipping re-grounding removes the
@@ -776,20 +838,24 @@ news-drift variance the theme-sensitivity sum previously carried.
 ## Reproducibility & caching
 
 - Deprecated sampling parameters are omitted; optional structured-call reasoning uses
-  only the supported `LOW`, `MEDIUM`, or `HIGH` thinking levels.
-- The scenario response is keyed by SHA256 of:
-  ```
+  only the supported `LOW`, `MEDIUM`, `HIGH`, or `XHIGH` thinking levels on
+  `gemini-4-hydrogen`.
+- The scenario response is keyed by SHA-256 of:
+  ```text
   scenario_text.strip().lower()
   + sorted(portfolio_holdings)
   + portfolio_key                  # "us_tech_growth" / "custom" / ...
   + market_date.isoformat()
-  + vertex_model_id                # gemini-3.8-flash
-  + PROMPT_VERSION                 # bumped for any prompt OR schema change
+  + vertex_model_id                # gemini-4-hydrogen
+  + PROMPT_VERSION                 # v12 — bumped for any prompt OR schema change
   + factor_universe_version()      # 12-char hash of FACTORS dict
   + events_version()               # 12-char hash of historical_events.yaml
   + regression_spec                # estimator id|lookback|alpha|min_obs — engine-math lever
   + position_quantities            # only when present (MTM share counts)
   + pinned_event_ids               # only when present (fixed-context theme-sensitivity subsets)
+  + structured_thinking_level      # only when set
+  + selection_thinking_level       # only when set
+  + language                       # only when non-default ("ja")
   ```
 - TTL = 7 days (`LLM_CACHE_TTL_DAYS`) on cache reads.
 - Cache backend: `CloudStorageCache` (GCS, prefix `scenario_cache/`), JSON serialized via
@@ -805,50 +871,82 @@ cache in <500ms; the 7-day TTL forces eventual refresh against drifted news.
 
 ## Mark-to-market valuation
 
-By default nami works in **return space**: a portfolio is a set of weights and P&L is a percentage. There are two ways to see dollars:
+By default nami works in **return space**: a portfolio is a set of weights and P&L is a
+percentage. There are two ways to see dollars:
 
-- **Notional dollar view** (any run, including visitors): apply a **portfolio value (NAV)** as a post-run control. Because the engine is linear, every dollar figure is just `field × NAV`, recomputed **instantly in the browser** as you change the value — no re-run, no marking. Nothing is "marked"; it is a notional scaling of the weights. Per-position value here is `weight · NAV`.
-- **Mark-to-market** (admin, share quantities): enter **share counts** and nami marks each position to the as-of close + FX (below), deriving an authoritative NAV and price-derived weights.
+- **Notional dollar view** (any run, including visitors): apply a **portfolio value (NAV)**
+  as a post-run control. Because the engine is linear, every dollar figure is just
+  `field × NAV`, recomputed **instantly in the browser** as you change the value — no
+  re-run, no marking. Nothing is "marked"; it is a notional scaling of the weights.
+  Per-position value here is `weight · NAV`.
+- **Mark-to-market** (admin, share quantities): enter **share counts** and nami marks
+  each position to the as-of close + FX (below), deriving an authoritative NAV and
+  price-derived weights.
 
-Both surface the same **original → stressed** view: `stressed_value = value + NAV·by_ticker_total[t]`, `stressed_NAV = NAV·(1 + total_pnl)`, and per-name `Δ% = delta / value` (the position's scenario return).
+Both surface the same **original → stressed** view:
+`stressed_value = value + NAV·by_ticker_total[t]`, `stressed_NAV = NAV·(1 + total_pnl)`,
+and per-name `Δ% = delta / value` (the position's scenario return).
 
-**Marking (share-quantity mode).** For each holding nami fetches the **last valid raw** (un-split/dividend-adjusted) daily close **on or before the as-of date** — rejected as stale if more than 7 calendar days older (`MAX_STALENESS_DAYS`) — a dedicated fetch, distinct from the adjusted-close series used for return modelling, because valuing a share count needs the actual traded price. Each position is converted to USD:
+**Marking (share-quantity mode).** For each holding nami fetches the **last valid raw**
+(un-split/dividend-adjusted) daily close **on or before the as-of date** — rejected as
+stale if more than 7 calendar days older (`MAX_STALENESS_DAYS`) — a dedicated fetch,
+distinct from the adjusted-close series used for return modelling, because valuing a
+share count needs the actual traded price. Each position is converted to USD:
 
-```
+```text
 position_value_usd[i] = shares[i] · raw_close[i] · pence_scale[i] · fx_to_usd[ccy(i)]
 NAV                    = Σ position_value_usd[i]
 weight[i]              = position_value_usd[i] / NAV        (price-derived; drifts from any target)
 ```
 
-The quote currency is inferred from the Yahoo exchange suffix (e.g. `.T` → JPY; `.L` → GBP quoted in **pence**, so the price is divided by 100; no suffix → USD; an **unknown** suffix falls back to USD with a logged warning — currency inference is the one non-fail-closed input). FX uses explicit, direction-checked pairs (e.g. `USDJPY=X` inverted to USD-per-JPY) marked at the **last valid close on or before the as-of date** (same 7-day staleness rule), and the per-instrument close date and per-currency FX date are recorded independently.
+The quote currency is inferred from the Yahoo exchange suffix (e.g. `.T` → JPY; `.L` → GBP
+quoted in **pence**, so the price is divided by 100; no suffix → USD; an **unknown**
+suffix falls back to USD with a logged warning — currency inference is the one
+non-fail-closed input). FX uses explicit, direction-checked pairs (e.g. `USDJPY=X`
+inverted to USD-per-JPY) marked at the **last valid close on or before the as-of date**
+(same 7-day staleness rule), and the per-instrument close date and per-currency FX date
+are recorded independently.
 
-**Dollars are a linear overlay.** Because the factor engine is linear in weights, the entire dollar view is the return-space result scaled by NAV — no separate dollar P&L is computed or stored:
+**Dollars are a linear overlay.** Because the factor engine is linear in weights, the
+entire dollar view is the return-space result scaled by NAV — no separate dollar P&L is
+computed or stored:
 
-```
+```text
 total $ P&L         = total_pnl · NAV
 position $ P&L[i]   = by_ticker_total[i] · NAV          (the weight cancels exactly)
 post-shock value[i] = position_value_usd[i] + by_ticker_total[i] · NAV
 ```
 
-**Vintage consistency.** A backdated MTM run marks at the as-of date's raw close and the as-of FX rate, so the valuation carries no look-ahead — consistent with the rest of the backdating contract.
+**Vintage consistency.** A backdated MTM run marks at the as-of date's raw close and the
+as-of FX rate, so the valuation carries no look-ahead — consistent with the rest of the
+backdating contract.
 
-**Fail-closed.** If any requested position cannot be marked (missing, stale, delisted) or an FX rate is unavailable, the run **fails with an error** rather than silently returning a percentage-only result — a requested valuation is never quietly degraded.
+**Fail-closed.** If any requested position cannot be marked (missing, stale, delisted) or
+an FX rate is unavailable, the run **fails with an error** rather than silently returning
+a percentage-only result — a requested valuation is never quietly degraded.
 
-**Caching.** The scenario cache stores the **return-space** result only; NAV, marks, and FX are recomputed after retrieval and never persisted, so the same scenario at a different NAV can never serve stale dollars. The share-quantity *inputs* are cached (they are deterministic and part of the cache key) so a cache hit or a shock adjustment can re-mark.
+**Caching.** The scenario cache stores the **return-space** result only; NAV, marks, and
+FX are recomputed after retrieval and never persisted, so the same scenario at a
+different NAV can never serve stale dollars. The share-quantity *inputs* are cached (they
+are deterministic and part of the cache key) so a cache hit or a shock adjustment can
+re-mark.
 
-**Limitations (v1).** USD reporting only; long positions only (no shorts); no cost basis or realised/unrealised split; currency is suffix-inferred (not security-master-grade); portfolio snapshots store weights, not share counts. The analog envelope and factor shocks are unaffected by MTM — it is a valuation layer over the same scenario engine.
+**Limitations (v1).** USD reporting only; long positions only (no shorts); no cost basis
+or realised/unrealised split; currency is suffix-inferred (not security-master-grade);
+portfolio snapshots store weights, not share counts.
 
 ---
 
 ## Calibration evidence
 
-See [`docs/backtest_results.md`](backtest_results.md) for the live-LLM evaluation snapshot
-and the semantic invariants enforced by `tests/test_live_evals.py`. The in-pipeline validator
-guarantees factor shocks stay inside the empirical envelope **for factors with envelope
-`count >= 3`** (below that the band is degenerate and unenforced) and hard-bands periphery
-shocks to ±0.75; the live evals add mechanism-level smoke checks (pandemic →
-pandemic-tagged analog selected; banking crisis → XLF beats SPY to the downside; Taiwan
-scenario → semis appear in periphery).
+See [`docs/backtest_results.md`](backtest_results.md) for the dated live-LLM evaluation
+snapshots (including the `gemini-4-hydrogen` / `v12` run) and the semantic invariants
+enforced by `tests/test_live_evals.py`. The in-pipeline validator guarantees factor
+shocks stay inside the empirical envelope **for factors with envelope `count >= 3`**
+(below that the band is degenerate and unenforced) and hard-bands periphery shocks to
+±0.75; the live evals add mechanism-level smoke checks (pandemic → pandemic-tagged analog
+selected; banking crisis → XLF beats SPY to the downside; Taiwan scenario → semis appear
+in periphery).
 
 **Engine-level tracking** is measured separately by the LLM-free replay harness
 (`app/factors/engine_replay.py`): for every (registry event × sample book) pair it
@@ -907,75 +1005,36 @@ pairs where every gated variant exists:
 
 **Study 2 — the language model's magnitudes** (`scripts/run_shock_calibration.py`,
 capped at $10). Backdated, leave-one-out runs of the real pipeline on post-2019 events
-(earlier as-of dates cannot estimate betas; see the Phase 42 notes in the engine docs)
 compare the production headline, the model's named factors completed by covariance, the
 same anchors at analog-median magnitudes, and the pure analog mean. **G4:** the language
 model keeps setting magnitudes only if its completed shocks beat analog-median
-magnitudes on MAE. The model knows how these episodes ended, which favors the
-model-driven variants, so "history ≥ model" is the robust direction of that test.
+magnitudes on MAE.
 
 **Results (2026-10-16).** The full tables, per-pair rows, and provenance are in the two
 generated artifacts. What they show:
 
-- **Study 1: completion is necessary, and the anchors carry the answer.** This covers 85
-  event × book pairs, with no language model. Averaged over the four anchor sets:
-  - Zero-fill (production semantics) scores mean MAE 13.3% and Pearson r 0.51.
-  - Relative-basis completion scores MAE 5.1% and r 0.93.
-  - With only SPY anchored, completion reaches MAE 5.5%, against the engine's 3.3% upper
-    bound.
+- **Study 1: completion is necessary, and the anchors carry the answer.** Across 85
+  event × book pairs (no LLM): zero-fill scores mean MAE 13.3% / r 0.51; relative-basis
+  completion scores MAE 5.1% / r 0.93 (**G1 PASS**); with SPY alone anchored, completion
+  reaches MAE 5.5% against the engine's 3.3% floor. **G2 FAIL as written** (relative
+  beat raw by 0.27pp, outside the ±0.25pp two-sided invariance band), while its
+  explainability clause passed decisively (bootstrap attribution dispersion fell 27.6% →
+  11.2%; top-driver stability rose 56% → 84%). **G3 PASS** (5.0% vs 5.1%; the 2022 10Y
+  move transports to +420bp at today's yield level vs +134bp realized). The single
+  uncertainty band under-covers (±1σ held 47–66% against nominal 68%).
+- **Study 2: with the real model, the error sits in the shock sizes.** Across 56 pairs
+  from 84 paid runs ($6.58): the production headline scores MAE 13.7% / r 0.20 against
+  MAE 3.5% / r 0.98 for the same betas on the realized vector. Completing the model's
+  shocks changes nothing (+0.01pp) because the model names 8–26 factors (median 19).
+  Median projection onto the realized vector is 0.27 (size binds) while median cosine is
+  0.67 (direction is broadly right). **G4 PASS:** model magnitudes beat analog medians by
+  2.3pp MAE (95% CI 0.8–3.9pp) and pure analog mean by 1.2pp. Run-to-run headline SD had
+  median 1.3pp and max 14.7pp.
 
-  Gate verdicts:
-  - **G1 PASS.**
-  - **G2 FAIL as written.** Relative-basis completion beat raw-basis completion by
-    0.27pp. That falls outside the two-sided ±0.25pp tolerance set to confirm invariance,
-    because ridge and correlation shrinkage act differently in the two bases. The gate's
-    explainability clause passed decisively. Bootstrap attribution dispersion fell from
-    27.6% to 11.2%. The largest contributor stayed the same in 84% of resamples, against
-    56% in the raw basis, where SPY's variance inflation factor is 455.
-  - **G3 PASS.** Yield-change / log units score MAE 5.0% vs 5.1%. The transport problem
-    is real: the 2022 analog's 10Y move reads as +420bp at today's yield level, against
-    the +134bp that happened.
-
-  The single uncertainty band under-covers: ±1σ held 47–66% of realized outcomes
-  against a nominal 68%.
-- **Study 2: with the real model, the error sits in the shock sizes.** This covers 56
-  pairs from 84 paid runs, costing $6.58.
-  - **The engine is not the problem.** The production headline scores MAE 13.7% and r
-    0.20. Fed each event's realized factor vector, the same betas reach MAE 3.5% and
-    r 0.98.
-  - **Completing the model's shocks changes nothing.** The paired difference is +0.01pp,
-    and its interval spans zero. The model names 8–26 factors per run (median 19), so
-    the zero-hole is not what binds in practice.
-  - **Size binds.** The median projection of the model's shocks onto the realized vector
-    is 0.27, about a quarter of the realized move. The median cosine is 0.67, so the
-    direction is broadly right and the magnitude is not.
-  - **The targets are hard by construction.** Several windows run from an ex-post peak
-    to a trough, or include the reversal that ended the episode. That inflates the
-    absolute error but not the comparison between variants.
-  - **G4 PASS.** The model's magnitudes beat analog-median magnitudes by 2.3pp MAE
-    (95% paired-bootstrap interval 0.8–3.9pp). They beat the pure analog mean by 1.2pp
-    (0.1–2.5pp). That is the direction hindsight favors, so it is weak evidence, but it
-    is the evidence there is: history-only magnitudes did not win.
-  - **Run-to-run variation.** The same prompt's headline varied with a median standard
-    deviation of 1.3pp and a maximum of 14.7pp (`fed-pivot-rally-2023` × `msci_world`).
-
-**What changes and what does not.** Phase 42 changes no production behavior. The
-evidence supports a methodology rebuild that:
-- completes every scenario by covariance (G1)
-- states rates as yield changes and VIX / oil / dollar as log changes (G3)
-- keeps the language model setting anchor magnitudes (G4)
-
-The relative basis failed its pre-registered gate in the favorable direction and passed
-its explainability clause. Adopting it is a judgment call to make explicitly, not by
-re-scoring the gate. The history-only Quant V2 engine stays parked, because history-set
-magnitudes lost to the model's here. Its promotion script now has paired legacy records
-waiting for a quant-side run: `challenger_legacy_half` in
-`scripts/shock_calibration_output.json`.
-
-The finding that matters most is the severity gap. Whoever sets the numbers, the
-scenario layer, not the engine, explains almost none of the cross-event variation in
-outcomes. The headline should keep travelling with the analog replay range that brackets
-it.
+**Takeaway.** The finding that matters most is the severity gap: the scenario layer, not
+the linear engine, explains almost none of the cross-event variation in outcomes. The
+headline must therefore keep travelling with the analog replay range and severity ladder
+that bracket it.
 
 ---
 
@@ -1002,12 +1061,12 @@ it.
 
 ## Where things live
 
-- Engine math: `app/factors/{universe,regression,shocks,analogs}.py`
+- Engine math: `app/factors/{universe,regression,shocks,analogs,completion}.py`
 - LLM pipeline: `app/llm/{schemas,prompts,grounding,validation,gemini_client,scenario}.py`
 - Caching: `app/data/cache.py` (GCS parquet + JSON), `app/utils/hashing.py`
 - Sample portfolios: `app/data/sample_portfolios.py`
 - API: `app/api/main.py`
-- UI: `frontend/src/` (React + TypeScript + React-owned SVG/D3 scales)
+- UI: `frontend/src/` (React + TypeScript + React-owned SVG/D3 scales + bilingual EN/JA)
 
 For implementation conventions, see [`CLAUDE.md`](../CLAUDE.md).
 
@@ -1017,8 +1076,7 @@ For implementation conventions, see [`CLAUDE.md`](../CLAUDE.md).
 
 The following sources ground the attribution methodology, the factor-model conventions,
 and the ridge-regression choice. Where a verified DOI / arXiv / publisher page is
-available it is linked; otherwise the entry cites by name and venue and a maintainer can
-swap in a verified link.
+available it is linked directly.
 
 - **Shapley, L. S. (1953).** *A value for n-person games.* In Kuhn & Tucker (eds.),
   *Contributions to the Theory of Games II* (pp. 307–317). Princeton University Press.

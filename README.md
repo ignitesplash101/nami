@@ -1,9 +1,9 @@
 # nami
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/ignitesplash101/nami/actions/workflows/ci.yml/badge.svg)](https://github.com/ignitesplash101/nami/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.12-blue.svg)](pyproject.toml)
-[![Vertex AI](https://img.shields.io/badge/Vertex_AI-Gemini_3.8_Flash-4285F4.svg)](docs/llm-system-design.md)
+[![Vertex AI](https://img.shields.io/badge/Vertex_AI-Gemini_4_Hydrogen-4285F4.svg)](docs/llm-system-design.md)
 
 **波** — an evidence-aware scenario explorer for equity portfolios.
 
@@ -21,7 +21,7 @@ The name *nami* (波) is Japanese for "wave" — markets move in waves, factor s
 
 ### Start here
 
-- **[Methodology](docs/methodology.md)** — factor universe, estimation, attribution, backdating, and references
+- **[Methodology](docs/methodology.md)** ([日本語版](docs/methodology.ja.md)) — architecture, equations, factor universe, estimation, attribution, backdating, empirical decision ledger, and references
 - **[System design](docs/llm-system-design.md)** — grounded interpretation, structured extraction, versioning, and semantic evals
 - **[Validation](docs/engine-replay-validation.md)** — modeled-versus-realized tracking across the event and sample-book matrix
 - **[Backdated case studies](docs/backdated-case-studies.md)** — known regimes replayed with explicit no-look-ahead controls
@@ -64,8 +64,9 @@ Every saved result carries full reproducibility metadata (model id, prompt versi
   to the requested date and clearly disclose the remaining model-vintage limitation.
 - **Reproducible records.** Saved analyses carry their holdings, analogs, versions,
   effective dates, and engine settings so they can be reconstructed later.
-- **Product, not notebook.** Responsive interaction, accessible controls, streaming
-  progress, exports, operational guardrails, and automated release checks are built in.
+- **Bilingual EN / 日本語 workbench.** Switch between English and Japanese in the topbar or command palette: UI chrome, curated sample scenarios, factor labels, the in-app methodology drawer (`/api/docs/methodology?lang=ja`), executive Markdown briefs, and live Gemini narratives/reasoning all adapt seamlessly, with separate cache keys per language.
+- **Zero-LLM decision utilities.** Compare any two session runs side by side (`Compare` studio), scale scenario severity or add a zero-beta `CASH` cushion interactively (`Quick What-If`), stress-test profiled portfolio betas directly (`Stress sandbox`), filter and seed scenarios from the 31-event historical replay screen, or copy a structured Markdown executive brief in one click.
+- **Product, not notebook.** Responsive interaction ("Sumi & Mineral" dual-theme architectural studio), accessible controls, streaming progress, exports, operational guardrails, and automated release checks are built in.
 
 See the **[complete feature tour](docs/feature-tour.md)** for the portfolio analytics,
 validation surfaces, analyst workflows, and production controls behind the demo.
@@ -74,14 +75,14 @@ validation surfaces, analyst workflows, and production controls behind the demo.
 
 - **Python 3.12** + **FastAPI** backend
 - **React + TypeScript + Vite + React-owned SVG/D3 scales** frontend (`frontend/`)
-- **Vertex AI / Gemini 3.8 Flash** for the LLM calls (3 sub-calls per scenario)
+- **Vertex AI / Gemini 4 Hydrogen (`gemini-4-hydrogen`)** for the LLM calls (3 sub-calls per scenario, grounded with point-in-time VIX/term-structure/drawdown regime snapshots plus live news & put-call/sentiment search)
 - **yfinance** for historical price data, cached in **Google Cloud Storage** (parquet) with 24-hour TTL
 - **GCS** also holds the scenario response cache (JSON, 7-day TTL — the de-dup layer)
 - **Firestore** (added Phase 11) for saved scenarios, named portfolios, dated snapshots, plus daily usage/budget counters, the auth-throttle, and the audit log
 - **slowapi** for per-IP rate limiting; optional **Sentry** for error tracking (no-op unless `SENTRY_DSN` is set)
 - **Cloud Run** for the deployed app, with **Secret Manager** for the admin passcode and **Cloud Build** (`nami-main-push` trigger) for CI/CD
 
-Region split: Cloud Run + GCS + Firestore + Artifact Registry in `asia-northeast1`; Vertex AI (Gemini 3.8 Flash) in `global` (verified for this project on 2026-09-03; do not move it to a regional endpoint without a live preflight).
+Region split: Cloud Run + GCS + Firestore + Artifact Registry in `asia-northeast1`; Vertex AI (`gemini-4-hydrogen`) in `global` (verified for this project on 2026-11-23; do not move it to a regional endpoint without a live preflight).
 
 ## Visitor vs admin
 
@@ -202,8 +203,8 @@ Then push to main and the trigger handles the rest.
 - **The scenario layer is measured, not assumed.** Fed each event's realized factor moves, the engine tracks realized book returns with r 0.98. Fed the language model's backdated, leave-one-out shocks, the same engine reaches r 0.20, because the shocks come out at about a quarter of the realized size. Two pre-registered studies ([completion](docs/completion-study.md), [shock calibration](docs/shock-calibration.md)) establish three things. Completing a scenario's unnamed factors by covariance is necessary whenever it names only a few. The model's magnitudes still beat history-only magnitudes. And the remaining gap is shock size. Production is unchanged until the methodology rebuild those results support.
 - **Attribution has product tiers.** The headline and every Drivers view (**Move → effect**, **Waterfall**, **By group**) read the explicit scenario-shock map when available. Periphery is a separate idiosyncratic overlay: single-name rows sit beside the factors in Move → effect, and material gross periphery is surfaced by ticker in the waterfall. `Naive algebra` and `Full conditional diagnostic` are advanced diagnostics only. Full conditional is data-dependent correlation credit under the historical conditional distribution, not causal attribution.
 - **Backdating is data-vintage-controlled, not model-vintage-controlled.** Events, factor history, and prices are strictly filtered to `≤ as_of`. The LLM's parametric knowledge is NOT — it still "knows" about COVID even when as_of is 2018. The UI banner makes this honest.
-- **Sampling parameters are omitted.** Gemini 3.8 Flash ignores deprecated temperature/top-p/top-k controls, so nami relies on schema constraints and supported thinking levels; identical requests are served byte-for-byte from the scenario cache after the first run.
-- **Two cache-invalidation levers.** `PROMPT_VERSION` (currently v11) bumps with any change to prompt semantics OR `ScenarioResult` shape; the `regression_spec` cache-key component (estimator id + lookback + alpha + min_obs) self-invalidates on any engine-math or regression-config change. Post-cache overlays (mark-to-market, benchmark/active return) and display-only fields bump neither — they're attached after retrieval and never persisted.
+- **Sampling parameters are omitted.** Gemini 4 Hydrogen relies on schema constraints and supported thinking levels (`LOW | MEDIUM | HIGH | XHIGH`); identical requests are served byte-for-byte from the scenario cache after the first run.
+- **Two cache-invalidation levers.** `PROMPT_VERSION` (currently v12) bumps with any change to prompt semantics OR `ScenarioResult` shape; the `regression_spec` cache-key component (estimator id + lookback + alpha + min_obs) self-invalidates on any engine-math or regression-config change. Post-cache overlays (mark-to-market, benchmark/active return) and display-only fields bump neither — they're attached after retrieval and never persisted. Non-English requests (`language="ja"`) fold `language` into the scenario cache key while keeping English cache keys unchanged.
 - **Shocks are episode total returns; betas are weekly.** The extraction prompt defines a shock as the cumulative move over the full stress episode (the selected analogs set the implied horizon) and the linear engine applies weekly betas to it under an explicit horizon-invariance assumption — documented honestly in `docs/methodology.md` ("Shock horizon and units"), including the no-clamp-below-−100% policy with its warning diagnostic.
 - **Sample portfolios are cap-weighted from a frozen, dated snapshot.** `app/data/sample_portfolio_weights.json` holds committed cap-weights + sector/country tags, regenerated offline by `scripts/refresh_sample_weights.py`. The runtime never scrapes, so weights can't drift and poison the cache.
 - **Benchmark & active return are a non-cached overlay.** Each book carries a benchmark ticker (sample books built-in; custom books optional); the benchmark computes total P&L and naive attribution only, then attaches `active_return = portfolio − benchmark` post-cache. Benchmark conditional-attribution maps are intentionally `null`.
@@ -214,7 +215,7 @@ Then push to main and the trigger handles the rest.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Copyright (c) 2026 ignitesplash101.
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 Ryan Seet.
 
 ## Maintainer
 

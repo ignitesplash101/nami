@@ -14,10 +14,13 @@ import pandas as pd
 from app.factors.universe import factor_metadata
 from app.llm.prompts import (
     ANALOG_GROUNDED_NARRATIVE_PROMPT,
+    ANALOG_SELECTION_PROMPT,
     GROUNDED_NARRATIVE_PROMPT,
     PROMPT_VERSION,
     SHOCK_EDIT_PROMPT,
     SHOCK_EXTRACTION_PROMPT,
+    format_analog_selection_user_message,
+    format_grounded_narrative_user_message,
     format_shock_extraction_user_message,
 )
 
@@ -51,7 +54,7 @@ def test_edit_and_analog_prompts_carry_units_contract():
 
 def test_grounded_narrative_prioritizes_high_quality_sources():
     flat = _flat(GROUNDED_NARRATIVE_PROMPT).lower()
-    assert PROMPT_VERSION == "v11"
+    assert PROMPT_VERSION == "v12"
     assert "government" in flat
     assert "central-bank" in flat
     assert "regulator" in flat
@@ -110,3 +113,51 @@ def test_extraction_message_includes_per_event_section_when_supplied():
         portfolio_holdings={"AAPL": 1.0},
     )
     assert "PER-EVENT FACTOR RETURNS" not in without
+
+
+def test_japanese_language_instruction_added_only_when_ja():
+    msg_en = format_shock_extraction_user_message(
+        narrative="n",
+        envelope=_envelope(),
+        factor_universe_descriptions=[],
+        portfolio_holdings={"AAPL": 1.0},
+        language="en",
+    )
+    msg_ja = format_shock_extraction_user_message(
+        narrative="n",
+        envelope=_envelope(),
+        factor_universe_descriptions=[],
+        portfolio_holdings={"AAPL": 1.0},
+        language="ja",
+    )
+    assert "OUTPUT LANGUAGE" not in msg_en
+    assert "OUTPUT LANGUAGE" in msg_ja
+    assert "日本語" in msg_ja
+    assert "canonical ASCII" in msg_ja
+
+
+def test_regime_and_sentiment_grounding_contracts():
+    narrative_flat = _flat(GROUNDED_NARRATIVE_PROMPT).lower()
+    assert "put-call" in narrative_flat
+    assert "vix" in narrative_flat
+    assert "already priced in" in narrative_flat
+    assert "relief rally" in narrative_flat
+
+    selection_flat = _flat(ANALOG_SELECTION_PROMPT).lower()
+    assert "relief" in selection_flat
+    assert "fed-pivot-rally-2023" in selection_flat
+
+    ctx = {"as_of_date": "2026-11-20", "volatility": {"vix_level": 35.89}}
+    sel_msg = format_analog_selection_user_message("rally", [], market_context=ctx)
+    assert "CURRENT MARKET REGIME" in sel_msg
+    assert "35.89" in sel_msg
+
+    nar_msg = format_grounded_narrative_user_message(
+        scenario_text="rally",
+        envelope=_envelope(),
+        factor_universe_descriptions=[],
+        portfolio_holdings={"NVDA": 1.0},
+        market_context=ctx,
+    )
+    assert "CURRENT MARKET REGIME" in nar_msg
+    assert "put-call" in nar_msg.lower()

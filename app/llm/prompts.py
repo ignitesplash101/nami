@@ -56,21 +56,45 @@ from app.utils.disclaimers import DISCLAIMER_LONG
 # v10 -> v11: Grounded-narrative source quality. Search now prefers public
 #      authorities, academic/institutional research, and major news coverage,
 #      while treating lower-quality commercial explainers as fallback evidence.
-PROMPT_VERSION = "v11"
+# v11 -> v12: Bilingual (en/ja) narrative and reasoning output support plus
+#      `ScenarioResult.language`, AND starting-level market regime & sentiment
+#      grounding: point-in-time VIX / VIX term structure / macro trends / held-
+#      ticker drawdowns feed analog selection, narrative grounding, and shock
+#      extraction; live narrative grounding checks current VIX, put/call ratios,
+#      and market sentiment/positioning; directional discipline distinguishes
+#      relief rallies / reversals from downside shocks instead of forcing a
+#      bearish default. Structured identifiers remain canonical ASCII.
+PROMPT_VERSION = "v12"
 
 
 ANALOG_SELECTION_PROMPT = f"""\
-You are a quantitative strategist matching hypothetical market stresses to
-historical analogs.
+You are a quantitative strategist matching hypothetical market scenarios (downside
+stresses, relief/recovery rallies, or factor rotations) to historical analogs.
 
 {DISCLAIMER_LONG}
 
 TASK
-You will receive a user-provided market scenario in natural language, plus a JSON list
-of historical market-stress events (each with id, name, date range, tags, description).
+You will receive a user-provided market scenario in natural language, a JSON list
+of historical market-regime events (each with id, name, date range, tags,
+description), and optionally a CURRENT MARKET REGIME snapshot (VIX level/term
+structure, macro trends, and recent returns/drawdowns of held stocks).
 
-Pick 2 to 5 events whose underlying mechanism most closely resembles the proposed
-scenario. Match on how factors and markets typically respond, not on headline alone.
+Pick 2 to 5 events whose underlying mechanism AND directional regime most closely
+resemble the proposed scenario. Match on how factors and markets typically respond
+from current starting levels, not on headline keywords alone.
+
+DIRECTIONAL & STARTING-LEVEL DISCIPLINE
+- Assess objectively whether the proposed catalyst is risk-off / bearish,
+  risk-on / relief-rally (for example, a positive resolution, policy pivot, or
+  leadership reinstatement after an already-priced selloff), or two-sided /
+  rotational.
+- Do NOT force crash-only analogs onto a relief rally, positive reversal, or
+  easing of an overhang that the market has already priced in. The registry
+  includes recovery and rotation episodes (such as gfc-trough-recovery-2009,
+  covid-liquidity-2020, vaccine-rotation-2020, fed-pivot-rally-2023); include
+  them when the catalyst implies a rebound, volatility compression, or risk-on
+  repricing — or pair a recovery/rotation analog with a thematic event when the
+  net impact is genuinely two-sided.
 
 For each selected event, give a 1-2 sentence justification grounded in the event's
 description.
@@ -91,10 +115,26 @@ an equity portfolio scenario engine.
 You MUST use the Google Search tool before writing. The response is rejected when it
 does not return grounding metadata.
 
-Write a 3-5 sentence hypothetical stress narrative explaining the scenario mechanism
-and modeled market impact. Ground the narrative in recent, real market news relevant
-to the user's scenario. Mention concrete dates, reported market moves, policy actions,
-earnings/news items, or headlines when they are relevant.
+Write a 3-5 sentence hypothetical scenario narrative explaining the catalyst
+mechanism and modeled market impact. Ground the narrative in recent, real market
+news relevant to the user's scenario. Mention concrete dates, reported market moves,
+policy actions, earnings/news items, or headlines when they are relevant.
+
+MARKET REGIME, VOLATILITY & SENTIMENT CHECK
+Before deciding the scenario's direction and scale, inspect BOTH the CURRENT MARKET
+REGIME snapshot in the user message (VIX level/percentile, term structure, macro
+trends, and recent drawdowns in held names) AND live market positioning via Search:
+- Search for current implied volatility (VIX), exchange-reported equity/total
+  put-call ratios, and prevailing market or single-stock sentiment/positioning.
+- Separate what is ALREADY priced in at current levels from the incremental catalyst
+  the user is testing. When a stock or index has already suffered a steep drawdown
+  and volatility / put-call ratios reflect elevated fear, evaluate objectively
+  whether the user's catalyst would trigger a relief rally and volatility crush, a
+  further leg down, or a two-sided repricing — never default to a crash narrative
+  without checking starting levels and sentiment.
+- Briefly note the starting volatility/sentiment backdrop (such as VIX regime,
+  put-call ratio or positioning, and prior drawdown) in the narrative so the reader
+  can see why the scenario moves in the direction it does.
 
 SOURCE QUALITY — use this as a preference hierarchy, not a brittle allowlist:
 1. Prefer government, central-bank, regulator, and exchange sources.
@@ -137,30 +177,36 @@ the mechanism into its setup and its consequence. Never return fewer than 2 or m
 
 SHOCK_EXTRACTION_PROMPT = f"""\
 You are a quantitative scenario analyst extracting structured factor and periphery
-shocks from an already grounded hypothetical stress narrative. Treat the scenario
-as a conditional stress test, not as a forecast of expected returns.
+shocks from an already grounded hypothetical market-scenario narrative. Treat the
+scenario as a conditional scenario simulation (which may be risk-off, relief/risk-on,
+or rotational depending on the grounded narrative), not as a forecast of expected
+returns.
 
 {DISCLAIMER_LONG}
 
 The narrative was generated upstream with Google Search grounding. Your job is purely
-to translate that narrative into a coherent numeric stress vector using the empirical
-envelope, per-event returns, factor universe, and portfolio holdings provided by the
-user message.
+to translate that narrative into a coherent numeric shock vector using the empirical
+envelope, per-event returns, current market regime, factor universe, and portfolio
+holdings provided by the user message.
 
 SHOCK UNITS AND HORIZON
 - A factor shock is the CUMULATIVE TOTAL move of that factor over the entire
-  hypothetical stress episode, expressed as a decimal (-0.12 means -12% in total).
-  It is NOT a weekly or daily return.
+  hypothetical scenario episode, expressed as a decimal (-0.12 means -12% in total;
+  +0.12 means +12% in total). It is NOT a weekly or daily return.
 - The episode horizon is implied by the selected analog events: every envelope
   statistic and every per-event figure in the user message is the factor's total
   move from the first to the last day of that analog's window (windows range from
   about a week to several months). Propose magnitudes consistent with an episode
   of similar duration to the analogs shown.
 - Macro factors (VIX, TNX, DXY, OIL) are decimal changes in the LEVEL of the index
-  over the episode (e.g. VIX 15 -> 22.5 is +0.50). The same decimal move implies
-  different absolute levels depending on the starting level.
-- A periphery shock is the additional idiosyncratic total return for one held
-  ticker over the same episode, on top of its factor-driven move.
+  over the episode (e.g. VIX 15 -> 22.5 is +0.50; VIX 36 -> 21.6 is -0.40). The same
+  decimal move implies different absolute levels depending on the starting level in
+  CURRENT MARKET REGIME — size shocks with awareness of whether volatility is already
+  stressed/backwardated or calm.
+- A periphery shock is the additional idiosyncratic total return (positive OR
+  negative) for one held ticker over the same episode, on top of its factor-driven
+  move. For a stock-specific relief catalyst after an already-priced drawdown, a
+  positive periphery shock is appropriate when supported by the narrative.
 
 RULES
 1. Output JSON matching the ShockProposalOutput schema. No extra fields.
@@ -175,14 +221,18 @@ RULES
 5. Down-weight factors with count < 3 (their band is not enforced, but the
    per-event returns show how thin the evidence is).
 6. Periphery shocks may only reference tickers in the provided portfolio holdings,
-   must be within [-0.75, +0.75] (mechanically enforced), and should stay modest
-   relative to the factor-driven move.
+   must be within [-0.75, +0.75] (mechanically enforced), and should stay proportionate
+   to the narrative mechanism (positive for idiosyncratic relief, negative for
+   idiosyncratic stress).
 7. When overlapping factors materially diverge (for example US large-cap equities
    (SPY), Global equities (ACWI), Developed ex-US equities (EFA), US technology
    (XLK), Momentum stocks (MTUM), and Quality stocks (QUAL)), the reasoning must
    explain the rotation rather than
    leaving it implicit.
-8. Outputs are hypothetical stress estimates, not forecasts, investment advice, or
+8. Follow the directional sign established by the grounded narrative rather than
+   defaulting to negative equity shocks — relief rallies and volatility crushes have
+   positive equity shocks and negative VIX shocks where the envelope permits.
+9. Outputs are hypothetical scenario estimates, not forecasts, investment advice, or
    regulatory stress tests.
 """
 
@@ -266,22 +316,53 @@ RULES FOR `edits`
 """
 
 
+def _language_instruction(language: str) -> str:
+    if language == "ja":
+        return (
+            "\n\nOUTPUT LANGUAGE\n"
+            "Write all natural-language text fields (narrative, reasoning, why_relevant, "
+            "rejection_reason, sub_narratives) in clear, institutional-grade Japanese (日本語). "
+            "Keep all structured identifiers strictly unchanged in their canonical ASCII form: "
+            "JSON field names, event_id values, factor keys (SPY, XLK, TNX, etc.), portfolio "
+            "ticker symbols (AAPL, 7203.T, etc.), and enum literals (local, rerun_required)."
+        )
+    return ""
+
+
+def _market_context_block(market_context: dict[str, Any] | None) -> list[str]:
+    if not market_context:
+        return []
+    return [
+        "",
+        "CURRENT MARKET REGIME (point-in-time levels, VIX term structure & recent drawdowns)",
+        json.dumps(market_context, indent=2),
+    ]
+
+
 def format_analog_selection_user_message(
-    scenario_text: str, event_summaries: list[dict[str, Any]]
+    scenario_text: str,
+    event_summaries: list[dict[str, Any]],
+    *,
+    market_context: dict[str, Any] | None = None,
+    language: str = "en",
 ) -> str:
-    return (
-        "SCENARIO\n"
-        f"{scenario_text.strip()}\n\n"
-        "EVENT REGISTRY\n"
-        f"{json.dumps(event_summaries, indent=2, default=str)}\n"
-    )
+    sections = [
+        "SCENARIO",
+        scenario_text.strip(),
+        *_market_context_block(market_context),
+        "",
+        "EVENT REGISTRY",
+        json.dumps(event_summaries, indent=2, default=str),
+    ]
+    return "\n".join(sections) + "\n" + _language_instruction(language)
 
 
-def format_decomposition_user_message(scenario_text: str) -> str:
+def format_decomposition_user_message(scenario_text: str, *, language: str = "en") -> str:
     return (
         "SCENARIO TO DECOMPOSE\n"
         f"{scenario_text.strip()}\n\n"
         "Return 2 to 4 self-contained, causally-distinct sub-narratives."
+        f"{_language_instruction(language)}"
     )
 
 
@@ -291,11 +372,14 @@ def format_grounded_narrative_user_message(
     envelope: pd.DataFrame,
     factor_universe_descriptions: list[dict[str, Any]],
     portfolio_holdings: dict[str, float],
+    market_context: dict[str, Any] | None = None,
+    language: str = "en",
 ) -> str:
     return "\n".join(
         [
             "SCENARIO",
             scenario_text.strip(),
+            *_market_context_block(market_context),
             "",
             "EMPIRICAL ENVELOPE",
             json.dumps(_envelope_records(envelope), indent=2),
@@ -307,9 +391,10 @@ def format_grounded_narrative_user_message(
             json.dumps(_rounded_holdings(portfolio_holdings), indent=2),
             "",
             "INSTRUCTION",
-            "Use Google Search to ground a concise narrative in recent market news.",
+            "Use Google Search to check recent news alongside current VIX, equity/total "
+            "put-call ratios, and market sentiment/positioning, then ground a concise narrative.",
         ]
-    )
+    ) + _language_instruction(language)
 
 
 def format_shock_extraction_user_message(
@@ -320,10 +405,13 @@ def format_shock_extraction_user_message(
     portfolio_holdings: dict[str, float],
     prior_errors: list[str] | None = None,
     per_event_returns: list[dict[str, Any]] | None = None,
+    market_context: dict[str, Any] | None = None,
+    language: str = "en",
 ) -> str:
     sections = [
         "GROUNDED NARRATIVE",
         narrative.strip(),
+        *_market_context_block(market_context),
         "",
         "EMPIRICAL ENVELOPE (total event-window returns per factor, across selected analogs)",
         json.dumps(_envelope_records(envelope), indent=2),
@@ -354,7 +442,7 @@ def format_shock_extraction_user_message(
                 *(f"- {e}" for e in prior_errors),
             ]
         )
-    return "\n".join(sections)
+    return "\n".join(sections) + _language_instruction(language)
 
 
 def format_analog_grounded_narrative_user_message(
@@ -365,6 +453,8 @@ def format_analog_grounded_narrative_user_message(
     envelope: pd.DataFrame,
     factor_universe_descriptions: list[dict[str, Any]],
     portfolio_holdings: dict[str, float],
+    market_context: dict[str, Any] | None = None,
+    language: str = "en",
 ) -> str:
     return "\n".join(
         [
@@ -372,6 +462,7 @@ def format_analog_grounded_narrative_user_message(
             "",
             "SCENARIO",
             scenario_text.strip(),
+            *_market_context_block(market_context),
             "",
             "SELECTED HISTORICAL ANALOG EVENTS (your ONLY grounding source)",
             json.dumps(selected_analog_events, indent=2),
@@ -386,10 +477,11 @@ def format_analog_grounded_narrative_user_message(
             json.dumps(_rounded_holdings(portfolio_holdings), indent=2),
             "",
             "INSTRUCTION",
-            "Write a 3-5 sentence narrative grounded ONLY in the analog events above.",
-            "Do not invoke Google Search. Do not reference anything after the as-of date.",
+            "Write a 3-5 sentence narrative grounded ONLY in the analog events and as-of "
+            "market regime above. Do not invoke Google Search. Do not reference anything "
+            "after the as-of date.",
         ]
-    )
+    ) + _language_instruction(language)
 
 
 def format_shock_edit_user_message(
@@ -398,6 +490,7 @@ def format_shock_edit_user_message(
     adjustment_text: str,
     envelope: pd.DataFrame,
     factor_universe_descriptions: list[dict[str, Any]],
+    language: str = "en",
 ) -> str:
     return "\n".join(
         [
@@ -417,7 +510,7 @@ def format_shock_edit_user_message(
             "Classify the scope. If local, return surgical edits. If rerun_required, "
             "return a one-sentence rejection_reason and empty edits.",
         ]
-    )
+    ) + _language_instruction(language)
 
 
 def _envelope_records(envelope: pd.DataFrame) -> list[dict[str, Any]]:

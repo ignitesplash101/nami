@@ -6,6 +6,7 @@ import {
 } from "../charts";
 import { GLOSSARY } from "../copy/glossary";
 import { InfoTip } from "../copy/InfoTip";
+import { useLanguage } from "../i18n";
 import type { AttributionMethod, FactorMetadataMap, ScenarioResult } from "../types";
 
 function signedPercent(value: number): string {
@@ -27,29 +28,39 @@ export function ScenarioReadout({
   nav: number | null;
   currency: string;
 }) {
+  const { lang, ja, t } = useLanguage();
   const readout = buildReadout(result, attributionMethod, factorMeta);
   const dollars = showDollars && nav != null;
-  // The hero carries the selected unit; the line under it carries the other
-  // unit whenever a NAV exists, so switching units never hides a number.
   const pnlText = dollars
     ? formatSignedCurrency((nav ?? 0) * readout.totalPnl, currency)
     : signedPercent(readout.totalPnl);
   const pnlAltText = dollars
-    ? `${signedPercent(readout.totalPnl)} of the portfolio`
+    ? `${signedPercent(readout.totalPnl)} ${t("of the portfolio")}`
     : nav != null
-      ? `${formatSignedCurrency(nav * readout.totalPnl, currency)} on ${formatCurrency(nav, currency)}`
+      ? t("{value} on {nav}", {
+          value: formatSignedCurrency(nav * readout.totalPnl, currency),
+          nav: formatCurrency(nav, currency)
+        })
       : null;
   const fmtEffect = (value: number) =>
     dollars ? formatSignedCurrency((nav ?? 0) * value, currency) : signedPercent(value);
   const toneClass =
     readout.direction === "gain" ? "up" : readout.direction === "loss" ? "down" : "flat";
+  const singleNameGlossary = (lang === "ja" && ja?.glossary.singleNameNoise) || GLOSSARY.singleNameNoise;
+  const eventsGlossary = (lang === "ja" && ja?.glossary.historicalEvents) || GLOSSARY.historicalEvents;
+
+  const headline =
+    lang === "ja"
+      ? `${result.portfolio_name} は ${signedPercent(readout.totalPnl)} の試算（主因: ${readout.topFactor} ${signedPercent(readout.topContribution)}）。`
+      : readout.headline;
+
   return (
     <section className={`scenario-readout ${toneClass}`} aria-label="Impact summary">
-      <p className="readout-eyebrow">Impact summary</p>
-      <p className="readout-headline">{readout.headline}</p>
+      <p className="readout-eyebrow">{t("Impact summary")}</p>
+      <p className="readout-headline">{headline}</p>
       <div className="readout-body">
         <div className="readout-hero">
-          <span className="readout-metric-label">Portfolio P&amp;L</span>
+          <span className="readout-metric-label">{t("Portfolio P&L")}</span>
           <span className={`readout-hero-value ${toneClass}`}>{pnlText}</span>
           {pnlAltText ? <span className="readout-hero-alt">{pnlAltText}</span> : null}
           {readout.idioBand != null ? (
@@ -58,35 +69,40 @@ export function ScenarioReadout({
               {dollars
                 ? formatCurrency((nav ?? 0) * readout.idioBand, currency)
                 : formatPercent(readout.idioBand)}{" "}
-              single-name noise
+              {t("single-name noise")}
               <InfoTip label="About single-name noise">
-                {GLOSSARY.singleNameNoise.plain} {GLOSSARY.singleNameNoise.detail}
+                {singleNameGlossary.plain} {singleNameGlossary.detail}
               </InfoTip>
             </span>
           ) : null}
         </div>
         <div className="readout-metrics">
           <div>
-            <span className="readout-metric-label">Top driver</span>
+            <span className="readout-metric-label">{t("Top driver")}</span>
             <span className="readout-metric-value">{readout.topFactor}</span>
             <span className="readout-metric-sub">
-              {fmtEffect(readout.topContribution)} of the P&amp;L
+              {fmtEffect(readout.topContribution)} {t("of the P&L")}
             </span>
           </div>
           {readout.activeReturn != null && readout.benchmarkTicker ? (
             <div>
-              <span className="readout-metric-label">Active vs {readout.benchmarkTicker}</span>
+              <span className="readout-metric-label">
+                {t("Active vs {ticker}", { ticker: readout.benchmarkTicker })}
+              </span>
               <span className="readout-metric-value">{fmtEffect(readout.activeReturn)}</span>
               <span className="readout-metric-sub">
-                {dollars ? signedPercent(readout.activeReturn) : "relative to the benchmark"}
+                {dollars ? signedPercent(readout.activeReturn) : t("relative to the benchmark")}
               </span>
             </div>
           ) : null}
           <div>
-            <span className="readout-metric-label">Evidence</span>
+            <span className="readout-metric-label">{t("Evidence")}</span>
             <span className="readout-metric-value">
-              {readout.analogCount} historical events · {readout.citationCount} sources
-              <InfoTip label="About the evidence">{GLOSSARY.historicalEvents.plain}</InfoTip>
+              {t("{analogs} historical events · {citations} sources", {
+                analogs: readout.analogCount,
+                citations: readout.citationCount
+              })}
+              <InfoTip label="About the evidence">{eventsGlossary.plain}</InfoTip>
             </span>
           </div>
         </div>

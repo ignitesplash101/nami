@@ -1,20 +1,33 @@
-import { Download } from "lucide-react";
-import { useRef, useState } from "react";
-import { buildBookProfileRows, formatPercent } from "./charts";
+import { ArrowUpRight, Download, RotateCcw, Search } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { buildBookProfileRows, formatCurrency, formatPercent, formatSignedCurrency } from "./charts";
 import { ChoiceGroup } from "./ChoiceGroup";
 import { GLOSSARY } from "./copy/glossary";
 import { InfoTip } from "./copy/InfoTip";
 import { csvFilename, downloadCsv } from "./csv";
 import { factorDisplayName } from "./factors";
 import { FullscreenButton } from "./FullscreenButton";
+import { useLanguage } from "./i18n";
 import { TableScroll } from "./TableScroll";
-import type { BookProfile, EventsReplay, FactorMetadataMap } from "./types";
+import type { BookProfile, EventReplayRow, EventsReplay, FactorMetadataMap } from "./types";
 import { useFullscreen } from "./useFullscreen";
 
-/** The pre-run "know this book" card: the free engine-only analytics (book
- *  profile, all-events replay) behind one segmented control instead of two
- *  stacked CTAs + cards. Each tab lazy-fetches on first activation; results
- *  clear on book changes upstream exactly as before. */
+type BookTab = "profile" | "events" | "sandbox";
+
+const SANDBOX_PRESETS: Array<{ key: string; label: string; shocks: Record<string, number> }> = [
+  { key: "crash", label: "Equity Crash", shocks: { SPY: -0.15, XLK: -0.2, VIX: 0.6, HYG: -0.08 } },
+  { key: "rates", label: "Rates Surge", shocks: { TNX: 0.25, XLK: -0.12, XLRE: -0.14, HYG: -0.06 } },
+  { key: "oil", label: "Oil & Inflation", shocks: { OIL: 0.35, TNX: 0.15, SPY: -0.08, XLE: 0.14 } },
+  { key: "flight", label: "Flight to Quality", shocks: { SPY: -0.12, GLD: 0.1, SHY: 0.02, HYG: -0.1 } }
+];
+
+function signedPercent(value: number): string {
+  return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
+}
+
+/** The pre-run "know this book" card: free engine-only analytics (book profile,
+ * all-events replay with search/tag filtering, and instant client-side factor
+ * stress sandbox using the profiled portfolio betas). */
 export function KnowYourBook({
   bookName,
   bookDescription,
@@ -26,7 +39,9 @@ export function KnowYourBook({
   onProfile,
   onReplay,
   unavailableReason,
-  factorMeta
+  factorMeta,
+  nav = null,
+  onSeedFromEvent
 }: {
   bookName?: string;
   bookDescription?: string;
@@ -39,21 +54,29 @@ export function KnowYourBook({
   onReplay: () => void;
   unavailableReason: string | null;
   factorMeta: FactorMetadataMap;
+  nav?: number | null;
+  onSeedFromEvent?: (event: EventReplayRow) => void;
 }) {
-  const [tab, setTab] = useState<"profile" | "events">("profile");
-  const busy = tab === "profile" ? profileBusy : replayBusy;
-  const hasData = tab === "profile" ? profile != null : replay != null;
-  const fetchActive = tab === "profile" ? onProfile : onReplay;
-  const ctaLabel = tab === "profile" ? "Profile this book" : "Replay every historical event";
+  const { t } = useLanguage();
+  const [tab, setTab] = useState<BookTab>("profile");
+  const busy = tab === "events" ? replayBusy : profileBusy;
+  const hasData = tab === "events" ? replay != null : profile != null;
+  const fetchActive = tab === "events" ? onReplay : onProfile;
+  const ctaLabel =
+    tab === "events" ? t("Replay every historical event") : t("Profile this book");
   const ref = useRef<HTMLElement>(null);
   const fs = useFullscreen(ref, { surface: "book analytics" });
 
   return (
-    <section className="result-card know-book fullscreen-surface" ref={ref} aria-label="Understand this book">
+    <section
+      className="result-card know-book fullscreen-surface"
+      ref={ref}
+      aria-label="Understand this book"
+    >
       {bookName ? (
         <div className="book-context">
           <div className="book-context-identity">
-            <span className="eyebrow">Current book</span>
+            <span className="eyebrow">{t("Current book")}</span>
             <strong>{bookName}</strong>
           </div>
           {bookDescription ? (
@@ -61,26 +84,27 @@ export function KnowYourBook({
           ) : null}
           {benchmark ? (
             <p className="muted book-context-benchmark">
-              Benchmark: <code>{benchmark}</code>
+              {t("Benchmark:")} <code>{benchmark}</code>
             </p>
           ) : null}
         </div>
       ) : null}
       <div className="card-heading">
         <div>
-          <p className="eyebrow">Free, no LLM</p>
-          <h3>Pre-run analytics</h3>
-          <p className="muted card-subtitle">Pure engine math, no LLM call.</p>
+          <p className="eyebrow">{t("Free, no LLM")}</p>
+          <h3>{t("Pre-run analytics")}</h3>
+          <p className="muted card-subtitle">{t("Pure engine math, no LLM call.")}</p>
         </div>
         <div className="card-heading-actions">
-          <ChoiceGroup
+          <ChoiceGroup<BookTab>
             ariaLabel="Pre-run analytic"
             className="segmented"
             value={tab}
             onChange={setTab}
             options={[
-              { key: "profile", label: "Book profile" },
-              { key: "events", label: "Event replay" }
+              { key: "profile", label: t("Book profile") },
+              { key: "events", label: t("Event replay") },
+              { key: "sandbox", label: t("Stress sandbox") }
             ]}
           />
           <FullscreenButton controller={fs} surface="book analytics" />
@@ -95,8 +119,19 @@ export function KnowYourBook({
             onClick={fetchActive}
             disabled={busy || Boolean(unavailableReason)}
           >
-            {busy && tab === "events" ? "Loading historical events…" : busy ? "Computing…" : ctaLabel}
+            {busy && tab === "events"
+              ? t("Loading historical events…")
+              : busy
+                ? t("Computing…")
+                : ctaLabel}
           </button>
+          {tab === "sandbox" ? (
+            <span className="field-note">
+              {t(
+                "Run Book profile first to load this portfolio's factor betas for instant stress testing."
+              )}
+            </span>
+          ) : null}
           {unavailableReason ? <span className="field-note">{unavailableReason}</span> : null}
           {tab === "events" && replayBusy ? (
             <span className="field-note">
@@ -106,8 +141,15 @@ export function KnowYourBook({
         </div>
       ) : null}
 
-      {tab === "profile" && profile ? <ProfileBody profile={profile} factorMeta={factorMeta} /> : null}
-      {tab === "events" && replay ? <EventsBody replay={replay} /> : null}
+      {tab === "profile" && profile ? (
+        <ProfileBody profile={profile} factorMeta={factorMeta} />
+      ) : null}
+      {tab === "events" && replay ? (
+        <EventsBody replay={replay} onSeedFromEvent={onSeedFromEvent} />
+      ) : null}
+      {tab === "sandbox" && profile ? (
+        <SandboxBody profile={profile} factorMeta={factorMeta} nav={nav} />
+      ) : null}
     </section>
   );
 }
@@ -119,12 +161,19 @@ function ProfileBody({
   profile: BookProfile;
   factorMeta: FactorMetadataMap;
 }) {
+  const { lang, ja, t } = useLanguage();
   const rows = buildBookProfileRows(
     profile.factor_exposures,
-    (key) => factorDisplayName(factorMeta, key),
+    (key) => {
+      const jaFactor = lang === "ja" ? ja?.factors[key] : undefined;
+      return jaFactor ? `${jaFactor.full} (${key})` : factorDisplayName(factorMeta, key);
+    },
     10
   );
   const maxAbs = Math.max(...rows.map((row) => Math.abs(row.exposure)), 1e-9);
+  const betaGlossary = (lang === "ja" && ja?.glossary.portfolioBeta) || GLOSSARY.portfolioBeta;
+  const r2Glossary = (lang === "ja" && ja?.glossary.rSquaredAdj) || GLOSSARY.rSquaredAdj;
+  const idioGlossary = (lang === "ja" && ja?.glossary.idioVolWeekly) || GLOSSARY.idioVolWeekly;
   return (
     <div className="know-book-body book-profile-layout" aria-label="Book profile">
       <div className="book-profile-summary">
@@ -146,11 +195,14 @@ function ProfileBody({
           ))}
         </div>
         <p className="hint">
-          How hard a 1% move in each factor would hit this book (top {rows.length} of{" "}
-          {profile.n_factors} by size)
+          {lang === "ja"
+            ? `各ファクターが1%動いたときのポートフォリオ感応度（上位 ${rows.length} / ${profile.n_factors}）`
+            : `How hard a 1% move in each factor would hit this book (top ${rows.length} of ${profile.n_factors} by size)`}
           <InfoTip label="About portfolio beta">
-            {GLOSSARY.portfolioBeta.detail} Shown ±{formatPercent(profile.idio_band_weekly)} weekly
-            idio — a dispersion floor, not a confidence interval.
+            {betaGlossary.detail} ±{formatPercent(profile.idio_band_weekly)}{" "}
+            {lang === "ja"
+              ? "（週次固有リスク分散フロア — 信頼区間ではありません）"
+              : "weekly idio — a dispersion floor, not a confidence interval."}
           </InfoTip>
         </p>
       </div>
@@ -159,18 +211,16 @@ function ProfileBody({
           <table>
             <thead>
               <tr>
-                <th>Ticker</th>
-                <th className="num">Weight</th>
+                <th>{t("Ticker")}</th>
+                <th className="num">{t("Weight")}</th>
                 <th className="num">
                   R² adj
-                  <InfoTip label="About adjusted R-squared">{GLOSSARY.rSquaredAdj.plain}</InfoTip>
+                  <InfoTip label="About adjusted R-squared">{r2Glossary.plain}</InfoTip>
                 </th>
-                <th className="num">Weeks</th>
+                <th className="num">{lang === "ja" ? "週数" : "Weeks"}</th>
                 <th className="num">
-                  Idio vol (wk)
-                  <InfoTip label="About idiosyncratic volatility">
-                    {GLOSSARY.idioVolWeekly.plain}
-                  </InfoTip>
+                  {lang === "ja" ? "固有ボラ(週)" : "Idio vol (wk)"}
+                  <InfoTip label="About idiosyncratic volatility">{idioGlossary.plain}</InfoTip>
                 </th>
               </tr>
             </thead>
@@ -194,12 +244,178 @@ function ProfileBody({
   );
 }
 
-function EventsBody({ replay }: { replay: EventsReplay }) {
+function SandboxBody({
+  profile,
+  factorMeta,
+  nav
+}: {
+  profile: BookProfile;
+  factorMeta: FactorMetadataMap;
+  nav: number | null;
+}) {
+  const { lang, ja, t } = useLanguage();
+  const topFactors = useMemo(
+    () =>
+      buildBookProfileRows(
+        profile.factor_exposures,
+        (key) => {
+          const jaFactor = lang === "ja" ? ja?.factors[key] : undefined;
+          return jaFactor ? `${jaFactor.short} (${key})` : factorDisplayName(factorMeta, key, "short");
+        },
+        8
+      ),
+    [profile.factor_exposures, factorMeta, lang, ja]
+  );
+  const [shocks, setShocks] = useState<Record<string, number>>({});
+
+  const totalPnl = useMemo(() => {
+    let sum = 0;
+    for (const [key, shock] of Object.entries(shocks)) {
+      const beta = profile.factor_exposures[key] ?? 0;
+      sum += beta * shock;
+    }
+    return sum;
+  }, [shocks, profile.factor_exposures]);
+
+  const activeKeys = useMemo(() => {
+    const keys = new Set(topFactors.map((row) => row.key));
+    for (const key of Object.keys(shocks)) {
+      if (key in profile.factor_exposures) keys.add(key);
+    }
+    return Array.from(keys);
+  }, [topFactors, shocks, profile.factor_exposures]);
+
+  const hasShocks = Object.values(shocks).some((v) => Math.abs(v) > 1e-6);
+  const tone = totalPnl < 0 ? "down" : totalPnl > 0 ? "up" : "";
+
+  return (
+    <div className="know-book-body sandbox-body" aria-label={t("Instant factor stress sandbox")}>
+      <div className="sandbox-head">
+        <div>
+          <h4>{t("Instant factor stress sandbox")}</h4>
+          <p className="muted">
+            {t(
+              "Dial hypothetical shocks against this book's estimated factor betas. Zero LLM calls, unbanded inputs."
+            )}
+          </p>
+        </div>
+        <div className="sandbox-readout">
+          <span className="sandbox-readout-label">{t("Estimated factor P&L")}</span>
+          <strong className={`sandbox-readout-value ${tone}`}>{signedPercent(totalPnl)}</strong>
+          {nav != null ? (
+            <span className="muted">
+              {formatSignedCurrency(totalPnl * nav, "USD")} →{" "}
+              {formatCurrency(nav * (1 + totalPnl), "USD")}
+            </span>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="sandbox-presets">
+        {SANDBOX_PRESETS.map((preset) => (
+          <button
+            key={preset.key}
+            type="button"
+            className="ghost-button sandbox-preset-btn"
+            onClick={() => setShocks({ ...preset.shocks })}
+          >
+            {t(preset.label)}
+          </button>
+        ))}
+        {hasShocks ? (
+          <button
+            type="button"
+            className="ghost-button sandbox-preset-btn"
+            onClick={() => setShocks({})}
+          >
+            <RotateCcw size={13} aria-hidden="true" /> {t("Clear shocks")}
+          </button>
+        ) : null}
+      </div>
+
+      <div className="sandbox-grid">
+        {activeKeys.map((key) => {
+          const beta = profile.factor_exposures[key] ?? 0;
+          const shock = shocks[key] ?? 0;
+          const contrib = beta * shock;
+          const jaFactor = lang === "ja" ? ja?.factors[key] : undefined;
+          const label = jaFactor
+            ? `${jaFactor.short} (${key})`
+            : factorDisplayName(factorMeta, key, "short");
+          const isMacroLevel = key === "VIX" || key === "TNX" || key === "OIL";
+          const minPct = isMacroLevel ? -50 : -40;
+          const maxPct = isMacroLevel ? 100 : 40;
+          return (
+            <div key={key} className={`sandbox-row${Math.abs(shock) > 1e-6 ? " is-active" : ""}`}>
+              <div className="sandbox-row-top">
+                <span className="sandbox-factor-name">{label}</span>
+                <span className="sandbox-factor-meta">β {beta.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min={minPct}
+                max={maxPct}
+                step={1}
+                value={Math.round(shock * 100)}
+                aria-label={`${label} shock percent`}
+                onChange={(event) => {
+                  const pct = Number(event.target.value);
+                  setShocks((prev) => ({ ...prev, [key]: pct / 100 }));
+                }}
+              />
+              <div className="sandbox-row-bottom">
+                <span>
+                  {t("Shock")}: <strong>{signedPercent(shock)}</strong>
+                </span>
+                <span className={contrib < 0 ? "loss" : contrib > 0 ? "gain" : "muted"}>
+                  {signedPercent(contrib)}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function EventsBody({
+  replay,
+  onSeedFromEvent
+}: {
+  replay: EventsReplay;
+  onSeedFromEvent?: (event: EventReplayRow) => void;
+}) {
+  const { lang, ja, t } = useLanguage();
+  const [activeTag, setActiveTag] = useState<string>("__all__");
+  const [query, setQuery] = useState("");
+
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const row of replay.per_event) {
+      for (const tag of row.tags) set.add(tag);
+    }
+    return Array.from(set).sort();
+  }, [replay.per_event]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return replay.per_event.filter((row) => {
+      if (activeTag !== "__all__" && !row.tags.includes(activeTag)) return false;
+      if (!q) return true;
+      return (
+        row.name.toLowerCase().includes(q) ||
+        row.event_id.toLowerCase().includes(q) ||
+        row.tags.some((tag) => tag.toLowerCase().includes(q))
+      );
+    });
+  }, [replay.per_event, activeTag, query]);
+
   const exportCsv = () =>
     downloadCsv(
       csvFilename(replay.portfolio_name, "all-events", replay.as_of, "events-replay"),
       ["event", "start", "end", "days", "modeled_pnl", "factors_covered", "tags"],
-      replay.per_event.map((row) => [
+      filtered.map((row) => [
         row.name,
         row.start_date,
         row.end_date,
@@ -209,20 +425,22 @@ function EventsBody({ replay }: { replay: EventsReplay }) {
         row.tags.join("|")
       ])
     );
-  // One shared diverging scale for the severity bars: zero sits where losses
-  // meet gains, so bar length compares across every event in the table.
+
   const values = replay.per_event.map((row) => row.replay_pnl).filter(Number.isFinite);
   const lo = Math.min(0, ...values);
   const hi = Math.max(0, ...values);
   const span = hi - lo || 1;
   const pctOf = (value: number) => ((value - lo) / span) * 100;
   const zeroPct = pctOf(0);
+
   return (
     <div className="know-book-body events-replay" aria-label="Historical event replay">
       <div className="know-book-subhead">
         <p className="muted book-profile-asof">
-          {replay.per_event.length} historical events × {replay.portfolio_name} · as of{" "}
-          {replay.as_of}, worst first
+          {filtered.length}/{replay.per_event.length}{" "}
+          {lang === "ja"
+            ? `件の歴史イベント × ${replay.portfolio_name} · ${replay.as_of} 時点（損失が大きい順）`
+            : `historical events × ${replay.portfolio_name} · as of ${replay.as_of}, worst first`}
         </p>
         <button
           type="button"
@@ -234,19 +452,55 @@ function EventsBody({ replay }: { replay: EventsReplay }) {
           <Download size={13} /> CSV
         </button>
       </div>
+
+      <div className="events-filter-bar">
+        <label className="events-search">
+          <Search size={14} aria-hidden="true" />
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder={t("Filter events by keyword…")}
+            aria-label={t("Filter events by keyword…")}
+          />
+        </label>
+        {allTags.length ? (
+          <div className="events-tag-strip" role="group" aria-label="Event tags">
+            <button
+              type="button"
+              className={`events-tag-pill${activeTag === "__all__" ? " is-active" : ""}`}
+              onClick={() => setActiveTag("__all__")}
+            >
+              {t("All tags")}
+            </button>
+            {allTags.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                className={`events-tag-pill${activeTag === tag ? " is-active" : ""}`}
+                onClick={() => setActiveTag(activeTag === tag ? "__all__" : tag)}
+              >
+                {lang === "ja" && ja?.tags[tag] ? ja.tags[tag] : tag}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
       <TableScroll>
         <table>
           <thead>
             <tr>
-              <th>Event</th>
-              <th>Window</th>
-              <th className="num">Days</th>
-              <th className="num">Modeled P&L</th>
-              <th className="num">Coverage</th>
+              <th>{t("Event")}</th>
+              <th>{t("Window")}</th>
+              <th className="num">{t("Days")}</th>
+              <th className="num">{t("Modeled P&L")}</th>
+              <th className="num">{t("Coverage")}</th>
+              {onSeedFromEvent ? <th /> : null}
             </tr>
           </thead>
           <tbody>
-            {replay.per_event.map((row) => (
+            {filtered.map((row) => (
               <tr key={row.event_id}>
                 <td>{row.name}</td>
                 <td className="events-replay-window">
@@ -273,15 +527,27 @@ function EventsBody({ replay }: { replay: EventsReplay }) {
                 <td className="num">
                   {row.n_factors_covered}/{replay.n_factors}
                 </td>
+                {onSeedFromEvent ? (
+                  <td className="num">
+                    <button
+                      type="button"
+                      className="ghost-button event-seed-btn"
+                      onClick={() => onSeedFromEvent(row)}
+                      title={t("Explore similar")}
+                    >
+                      <ArrowUpRight size={13} aria-hidden="true" /> {t("Explore similar")}
+                    </button>
+                  </td>
+                ) : null}
               </tr>
             ))}
           </tbody>
         </table>
       </TableScroll>
       <p className="hint">
-        Each event's realized factor moves pushed through this book's current betas. Factor-model
-        only — no idiosyncratic or periphery effects, current betas on historical windows. A
-        severity screen, not a backtest and not a forecast.
+        {lang === "ja"
+          ? "各過去イベントの実現ファクター変動を現在のベータに通した試算です。ファクターモデルのみ（個別銘柄ショックなし）。バックテストや予測ではなく深刻度スクリーニングとしてご参照ください。"
+          : "Each event's realized factor moves pushed through this book's current betas. Factor-model only — no idiosyncratic or periphery effects, current betas on historical windows. A severity screen, not a backtest and not a forecast."}
       </p>
     </div>
   );

@@ -14,7 +14,7 @@ class Config:
     vertex_ai_location: str
     gcs_bucket: str
     google_application_credentials: str | None = None
-    vertex_model_id: str = "gemini-3.8-flash"
+    vertex_model_id: str = "gemini-4-hydrogen"
     # Thinking level for the SCHEMA-CONSTRAINED Gemini calls only (analog selection,
     # shock extraction, shock edit, decomposition). None = leave the server default
     # alone. The grounded narrative is deliberately never capped — it is the one call
@@ -46,10 +46,9 @@ class Config:
     daily_llm_run_cap: int = 500
     daily_llm_cost_cap_usd: float = 25.0
     # Vertex list prices (USD per 1M tokens) for the daily-budget breaker — cost
-    # ESTIMATION/budgeting only, not billing. Gemini 3.8 Flash has $0.75/$3.75
-    # introductory pricing through 2026-12-31; these intentionally keep its
-    # $1.50/$7.50 post-promotion rates so the breaker fails closed after expiry.
-    # Output covers response AND thinking tokens.
+    # ESTIMATION/budgeting only, not billing. Matches Gemini 4 Hydrogen standard
+    # global pricing ($1.50 input / $7.50 output). Output covers response AND
+    # thinking/reasoning tokens.
     price_input_per_mtok: float = 1.50
     price_output_per_mtok: float = 7.50
 
@@ -62,6 +61,10 @@ def _split_origins(raw: str | None) -> tuple[str, ...]:
 
 def _thinking_level(env_name: str, model_id: str) -> str | None:
     value = os.getenv(env_name) or None
+    if model_id == "gemini-4-hydrogen" and value not in {None, "LOW", "MEDIUM", "HIGH", "XHIGH"}:
+        raise ValueError(
+            f"{env_name} for gemini-4-hydrogen must be one of LOW, MEDIUM, HIGH, XHIGH"
+        )
     if model_id == "gemini-3.8-flash" and value not in {None, "LOW", "MEDIUM", "HIGH"}:
         raise ValueError(f"{env_name} for gemini-3.8-flash must be one of LOW, MEDIUM, HIGH")
     return value
@@ -76,7 +79,7 @@ def load_config() -> Config:
             "Copy .env.example to .env and populate the required values."
         )
 
-    vertex_model_id = os.getenv("VERTEX_MODEL_ID", "gemini-3.8-flash")
+    vertex_model_id = os.getenv("VERTEX_MODEL_ID", "gemini-4-hydrogen")
 
     return Config(
         google_cloud_project=os.environ["GOOGLE_CLOUD_PROJECT"],

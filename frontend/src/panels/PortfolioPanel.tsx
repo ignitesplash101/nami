@@ -6,6 +6,7 @@ import { ChoiceGroup } from "../ChoiceGroup";
 import { formatPercent, normalizeTicker } from "../charts";
 import { holdingsFromRows, parseCsv } from "../holdings";
 import type { HoldingRow, HoldingUnits, PortfolioMode } from "../holdings";
+import { useLanguage } from "../i18n";
 import type { AccessResponse, SamplePortfolio } from "../types";
 
 export function PortfolioPanel({
@@ -41,7 +42,9 @@ export function PortfolioPanel({
   customBenchmark: string;
   setCustomBenchmark: (ticker: string) => void;
 }) {
+  const { lang, ja, t } = useLanguage();
   const selected = portfolios.find((portfolio) => portfolio.key === portfolioKey);
+  const selectedJa = selected && lang === "ja" ? ja?.portfolios[selected.key] : undefined;
   const hasCash = customRows.some((row) => normalizeTicker(row.ticker) === "CASH");
   const [validation, setValidation] = useState<string[]>([]);
   const operationGenerationRef = useRef(0);
@@ -54,7 +57,6 @@ export function PortfolioPanel({
   }
 
   async function validateCustom(rows = customRows) {
-    // Shares mode is validated server-side (raw share counts, no sum-to-1 rule).
     if (isShares) return;
     const requestId = beginPortfolioOperation();
     try {
@@ -85,9 +87,7 @@ export function PortfolioPanel({
   function removeCustomRow(index: number) {
     const rows = customRows.filter((_, rowIndex) => rowIndex !== index);
     updateCustomRows(
-      rows.length
-        ? rows
-        : [{ id: `row-${crypto.randomUUID()}`, ticker: "", weight: "" }]
+      rows.length ? rows : [{ id: `row-${crypto.randomUUID()}`, ticker: "", weight: "" }]
     );
   }
 
@@ -96,7 +96,7 @@ export function PortfolioPanel({
     <section className="panel">
       <div className="panel-title">
         <Table2 size={16} />
-        <span>Portfolio</span>
+        <span>{t("Portfolio")}</span>
       </div>
       {admin ? (
         <ChoiceGroup<PortfolioMode>
@@ -105,8 +105,8 @@ export function PortfolioPanel({
           value={portfolioMode}
           onChange={setPortfolioMode}
           options={[
-            { key: "sample", label: "Sample" },
-            { key: "custom", label: "Custom" }
+            { key: "sample", label: t("Sample") },
+            { key: "custom", label: t("Custom") }
           ]}
         />
       ) : null}
@@ -114,7 +114,7 @@ export function PortfolioPanel({
       {portfolioMode === "sample" || !admin ? (
         <>
           <label>
-            Sample book
+            {t("Sample book")}
             <select
               ref={portfolioSelectRef}
               value={portfolioKey}
@@ -122,15 +122,15 @@ export function PortfolioPanel({
             >
               {portfolios.map((portfolio) => (
                 <option key={portfolio.key} value={portfolio.key}>
-                  {portfolio.name}
+                  {(lang === "ja" && ja?.portfolios[portfolio.key]?.name) || portfolio.name}
                 </option>
               ))}
             </select>
           </label>
-          <p className="muted">{selected?.description}</p>
+          <p className="muted">{selectedJa?.description ?? selected?.description}</p>
           {selected?.benchmark ? (
             <p className="muted">
-              Benchmark: <code>{selected.benchmark}</code>
+              {t("Benchmark:")} <code>{selected.benchmark}</code>
             </p>
           ) : null}
           <MiniHoldings holdings={selected?.holdings ?? {}} />
@@ -138,11 +138,11 @@ export function PortfolioPanel({
       ) : (
         <>
           <label>
-            Portfolio name
+            {t("Portfolio name")}
             <input value={customName} onChange={(event) => setCustomName(event.target.value)} />
           </label>
           <label>
-            Benchmark (optional)
+            {t("Benchmark (optional)")}
             <input
               value={customBenchmark}
               onChange={(event) => setCustomBenchmark(normalizeTicker(event.target.value))}
@@ -159,10 +159,10 @@ export function PortfolioPanel({
               setCustomUnits(units);
             }}
             options={[
-              { key: "weights", label: "Weights" },
+              { key: "weights", label: t("Weights") },
               {
                 key: "shares",
-                label: "Shares (MTM)",
+                label: t("Shares (MTM)"),
                 title:
                   "Mark-to-market: enter share counts; nami marks each position to the as-of close and converts to USD"
               }
@@ -179,8 +179,8 @@ export function PortfolioPanel({
           </div>
           <div className="holding-editor">
             <div className="holding-row holding-row-head" aria-hidden="true">
-              <span>Ticker</span>
-              <span>{isShares ? "Shares" : "Weight"}</span>
+              <span>{t("Ticker")}</span>
+              <span>{isShares ? t("Shares") : t("Weight")}</span>
               <span />
             </div>
             {customRows.map((row, index) => (
@@ -192,7 +192,7 @@ export function PortfolioPanel({
                     next[index] = { ...row, ticker: normalizeTicker(event.target.value) };
                     updateCustomRows(next);
                   }}
-                  placeholder="Ticker"
+                  placeholder={t("Ticker")}
                   aria-label={`Ticker for holding ${index + 1}`}
                 />
                 <input
@@ -231,7 +231,7 @@ export function PortfolioPanel({
                 ])
               }
             >
-              Add row
+              {t("Add row")}
             </button>
             <button
               className="ghost-button"
@@ -248,25 +248,28 @@ export function PortfolioPanel({
                 ])
               }
             >
-              Add cash
+              {t("Add cash")}
             </button>
             {!isShares ? (
               <button className="ghost-button" onClick={() => validateCustom()}>
-                Validate
+                {t("Validate")}
               </button>
             ) : null}
           </div>
           {isShares ? (
             <p className="muted">
-              Enter share counts. nami marks each position to the as-of close, converts to USD,
-              and derives weights — true mark-to-market.
+              {t(
+                "Enter share counts. nami marks each position to the as-of close, converts to USD, and derives weights — true mark-to-market."
+              )}
             </p>
           ) : validation.length ? (
             <div className="inline-error" role="alert">
               {validation.join(" ")}
             </div>
           ) : (
-            <p className="muted">Weights may be decimals near 1.0 or percentages near 100.</p>
+            <p className="muted">
+              {t("Weights may be decimals near 1.0 or percentages near 100.")}
+            </p>
           )}
         </>
       )}
@@ -304,18 +307,20 @@ export function summarizeTopHoldings(
 }
 
 function MiniHoldings({ holdings }: { holdings: Record<string, number> }) {
+  const { t } = useLanguage();
   const summary = summarizeTopHoldings(holdings, 8);
   if (!summary.rows.length) {
-    return <p className="muted mini-holdings-empty">No holdings available.</p>;
+    return <p className="muted mini-holdings-empty">{t("No holdings available.")}</p>;
   }
 
-  // Bars are relative to the largest weight so the ranking reads at a glance;
-  // the printed weight carries the exact value.
   const largest = Math.max(...summary.rows.map((row) => row.weight), 0);
   return (
     <div className="mini-holdings">
       <p className="mini-holdings-summary">
-        Top {summary.rows.length} · {formatPercent(summary.coverage, 1)} of book
+        {t("Top {count} · {coverage} of book", {
+          count: summary.rows.length,
+          coverage: formatPercent(summary.coverage, 1)
+        })}
       </p>
       <ol className="mini-holdings-list" aria-label="Largest holdings">
         {summary.rows.map((row) => (
@@ -329,7 +334,7 @@ function MiniHoldings({ holdings }: { holdings: Record<string, number> }) {
         ))}
       </ol>
       {summary.remaining ? (
-        <p className="mini-holdings-more">+{summary.remaining} more</p>
+        <p className="mini-holdings-more">{t("+{count} more", { count: summary.remaining })}</p>
       ) : null}
     </div>
   );

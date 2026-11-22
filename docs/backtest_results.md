@@ -3,7 +3,7 @@
 > ⚠️ **This is a dated snapshot, NOT a stable benchmark.**
 > The engine calls real Gemini with Google Search grounding. News drifts, search rankings
 > change, and the LLM is not deterministic across runs (current requests omit sampling
-> parameters, which the 3.8 model ignores; older snapshots below record what they sent).
+> parameters on `gemini-4-hydrogen`; older snapshots below record what they sent).
 > Re-run `RUN_NETWORK_TESTS=1 uv run pytest tests/test_live_evals.py -v` to refresh.
 
 ---
@@ -46,6 +46,20 @@ These are enforced by `app/llm/validation.validate_shock_proposal` and confirmed
 
 The first time a proposal violates any of the above, the LLM is re-asked with the validation
 error embedded; if it still fails after the retry, the pipeline raises.
+
+---
+
+## Verification — 2026-11-23 (`gemini-4-hydrogen`, `PROMPT_VERSION` v12)
+
+Live verification run on Vertex AI `global` (`gemini-4-hydrogen`, standard global rates `$1.50/$7.50` per MTok, `STRUCTURED_THINKING_LEVEL` unset):
+
+1. **Semantic live-eval suite (`RUN_NETWORK_TESTS=1 pytest tests/test_live_evals.py -v`)**: **3 / 3 passed** (`test_pandemic_picks_pandemic_tagged_analog`, `test_banking_stress_hits_xlf_harder_than_spy`, `test_taiwan_scenario_periphery_includes_semis`).
+2. **Directional & starting-level market-regime verification (`us_tech_growth`, `as_of=2026-11-20`, `language="en"`)**:
+   - Scenario: *"Jensen Huang unexpectedly returns as CEO of Nvidia after board and shareholder pressure."*
+   - Observed starting regime fed to the model: VIX `35.89` (100th 1y pct, `steep_backwardation` `VIX/VIX3M = 1.16`), `NVDA` steep 4-week drawdown; Search grounding confirmed total put-call ratio `1.13–1.14` and equity put-call `0.77` across 13 citations.
+   - Selected recovery analogs (`gfc-trough-recovery-2009`, `covid-liquidity-2020`, `fed-pivot-rally-2023`), proposed VIX compression (`-0.450`) and relief rally (`+32.41%` portfolio P&L; `NVDA` periphery `+0.250` tempered by unresolved regulatory probes) instead of forcing a crash default.
+3. **Japanese bilingual verification (`japan_equity`, `as_of=2026-11-20`, `language="ja"`)**:
+   - Scenario: surprise BoJ rate hike / yen carry unwind in Japanese; returned native Japanese narrative and per-factor reasoning referencing VIX `35.89`, put-call hedging, BoJ commentary, and `.T` holdings (`9984.T`, `8035.T`, `7203.T`, `8306.T`), with 10 citations, `-8.49%` P&L, and 100% canonical ASCII factor keys.
 
 ---
 

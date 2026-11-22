@@ -115,7 +115,9 @@ browser text scaling, and touch targets sized for compact screens. Responsive ch
 cover widths from 320 to 1920 pixels, both visual themes, horizontal overflow, compact
 targets, and 200% text scaling.
 
-The first-load script is 89.67 KiB compressed and the complete on-demand chart path
-is 402.79 KiB compressed. Release checks enforce 100 KiB and 425 KiB budgets,
-respectively. Heavy chart and methodology code loads only when needed, and immutable
+The first-load script is 96.21 KiB compressed, the complete on-demand chart path
+is 10.61 KiB compressed, and the stylesheet is 14.64 KiB compressed. Release
+checks enforce 100 KiB, 45 KiB, and 25 KiB budgets, respectively. Heavy chart,
+methodology, comparison, brief-export, and Japanese-dictionary code loads only
+when needed, and immutable
 content-hashed assets make repeat visits fast.

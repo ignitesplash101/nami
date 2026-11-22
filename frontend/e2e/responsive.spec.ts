@@ -408,3 +408,43 @@ test("a transient transport failure retries once and leaves no startup banner", 
   expect(api.accessAttempts()).toBe(settledAttempts);
   expectCleanNetworkPolicy(api);
 });
+
+test("bilingual EN/JA switch, What-If overlay, and Compare studio stay accessible and overflow-free", async ({
+  page
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const api = await installApiMocks(page);
+  await page.goto("/");
+  await expect(page.getByText("Demo mode")).toBeVisible();
+
+  // Switch to Japanese
+  await page.getByRole("button", { name: "Switch language to Japanese" }).click();
+  await expect(page.locator("html")).toHaveAttribute("lang", "ja");
+  await expect(page.getByRole("heading", { name: "ポートフォリオ・シナリオ分析" })).toBeVisible();
+  await expectNoSeriousAccessibilityViolations(page);
+
+  for (const viewport of [
+    { width: 390, height: 844 },
+    { width: 1440, height: 900 }
+  ]) {
+    await page.setViewportSize(viewport);
+    const overflow = await expectNoDocumentOverflow(page);
+    expect(
+      overflow.scrollWidth,
+      `JA at ${viewport.width}px: ${JSON.stringify(overflow.offenders)}`
+    ).toBeLessThanOrEqual(overflow.clientWidth + 1);
+  }
+
+  // Switch back to English and exercise What-If + Compare tab
+  await page.getByRole("button", { name: "英語に切り替え" }).click();
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
+  await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+  await expect(page.getByRole("button", { name: /Quick What-If/i })).toBeVisible();
+  await page.getByRole("button", { name: /Quick What-If/i }).click();
+  await page.getByRole("button", { name: "1.5×" }).click();
+  await expect(page.getByRole("button", { name: /Reset/i })).toBeVisible();
+
+  await page.getByRole("tab", { name: /^Compare/i }).click();
+  await expect(page.getByRole("heading", { name: "Side-by-side comparison" })).toBeVisible();
+  expectCleanNetworkPolicy(api);
+});

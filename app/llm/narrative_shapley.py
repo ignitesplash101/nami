@@ -66,6 +66,7 @@ def compute_narrative_shapley(
             market_date=market_date,
             portfolio_key=original_result.portfolio_key,
             model_id=config.vertex_model_id,
+            language=original_result.language,
         )
     N = len(sub_narratives)
     if N < 2 or N > 4:
@@ -103,6 +104,7 @@ def compute_narrative_shapley(
             cache=cache,
             market_date=market_date,
             pinned_event_ids=pinned_ids,
+            language=original_result.language,
         )
         return float(sub_result.portfolio_pnl.total_pnl)
 

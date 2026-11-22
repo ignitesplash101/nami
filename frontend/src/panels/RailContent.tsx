@@ -3,11 +3,9 @@ import { Activity } from "lucide-react";
 import { AccessPanel } from "./AccessPanel";
 import { PortfolioPanel } from "./PortfolioPanel";
 import type { HoldingRow, HoldingUnits, PortfolioMode } from "../holdings";
+import { useLanguage } from "../i18n";
 import type { AccessResponse, SamplePortfolio } from "../types";
 
-/** The rail's shared content: brand lockup + portfolio + access. Rendered
- * exactly once — inline <aside> on desktop OR inside RailDrawer on compact —
- * so the panels' local state never forks between two mounted copies. */
 export function RailContent({
   access,
   onAccessChange,
@@ -47,13 +45,14 @@ export function RailContent({
   setCustomBenchmark: (ticker: string) => void;
   onOpenOperations?: () => void;
 }) {
+  const { t } = useLanguage();
   return (
     <>
       <div className="brand-block">
         <span className="brand-seal" aria-hidden="true">波</span>
         <div>
           <div className="brand-title">nami</div>
-          <p>Hypothetical stress explorer</p>
+          <p>{t("Hypothetical stress explorer")}</p>
         </div>
       </div>
       {access?.access_mode === "admin" && onOpenOperations ? (
@@ -63,7 +62,7 @@ export function RailContent({
           onClick={onOpenOperations}
           aria-label="Open operations console"
         >
-          <Activity size={15} /> Operations console
+          <Activity size={15} /> {t("Operations console")}
         </button>
       ) : null}
       <PortfolioPanel
@@ -83,8 +82,11 @@ export function RailContent({
         customBenchmark={customBenchmark}
         setCustomBenchmark={setCustomBenchmark}
       />
-      {/* Access sits last: the portfolio is the rail's subject; unlocking is rare. */}
-      <AccessPanel access={access} onAccessChange={onAccessChange} passcodeInputRef={passcodeInputRef} />
+      <AccessPanel
+        access={access}
+        onAccessChange={onAccessChange}
+        passcodeInputRef={passcodeInputRef}
+      />
     </>
   );
 }

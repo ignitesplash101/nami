@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import { useLanguage } from "./i18n";
 import { scrollBehavior } from "./motion";
 import { OverlayShell } from "./OverlayShell";
 
@@ -11,21 +12,38 @@ interface MethodologySection {
   hasExample: boolean;
 }
 
+function cleanMarkdownPreview(raw: string): string {
+  const plain = raw
+    .replace(/^>\s*/gm, "")
+    .replace(/^[-*+]\s+/gm, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  return plain.length > 260 ? plain.slice(0, 257).trimEnd() + "…" : plain;
+}
+
 function parseMethodologySections(markdown: string): MethodologySection[] {
   return markdown
     .split(/\n---\n/)
     .filter((s) => s.trim())
-    .map((section) => {
+    .map((rawSection, index) => {
+      const slugComment = rawSection.match(/<!--\s*slug:\s*([a-z0-9-]+)\s*-->/i);
+      const section = rawSection.replace(/<!--\s*slug:\s*[a-z0-9-]+\s*-->\s*/gi, "").trim();
       const headingMatch = section.match(/^#+\s+(.+)/m);
       const title = headingMatch?.[1] ?? "Overview";
-      const slug = title
+      const derivedSlug = title
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/(^-|-$)/g, "");
+      const slug = slugComment?.[1]?.toLowerCase() || derivedSlug || `section-${index}`;
       const afterHeading = section.replace(/^#+\s+.+\n?/, "").trim();
       const paragraphs = afterHeading.split(/\n\n/);
-      const summary = paragraphs[0]?.replace(/^>\s*/gm, "").trim() ?? "";
-      const hasExample = /worked example/i.test(section);
+      const summary = cleanMarkdownPreview(paragraphs[0] ?? "");
+      const hasExample = /worked example|具体例/i.test(section);
       return { title, slug, summary, body: section, hasExample };
     });
 }
@@ -34,14 +52,15 @@ export function MethodologyDrawer({
   markdown,
   isOpen,
   initialSection,
-  onClose,
+  onClose
 }: {
   markdown: string;
   isOpen: boolean;
   initialSection: string | null;
   onClose: () => void;
 }) {
-  const sections = parseMethodologySections(markdown);
+  const { t } = useLanguage();
+  const sections = useMemo(() => parseMethodologySections(markdown), [markdown]);
   const [activeSlug, setActiveSlug] = useState<string | null>(null);
   const [expandedSlugs, setExpandedSlugs] = useState<Set<string>>(new Set());
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -66,12 +85,13 @@ export function MethodologyDrawer({
 
     setExpandedSlugs((prev) => new Set([...prev, match.slug]));
 
-    requestAnimationFrame(() => {
+    const rafId = requestAnimationFrame(() => {
       const el = sectionRefs.current.get(match.slug);
       if (el) {
         el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
       }
     });
+    return () => cancelAnimationFrame(rafId);
   }, [isOpen, initialSection, sections]);
 
   useEffect(() => {
@@ -98,26 +118,23 @@ export function MethodologyDrawer({
     return () => observer.disconnect();
   }, [isOpen, sections]);
 
-  const scrollToSection = useCallback(
-    (slug: string) => {
-      setExpandedSlugs((prev) => new Set([...prev, slug]));
-      requestAnimationFrame(() => {
-        const el = sectionRefs.current.get(slug);
-        if (el) {
-          el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
-        }
-      });
-    },
-    []
-  );
+  const scrollToSection = useCallback((slug: string) => {
+    setExpandedSlugs((prev) => new Set([...prev, slug]));
+    requestAnimationFrame(() => {
+      const el = sectionRefs.current.get(slug);
+      if (el) {
+        el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+      }
+    });
+  }, []);
 
   return (
     <OverlayShell
       isOpen={isOpen}
       onClose={onClose}
       className="drawer-panel"
-      ariaLabel="Methodology"
-      title="Methodology"
+      ariaLabel={t("Methodology")}
+      title={t("Methodology")}
     >
       <nav className="drawer-nav">
         {sections.map((section) => (

@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.llm.schemas import ScenarioResult
+from app.llm.schemas import ScenarioResult, SupportedLanguage
 
 
 class Permissions(BaseModel):
@@ -181,6 +181,8 @@ class ScenarioRunRequest(BaseModel):
     # Benchmark ticker for relative (active) return. None falls back to the sample
     # portfolio's own benchmark; custom books must pass one to get an active return.
     benchmark: str | None = None
+    # Output language for LLM narrative / reasoning ("en" or "ja").
+    language: SupportedLanguage = "en"
 
 
 class BookProfileRequest(BaseModel):

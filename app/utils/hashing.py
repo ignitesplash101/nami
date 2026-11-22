@@ -31,6 +31,7 @@ def scenario_cache_key(
     pinned_event_ids: list[str] | None = None,
     structured_thinking_level: str | None = None,
     selection_thinking_level: str | None = None,
+    language: str = "en",
 ) -> str:
     """SHA256 hex digest of normalized inputs.
 
@@ -71,5 +72,10 @@ def scenario_cache_key(
         payload_obj["structured_thinking_level"] = structured_thinking_level
     if selection_thinking_level:
         payload_obj["selection_thinking_level"] = selection_thinking_level
+    if language and language != "en":
+        # Non-default output languages produce distinct narratives/reasonings
+        # and must not collide with English cache entries; omitted for default
+        # "en" so English keys remain byte-identical.
+        payload_obj["language"] = language
     payload = json.dumps(payload_obj, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()

@@ -17,11 +17,9 @@ Every endpoint that calls Vertex AI / Gemini is gated as follows in [app/api/mai
 | `POST /api/saved-scenarios` and all Firestore endpoints | **403** ([main.py:408–410](../app/api/main.py)) | Firestore writes, no LLM | Firestore-only |
 | `GET /api/portfolios/samples`, `/api/scenarios/samples`, `/api/health`, `/api/access`, `/api/meta`, `/api/docs/methodology`, `/api/portfolio/validate` | open | open | $0 (no LLM) |
 
-The LLM figures above are conservative budget-breaker estimates using the
-$1.50/$7.50 post-promotion rates and measured historical token usage. Gemini 3.8
-Flash is billed at $0.75/$3.75 through 2026-12-31, so equal token usage costs about
-half as much during the introductory period. The breaker deliberately keeps the
-higher rates so it does not begin under-counting when the promotion expires.
+The LLM figures above are conservative budget-breaker estimates using Gemini 4
+Hydrogen's standard global list prices ($1.50/$7.50 per 1M input/output tokens;
+output includes thinking tokens) and measured historical token usage.
 
 **Visitor cost ceiling — the sample matrix is NOT the bound.** It is tempting to say: 4 sample scenarios × 4 sample portfolios = 16 combinations × ~$0.08 = a few dollars a week, done. That was this document's claim until 2026-07-26, and **it was wrong**. `_resolve_scenario_text` ([main.py](../app/api/main.py)) accepts *arbitrary* visitor scenario text before it ever checks the sample key — deliberately, per the Phase 17 design, and the endpoint's own 403 says so ("a sample scenario **or custom scenario text**"). A visitor can mint an unbounded number of distinct cache keys.
 
@@ -36,7 +34,7 @@ so the **cost cap binds first**, at roughly $25/day (~$750/month worst case), pl
 
 The cache (GCS, 7-day TTL, [`app/data/cache.py`](../app/data/cache.py)) still absorbs identical requests at $0, and the daily **run cap** counts **paid runs only** — a cache hit makes zero model calls and is not charged against it. (Until Phase 36 the counter incremented on every request, so cached traffic could exhaust the cap and 429 legitimate free visitors at no saving.) Concurrent identical requests are also collapsed by a per-key single-flight, so a burst on one scenario computes once rather than N times.
 
-**Standing cost: the daily pre-warm.** [`.github/workflows/prewarm.yml`](../.github/workflows/prewarm.yml) runs [`scripts/prewarm_samples.py`](../scripts/prewarm_samples.py) at 21:30 UTC on weekdays, warming every sample combination just after the 16:00 ET as-of rollover. Measured effect: a cold combination takes ~55s, a warm one ~0.4s. Cost is **~$1.30 per trading day (~$27/month)** and it is genuinely additional — on a day nobody visits a given combination, that combination's warm is wasted. Trim it with the workflow's `limit` input or by shrinking the sample sets.
+**Standing cost: the daily pre-warm.** [`.github/workflows/prewarm.yml`](../.github/workflows/prewarm.yml) runs [`scripts/prewarm_samples.py`](../scripts/prewarm_samples.py) at 21:30 UTC on weekdays with a default `--limit 16` (top 4 scenarios × 4 portfolios out of the 9 curated sample scenarios), warming the primary combinations just after the 16:00 ET as-of rollover without doubling standing spend. Measured effect: a cold combination takes ~55s, a warm one ~0.4s. Cost is **~$1.30 per trading day (~$27/month)** and it is genuinely additional — manual `workflow_dispatch` can pass `limit: "0"` to warm all 36 combinations when desired.
 
 **Admin cost ceiling**: admin calls use the same paid-run and estimated-cost breakers.
 The passcode expands access to arbitrary books, adjustments, and multi-call theme
