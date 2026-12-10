@@ -35,9 +35,13 @@ export function SaveScenarioDialog({
   const [name, setName] = useState("");
   const [tagsInput, setTagsInput] = useState("");
   const [notes, setNotes] = useState("");
-  const [ownerLabel, setOwnerLabel] = useState(
-    () => window.localStorage.getItem(OWNER_LABEL_KEY) ?? ""
-  );
+  const [ownerLabel, setOwnerLabel] = useState(() => {
+    try {
+      return window.localStorage.getItem(OWNER_LABEL_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
   const [error, setError] = useState<ApiError | string | null>(null);
   const [saving, setSaving] = useState(false);
   const nameRef = useRef<HTMLInputElement>(null);
@@ -57,7 +61,11 @@ export function SaveScenarioDialog({
     }
     setError(null);
     setSaving(true);
-    window.localStorage.setItem(OWNER_LABEL_KEY, ownerLabel);
+    try {
+      window.localStorage.setItem(OWNER_LABEL_KEY, ownerLabel);
+    } catch {
+      // Storage blocked in private browsing — still allow save.
+    }
     try {
       const tags = tagsInput
         .split(",")

@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Command } from "lucide-react";
+import { useLanguage } from "./i18n";
 import { OverlayShell } from "./OverlayShell";
 
 export interface CommandAction {
@@ -21,6 +22,7 @@ interface CommandPaletteProps {
  * substring filter, no dependency. Esc/scroll-lock come from the parent useOverlay.
  */
 export function CommandPalette({ isOpen, onClose, actions }: CommandPaletteProps) {
+  const { t } = useLanguage();
   const inputRef = useRef<HTMLInputElement>(null);
   const idBase = useId();
   const listboxId = `${idBase}-command-listbox`;
@@ -92,7 +94,7 @@ export function CommandPalette({ isOpen, onClose, actions }: CommandPaletteProps
         <input
           ref={inputRef}
           className="command-input"
-          placeholder="Type a command…"
+          placeholder={t("Type a command…")}
           value={query}
           onChange={(event) => {
             setQuery(event.target.value);
@@ -127,7 +129,7 @@ export function CommandPalette({ isOpen, onClose, actions }: CommandPaletteProps
       </ul>
       {filtered.length === 0 ? (
         <p className="command-empty" role="status" aria-live="polite">
-          No matching commands
+          {t("No matching commands")}
         </p>
       ) : null}
     </OverlayShell>

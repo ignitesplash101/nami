@@ -22,10 +22,21 @@ them.
 
 ## Understand the portfolio first
 
-The portfolio profile is an engine-only workflow: it uses no language-model calls.
-It shows the weighted factor exposures that scenario shocks will hit, per-position
-fit quality, usable history, idiosyncratic volatility, and the portfolio's one-week
-idiosyncratic dispersion floor.
+The *Your book* workbench provides four zero-LLM engine workflows:
+
+- **Book profile** computes weighted factor exposures that scenario shocks will hit,
+  per-position fit quality, usable history, idiosyncratic volatility, and the
+  portfolio's one-week idiosyncratic dispersion floor.
+- **Event replay** pushes every curated historical stress episode through the
+  current portfolio's estimated betas with keyword/tag filtering and one-click
+  scenario seeding.
+- **Stress sandbox** lets you dial hypothetical factor shocks directly against the
+  book's betas and invoke **Complete correlated factors** (Ledoit–Wolf Gaussian
+  conditioning + live Mahalanobis plausibility scoring) without spending LLM budget.
+- **9-scenario Stress pack** scores either the active book or **any custom
+  ticker/CSV portfolio** (open to visitors at `$0` LLM cost) across all 9 curated
+  macro scenarios in one vectorized pass, returning a ranked vulnerability scorecard
+  and one-click deep-run seeding.
 
 Sample books use a dated, frozen snapshot of capitalization weights and descriptive
 tags. That makes runs reproducible and prevents runtime data drift. Custom books can
@@ -48,6 +59,11 @@ Nami provides several deliberately different comparisons:
   edge for this portfolio, creating exact best, base, and worst engine outcomes.
 - **Idiosyncratic dispersion** reports a residual-risk floor; it is explicitly not
   presented as a confidence interval.
+- **Covariance coherence & correlated completion** evaluates the scenario's explicit
+  factor shocks against the 3-year Ledoit–Wolf shrunk covariance matrix on demand
+  (zero LLM), surfacing the joint Mahalanobis plausibility band (`typical`,
+  `stressed`, `extreme`, `tail`) alongside *Direct shocked factors P&L* versus
+  *With correlated completion*.
 
 One shared Evidence & bounds surface puts those ranges on a comparable scale. It
 also calls out shocks with no enforced historical band, scenarios outside their own
@@ -61,22 +77,29 @@ quantitative-engine tracking error from scenario-interpretation error.
 ## Explore and preserve the result
 
 An analyst can adjust structured shocks with sliders or a short natural-language
-instruction without repeating analog selection or evidence gathering. Notional
-values update dollar P&L immediately, while marked portfolios use date-appropriate
-prices and fail closed when a required mark or currency conversion is unavailable.
+instruction without repeating analog selection or evidence gathering, or use the
+zero-LLM **Quick What-If & Hedge Explorer** to scale severity (`0.25×–2.5×`) and test
+shifts into `CASH`, defensive factor sleeves (`SHY`, `GLD`, `USMV`, `XLP`, `XLE`), or
+trimming the top losing holding without mutating canonical results. Notional values
+update dollar P&L immediately, while marked portfolios use date-appropriate prices
+and fail closed when a required mark or currency conversion is unavailable.
 
-Backdated runs enforce no-look-ahead rules on events and market data. Their reports
-also disclose two unavoidable caveats: the language model itself is not restored to
-a historical vintage, and sample-book weights come from today's dated snapshot.
+Backdated runs enforce no-look-ahead rules on events and market data (dropping
+pre-launch factors cleanly for pre-2019 vintages). Their reports also disclose two
+unavoidable caveats: the language model itself is not restored to a historical
+vintage, and sample-book weights come from today's dated snapshot.
 
 Named portfolios retain immutable dated holding snapshots. Saved analyses contain
 their complete result, exact holdings, selected events, notes, tags, and
-reproducibility metadata. Permalinks reopen the stored record without relying on a
-live cache or a changing event registry.
+reproducibility metadata. Admin permalinks (`?saved=`) reopen private library records,
+while **Read-only share links** (`?share=<token>`) publish immutable 30-day public
+snapshots with the verbatim educational disclaimer attached.
 
 Analyst tables use tabular numerals, sorting, and wide-table overflow affordances.
-A protected UTF-8 export bundle captures the complete result, while the event replay
-and operations surfaces keep their own purpose-specific exports.
+A protected UTF-8 ZIP bundle captures the complete result, **Copy brief** produces a
+bilingual Markdown executive summary, **Tearsheet** renders a 1600×1040 Kuroshio or
+Washi PNG tearsheet on demand, and the event replay, stress pack, and operations
+surfaces keep their own CSV exports.
 
 ## Inspect the methodology
 
@@ -115,9 +138,9 @@ browser text scaling, and touch targets sized for compact screens. Responsive ch
 cover widths from 320 to 1920 pixels, both visual themes, horizontal overflow, compact
 targets, and 200% text scaling.
 
-The first-load script is 96.21 KiB compressed, the complete on-demand chart path
-is 10.61 KiB compressed, and the stylesheet is 14.64 KiB compressed. Release
+The first-load script is 91.42 KiB compressed, the complete on-demand chart path
+is 10.65 KiB compressed, and the stylesheet is 19.00 KiB compressed. Release
 checks enforce 100 KiB, 45 KiB, and 25 KiB budgets, respectively. Heavy chart,
-methodology, comparison, brief-export, and Japanese-dictionary code loads only
-when needed, and immutable
-content-hashed assets make repeat visits fast.
+methodology, book analytics (including the Stress Pack), comparison, coherence,
+tearsheet PNG, brief-export, and Japanese-dictionary code loads only when needed,
+and immutable content-hashed assets make repeat visits fast.

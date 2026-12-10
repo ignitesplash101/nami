@@ -11,8 +11,24 @@ See `docs/methodology.md` for the framing.
 
 from __future__ import annotations
 
+import hashlib
+import threading
+from collections import OrderedDict
+from typing import Any
+
 import numpy as np
 import pandas as pd
+
+# Bounded LRU cache of fitted shap.LinearExplainer instances.
+# LinearExplainer._estimate_transforms runs 1000 * M pure-Python permutation
+# iterations (~1.6-8s depending on CPU) that depend ONLY on (coefs, background)
+# and NOT on shock_vec — once fitted, explainer.shap_values(shock_vec) is a
+# read-only ~0.1ms matmul. Caching by (coefs, background) makes repeated runs on
+# the same portfolio, every shock adjustment, and subsets 2..15 of narrative
+# decomposition near-instant.
+_EXPLAINER_CACHE_MAX = 64
+_EXPLAINER_LOCK = threading.Lock()
+_EXPLAINER_CACHE: OrderedDict[tuple[bytes, tuple[int, int], bytes], Any] = OrderedDict()
 
 
 def naive_attribution(
@@ -231,6 +247,67 @@ def grouped_attribution_from_full(
     return out
 
 
+def _explainer_cache_key(
+    coefs: np.ndarray,
+    background: np.ndarray,
+) -> tuple[bytes, tuple[int, int], bytes]:
+    c_arr = np.ascontiguousarray(coefs, dtype=np.float64)
+    bg_arr = np.ascontiguousarray(background, dtype=np.float64)
+    bg_digest = hashlib.blake2b(bg_arr.tobytes(), digest_size=16).digest()
+    return (c_arr.tobytes(), (int(bg_arr.shape[0]), int(bg_arr.shape[1])), bg_digest)
+
+
+def _get_or_fit_linear_explainer(
+    *,
+    coefs: np.ndarray,
+    background: np.ndarray,
+) -> Any:
+    """Return a cached fitted shap.LinearExplainer for `(coefs, background)`."""
+    key = _explainer_cache_key(coefs, background)
+    with _EXPLAINER_LOCK:
+        cached = _EXPLAINER_CACHE.get(key)
+        if cached is not None:
+            _EXPLAINER_CACHE.move_to_end(key)
+            return cached
+
+    import shap  # local import: only paid when this code runs
+
+    masker = shap.maskers.Impute(background)
+    explainer = shap.LinearExplainer((coefs, 0.0), masker)
+    with _EXPLAINER_LOCK:
+        _EXPLAINER_CACHE[key] = explainer
+        _EXPLAINER_CACHE.move_to_end(key)
+        while len(_EXPLAINER_CACHE) > _EXPLAINER_CACHE_MAX:
+            _EXPLAINER_CACHE.popitem(last=False)
+    return explainer
+
+
+def warm_full_conditional_explainer(
+    betas: pd.DataFrame,
+    weights: pd.Series,
+    factor_returns_history: pd.DataFrame,
+    *,
+    min_background_rows: int = 52,
+) -> None:
+    """Pre-fit and cache the full-universe LinearExplainer off the tail path.
+
+    Because the full explainer depends only on portfolio betas/weights and
+    factor history (never on the LLM's proposed shocks), `run_scenario` can fit
+    it in the background while the ~45s Gemini chain runs.
+    """
+    factor_names = list(betas.columns)
+    bg = factor_returns_history.reindex(columns=factor_names).dropna(how="any")
+    if len(bg) < min_background_rows:
+        return
+    aggregated_coefs = (
+        (weights.reindex(betas.index).fillna(0.0) @ betas)
+        .reindex(factor_names)
+        .fillna(0.0)
+        .to_numpy()
+    )
+    _get_or_fit_linear_explainer(coefs=aggregated_coefs, background=bg.to_numpy())
+
+
 def _shap_linear_values(
     *,
     coefs: np.ndarray,
@@ -238,9 +315,6 @@ def _shap_linear_values(
     shock_vec: np.ndarray,
 ) -> np.ndarray:
     """Shared shap.LinearExplainer wrapper. Returns a 1-D ndarray of length F."""
-    import shap  # local import: only paid when this code runs
-
-    masker = shap.maskers.Impute(background)
-    explainer = shap.LinearExplainer((coefs, 0.0), masker)
+    explainer = _get_or_fit_linear_explainer(coefs=coefs, background=background)
     raw = explainer.shap_values(shock_vec)
     return np.asarray(raw).reshape(-1)

@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  adjustScenarioShocks,
   decomposeScenarioStream,
   deriveErrorKind,
   getAccess,
+  getStatus,
   profileBook,
   runScenarioStream,
   toApiError
@@ -80,7 +82,9 @@ describe("deriveErrorKind", () => {
     expect(deriveErrorKind(413, null)).toBe("too_large");
     expect(deriveErrorKind(422, null)).toBe("validation");
     expect(deriveErrorKind(429, "something-new")).toBe("rate_limited");
+    expect(deriveErrorKind(502, null)).toBe("unavailable");
     expect(deriveErrorKind(503, null)).toBe("unavailable");
+    expect(deriveErrorKind(504, null)).toBe("unavailable");
     expect(deriveErrorKind(500, null)).toBe("unknown");
     expect(deriveErrorKind(null, null)).toBe("network");
   });
@@ -292,29 +296,138 @@ describe("SSE keepalives and long-request timeouts (Phase 30)", () => {
     expect(stages).toEqual(["done"]); // comments are never surfaced as events
   });
 
-  it("a mid-stream connection drop carries the honest retry copy, kind network", async () => {
+  it("a mid-stream connection drop retries cleanly then carries the honest retry copy, kind network", async () => {
     const reader = {
       read: () => Promise.reject(new TypeError("network connection was lost"))
     };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() =>
-        Promise.resolve({
+    const fetchMock = vi.fn(() =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers(),
+        body: { getReader: () => reader }
+      } as unknown as Response)
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const reconnecting: number[] = [];
+    const promise = runScenarioStream({ scenario_text: "x" }, () => {}, {
+      onReconnecting: (attempt) => reconnecting.push(attempt)
+    }).catch((exc) => exc);
+    await vi.advanceTimersByTimeAsync(3_000);
+    const error = await promise;
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.kind).toBe("network");
+    expect(error.detail).toMatch(/^Connection dropped mid-run/);
+    expect(reconnecting).toEqual([1, 2]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("recovers automatically on reconnect after a transient mid-stream drop", async () => {
+    const result = { result: { scenario_text: "recovered" } };
+    let call = 0;
+    const fetchMock = vi.fn(() => {
+      call += 1;
+      if (call === 1) {
+        return Promise.resolve({
           ok: true,
           status: 200,
           statusText: "OK",
           headers: new Headers(),
-          body: { getReader: () => reader }
-        } as unknown as Response)
-      )
-    );
-    const error = await runScenarioStream({ scenario_text: "x" }, () => {}).catch((exc) => exc);
-    expect(error).toBeInstanceOf(ApiError);
-    expect(error.kind).toBe("network");
-    expect(error.detail).toMatch(/^Connection dropped mid-run/);
+          body: {
+            getReader: () => ({
+              read: () => Promise.reject(new TypeError("network connection was lost"))
+            })
+          }
+        } as unknown as Response);
+      }
+      return Promise.resolve(
+        sseResponse([
+          ": connected\r\n\r\n",
+          `data:${JSON.stringify({ stage: "done", result })}`
+        ])
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const reconnecting: number[] = [];
+    const promise = runScenarioStream({ scenario_text: "x" }, () => {}, {
+      onReconnecting: (attempt) => reconnecting.push(attempt)
+    });
+    await vi.advanceTimersByTimeAsync(800);
+    const final = await promise;
+    expect(final).toEqual(result);
+    expect(reconnecting).toEqual([1]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("long plain requests time out with kind timeout, never network", async () => {
+  it("aborts immediately during reconnect backoff when cancelled", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("Failed to fetch"))));
+    const controller = new AbortController();
+    const promise = runScenarioStream({ scenario_text: "x" }, () => {}, {
+      signal: controller.signal
+    });
+    const expectation = expect(promise).rejects.toMatchObject({ kind: "cancelled" });
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort();
+    await expectation;
+  });
+
+  it("streams profileBook over SSE and retries transient 502s on non-boot GETs", async () => {
+    const profile = { portfolio_name: "US tech", as_of: "2026-12-09", factor_exposures: {}, per_name: [], idio_band_weekly: 0.01, n_factors: 1 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/portfolios/profile-stream") {
+          return Promise.resolve(
+            sseResponse([
+              ": connected\n\n",
+              ": keepalive\n\n",
+              `data: ${JSON.stringify({ stage: "done", result: profile })}\n\n`
+            ])
+          );
+        }
+        return Promise.resolve(jsonErrorResponse(502, "Bad Gateway"));
+      })
+    );
+    await expect(profileBook({ portfolio_key: "us_tech_growth" })).resolves.toEqual(profile);
+
+    let statusCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        statusCalls += 1;
+        if (statusCalls === 1) return Promise.resolve(jsonErrorResponse(502, "Bad Gateway"));
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          headers: new Headers({ "Content-Type": "application/json" }),
+          json: () => Promise.resolve({ ready: true })
+        } as unknown as Response);
+      })
+    );
+    const statusPromise = getStatus();
+    await vi.advanceTimersByTimeAsync(400);
+    await expect(statusPromise).resolves.toEqual({ ready: true });
+    expect(statusCalls).toBe(2);
+
+    // adjustScenarioShocks streams SSE too (no blind retry on non-idempotent LLM edit).
+    const adjusted = { result: { scenario_text: "adj" } };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        expect(url).toBe("/api/scenarios/adjust-shocks-stream");
+        return Promise.resolve(
+          sseResponse([`data: ${JSON.stringify({ stage: "done", result: adjusted })}\n\n`])
+        );
+      })
+    );
+    await expect(
+      adjustScenarioShocks({ cache_key: "k", overrides: { SPY: -0.1 } })
+    ).resolves.toEqual(adjusted);
+  });
+
+  it("long streaming requests time out with kind timeout, never network", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(

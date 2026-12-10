@@ -1,6 +1,7 @@
 #!include:.gitignore
 
 # Additional excludes for Cloud Build uploads
+# Keep tests/ uploaded so cloudbuild.yaml's backend-tests gate runs on manual
+# `gcloud builds submit`; .dockerignore still excludes tests/ from the image.
 .git/
-tests/
 docs/screenshots/

@@ -16,7 +16,8 @@ rate limiter and run cap remain as backstops.
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from app.config import Config
@@ -50,18 +51,20 @@ class RunCapExceededError(BudgetExceededError):
 
 @dataclass
 class RunTelemetry:
-    """Request-scoped accumulator for paid Gemini usage."""
+    """Request-scoped accumulator for paid Gemini usage (thread-safe)."""
 
     calls: int = 0
     tokens_in: int = 0
     tokens_out: int = 0
     est_cost_usd: float = 0.0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def record(self, *, tokens_in: int, tokens_out: int, cost: float) -> None:
-        self.calls += 1
-        self.tokens_in += tokens_in
-        self.tokens_out += tokens_out
-        self.est_cost_usd += cost
+        with self._lock:
+            self.calls += 1
+            self.tokens_in += tokens_in
+            self.tokens_out += tokens_out
+            self.est_cost_usd += cost
 
 
 def today_key() -> str:
@@ -128,28 +131,39 @@ class MeteredGeminiClient(GeminiClient):
         self._cap = config.daily_llm_cost_cap_usd
         self._estimate = cost_usd(_RESERVE_TOKENS_IN, _RESERVE_TOKENS_OUT, config)
         # One client is built per request, so instance state is request state: this
-        # books exactly one run for a request no matter how many calls it fans out to.
+        # books exactly one run for a request no matter how many calls it fans out to
+        # (including concurrent subset threads in `compute_narrative_shapley`).
+        self._run_lock = threading.Lock()
         self._run_counted = False
 
     def _generate_content(self, *, contents: object, config: object) -> object:
+        # Atomically claim the single run-count bit under lock so parallel
+        # narrative-Shapley threads never double-book `runs`.
+        with self._run_lock:
+            should_count_run = not self._run_counted
+            if should_count_run:
+                self._run_counted = True
+
         did_reserve = False
         try:
-            did_reserve = self._store.reserve_budget(self._day, self._estimate, cap=self._cap)
+            # Fold `count_run` into the reservation transaction when this is the
+            # request's first paid call, eliminating a separate Firestore txn.
+            did_reserve = self._store.reserve_budget(
+                self._day, self._estimate, cap=self._cap, count_run=should_count_run
+            )
             if not did_reserve:
+                if should_count_run:
+                    with self._run_lock:
+                        self._run_counted = False
                 raise BudgetExceededError("Daily LLM budget cap reached; try again tomorrow.")
         except BudgetExceededError:
             raise
         except Exception:
             # Store/infra error — fail open, proceed without a reservation.
             did_reserve = False
-
-        if not self._run_counted:
-            # Booked here, past the budget gate and immediately before the first
-            # real model call: a cache hit never reaches this line, and a request
-            # rejected by the cost breaker never performed a run.
-            self._run_counted = True
-            with contextlib.suppress(Exception):
-                self._store.increment_daily_run(self._day)
+            if should_count_run:
+                with contextlib.suppress(Exception):
+                    self._store.increment_daily_run(self._day)
 
         reserved_amt = self._estimate if did_reserve else 0.0
         try:

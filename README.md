@@ -7,7 +7,7 @@
 
 **波** — an evidence-aware scenario explorer for equity portfolios.
 
-**[🚀 Live demo →](https://nami-wy4mdlp7hq-an.a.run.app)** · Visitor mode runs sample scenarios against sample portfolios with no signup. Free-text scenarios, custom portfolios, backdating, and saved analytics require an admin passcode.
+**[🚀 Live demo →](https://nami-wy4mdlp7hq-an.a.run.app)** · Visitor mode runs sample scenarios and free-text stress prompts on sample portfolios, scores **any custom portfolio (tickers/CSV)** across all 9 curated macro shocks in the `$0`-LLM Stress Pack, inspects Ledoit–Wolf shock coherence, explores linear hedges, downloads 1600×1040 PNG tearsheets, and views read-only `?share=` snapshots — with no signup. Full LLM runs on custom portfolios/MTM, shock adjustments, backdating, saved libraries, and share-link publishing require an admin passcode.
 
 Describe a hypothetical market shock in natural language. Nami turns it into a
 transparent, portfolio-level impact analysis built from cited evidence, historical
@@ -65,8 +65,12 @@ Every saved result carries full reproducibility metadata (model id, prompt versi
 - **Reproducible records.** Saved analyses carry their holdings, analogs, versions,
   effective dates, and engine settings so they can be reconstructed later.
 - **Bilingual EN / 日本語 workbench.** Switch between English and Japanese in the topbar or command palette: UI chrome, curated sample scenarios, factor labels, the in-app methodology drawer (`/api/docs/methodology?lang=ja`), executive Markdown briefs, and live Gemini narratives/reasoning all adapt seamlessly, with separate cache keys per language.
-- **Zero-LLM decision utilities.** Compare any two session runs side by side (`Compare` studio), scale scenario severity or add a zero-beta `CASH` cushion interactively (`Quick What-If`), stress-test profiled portfolio betas directly (`Stress sandbox`), filter and seed scenarios from the 31-event historical replay screen, or copy a structured Markdown executive brief in one click.
-- **Product, not notebook.** Responsive interaction ("Sumi & Mineral" dual-theme architectural studio), accessible controls, streaming progress, exports, operational guardrails, and automated release checks are built in.
+- **Instant custom-portfolio 9-scenario Stress Pack (`$0` LLM).** Inside *Your book → Stress pack*, any visitor can paste arbitrary Yahoo Finance tickers or CSV weights and score their book across all 9 curated macro shocks in a single vectorized pass (reusing today's cached macro shocks with transparent historical-analog median fallback), ranked worst-first with a vulnerability scorecard and one-click deep-run seeding.
+- **Zero-LLM quant decision utilities.**
+  - **Coherent shock completion & Mahalanobis plausibility:** Ledoit–Wolf shrunk 3-year factor covariance computes Gaussian conditional completion (`s_u = Σ_ua Σ_aa⁻¹ a`) and exact joint χ² plausibility (`typical | stressed | extreme | tail`) both in the *Stress sandbox* and on every Results *Drivers* tab (*Direct shocked factors P&L* vs *With correlated completion*).
+  - **Hedge & Rebalance Explorer (`Quick What-If`):** Scale scenario severity (`0.25×–2.5×`) and shift `0–50%` into `CASH`, defensive factor sleeves (`SHY`, `GLD`, `USMV`, `XLP`, `XLE` using the scenario's own proposed shocks), or `Trim top loser` without mutating canonical results or exports.
+  - **Side-by-side Compare studio, 31-event replay screen, visual PNG tearsheets, & read-only share links:** Compare any two session runs, filter and seed scenarios from historical replays, download a theme-aware 1600×1040 PNG executive tearsheet (with embedded disclaimer) or Markdown brief, or publish immutable 30-day `?share=<token>` read-only links.
+- **Product, not notebook.** Responsive "Kuroshio & Washi" dual-theme architectural studio with bespoke contour-wave artwork, end-to-end Vertex AI & SSE streaming with 5s heartbeats and automatic client reconnect, accessible controls, ZIP/PNG/Markdown exports, operational guardrails, and automated release checks (91.42 KiB gzip initial JS).
 
 See the **[complete feature tour](docs/feature-tour.md)** for the portfolio analytics,
 validation surfaces, analyst workflows, and production controls behind the demo.
@@ -75,10 +79,11 @@ validation surfaces, analyst workflows, and production controls behind the demo.
 
 - **Python 3.12** + **FastAPI** backend
 - **React + TypeScript + Vite + React-owned SVG/D3 scales** frontend (`frontend/`)
-- **Vertex AI / Gemini 4 Hydrogen (`gemini-4-hydrogen`)** for the LLM calls (3 sub-calls per scenario, grounded with point-in-time VIX/term-structure/drawdown regime snapshots plus live news & put-call/sentiment search)
-- **yfinance** for historical price data, cached in **Google Cloud Storage** (parquet) with 24-hour TTL
-- **GCS** also holds the scenario response cache (JSON, 7-day TTL — the de-dup layer)
-- **Firestore** (added Phase 11) for saved scenarios, named portfolios, dated snapshots, plus daily usage/budget counters, the auth-throttle, and the audit log
+- **Vertex AI / Gemini 4 Hydrogen (`gemini-4-hydrogen`)** via the streaming `generate_content_stream` API with bounded retries (3 sub-calls per scenario, grounded with point-in-time VIX/term-structure/drawdown regime snapshots plus live news & put-call/sentiment search)
+- **End-to-end SSE streaming** across `/api/scenarios/run-stream`, `/api/scenarios/decompose-stream`, `/api/scenarios/adjust-shocks-stream`, `/api/portfolios/profile-stream`, `/api/portfolios/events-replay-stream`, and `/api/portfolios/stress-pack-stream` with 5s keepalive heartbeats, immediate flush, GZip bypass, and automatic frontend reconnect
+- **yfinance** for historical price data (with transient partial-batch retry), cached in **Google Cloud Storage** (parquet) with 24-hour TTL (plus 30-day event-matrix cache)
+- **GCS** also holds the scenario response cache (JSON, 7-day TTL — the de-dup layer) alongside a bounded in-process hot LRU + cached `shap.LinearExplainer` pool
+- **Firestore** for saved scenarios, named portfolios, dated snapshots, immutable 30-day public `shared_snapshots`, plus daily usage/budget counters, the auth-throttle, and the audit log
 - **slowapi** for per-IP rate limiting; optional **Sentry** for error tracking (no-op unless `SENTRY_DSN` is set)
 - **Cloud Run** for the deployed app, with **Secret Manager** for the admin passcode and **Cloud Build** (`nami-main-push` trigger) for CI/CD
 
@@ -86,9 +91,9 @@ Region split: Cloud Run + GCS + Firestore + Artifact Registry in `asia-northeast
 
 ## Visitor vs admin
 
-The deployed app is publicly viewable. Visitor mode allows running curated sample scenarios or custom stress text against sample portfolios only — enough to demo the engine without exposing custom holdings, backdating, MTM, saved analytics, or other admin-only workflows to the open internet.
+The deployed app is publicly viewable. Visitor mode allows running curated sample scenarios or custom stress text against sample portfolios, running the `$0`-LLM 9-scenario Stress Pack on **any custom ticker/CSV portfolio**, checking Ledoit–Wolf shock coherence & correlated completion, exploring linear hedges, downloading 1600×1040 PNG tearsheets, and opening public `?share=<token>` read-only snapshots — without exposing paid custom-book LLM runs, backdating, MTM, or library mutations to the open internet.
 
-Admin mode is unlocked by a passcode stored in Secret Manager (`nami-passcode:latest`). Admin enables: custom portfolio uploads, benchmark overrides, slider/prompt shock adjustments, fixed-context theme sensitivity (experimental 2^N subset Shapley), backdated as-of dates, saved-scenario library, and dated-portfolio snapshots.
+Admin mode is unlocked by a passcode stored in Secret Manager (`nami-passcode:latest`). Admin enables: full LLM runs on custom portfolio uploads & MTM share quantities, benchmark overrides, slider/prompt shock adjustments, fixed-context theme sensitivity (experimental 2^N subset Shapley), backdated as-of dates (including pre-2019 vintage factor selection), saved-scenario library, dated-portfolio snapshots, operations metrics, and publishing 30-day read-only share links.
 
 ## Architecture overview
 
@@ -108,14 +113,14 @@ The engine code is structured for swappability: `app/data/market.py` is the one 
 
 ```
 app/
-├── api/                   FastAPI endpoints, auth, schemas
-├── data/                  market data + caches (GCS + Firestore)
-├── factors/               factor universe, regression, shocks, attribution, analog matcher
-├── llm/                   Gemini client, prompts, scenario orchestrator, narrative Shapley
+├── api/                   FastAPI endpoints, SSE streams, auth, schemas, rate limits
+├── data/                  market data + caches (GCS + Firestore + shared snapshots)
+├── factors/               factor universe, regression, shocks, attribution, completion, stress pack, analogs
+├── llm/                   streaming Gemini client, prompts, scenario orchestrator, narrative Shapley
 └── utils/                 calendar, disclaimers, hashing
 frontend/
-└── src/                   React app — components, hooks (useOverlay, useMediaQuery), api client
-tests/                     pytest suite — 120+ tests including invariant-only worked example
+└── src/                   React app — Kuroshio/Washi UI, lazy panels, results/tearsheet, hooks, SSE client
+tests/                     pytest suite — 440+ backend tests including invariant-only worked example
 docs/
 ├── methodology.md         engine math, attribution variants, backdating, references
 ├── feature-tour.md        detailed product and workflow inventory
@@ -147,13 +152,13 @@ The dev frontend proxies API calls to `localhost:8080`. To exercise the full pip
 ### Test suite
 
 ```bash
-uv run pytest tests/ -v           # 120+ tests; live-LLM evals are network-gated
+uv run pytest tests/ -v           # 440+ backend tests; live-LLM evals are network-gated
 uv run ruff check .
 uv run black --check .
-cd frontend && npm test -- --run  # vitest + RTL
+cd frontend && npm test -- --run  # 350+ vitest + RTL unit tests
 cd frontend && npm run build      # TypeScript + Vite production build
 cd frontend && npm run bundle:check # gzip release budgets (run after build)
-cd frontend && npm run e2e        # mocked responsive browser release suite
+cd frontend && npm run e2e        # 17 mocked responsive/a11y browser checks (Chromium/Firefox/WebKit)
 ```
 
 Live-LLM evaluation tests are gated on `RUN_NETWORK_TESTS=1` (cost ~$0.08 each).
@@ -202,7 +207,7 @@ Then push to main and the trigger handles the rest.
 
 - **The scenario layer is measured, not assumed.** Fed each event's realized factor moves, the engine tracks realized book returns with r 0.98. Fed the language model's backdated, leave-one-out shocks, the same engine reaches r 0.20, because the shocks come out at about a quarter of the realized size. Two pre-registered studies ([completion](docs/completion-study.md), [shock calibration](docs/shock-calibration.md)) establish three things. Completing a scenario's unnamed factors by covariance is necessary whenever it names only a few. The model's magnitudes still beat history-only magnitudes. And the remaining gap is shock size. Production is unchanged until the methodology rebuild those results support.
 - **Attribution has product tiers.** The headline and every Drivers view (**Move → effect**, **Waterfall**, **By group**) read the explicit scenario-shock map when available. Periphery is a separate idiosyncratic overlay: single-name rows sit beside the factors in Move → effect, and material gross periphery is surfaced by ticker in the waterfall. `Naive algebra` and `Full conditional diagnostic` are advanced diagnostics only. Full conditional is data-dependent correlation credit under the historical conditional distribution, not causal attribution.
-- **Backdating is data-vintage-controlled, not model-vintage-controlled.** Events, factor history, and prices are strictly filtered to `≤ as_of`. The LLM's parametric knowledge is NOT — it still "knows" about COVID even when as_of is 2018. The UI banner makes this honest.
+- **Backdating is data-vintage-controlled, not model-vintage-controlled.** Events, factor history, and prices are strictly filtered to `≤ as_of`, and pre-2019 backdated runs automatically drop pre-launch factor columns (such as `XLC`) rather than zero-filling or failing the window. The LLM's parametric knowledge is NOT vintage-controlled — it still "knows" about later crises even when `as_of` is earlier. The UI banner makes this honest.
 - **Sampling parameters are omitted.** Gemini 4 Hydrogen relies on schema constraints and supported thinking levels (`LOW | MEDIUM | HIGH | XHIGH`); identical requests are served byte-for-byte from the scenario cache after the first run.
 - **Two cache-invalidation levers.** `PROMPT_VERSION` (currently v12) bumps with any change to prompt semantics OR `ScenarioResult` shape; the `regression_spec` cache-key component (estimator id + lookback + alpha + min_obs) self-invalidates on any engine-math or regression-config change. Post-cache overlays (mark-to-market, benchmark/active return) and display-only fields bump neither — they're attached after retrieval and never persisted. Non-English requests (`language="ja"`) fold `language` into the scenario cache key while keeping English cache keys unchanged.
 - **Shocks are episode total returns; betas are weekly.** The extraction prompt defines a shock as the cumulative move over the full stress episode (the selected analogs set the implied horizon) and the linear engine applies weekly betas to it under an explicit horizon-invariance assumption — documented honestly in `docs/methodology.md` ("Shock horizon and units"), including the no-clamp-below-−100% policy with its warning diagnostic.

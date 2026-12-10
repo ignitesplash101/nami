@@ -120,6 +120,10 @@ export function useFullscreen(
     // Mirror OverlayShell: capture the opener to restore focus to on exit.
     const opener = document.activeElement;
 
+    const prevRole = node.getAttribute("role");
+    const prevAriaModal = node.getAttribute("aria-modal");
+    const prevAriaLabel = node.getAttribute("aria-label");
+
     node.classList.add("is-card-expanded");
     root.classList.add("has-expanded-card");
     node.setAttribute("role", "dialog");
@@ -140,9 +144,12 @@ export function useFullscreen(
     return () => {
       node.classList.remove("is-card-expanded");
       root.classList.remove("has-expanded-card");
-      node.removeAttribute("role");
-      node.removeAttribute("aria-modal");
-      node.removeAttribute("aria-label");
+      if (prevRole === null) node.removeAttribute("role");
+      else node.setAttribute("role", prevRole);
+      if (prevAriaModal === null) node.removeAttribute("aria-modal");
+      else node.setAttribute("aria-modal", prevAriaModal);
+      if (prevAriaLabel === null) node.removeAttribute("aria-label");
+      else node.setAttribute("aria-label", prevAriaLabel);
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", onKeyDown);
       if (activeCard === handle) activeCard = null;

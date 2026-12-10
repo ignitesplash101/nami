@@ -264,9 +264,18 @@ def mark_book(
     marks at 1.0, and values to its own quantity (so `value == quantity`).
     """
     market = [t for t in quantities if t != CASH_TICKER]
-    marks = fetch_marks(market, as_of=as_of, cache=cache)
+    majors = {major_currency(currency_for_ticker(t)) for t in market}
+    if majors - {"USD"}:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            marks_future = pool.submit(fetch_marks, market, as_of=as_of, cache=cache)
+            fx_future = pool.submit(fetch_fx_to_usd, majors, as_of=as_of, cache=cache)
+            marks = marks_future.result()
+            fx = fx_future.result()
+    else:
+        marks = fetch_marks(market, as_of=as_of, cache=cache)
+        fx = fetch_fx_to_usd(majors, as_of=as_of, cache=cache)
     if CASH_TICKER in quantities:
         marks[CASH_TICKER] = (1.0, as_of)
-    majors = {major_currency(currency_for_ticker(t)) for t in market}
-    fx = fetch_fx_to_usd(majors, as_of=as_of, cache=cache)
     return mark_positions(quantities, marks, fx, reporting_currency=reporting_currency)

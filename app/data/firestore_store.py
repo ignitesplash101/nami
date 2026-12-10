@@ -21,6 +21,7 @@ from app.api.schemas import (
     SavedPortfolioRecord,
     SavedScenarioListItem,
     SavedScenarioRecord,
+    SharedSnapshotRecord,
 )
 
 # Safety margin under Firestore's 1 MB document limit. Saves above this threshold
@@ -55,9 +56,15 @@ class SavedScenarioStore(Protocol):
 
     def list_snapshots(self, portfolio_id: str) -> list[PortfolioSnapshotRecord]: ...
 
+    def save_shared_snapshot(self, record: SharedSnapshotRecord) -> str: ...
+
+    def get_shared_snapshot(self, share_id: str) -> SharedSnapshotRecord | None: ...
+
     # --- Operational counters (transactional) ---
 
-    def reserve_budget(self, day: str, amount: float, *, cap: float) -> bool: ...
+    def reserve_budget(
+        self, day: str, amount: float, *, cap: float, count_run: bool = False
+    ) -> bool: ...
 
     def settle_budget(
         self, day: str, *, reserved: float, actual: float, tokens_in: int, tokens_out: int
@@ -66,6 +73,10 @@ class SavedScenarioStore(Protocol):
     def increment_daily_run(self, day: str) -> int: ...
 
     def usage_daily(self, day: str) -> dict[str, float]: ...
+
+    def usage_daily_batch(self, days: list[str]) -> dict[str, dict[str, float]]: ...
+
+    def ping(self) -> None: ...
 
     def unlock_failure_count(self, key: str, *, window_seconds: int) -> int: ...
 
@@ -130,6 +141,7 @@ class FirestoreStore:
     _SCENARIOS = "saved_scenarios"
     _PORTFOLIOS = "portfolios"
     _SNAPSHOTS = "snapshots"
+    _SHARES = "shared_snapshots"
     _USAGE = "usage_daily"
     _THROTTLE = "auth_throttle"
     _AUDIT = "audit_log"
@@ -265,11 +277,13 @@ class FirestoreStore:
 
     # --- Operational counters (transactional) ---
 
-    def reserve_budget(self, day: str, amount: float, *, cap: float) -> bool:
+    def reserve_budget(
+        self, day: str, amount: float, *, cap: float, count_run: bool = False
+    ) -> bool:
         """Atomically check the day's (spent + reserved) against `cap` and, if it
-        fits, add `amount` to the reserved pool. Returns False (no reservation) if
-        it would exceed the cap. The transaction is the authoritative gate against
-        concurrent overspend."""
+        fits, add `amount` to the reserved pool (and optionally increment `runs`
+        in the SAME transaction, saving a full Firestore round trip on the first
+        call of a request). Returns False if it would exceed the cap."""
         from google.cloud import firestore
 
         ref = self._client.collection(self._USAGE).document(day)
@@ -282,7 +296,10 @@ class FirestoreStore:
             reserved = float(data.get("reserved", 0.0))
             if spent + reserved + amount > cap:
                 return False
-            transaction.set(ref, {"reserved": reserved + amount}, merge=True)
+            update: dict[str, Any] = {"reserved": reserved + amount}
+            if count_run:
+                update["runs"] = int(data.get("runs", 0)) + 1
+            transaction.set(ref, update, merge=True)
             return True
 
         return _txn(self._client.transaction())
@@ -332,6 +349,20 @@ class FirestoreStore:
     def usage_daily(self, day: str) -> dict[str, float]:
         snap = self._client.collection(self._USAGE).document(day).get()
         return snap.to_dict() if snap.exists else {}
+
+    def usage_daily_batch(self, days: list[str]) -> dict[str, dict[str, float]]:
+        """Fetch multiple daily usage docs in a single Firestore batch RPC."""
+        if not days:
+            return {}
+        refs = [self._client.collection(self._USAGE).document(day) for day in days]
+        out: dict[str, dict[str, float]] = {}
+        for snap in self._client.get_all(refs):
+            out[snap.id] = snap.to_dict() if snap.exists else {}
+        return out
+
+    def ping(self) -> None:
+        """Lightweight single-doc reachability probe (avoids streaming portfolios)."""
+        next(iter(self._client.collection(self._PORTFOLIOS).limit(1).stream()), None)
 
     def unlock_failure_count(self, key: str, *, window_seconds: int) -> int:
         snap = self._client.collection(self._THROTTLE).document(key).get()
@@ -449,8 +480,40 @@ class FirestoreStore:
             if ops >= self._BATCH_LIMIT:
                 _flush()
 
+        for ssnap in self._client.collection(self._SHARES).stream():
+            batch.delete(ssnap.reference)
+            ops += 1
+            if ops >= self._BATCH_LIMIT:
+                _flush()
+
         _flush()
         return counts
+
+    # --- Public read-only shared snapshots ---
+
+    def save_shared_snapshot(self, record: SharedSnapshotRecord) -> str:
+        payload = record.model_dump(mode="json")
+        size = _payload_size_bytes(payload)
+        if size > MAX_FIRESTORE_DOC_BYTES:
+            raise ValueError(
+                f"Shared snapshot payload is {size} bytes; exceeds Firestore "
+                f"document safety margin of {MAX_FIRESTORE_DOC_BYTES}."
+            )
+        doc_ref = self._client.collection(self._SHARES).document(record.share_id)
+        doc_ref.set(payload)
+        return record.share_id
+
+    def get_shared_snapshot(self, share_id: str) -> SharedSnapshotRecord | None:
+        snap = self._client.collection(self._SHARES).document(share_id).get()
+        if not snap.exists:
+            return None
+        record = SharedSnapshotRecord.model_validate(snap.to_dict())
+        expires = (
+            record.expires_at if record.expires_at.tzinfo else record.expires_at.replace(tzinfo=UTC)
+        )
+        if utcnow() > expires:
+            return None
+        return record
 
 
 class InMemoryFirestoreStore:
@@ -460,6 +523,7 @@ class InMemoryFirestoreStore:
         self.scenarios: dict[str, SavedScenarioRecord] = {}
         self.portfolios: dict[str, SavedPortfolioRecord] = {}
         self.snapshots: dict[str, dict[str, PortfolioSnapshotRecord]] = {}
+        self.shared_snapshots: dict[str, SharedSnapshotRecord] = {}
         self._next_id = 0
         self._usage: dict[str, dict[str, float]] = {}
         self._throttle: dict[str, dict[str, Any]] = {}
@@ -523,8 +587,32 @@ class InMemoryFirestoreStore:
             reverse=True,
         )
 
+    def save_shared_snapshot(self, record: SharedSnapshotRecord) -> str:
+        payload = record.model_dump(mode="json")
+        size = _payload_size_bytes(payload)
+        if size > MAX_FIRESTORE_DOC_BYTES:
+            raise ValueError(
+                f"Shared snapshot payload is {size} bytes; exceeds Firestore "
+                f"document safety margin of {MAX_FIRESTORE_DOC_BYTES}."
+            )
+        self.shared_snapshots[record.share_id] = record
+        return record.share_id
+
+    def get_shared_snapshot(self, share_id: str) -> SharedSnapshotRecord | None:
+        record = self.shared_snapshots.get(share_id)
+        if record is None:
+            return None
+        expires = (
+            record.expires_at if record.expires_at.tzinfo else record.expires_at.replace(tzinfo=UTC)
+        )
+        if utcnow() > expires:
+            return None
+        return record
+
     # Operational counters
-    def reserve_budget(self, day: str, amount: float, *, cap: float) -> bool:
+    def reserve_budget(
+        self, day: str, amount: float, *, cap: float, count_run: bool = False
+    ) -> bool:
         with self._lock:
             data = self._usage.setdefault(day, {})
             spent = float(data.get("spent", 0.0))
@@ -532,6 +620,8 @@ class InMemoryFirestoreStore:
             if spent + reserved + amount > cap:
                 return False
             data["reserved"] = reserved + amount
+            if count_run:
+                data["runs"] = int(data.get("runs", 0)) + 1
             return True
 
     def settle_budget(
@@ -553,6 +643,12 @@ class InMemoryFirestoreStore:
 
     def usage_daily(self, day: str) -> dict[str, float]:
         return dict(self._usage.get(day, {}))
+
+    def usage_daily_batch(self, days: list[str]) -> dict[str, dict[str, float]]:
+        return {day: dict(self._usage.get(day, {})) for day in days}
+
+    def ping(self) -> None:
+        return None
 
     def unlock_failure_count(self, key: str, *, window_seconds: int) -> int:
         data = self._throttle.get(key)
@@ -615,6 +711,7 @@ class InMemoryFirestoreStore:
         self.scenarios.clear()
         self.portfolios.clear()
         self.snapshots.clear()
+        self.shared_snapshots.clear()
         return counts
 
 

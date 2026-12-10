@@ -9,11 +9,38 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 import pandas as pd
 from google.cloud import storage
+from google.cloud.storage.retry import DEFAULT_RETRY
+
+_REAL_STORAGE_CLIENT = storage.Client
+_CLIENT_LOCK = threading.Lock()
+_SHARED_CLIENT: storage.Client | None = None
+_GCS_TIMEOUT_SECONDS = 15.0
+_GCS_RETRY = DEFAULT_RETRY.with_deadline(20.0)
+
+
+def shared_storage_client() -> storage.Client:
+    """Return a process-wide pooled `storage.Client` in production.
+
+    Constructing a fresh `storage.Client()` on every cache miss/hit repeats ADC
+    discovery and builds a cold urllib3 connection pool (80-200ms per call).
+    When tests monkeypatch `app.data.cache.storage.Client`, construct the fake
+    directly so tests stay isolated from each other.
+    """
+    global _SHARED_CLIENT
+    if storage.Client is not _REAL_STORAGE_CLIENT:
+        return storage.Client()
+    if _SHARED_CLIENT is not None:
+        return _SHARED_CLIENT
+    with _CLIENT_LOCK:
+        if _SHARED_CLIENT is None:
+            _SHARED_CLIENT = _REAL_STORAGE_CLIENT()
+        return _SHARED_CLIENT
 
 
 class CacheProtocol(Protocol):
@@ -30,9 +57,17 @@ class CacheProtocol(Protocol):
 
 class CloudStorageCache:
     def __init__(self, bucket_name: str, prefix: str = "market_data") -> None:
-        self._client = storage.Client()
+        self._is_real_client = storage.Client is _REAL_STORAGE_CLIENT
+        self._client = shared_storage_client()
         self._bucket = self._client.bucket(bucket_name)
         self._prefix = prefix.strip("/")
+
+    def _gcs_kwargs(self) -> dict[str, Any]:
+        # Real GCS clients get bounded per-request timeouts + transient retries;
+        # monkeypatched test doubles keep zero-kwarg calls.
+        if not self._is_real_client:
+            return {}
+        return {"timeout": _GCS_TIMEOUT_SECONDS, "retry": _GCS_RETRY}
 
     def _path(self, key: str, ext: str = "parquet") -> str:
         return f"{self._prefix}/{key}.{ext}"
@@ -47,12 +82,13 @@ class CloudStorageCache:
         on the hot path for identical semantics: `blob.updated` is populated by
         `get_blob`, so the TTL comparison is unchanged.
         """
-        blob = self._bucket.get_blob(path)
+        kwargs = self._gcs_kwargs()
+        blob = self._bucket.get_blob(path, **kwargs)
         if blob is None or blob.updated is None:
             return None
         if datetime.now(UTC) - blob.updated > timedelta(hours=ttl_hours):
             return None
-        return blob.download_as_bytes()
+        return blob.download_as_bytes(**kwargs)
 
     def get(self, key: str, ttl_hours: int = 24) -> pd.DataFrame | None:
         data = self._read_with_ttl(self._path(key, ext="parquet"), ttl_hours)
@@ -65,7 +101,7 @@ class CloudStorageCache:
         df.to_parquet(buf, index=True)
         buf.seek(0)
         blob = self._bucket.blob(self._path(key, ext="parquet"))
-        blob.upload_from_file(buf, content_type="application/octet-stream")
+        blob.upload_from_file(buf, content_type="application/octet-stream", **self._gcs_kwargs())
 
     def get_json(self, key: str, ttl_hours: int = 24 * 7) -> dict[str, Any] | None:
         data = self._read_with_ttl(self._path(key, ext="json"), ttl_hours)
@@ -78,6 +114,7 @@ class CloudStorageCache:
         blob.upload_from_string(
             json.dumps(data, sort_keys=True),
             content_type="application/json",
+            **self._gcs_kwargs(),
         )
 
     def delete(self, key: str) -> None:

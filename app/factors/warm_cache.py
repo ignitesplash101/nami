@@ -28,11 +28,16 @@ import functools
 import hashlib
 import logging
 import threading
-from typing import Protocol
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from datetime import date
+from typing import Any, Protocol
 
 import pandas as pd
 
 from app.data.cache import CloudStorageCache
+from app.data.market import fetch_weekly_prices as _REAL_FETCH_WEEKLY_PRICES
 from app.data.market_cache import MARKET_CACHE_VERSION
 from app.factors.analogs import (
     HistoricalEvent,
@@ -40,19 +45,22 @@ from app.factors.analogs import (
     fetch_event_returns_matrix,
     load_events,
 )
+from app.factors.completion import shrunk_covariance
+from app.factors.regime import fetch_regime_indicators
 from app.factors.regression import fetch_factor_returns_with_history
 from app.factors.universe import FACTORS, factor_universe_version
+from app.utils.calendar import latest_market_date
 
 logger = logging.getLogger(__name__)
 
-_MAX_ENTRIES = 4  # covers a handful of distinct lookback_weeks values
+_MAX_ENTRIES = 8  # covers distinct (lookback_weeks, market_date) pairs
 
 EVENT_MATRIX_CACHE_PREFIX = "event_returns"
 EVENT_MATRIX_CACHE_TTL_HOURS = 24 * 30
 EVENT_MATRIX_CACHE_VERSION = "v1"
 
 _lock = threading.Lock()
-_cache: dict[int, tuple[pd.DataFrame, pd.DataFrame]] = {}
+_cache: dict[tuple[int, date], tuple[pd.DataFrame, pd.DataFrame]] = {}
 # Single-flight guard: held across the WHOLE fetch so a request racing the
 # background startup warm (or another request) waits for the in-flight fan-out
 # and reuses its result instead of launching a duplicate ~26-ticker download —
@@ -63,6 +71,29 @@ _fetch_lock = threading.Lock()
 _events_lock = threading.Lock()
 _events_matrix_cache: dict[str, pd.DataFrame] = {}
 _events_fetch_lock = threading.Lock()
+
+# Date-keyed in-process cache for Ledoit-Wolf shrunk factor covariance.
+_cov_lock = threading.Lock()
+_cov_cache: dict[tuple[int, date], tuple[pd.DataFrame, float]] = {}
+
+# Date-keyed in-process cache for live regime indicators (^VIX, ^VIX3M, ^TNX).
+_regime_lock = threading.Lock()
+_regime_fetch_lock = threading.Lock()
+_regime_cache: dict[tuple[int, date], pd.DataFrame] = {}
+
+# Date-keyed in-process cache for live benchmark betas (eliminates GCS + ridge
+# on every scenario cache hit for sample & repeat benchmarks).
+_bench_lock = threading.Lock()
+_bench_betas_cache: OrderedDict[tuple[str, date, int, float], pd.DataFrame] = OrderedDict()
+_MAX_BENCH_ENTRIES = 32
+
+# Hot in-process LRU+TTL cache in front of GCS scenario_cache (canonical return-
+# space payloads only). Repeat hits on the same Cloud Run instance drop from
+# ~150-300ms (2 GCS RTTs) to <1ms.
+_hot_scenario_lock = threading.Lock()
+_hot_scenario_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+_HOT_SCENARIO_MAX = 128
+_HOT_SCENARIO_TTL_SECONDS = 1800.0  # 30 minutes
 
 
 class EventMatrixCacheProtocol(Protocol):
@@ -315,30 +346,145 @@ def get_factor_returns_with_history(
 ) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     """Cached `fetch_factor_returns_with_history` — see that function for semantics.
 
-    Keyed only on `lookback_weeks`; `end` defaults to None (today) in the
-    underlying call. Callers that need an explicit `end` should bypass this
-    cache and call `fetch_factor_returns_with_history` directly. A degraded
-    `(raw, None)` result (SHAP background unavailable) is passed through but
-    never memoized, so a healthy later fetch can repopulate it. Fetches are
-    single-flight (see `_fetch_lock` note).
+    Keyed on `(lookback_weeks, latest_market_date())` so a long-lived container
+    crossing the 16:00 ET market rollover automatically refreshes instead of
+    serving stale factor returns against fresh portfolio prices. Callers needing
+    an explicit backdated `end` should bypass this cache and call
+    `fetch_factor_returns_with_history` directly. A degraded `(raw, None)` result
+    (SHAP background unavailable) is passed through but never memoized, so a
+    healthy later fetch can repopulate it. Fetches are single-flight.
     """
+    cache_key = (lookback_weeks, latest_market_date())
     with _lock:
-        hit = _cache.get(lookback_weeks)
+        hit = _cache.get(cache_key)
     if hit is not None:
         return hit
 
     with _fetch_lock:
         with _lock:
-            hit = _cache.get(lookback_weeks)
+            hit = _cache.get(cache_key)
         if hit is not None:
             return hit
         result = fetch_factor_returns_with_history(lookback_weeks=lookback_weeks)
         if result[1] is not None:
             with _lock:
-                if lookback_weeks not in _cache and len(_cache) >= _MAX_ENTRIES:
+                # Prune prior market-date entries for this lookback so stale days
+                # don't linger in memory.
+                stale_keys = [k for k in _cache if k[0] == lookback_weeks and k != cache_key]
+                for stale in stale_keys:
+                    del _cache[stale]
+                if cache_key not in _cache and len(_cache) >= _MAX_ENTRIES:
                     _cache.pop(next(iter(_cache)))
-                _cache[lookback_weeks] = result
+                _cache[cache_key] = result
         return result
+
+
+def get_factor_covariance(lookback_weeks: int = 156) -> tuple[pd.DataFrame, float]:
+    """Return date-keyed `(shrunk_cov, delta)` for the factor universe."""
+    market_day = latest_market_date()
+    key = (lookback_weeks, market_day)
+    with _cov_lock:
+        hit = _cov_cache.get(key)
+        if hit is not None:
+            return hit
+    factor_returns, _history = get_factor_returns_with_history(lookback_weeks=lookback_weeks)
+    cov, delta = shrunk_covariance(factor_returns)
+    with _cov_lock:
+        if len(_cov_cache) >= _MAX_ENTRIES:
+            _cov_cache.pop(next(iter(_cov_cache)))
+        _cov_cache[key] = (cov, delta)
+    return cov, delta
+
+
+def get_regime_indicators(
+    *,
+    lookback_weeks: int = 52,
+    fetch_fn: Callable[..., pd.DataFrame] | None = None,
+) -> pd.DataFrame | None:
+    """Date-keyed in-process cache for live regime indicators (^VIX, ^VIX3M, ^TNX).
+
+    When callers inject a custom/monkeypatched `fetch_fn` (unit tests), bypasses
+    the memo and delegates directly so test stubs stay observable.
+    """
+    effective_fn = _REAL_FETCH_WEEKLY_PRICES if fetch_fn is None else fetch_fn
+    if effective_fn is not _REAL_FETCH_WEEKLY_PRICES:
+        return fetch_regime_indicators(
+            end=None, lookback_weeks=lookback_weeks, fetch_fn=effective_fn
+        )
+
+    cache_key = (lookback_weeks, latest_market_date())
+    with _regime_lock:
+        hit = _regime_cache.get(cache_key)
+    if hit is not None:
+        return hit
+
+    with _regime_fetch_lock:
+        with _regime_lock:
+            hit = _regime_cache.get(cache_key)
+        if hit is not None:
+            return hit
+        prices = fetch_regime_indicators(
+            end=None, lookback_weeks=lookback_weeks, fetch_fn=_REAL_FETCH_WEEKLY_PRICES
+        )
+        if prices is not None and not prices.empty:
+            with _regime_lock:
+                _regime_cache.clear()
+                _regime_cache[cache_key] = prices
+        return prices
+
+
+def get_cached_benchmark_betas(
+    benchmark_ticker: str,
+    *,
+    market_date: date,
+    lookback_weeks: int,
+    alpha: float,
+) -> pd.DataFrame | None:
+    key = (benchmark_ticker.upper(), market_date, lookback_weeks, float(alpha))
+    with _bench_lock:
+        hit = _bench_betas_cache.get(key)
+        if hit is not None:
+            _bench_betas_cache.move_to_end(key)
+        return hit
+
+
+def remember_benchmark_betas(
+    benchmark_ticker: str,
+    *,
+    market_date: date,
+    lookback_weeks: int,
+    alpha: float,
+    betas: pd.DataFrame,
+) -> None:
+    key = (benchmark_ticker.upper(), market_date, lookback_weeks, float(alpha))
+    with _bench_lock:
+        _bench_betas_cache[key] = betas
+        _bench_betas_cache.move_to_end(key)
+        while len(_bench_betas_cache) > _MAX_BENCH_ENTRIES:
+            _bench_betas_cache.popitem(last=False)
+
+
+def get_hot_scenario(key: str) -> dict[str, Any] | None:
+    now = time.monotonic()
+    with _hot_scenario_lock:
+        entry = _hot_scenario_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, payload = entry
+        if now >= expires_at:
+            del _hot_scenario_cache[key]
+            return None
+        _hot_scenario_cache.move_to_end(key)
+        return payload
+
+
+def put_hot_scenario(key: str, payload: dict[str, Any]) -> None:
+    expires_at = time.monotonic() + _HOT_SCENARIO_TTL_SECONDS
+    with _hot_scenario_lock:
+        _hot_scenario_cache[key] = (expires_at, payload)
+        _hot_scenario_cache.move_to_end(key)
+        while len(_hot_scenario_cache) > _HOT_SCENARIO_MAX:
+            _hot_scenario_cache.popitem(last=False)
 
 
 def warm(lookback_weeks: int | None = None) -> None:
@@ -370,5 +516,13 @@ def clear() -> None:
     """Test helper — drop the in-process caches."""
     with _lock:
         _cache.clear()
+    with _cov_lock:
+        _cov_cache.clear()
     with _events_lock:
         _events_matrix_cache.clear()
+    with _regime_lock:
+        _regime_cache.clear()
+    with _bench_lock:
+        _bench_betas_cache.clear()
+    with _hot_scenario_lock:
+        _hot_scenario_cache.clear()

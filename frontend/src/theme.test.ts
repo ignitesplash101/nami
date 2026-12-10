@@ -36,7 +36,7 @@ describe("theme", () => {
   beforeEach(() => {
     localStorage.clear();
     document.documentElement.dataset.theme = "dark";
-    themeColorMeta().setAttribute("content", "#0b0e13");
+    themeColorMeta().setAttribute("content", "#080b10");
   });
 
   afterEach(() => {
@@ -57,12 +57,12 @@ describe("theme", () => {
     act(() => result.current.toggleTheme());
     expect(document.documentElement.dataset.theme).toBe("light");
     expect(localStorage.getItem("nami-theme")).toBe("light");
-    expect(themeColorMeta().getAttribute("content")).toBe("#f6f5f2");
+    expect(themeColorMeta().getAttribute("content")).toBe("#f5f3ee");
 
     act(() => result.current.toggleTheme());
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(localStorage.getItem("nami-theme")).toBe("dark");
-    expect(themeColorMeta().getAttribute("content")).toBe("#0b0e13");
+    expect(themeColorMeta().getAttribute("content")).toBe("#080b10");
   });
 
   it("follows OS scheme changes only until the user chooses explicitly", () => {

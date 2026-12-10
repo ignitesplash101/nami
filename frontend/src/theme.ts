@@ -9,7 +9,7 @@ export type Theme = "dark" | "light";
 
 const STORAGE_KEY = "nami-theme";
 /** Keep in sync with --bg in styles.css and the boot script in index.html. */
-const THEME_COLORS: Record<Theme, string> = { dark: "#0b0e13", light: "#f6f5f2" };
+const THEME_COLORS: Record<Theme, string> = { dark: "#080b10", light: "#f5f3ee" };
 
 export function readTheme(): Theme {
   if (typeof document === "undefined") return "dark";

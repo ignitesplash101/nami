@@ -50,12 +50,22 @@ export function PortfolioHistoryPanel({
   }
 
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     listSavedPortfolios()
-      .then(setPortfolios)
-      .catch((exc) => reportError(exc))
-      .finally(() => setLoading(false));
+      .then((list) => {
+        if (!cancelled) setPortfolios(list);
+      })
+      .catch((exc) => {
+        if (!cancelled) reportError(exc);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
     // Mount-only fetch; a remount (key change) refetches.
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -63,9 +73,17 @@ export function PortfolioHistoryPanel({
       setSnapshots([]);
       return;
     }
+    let cancelled = false;
     listPortfolioSnapshots(activeId)
-      .then(setSnapshots)
-      .catch((exc) => reportError(exc));
+      .then((list) => {
+        if (!cancelled) setSnapshots(list);
+      })
+      .catch((exc) => {
+        if (!cancelled) reportError(exc);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [activeId]);
 
   async function handleCreate() {

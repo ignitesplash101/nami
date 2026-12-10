@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { memo, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import {
   buildAnalogReplayRows,
@@ -15,7 +15,7 @@ import { useFullscreen } from "./useFullscreen";
 /** One "Evidence & bounds" surface: every uncertainty layer on a shared axis,
  * one merged honesty caption (each English phrase verbatim, faithfully localized
  * in Japanese), per-analog rows behind a disclosure. */
-export function EvidenceBlock({
+export const EvidenceBlock = memo(function EvidenceBlock({
   result,
   analogEvents,
   showDollars,
@@ -31,7 +31,11 @@ export function EvidenceBlock({
   const { lang, t } = useLanguage();
   const ref = useRef<HTMLElement>(null);
   const fs = useFullscreen(ref, { surface: "evidence and bounds" });
-  const gauge = buildEvidenceGauge(result);
+  const gauge = useMemo(() => buildEvidenceGauge(result), [result]);
+  const replayRows = useMemo(
+    () => buildAnalogReplayRows(result, analogEvents),
+    [result, analogEvents]
+  );
   if (!gauge) return null;
   const fmt = (value: number) =>
     showDollars && nav != null
@@ -46,7 +50,6 @@ export function EvidenceBlock({
     showDollars && nav != null
       ? compactCurrency(nav * value, currency)
       : `${value > 0 ? "+" : ""}${Number((value * 100).toFixed(1))}%`;
-  const replayRows = buildAnalogReplayRows(result, analogEvents);
   const ladder = result.severity_ladder;
   const band = result.pnl_uncertainty;
   const rangeSep = lang === "ja" ? " 〜 " : " to ";
@@ -208,7 +211,7 @@ export function EvidenceBlock({
       </p>
     </section>
   );
-}
+});
 
 function EvidenceTrack({
   zeroPct,
@@ -229,16 +232,23 @@ function EvidenceTrack({
   );
 }
 
+const compactCurrencyCache = new Map<string, Intl.NumberFormat>();
+
 function compactCurrency(value: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-      notation: "compact",
-      maximumFractionDigits: 1,
-      signDisplay: "exceptZero"
-    }).format(value);
-  } catch {
-    return `${currency} ${Math.round(value).toLocaleString("en-US")}`;
+  let formatter = compactCurrencyCache.get(currency);
+  if (!formatter) {
+    try {
+      formatter = new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency,
+        notation: "compact",
+        maximumFractionDigits: 1,
+        signDisplay: "exceptZero"
+      });
+      compactCurrencyCache.set(currency, formatter);
+    } catch {
+      return `${currency} ${Math.round(value).toLocaleString("en-US")}`;
+    }
   }
+  return formatter.format(value);
 }

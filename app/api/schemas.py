@@ -413,3 +413,146 @@ class PortfolioSnapshotRecord(BaseModel):
     created_at: datetime
     created_by: str = "admin"
     owner_label: str | None = None
+
+
+# --- Zero-LLM Coherent Shock Completion & Plausibility (Phase 49) ---
+
+
+class ShockCompletionRequest(BaseModel):
+    """Complete a partial factor shock vector via Ledoit-Wolf Gaussian conditioning
+    and score its joint Mahalanobis plausibility. Zero LLM."""
+
+    model_config = ConfigDict(extra="forbid")
+    anchors: dict[str, float]
+    horizon_weeks: float = 4.0
+    # Optional portfolio exposures (already profiled client-side) or portfolio ref
+    # so the response also quantifies anchored vs completed P&L impact.
+    exposures: dict[str, float] | None = None
+    portfolio_key: str | None = None
+    portfolio_name: str | None = None
+    portfolio_holdings: dict[str, float] | None = None
+
+
+class ImpliedFactorImpact(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    factor: str
+    implied_shock: float
+    exposure: float
+    pnl_impact: float
+
+
+class ShockCompletionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    anchors: dict[str, float]
+    completed_shocks: dict[str, float]
+    implied_shocks: dict[str, float]
+    horizon_weeks: float
+    mahalanobis_distance: float
+    dof: int
+    chi2_tail_prob: float
+    plausibility_band: Literal["typical", "stressed", "extreme", "tail"]
+    shrinkage_delta: float
+    anchored_pnl: float | None = None
+    completed_pnl: float | None = None
+    completion_delta: float | None = None
+    top_implied_impacts: list[ImpliedFactorImpact] = Field(default_factory=list)
+
+
+# --- Instant Multi-Scenario Stress Pack (Phase 49, zero LLM) ---
+
+
+class StressPackRequest(BaseModel):
+    """Score ANY portfolio (sample or custom weights) across all 9 curated macro
+    scenarios in one vectorized pass — zero Gemini calls."""
+
+    model_config = ConfigDict(extra="forbid")
+    portfolio_key: str | None = None
+    portfolio_name: str | None = None
+    portfolio_holdings: dict[str, float] | None = None
+    benchmark: str | None = None
+
+
+class StressPackDriver(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    factor: str
+    shock: float
+    pnl: float
+
+
+class StressPackHoldingImpact(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ticker: str
+    weight: float
+    pnl: float
+
+
+class StressPackScenarioRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    key: str
+    name: str
+    text: str
+    source: Literal["cached_macro_shocks", "historical_median"]
+    total_pnl: float
+    benchmark_pnl: float | None = None
+    active_return: float | None = None
+    n_factors_shocked: int
+    analog_ids: list[str] = Field(default_factory=list)
+    narrative_summary: str | None = None
+    top_drivers: list[StressPackDriver] = Field(default_factory=list)
+    top_holdings: list[StressPackHoldingImpact] = Field(default_factory=list)
+
+
+class StressPackSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    worst_scenario_key: str | None = None
+    worst_scenario_name: str | None = None
+    worst_pnl: float | None = None
+    best_scenario_key: str | None = None
+    best_scenario_name: str | None = None
+    best_pnl: float | None = None
+    avg_pnl: float
+    most_fragile_factor: str | None = None
+    most_fragile_ticker: str | None = None
+    n_cached_macro: int
+    n_historical_median: int
+
+
+class StressPackResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    portfolio_name: str
+    as_of: str
+    n_factors: int
+    benchmark_ticker: str | None = None
+    scenarios: list[StressPackScenarioRow]
+    summary: StressPackSummary
+
+
+# --- Read-Only Public Share Snapshots (Phase 49) ---
+
+
+class CreateShareSnapshotRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=1, max_length=200)
+    result: ScenarioResult
+    analog_events_snapshot: dict[str, AnalogEventResponse]
+    reproducibility: ScenarioReproducibility
+
+
+class CreateShareSnapshotResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    share_id: str
+    expires_at: datetime
+
+
+class SharedSnapshotRecord(BaseModel):
+    """Immutable read-only scenario snapshot served publicly by capability token."""
+
+    model_config = ConfigDict(extra="forbid")
+    share_id: str
+    name: str
+    created_at: datetime
+    expires_at: datetime
+    disclaimer: str
+    result: ScenarioResult
+    analog_events_snapshot: dict[str, AnalogEventResponse]
+    reproducibility: ScenarioReproducibility

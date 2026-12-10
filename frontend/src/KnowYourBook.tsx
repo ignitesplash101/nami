@@ -1,5 +1,6 @@
-import { ArrowUpRight, Download, RotateCcw, Search } from "lucide-react";
+import { ArrowUpRight, Download, RotateCcw, Search, Sparkles } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
+import { completeShocks } from "./api";
 import { buildBookProfileRows, formatCurrency, formatPercent, formatSignedCurrency } from "./charts";
 import { ChoiceGroup } from "./ChoiceGroup";
 import { GLOSSARY } from "./copy/glossary";
@@ -8,11 +9,21 @@ import { csvFilename, downloadCsv } from "./csv";
 import { factorDisplayName } from "./factors";
 import { FullscreenButton } from "./FullscreenButton";
 import { useLanguage } from "./i18n";
+import { StressPackBody } from "./panels/StressPackBody";
+import type { CustomStressPackSpec } from "./panels/StressPackBody";
 import { TableScroll } from "./TableScroll";
-import type { BookProfile, EventReplayRow, EventsReplay, FactorMetadataMap } from "./types";
+import type {
+  BookProfile,
+  EventReplayRow,
+  EventsReplay,
+  FactorMetadataMap,
+  ShockCompletionResponse,
+  StressPackResponse,
+  StressPackScenarioRow
+} from "./types";
 import { useFullscreen } from "./useFullscreen";
 
-type BookTab = "profile" | "events" | "sandbox";
+type BookTab = "profile" | "stressPack" | "events" | "sandbox";
 
 const SANDBOX_PRESETS: Array<{ key: string; label: string; shocks: Record<string, number> }> = [
   { key: "crash", label: "Equity Crash", shocks: { SPY: -0.15, XLK: -0.2, VIX: 0.6, HYG: -0.08 } },
@@ -34,33 +45,42 @@ export function KnowYourBook({
   benchmark,
   profile,
   replay,
+  stressPack = null,
   profileBusy,
   replayBusy,
+  stressPackBusy = false,
   onProfile,
   onReplay,
+  onStressPack,
   unavailableReason,
   factorMeta,
   nav = null,
-  onSeedFromEvent
+  onSeedFromEvent,
+  onSeedFromStressPack
 }: {
   bookName?: string;
   bookDescription?: string;
   benchmark?: string | null;
   profile: BookProfile | null;
   replay: EventsReplay | null;
+  stressPack?: StressPackResponse | null;
   profileBusy: boolean;
   replayBusy: boolean;
+  stressPackBusy?: boolean;
   onProfile: () => void;
   onReplay: () => void;
+  onStressPack?: (customOverride?: CustomStressPackSpec) => void;
   unavailableReason: string | null;
   factorMeta: FactorMetadataMap;
   nav?: number | null;
   onSeedFromEvent?: (event: EventReplayRow) => void;
+  onSeedFromStressPack?: (row: StressPackScenarioRow) => void;
 }) {
   const { t } = useLanguage();
   const [tab, setTab] = useState<BookTab>("profile");
   const busy = tab === "events" ? replayBusy : profileBusy;
-  const hasData = tab === "events" ? replay != null : profile != null;
+  const hasData =
+    tab === "stressPack" ? true : tab === "events" ? replay != null : profile != null;
   const fetchActive = tab === "events" ? onReplay : onProfile;
   const ctaLabel =
     tab === "events" ? t("Replay every historical event") : t("Profile this book");
@@ -104,7 +124,8 @@ export function KnowYourBook({
             options={[
               { key: "profile", label: t("Book profile") },
               { key: "events", label: t("Event replay") },
-              { key: "sandbox", label: t("Stress sandbox") }
+              { key: "sandbox", label: t("Stress sandbox") },
+              { key: "stressPack", label: t("Stress pack") }
             ]}
           />
           <FullscreenButton controller={fs} surface="book analytics" />
@@ -144,6 +165,19 @@ export function KnowYourBook({
       {tab === "profile" && profile ? (
         <ProfileBody profile={profile} factorMeta={factorMeta} />
       ) : null}
+      {tab === "stressPack" ? (
+        <StressPackBody
+          bookName={bookName}
+          pack={stressPack}
+          busy={stressPackBusy}
+          unavailableReason={unavailableReason}
+          factorMeta={factorMeta}
+          nav={nav}
+          onRunActiveBook={() => onStressPack?.()}
+          onRunCustomHoldings={(spec) => onStressPack?.(spec)}
+          onSeedScenario={onSeedFromStressPack}
+        />
+      ) : null}
       {tab === "events" && replay ? (
         <EventsBody replay={replay} onSeedFromEvent={onSeedFromEvent} />
       ) : null}
@@ -162,15 +196,22 @@ function ProfileBody({
   factorMeta: FactorMetadataMap;
 }) {
   const { lang, ja, t } = useLanguage();
-  const rows = buildBookProfileRows(
-    profile.factor_exposures,
-    (key) => {
-      const jaFactor = lang === "ja" ? ja?.factors[key] : undefined;
-      return jaFactor ? `${jaFactor.full} (${key})` : factorDisplayName(factorMeta, key);
-    },
-    10
+  const rows = useMemo(
+    () =>
+      buildBookProfileRows(
+        profile.factor_exposures,
+        (key) => {
+          const jaFactor = lang === "ja" ? ja?.factors[key] : undefined;
+          return jaFactor ? `${jaFactor.full} (${key})` : factorDisplayName(factorMeta, key);
+        },
+        10
+      ),
+    [profile.factor_exposures, lang, ja, factorMeta]
   );
-  const maxAbs = Math.max(...rows.map((row) => Math.abs(row.exposure)), 1e-9);
+  const maxAbs = useMemo(
+    () => Math.max(...rows.map((row) => Math.abs(row.exposure)), 1e-9),
+    [rows]
+  );
   const betaGlossary = (lang === "ja" && ja?.glossary.portfolioBeta) || GLOSSARY.portfolioBeta;
   const r2Glossary = (lang === "ja" && ja?.glossary.rSquaredAdj) || GLOSSARY.rSquaredAdj;
   const idioGlossary = (lang === "ja" && ja?.glossary.idioVolWeekly) || GLOSSARY.idioVolWeekly;
@@ -267,6 +308,9 @@ function SandboxBody({
     [profile.factor_exposures, factorMeta, lang, ja]
   );
   const [shocks, setShocks] = useState<Record<string, number>>({});
+  const [completion, setCompletion] = useState<ShockCompletionResponse | null>(null);
+  const [completing, setCompleting] = useState(false);
+  const [completeError, setCompleteError] = useState<string | null>(null);
 
   const totalPnl = useMemo(() => {
     let sum = 0;
@@ -288,6 +332,36 @@ function SandboxBody({
   const hasShocks = Object.values(shocks).some((v) => Math.abs(v) > 1e-6);
   const tone = totalPnl < 0 ? "down" : totalPnl > 0 ? "up" : "";
 
+  async function handleCompleteCorrelated() {
+    const anchors: Record<string, number> = {};
+    for (const [k, v] of Object.entries(shocks)) {
+      if (Math.abs(v) > 1e-6) anchors[k] = v;
+    }
+    if (!Object.keys(anchors).length) return;
+    setCompleting(true);
+    setCompleteError(null);
+    try {
+      const resp = await completeShocks({
+        anchors,
+        horizon_weeks: 4,
+        exposures: profile.factor_exposures
+      });
+      setCompletion(resp);
+      // Merge completed shocks (rounded to nearest 0.1% for readable sliders)
+      const next: Record<string, number> = {};
+      for (const [k, v] of Object.entries(resp.completed_shocks)) {
+        if (k in profile.factor_exposures && Math.abs(v) >= 0.005) {
+          next[k] = Math.round(v * 100) / 100;
+        }
+      }
+      setShocks(next);
+    } catch (exc) {
+      setCompleteError(exc instanceof Error ? exc.message : String(exc));
+    } finally {
+      setCompleting(false);
+    }
+  }
+
   return (
     <div className="know-book-body sandbox-body" aria-label={t("Instant factor stress sandbox")}>
       <div className="sandbox-head">
@@ -308,6 +382,14 @@ function SandboxBody({
               {formatCurrency(nav * (1 + totalPnl), "USD")}
             </span>
           ) : null}
+          {completion ? (
+            <span className={`plausibility-pill is-${completion.plausibility_band}`}>
+              {completion.plausibility_band} · d = {completion.mahalanobis_distance.toFixed(1)} · p{" "}
+              {completion.chi2_tail_prob < 0.001
+                ? "<0.1%"
+                : formatPercent(completion.chi2_tail_prob, 1)}
+            </span>
+          ) : null}
         </div>
       </div>
 
@@ -317,21 +399,41 @@ function SandboxBody({
             key={preset.key}
             type="button"
             className="ghost-button sandbox-preset-btn"
-            onClick={() => setShocks({ ...preset.shocks })}
+            onClick={() => {
+              setShocks({ ...preset.shocks });
+              setCompletion(null);
+              setCompleteError(null);
+            }}
           >
             {t(preset.label)}
           </button>
         ))}
         {hasShocks ? (
-          <button
-            type="button"
-            className="ghost-button sandbox-preset-btn"
-            onClick={() => setShocks({})}
-          >
-            <RotateCcw size={13} aria-hidden="true" /> {t("Clear shocks")}
-          </button>
+          <>
+            <button
+              type="button"
+              className="ghost-button sandbox-preset-btn sandbox-complete-btn"
+              onClick={() => void handleCompleteCorrelated()}
+              disabled={completing}
+            >
+              <Sparkles size={13} aria-hidden="true" />{" "}
+              {completing ? t("Completing…") : t("Complete correlated factors")}
+            </button>
+            <button
+              type="button"
+              className="ghost-button sandbox-preset-btn"
+              onClick={() => {
+                setShocks({});
+                setCompletion(null);
+                setCompleteError(null);
+              }}
+            >
+              <RotateCcw size={13} aria-hidden="true" /> {t("Clear shocks")}
+            </button>
+          </>
         ) : null}
       </div>
+      {completeError ? <p className="field-note stress-pack-error">{completeError}</p> : null}
 
       <div className="sandbox-grid">
         {activeKeys.map((key) => {
@@ -426,10 +528,12 @@ function EventsBody({
       ])
     );
 
-  const values = replay.per_event.map((row) => row.replay_pnl).filter(Number.isFinite);
-  const lo = Math.min(0, ...values);
-  const hi = Math.max(0, ...values);
-  const span = hi - lo || 1;
+  const { lo, span } = useMemo(() => {
+    const values = replay.per_event.map((row) => row.replay_pnl).filter(Number.isFinite);
+    const minVal = Math.min(0, ...values);
+    const maxVal = Math.max(0, ...values);
+    return { lo: minVal, span: maxVal - minVal || 1 };
+  }, [replay.per_event]);
   const pctOf = (value: number) => ((value - lo) / span) * 100;
   const zeroPct = pctOf(0);
 

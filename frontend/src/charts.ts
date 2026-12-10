@@ -475,18 +475,26 @@ export function buildReadout(
   };
 }
 
+const currencyFormatterCache = new Map<string, Intl.NumberFormat>();
+
 export function formatCurrency(value: number, currency = "USD", digits = 0): string {
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-      maximumFractionDigits: digits,
-      minimumFractionDigits: digits
-    }).format(value);
-  } catch {
-    // Unknown/invalid currency code → plain prefixed number.
-    return `${currency} ${value.toLocaleString("en-US", { maximumFractionDigits: digits })}`;
+  const key = `${currency}|${digits}`;
+  let formatter = currencyFormatterCache.get(key);
+  if (!formatter) {
+    try {
+      formatter = new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency,
+        maximumFractionDigits: digits,
+        minimumFractionDigits: digits
+      });
+      currencyFormatterCache.set(key, formatter);
+    } catch {
+      // Unknown/invalid currency code → plain prefixed number.
+      return `${currency} ${value.toLocaleString("en-US", { maximumFractionDigits: digits })}`;
+    }
   }
+  return formatter.format(value);
 }
 
 /** Signed dollar P&L: "+$12,340" / "-$5,400". */

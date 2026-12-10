@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
 
 from app.api.errors import ERROR_CODE_HEADER
 from app.api.middleware import client_ip
@@ -32,9 +31,15 @@ def unlock_limit() -> str:
 
 
 def setup_rate_limiting(app: object) -> None:
+    """Attach the limiter + 429 handler without SlowAPIMiddleware.
+
+    With `default_limits=[]` and `headers_enabled=False`, every limit is enforced
+    by `@limiter.limit(...)` decorators directly; SlowAPIMiddleware is a no-op
+    that wrapped every static asset and SSE stream in `BaseHTTPMiddleware` + an
+    O(N_routes) regex scan per request.
+    """
     app.state.limiter = limiter  # type: ignore[attr-defined]
     app.add_exception_handler(RateLimitExceeded, _rate_limit_handler)  # type: ignore[attr-defined]
-    app.add_middleware(SlowAPIMiddleware)  # type: ignore[attr-defined]
 
 
 def _rate_limit_handler(request: object, exc: RateLimitExceeded) -> object:

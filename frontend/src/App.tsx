@@ -1,15 +1,17 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, BookOpen, Command, Menu, Moon, Sun } from "lucide-react";
 import { useTheme } from "./theme";
 import { useLanguage } from "./i18n";
 import {
   ApiError,
+  createSharedSnapshot,
   getAccess,
   getFactors,
   getMethodology,
   getSamplePortfolios,
   getSampleScenarios,
   getSavedScenario,
+  getSharedSnapshot,
   lock,
   purgeAllData,
   toApiError
@@ -24,10 +26,8 @@ import { isCompletedUnlock, wrapWithDrawerClose } from "./railDrawerClose";
 import { useToasts } from "./toast";
 import { formatPercent, parseNav } from "./charts";
 import { factorMap } from "./factors";
-import { buildRerunDraft } from "./rerunDraft";
 import { defaultCustomRows, holdingsFromRows } from "./holdings";
 import type { HoldingRow, PortfolioMode, ScenarioDraftMode } from "./holdings";
-import { BookArea } from "./panels/BookArea";
 import { RailContent } from "./panels/RailContent";
 import { ScenarioPanel } from "./panels/ScenarioPanel";
 import { ScenarioWorkspace } from "./panels/ScenarioWorkspace";
@@ -44,7 +44,6 @@ import { useOverlayManager } from "./state/useOverlayManager";
 import { useRunController } from "./state/useRunController";
 import { useRunCompletionSignals } from "./state/useRunCompletionSignals";
 import { BackdatedModeBanner } from "./AsOfDatePicker";
-import { CommandPalette } from "./CommandPalette";
 import type { CommandAction } from "./CommandPalette";
 import { CollapsibleCard } from "./CollapsibleCard";
 import { RailDrawer } from "./RailDrawer";
@@ -65,6 +64,7 @@ import type {
   SampleScenario,
   ScenarioResult,
   ScenarioRunResponse,
+  StressPackScenarioRow,
   SupportedLanguage
 } from "./types";
 import type { SessionRunEntry } from "./panels/CompareArea";
@@ -75,9 +75,16 @@ const MethodologyDrawer = lazy(() =>
   import("./MethodologyDrawer").then((m) => ({ default: m.MethodologyDrawer }))
 );
 
-// Side-by-side comparison studio stays out of the initial JS bundle until opened.
+// Secondary workbench areas & accelerator overlays stay out of the initial JS
+// bundle until the user visits them (latch-mounted so state survives switches).
+const BookArea = lazy(() =>
+  import("./panels/BookArea").then((m) => ({ default: m.BookArea }))
+);
 const CompareArea = lazy(() =>
   import("./panels/CompareArea").then((m) => ({ default: m.CompareArea }))
+);
+const CommandPalette = lazy(() =>
+  import("./CommandPalette").then((m) => ({ default: m.CommandPalette }))
 );
 
 // Admin-only surfaces. A visitor — essentially all traffic — can never open any
@@ -142,6 +149,10 @@ export default function App() {
   const [resultEnvelope, setResultEnvelope] = useState<ScenarioRunResponse | null>(null);
   const [resultOrigin, setResultOrigin] = useState<ResultOrigin>(null);
   const [canonicalSnapshot, setCanonicalSnapshot] = useState<ScenarioResult | null>(null);
+  const [sharedSnapshotNotice, setSharedSnapshotNotice] = useState<{
+    name: string;
+    expiresAt: string;
+  } | null>(null);
   const [runHistory, setRunHistory] = useState<SessionRunEntry[]>([]);
   const [savedReloadKey, setSavedReloadKey] = useState(0);
   const [methodologyByLang, setMethodologyByLang] = useState<
@@ -154,10 +165,14 @@ export default function App() {
   // Top-level area + results sub-tab; both persist across runs. The area
   // round-trips through ?view= so Book/Library views are linkable.
   const [activeArea, setActiveArea] = useState<AreaKey>(initialArea);
+  const [bookMounted, setBookMounted] = useState(() => initialArea() === "book");
+  const [compareMounted, setCompareMounted] = useState(() => initialArea() === "compare");
+  const [libraryMounted, setLibraryMounted] = useState(() => initialArea() === "library");
+  const [paletteMounted, setPaletteMounted] = useState(false);
   const [resultsTab, setResultsTab] = useState<ResultsTabKey>("drivers");
-  const lastFailedActionRef = useRef<"run" | "decompose" | "boot" | "profile" | "replay" | null>(
-    null
-  );
+  const lastFailedActionRef = useRef<
+    "run" | "decompose" | "boot" | "profile" | "replay" | "stressPack" | null
+  >(null);
   const passcodeInputRef = useRef<HTMLInputElement>(null);
   // Focus target for the palette's desktop-only "setup" path (focusSetup) —
   // the inline rail is already mounted there, so there's nothing to open.
@@ -178,6 +193,7 @@ export default function App() {
     stageStatus,
     completedStages,
     cacheHit,
+    reconnecting,
     runSerial,
     handleRun,
     handleCancelRun,
@@ -201,14 +217,18 @@ export default function App() {
     profileBusy,
     eventsReplay,
     replayBusy,
+    stressPack,
+    stressPackBusy,
     handleProfileBook,
-    handleEventsReplay
+    handleEventsReplay,
+    handleStressPack
   } = useFreeAnalytics({
     portfolioKey,
     portfolioMode,
     customRows,
     customUnits,
     customName,
+    customBenchmark,
     onError: (exc, action) => reportError(exc, action),
     clearError: () => setError(null)
   });
@@ -332,23 +352,53 @@ export default function App() {
         setError(null);
       }
 
-      // Permalink hydration: ?saved=<id> opens a saved scenario directly.
-      // Admin-only (matches the underlying endpoint gating).
+      // Permalink hydration: ?saved=<id> (admin) or ?share=<token> (public read-only).
       const params = new URLSearchParams(window.location.search);
       const savedId = params.get("saved");
-      if (savedId && accessResponse.access_mode === "admin") {
+      const shareId = params.get("share");
+      if (shareId) {
         await settleActiveBootEffect(
-          getSavedScenario(savedId),
+          getSharedSnapshot(shareId),
           () => active,
           (rec) => {
-            setResultEnvelope({
+            const sharedEnvelope: ScenarioRunResponse = {
               result: rec.result,
               analog_events: rec.analog_events_snapshot,
               cache_key: null,
               reproducibility: rec.reproducibility
-            });
+            };
+            setResultEnvelope(sharedEnvelope);
             setResultOrigin("saved");
             setCanonicalSnapshot(rec.result);
+            setSharedSnapshotNotice({
+              name: rec.name,
+              expiresAt: rec.expires_at.slice(0, 10)
+            });
+            pushSessionHistory(sharedEnvelope, rec.result);
+          },
+          (exc) => {
+            setError(
+              `This shared snapshot link is unavailable or expired: ${
+                exc instanceof Error ? exc.message : exc
+              }`
+            );
+          }
+        );
+      } else if (savedId && accessResponse.access_mode === "admin") {
+        await settleActiveBootEffect(
+          getSavedScenario(savedId),
+          () => active,
+          (rec) => {
+            const savedEnvelope: ScenarioRunResponse = {
+              result: rec.result,
+              analog_events: rec.analog_events_snapshot,
+              cache_key: null,
+              reproducibility: rec.reproducibility
+            };
+            setResultEnvelope(savedEnvelope);
+            setResultOrigin("saved");
+            setCanonicalSnapshot(rec.result);
+            pushSessionHistory(savedEnvelope, rec.result);
           },
           (exc) => {
             setError(`Could not load saved scenario: ${exc instanceof Error ? exc.message : exc}`);
@@ -392,12 +442,21 @@ export default function App() {
   }, [scenarioDraftMode, scenarioKey, scenarios, lang, ja]);
 
   // Keep ?view= linkable without a router: scenario is the clean default URL.
+  // Also latch-mount secondary areas on first visit so hidden tabs neither
+  // download lazy chunks nor fire admin library queries at boot.
   useEffect(() => {
+    if (activeArea === "book") setBookMounted(true);
+    else if (activeArea === "compare") setCompareMounted(true);
+    else if (activeArea === "library") setLibraryMounted(true);
     const url = new URL(window.location.href);
     if (activeArea === "scenario") url.searchParams.delete("view");
     else url.searchParams.set("view", activeArea);
     window.history.replaceState(null, "", url);
   }, [activeArea]);
+
+  useEffect(() => {
+    if (commandPalette.isOpen) setPaletteMounted(true);
+  }, [commandPalette.isOpen]);
 
   // Admin-only overlays must release their global Esc/scroll ownership before
   // their hosts unmount on a session downgrade. A visitor deep-link to Library
@@ -421,7 +480,7 @@ export default function App() {
   // forbidden response triggers an access re-check (catches stale admin cookies).
   function reportError(
     exc: unknown,
-    action: "run" | "decompose" | "boot" | "profile" | "replay" | null = null
+    action: "run" | "decompose" | "boot" | "profile" | "replay" | "stressPack" | null = null
   ) {
     let err = toApiError(exc);
     if (err.kind === "cancelled") return;
@@ -455,6 +514,7 @@ export default function App() {
     else if (action === "boot") retryBoot();
     else if (action === "profile") void handleProfileBook();
     else if (action === "replay") void handleEventsReplay();
+    else if (action === "stressPack") void handleStressPack();
   }
 
   function focusUnlock() {
@@ -472,7 +532,7 @@ export default function App() {
   // visible alongside the workbench — opening the drawer there would
   // double-mount AccessPanel/PortfolioPanel (the "forked state" trap), so
   // instead scroll the inline rail's first meaningful control into view.
-  function focusSetup() {
+  const focusSetup = useCallback(() => {
     if (isMobileOrTablet) {
       openRailDrawer();
       requestAnimationFrame(() => portfolioSelectRef.current?.focus());
@@ -480,16 +540,20 @@ export default function App() {
       portfolioSelectRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
       portfolioSelectRef.current?.focus();
     }
-  }
+  }, [isMobileOrTablet, openRailDrawer]);
 
-  function pushSessionHistory(envelope: ScenarioRunResponse) {
+  function pushSessionHistory(
+    envelope: ScenarioRunResponse,
+    canonical: ScenarioResult | null = envelope.result
+  ) {
     const rawText = envelope.result.scenario_text.trim();
     const label = rawText.length > 48 ? `${rawText.slice(0, 47).trimEnd()}…` : rawText;
     const entry: SessionRunEntry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       label,
       capturedAt: new Date().toISOString(),
-      envelope
+      envelope,
+      canonical
     };
     setRunHistory((prev) => {
       const last = prev[prev.length - 1];
@@ -543,14 +607,56 @@ export default function App() {
     });
   }
 
+  function handleSeedFromStressPack(row: StressPackScenarioRow) {
+    handleScenarioSeed(row.key);
+    prepareProgrammaticNavigation("scenario");
+    setActiveArea("scenario");
+    requestAnimationFrame(() => {
+      scenarioTextareaRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+      scenarioTextareaRef.current?.focus();
+    });
+  }
+
+  async function handleShareSnapshot() {
+    if (!resultEnvelope?.reproducibility) return;
+    try {
+      const title = `${resultEnvelope.result.portfolio_name} — ${resultEnvelope.result.scenario_text.slice(0, 72)}`;
+      const created = await createSharedSnapshot({
+        name: title,
+        result: resultEnvelope.result,
+        analog_events_snapshot: resultEnvelope.analog_events,
+        reproducibility: resultEnvelope.reproducibility
+      });
+      const url = `${window.location.origin}/?share=${encodeURIComponent(created.share_id)}`;
+      try {
+        await navigator.clipboard.writeText(url);
+      } catch {
+        // Clipboard unavailable — toast still surfaces the link cleanly.
+      }
+      pushToast({
+        variant: "success",
+        message: `Read-only share link copied (valid until ${created.expires_at.slice(0, 10)}).`
+      });
+    } catch (exc) {
+      reportError(exc);
+    }
+  }
+
   // The run payload the controller streams: admins send the full form;
   // visitors send free text on a sample book or a sample-scenario key.
   function buildRunPayload() {
     if (!access) return null;
     const sharesMode = portfolioMode === "custom" && customUnits === "shares";
     const langField = lang === "ja" ? { language: "ja" as const } : {};
+    // When running an unmodified sample scenario (including in Japanese), send
+    // `sample_scenario_key` for BOTH admins and visitors so the server resolves
+    // the canonical sample text and shares one cache key across modes.
+    const adminScenarioFields =
+      scenarioDraftMode === "sample" && selectedScenario
+        ? { sample_scenario_key: scenarioKey }
+        : { scenario_text: scenarioText || selectedScenario?.text };
     const baseAdmin = {
-      scenario_text: scenarioText || selectedScenario?.text,
+      ...adminScenarioFields,
       portfolio_key: portfolioMode === "sample" ? portfolioKey : undefined,
       portfolio_name: portfolioMode === "custom" ? customName : undefined,
       portfolio_holdings:
@@ -594,6 +700,7 @@ export default function App() {
     setResultEnvelope(response);
     setResultOrigin("live");
     setCanonicalSnapshot(response.result);
+    setSharedSnapshotNotice(null);
     pushSessionHistory(response);
     // A fixed expanded card in a now-hidden sub-tab would strand its global modal
     // state (scroll-lock, html flag, window Esc) invisibly — collapse it before
@@ -639,7 +746,7 @@ export default function App() {
   function handleAdjustmentResult(response: ScenarioRunResponse) {
     setResultEnvelope(response);
     setResultOrigin("live");
-    pushSessionHistory(response);
+    pushSessionHistory(response, canonicalSnapshot);
   }
 
   // Rebuild the whole composer from any result (the saved-scenario iteration
@@ -649,7 +756,8 @@ export default function App() {
   // lets the adjust "rerun required" path prefill the combined text while the
   // portfolio/as-of context still rides along correctly. Never touches
   // resultEnvelope / canonicalSnapshot.
-  function handleEditRerun(result: ScenarioResult, textOverride?: string) {
+  async function handleEditRerun(result: ScenarioResult, textOverride?: string) {
+    const { buildRerunDraft } = await import("./rerunDraft");
     const draft = buildRerunDraft(result, {
       sampleKeys: portfolios.map((portfolio) => portfolio.key),
       isAdmin
@@ -710,77 +818,104 @@ export default function App() {
   // route it through the full-state hydration so the book + as-of ride along.
   function handlePrefillRerun(text: string) {
     const source = canonicalSnapshot ?? resultEnvelope?.result ?? null;
-    if (source) handleEditRerun(source, text);
+    if (source) void handleEditRerun(source, text);
     else {
       setScenarioText(text);
       setScenarioDraftMode("custom");
     }
   }
 
-  // Palette actions are a thin accelerator over already-visible controls. Built
-  // fresh each render so the closures read current state (cheap; small list).
-  const commandActions: CommandAction[] = [
-    {
-      id: "run",
-      label: t("Run scenario"),
-      hint: "Enter",
-      run: () => {
-        setActiveArea("scenario");
-        void handleRun();
+  // Only build the palette action list when the palette is open/mounted, and
+  // memoize on its visible dependencies so keystrokes in scenario/NAV inputs
+  // never churn the command list.
+  const hasResult = resultEnvelope != null;
+  const hasReproducibility = Boolean(resultEnvelope?.reproducibility);
+  const openBookArea = useCallback(() => setActiveArea("book"), []);
+  const setCustomDraftMode = useCallback(() => setScenarioDraftMode("custom"), []);
+  const handleForbidden = useCallback(() => void refreshAccess().catch(() => {}), [refreshAccess]);
+  const commandActions = useMemo<CommandAction[]>(() => {
+    if (!paletteMounted) return [];
+    const list: CommandAction[] = [
+      {
+        id: "run",
+        label: t("Run scenario"),
+        hint: "Enter",
+        run: () => {
+          setActiveArea("scenario");
+          void handleRun();
+        }
+      },
+      { id: "area-scenario", label: t("Go to Scenario"), run: () => setActiveArea("scenario") },
+      { id: "area-book", label: t("Go to Your book"), run: () => setActiveArea("book") },
+      { id: "area-compare", label: t("Go to Compare"), run: () => setActiveArea("compare") },
+      { id: "setup", label: t("Open portfolio & access setup"), run: focusSetup },
+      { id: "methodology", label: t("Open methodology"), run: () => openMethodology() },
+      {
+        id: "language",
+        label: lang === "en" ? t("Switch to Japanese (日本語)") : t("Switch to English"),
+        run: toggleLang
+      },
+      {
+        id: "theme",
+        label: theme === "dark" ? t("Switch to light theme") : t("Switch to dark theme"),
+        run: toggleTheme
       }
-    },
-    { id: "area-scenario", label: t("Go to Scenario"), run: () => setActiveArea("scenario") },
-    { id: "area-book", label: t("Go to Your book"), run: () => setActiveArea("book") },
-    { id: "area-compare", label: t("Go to Compare"), run: () => setActiveArea("compare") },
-    { id: "setup", label: t("Open portfolio & access setup"), run: focusSetup },
-    { id: "methodology", label: t("Open methodology"), run: () => openMethodology() },
-    {
-      id: "language",
-      label: lang === "en" ? t("Switch to Japanese (日本語)") : t("Switch to English"),
-      run: toggleLang
-    },
-    {
-      id: "theme",
-      label: theme === "dark" ? t("Switch to light theme") : t("Switch to dark theme"),
-      run: toggleTheme
+    ];
+    if (hasResult) {
+      list.push({
+        id: "toggle-units",
+        label: t("Toggle dollars / percent view"),
+        run: () => setDisplayMode((mode) => (mode === "usd" ? "pct" : "usd"))
+      });
     }
-  ];
-  if (resultEnvelope) {
-    commandActions.push({
-      id: "toggle-units",
-      label: t("Toggle dollars / percent view"),
-      run: () => setDisplayMode(displayMode === "usd" ? "pct" : "usd")
-    });
-  }
-  if (isAdmin && resultEnvelope?.reproducibility) {
-    commandActions.push({ id: "save", label: t("Save scenario"), run: openSaveDialog });
-  }
-  if (isAdmin && resultEnvelope) {
-    commandActions.push({
-      id: "decompose",
-      label: t("Run theme sensitivity"),
-      run: () => void handleDecompose()
-    });
-  }
-  if (isAdmin) {
-    commandActions.push({
-      id: "area-library",
-      label: t("Go to Library"),
-      run: () => setActiveArea("library")
-    });
-    commandActions.push({
-      id: "ops",
-      label: t("Open operations console"),
-      run: openOpsDrawer
-    });
-    commandActions.push({
-      id: "lock",
-      label: t("Lock (return to visitor mode)"),
-      run: () => {
-        void lock().then((response) => applyAccess(response, { intentional: true }));
-      }
-    });
-  }
+    if (isAdmin && hasReproducibility) {
+      list.push({ id: "save", label: t("Save scenario"), run: openSaveDialog });
+    }
+    if (isAdmin && hasResult) {
+      list.push({
+        id: "decompose",
+        label: t("Run theme sensitivity"),
+        run: () => void handleDecompose()
+      });
+    }
+    if (isAdmin) {
+      list.push({
+        id: "area-library",
+        label: t("Go to Library"),
+        run: () => setActiveArea("library")
+      });
+      list.push({
+        id: "ops",
+        label: t("Open operations console"),
+        run: openOpsDrawer
+      });
+      list.push({
+        id: "lock",
+        label: t("Lock (return to visitor mode)"),
+        run: () => {
+          void lock().then((response) => applyAccess(response, { intentional: true }));
+        }
+      });
+    }
+    return list;
+  }, [
+    paletteMounted,
+    t,
+    lang,
+    theme,
+    hasResult,
+    hasReproducibility,
+    isAdmin,
+    toggleLang,
+    toggleTheme,
+    openMethodology,
+    openSaveDialog,
+    openOpsDrawer,
+    focusSetup,
+    applyAccess,
+    handleRun,
+    handleDecompose
+  ]);
 
   // Compact-only self-close: a COMPLETED rail choice (sample-book pick,
   // successful unlock) dismisses the drawer so the user doesn't have to
@@ -830,7 +965,7 @@ export default function App() {
         scenarioKey={scenarioKey}
         scenarioDraftMode={scenarioDraftMode}
         onSelectScenario={handleScenarioSeed}
-        onSetCustomMode={() => setScenarioDraftMode("custom")}
+        onSetCustomMode={setCustomDraftMode}
         scenarioText={scenarioText}
         setScenarioText={handleScenarioTextChange}
         selectedScenario={selectedScenario}
@@ -862,6 +997,7 @@ export default function App() {
           stageStatus={stageStatus}
           completedStages={completedStages}
           cacheHit={cacheHit}
+          reconnecting={reconnecting}
           onCancel={handleCancelRun}
         />
       ) : null}
@@ -881,14 +1017,14 @@ export default function App() {
       isRunning={isRunning}
       isStale={isRunning && resultEnvelope != null}
       scrollRef={resultsRef}
-      onOpenBook={() => setActiveArea("book")}
+      onOpenBook={openBookArea}
       resultsTab={resultsTab}
       onResultsTabChange={setResultsTab}
       canAdjust={Boolean(access?.permissions.free_text_scenario)}
       canonicalSnapshot={canonicalSnapshot}
       onAdjustResult={handleAdjustmentResult}
       onPrefillRerun={handlePrefillRerun}
-      onForbidden={() => void refreshAccess().catch(() => {})}
+      onForbidden={handleForbidden}
       canDecompose={Boolean(isAdmin && resultEnvelope)}
       isDecomposing={isDecomposing}
       decomposeProgress={decomposeProgress}
@@ -897,7 +1033,8 @@ export default function App() {
       onOpenMethodology={openMethodology}
       canSave={Boolean(isAdmin && resultEnvelope?.reproducibility)}
       onSave={openSaveDialog}
-      onEditRerun={canEditAndRerun(resultOrigin) ? handleEditRerun : undefined}
+      onShare={isAdmin && resultEnvelope?.reproducibility ? handleShareSnapshot : undefined}
+      onEditRerun={canEditAndRerun(resultOrigin) ? (res) => void handleEditRerun(res) : undefined}
     />
   );
 
@@ -909,50 +1046,56 @@ export default function App() {
     />
   );
 
-  const bookArea = (
-    <BookArea
-      selectedPortfolio={selectedPortfolio}
-      isCustomBook={portfolioMode === "custom"}
-      customName={customName}
-      customBenchmark={customBenchmark}
-      profile={bookProfile}
-      replay={eventsReplay}
-      profileBusy={profileBusy}
-      replayBusy={replayBusy}
-      onProfile={handleProfileBook}
-      onReplay={handleEventsReplay}
-      unavailableReason={
-        portfolioMode === "custom" && customUnits === "shares"
-          ? lang === "ja"
-            ? "無料ポートフォリオ分析はウェイト指定が必要です。カスタム設定を「ウェイト」に切り替えてください。"
-            : "The free book analytics need weights — switch the custom editor to Weights."
-          : null
-      }
-      factorMeta={factorMeta}
-      nav={parseNav(navInput)}
-      onSeedFromEvent={handleSeedFromEvent}
-    />
-  );
+  const bookArea = bookMounted ? (
+    <Suspense fallback={null}>
+      <BookArea
+        selectedPortfolio={selectedPortfolio}
+        isCustomBook={portfolioMode === "custom"}
+        customName={customName}
+        customBenchmark={customBenchmark}
+        profile={bookProfile}
+        replay={eventsReplay}
+        stressPack={stressPack}
+        profileBusy={profileBusy}
+        replayBusy={replayBusy}
+        stressPackBusy={stressPackBusy}
+        onProfile={handleProfileBook}
+        onReplay={handleEventsReplay}
+        onStressPack={handleStressPack}
+        unavailableReason={
+          portfolioMode === "custom" && customUnits === "shares"
+            ? lang === "ja"
+              ? "無料ポートフォリオ分析はウェイト指定が必要です。カスタム設定を「ウェイト」に切り替えてください。"
+              : "The free book analytics need weights — switch the custom editor to Weights."
+            : null
+        }
+        factorMeta={factorMeta}
+        nav={parseNav(navInput)}
+        onSeedFromEvent={handleSeedFromEvent}
+        onSeedFromStressPack={handleSeedFromStressPack}
+      />
+    </Suspense>
+  ) : null;
 
-  const compareArea = (
+  const compareArea = compareMounted ? (
     <Suspense fallback={null}>
       <CompareArea
         history={runHistory}
         factorMeta={factorMeta}
         nav={parseNav(navInput)}
-        onOpenEnvelope={(env) => {
+        onOpenEnvelope={(env, canonical) => {
           setResultEnvelope(env);
           setResultOrigin(env.cache_key ? "live" : "saved");
-          setCanonicalSnapshot(env.result);
+          setCanonicalSnapshot(canonical !== undefined ? canonical : env.result);
           prepareProgrammaticNavigation("scenario", "drivers");
           setActiveArea("scenario");
           setResultsTab("drivers");
         }}
       />
     </Suspense>
-  );
+  ) : null;
 
-  const libraryArea = (
+  const libraryArea = libraryMounted ? (
     <section className="library-area" aria-labelledby="library-area-heading">
       <h2 id="library-area-heading" className="area-heading">
         {t("Library")}
@@ -969,7 +1112,7 @@ export default function App() {
             setResultEnvelope(env);
             setResultOrigin("saved");
             setCanonicalSnapshot(env.result);
-            pushSessionHistory(env);
+            pushSessionHistory(env, env.result);
             // Collapse any expanded card before this snap hides the Library area
             // (it would otherwise strand the card's global modal state invisibly).
             prepareProgrammaticNavigation("scenario", "drivers");
@@ -978,7 +1121,7 @@ export default function App() {
             setActiveArea("scenario");
             setResultsTab("drivers");
           }}
-          onForbidden={() => void refreshAccess().catch(() => {})}
+          onForbidden={handleForbidden}
           isDeleteConfirmOpen={savedDeleteConfirm.isOpen}
           onOpenDeleteConfirm={openSavedDeleteConfirm}
           onCloseDeleteConfirm={savedDeleteConfirm.close}
@@ -993,7 +1136,7 @@ export default function App() {
         <Suspense fallback={null}>
           <PortfolioHistoryPanel
             key={`portfolio-history-${adminDataEpoch}`}
-            onForbidden={() => void refreshAccess().catch(() => {})}
+            onForbidden={handleForbidden}
             currentHoldings={portfolioMode === "custom" ? holdingsFromRows(customRows) : {}}
             snapshotDisabledReason={
               portfolioMode === "custom" && customUnits === "shares"
@@ -1015,7 +1158,7 @@ export default function App() {
         </Suspense>
       </CollapsibleCard>
     </section>
-  );
+  ) : null;
 
   const areaItems: TabItem<AreaKey>[] = [
     { key: "scenario", label: t("Scenario"), content: scenarioArea, busy: isRunning || isDecomposing },
@@ -1150,6 +1293,22 @@ export default function App() {
           </div>
         ) : null}
 
+        {sharedSnapshotNotice ? (
+          <div className="notice shared-banner">
+            <span>
+              {t("Viewing shared read-only snapshot")} <strong>{sharedSnapshotNotice.name}</strong> ·{" "}
+              {t("expires")} <code>{sharedSnapshotNotice.expiresAt}</code>
+            </span>
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => setSharedSnapshotNotice(null)}
+            >
+              {t("Dismiss")}
+            </button>
+          </div>
+        ) : null}
+
         {error ? (
           <ErrorNotice error={error} onRetry={retryLastAction} onUnlock={focusUnlock} />
         ) : null}
@@ -1229,11 +1388,15 @@ export default function App() {
         </Suspense>
       ) : null}
 
-      <CommandPalette
-        isOpen={commandPalette.isOpen}
-        onClose={commandPalette.close}
-        actions={commandActions}
-      />
+      {paletteMounted ? (
+        <Suspense fallback={null}>
+          <CommandPalette
+            isOpen={commandPalette.isOpen}
+            onClose={commandPalette.close}
+            actions={commandActions}
+          />
+        </Suspense>
+      ) : null}
     </main>
   );
 }

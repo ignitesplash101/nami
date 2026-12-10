@@ -1,11 +1,14 @@
 import { useLanguage } from "../i18n";
 import { KnowYourBook } from "../KnowYourBook";
+import type { CustomStressPackSpec } from "./StressPackBody";
 import type {
   BookProfile,
   EventReplayRow,
   EventsReplay,
   FactorMetadataMap,
-  SamplePortfolio
+  SamplePortfolio,
+  StressPackResponse,
+  StressPackScenarioRow
 } from "../types";
 
 export function BookArea({
@@ -15,14 +18,18 @@ export function BookArea({
   customBenchmark,
   profile,
   replay,
+  stressPack,
   profileBusy,
   replayBusy,
+  stressPackBusy,
   onProfile,
   onReplay,
+  onStressPack,
   unavailableReason,
   factorMeta,
   nav = null,
-  onSeedFromEvent
+  onSeedFromEvent,
+  onSeedFromStressPack
 }: {
   selectedPortfolio?: SamplePortfolio;
   isCustomBook: boolean;
@@ -30,14 +37,18 @@ export function BookArea({
   customBenchmark?: string;
   profile: BookProfile | null;
   replay: EventsReplay | null;
+  stressPack?: StressPackResponse | null;
   profileBusy: boolean;
   replayBusy: boolean;
+  stressPackBusy?: boolean;
   onProfile: () => void;
   onReplay: () => void;
+  onStressPack?: (customOverride?: CustomStressPackSpec) => void;
   unavailableReason: string | null;
   factorMeta: FactorMetadataMap;
   nav?: number | null;
   onSeedFromEvent?: (event: EventReplayRow) => void;
+  onSeedFromStressPack?: (row: StressPackScenarioRow) => void;
 }) {
   const { lang, ja, t } = useLanguage();
   const jaPort =
@@ -64,14 +75,18 @@ export function BookArea({
         benchmark={benchmark}
         profile={profile}
         replay={replay}
+        stressPack={stressPack ?? null}
         profileBusy={profileBusy}
         replayBusy={replayBusy}
+        stressPackBusy={stressPackBusy ?? false}
         onProfile={onProfile}
         onReplay={onReplay}
+        onStressPack={onStressPack}
         unavailableReason={unavailableReason}
         factorMeta={factorMeta}
         nav={nav}
         onSeedFromEvent={onSeedFromEvent}
+        onSeedFromStressPack={onSeedFromStressPack}
       />
     </section>
   );

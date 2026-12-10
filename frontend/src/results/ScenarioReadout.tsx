@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import {
   buildReadout,
   formatCurrency,
@@ -13,7 +14,7 @@ function signedPercent(value: number): string {
   return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
 }
 
-export function ScenarioReadout({
+export const ScenarioReadout = memo(function ScenarioReadout({
   result,
   attributionMethod,
   factorMeta,
@@ -29,7 +30,10 @@ export function ScenarioReadout({
   currency: string;
 }) {
   const { lang, ja, t } = useLanguage();
-  const readout = buildReadout(result, attributionMethod, factorMeta);
+  const readout = useMemo(
+    () => buildReadout(result, attributionMethod, factorMeta),
+    [result, attributionMethod, factorMeta]
+  );
   const dollars = showDollars && nav != null;
   const pnlText = dollars
     ? formatSignedCurrency((nav ?? 0) * readout.totalPnl, currency)
@@ -49,9 +53,20 @@ export function ScenarioReadout({
   const singleNameGlossary = (lang === "ja" && ja?.glossary.singleNameNoise) || GLOSSARY.singleNameNoise;
   const eventsGlossary = (lang === "ja" && ja?.glossary.historicalEvents) || GLOSSARY.historicalEvents;
 
+  const localizedPortfolio =
+    lang === "ja"
+      ? ja?.portfolios[result.portfolio_key]?.name ?? result.portfolio_name
+      : result.portfolio_name;
+  const topFactorKeyMatch = readout.topFactor.match(/\(([A-Z0-9._-]+)\)$/);
+  const topFactorKey = topFactorKeyMatch?.[1] ?? readout.topFactor;
+  const localizedTopFactor =
+    lang === "ja" && ja?.factors[topFactorKey]
+      ? `${ja.factors[topFactorKey].full} (${topFactorKey})`
+      : readout.topFactor;
+
   const headline =
     lang === "ja"
-      ? `${result.portfolio_name} は ${signedPercent(readout.totalPnl)} の試算（主因: ${readout.topFactor} ${signedPercent(readout.topContribution)}）。`
+      ? `${localizedPortfolio} は ${signedPercent(readout.totalPnl)} の試算（主因: ${localizedTopFactor} ${signedPercent(readout.topContribution)}）。`
       : readout.headline;
 
   return (
@@ -79,7 +94,7 @@ export function ScenarioReadout({
         <div className="readout-metrics">
           <div>
             <span className="readout-metric-label">{t("Top driver")}</span>
-            <span className="readout-metric-value">{readout.topFactor}</span>
+            <span className="readout-metric-value">{localizedTopFactor}</span>
             <span className="readout-metric-sub">
               {fmtEffect(readout.topContribution)} {t("of the P&L")}
             </span>
@@ -109,4 +124,4 @@ export function ScenarioReadout({
       </div>
     </section>
   );
-}
+});

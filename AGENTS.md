@@ -110,9 +110,12 @@ REQUIRED keys populated. Template: `.env.example`.
 
 ## Phase status
 
-Phases 0–46 shipped (most recently Phase 45: Gemini 4 Hydrogen upgrade, market-regime
-& VIX/put-call/sentiment grounding, Apache-2.0 license, contemporary sample scenarios,
-and upgraded methodology; Phase 46: "Sumi & Mineral" architectural studio UI rebuild,
-Compare/What-If/Sandbox/Copy-Brief utilities, and full bilingual EN/日本語 support).
+Phases 0–49 shipped (most recently Phase 47: "Kuroshio & Washi" visual redesign with
+bespoke studio wave artwork, code-split initial bundle, and operational speed hardening;
+Phase 48: Vertex AI streaming API, SSE streaming for profile/replay/adjust, Uvicorn
+keep-alive/proxy tuning, yfinance/GCS retries, and frontend auto-reconnect; Phase 49:
+instant custom-portfolio 9-scenario Stress Pack, Ledoit–Wolf coherent shock completion +
+Mahalanobis plausibility, Hedge & Rebalance Explorer, Kuroshio/Washi PNG Tearsheet,
+30-day read-only share links, and pre-2019 vintage backdating).
 The full append-only log — one dated entry per phase with scope and rationale —
 lives in [docs/agents/phase-log.md](docs/agents/phase-log.md).

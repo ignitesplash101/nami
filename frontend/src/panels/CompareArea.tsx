@@ -10,13 +10,14 @@ import {
 import { factorDisplayName } from "../factors";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
-import type { FactorMetadataMap, ScenarioRunResponse } from "../types";
+import type { FactorMetadataMap, ScenarioResult, ScenarioRunResponse } from "../types";
 
 export interface SessionRunEntry {
   id: string;
   label: string;
   capturedAt: string;
   envelope: ScenarioRunResponse;
+  canonical?: ScenarioResult | null;
 }
 
 function signedPct(value: number): string {
@@ -34,7 +35,7 @@ export function CompareArea({
   history: SessionRunEntry[];
   factorMeta: FactorMetadataMap;
   nav: number | null;
-  onOpenEnvelope: (envelope: ScenarioRunResponse) => void;
+  onOpenEnvelope: (envelope: ScenarioRunResponse, canonical?: ScenarioResult | null) => void;
 }) {
   const { lang, ja, t } = useLanguage();
   const [selectedA, setSelectedA] = useState<string>("");
@@ -160,7 +161,7 @@ export function CompareArea({
             <button
               type="button"
               className="ghost-button compare-open-btn"
-              onClick={() => onOpenEnvelope(entryA.envelope)}
+              onClick={() => onOpenEnvelope(entryA.envelope, entryA.canonical)}
             >
               <ExternalLink size={13} aria-hidden="true" /> {t("Open in Results")}
             </button>
@@ -180,7 +181,7 @@ export function CompareArea({
             <button
               type="button"
               className="ghost-button compare-open-btn"
-              onClick={() => onOpenEnvelope(entryB.envelope)}
+              onClick={() => onOpenEnvelope(entryB.envelope, entryB.canonical)}
             >
               <ExternalLink size={13} aria-hidden="true" /> {t("Open in Results")}
             </button>

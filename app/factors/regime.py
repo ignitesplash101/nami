@@ -151,9 +151,11 @@ def build_market_regime_context(
                     )
                 if "^VIX3M" in regime_prices.columns:
                     vix3m = pd.to_numeric(regime_prices["^VIX3M"], errors="coerce").dropna()
-                    if not vix3m.empty and float(vix3m.iloc[-1]) > 0:
-                        latest_3m = float(vix3m.iloc[-1])
-                        ratio = latest_vix / latest_3m
+                    aligned = pd.concat([vix.rename("vix"), vix3m.rename("vix3m")], axis=1).dropna()
+                    if not aligned.empty and float(aligned["vix3m"].iloc[-1]) > 0:
+                        aligned_vix = float(aligned["vix"].iloc[-1])
+                        latest_3m = float(aligned["vix3m"].iloc[-1])
+                        ratio = aligned_vix / latest_3m
                         volatility["vix3m_level"] = round(latest_3m, 2)
                         volatility["vix_term_ratio"] = round(ratio, 3)
                         volatility["vix_term_structure"] = classify_vix_term_structure(ratio)

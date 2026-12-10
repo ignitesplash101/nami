@@ -63,17 +63,20 @@ def convert_weekly_returns_to_usd(
     # FX prices start one week before the local window so the first local return
     # row has an FX return bar (compute_weekly_returns drops the first FX row).
     start = local_returns.index.min() - timedelta(days=7)
+    pairs = {major: fx_pair_for_currency(major) for major in needed}
+    symbols = [symbol for symbol, _ in pairs.values()]
+    fx_prices = fetch_weekly_prices(symbols, start=start, end=end, cache=cache)
+
     fx_returns: dict[str, pd.Series] = {}
     for major in needed:
-        symbol, invert = fx_pair_for_currency(major)
-        prices = fetch_weekly_prices([symbol], start=start, end=end, cache=cache)
-        if symbol not in prices.columns or prices[symbol].dropna().empty:
+        symbol, invert = pairs[major]
+        if symbol not in fx_prices.columns or fx_prices[symbol].dropna().empty:
             affected = sorted(t for t, m in majors_by_ticker.items() if m == major)
             raise MarkingError(
                 f"FX series unavailable for {major} ({symbol}); cannot convert "
                 f"{affected} weekly returns to USD."
             )
-        rate = prices[symbol]
+        rate = fx_prices[symbol]
         if invert:
             rate = 1.0 / rate
         fx_returns[major] = compute_weekly_returns(rate.to_frame(name=symbol))[symbol]

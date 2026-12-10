@@ -88,23 +88,33 @@ function barFill(bar: WaterfallDatum): string {
   return bar.value >= 0 ? "var(--up)" : "var(--down)";
 }
 
+const axisPercentFmt = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
+const axisCompactPlainFmt = new Intl.NumberFormat("en-US", {
+  notation: "compact",
+  maximumFractionDigits: 1
+});
+const axisCurrencyCache = new Map<string, Intl.NumberFormat>();
+
 function formatAxisTick(value: number, waterfall: WaterfallData): string {
   if (waterfall.unit.kind === "percent") {
-    return `${new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format(value * 100)}%`;
+    return `${axisPercentFmt.format(value * 100)}%`;
   }
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: waterfall.unit.currency,
-      notation: "compact",
-      maximumFractionDigits: 1
-    }).format(value);
-  } catch {
-    return `${waterfall.unit.currency} ${new Intl.NumberFormat("en-US", {
-      notation: "compact",
-      maximumFractionDigits: 1
-    }).format(value)}`;
+  const currency = waterfall.unit.currency;
+  let fmt = axisCurrencyCache.get(currency);
+  if (!fmt) {
+    try {
+      fmt = new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency,
+        notation: "compact",
+        maximumFractionDigits: 1
+      });
+      axisCurrencyCache.set(currency, fmt);
+    } catch {
+      return `${currency} ${axisCompactPlainFmt.format(value)}`;
+    }
   }
+  return fmt.format(value);
 }
 
 function truncateLabel(label: string, maxLength: number): string {

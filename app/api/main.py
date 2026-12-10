@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import functools
 import json
+import os
 import queue
+import secrets
 import threading
 from collections.abc import AsyncIterator, Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +23,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api.errors import http_error
-from app.api.middleware import request_context_middleware
+from app.api.middleware import RequestContextMiddleware
 from app.api.portfolio_validation import validate_holdings, validate_nav, validate_quantities
 from app.api.ratelimit import limiter, llm_limit, setup_rate_limiting, unlock_limit
 from app.api.samples import SAMPLE_SCENARIOS
@@ -30,6 +33,8 @@ from app.api.schemas import (
     AuditEntry,
     BookProfileRequest,
     BookProfileResponse,
+    CreateShareSnapshotRequest,
+    CreateShareSnapshotResponse,
     EventsReplayRequest,
     EventsReplayResponse,
     FactorMetadataResponse,
@@ -53,7 +58,12 @@ from app.api.schemas import (
     ScenarioReproducibility,
     ScenarioRunRequest,
     ScenarioRunResponse,
+    SharedSnapshotRecord,
+    ShockCompletionRequest,
+    ShockCompletionResponse,
     StatusResponse,
+    StressPackRequest,
+    StressPackResponse,
     TickerMetadataResponse,
     UnlockRequest,
     UsageSummary,
@@ -70,7 +80,7 @@ from app.api.security import (
     verify_passcode,
 )
 from app.config import load_config
-from app.data.cache import CloudStorageCache
+from app.data.cache import CloudStorageCache, shared_storage_client
 from app.data.firestore_store import (
     FirestoreStore,
     SavedScenarioStore,
@@ -87,6 +97,7 @@ from app.factors import warm_cache
 from app.factors.analogs import HistoricalEvent, events_version, load_events
 from app.factors.regression import InsufficientHistoryError, regression_spec
 from app.factors.universe import factor_metadata, factor_universe_version
+from app.llm.gemini_client import GeminiTransientError
 from app.llm.narrative_shapley import compute_narrative_shapley
 from app.llm.prompts import PROMPT_VERSION
 from app.llm.scenario import (
@@ -95,6 +106,8 @@ from app.llm.scenario import (
     compute_book_profile,
     compute_events_replay,
     compute_scenario_cache_key,
+    compute_shock_completion,
+    compute_stress_pack,
     run_scenario,
     scenario_single_flight,
 )
@@ -115,36 +128,49 @@ from app.utils.disclaimers import DISCLAIMER_SHORT
 
 ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIST = ROOT / "frontend" / "dist"
+_FRONTEND_DIST_RESOLVED = FRONTEND_DIST.resolve()
 METHODOLOGY_PATH = ROOT / "docs" / "methodology.md"
 METHODOLOGY_JA_PATH = ROOT / "docs" / "methodology.ja.md"
 
 
 def _background_warm() -> None:
-    """Pre-populate the in-process caches off the request path.
+    """Pre-populate in-process caches and heavy lazy imports off the request path.
 
-    Runs on a daemon thread from lifespan: uvicorn binds the port immediately
-    (blocking lifespan on a live yfinance fetch used to delay cold-start
-    first-byte by ~30s) and the full events × factors matrix — otherwise a
-    ~2-minute pay-down on the first cold events-replay request — warms while
-    the instance is already serving. Racing a real request double-fetches
-    harmlessly (lock-guarded caches; GCS market cache dedupes).
+    Runs on a daemon thread from lifespan so uvicorn binds immediately.
+    Network warms (factors, event matrix, regime indicators) overlap with
+    CPU-bound lazy imports (`shap`, `google.genai`, `google.cloud.firestore`)
+    during Cloud Run's startup CPU boost window instead of serializing behind them.
     """
-    with contextlib.suppress(Exception):
-        # `shap` is a deliberate LOCAL import in attribution.py (keep it that way —
-        # it must not be paid at boot before the port binds), but it transitively
-        # pulls numba + llvmlite + scikit-learn, and that lands squarely in the
-        # critical path of the FIRST paid run on every new instance. Touching it
-        # here moves ~1-3s off that run without changing where the import lives.
-        import shap  # noqa: F401 — imported for its side effect of being cached
-    with contextlib.suppress(Exception):
-        warm_cache.warm()
-    with contextlib.suppress(Exception):
-        warm_cache.get_event_returns_matrix()
+    os.environ.setdefault("TQDM_DISABLE", "1")
+
+    def _safe(fn: Callable[[], object]) -> None:
+        with contextlib.suppress(Exception):
+            fn()
+
+    def _warm_imports() -> None:
+        with contextlib.suppress(Exception):
+            import shap  # noqa: F401
+        with contextlib.suppress(Exception):
+            from google import genai  # noqa: F401
+        with contextlib.suppress(Exception):
+            from google.cloud import firestore  # noqa: F401
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="nami-warm") as pool:
+        futures = [
+            pool.submit(_safe, warm_cache.warm),
+            pool.submit(_safe, warm_cache.get_event_returns_matrix),
+            pool.submit(_safe, warm_cache.get_regime_indicators),
+            pool.submit(_safe, _warm_imports),
+        ]
+        for fut in futures:
+            with contextlib.suppress(Exception):
+                fut.result()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Startup: configure structured logging, optional Sentry, warm caches async."""
+    os.environ.setdefault("TQDM_DISABLE", "1")
     with contextlib.suppress(Exception):
         config = load_config()
         configure_logging(config.log_level)
@@ -161,14 +187,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 api = FastAPI(title="nami API", version="0.1.0", lifespan=lifespan)
-api.middleware("http")(request_context_middleware)
+api.add_middleware(RequestContextMiddleware)
 setup_rate_limiting(api)
 
-# The two SSE endpoints must bypass compression: the gzip deflate stream holds
+# All SSE endpoints must bypass compression: the gzip deflate stream holds
 # small frames in its internal buffer until a block fills, which would freeze
-# the client's progress stepper mid-run. Everything else (JSON, the 5MB-class
-# JS bundle) compresses — Cloud Run does not compress for us.
-_SSE_STREAM_PATHS = frozenset({"/api/scenarios/run-stream", "/api/scenarios/decompose-stream"})
+# the client's progress stepper or defeat keepalive heartbeats mid-run.
+# Everything else (JSON, the JS/CSS bundles) compresses — Cloud Run does not
+# compress for us.
+_SSE_STREAM_PATHS = frozenset(
+    {
+        "/api/scenarios/run-stream",
+        "/api/scenarios/decompose-stream",
+        "/api/scenarios/adjust-shocks-stream",
+        "/api/portfolios/profile-stream",
+        "/api/portfolios/events-replay-stream",
+        "/api/portfolios/stress-pack-stream",
+    }
+)
 
 
 class SseAwareGZipMiddleware:
@@ -214,16 +250,20 @@ MAX_SCENARIO_TEXT_CHARS = 2000
 
 
 _firestore_store: SavedScenarioStore | None = None
+_firestore_store_lock = threading.Lock()
 
 
 def get_firestore_store() -> SavedScenarioStore:
-    """Lazy Firestore singleton. Tests override via FastAPI dependency_overrides
-    or by monkeypatching `app.api.main._firestore_store`."""
+    """Lazy thread-safe Firestore singleton. Tests override via FastAPI
+    dependency_overrides or by monkeypatching `app.api.main._firestore_store`."""
     global _firestore_store
-    if _firestore_store is None:
-        config = load_config()
-        _firestore_store = FirestoreStore(project_id=config.google_cloud_project)
-    return _firestore_store
+    if _firestore_store is not None:
+        return _firestore_store
+    with _firestore_store_lock:
+        if _firestore_store is None:
+            config = load_config()
+            _firestore_store = FirestoreStore(project_id=config.google_cloud_project)
+        return _firestore_store
 
 
 def _metered_gemini() -> tuple[MeteredGeminiClient, RunTelemetry, str]:
@@ -258,46 +298,122 @@ def _sse_error_code(exc: Exception) -> str | None:
         return "budget_exhausted"
     if isinstance(exc, MarkingError):
         return "marking_unavailable"
-    if isinstance(exc, ValueError):
+    if isinstance(exc, (ScenarioCacheUnavailable, GeminiTransientError)):
+        return "unavailable"
+    if isinstance(exc, (InsufficientHistoryError, ValueError)):
         return "validation"
+    if isinstance(exc, RuntimeError):
+        return "unavailable"
     return None
 
 
-_SSE_HEARTBEAT_SECONDS = 10.0
+def _adjust_sse_error_code(exc: Exception) -> str | None:
+    """Error-code classifier for `/api/scenarios/adjust-shocks-stream`, mirroring
+    `/api/scenarios/adjust-shocks`'s HTTP status ladder."""
+    if isinstance(exc, RunCapExceededError):
+        return "run_cap"
+    if isinstance(exc, BudgetExceededError):
+        return "budget_exhausted"
+    if isinstance(exc, LookupError):
+        return "expired"
+    if isinstance(exc, (ScenarioCacheUnavailable, GeminiTransientError)):
+        return "unavailable"
+    if isinstance(exc, MarkingError):
+        return "marking_unavailable"
+    if isinstance(exc, (InsufficientHistoryError, ValueError)):
+        return "validation"
+    if isinstance(exc, RuntimeError):
+        return "rerun_required"
+    return None
+
+
+# 5s heartbeat keeps even aggressive mobile carrier, VPN, and corporate NAT
+# proxies alive across long Gemini thinking or cold Yahoo Finance fan-outs.
+_SSE_HEARTBEAT_SECONDS = 5.0
+
+
+class _AsyncEventQueue:
+    """Thread-safe producer -> asyncio consumer queue for SSE endpoints.
+
+    Lets `StreamingResponse` run as a native async generator holding ZERO
+    AnyIO worker threads while waiting for heartbeats or long Gemini calls.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._queue: asyncio.Queue[object] = asyncio.Queue()
+
+    def put(self, item: object) -> None:
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
+
+    async def get(self, timeout: float) -> object:
+        return await asyncio.wait_for(self._queue.get(), timeout=timeout)
 
 
 def _sse_stream_response(
-    worker: Callable[[], None], events_q: queue.Queue, sentinel: object
+    worker: Callable[[], None],
+    events_q: queue.Queue | _AsyncEventQueue,
+    sentinel: object,
 ) -> StreamingResponse:
     """Run `worker` on a daemon thread and drain its event queue into SSE.
 
-    The queue read uses a timeout so the generator wakes every few seconds and
-    emits an SSE comment frame during silent pipeline stages (the grounded
-    narrative can go 60-90s with no progress event; decompose subsets longer).
-    Without the keepalive, proxies/VPNs/middleboxes sever the silent connection
-    and the client reports a network error while the server finishes anyway.
-    The periodic yield also gives a dead client connection a write to fail on.
-    Contextvars are copied at request time so worker logs correlate with the
-    originating request id.
+    Emits an immediate `: connected` comment frame so Cloud Run / proxies flush
+    response headers right away, then wakes every `_SSE_HEARTBEAT_SECONDS` to
+    emit `: keepalive` during silent stages (long Gemini calls, cold market
+    fetches, decompose subsets). Without the keepalive, proxies/VPNs/middleboxes
+    sever the silent connection and the client reports a network error while the
+    server finishes anyway. Contextvars are copied at request time so worker
+    logs correlate with the originating request id.
     """
     ctx = contextvars.copy_context()
 
-    def generator() -> Generator[str, None, None]:
-        thread = threading.Thread(target=lambda: ctx.run(worker), daemon=True)
-        thread.start()
-        while True:
+    if isinstance(events_q, _AsyncEventQueue):
+
+        async def async_generator() -> AsyncIterator[str]:
+            thread = threading.Thread(target=lambda: ctx.run(worker), daemon=True)
+            thread.start()
             try:
-                event = events_q.get(timeout=_SSE_HEARTBEAT_SECONDS)
-            except queue.Empty:
-                yield ": keepalive\n\n"
-                continue
-            if event is sentinel:
-                break
-            yield f"data: {json.dumps(event)}\n\n"
-        thread.join(timeout=1.0)
+                yield ": connected\n\n"
+                while True:
+                    try:
+                        event = await events_q.get(timeout=_SSE_HEARTBEAT_SECONDS)
+                    except TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if event is sentinel:
+                        break
+                    yield f"data: {json.dumps(event)}\n\n"
+            except asyncio.CancelledError:
+                # Client disconnected mid-stream; worker daemon thread finishes
+                # and warms caches / single-flight cleanly without noisy logs.
+                return
+            finally:
+                if not thread.is_alive():
+                    thread.join(timeout=0.1)
+
+        body: AsyncIterator[str] | Generator[str, None, None] = async_generator()
+    else:
+
+        def sync_generator() -> Generator[str, None, None]:
+            thread = threading.Thread(target=lambda: ctx.run(worker), daemon=True)
+            thread.start()
+            yield ": connected\n\n"
+            while True:
+                try:
+                    event = events_q.get(timeout=_SSE_HEARTBEAT_SECONDS)
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+                    continue
+                if event is sentinel:
+                    break
+                yield f"data: {json.dumps(event)}\n\n"
+            thread.join(timeout=1.0)
+
+        body = sync_generator()
 
     return StreamingResponse(
-        generator(),
+        body,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -370,7 +486,27 @@ def _access_response(request: Request) -> AccessResponse:
     )
 
 
-def _analog_events(events: dict[str, HistoricalEvent]) -> dict[str, AnalogEventResponse]:
+@functools.lru_cache(maxsize=1)
+def _cached_analog_events() -> dict[str, AnalogEventResponse]:
+    events = load_events()
+    return {
+        event_id: AnalogEventResponse(
+            event_id=event.id,
+            name=event.name,
+            start_date=event.start_date.isoformat(),
+            end_date=event.end_date.isoformat(),
+            tags=list(event.tags),
+            description=event.description,
+        )
+        for event_id, event in events.items()
+    }
+
+
+def _analog_events(
+    events: dict[str, HistoricalEvent] | None = None,
+) -> dict[str, AnalogEventResponse]:
+    if events is None or events is load_events():
+        return _cached_analog_events()
     return {
         event_id: AnalogEventResponse(
             event_id=event.id,
@@ -482,22 +618,18 @@ def _resolve_portfolio(
 
 
 @api.get("/api/health")
-def health() -> dict[str, str]:
+async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
 def _check_firestore() -> None:
-    get_firestore_store().list_portfolios()
+    get_firestore_store().ping()
 
 
 def _check_gcs(config) -> None:
-    # Probe OBJECT-level access (one list page) — that is what the runtime
-    # actually uses. `bucket.exists()` needs bucket-level storage.buckets.get,
-    # which roles/storage.objectAdmin deliberately lacks, so it reported
-    # "unavailable" while object reads/writes worked fine.
-    from google.cloud import storage
-
-    client = storage.Client(project=config.google_cloud_project)
+    # Probe OBJECT-level access (one list page) using the shared pooled client —
+    # avoids constructing a fresh storage.Client() on every readiness check.
+    client = shared_storage_client()
     next(iter(client.list_blobs(config.gcs_bucket, max_results=1)), None)
 
 
@@ -506,7 +638,7 @@ def _check_gemini(config) -> None:
     # a real model call would cost money and slow the probe.
     from app.llm.gemini_client import GeminiClient
 
-    GeminiClient(config)
+    GeminiClient(config).verify_ready()
 
 
 @api.get("/api/ready", response_model=ReadinessResponse)
@@ -535,7 +667,8 @@ def ready(response: Response) -> ReadinessResponse:
 
 
 @api.get("/api/access", response_model=AccessResponse)
-def access(request: Request) -> AccessResponse:
+async def access(request: Request, response: Response) -> AccessResponse:
+    response.headers["Cache-Control"] = "no-store"
     return _access_response(request)
 
 
@@ -587,8 +720,8 @@ def lock(request: Request, response: Response) -> AccessResponse:
     )
 
 
-@api.get("/api/portfolios/samples", response_model=list[SamplePortfolioResponse])
-def sample_portfolios() -> list[SamplePortfolioResponse]:
+@functools.lru_cache(maxsize=1)
+def _sample_portfolios_payload() -> list[SamplePortfolioResponse]:
     return [
         SamplePortfolioResponse(
             key=key,
@@ -601,8 +734,16 @@ def sample_portfolios() -> list[SamplePortfolioResponse]:
     ]
 
 
+@api.get("/api/portfolios/samples", response_model=list[SamplePortfolioResponse])
+async def sample_portfolios(response: Response) -> list[SamplePortfolioResponse]:
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return _sample_portfolios_payload()
+
+
 @api.get("/api/portfolios/ticker-metadata", response_model=TickerMetadataResponse)
-def portfolio_ticker_metadata(tickers: str | None = None) -> TickerMetadataResponse:
+async def portfolio_ticker_metadata(
+    response: Response, tickers: str | None = None
+) -> TickerMetadataResponse:
     """Sector/country tags for exposure breakdowns.
 
     Baked from the sample-weight snapshot. With no `tickers` query param, returns
@@ -610,6 +751,7 @@ def portfolio_ticker_metadata(tickers: str | None = None) -> TickerMetadataRespo
     ticker, defaulting unknown ones to {"Unknown", "Unknown"} so custom books get
     a complete map.
     """
+    response.headers["Cache-Control"] = "public, max-age=300"
     baked = ticker_metadata()
     if not tickers:
         return TickerMetadataResponse(ticker_meta=baked)
@@ -618,13 +760,19 @@ def portfolio_ticker_metadata(tickers: str | None = None) -> TickerMetadataRespo
     return TickerMetadataResponse(ticker_meta=meta)
 
 
-@api.get("/api/factors", response_model=list[FactorMetadataResponse])
-def factors() -> list[FactorMetadataResponse]:
+@functools.lru_cache(maxsize=1)
+def _factors_payload() -> list[FactorMetadataResponse]:
     return [FactorMetadataResponse(**item) for item in factor_metadata()]
 
 
+@api.get("/api/factors", response_model=list[FactorMetadataResponse])
+async def factors(response: Response) -> list[FactorMetadataResponse]:
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return _factors_payload()
+
+
 @api.post("/api/portfolio/validate", response_model=PortfolioValidationResponse)
-def validate_portfolio(body: PortfolioValidationRequest) -> PortfolioValidationResponse:
+async def validate_portfolio(body: PortfolioValidationRequest) -> PortfolioValidationResponse:
     holdings, errors = validate_holdings(body.holdings)
     return PortfolioValidationResponse(
         ok=not errors,
@@ -632,6 +780,21 @@ def validate_portfolio(body: PortfolioValidationRequest) -> PortfolioValidationR
         normalized_holdings=holdings,
         total_weight=sum(holdings.values()),
     )
+
+
+def _resolve_free_engine_portfolio(
+    body: BookProfileRequest | EventsReplayRequest,
+    request: Request,
+) -> Portfolio | str:
+    mode = access_mode_for_request(request)
+    if mode == "visitor" and (
+        body.portfolio_holdings is not None or body.portfolio_name is not None
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Visitor mode does not support: portfolio_holdings, portfolio_name.",
+        )
+    return _resolve_portfolio(body, mode)
 
 
 def _run_free_engine_endpoint(
@@ -643,15 +806,7 @@ def _run_free_engine_endpoint(
     profile, events replay): visitor field guard, portfolio resolution, and the
     /run-mirroring error mapping. Rate limiting stays on the endpoint decorators;
     these paths are deliberately NOT metered — no LLM call ever happens here."""
-    mode = access_mode_for_request(request)
-    if mode == "visitor" and (
-        body.portfolio_holdings is not None or body.portfolio_name is not None
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail="Visitor mode does not support: portfolio_holdings, portfolio_name.",
-        )
-    portfolio = _resolve_portfolio(body, mode)
+    portfolio = _resolve_free_engine_portfolio(body, request)
     try:
         return compute(portfolio)
     except MarkingError as exc:
@@ -665,12 +820,51 @@ def _run_free_engine_endpoint(
         raise http_error(503, "unavailable", str(exc)) from exc
 
 
+def _stream_free_engine_endpoint(
+    body: BookProfileRequest | EventsReplayRequest,
+    request: Request,
+    compute: Callable[[Portfolio | str], dict],
+    response_model: type[BookProfileResponse] | type[EventsReplayResponse],
+) -> StreamingResponse:
+    """SSE streaming counterpart of `_run_free_engine_endpoint`.
+
+    Validates access and portfolio inputs synchronously before opening the
+    stream (so 403/400 remain HTTP errors), then runs the yfinance/engine work
+    in a worker thread with 5s SSE heartbeats so proxies/NATs never sever a
+    cold book profile or 31-event replay.
+    """
+    portfolio = _resolve_free_engine_portfolio(body, request)
+    events_q = _AsyncEventQueue(asyncio.get_running_loop())
+    SENTINEL = object()
+
+    def worker() -> None:
+        try:
+            events_q.put({"stage": "market", "status": "start"})
+            payload = response_model(**compute(portfolio))
+            events_q.put({"stage": "done", "result": payload.model_dump(mode="json")})
+        except Exception as exc:  # noqa: BLE001 — stream errors as SSE events
+            events_q.put({"stage": "error", "message": str(exc), "code": _sse_error_code(exc)})
+        finally:
+            events_q.put(SENTINEL)
+
+    return _sse_stream_response(worker, events_q, SENTINEL)
+
+
 @api.post("/api/portfolios/profile", response_model=BookProfileResponse)
 @limiter.limit(llm_limit)
 def book_profile_endpoint(body: BookProfileRequest, request: Request) -> BookProfileResponse:
     """Free (zero-Gemini) pre-scenario book profile: factor exposures, per-name
     fit quality, and the 1-week idio dispersion floor."""
     return BookProfileResponse(**_run_free_engine_endpoint(body, request, compute_book_profile))
+
+
+@api.post("/api/portfolios/profile-stream")
+@limiter.limit(llm_limit)
+async def book_profile_stream_endpoint(
+    body: BookProfileRequest, request: Request
+) -> StreamingResponse:
+    """SSE streaming variant of `/api/portfolios/profile` with keepalive heartbeats."""
+    return _stream_free_engine_endpoint(body, request, compute_book_profile, BookProfileResponse)
 
 
 @api.post("/api/portfolios/events-replay", response_model=EventsReplayResponse)
@@ -681,12 +875,135 @@ def events_replay_endpoint(body: EventsReplayRequest, request: Request) -> Event
     return EventsReplayResponse(**_run_free_engine_endpoint(body, request, compute_events_replay))
 
 
-@api.get("/api/scenarios/samples", response_model=list[SampleScenarioResponse])
-def sample_scenarios() -> list[SampleScenarioResponse]:
+@api.post("/api/portfolios/events-replay-stream")
+@limiter.limit(llm_limit)
+async def events_replay_stream_endpoint(
+    body: EventsReplayRequest, request: Request
+) -> StreamingResponse:
+    """SSE streaming variant of `/api/portfolios/events-replay` with keepalive heartbeats."""
+    return _stream_free_engine_endpoint(body, request, compute_events_replay, EventsReplayResponse)
+
+
+def _resolve_stress_pack_portfolio(body: StressPackRequest, request: Request) -> Portfolio | str:
+    """Resolve sample OR custom weight portfolio for the zero-LLM Stress Pack.
+
+    Because the Stress Pack makes zero Gemini calls ($0 LLM cost), visitors may
+    pass custom weight holdings (validated & bounded by `validate_holdings`) in
+    addition to sample portfolio keys.
+    """
+    access_mode_for_request(request)  # tag access_mode for observability
+    if body.portfolio_holdings is not None:
+        holdings, errors = validate_holdings(body.portfolio_holdings)
+        if errors:
+            raise HTTPException(status_code=400, detail={"errors": errors})
+        return Portfolio(
+            name=(body.portfolio_name or "Custom portfolio").strip() or "Custom portfolio",
+            description="User-supplied portfolio",
+            holdings=holdings,
+            benchmark=(body.benchmark.strip().upper() if body.benchmark else None),
+        )
+    if body.portfolio_key:
+        if body.portfolio_key not in SAMPLE_PORTFOLIOS:
+            raise HTTPException(
+                status_code=400, detail=f"Unknown sample portfolio: {body.portfolio_key}"
+            )
+        return body.portfolio_key
+    return "msci_world"
+
+
+@api.post("/api/portfolios/stress-pack", response_model=StressPackResponse)
+@limiter.limit(llm_limit)
+def stress_pack_endpoint(body: StressPackRequest, request: Request) -> StressPackResponse:
+    """Zero-LLM 9-scenario Stress Pack for sample or custom portfolios."""
+    portfolio = _resolve_stress_pack_portfolio(body, request)
+    try:
+        data = compute_stress_pack(portfolio, benchmark=body.benchmark)
+    except MarkingError as exc:
+        raise http_error(503, "marking_unavailable", str(exc)) from exc
+    except InsufficientHistoryError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise http_error(503, "unavailable", str(exc)) from exc
+    return StressPackResponse(**data)
+
+
+@api.post("/api/portfolios/stress-pack-stream")
+@limiter.limit(llm_limit)
+async def stress_pack_stream_endpoint(
+    body: StressPackRequest, request: Request
+) -> StreamingResponse:
+    """SSE streaming variant of `/api/portfolios/stress-pack` with 5s keepalives."""
+    portfolio = _resolve_stress_pack_portfolio(body, request)
+    events_q = _AsyncEventQueue(asyncio.get_running_loop())
+    SENTINEL = object()
+
+    def worker() -> None:
+        try:
+            events_q.put({"stage": "market", "status": "start"})
+            payload = StressPackResponse(**compute_stress_pack(portfolio, benchmark=body.benchmark))
+            events_q.put({"stage": "done", "result": payload.model_dump(mode="json")})
+        except Exception as exc:  # noqa: BLE001 — stream errors as SSE events
+            events_q.put({"stage": "error", "message": str(exc), "code": _sse_error_code(exc)})
+        finally:
+            events_q.put(SENTINEL)
+
+    return _sse_stream_response(worker, events_q, SENTINEL)
+
+
+@api.post("/api/factors/complete-shocks", response_model=ShockCompletionResponse)
+@limiter.limit(llm_limit)
+def complete_shocks_endpoint(
+    body: ShockCompletionRequest, request: Request
+) -> ShockCompletionResponse:
+    """Zero-LLM Ledoit-Wolf Gaussian shock completion + Mahalanobis plausibility."""
+    access_mode_for_request(request)
+    portfolio_ref: Portfolio | str | None = None
+    if body.exposures is None:
+        if body.portfolio_holdings is not None:
+            holdings, errors = validate_holdings(body.portfolio_holdings)
+            if errors:
+                raise HTTPException(status_code=400, detail={"errors": errors})
+            portfolio_ref = Portfolio(
+                name=(body.portfolio_name or "Custom portfolio").strip() or "Custom portfolio",
+                description="User-supplied portfolio",
+                holdings=holdings,
+            )
+        elif body.portfolio_key:
+            if body.portfolio_key not in SAMPLE_PORTFOLIOS:
+                raise HTTPException(
+                    status_code=400, detail=f"Unknown sample portfolio: {body.portfolio_key}"
+                )
+            portfolio_ref = body.portfolio_key
+    try:
+        result = compute_shock_completion(
+            body.anchors,
+            horizon_weeks=body.horizon_weeks,
+            exposures=body.exposures,
+            portfolio=portfolio_ref,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except InsufficientHistoryError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise http_error(503, "unavailable", str(exc)) from exc
+    return ShockCompletionResponse(**result)
+
+
+@functools.lru_cache(maxsize=1)
+def _sample_scenarios_payload() -> list[SampleScenarioResponse]:
     return [
         SampleScenarioResponse(key=key, name=value["name"], text=value["text"])
         for key, value in SAMPLE_SCENARIOS.items()
     ]
+
+
+@api.get("/api/scenarios/samples", response_model=list[SampleScenarioResponse])
+async def sample_scenarios(response: Response) -> list[SampleScenarioResponse]:
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return _sample_scenarios_payload()
 
 
 def _resolve_as_of(body: ScenarioRunRequest, mode: AccessMode) -> date_type | None:
@@ -832,7 +1149,9 @@ def run_scenario_endpoint(body: ScenarioRunRequest, request: Request) -> Scenari
 
 @api.post("/api/scenarios/run-stream")
 @limiter.limit(llm_limit)
-def run_scenario_stream_endpoint(body: ScenarioRunRequest, request: Request) -> StreamingResponse:
+async def run_scenario_stream_endpoint(
+    body: ScenarioRunRequest, request: Request
+) -> StreamingResponse:
     """Same as /run but emits SSE progress events while the pipeline executes.
 
     Event payloads:
@@ -851,7 +1170,7 @@ def run_scenario_stream_endpoint(body: ScenarioRunRequest, request: Request) -> 
     except BudgetExceededError as exc:
         raise _budget_http_error(exc) from exc
 
-    events_q: queue.Queue[dict] = queue.Queue()
+    events_q = _AsyncEventQueue(asyncio.get_running_loop())
     SENTINEL = object()
 
     def progress(stage: str, status: str) -> None:
@@ -865,15 +1184,14 @@ def run_scenario_stream_endpoint(body: ScenarioRunRequest, request: Request) -> 
             stream_lang_kw: dict[str, object] = (
                 {"language": body.language} if body.language != "en" else {}
             )
-            with scenario_single_flight(
-                compute_scenario_cache_key(
-                    scenario_text,
-                    portfolio,
-                    market_date=requested_as_of,
-                    position_quantities=quantities,
-                    **stream_lang_kw,
-                )
-            ):
+            flight_key = compute_scenario_cache_key(
+                scenario_text,
+                portfolio,
+                market_date=requested_as_of,
+                position_quantities=quantities,
+                **stream_lang_kw,
+            )
+            with scenario_single_flight(flight_key):
                 result = run_scenario(
                     scenario_text,
                     portfolio,
@@ -886,12 +1204,16 @@ def run_scenario_stream_endpoint(body: ScenarioRunRequest, request: Request) -> 
                     benchmark=body.benchmark,
                     **stream_lang_kw,
                 )
-            cache_key = compute_scenario_cache_key(
-                scenario_text,
-                portfolio,
-                market_date=result.market_date,
-                position_quantities=quantities,
-                **stream_lang_kw,
+            cache_key = (
+                flight_key
+                if requested_as_of == result.market_date
+                else compute_scenario_cache_key(
+                    scenario_text,
+                    portfolio,
+                    market_date=result.market_date,
+                    position_quantities=quantities,
+                    **stream_lang_kw,
+                )
             )
             portfolio_key = portfolio if isinstance(portfolio, str) else "custom"
             reproducibility = _build_reproducibility(
@@ -902,7 +1224,7 @@ def run_scenario_stream_endpoint(body: ScenarioRunRequest, request: Request) -> 
             )
             response = ScenarioRunResponse(
                 result=result,
-                analog_events=_analog_events(load_events()),
+                analog_events=_analog_events(),
                 cache_key=cache_key,
                 reproducibility=reproducibility,
             )
@@ -946,6 +1268,10 @@ def adjust_shocks_endpoint(body: ScenarioAdjustRequest, request: Request) -> Sce
         # which is neither an expired key (410) nor a rerun_required rejection —
         # both would tell the user to do something that cannot work.
         raise http_error(503, "unavailable", str(exc)) from exc
+    except GeminiTransientError as exc:
+        # Upstream Gemini timeout / transport glitch is retryable (503), NOT a
+        # semantic `rerun_required` rejection (422).
+        raise http_error(503, "unavailable", str(exc)) from exc
     except MarkingError as exc:
         # Re-marking the adjusted result failed (missing/stale price or FX) —
         # fail closed. MUST precede RuntimeError (MarkingError subclasses it).
@@ -965,9 +1291,59 @@ def adjust_shocks_endpoint(body: ScenarioAdjustRequest, request: Request) -> Sce
 
     return ScenarioRunResponse(
         result=result,
-        analog_events=_analog_events(load_events()),
+        analog_events=_analog_events(),
         cache_key=body.cache_key,
     )
+
+
+@api.post("/api/scenarios/adjust-shocks-stream")
+@limiter.limit(llm_limit)
+async def adjust_shocks_stream_endpoint(
+    body: ScenarioAdjustRequest, request: Request
+) -> StreamingResponse:
+    """SSE streaming variant of `/api/scenarios/adjust-shocks` with 5s keepalives."""
+    mode = access_mode_for_request(request)
+    if not can_use_free_text_scenario(mode):
+        raise HTTPException(status_code=403, detail="Shock adjustment requires admin mode.")
+
+    if (body.overrides is None) == (body.adjustment_text is None):
+        raise HTTPException(
+            status_code=400,
+            detail="Exactly one of `overrides` or `adjustment_text` must be set.",
+        )
+
+    try:
+        gemini, _telemetry, _day = _metered_gemini()
+    except BudgetExceededError as exc:
+        raise _budget_http_error(exc) from exc
+
+    events_q = _AsyncEventQueue(asyncio.get_running_loop())
+    SENTINEL = object()
+
+    def worker() -> None:
+        try:
+            events_q.put({"stage": "adjust", "status": "start"})
+            result = adjust_scenario_shocks(
+                body.cache_key,
+                gemini=gemini,
+                overrides=body.overrides,
+                adjustment_text=body.adjustment_text,
+                benchmark=body.benchmark,
+            )
+            response = ScenarioRunResponse(
+                result=result,
+                analog_events=_analog_events(),
+                cache_key=body.cache_key,
+            )
+            events_q.put({"stage": "done", "result": response.model_dump(mode="json")})
+        except Exception as exc:  # noqa: BLE001 — stream errors as SSE events
+            events_q.put(
+                {"stage": "error", "message": str(exc), "code": _adjust_sse_error_code(exc)}
+            )
+        finally:
+            events_q.put(SENTINEL)
+
+    return _sse_stream_response(worker, events_q, SENTINEL)
 
 
 @api.post("/api/scenarios/decompose", response_model=ScenarioRunResponse)
@@ -1006,7 +1382,7 @@ def decompose_endpoint(
 
 @api.post("/api/scenarios/decompose-stream")
 @limiter.limit(llm_limit)
-def decompose_stream_endpoint(
+async def decompose_stream_endpoint(
     body: NarrativeDecompositionRequest, request: Request
 ) -> StreamingResponse:
     """SSE variant of /decompose. Emits subset-progress so the UI can show
@@ -1029,7 +1405,7 @@ def decompose_stream_endpoint(
     scenario_cache = CloudStorageCache(config.gcs_bucket, prefix="scenario_cache")
     decomposition_cache = CloudStorageCache(config.gcs_bucket, prefix="decomposition_cache")
 
-    events_q: queue.Queue[dict] = queue.Queue()
+    events_q = _AsyncEventQueue(asyncio.get_running_loop())
     SENTINEL = object()
 
     def progress(done: int, total: int) -> None:
@@ -1046,9 +1422,7 @@ def decompose_stream_endpoint(
                 market_date=body.result.market_date,
                 progress=progress,
             )
-            response = ScenarioRunResponse(
-                result=result, analog_events=_analog_events(load_events())
-            )
+            response = ScenarioRunResponse(result=result, analog_events=_analog_events())
             events_q.put({"stage": "done", "result": response.model_dump(mode="json")})
         except Exception as exc:  # noqa: BLE001 — stream errors as SSE events
             events_q.put({"stage": "error", "message": str(exc), "code": _sse_error_code(exc)})
@@ -1136,6 +1510,52 @@ def get_saved_scenario_endpoint(scenario_id: str, request: Request) -> SavedScen
     return rec
 
 
+_SHARE_TTL_DAYS = 30
+
+
+@api.post("/api/shared-snapshots", response_model=CreateShareSnapshotResponse)
+def create_shared_snapshot_endpoint(
+    body: CreateShareSnapshotRequest, request: Request
+) -> CreateShareSnapshotResponse:
+    """Create an immutable, read-only public share link (admin-only creation)."""
+    _require_admin(request, "Creating read-only share links")
+    now = utcnow()
+    expires_at = now + timedelta(days=_SHARE_TTL_DAYS)
+    share_id = secrets.token_urlsafe(16)
+    record = SharedSnapshotRecord(
+        share_id=share_id,
+        name=body.name,
+        created_at=now,
+        expires_at=expires_at,
+        disclaimer=DISCLAIMER_SHORT,
+        result=body.result,
+        analog_events_snapshot=body.analog_events_snapshot,
+        reproducibility=body.reproducibility,
+    )
+    with _store_errors():
+        store = get_firestore_store()
+        try:
+            store.save_shared_snapshot(record)
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        _audit(store, "share.create", "shared_snapshot", share_id)
+    return CreateShareSnapshotResponse(share_id=share_id, expires_at=expires_at)
+
+
+@api.get("/api/shared-snapshots/{share_id}", response_model=SharedSnapshotRecord)
+def get_shared_snapshot_endpoint(share_id: str, request: Request) -> SharedSnapshotRecord:
+    """Public read-only fetch of an immutable shared scenario snapshot."""
+    access_mode_for_request(request)
+    if not share_id or len(share_id) > 64:
+        raise HTTPException(status_code=404, detail="Shared snapshot not found.")
+    with _store_errors():
+        store = get_firestore_store()
+        rec = store.get_shared_snapshot(share_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Shared snapshot not found or expired.")
+    return rec
+
+
 @api.get("/api/saved-scenarios/{scenario_id}/json")
 def download_saved_scenario_json(scenario_id: str, request: Request) -> Response:
     _require_admin(request, "Downloading saved scenarios")
@@ -1214,11 +1634,14 @@ def create_portfolio_snapshot_endpoint(
                 f"future relative to the latest NYSE close ({today_effective.isoformat()})."
             ),
         )
+    holdings, errors = validate_holdings(body.holdings)
+    if errors:
+        raise HTTPException(status_code=400, detail={"errors": errors})
     snap = PortfolioSnapshotRecord(
         id="pending",
         portfolio_id=portfolio_id,
         as_of_date=body.as_of_date,
-        holdings=body.holdings,
+        holdings=holdings,
         notes=body.notes,
         created_at=utcnow(),
         owner_label=body.owner_label,
@@ -1318,14 +1741,12 @@ def status_endpoint(request: Request) -> StatusResponse:
     is_admin = access_mode_for_request(request) == "admin"
     usage: dict = {}
     ready_flag = True
-    # Status must ALWAYS return 200 — store construction itself can raise
-    # (bad local credentials, missing database), and `ready` should honestly
-    # flip false instead of the old no-op suppress that never did.
+    # Status must ALWAYS return 200 — store construction or the single-doc
+    # usage lookup can raise (bad local credentials, missing database), and
+    # `ready` flips false without streaming up to 200 portfolio docs.
     try:
         store = get_firestore_store()
-        with contextlib.suppress(Exception):
-            usage = store.usage_daily(today_key())
-        store.list_portfolios()
+        usage = store.usage_daily(today_key())
     except Exception:  # noqa: BLE001 — coarse readiness only
         ready_flag = False
     return StatusResponse(
@@ -1401,24 +1822,44 @@ def metrics_endpoint(
     config = load_config()
     days = max(1, min(days, LOG_RETENTION_DAYS))
 
+    day_keys = [
+        (datetime.now(UTC).date() - timedelta(days=offset)).isoformat()
+        for offset in range(days - 1, -1, -1)
+    ]
+
+    def _load_logs():
+        return aggregate(
+            fetch_access_entries(config.google_cloud_project, days),
+            days=days,
+            include_synthetic=include_synthetic,
+        )
+
+    def _load_usage_batch() -> dict[str, dict[str, float]]:
+        store = get_firestore_store()
+        if hasattr(store, "usage_daily_batch"):
+            return store.usage_daily_batch(day_keys)
+        return {d: store.usage_daily(d) for d in day_keys}
+
+    # Run Cloud Logging query and the single batched Firestore read in parallel
+    # (was 1 sequential Cloud Logging call + up to 30 sequential Firestore RPCs).
     window = aggregate([], days=days, include_synthetic=include_synthetic)
     logs_available = True
     logs_error: str | None = None
-    try:
-        entries = fetch_access_entries(config.google_cloud_project, days)
-        window = aggregate(entries, days=days, include_synthetic=include_synthetic)
-    except Exception as exc:  # noqa: BLE001 — one degraded panel beats a dead console
-        logs_available = False
-        logs_error = str(exc)[:300]
-
-    # Cost/quota trend: one doc-ID get per day, no index, no new collection.
-    store = get_firestore_store()
-    cost_daily: list[dict] = []
-    for offset in range(days - 1, -1, -1):
-        day = (datetime.now(UTC).date() - timedelta(days=offset)).isoformat()
-        usage: dict = {}
+    usage_by_day: dict[str, dict[str, float]] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        logs_future = pool.submit(_load_logs)
+        usage_future = pool.submit(_load_usage_batch)
+        try:
+            window = logs_future.result()
+        except Exception as exc:  # noqa: BLE001 — one degraded panel beats a dead console
+            logs_available = False
+            logs_error = str(exc)[:300]
         with contextlib.suppress(Exception):
-            usage = store.usage_daily(day)
+            usage_by_day = usage_future.result()
+
+    cost_daily: list[dict] = []
+    for day in day_keys:
+        usage = usage_by_day.get(day, {})
         cost_daily.append(
             {
                 "day": day,
@@ -1453,14 +1894,18 @@ def metrics_endpoint(
 
 
 @api.get("/api/docs/methodology")
-def methodology(lang: SupportedLanguage = "en") -> PlainTextResponse:
+async def methodology(lang: SupportedLanguage = "en") -> PlainTextResponse:
     if not METHODOLOGY_PATH.exists():
         raise HTTPException(status_code=404, detail="Methodology document not found.")
-    return PlainTextResponse(_methodology_text(lang))
+    return PlainTextResponse(
+        _methodology_text(lang),
+        headers={"Cache-Control": "public, max-age=300"},
+    )
 
 
 @api.get("/api/meta")
-def meta() -> dict[str, str]:
+async def meta(response: Response) -> dict[str, str]:
+    response.headers["Cache-Control"] = "public, max-age=300"
     return {"disclaimer": DISCLAIMER_SHORT}
 
 
@@ -1490,7 +1935,7 @@ def frontend(path: str) -> Response:
     if not index.exists():
         raise HTTPException(status_code=404, detail="Frontend build not found.")
     requested = FRONTEND_DIST / path
-    if path and requested.is_file() and requested.resolve().is_relative_to(FRONTEND_DIST.resolve()):
+    if path and requested.is_file() and requested.resolve().is_relative_to(_FRONTEND_DIST_RESOLVED):
         # Root-level public files (favicon, manifest, robots) are NOT
         # content-hashed — cache briefly so icon updates propagate.
         return FileResponse(requested, headers={"Cache-Control": "public, max-age=3600"})

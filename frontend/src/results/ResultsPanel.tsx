@@ -1,6 +1,6 @@
-import { useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { BarChart3, Check, Copy, Download, PencilLine, Save, SlidersHorizontal } from "lucide-react";
+import { BarChart3, Check, Copy, Download, ImageDown, PencilLine, Save, Share2, SlidersHorizontal } from "lucide-react";
 import {
   buildPositionValuations,
   buildWaterfallData,
@@ -16,10 +16,8 @@ import {
   summarizeNameTable
 } from "../charts";
 import { buildHoldingImpactModel, buildTransmissionModel } from "../impact";
-import { downloadCsvZip } from "../csv";
 import { factorDescription } from "../factors";
 import { formatFxRate, formatMarkPrice, formatShares } from "../format";
-import { AdjustmentPanel } from "../AdjustmentPanel";
 import { CollapsibleCard } from "../CollapsibleCard";
 import { ChoiceGroup } from "../ChoiceGroup";
 import { EvidenceBlock } from "../EvidenceBlock";
@@ -29,17 +27,29 @@ import { Tabs } from "../Tabs";
 import type { TabItem } from "../Tabs";
 import { fullscreenChartHeight, useFullscreen, useViewportHeight } from "../useFullscreen";
 import { useMediaQuery } from "../useMediaQuery";
+import { readTheme } from "../theme";
 import { useLanguage } from "../i18n";
 import { RiskDiagnostics } from "./AttributionControl";
 import { ExposureBreakdown } from "./ExposureBreakdown";
 import { HoldingImpactChart } from "./HoldingImpactChart";
-import { MethodologyDiagnostics } from "./MethodologyDiagnostics";
 import { SortableTh } from "./primitives";
 import { ScenarioReadout } from "./ScenarioReadout";
 import { TransmissionChart } from "./TransmissionChart";
 import { WaterfallChart } from "./WaterfallChart";
 import { WhatIfStrip } from "./WhatIfStrip";
 import type { FactorMetadataMap, ScenarioResult, ScenarioRunResponse } from "../types";
+
+// Admin-only / secondary drill tabs stay out of the initial JS bundle and never
+// mount (or trigger lazy WaterfallSvg downloads) until the user opens that tab.
+const AdjustmentPanel = lazy(() =>
+  import("../AdjustmentPanel").then((m) => ({ default: m.AdjustmentPanel }))
+);
+const MethodologyDiagnostics = lazy(() =>
+  import("./MethodologyDiagnostics").then((m) => ({ default: m.MethodologyDiagnostics }))
+);
+const CoherencePanel = lazy(() =>
+  import("./CoherencePanel").then((m) => ({ default: m.CoherencePanel }))
+);
 
 /** Results sub-tabs: the answer band (readout, evidence, toolbar, NAV metric)
  * always renders ABOVE these; the tabs split only the drill layer. */
@@ -64,7 +74,7 @@ export interface ValuationSort {
   dir: "asc" | "desc";
 }
 
-export function ResultsPanel({
+export const ResultsPanel = memo(function ResultsPanel({
   envelope,
   factorMeta,
   displayMode,
@@ -92,6 +102,7 @@ export function ResultsPanel({
   onOpenMethodology,
   canSave,
   onSave,
+  onShare,
   onEditRerun
 }: {
   envelope: ScenarioRunResponse | null;
@@ -127,6 +138,7 @@ export function ResultsPanel({
   onOpenMethodology: (section?: string) => void;
   canSave: boolean;
   onSave: () => void;
+  onShare?: () => Promise<void>;
   // Rebuilds the composer from this result (the saved-scenario iteration path,
   // since saved results carry no cache_key and so have no Adjust tab).
   onEditRerun?: (result: ScenarioResult) => void;
@@ -143,9 +155,33 @@ export function ResultsPanel({
   const [reproCopied, setReproCopied] = useState(false);
   const [briefCopied, setBriefCopied] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
+  const [tearsheetBusy, setTearsheetBusy] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
+  const reproTimerRef = useRef<number | null>(null);
+  const briefTimerRef = useRef<number | null>(null);
+  const shareTimerRef = useRef<number | null>(null);
   const [internalTab, setInternalTab] = useState<ResultsTabKey>("drivers");
   const activeTab = resultsTab ?? internalTab;
   const changeTab = onResultsTabChange ?? setInternalTab;
+  // Latch-mount secondary sub-tabs on first visit so hidden tabs neither fetch
+  // `/api/portfolios/ticker-metadata` nor download lazy chunks on landing.
+  const [positionsMounted, setPositionsMounted] = useState(activeTab === "positions");
+  const [adjustMounted, setAdjustMounted] = useState(activeTab === "adjust");
+  const [advancedMounted, setAdvancedMounted] = useState(activeTab === "advanced");
+  useEffect(() => {
+    if (activeTab === "positions") setPositionsMounted(true);
+    else if (activeTab === "adjust") setAdjustMounted(true);
+    else if (activeTab === "advanced") setAdvancedMounted(true);
+  }, [activeTab]);
+  useEffect(
+    () => () => {
+      if (reproTimerRef.current != null) window.clearTimeout(reproTimerRef.current);
+      if (briefTimerRef.current != null) window.clearTimeout(briefTimerRef.current);
+      if (shareTimerRef.current != null) window.clearTimeout(shareTimerRef.current);
+    },
+    []
+  );
   // One methodology, three views (Phase 31i, Phase 43): every Drivers view reads
   // the explicit conditional Shapley map (naive fallback for old payloads); the
   // waterfall's "group" zoom rolls the SAME numbers up, so views reconcile by
@@ -261,6 +297,21 @@ export function ResultsPanel({
         : 0,
     [pending]
   );
+  const factorTableSummary = useMemo(
+    () => (pending ? summarizeFactorTable(pending, factorMeta) : undefined),
+    [pending, factorMeta]
+  );
+  const nameTableSummary = useMemo(
+    () => (pending ? summarizeNameTable(pending) : undefined),
+    [pending]
+  );
+  const sortedTickerTotals = useMemo(
+    () =>
+      pending
+        ? Object.entries(pending.portfolio_pnl.by_ticker_total).sort((a, b) => a[1] - b[1])
+        : [],
+    [pending]
+  );
 
   if (!envelope) {
     if (isRunning) {
@@ -337,11 +388,10 @@ export function ResultsPanel({
   async function exportAllResults() {
     setExportBusy(true);
     try {
-      // Imported on click, not at module load: ~11 KB of "build 9-11 CSV files"
-      // logic that only runs here. It merges into the chunk `csv.ts` already
-      // creates for its own dynamic `fflate` import, so this costs no extra
-      // request — and the button already shows a "Preparing export…" busy state.
-      const { buildResultsCsvBundle, resultsZipFilename } = await import("./exportBundle");
+      // Imported on click, not at module load: keeps both `exportBundle` and
+      // `csv.ts`/`fflate` completely out of the initial JS bundle.
+      const [{ buildResultsCsvBundle, resultsZipFilename }, { downloadCsvZip }] =
+        await Promise.all([import("./exportBundle"), import("../csv")]);
       await downloadCsvZip(
         resultsZipFilename(result),
         buildResultsCsvBundle({ envelope: committedEnvelope, factorMeta, nav })
@@ -362,9 +412,38 @@ export function ResultsPanel({
       });
       await navigator.clipboard.writeText(markdown);
       setBriefCopied(true);
-      setTimeout(() => setBriefCopied(false), 1800);
+      if (briefTimerRef.current != null) window.clearTimeout(briefTimerRef.current);
+      briefTimerRef.current = window.setTimeout(() => setBriefCopied(false), 1800);
     } catch {
       // Clipboard unavailable (insecure origin) — no-op.
+    }
+  }
+
+  async function downloadTearsheet() {
+    setTearsheetBusy(true);
+    try {
+      const { downloadVisualTearsheet } = await import("./tearsheet");
+      await downloadVisualTearsheet({
+        envelope: committedEnvelope,
+        factorMeta,
+        nav,
+        theme: readTheme()
+      });
+    } finally {
+      setTearsheetBusy(false);
+    }
+  }
+
+  async function handleShareClick() {
+    if (!onShare) return;
+    setShareBusy(true);
+    try {
+      await onShare();
+      setShareCopied(true);
+      if (shareTimerRef.current != null) window.clearTimeout(shareTimerRef.current);
+      shareTimerRef.current = window.setTimeout(() => setShareCopied(false), 2200);
+    } finally {
+      setShareBusy(false);
     }
   }
 
@@ -375,7 +454,8 @@ export function ResultsPanel({
     try {
       await navigator.clipboard.writeText(text);
       setReproCopied(true);
-      setTimeout(() => setReproCopied(false), 1500);
+      if (reproTimerRef.current != null) window.clearTimeout(reproTimerRef.current);
+      reproTimerRef.current = window.setTimeout(() => setReproCopied(false), 1500);
     } catch {
       // Clipboard unavailable (insecure origin) — no-op.
     }
@@ -438,8 +518,9 @@ export function ResultsPanel({
             </div>
             {mainAttribution.degraded ? (
               <p className="muted">
-                Conditional attribution unavailable for this result — showing the engine&apos;s
-                naive algebra.
+                {t(
+                  "Conditional attribution unavailable for this result — showing the engine's naive algebra."
+                )}
               </p>
             ) : null}
             {driversView === "transmission" && transmission ? (
@@ -465,6 +546,14 @@ export function ResultsPanel({
                 diagnostics={result.risk_diagnostics ?? []}
                 factorMeta={factorMeta}
               />
+              <Suspense fallback={null}>
+                <CoherencePanel
+                  key={`${result.market_date}:${result.scenario_text}:${result.portfolio_pnl.total_pnl}`}
+                  result={result}
+                  analogEvents={analog_events}
+                  factorMeta={factorMeta}
+                />
+              </Suspense>
               <button
                 type="button"
                 className="guide-link"
@@ -477,7 +566,7 @@ export function ResultsPanel({
           <CollapsibleCard
             className="table-card"
             title={t("Factor shocks and attribution")}
-            summary={summarizeFactorTable(result, factorMeta)}
+            summary={factorTableSummary}
             fullscreenable
             surface="factor shocks"
           >
@@ -543,11 +632,11 @@ export function ResultsPanel({
               />
             </div>
           ) : null}
-          <ExposureBreakdown result={result} />
+          {positionsMounted ? <ExposureBreakdown result={result} /> : null}
           <CollapsibleCard
             className="table-card"
             title={t("Name-level contribution")}
-            summary={summarizeNameTable(result)}
+            summary={nameTableSummary}
             fullscreenable
             surface="name-level contribution"
           >
@@ -563,9 +652,7 @@ export function ResultsPanel({
                 </tr>
               </thead>
               <tbody>
-                {Object.entries(result.portfolio_pnl.by_ticker_total)
-                  .sort((a, b) => a[1] - b[1])
-                  .map(([ticker, total]) => (
+                {sortedTickerTotals.map(([ticker, total]) => (
                     <tr key={ticker}>
                       <td>{ticker}</td>
                       <td className="num">{formatPercent(result.portfolio_holdings[ticker] ?? 0)}</td>
@@ -709,16 +796,18 @@ export function ResultsPanel({
           {
             key: "adjust" as const,
             label: t("Adjust"),
-            content: (
-              <AdjustmentPanel
-                envelope={envelope}
-                canonicalSnapshot={canonicalSnapshot as ScenarioResult}
-                factorMeta={factorMeta}
-                onResult={onAdjustResult as (response: ScenarioRunResponse) => void}
-                prefillRerun={onPrefillRerun as (text: string) => void}
-                onForbidden={onForbidden}
-              />
-            )
+            content: adjustMounted ? (
+              <Suspense fallback={null}>
+                <AdjustmentPanel
+                  envelope={envelope}
+                  canonicalSnapshot={canonicalSnapshot as ScenarioResult}
+                  factorMeta={factorMeta}
+                  onResult={onAdjustResult as (response: ScenarioRunResponse) => void}
+                  prefillRerun={onPrefillRerun as (text: string) => void}
+                  onForbidden={onForbidden}
+                />
+              </Suspense>
+            ) : null
           }
         ]
       : []),
@@ -729,7 +818,11 @@ export function ResultsPanel({
             label: t("Advanced"),
             content: (
               <>
-              <MethodologyDiagnostics result={result} factorMeta={factorMeta} />
+              {advancedMounted ? (
+                <Suspense fallback={null}>
+                  <MethodologyDiagnostics result={result} factorMeta={factorMeta} />
+                </Suspense>
+              ) : null}
               <CollapsibleCard
                 eyebrow={lang === "ja" ? "実験的機能" : "Experimental"}
                 title={t("Which themes matter most")}
@@ -843,6 +936,22 @@ export function ResultsPanel({
               <Save size={14} /> {t("Save scenario")}
             </button>
           ) : null}
+          {canSave && onShare ? (
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => void handleShareClick()}
+              disabled={shareBusy}
+              aria-label={shareCopied ? t("Share link copied") : t("Create read-only share link")}
+            >
+              {shareCopied ? <Check size={14} /> : <Share2 size={14} />}{" "}
+              {shareBusy
+                ? t("Creating link…")
+                : shareCopied
+                  ? t("Link copied")
+                  : t("Share link")}
+            </button>
+          ) : null}
           <button
             type="button"
             className="ghost-button"
@@ -851,6 +960,16 @@ export function ResultsPanel({
           >
             {briefCopied ? <Check size={14} /> : <Copy size={14} />}{" "}
             {briefCopied ? t("Brief copied") : t("Copy brief")}
+          </button>
+          <button
+            type="button"
+            className="ghost-button"
+            onClick={() => void downloadTearsheet()}
+            disabled={tearsheetBusy}
+            aria-label={t("Download visual tearsheet")}
+            title={t("Download 1600×1040 PNG tearsheet")}
+          >
+            <ImageDown size={14} /> {tearsheetBusy ? t("Rendering…") : t("Tearsheet")}
           </button>
           <button
             type="button"
@@ -942,6 +1061,9 @@ export function ResultsPanel({
         totalPnl={result.portfolio_pnl.total_pnl}
         nav={nav}
         currency={currency}
+        factorShocks={result.factor_shocks}
+        holdings={result.portfolio_holdings}
+        byTickerTotal={result.portfolio_pnl.by_ticker_total}
       />
       <Tabs
         className="results-tabs"
@@ -953,7 +1075,7 @@ export function ResultsPanel({
       />
     </section>
   );
-}
+});
 
 /** Number-free sketch of the Drivers chart for the empty state: teaches how a
  * result reads (scenario move against matched events → effect on the book)

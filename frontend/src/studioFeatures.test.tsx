@@ -5,7 +5,10 @@ import { MethodologyDrawer } from "./MethodologyDrawer";
 import { CompareArea } from "./panels/CompareArea";
 import type { SessionRunEntry } from "./panels/CompareArea";
 import { buildExecutiveBrief } from "./results/copyBrief";
+import { CoherencePanel } from "./results/CoherencePanel";
+import { tearsheetFilename } from "./results/tearsheet";
 import { WhatIfStrip } from "./results/WhatIfStrip";
+import { parseQuickHoldings } from "./panels/StressPackBody";
 import type { ScenarioResult, ScenarioRunResponse } from "./types";
 
 const origIntersectionObserver = globalThis.IntersectionObserver;
@@ -111,6 +114,92 @@ describe("WhatIfStrip", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Reset/i }));
     expect(screen.queryByRole("button", { name: /Reset/i })).toBeNull();
+  });
+
+  it("models defensive ETF sleeve shifts and trimming the top losing holding", () => {
+    render(
+      <WhatIfStrip
+        totalPnl={-0.1}
+        nav={100_000}
+        currency="USD"
+        factorShocks={[
+          { factor: "SPY", shock: -0.1, reasoning: "selloff" },
+          { factor: "GLD", shock: 0.1, reasoning: "flight to safety" }
+        ]}
+        holdings={{ NVDA: 0.6, AAPL: 0.4 }}
+        byTickerTotal={{ NVDA: -0.07, AAPL: -0.03 }}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Quick What-If/i }));
+    // Selecting GLD auto-sets 10% shift: -10% * 0.9 + (+10%) * 0.1 = -8.00%
+    fireEvent.click(screen.getByRole("button", { name: /GLD/i }));
+    expect(screen.getByText("-8.00%")).toBeInTheDocument();
+
+    // Trim NVDA at 30% shift (half of NVDA's 60% weight -> removes -3.5% -> -6.50%)
+    fireEvent.click(screen.getByRole("button", { name: "30%" }));
+    fireEvent.click(screen.getByRole("button", { name: /Trim NVDA/i }));
+    expect(screen.getByText("-6.50%")).toBeInTheDocument();
+  });
+});
+
+describe("Phase 49 helpers & CoherencePanel", () => {
+  it("parses pasted tickers, weights, and CSV headers cleanly", () => {
+    const weighted = parseQuickHoldings("NVDA 30, AAPL 20, GLD 50");
+    expect(weighted.error).toBeNull();
+    expect(weighted.holdings.NVDA).toBeCloseTo(0.3);
+    expect(weighted.holdings.GLD).toBeCloseTo(0.5);
+
+    const csv = parseQuickHoldings("ticker,weight\nAAPL,60\nMSFT,40");
+    expect(csv.error).toBeNull();
+    expect(csv.holdings.AAPL).toBeCloseTo(0.6);
+
+    const equal = parseQuickHoldings("NVDA, MSFT, GLD, SHY");
+    expect(equal.error).toBeNull();
+    expect(equal.holdings.SHY).toBeCloseTo(0.25);
+
+    expect(parseQuickHoldings("").error).not.toBeNull();
+  });
+
+  it("builds deterministic tearsheet filenames", () => {
+    expect(tearsheetFilename(makeResult())).toBe(
+      "nami_us-tech-growth_ai-capex-slowdown_2026-11-20_tearsheet.png"
+    );
+  });
+
+  it("runs zero-LLM shock coherence check and renders plausibility pill", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          anchors: { SPY: -0.1 },
+          completed_shocks: { SPY: -0.1, XLK: -0.14 },
+          implied_shocks: { XLK: -0.14 },
+          horizon_weeks: 4,
+          mahalanobis_distance: 2.3,
+          dof: 1,
+          chi2_tail_prob: 0.021,
+          plausibility_band: "extreme",
+          shrinkage_delta: 0.14,
+          anchored_pnl: -0.1,
+          completed_pnl: -0.15,
+          completion_delta: -0.05,
+          top_implied_impacts: [
+            { factor: "XLK", implied_shock: -0.14, exposure: 0.35, pnl_impact: -0.049 }
+          ]
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    try {
+      render(<CoherencePanel result={makeResult()} analogEvents={{}} factorMeta={{}} />);
+      fireEvent.click(screen.getByRole("button", { name: /Check shock coherence/i }));
+      await waitFor(() => {
+        expect(screen.getByText(/Extreme · d = 2.3/)).toBeInTheDocument();
+      });
+      expect(screen.getByText("-15.00%")).toBeInTheDocument();
+    } finally {
+      fetchMock.mockRestore();
+    }
   });
 });
 

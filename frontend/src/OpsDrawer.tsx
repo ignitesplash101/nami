@@ -176,28 +176,33 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
                 ) : null}
 
                 {metrics.scenario_runs.length ? (
-                  <>
-                    <p className="eyebrow ops-subhead">Runs by scenario</p>
-                    <div className="exposure-bars">
-                      {metrics.scenario_runs.map((row) => (
-                        <div className="exposure-bar-row" key={row.key}>
-                          <span className="exposure-bar-label">{row.key}</span>
-                          <span className="exposure-bar-track">
-                            <span
-                              className="exposure-bar-fill pos"
-                              style={{
-                                width: `${
-                                  (row.runs / Math.max(...metrics.scenario_runs.map((r) => r.runs))) *
-                                  100
-                                }%`
-                              }}
-                            />
-                          </span>
-                          <span className="exposure-bar-value">{row.runs}</span>
+                  (() => {
+                    const maxScenarioRuns = Math.max(
+                      1,
+                      ...metrics.scenario_runs.map((r) => r.runs)
+                    );
+                    return (
+                      <>
+                        <p className="eyebrow ops-subhead">Runs by scenario</p>
+                        <div className="exposure-bars">
+                          {metrics.scenario_runs.map((row) => (
+                            <div className="exposure-bar-row" key={row.key}>
+                              <span className="exposure-bar-label">{row.key}</span>
+                              <span className="exposure-bar-track">
+                                <span
+                                  className="exposure-bar-fill pos"
+                                  style={{
+                                    width: `${(row.runs / maxScenarioRuns) * 100}%`
+                                  }}
+                                />
+                              </span>
+                              <span className="exposure-bar-value">{row.runs}</span>
+                            </div>
+                          ))}
                         </div>
-                      ))}
-                    </div>
-                  </>
+                      </>
+                    );
+                  })()
                 ) : (
                   <p className="muted">
                     No scenario runs recorded yet in this window. Dimensions are attached to new

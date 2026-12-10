@@ -27,6 +27,7 @@ export function useRunController(opts: {
   const [stageStatus, setStageStatus] = useState<"start" | "done" | null>(null);
   const [completedStages, setCompletedStages] = useState<Set<SsePipelineStage>>(new Set());
   const [cacheHit, setCacheHit] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   // Separate lifecycles: cancelling/superseding a run must not abort an
   // in-flight decomposition and vice versa.
   const runLifecycle = useRef(createRunLifecycle()).current;
@@ -47,11 +48,13 @@ export function useRunController(opts: {
     setStageStatus(null);
     setCompletedStages(new Set());
     setCacheHit(false);
+    setReconnecting(false);
     try {
       const response = await runScenarioStream(
         payload,
         (event) => {
           if (!runLifecycle.isCurrent(handle.seq)) return;
+          setReconnecting(false);
           if (event.stage === "cache_hit") {
             setCacheHit(true);
             return;
@@ -65,7 +68,12 @@ export function useRunController(opts: {
             setCompletedStages((prev) => new Set(prev).add(event.stage));
           }
         },
-        { signal: handle.signal }
+        {
+          signal: handle.signal,
+          onReconnecting: () => {
+            if (runLifecycle.isCurrent(handle.seq)) setReconnecting(true);
+          }
+        }
       );
       if (!runLifecycle.isCurrent(handle.seq)) return;
       opts.onRunResult(response);
@@ -76,6 +84,7 @@ export function useRunController(opts: {
     } finally {
       if (runLifecycle.isCurrent(handle.seq)) {
         setIsRunning(false);
+        setReconnecting(false);
       }
     }
   }
@@ -124,6 +133,7 @@ export function useRunController(opts: {
     stageStatus,
     completedStages,
     cacheHit,
+    reconnecting,
     runSerial,
     handleRun,
     handleCancelRun,

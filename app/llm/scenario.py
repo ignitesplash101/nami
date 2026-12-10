@@ -23,7 +23,11 @@ import pandas as pd
 from app.config import Config, load_config
 from app.data.cache import CacheProtocol, CloudStorageCache
 from app.data.fx import convert_weekly_returns_to_usd
-from app.data.market import compute_weekly_returns, fetch_weekly_prices
+from app.data.market import (
+    compute_weekly_returns,
+    fetch_weekly_prices,
+)
+from app.data.market import fetch_weekly_prices as _REAL_FETCH_WEEKLY_PRICES
 from app.data.marking import MarkResult, mark_book
 from app.data.sample_portfolios import CASH_TICKER, Portfolio, get_portfolio, sample_benchmark
 from app.factors.analogs import (
@@ -35,6 +39,7 @@ from app.factors.analogs import (
     load_events,
     summarize_events,
 )
+from app.factors.attribution import warm_full_conditional_explainer
 from app.factors.regime import build_market_regime_context, fetch_regime_indicators
 from app.factors.regression import (
     MIN_REGRESSION_WEEKS,
@@ -43,13 +48,31 @@ from app.factors.regression import (
     estimate_betas_for_portfolio,
     fetch_factor_returns_with_history,
     regression_spec,
+    select_vintage_factors,
+)
+from app.factors.regression import (
+    estimate_betas_for_portfolio as _REAL_ESTIMATE_BETAS,
 )
 from app.factors.shocks import analog_replay_pnl, portfolio_idio_band, portfolio_pnl
+from app.factors.stress_pack import (
+    SCENARIO_FALLBACK_EVENTS,
+    SCENARIO_FALLBACK_TAGS,
+    StressPackScenarioInput,
+    complete_and_score_shocks,
+    empirical_shocks_for_tags,
+    score_stress_pack,
+)
 from app.factors.universe import FACTORS, factor_universe_version
 from app.factors.warm_cache import (
+    get_cached_benchmark_betas,
     get_event_returns_matrix,
+    get_factor_covariance,
     get_factor_returns_with_history,
+    get_hot_scenario,
+    get_regime_indicators,
     get_selected_event_returns_matrix,
+    put_hot_scenario,
+    remember_benchmark_betas,
 )
 from app.llm.adjust_validation import validate_factor_overrides
 from app.llm.gemini_client import GeminiClient
@@ -129,22 +152,32 @@ class ScenarioCacheUnavailable(RuntimeError):
 def _cached_json_or_miss(cache: CacheProtocol, key: str, *, ttl_hours: int) -> dict | None:
     """Read the canonical, degrading to a cache MISS when the backend is down.
 
-    The scenario cache is a de-duplication layer, not required data — GCS being
-    unreachable (absent ADC, revoked permission, outage) should cost a recompute,
-    not the request. `app/data/market.py` takes the same posture on its own cache,
-    and `docs/cost-controls.md` already documents this degradation ("if the GCS
-    bucket becomes unwritable, every request becomes a cache miss"). Without this
-    the google-cloud exception escapes every endpoint handler as a bare 500.
+    Production `CloudStorageCache` checks a hot in-process LRU+TTL first so
+    repeated hits on a warm instance take <1ms instead of 2 GCS round trips.
+    Injected test doubles (`InMemoryCache`) bypass the hot tier so tests stay
+    isolated and deterministic.
     """
+    use_hot = isinstance(cache, CloudStorageCache)
+    if use_hot:
+        hot = get_hot_scenario(key)
+        if hot is not None:
+            return hot
     try:
-        return cache.get_json(key, ttl_hours=ttl_hours)
+        hit = cache.get_json(key, ttl_hours=ttl_hours)
     except Exception as exc:  # noqa: BLE001 — cache outage must not break a run
         logger.warning("Scenario cache read unavailable (%s) — recomputing", exc)
         return None
+    if hit is not None and use_hot:
+        put_hot_scenario(key, hit)
+    return hit
 
 
 _inflight_lock = threading.Lock()
-_inflight: dict[str, threading.Lock] = {}
+# Maps key -> [lock, active_and_waiting_count]. Using an explicit refcount
+# prevents the race where Thread 1 releases `lock` and deletes `_inflight[key]`
+# before waiting Thread 2 is scheduled, which would let Thread 3 create a new
+# lock and run concurrently with Thread 2.
+_inflight: dict[str, list[object]] = {}
 # Bound on distinct keys held at once. The map is pruned on release, so this is a
 # backstop against a pathological burst of unique keys, not a working limit.
 _MAX_INFLIGHT_KEYS = 64
@@ -170,22 +203,23 @@ def scenario_single_flight(key: str) -> Iterator[bool]:
     is still possible. That is an accepted partial fix, not an oversight.
     """
     with _inflight_lock:
-        lock = _inflight.get(key)
-        if lock is None:
+        entry = _inflight.get(key)
+        if entry is None:
             if len(_inflight) >= _MAX_INFLIGHT_KEYS:
                 yield False
                 return
-            lock = threading.Lock()
-            _inflight[key] = lock
+            entry = [threading.Lock(), 0]
+            _inflight[key] = entry
+        entry[1] = int(entry[1]) + 1  # type: ignore[arg-type]
+        lock: threading.Lock = entry[0]  # type: ignore[assignment]
     lock.acquire()
     try:
         yield True
     finally:
         lock.release()
         with _inflight_lock:
-            # Only drop it if no one else is waiting on it, or we'd hand the next
-            # waiter a lock that is no longer the one registered for this key.
-            if not lock.locked() and _inflight.get(key) is lock:
+            entry[1] = int(entry[1]) - 1  # type: ignore[arg-type]
+            if entry[1] == 0 and _inflight.get(key) is entry:
                 del _inflight[key]
 
 
@@ -195,6 +229,8 @@ def _put_json_best_effort(cache: CacheProtocol, key: str, payload: dict) -> None
     By this point the full Gemini chain has already been paid for, so raising here
     would burn the spend AND return nothing — the worst failure ordering available.
     """
+    if isinstance(cache, CloudStorageCache):
+        put_hot_scenario(key, payload)
     try:
         cache.put_json(key, payload)
     except Exception as exc:  # noqa: BLE001 — the result is already computed
@@ -357,13 +393,18 @@ def _book_betas(
     book: Portfolio, config: Config
 ) -> tuple[pd.DataFrame, dict[str, TickerRegressionStats], str]:
     """Shared LLM-free market path for the pre-scenario surfaces (profile,
-    events replay): weekly prices → USD conversion → warm factor cache →
+    events replay): weekly prices ∥ warm factor cache → USD conversion →
     cash-aware ridge. Returns (betas, stats, as_of_iso)."""
-    prices = fetch_weekly_prices(_market_tickers(book), lookback_weeks=config.beta_lookback_weeks)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        prices_future = pool.submit(
+            fetch_weekly_prices, _market_tickers(book), lookback_weeks=config.beta_lookback_weeks
+        )
+        factors_future = pool.submit(
+            get_factor_returns_with_history, lookback_weeks=config.beta_lookback_weeks
+        )
+        prices = prices_future.result()
+        factor_returns, _history = factors_future.result()
     ticker_returns = convert_weekly_returns_to_usd(compute_weekly_returns(prices))
-    factor_returns, _history = get_factor_returns_with_history(
-        lookback_weeks=config.beta_lookback_weeks
-    )
     betas, stats = _estimate_betas_cash_aware(
         book, config=config, factor_returns=factor_returns, ticker_returns=ticker_returns
     )
@@ -387,9 +428,15 @@ def compute_events_replay(
     config = config or load_config()
     book = get_portfolio(portfolio) if isinstance(portfolio, str) else portfolio
 
-    betas, _stats, as_of = _book_betas(book, config)
+    # Betas (portfolio + factor history) and the full historical event matrix
+    # are completely independent — run them concurrently so a cold matrix load
+    # never stacks serially behind portfolio fetches.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        betas_future = pool.submit(_book_betas, book, config)
+        matrix_future = pool.submit(get_event_returns_matrix)
+        betas, _stats, as_of = betas_future.result()
+        matrix = matrix_future.result()
     events = load_events()
-    matrix = get_event_returns_matrix()
 
     per_event: list[dict[str, object]] = []
     for event_id, row in matrix.iterrows():
@@ -465,6 +512,231 @@ def compute_book_profile(
         "idio_band_weekly": idio_band_weekly,
         "n_factors": int(betas.shape[1]),
     }
+
+
+def compute_shock_completion(
+    anchors: dict[str, float],
+    *,
+    horizon_weeks: float = 4.0,
+    exposures: dict[str, float] | None = None,
+    portfolio: str | Portfolio | None = None,
+    config: Config | None = None,
+) -> dict[str, object]:
+    """Zero-LLM coherent scenario completion + Mahalanobis plausibility score.
+
+    Uses the date-keyed Ledoit-Wolf shrunk weekly factor covariance. When
+    `exposures` is omitted and `portfolio` is supplied, estimates the book's
+    factor exposures via `_book_betas` so the response also quantifies direct vs
+    correlated-completion P&L impact.
+    """
+    config = config or load_config()
+    resolved_exposures = exposures
+    if resolved_exposures is None and portfolio is not None:
+        book = get_portfolio(portfolio) if isinstance(portfolio, str) else portfolio
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cov_future = pool.submit(get_factor_covariance, config.beta_lookback_weeks)
+            betas_future = pool.submit(_book_betas, book, config)
+            cov, delta = cov_future.result()
+            betas, _stats, _as_of = betas_future.result()
+        weights = pd.Series(book.holdings, dtype=float).reindex(betas.index).fillna(0.0)
+        exp_series = betas.mul(weights, axis=0).sum(axis=0)
+        resolved_exposures = {str(f): float(v) for f, v in exp_series.items()}
+    else:
+        cov, delta = get_factor_covariance(config.beta_lookback_weeks)
+
+    return complete_and_score_shocks(
+        anchors,
+        cov=cov,
+        shrinkage_delta=delta,
+        horizon_weeks=horizon_weeks,
+        exposures=resolved_exposures,
+    )
+
+
+def _lookup_cached_sample_market_shocks(
+    scenario_text: str,
+    *,
+    effective_as_of: date,
+    config: Config,
+    cache: CacheProtocol | None,
+) -> tuple[dict[str, float], list[str], str | None] | None:
+    """Best-effort reuse of today's already-cached macro factor shocks for a
+    curated scenario (checking hot LRU first, then GCS across sample books).
+
+    Strips portfolio-specific periphery shocks so ONLY universal 26-factor
+    market shocks are reused across arbitrary custom portfolios.
+    """
+    from app.data.sample_portfolios import SAMPLE_PORTFOLIOS
+
+    candidate_keys = [
+        compute_scenario_cache_key(
+            scenario_text,
+            sample_key,
+            config=config,
+            market_date=effective_as_of,
+        )
+        for sample_key in SAMPLE_PORTFOLIOS
+    ]
+
+    # Pass 1: sub-millisecond in-process hot LRU across all sample books.
+    for ck in candidate_keys:
+        hit = get_hot_scenario(ck)
+        if hit is not None:
+            return _extract_macro_template(hit)
+
+    # Pass 2: GCS cache (checks msci_world first since prewarm warms it first).
+    if cache is not None:
+        for ck in candidate_keys:
+            hit = _cached_json_or_miss(cache, ck, ttl_hours=24 * 7)
+            if hit is not None:
+                return _extract_macro_template(hit)
+    return None
+
+
+def _extract_macro_template(
+    cached_payload: dict[str, object],
+) -> tuple[dict[str, float], list[str], str | None] | None:
+    raw_shocks = cached_payload.get("factor_shocks")
+    if not isinstance(raw_shocks, list) or not raw_shocks:
+        return None
+    shocks: dict[str, float] = {}
+    for item in raw_shocks:
+        if isinstance(item, dict) and isinstance(item.get("factor"), str):
+            val = item.get("shock")
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                shocks[item["factor"]] = float(val)
+    if not shocks:
+        return None
+    analog_ids = [
+        str(eid) for eid in (cached_payload.get("selected_event_ids") or []) if isinstance(eid, str)
+    ]
+    if not analog_ids and isinstance(cached_payload.get("analogs_selected"), list):
+        analog_ids = [
+            str(a["event_id"])
+            for a in cached_payload["analogs_selected"]
+            if isinstance(a, dict) and isinstance(a.get("event_id"), str)
+        ]
+    narrative = cached_payload.get("narrative")
+    summary = narrative[:240].strip() if isinstance(narrative, str) and narrative.strip() else None
+    return shocks, analog_ids, summary
+
+
+def compute_stress_pack(
+    portfolio: str | Portfolio,
+    *,
+    config: Config | None = None,
+    cache: CacheProtocol | None = None,
+    benchmark: str | None = None,
+) -> dict[str, object]:
+    """Zero-LLM 9-scenario Stress Pack for ANY portfolio (sample or custom).
+
+    Estimates the portfolio's factor betas ONCE, then scores all 9 curated macro
+    scenarios in a single vectorized pass using today's cached macro shock
+    vectors (falling back transparently to empirical historical-analog medians
+    when a scenario hasn't been pre-warmed yet). Never calls Gemini ($0 LLM cost).
+    """
+    from app.api.samples import SAMPLE_SCENARIOS
+
+    config = config or load_config()
+    book, resolved_key = _resolve_portfolio(portfolio, None)
+    benchmark_ticker = _resolve_benchmark(book, resolved_key, benchmark)
+    live_as_of = latest_market_date()
+
+    resolved_cache: CacheProtocol | None = cache
+    if resolved_cache is None and config.gcs_bucket:
+        with contextlib.suppress(Exception):
+            resolved_cache = CloudStorageCache(config.gcs_bucket, prefix="scenario_cache")
+
+    def _fetch_bench_betas() -> pd.DataFrame | None:
+        if not benchmark_ticker:
+            return None
+        cached = get_cached_benchmark_betas(
+            benchmark_ticker,
+            market_date=live_as_of,
+            lookback_weeks=config.beta_lookback_weeks,
+            alpha=config.ridge_alpha,
+        )
+        if cached is not None:
+            return cached
+        try:
+            bench_portfolio = Portfolio(
+                name=benchmark_ticker,
+                description=f"Benchmark {benchmark_ticker}",
+                holdings={benchmark_ticker: 1.0},
+            )
+            b_betas, _b_stats, _b_as_of = _book_betas(bench_portfolio, config)
+            remember_benchmark_betas(
+                benchmark_ticker,
+                market_date=live_as_of,
+                lookback_weeks=config.beta_lookback_weeks,
+                alpha=config.ridge_alpha,
+                betas=b_betas,
+            )
+            return b_betas
+        except Exception as exc:  # noqa: BLE001 — benchmark is optional display adornment
+            logger.warning(
+                "Stress-pack benchmark betas unavailable for %s: %s", benchmark_ticker, exc
+            )
+            return None
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        betas_future = pool.submit(_book_betas, book, config)
+        matrix_future = pool.submit(get_event_returns_matrix)
+        bench_future = pool.submit(_fetch_bench_betas)
+        betas, _stats, as_of = betas_future.result()
+        matrix = matrix_future.result()
+        bench_betas = bench_future.result()
+
+    events = load_events()
+
+    def _resolve_one(item: tuple[str, dict[str, str]]) -> StressPackScenarioInput:
+        sc_key, meta = item
+        sc_name = meta["name"]
+        sc_text = meta["text"]
+        cached = _lookup_cached_sample_market_shocks(
+            sc_text,
+            effective_as_of=live_as_of,
+            config=config,
+            cache=resolved_cache,
+        )
+        if cached is not None:
+            shocks, analog_ids, summary = cached
+            return StressPackScenarioInput(
+                key=sc_key,
+                name=sc_name,
+                text=sc_text,
+                source="cached_macro_shocks",
+                shocks=shocks,
+                analog_ids=analog_ids,
+                narrative_summary=summary,
+            )
+        tags = SCENARIO_FALLBACK_TAGS.get(sc_key, ("volatility",))
+        preferred_ids = SCENARIO_FALLBACK_EVENTS.get(sc_key, ())
+        emp_shocks, matched_ids = empirical_shocks_for_tags(
+            matrix, events, tags, preferred_event_ids=preferred_ids
+        )
+        return StressPackScenarioInput(
+            key=sc_key,
+            name=sc_name,
+            text=sc_text,
+            source="historical_median",
+            shocks=emp_shocks,
+            analog_ids=matched_ids,
+            narrative_summary=None,
+        )
+
+    # Parallelize GCS template lookups across the 9 curated scenarios (~150ms vs 1.5s).
+    with ThreadPoolExecutor(max_workers=min(6, len(SAMPLE_SCENARIOS))) as lookup_pool:
+        specs = list(lookup_pool.map(_resolve_one, SAMPLE_SCENARIOS.items()))
+
+    return score_stress_pack(
+        book,
+        betas,
+        specs,
+        as_of=as_of,
+        benchmark_ticker=benchmark_ticker,
+        benchmark_betas=bench_betas,
+    )
 
 
 def _per_event_records(
@@ -671,32 +943,61 @@ def _benchmark_overlay(
     try:
         is_backdated = result.market_date < latest_market_date()
         yf_end = (result.market_date + timedelta(days=1)) if is_backdated else None
-        if factor_returns is None:
-            if is_backdated:
-                factor_returns, factor_history = fetch_factor_returns_with_history(
-                    lookback_weeks=config.beta_lookback_weeks, end=yf_end
-                )
-            else:
-                factor_returns, factor_history = get_factor_returns_with_history(
-                    lookback_weeks=config.beta_lookback_weeks
-                )
-        if benchmark_returns is None:
-            bench_prices = fetch_weekly_prices(
-                [benchmark_ticker], lookback_weeks=config.beta_lookback_weeks, end=yf_end
-            )
-            benchmark_returns = compute_weekly_returns(bench_prices)
         bench_portfolio = Portfolio(
             name=benchmark_ticker,
             description="Benchmark",
             holdings={benchmark_ticker: 1.0},
         )
-        bench_betas, _ = estimate_betas_for_portfolio(
-            bench_portfolio,
-            lookback_weeks=config.beta_lookback_weeks,
-            alpha=config.ridge_alpha,
-            factor_returns=factor_returns,
-            ticker_returns=benchmark_returns,
+        can_use_beta_cache = (
+            not is_backdated
+            and benchmark_returns is None
+            and fetch_weekly_prices is _REAL_FETCH_WEEKLY_PRICES
+            and estimate_betas_for_portfolio is _REAL_ESTIMATE_BETAS
         )
+        bench_betas = (
+            get_cached_benchmark_betas(
+                benchmark_ticker,
+                market_date=result.market_date,
+                lookback_weeks=config.beta_lookback_weeks,
+                alpha=config.ridge_alpha,
+            )
+            if can_use_beta_cache
+            else None
+        )
+        if bench_betas is None:
+            if factor_returns is None:
+                if is_backdated:
+                    factor_returns, factor_history = fetch_factor_returns_with_history(
+                        lookback_weeks=config.beta_lookback_weeks, end=yf_end
+                    )
+                else:
+                    factor_returns, factor_history = get_factor_returns_with_history(
+                        lookback_weeks=config.beta_lookback_weeks
+                    )
+            if benchmark_returns is None:
+                bench_prices = fetch_weekly_prices(
+                    [benchmark_ticker], lookback_weeks=config.beta_lookback_weeks, end=yf_end
+                )
+                benchmark_returns = compute_weekly_returns(bench_prices)
+            bench_betas, _ = estimate_betas_for_portfolio(
+                bench_portfolio,
+                lookback_weeks=config.beta_lookback_weeks,
+                alpha=config.ridge_alpha,
+                factor_returns=factor_returns,
+                ticker_returns=benchmark_returns,
+            )
+            if (
+                not is_backdated
+                and fetch_weekly_prices is _REAL_FETCH_WEEKLY_PRICES
+                and estimate_betas_for_portfolio is _REAL_ESTIMATE_BETAS
+            ):
+                remember_benchmark_betas(
+                    benchmark_ticker,
+                    market_date=result.market_date,
+                    lookback_weeks=config.beta_lookback_weeks,
+                    alpha=config.ridge_alpha,
+                    betas=bench_betas,
+                )
         bench_pnl = portfolio_pnl(
             bench_portfolio,
             bench_betas,
@@ -924,15 +1225,37 @@ def run_scenario(
                 get_factor_returns_with_history,
                 lookback_weeks=config.beta_lookback_weeks,
             )
-        regime_future = pool.submit(
-            fetch_regime_indicators,
-            end=yf_end,
-            fetch_fn=fetch_weekly_prices,
-        )
+        if is_backdated:
+            regime_future = pool.submit(
+                fetch_regime_indicators,
+                end=yf_end,
+                fetch_fn=fetch_weekly_prices,
+            )
+        else:
+            regime_future = pool.submit(
+                get_regime_indicators,
+                fetch_fn=fetch_weekly_prices,
+            )
 
         ticker_prices = portfolio_future.result()
         factor_returns, factor_history = factors_future.result()
         regime_prices = regime_future.result()
+        vintage_dropped_factors: list[str] = []
+        if is_backdated and not factor_returns.empty:
+            vintage_factors, dropped = select_vintage_factors(
+                factor_returns, min_obs=MIN_REGRESSION_WEEKS
+            )
+            if dropped and vintage_factors.shape[1] > 0:
+                factor_returns = vintage_factors
+                vintage_dropped_factors = dropped
+                if factor_history is not None:
+                    keep_hist = [c for c in factor_returns.columns if c in factor_history.columns]
+                    factor_history = factor_history[keep_hist] if keep_hist else None
+                factor_universe_desc = [
+                    desc
+                    for desc in factor_universe_desc
+                    if desc["name"] in set(factor_returns.columns)
+                ]
         market_context = (
             build_market_regime_context(
                 as_of_date=effective_as_of,
@@ -944,6 +1267,30 @@ def run_scenario(
             or None
         )
         progress("market", "done")
+
+        # Overlap FX conversion, ridge beta estimation, and full-universe
+        # LinearExplainer pre-fitting with the ~45s Gemini chain: none of these
+        # depend on the LLM's outputs, so computing them in the background cuts
+        # ~2-4s off the post-LLM tail on every cache miss.
+        def _prepare_betas_and_explainer() -> tuple[pd.DataFrame, dict[str, TickerRegressionStats]]:
+            t_returns = convert_weekly_returns_to_usd(
+                compute_weekly_returns(ticker_prices), end=yf_end
+            )
+            b_df, r_stats = _estimate_betas_cash_aware(
+                portfolio_obj,
+                config=config,
+                factor_returns=factor_returns,
+                ticker_returns=t_returns,
+            )
+            if factor_history is not None:
+                weights_s = (
+                    pd.Series(portfolio_obj.holdings, name="weight").reindex(b_df.index).fillna(0.0)
+                )
+                with contextlib.suppress(Exception):
+                    warm_full_conditional_explainer(b_df, weights_s, factor_history)
+            return b_df, r_stats
+
+        betas_future = pool.submit(_prepare_betas_and_explainer)
 
         progress("analogs", "start")
         if pinned_event_ids is not None:
@@ -1039,28 +1386,22 @@ def run_scenario(
             )
         progress("narrative", "done")
 
-    # Non-USD listings (e.g. `.T`) are converted to USD returns BEFORE beta
-    # estimation so betas absorb FX exposure and active return vs a USD
-    # benchmark is currency-consistent. All-USD books pass through untouched.
-    ticker_returns = convert_weekly_returns_to_usd(
-        compute_weekly_returns(ticker_prices), end=yf_end
-    )
-
     progress("betas", "start")
-    betas, regression_stats = _estimate_betas_cash_aware(
-        portfolio_obj,
-        config=config,
-        factor_returns=factor_returns,
-        ticker_returns=ticker_returns,
-    )
+    betas, regression_stats = betas_future.result()
     analog_replay = _analog_replay_block(portfolio_obj, betas, returns_matrix)
     progress("betas", "done")
 
     progress("attribution", "start")
+    vintage_dropped_set = set(vintage_dropped_factors)
+    applied_factor_shocks = {
+        fs.factor: fs.shock
+        for fs in shock_out.factor_shocks
+        if fs.factor not in vintage_dropped_set or fs.factor in betas.columns
+    }
     pnl = portfolio_pnl(
         portfolio_obj,
         betas,
-        shocks={fs.factor: fs.shock for fs in shock_out.factor_shocks},
+        shocks=applied_factor_shocks,
         periphery_shocks={
             ps.ticker: ps.shock for ps in shock_out.periphery_shocks if ps.ticker != CASH_TICKER
         },
@@ -1144,10 +1485,19 @@ def run_scenario(
         precomputed=mark_result,
     )
     # Benchmark overlay (never cached) — reuse the factor history already fetched
-    # and the benchmark prices fetched in the same market batch.
-    benchmark_returns = (
-        compute_weekly_returns(benchmark_future.result()) if benchmark_future else None
-    )
+    # and the benchmark prices fetched in the same market batch. Guard the future
+    # so a transient benchmark fetch failure never turns a completed, already-paid
+    # Gemini scenario run into a 503.
+    benchmark_returns = None
+    benchmark_failed = False
+    if benchmark_future is not None:
+        try:
+            benchmark_returns = compute_weekly_returns(benchmark_future.result())
+        except Exception as exc:  # noqa: BLE001 — benchmark is a display adornment
+            logger.warning("Benchmark price fetch unavailable for %s: %s", benchmark_ticker, exc)
+            benchmark_failed = True
+    if benchmark_failed:
+        return marked
     return _benchmark_overlay(
         marked,
         benchmark_ticker,
@@ -1197,10 +1547,14 @@ def adjust_scenario_shocks(
 
     # NOT degraded to a miss like the run path: this path REQUIRES the canonical,
     # so a backend outage must not be reported as an expired key (410).
-    try:
-        cached = cache.get_json(cache_key, ttl_hours=24 * config.llm_cache_ttl_days)
-    except Exception as exc:  # noqa: BLE001 — re-raised as a coded 503
-        raise ScenarioCacheUnavailable(f"Scenario cache unavailable: {exc}") from exc
+    cached = get_hot_scenario(cache_key) if isinstance(cache, CloudStorageCache) else None
+    if cached is None:
+        try:
+            cached = cache.get_json(cache_key, ttl_hours=24 * config.llm_cache_ttl_days)
+        except Exception as exc:  # noqa: BLE001 — re-raised as a coded 503
+            raise ScenarioCacheUnavailable(f"Scenario cache unavailable: {exc}") from exc
+        if cached is not None and isinstance(cache, CloudStorageCache):
+            put_hot_scenario(cache_key, cached)
     if cached is None:
         raise LookupError(f"Scenario result not found for cache_key={cache_key!r}.")
     canonical = ScenarioResult.model_validate(cached)
@@ -1298,7 +1652,7 @@ def adjust_scenario_shocks(
     canonical_is_backdated = canonical.market_date < latest_market_date()
     yf_end = (canonical.market_date + timedelta(days=1)) if canonical_is_backdated else None
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         portfolio_future = pool.submit(
             fetch_weekly_prices,
             _market_tickers(portfolio_obj),
@@ -1316,8 +1670,41 @@ def adjust_scenario_shocks(
                 get_factor_returns_with_history,
                 lookback_weeks=config.beta_lookback_weeks,
             )
+        benchmark_future = (
+            pool.submit(
+                fetch_weekly_prices,
+                [benchmark_ticker],
+                lookback_weeks=config.beta_lookback_weeks,
+                end=yf_end,
+            )
+            if benchmark_ticker
+            else None
+        )
         ticker_prices = portfolio_future.result()
         factor_returns, factor_history = factors_future.result()
+        adj_dropped_factors: set[str] = set()
+        if canonical_is_backdated and not factor_returns.empty:
+            vintage_factors, dropped = select_vintage_factors(
+                factor_returns, min_obs=MIN_REGRESSION_WEEKS
+            )
+            if dropped and vintage_factors.shape[1] > 0:
+                factor_returns = vintage_factors
+                adj_dropped_factors = set(dropped)
+                if factor_history is not None:
+                    keep_hist = [c for c in factor_returns.columns if c in factor_history.columns]
+                    factor_history = factor_history[keep_hist] if keep_hist else None
+        adj_benchmark_returns = None
+        adj_benchmark_failed = False
+        if benchmark_future is not None:
+            try:
+                adj_benchmark_returns = compute_weekly_returns(benchmark_future.result())
+            except Exception as exc:  # noqa: BLE001 — benchmark is a display adornment
+                logger.warning(
+                    "Benchmark price fetch unavailable for %s during adjust: %s",
+                    benchmark_ticker,
+                    exc,
+                )
+                adj_benchmark_failed = True
     # Same USD conversion as run_scenario, vintage-correct to the canonical as-of.
     ticker_returns = convert_weekly_returns_to_usd(
         compute_weekly_returns(ticker_prices), end=yf_end
@@ -1330,10 +1717,13 @@ def adjust_scenario_shocks(
         ticker_returns=ticker_returns,
     )
 
+    adj_applied_shocks = {
+        k: v for k, v in new_shocks.items() if k not in adj_dropped_factors or k in betas.columns
+    }
     pnl = portfolio_pnl(
         portfolio_obj,
         betas,
-        shocks=new_shocks,
+        shocks=adj_applied_shocks,
         periphery_shocks={t: s for t, s in periphery_shocks.items() if t != CASH_TICKER},
         factor_returns_history=factor_history,
     )
@@ -1414,9 +1804,18 @@ def adjust_scenario_shocks(
         position_quantities=adjusted.position_quantities,
         reporting_currency=adjusted.reporting_currency,
     )
-    # Re-attach the benchmark overlay so the adjusted result carries an updated
-    # active return (it fetches its own vintage-correct factor + benchmark returns).
-    return _benchmark_overlay(marked, benchmark_ticker, config=config)
+    # Re-attach the benchmark overlay reusing the already-fetched vintage-correct
+    # factor and benchmark returns (avoids a duplicate 26-factor fetch on backdates).
+    if adj_benchmark_failed:
+        return marked
+    return _benchmark_overlay(
+        marked,
+        benchmark_ticker,
+        config=config,
+        factor_returns=factor_returns,
+        factor_history=factor_history,
+        benchmark_returns=adj_benchmark_returns,
+    )
 
 
 def _envelope_df_from_canonical(canonical: ScenarioResult):

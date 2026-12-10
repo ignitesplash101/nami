@@ -47,10 +47,10 @@ from app.factors.analogs import (
     load_events,
 )
 from app.factors.regression import (
-    MIN_REGRESSION_WEEKS,
     estimate_betas_for_portfolio,
     fetch_factor_returns,
     regression_spec,
+    select_vintage_factors,
 )
 from app.factors.shocks import analog_replay_pnl
 from app.factors.universe import FACTORS, factor_universe_version
@@ -103,24 +103,8 @@ class ReplaySummary:
     generated_at: str
 
 
-def select_vintage_factors(
-    factor_returns: pd.DataFrame,
-    *,
-    min_obs: int = MIN_REGRESSION_WEEKS,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Drop factor columns too thin to estimate at this vintage.
-
-    A pre-launch ETF is an all-NaN column; a just-launched one has a handful of
-    rows. Keeping them would make the estimator's global any-NaN row drop erase
-    the entire window. Dropping them estimates the model a practitioner could
-    actually have estimated at that vintage; zero-filling is prohibited for the
-    same reason as the SHAP background (it manufactures false correlation).
-    Returns `(kept_columns_frame, sorted_dropped_names)`.
-    """
-    counts = factor_returns.notna().sum(axis=0)
-    kept = [str(c) for c in factor_returns.columns if int(counts[c]) >= min_obs]
-    dropped = sorted(str(c) for c in factor_returns.columns if int(counts[c]) < min_obs)
-    return factor_returns[kept], dropped
+# `select_vintage_factors` is defined in `app.factors.regression` and
+# imported above so existing harness/test imports keep working cleanly.
 
 
 def buy_and_hold_return_usd(

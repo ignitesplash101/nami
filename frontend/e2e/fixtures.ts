@@ -257,8 +257,8 @@ export async function installApiMocks(page: Page, options: MockOptions = {}) {
         body
       }));
     }
-    if (key === "POST /api/portfolios/profile") {
-      return void (await json(route, {
+    if (key === "POST /api/portfolios/profile" || key === "POST /api/portfolios/profile-stream") {
+      const profileBody = {
         portfolio_name: "US tech growth",
         as_of: "2026-07-13",
         factor_exposures: {
@@ -273,7 +273,21 @@ export async function installApiMocks(page: Page, options: MockOptions = {}) {
         ],
         idio_band_weekly: 0.021,
         n_factors: 4
-      }));
+      };
+      if (key === "POST /api/portfolios/profile-stream") {
+        const body = [
+          ": connected\n\n",
+          `data: ${JSON.stringify({ stage: "market", status: "start" })}\n\n`,
+          `data: ${JSON.stringify({ stage: "done", result: profileBody })}\n\n`
+        ].join("");
+        return void (await route.fulfill({
+          status: 200,
+          contentType: "text/event-stream",
+          headers: { "x-request-id": "fixture-profile" },
+          body
+        }));
+      }
+      return void (await json(route, profileBody));
     }
     if (key === "GET /api/portfolios/ticker-metadata") {
       return void (await json(route, {

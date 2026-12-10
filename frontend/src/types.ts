@@ -480,3 +480,100 @@ export type AttributionMethod =
   | "conditional"
   | "conditional_explicit"
   | "conditional_grouped";
+
+// --- Zero-LLM Coherent Shock Completion & Plausibility (Phase 49) ---
+
+export type PlausibilityBand = "typical" | "stressed" | "extreme" | "tail";
+
+export interface ImpliedFactorImpact {
+  factor: string;
+  implied_shock: number;
+  exposure: number;
+  pnl_impact: number;
+}
+
+export interface ShockCompletionResponse {
+  anchors: Record<string, number>;
+  completed_shocks: Record<string, number>;
+  implied_shocks: Record<string, number>;
+  horizon_weeks: number;
+  mahalanobis_distance: number;
+  dof: number;
+  chi2_tail_prob: number;
+  plausibility_band: PlausibilityBand;
+  shrinkage_delta: number;
+  anchored_pnl: number | null;
+  completed_pnl: number | null;
+  completion_delta: number | null;
+  top_implied_impacts: ImpliedFactorImpact[];
+}
+
+// --- Instant Multi-Scenario Stress Pack (Phase 49, zero LLM) ---
+
+export interface StressPackDriver {
+  factor: string;
+  shock: number;
+  pnl: number;
+}
+
+export interface StressPackHoldingImpact {
+  ticker: string;
+  weight: number;
+  pnl: number;
+}
+
+export interface StressPackScenarioRow {
+  key: string;
+  name: string;
+  text: string;
+  source: "cached_macro_shocks" | "historical_median";
+  total_pnl: number;
+  benchmark_pnl: number | null;
+  active_return: number | null;
+  n_factors_shocked: number;
+  analog_ids: string[];
+  narrative_summary: string | null;
+  top_drivers: StressPackDriver[];
+  top_holdings: StressPackHoldingImpact[];
+}
+
+export interface StressPackSummary {
+  worst_scenario_key: string | null;
+  worst_scenario_name: string | null;
+  worst_pnl: number | null;
+  best_scenario_key: string | null;
+  best_scenario_name: string | null;
+  best_pnl: number | null;
+  avg_pnl: number;
+  most_fragile_factor: string | null;
+  most_fragile_ticker: string | null;
+  n_cached_macro: number;
+  n_historical_median: number;
+}
+
+export interface StressPackResponse {
+  portfolio_name: string;
+  as_of: string;
+  n_factors: number;
+  benchmark_ticker: string | null;
+  scenarios: StressPackScenarioRow[];
+  summary: StressPackSummary;
+}
+
+// --- Read-Only Public Share Snapshots (Phase 49) ---
+
+export interface CreateShareSnapshotResponse {
+  share_id: string;
+  expires_at: string;
+}
+
+export interface SharedSnapshotRecord {
+  share_id: string;
+  name: string;
+  created_at: string;
+  expires_at: string;
+  disclaimer: string;
+  result: ScenarioResult;
+  analog_events_snapshot: Record<string, AnalogEvent>;
+  reproducibility: ScenarioReproducibility;
+}

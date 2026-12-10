@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { RefObject } from "react";
 import { AsOfDatePicker } from "../AsOfDatePicker";
 import { ChoiceGroup } from "../ChoiceGroup";
@@ -5,7 +6,7 @@ import type { ScenarioDraftMode } from "../holdings";
 import { useLanguage } from "../i18n";
 import type { AccessResponse, SampleScenario } from "../types";
 
-export function ScenarioPanel({
+export const ScenarioPanel = memo(function ScenarioPanel({
   access,
   scenarios,
   scenarioKey,
@@ -118,4 +119,4 @@ export function ScenarioPanel({
       </div>
     </section>
   );
-}
+});

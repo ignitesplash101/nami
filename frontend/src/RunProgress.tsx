@@ -32,6 +32,7 @@ export interface RunProgressProps {
   stageStatus: "start" | "done" | null;
   completedStages: Set<SsePipelineStage>;
   cacheHit: boolean;
+  reconnecting?: boolean;
   onCancel?: () => void;
 }
 
@@ -40,6 +41,7 @@ export function RunProgress({
   stageStatus,
   completedStages,
   cacheHit,
+  reconnecting,
   onCancel
 }: RunProgressProps) {
   const { t } = useLanguage();
@@ -66,6 +68,11 @@ export function RunProgress({
           );
         })}
       </ol>
+      {reconnecting ? (
+        <p className="muted">
+          {t("Connection interrupted — reconnecting to the live run…")}
+        </p>
+      ) : null}
       {onCancel ? (
         <div className="run-cancel-row">
           <button type="button" className="ghost-button" onClick={onCancel}>

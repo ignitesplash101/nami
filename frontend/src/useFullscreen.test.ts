@@ -72,6 +72,23 @@ describe("useFullscreen expanded-card fallback", () => {
     expect(result.current.isFullscreen).toBe(false);
   });
 
+  it("restores pre-existing role/aria-modal/aria-label attributes on collapse", () => {
+    const { node, result } = mountCard("expanded region");
+    node.setAttribute("role", "region");
+    node.setAttribute("aria-label", "Factor contribution chart");
+    act(() => result.current.toggle());
+
+    expect(node.getAttribute("role")).toBe("dialog");
+    expect(node.getAttribute("aria-modal")).toBe("true");
+    expect(node.getAttribute("aria-label")).toBe("expanded region");
+
+    act(() => result.current.toggle());
+
+    expect(node.getAttribute("role")).toBe("region");
+    expect(node.hasAttribute("aria-modal")).toBe(false);
+    expect(node.getAttribute("aria-label")).toBe("Factor contribution chart");
+  });
+
   it("locks body scroll on expand and restores it on collapse", () => {
     const { result } = mountCard();
     expect(document.body.style.overflow).toBe("");

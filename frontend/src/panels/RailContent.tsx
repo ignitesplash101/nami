@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { RefObject } from "react";
 import { Activity } from "lucide-react";
 import { AccessPanel } from "./AccessPanel";
@@ -6,7 +7,7 @@ import type { HoldingRow, HoldingUnits, PortfolioMode } from "../holdings";
 import { useLanguage } from "../i18n";
 import type { AccessResponse, SamplePortfolio } from "../types";
 
-export function RailContent({
+export const RailContent = memo(function RailContent({
   access,
   onAccessChange,
   passcodeInputRef,
@@ -49,7 +50,7 @@ export function RailContent({
   return (
     <>
       <div className="brand-block">
-        <span className="brand-seal" aria-hidden="true">波</span>
+        <span className="brand-seal" aria-hidden="true" />
         <div>
           <div className="brand-title">nami</div>
           <p>{t("Hypothetical stress explorer")}</p>
@@ -89,4 +90,4 @@ export function RailContent({
       />
     </>
   );
-}
+});

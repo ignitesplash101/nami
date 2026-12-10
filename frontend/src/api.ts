@@ -2,6 +2,7 @@ import type {
   AccessResponse,
   AuditEntry,
   BookProfile,
+  CreateShareSnapshotResponse,
   EventsReplay,
   FactorMetadata,
   MetricsResponse,
@@ -17,8 +18,11 @@ import type {
   ScenarioReproducibility,
   ScenarioResult,
   ScenarioRunResponse,
+  SharedSnapshotRecord,
+  ShockCompletionResponse,
   SseProgressEvent,
   StatusResponse,
+  StressPackResponse,
   SupportedLanguage,
   TickerMetadata,
   UsageSummary
@@ -79,7 +83,9 @@ export function deriveErrorKind(status: number | null, code: string | null): Api
       return "validation";
     case 429:
       return "rate_limited";
+    case 502:
     case 503:
+    case 504:
       return "unavailable";
     default:
       return "unknown";
@@ -173,15 +179,47 @@ export function toApiError(exc: unknown): ApiError {
   return new ApiError({ status: null, detail, kind: "unknown" });
 }
 
-async function requestJson<T>(
+const TRANSIENT_RETRY_DELAYS_MS = [400, 900] as const;
+const STREAM_RECONNECT_DELAYS_MS = [800, 2000] as const;
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ApiError({ status: null, detail: "Run cancelled.", kind: "cancelled" }));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ApiError({ status: null, detail: "Run cancelled.", kind: "cancelled" }));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isTransientGatewayOrNetwork(exc: unknown): boolean {
+  if (!(exc instanceof ApiError)) return false;
+  if (exc.kind === "network") return true;
+  // Retry only raw gateway/proxy resets (502/504) or un-coded 503 blips —
+  // never coded domain errors such as `marking_unavailable` or 4xx responses.
+  return (
+    exc.kind === "unavailable" &&
+    (exc.status === 502 || exc.status === 503 || exc.status === 504)
+  );
+}
+
+async function requestJsonOnce<T>(
   path: string,
   init?: RequestInit,
   opts?: { timeoutMs?: number }
 ): Promise<T> {
-  // Optional bound on time-to-headers for long compute endpoints (profile,
-  // events-replay, adjust). Expiry surfaces as kind "timeout" with honest copy,
-  // never "network". The timer clears once headers arrive — small JSON bodies
-  // follow immediately, so json() is never aborted mid-read.
+  // Optional bound on time-to-headers for long compute endpoints. Expiry
+  // surfaces as kind "timeout" with honest copy, never "network". The timer
+  // clears once headers arrive — small JSON bodies follow immediately, so
+  // json() is never aborted mid-read.
   const timeoutMs = opts?.timeoutMs;
   let timedOut = false;
   const controller = timeoutMs ? new AbortController() : undefined;
@@ -222,10 +260,31 @@ async function requestJson<T>(
   return response.json() as Promise<T>;
 }
 
-// Bound for the three long plain POSTs (book profile, events replay, shock
-// adjustment) — well above their observed worst cases (~120s cold events
-// replay) but finite, so a stalled request gets honest timeout copy instead
-// of hanging until some middlebox severs it as a "network error".
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit,
+  opts?: { timeoutMs?: number; retries?: number }
+): Promise<T> {
+  const maxRetries = opts?.retries ?? 0;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await requestJsonOnce<T>(path, init, opts);
+    } catch (exc) {
+      const delayMs = TRANSIENT_RETRY_DELAYS_MS[attempt];
+      const retryable =
+        exc instanceof ApiError &&
+        (exc.kind === "network" || exc.status === 502 || exc.status === 504);
+      if (!retryable || attempt >= maxRetries || delayMs === undefined) {
+        throw exc;
+      }
+      await sleepAbortable(delayMs);
+    }
+  }
+}
+
+// Bound for the three long compute streams (book profile, events replay, shock
+// adjustment) — well above observed worst cases (~120s cold events replay) and
+// continuously reset by 5s server keepalive frames so proxies never sever them.
 const LONG_REQUEST_TIMEOUT_MS = 240_000;
 
 export function getAccess(): Promise<AccessResponse> {
@@ -258,7 +317,9 @@ export function getFactors(): Promise<FactorMetadata[]> {
 export async function getTickerMetadata(tickers?: string[]): Promise<TickerMetadata> {
   const query = tickers && tickers.length ? `?tickers=${encodeURIComponent(tickers.join(","))}` : "";
   const body = await requestJson<{ ticker_meta: TickerMetadata }>(
-    `/api/portfolios/ticker-metadata${query}`
+    `/api/portfolios/ticker-metadata${query}`,
+    undefined,
+    { retries: 2 }
   );
   return body.ticker_meta;
 }
@@ -268,11 +329,10 @@ export function profileBook(payload: {
   portfolio_name?: string;
   portfolio_holdings?: Record<string, number>;
 }): Promise<BookProfile> {
-  return requestJson<BookProfile>(
-    "/api/portfolios/profile",
-    { method: "POST", body: JSON.stringify(payload) },
-    { timeoutMs: LONG_REQUEST_TIMEOUT_MS }
-  );
+  return streamJsonPost<BookProfile>("/api/portfolios/profile-stream", payload, {
+    idleTimeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    reconnectDelaysMs: STREAM_RECONNECT_DELAYS_MS
+  });
 }
 
 export function replayEvents(payload: {
@@ -280,20 +340,73 @@ export function replayEvents(payload: {
   portfolio_name?: string;
   portfolio_holdings?: Record<string, number>;
 }): Promise<EventsReplay> {
-  return requestJson<EventsReplay>(
-    "/api/portfolios/events-replay",
-    { method: "POST", body: JSON.stringify(payload) },
-    { timeoutMs: LONG_REQUEST_TIMEOUT_MS }
+  return streamJsonPost<EventsReplay>("/api/portfolios/events-replay-stream", payload, {
+    idleTimeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    reconnectDelaysMs: STREAM_RECONNECT_DELAYS_MS
+  });
+}
+
+export function runStressPack(payload: {
+  portfolio_key?: string;
+  portfolio_name?: string;
+  portfolio_holdings?: Record<string, number>;
+  benchmark?: string | null;
+}): Promise<StressPackResponse> {
+  return streamJsonPost<StressPackResponse>("/api/portfolios/stress-pack-stream", payload, {
+    idleTimeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    reconnectDelaysMs: STREAM_RECONNECT_DELAYS_MS
+  });
+}
+
+export function completeShocks(payload: {
+  anchors: Record<string, number>;
+  horizon_weeks?: number;
+  exposures?: Record<string, number>;
+  portfolio_key?: string;
+  portfolio_name?: string;
+  portfolio_holdings?: Record<string, number>;
+}): Promise<ShockCompletionResponse> {
+  return requestJson<ShockCompletionResponse>(
+    "/api/factors/complete-shocks",
+    {
+      method: "POST",
+      body: JSON.stringify(payload)
+    },
+    { retries: 2 }
+  );
+}
+
+export function createSharedSnapshot(payload: {
+  name: string;
+  result: ScenarioResult;
+  analog_events_snapshot: Record<string, unknown>;
+  reproducibility: ScenarioReproducibility;
+}): Promise<CreateShareSnapshotResponse> {
+  return requestJson<CreateShareSnapshotResponse>("/api/shared-snapshots", {
+    method: "POST",
+    body: JSON.stringify(payload)
+  });
+}
+
+export function getSharedSnapshot(shareId: string): Promise<SharedSnapshotRecord> {
+  return requestJson<SharedSnapshotRecord>(
+    `/api/shared-snapshots/${encodeURIComponent(shareId)}`,
+    undefined,
+    { retries: 2 }
   );
 }
 
 export function validatePortfolio(
   holdings: Record<string, number>
 ): Promise<PortfolioValidationResponse> {
-  return requestJson<PortfolioValidationResponse>("/api/portfolio/validate", {
-    method: "POST",
-    body: JSON.stringify({ holdings })
-  });
+  return requestJson<PortfolioValidationResponse>(
+    "/api/portfolio/validate",
+    {
+      method: "POST",
+      body: JSON.stringify({ holdings })
+    },
+    { retries: 2 }
+  );
 }
 
 export interface RunScenarioPayload {
@@ -336,11 +449,24 @@ interface StreamSseOptions {
   idleTimeoutMs: number;
   signal?: AbortSignal;
   onEvent: (event: SseProgressEvent) => void;
+  /** Optional handler if a test stub or proxy returns direct JSON instead of SSE. */
+  onJsonFallback?: (json: unknown) => void;
+}
+
+function parseSseDataPayload(frame: string): string | null {
+  const dataLines: string[] = [];
+  for (const line of frame.split("\n")) {
+    if (line.startsWith("data:")) {
+      // WHATWG EventSource spec: strip at most one leading space after `data:`.
+      dataLines.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5));
+    }
+  }
+  return dataLines.length ? dataLines.join("\n") : null;
 }
 
 /** Shared SSE reader: owns the AbortController, external-signal forwarding,
- * idle timeout, frame parsing, and the error ladder (timeout / cancelled /
- * in-band error event / network). */
+ * pre-header + mid-stream idle timeout, spec-compliant frame parsing (CRLF
+ * normalization, multi-line data, trailing-frame flush), and the error ladder. */
 async function streamSse(url: string, body: unknown, opts: StreamSseOptions): Promise<void> {
   const controller = new AbortController();
   let timedOut = false;
@@ -370,7 +496,7 @@ async function streamSse(url: string, body: unknown, opts: StreamSseOptions): Pr
     new ApiError({
       status: null,
       detail:
-        `Stream timed out — no progress for ${Math.round(opts.idleTimeoutMs / 1000)}s. ` +
+        `Stream timed out after ${Math.round(opts.idleTimeoutMs / 1000)}s — no progress arrived. ` +
         "The server may still finish and warm the cache, so retrying can be instant.",
       kind: "timeout"
     });
@@ -379,18 +505,26 @@ async function streamSse(url: string, body: unknown, opts: StreamSseOptions): Pr
     opts.signal?.removeEventListener("abort", onExternalAbort);
   };
 
+  // Arm idle guard BEFORE fetch() so a stalled TCP/TLS handshake or hung
+  // response-header wait also fails cleanly with kind "timeout".
+  armIdle();
+
   let response: Response;
   try {
     response = await fetch(url, {
       method: "POST",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream"
+      },
       body: JSON.stringify(body),
       signal: controller.signal
     });
   } catch (exc) {
     cleanup();
     if (cancelled) throw cancelledError();
+    if (timedOut) throw timeoutError();
     throw ApiError.network(exc);
   }
   const requestId = headerOf(response, "X-Request-ID");
@@ -398,6 +532,22 @@ async function streamSse(url: string, body: unknown, opts: StreamSseOptions): Pr
     cleanup();
     throw await ApiError.fromResponse(response);
   }
+
+  const contentType = headerOf(response, "Content-Type") ?? "";
+  if (opts.onJsonFallback && contentType.includes("application/json")) {
+    try {
+      const parsed = await response.json();
+      opts.onJsonFallback(parsed);
+      return;
+    } catch (exc) {
+      if (cancelled) throw cancelledError();
+      if (timedOut) throw timeoutError();
+      throw ApiError.network(exc);
+    } finally {
+      cleanup();
+    }
+  }
+
   if (!response.body) {
     cleanup();
     throw new ApiError({
@@ -411,6 +561,21 @@ async function streamSse(url: string, body: unknown, opts: StreamSseOptions): Pr
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+
+  const processFrame = (frame: string) => {
+    const payload = parseSseDataPayload(frame);
+    if (!payload) return;
+    const event: SseProgressEvent = JSON.parse(payload);
+    armIdle(); // progress arrived — reset the idle clock
+    opts.onEvent(event);
+    if (event.stage === "error") {
+      throw ApiError.fromSseError(
+        event.message ?? "Stream failed.",
+        event.code ?? null,
+        requestId
+      );
+    }
+  };
 
   armIdle();
   try {
@@ -428,59 +593,117 @@ async function streamSse(url: string, body: unknown, opts: StreamSseOptions): Pr
         );
       }
       if (chunk.done) break;
-      // ANY received bytes reset the idle clock — the server sends `: keepalive`
-      // comment frames (no `data:` line) during silent pipeline stages, and the
+      // ANY received bytes reset the idle clock — the server sends `: connected`
+      // and `: keepalive` comment frames during silent pipeline stages, and the
       // parser below deliberately skips them.
       armIdle();
-      buffer += decoder.decode(chunk.value, { stream: true });
+      buffer += decoder.decode(chunk.value, { stream: true }).replace(/\r\n?/g, "\n");
 
       let separatorIdx;
       while ((separatorIdx = buffer.indexOf("\n\n")) !== -1) {
         const frame = buffer.slice(0, separatorIdx);
         buffer = buffer.slice(separatorIdx + 2);
-        const dataLine = frame.split("\n").find((line) => line.startsWith("data: "));
-        if (!dataLine) continue;
-        const event: SseProgressEvent = JSON.parse(dataLine.slice("data: ".length));
-        armIdle(); // progress arrived — reset the idle clock
-        opts.onEvent(event);
-        if (event.stage === "error") {
-          throw ApiError.fromSseError(
-            event.message ?? "Stream failed.",
-            event.code ?? null,
-            requestId
-          );
-        }
+        processFrame(frame);
       }
+    }
+    // Flush any remaining decoder bytes and trailing frame if the proxy closed
+    // the connection without a final blank line.
+    buffer += decoder.decode().replace(/\r\n?/g, "\n");
+    if (buffer.trim()) {
+      processFrame(buffer);
     }
   } finally {
     cleanup();
   }
 }
 
+async function streamJsonPost<T>(
+  url: string,
+  body: unknown,
+  opts: {
+    idleTimeoutMs: number;
+    signal?: AbortSignal;
+    reconnectDelaysMs?: readonly number[];
+  }
+): Promise<T> {
+  const delays = opts.reconnectDelaysMs ?? [];
+  for (let attempt = 0; ; attempt += 1) {
+    let finalResult: T | null = null;
+    try {
+      await streamSse(url, body, {
+        idleTimeoutMs: opts.idleTimeoutMs,
+        signal: opts.signal,
+        onJsonFallback: (json) => {
+          finalResult = json as T;
+        },
+        onEvent: (event) => {
+          const raw = event as unknown as { stage?: string; result?: T };
+          if (raw.stage === "done" && raw.result !== undefined) {
+            finalResult = raw.result;
+          }
+        }
+      });
+      if (finalResult === null) {
+        throw ApiError.network(
+          null,
+          "Connection dropped mid-run — the server may still finish and warm the cache, " +
+            "so retrying can be instant."
+        );
+      }
+      return finalResult;
+    } catch (exc) {
+      const delayMs = delays[attempt];
+      if (!isTransientGatewayOrNetwork(exc) || delayMs === undefined) {
+        throw exc;
+      }
+      await sleepAbortable(delayMs, opts.signal);
+    }
+  }
+}
+
 export async function runScenarioStream(
   payload: RunScenarioPayload,
   onProgress: (event: SseProgressEvent) => void,
-  options?: { signal?: AbortSignal }
-): Promise<ScenarioRunResponse> {
-  let finalResult: ScenarioRunResponse | null = null;
-  await streamSse("/api/scenarios/run-stream", payload, {
-    idleTimeoutMs: RUN_SSE_IDLE_TIMEOUT_MS,
-    signal: options?.signal,
-    onEvent: (event) => {
-      onProgress(event);
-      if (event.stage === "done" && event.result) {
-        finalResult = event.result;
-      }
-    }
-  });
-  if (!finalResult) {
-    throw new ApiError({
-      status: null,
-      detail: "Scenario stream ended without a final result.",
-      kind: "unknown"
-    });
+  options?: {
+    signal?: AbortSignal;
+    onReconnecting?: (attempt: number) => void;
+    reconnectDelaysMs?: readonly number[];
   }
-  return finalResult;
+): Promise<ScenarioRunResponse> {
+  const delays = options?.reconnectDelaysMs ?? STREAM_RECONNECT_DELAYS_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    let finalResult: ScenarioRunResponse | null = null;
+    try {
+      await streamSse("/api/scenarios/run-stream", payload, {
+        idleTimeoutMs: RUN_SSE_IDLE_TIMEOUT_MS,
+        signal: options?.signal,
+        onEvent: (event) => {
+          onProgress(event);
+          if (event.stage === "done" && event.result) {
+            finalResult = event.result;
+          }
+        }
+      });
+      if (!finalResult) {
+        throw ApiError.network(
+          null,
+          "Connection dropped mid-run — the server may still finish and warm the cache, " +
+            "so retrying can be instant."
+        );
+      }
+      return finalResult;
+    } catch (exc) {
+      const delayMs = delays[attempt];
+      // Reconnecting is cost-safe: `/api/scenarios/run-stream` single-flights by
+      // cache key and caches results in GCS + hot LRU, so re-attaching joins the
+      // live server worker or picks up the finished result in milliseconds.
+      if (!isTransientGatewayOrNetwork(exc) || delayMs === undefined) {
+        throw exc;
+      }
+      options?.onReconnecting?.(attempt + 1);
+      await sleepAbortable(delayMs, options?.signal);
+    }
+  }
 }
 
 export function decomposeScenario(result: ScenarioResult): Promise<ScenarioRunResponse> {
@@ -526,11 +749,9 @@ export async function decomposeScenarioStream(
 export function adjustScenarioShocks(
   payload: ScenarioAdjustRequest
 ): Promise<ScenarioRunResponse> {
-  return requestJson<ScenarioRunResponse>(
-    "/api/scenarios/adjust-shocks",
-    { method: "POST", body: JSON.stringify(payload) },
-    { timeoutMs: LONG_REQUEST_TIMEOUT_MS }
-  );
+  return streamJsonPost<ScenarioRunResponse>("/api/scenarios/adjust-shocks-stream", payload, {
+    idleTimeoutMs: LONG_REQUEST_TIMEOUT_MS
+  });
 }
 
 // --- Saved analytics (Firestore-backed) ---
@@ -557,12 +778,16 @@ export function saveScenario(
 
 export function listSavedScenarios(tag?: string): Promise<SavedScenarioListItem[]> {
   const query = tag ? `?tag=${encodeURIComponent(tag)}` : "";
-  return requestJson<SavedScenarioListItem[]>(`/api/saved-scenarios${query}`);
+  return requestJson<SavedScenarioListItem[]>(`/api/saved-scenarios${query}`, undefined, {
+    retries: 2
+  });
 }
 
 export function getSavedScenario(id: string): Promise<SavedScenarioRecord> {
   return requestJson<SavedScenarioRecord>(
-    `/api/saved-scenarios/${encodeURIComponent(id)}`
+    `/api/saved-scenarios/${encodeURIComponent(id)}`,
+    undefined,
+    { retries: 2 }
   );
 }
 
@@ -599,7 +824,7 @@ export function createPortfolio(payload: {
 }
 
 export function listSavedPortfolios(): Promise<SavedPortfolioRecord[]> {
-  return requestJson<SavedPortfolioRecord[]>("/api/portfolios");
+  return requestJson<SavedPortfolioRecord[]>("/api/portfolios", undefined, { retries: 2 });
 }
 
 export function createPortfolioSnapshot(
@@ -621,42 +846,54 @@ export function listPortfolioSnapshots(
   portfolioId: string
 ): Promise<PortfolioSnapshotRecord[]> {
   return requestJson<PortfolioSnapshotRecord[]>(
-    `/api/portfolios/${encodeURIComponent(portfolioId)}/snapshots`
+    `/api/portfolios/${encodeURIComponent(portfolioId)}/snapshots`,
+    undefined,
+    { retries: 2 }
   );
 }
 
 export async function getMethodology(lang: SupportedLanguage = "en"): Promise<string> {
   const url = lang === "ja" ? "/api/docs/methodology?lang=ja" : "/api/docs/methodology";
-  let response: Response;
-  try {
-    response = await fetch(url, { credentials: "same-origin" });
-  } catch (exc) {
-    throw ApiError.network(exc);
+  for (let attempt = 0; ; attempt += 1) {
+    let response: Response;
+    try {
+      response = await fetch(url, { credentials: "same-origin" });
+      if (!response.ok) {
+        throw await ApiError.fromResponse(response);
+      }
+      return await response.text();
+    } catch (exc) {
+      const err = exc instanceof ApiError ? exc : ApiError.network(exc);
+      const delayMs = TRANSIENT_RETRY_DELAYS_MS[attempt];
+      const retryable = err.kind === "network" || err.status === 502 || err.status === 504;
+      if (!retryable || delayMs === undefined) {
+        throw err;
+      }
+      await sleepAbortable(delayMs);
+    }
   }
-  if (!response.ok) {
-    throw await ApiError.fromResponse(response);
-  }
-  return response.text();
 }
 
 // --- Operations console (admin) ---
 
 export function getStatus(): Promise<StatusResponse> {
-  return requestJson<StatusResponse>("/api/status");
+  return requestJson<StatusResponse>("/api/status", undefined, { retries: 2 });
 }
 
 export function getUsage(): Promise<UsageSummary> {
-  return requestJson<UsageSummary>("/api/usage");
+  return requestJson<UsageSummary>("/api/usage", undefined, { retries: 2 });
 }
 
 export function getMetrics(days = 7, includeSynthetic = false): Promise<MetricsResponse> {
   return requestJson<MetricsResponse>(
-    `/api/metrics?days=${days}&include_synthetic=${includeSynthetic}`
+    `/api/metrics?days=${days}&include_synthetic=${includeSynthetic}`,
+    undefined,
+    { retries: 2 }
   );
 }
 
 export function getAuditLog(limit = 100): Promise<AuditEntry[]> {
-  return requestJson<AuditEntry[]>(`/api/audit?limit=${limit}`);
+  return requestJson<AuditEntry[]>(`/api/audit?limit=${limit}`, undefined, { retries: 2 });
 }
 
 /** Destructive: deletes all saved scenarios/portfolios/snapshots (audit log

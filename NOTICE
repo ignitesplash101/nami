@@ -1,6 +1,11 @@
 nami
 Copyright 2026 Ryan Seet
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
-It is an independent educational and research tool and is not investment advice,
-regulatory stress testing, or a substitute for institutional risk management.
+This product (including its source code, documentation, and bespoke visual
+assets) is licensed under the Apache License, Version 2.0 (see LICENSE).
+Third-party historical market data and external news citations retrieved at
+runtime remain subject to their respective providers' terms of service.
+
+This product is an independent educational and research tool and is not
+investment advice, regulatory stress testing, or a substitute for
+institutional risk management.

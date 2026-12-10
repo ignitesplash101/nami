@@ -131,6 +131,26 @@ def _demean_factor_history(
     return complete - complete.mean(axis=0)
 
 
+def select_vintage_factors(
+    factor_returns: pd.DataFrame,
+    *,
+    min_obs: int = MIN_REGRESSION_WEEKS,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Drop factor columns too thin to estimate at a historical vintage.
+
+    A pre-launch ETF (e.g. XLC before 2018-06) is all-NaN or has fewer than
+    `min_obs` valid rows. Keeping it would make the global any-NaN row drop in
+    `estimate_betas_and_stats` erase the entire estimation window (misleadingly
+    blaming every holding). Dropping thin columns estimates the model actually
+    available at that vintage without zero-filling (which manufactures false
+    correlation). Returns `(kept_columns_frame, sorted_dropped_names)`.
+    """
+    counts = factor_returns.notna().sum(axis=0)
+    kept = [str(c) for c in factor_returns.columns if int(counts[c]) >= min_obs]
+    dropped = sorted(str(c) for c in factor_returns.columns if int(counts[c]) < min_obs)
+    return factor_returns[kept], dropped
+
+
 def fetch_factor_returns_with_history(
     lookback_weeks: int = 156,
     end: date | datetime | str | None = None,
@@ -140,11 +160,18 @@ def fetch_factor_returns_with_history(
     """Single yfinance round-trip → (raw weekly factor returns, demeaned history-or-None).
 
     Used by `run_scenario` to avoid two near-identical fetches (one for beta
-    estimation, one for the Conditional Shapley background). The demeaned history
+    estimation, one for the Conditional Shapley background). On backdated
+    vintages (`end is not None`), pre-launch factors with fewer than
+    `MIN_REGRESSION_WEEKS` valid rows are dropped before demeaning so pre-2019
+    as-of dates (before XLC launched) keep working cleanly. The demeaned history
     is None when there aren't enough complete rows for SHAP — preserves the
     existing best-effort semantics in `portfolio_pnl`.
     """
     raw = fetch_factor_returns(end=end, lookback_weeks=lookback_weeks)
+    if end is not None and not raw.empty:
+        vintage, _dropped = select_vintage_factors(raw, min_obs=MIN_REGRESSION_WEEKS)
+        if vintage.shape[1] > 0:
+            raw = vintage
     try:
         history = _demean_factor_history(raw, min_complete_rows=min_complete_rows)
     except RuntimeError:

@@ -9,6 +9,10 @@ credentials, parquet schema mismatch, etc.) silently falls back to yfinance.
 from __future__ import annotations
 
 import contextlib
+import logging
+import random
+import threading
+import time
 from collections.abc import Iterable
 from datetime import date, datetime
 
@@ -22,6 +26,8 @@ from app.data.market_cache import (
     market_cache_key,
 )
 
+logger = logging.getLogger(__name__)
+
 # Per-request network timeout (seconds) for the yfinance HTTP fetch. Bounds the
 # request so a stalled yfinance call cannot hang `run_scenario` /
 # `adjust_scenario_shocks` / `compute_envelope` indefinitely — those wrap this
@@ -29,6 +35,107 @@ from app.data.market_cache import (
 # otherwise re-block on the hung worker. yfinance forwards `timeout=` to its
 # requests session.
 _YF_DOWNLOAD_TIMEOUT_SECONDS = 30
+# Bound concurrent live yfinance downloads across the process: yfinance's
+# internal multitasking pool shares a global semaphore and singleton session, so
+# unbounded concurrent fan-outs (events replay + scenario + concurrent visitors)
+# thrash cookies/crumbs and trigger Yahoo 429 rate limits.
+_YF_DOWNLOAD_SEMAPHORE = threading.BoundedSemaphore(4)
+_YF_RETRY_DELAYS = (0.6, 1.6)
+_YF_TRANSIENT_MARKERS = (
+    "timed out",
+    "timeout",
+    "curl:",
+    "rate limit",
+    "yfratelimiterror",
+    "too many requests",
+    "429",
+    "connection",
+    "reset by peer",
+    "temporarily unavailable",
+    "ssl",
+    "500",
+    "502",
+    "503",
+    "504",
+)
+
+
+def _is_transient_yf_error_text(message: object) -> bool:
+    if not message:
+        return False
+    lower = str(message).lower()
+    if "no price data found" in lower and "timed out" not in lower and "curl:" not in lower:
+        return False
+    return any(marker in lower for marker in _YF_TRANSIENT_MARKERS)
+
+
+def _yf_shared_errors() -> dict[str, object]:
+    try:
+        import yfinance.shared as yf_shared
+
+        errs = getattr(yf_shared, "_ERRORS", None)
+        return dict(errs) if isinstance(errs, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _extract_closes(raw: pd.DataFrame | None, sorted_tickers: list[str]) -> pd.DataFrame:
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    if isinstance(raw.columns, pd.MultiIndex):
+        closes = raw["Close"]
+    else:
+        closes = raw[["Close"]].rename(columns={"Close": sorted_tickers[0]})
+    closes = closes.dropna(how="all").sort_index()
+    # A ticker yfinance fails on (rate limit, transient outage) comes back as an
+    # all-NaN COLUMN, which the row-wise dropna above keeps. Drop it so the
+    # documented "failed tickers are dropped" contract holds and downstream
+    # membership checks (estimate_betas_for_portfolio) fail loudly instead of
+    # the regression seeing an n=0 series.
+    closes = closes.dropna(axis=1, how="all")
+    closes.columns.name = None
+    return closes
+
+
+def _download_once(
+    sorted_tickers: list[str],
+    *,
+    start: date | datetime | str | None,
+    end: date | datetime | str | None,
+    interval: str,
+    auto_adjust: bool,
+) -> tuple[pd.DataFrame | None, dict[str, object]]:
+    with _YF_DOWNLOAD_SEMAPHORE:
+        try:
+            raw = yf.download(
+                tickers=sorted_tickers,
+                start=start,
+                end=end,
+                interval=interval,
+                auto_adjust=auto_adjust,
+                progress=False,
+                # Single-ticker fetches (benchmark, FX) avoid multitasking thread
+                # spawn + 10ms polling overhead when run inline.
+                threads=len(sorted_tickers) > 1,
+                timeout=_YF_DOWNLOAD_TIMEOUT_SECONDS,
+            )
+            return raw, _yf_shared_errors()
+        finally:
+            _prune_multitasking_tasks()
+
+
+def _prune_multitasking_tasks() -> None:
+    """Reclaim completed Thread objects from yfinance's multitasking.config['TASKS'].
+
+    multitasking 0.0.12 appends every threaded download to a global list and
+    never clears it, leaking Thread references for the container lifetime.
+    """
+    with contextlib.suppress(Exception):
+        import multitasking
+
+        tasks = multitasking.config.get("TASKS")
+        if isinstance(tasks, list) and len(tasks) > 32:
+            tasks[:] = [t for t in tasks if getattr(t, "is_alive", lambda: False)()]
 
 
 def _fetch_prices(
@@ -81,33 +188,86 @@ def _fetch_prices(
         if hit is not None and not hit.empty:
             return hit
 
-    raw = yf.download(
-        tickers=sorted_tickers,
-        start=start,
-        end=end,
-        interval=interval,
-        auto_adjust=auto_adjust,
-        progress=False,
-        threads=True,
-        timeout=_YF_DOWNLOAD_TIMEOUT_SECONDS,
-    )
+    raw: pd.DataFrame | None = None
+    shared_errors: dict[str, object] = {}
+    for attempt in range(1 + len(_YF_RETRY_DELAYS)):
+        try:
+            raw, shared_errors = _download_once(
+                sorted_tickers,
+                start=start,
+                end=end,
+                interval=interval,
+                auto_adjust=auto_adjust,
+            )
+        except Exception as exc:
+            if attempt < len(_YF_RETRY_DELAYS) and (
+                isinstance(exc, (ConnectionError, TimeoutError, OSError))
+                or _is_transient_yf_error_text(exc)
+            ):
+                delay = _YF_RETRY_DELAYS[attempt] + random.uniform(0.0, 0.25)
+                logger.warning(
+                    "Transient yfinance download error (%s); retrying in %.2fs",
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            raise
+        if raw is not None and not raw.empty:
+            break
+        if attempt < len(_YF_RETRY_DELAYS) and any(
+            _is_transient_yf_error_text(shared_errors.get(t)) for t in sorted_tickers
+        ):
+            delay = _YF_RETRY_DELAYS[attempt] + random.uniform(0.0, 0.25)
+            logger.warning(
+                "yfinance returned empty batch with transient errors; retrying in %.2fs",
+                delay,
+            )
+            time.sleep(delay)
+            continue
+        break
 
     if raw is None or raw.empty:
         raise RuntimeError(f"yfinance returned no data for {sorted_tickers!r}")
 
-    if isinstance(raw.columns, pd.MultiIndex):
-        closes = raw["Close"]
-    else:
-        closes = raw[["Close"]].rename(columns={"Close": sorted_tickers[0]})
+    closes = _extract_closes(raw, sorted_tickers)
 
-    closes = closes.dropna(how="all").sort_index()
-    # A ticker yfinance fails on (rate limit, transient outage) comes back as an
-    # all-NaN COLUMN, which the row-wise dropna above keeps. Drop it so the
-    # documented "failed tickers are dropped" contract holds and downstream
-    # membership checks (estimate_betas_for_portfolio) fail loudly instead of
-    # the regression seeing an n=0 series.
-    closes = closes.dropna(axis=1, how="all")
-    closes.columns.name = None
+    # Partial-batch recovery: yfinance's internal curl_cffi timeout (~10s) or
+    # Yahoo 429s frequently drop 1-2 tickers from a 26-ticker batch. Retry ONLY
+    # tickers whose recorded error is transient (never wasting retries on
+    # legitimate pre-launch ETF gaps), then merge before the cache-completeness
+    # gate so healthy batches still land in GCS.
+    pending = [
+        t
+        for t in sorted_tickers
+        if t not in closes.columns and _is_transient_yf_error_text(shared_errors.get(t))
+    ]
+    for delay_base in _YF_RETRY_DELAYS:
+        if not pending:
+            break
+        time.sleep(delay_base + random.uniform(0.0, 0.25))
+        try:
+            retry_raw, retry_errors = _download_once(
+                pending,
+                start=start,
+                end=end,
+                interval=interval,
+                auto_adjust=auto_adjust,
+            )
+        except Exception:  # noqa: BLE001 — preserve already-fetched columns
+            continue
+        recovered = _extract_closes(retry_raw, pending)
+        if not recovered.empty:
+            closes = (
+                recovered.copy() if closes.empty else closes.combine_first(recovered).sort_index()
+            )
+            closes = closes[[t for t in sorted_tickers if t in closes.columns]]
+        shared_errors = retry_errors
+        pending = [
+            t
+            for t in pending
+            if t not in closes.columns and _is_transient_yf_error_text(shared_errors.get(t))
+        ]
 
     if closes.empty:
         raise RuntimeError(f"yfinance returned no usable data for {sorted_tickers!r}")

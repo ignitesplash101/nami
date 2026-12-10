@@ -51,17 +51,40 @@ export function readInitialLanguage(): SupportedLanguage {
   return "en";
 }
 
+const JA_FONT_HREF =
+  "https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;600;700&display=swap";
+
+function ensureJapaneseFontLink(): void {
+  if (typeof document === "undefined") return;
+  if (document.getElementById("nami-font-ja")) return;
+  const link = document.createElement("link");
+  link.id = "nami-font-ja";
+  link.rel = "stylesheet";
+  link.href = JA_FONT_HREF;
+  document.head.appendChild(link);
+}
+
 let cachedJaBundle: JaBundle | null = null;
+let jaBundlePromise: Promise<JaBundle> | null = null;
 
 async function loadJaBundle(): Promise<JaBundle> {
   if (cachedJaBundle) return cachedJaBundle;
-  const mod = await import("./ja");
-  cachedJaBundle = mod.JA_BUNDLE;
-  return cachedJaBundle;
+  if (!jaBundlePromise) {
+    jaBundlePromise = import("./ja")
+      .then((mod) => {
+        cachedJaBundle = mod.JA_BUNDLE;
+        return cachedJaBundle;
+      })
+      .catch((err) => {
+        jaBundlePromise = null;
+        throw err;
+      });
+  }
+  return jaBundlePromise;
 }
 
-/** Provides EN / 日本語 UI state. The Japanese dictionary is dynamically imported
- * only when JA is active, keeping the initial JavaScript bundle under budget. */
+/** Provides EN / 日本語 UI state. The Japanese dictionary and Noto Sans JP webfont
+ * load lazily only when JA is active, keeping English initial load minimal. */
 export function LanguageProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<SupportedLanguage>(readInitialLanguage);
   const [ja, setJa] = useState<JaBundle | null>(cachedJaBundle);
@@ -70,14 +93,19 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     if (typeof document !== "undefined") {
       document.documentElement.lang = lang;
     }
-    if (lang === "ja" && !ja) {
-      let active = true;
-      void loadJaBundle().then((bundle) => {
-        if (active) setJa(bundle);
-      });
-      return () => {
-        active = false;
-      };
+    if (lang === "ja") {
+      ensureJapaneseFontLink();
+      if (!ja) {
+        let active = true;
+        void loadJaBundle()
+          .then((bundle) => {
+            if (active) setJa(bundle);
+          })
+          .catch(() => {});
+        return () => {
+          active = false;
+        };
+      }
     }
     return undefined;
   }, [lang, ja]);
@@ -88,9 +116,6 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
       localStorage.setItem(STORAGE_KEY, next);
     } catch {
       // Private-mode storage failure: language still flips for this session.
-    }
-    if (next === "ja" && !cachedJaBundle) {
-      void loadJaBundle().then((bundle) => setJa(bundle));
     }
   }, []);
 

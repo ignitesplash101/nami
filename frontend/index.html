@@ -8,7 +8,7 @@
       name="description"
       content="LLM-grounded hypothetical stress explorer for equity portfolios — analog-grounded narratives, factor shocks, honest uncertainty. Educational/research only."
     />
-    <meta name="theme-color" content="#0b0e13" />
+    <meta name="theme-color" content="#080b10" />
     <script>
       // Theme & language boot — runs before first paint so neither theme flashes.
       // Explicit choice (localStorage) wins; otherwise follow the OS setting.
@@ -26,7 +26,7 @@
           }
           document.documentElement.dataset.theme = t;
           var m = document.querySelector('meta[name="theme-color"]');
-          if (m) m.setAttribute("content", t === "light" ? "#f6f5f2" : "#0b0e13");
+          if (m) m.setAttribute("content", t === "light" ? "#f5f3ee" : "#080b10");
           var langParam = new URLSearchParams(window.location.search).get("lang");
           var lang = langParam === "ja" || langParam === "en" ? langParam : localStorage.getItem("nami-lang");
           if (lang === "ja" || lang === "en") {
@@ -53,7 +53,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       rel="stylesheet"
-      href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Noto+Sans+JP:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
     />
   </head>
   <body>

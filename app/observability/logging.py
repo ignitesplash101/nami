@@ -59,3 +59,6 @@ def configure_logging(level: str = "INFO") -> None:
     handler.setFormatter(JsonFormatter())
     # Replace existing handlers so we don't double-log under uvicorn.
     root.handlers = [handler]
+    # yfinance logs expected pre-launch ETF gaps (e.g. XLC in 2008) at ERROR;
+    # app.data.market / app.factors.analogs surface real failures directly.
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
