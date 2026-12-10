@@ -39,7 +39,7 @@ export function WhatIfStrip({
   holdings?: Record<string, number>;
   byTickerTotal?: Record<string, number>;
 }) {
-  const { t } = useLanguage();
+  const { lang, t } = useLanguage();
   const [open, setOpen] = useState(false);
   const [scale, setScale] = useState(1);
   const [cashPct, setCashPct] = useState(0);
@@ -66,7 +66,12 @@ export function WhatIfStrip({
 
   const sleeveOptions = useMemo<SleeveOption[]>(() => {
     const base: SleeveOption[] = [
-      { key: "CASH", label: "CASH", shock: 0, note: "0.00% shock" }
+      {
+        key: "CASH",
+        label: "CASH",
+        shock: 0,
+        note: lang === "ja" ? "ショック 0.00%" : "0.00% shock"
+      }
     ];
     if (!factorShocks && !worstHolding) return base;
     const candidates: Array<{ key: HedgeSleeveKey; label: string }> = [
@@ -84,20 +89,27 @@ export function WhatIfStrip({
         shock,
         note:
           c.key in shockByFactor
-            ? `${signedPercent(shock)} scenario shock`
-            : "0% (unshocked in scenario)"
+            ? lang === "ja"
+              ? `シナリオ想定 ${signedPercent(shock)}`
+              : `${signedPercent(shock)} scenario shock`
+            : lang === "ja"
+              ? "0%（シナリオ未指定）"
+              : "0% (unshocked in scenario)"
       });
     }
     if (worstHolding) {
       base.push({
         key: "TRIM_WORST",
-        label: `Trim ${worstHolding.ticker}`,
+        label: lang === "ja" ? `${worstHolding.ticker} を圧縮` : `Trim ${worstHolding.ticker}`,
         shock: 0,
-        note: `Moves up to ${formatPercent(worstHolding.weight, 1)} of ${worstHolding.ticker} to CASH`
+        note:
+          lang === "ja"
+            ? `${worstHolding.ticker} の最大 ${formatPercent(worstHolding.weight, 1)} をキャッシュへ振替`
+            : `Moves up to ${formatPercent(worstHolding.weight, 1)} of ${worstHolding.ticker} to CASH`
       });
     }
     return base;
-  }, [factorShocks, shockByFactor, worstHolding]);
+  }, [factorShocks, shockByFactor, worstHolding, lang]);
 
   const activeSleeve =
     sleeveOptions.find((opt) => opt.key === sleeve) ?? sleeveOptions[0];

@@ -3,6 +3,7 @@ import type {
   AuditEntry,
   BookProfile,
   CreateShareSnapshotResponse,
+  DisplayFxRatesResponse,
   EventsReplay,
   FactorMetadata,
   MetricsResponse,
@@ -312,6 +313,10 @@ export function getSampleScenarios(): Promise<SampleScenario[]> {
 
 export function getFactors(): Promise<FactorMetadata[]> {
   return requestJson<FactorMetadata[]>("/api/factors");
+}
+
+export function getDisplayFxRates(): Promise<DisplayFxRatesResponse> {
+  return requestJson<DisplayFxRatesResponse>("/api/fx/rates", undefined, { retries: 1 });
 }
 
 export async function getTickerMetadata(tickers?: string[]): Promise<TickerMetadata> {

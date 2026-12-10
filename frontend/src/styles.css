@@ -4240,6 +4240,19 @@ th.sortable.num button {
   border-color: var(--accent-2-line);
   background: var(--accent-soft);
 }
+.fx-rate-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-2-line);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
 .whatif-sleeve-row {
   display: flex;
   flex-wrap: wrap;

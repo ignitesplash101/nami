@@ -342,6 +342,14 @@ export async function installApiMocks(page: Page, options: MockOptions = {}) {
       }));
     }
     if (key === "GET /api/portfolios") return void (await json(route, []));
+    if (key === "GET /api/fx/rates") {
+      return void (await json(route, {
+        base: "USD",
+        rates: { JPY: 154.25 },
+        as_of: { JPY: "2026-07-13" },
+        source: "yfinance (USDJPY=X)"
+      }));
+    }
     if (key === "GET /api/usage") {
       return void (await json(route, {
         day: "2026-07-14",

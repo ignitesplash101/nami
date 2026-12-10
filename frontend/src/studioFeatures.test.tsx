@@ -5,11 +5,13 @@ import { MethodologyDrawer } from "./MethodologyDrawer";
 import { CompareArea } from "./panels/CompareArea";
 import type { SessionRunEntry } from "./panels/CompareArea";
 import { buildExecutiveBrief } from "./results/copyBrief";
+import { RiskDiagnostics } from "./results/AttributionControl";
 import { CoherencePanel } from "./results/CoherencePanel";
+import { ResultsPanel } from "./results/ResultsPanel";
 import { tearsheetFilename } from "./results/tearsheet";
 import { WhatIfStrip } from "./results/WhatIfStrip";
 import { parseQuickHoldings } from "./panels/StressPackBody";
-import type { ScenarioResult, ScenarioRunResponse } from "./types";
+import type { RiskDiagnostic, ScenarioResult, ScenarioRunResponse } from "./types";
 
 const origIntersectionObserver = globalThis.IntersectionObserver;
 const origMatchMedia = window.matchMedia;
@@ -318,5 +320,101 @@ describe("LanguageProvider & Japanese MethodologyDrawer", () => {
     );
     expect(screen.getByText(/明示ショック条件付きShapleyの説明/)).toBeInTheDocument();
     expect(screen.getByText("26ファクターをridge-std-v2で回帰。")).toBeInTheDocument();
+  });
+
+  it("localizes all RiskDiagnostics messages, factor names, and evidence keys in Japanese", async () => {
+    localStorage.setItem("nami-lang", "ja");
+    const diagnostics: RiskDiagnostic[] = [
+      {
+        kind: "envelope_direction_conflict",
+        severity: "warning",
+        message: "US health care (XLV) shock direction differs from the selected analog envelope mean.",
+        factors: ["XLV"],
+        evidence: { analog_count: 3, envelope_mean: -0.08, shock: 0.01 }
+      },
+      {
+        kind: "band_coverage",
+        severity: "warning",
+        message: "12 of 25 material factor shocks lie outside any enforced evidence band.",
+        factors: ["ACWI", "GLD"],
+        evidence: { material: 25, unbanded: 12 }
+      },
+      {
+        kind: "correlation_conflict",
+        severity: "warning",
+        message: "SIZE and USMV: highly positively correlated factors have opposite-signed explicit shocks.",
+        factors: ["SIZE", "USMV"],
+        evidence: { correlation: 0.8553 }
+      },
+      {
+        kind: "correlation_conflict",
+        severity: "warning",
+        message: "USMV and VIX: historically negatively correlated factors have same-signed explicit shocks.",
+        factors: ["USMV", "VIX"],
+        evidence: { correlation: -0.6675 }
+      },
+      {
+        kind: "periphery_dominance",
+        severity: "info",
+        message: "The name-specific (periphery) shock drives GOOGL's modeled P&L.",
+        factors: [],
+        evidence: { factor_contribution: -0.0075, periphery_contribution: -0.0088, ticker: "GOOGL" }
+      }
+    ];
+    try {
+      render(
+        <LanguageProvider>
+          <RiskDiagnostics diagnostics={diagnostics} factorMeta={{}} />
+        </LanguageProvider>
+      );
+      await waitFor(() => {
+        expect(screen.getByText("モデル診断")).toBeInTheDocument();
+        expect(screen.getByText(/米国ヘルスケア \(XLV\) のショック方向/)).toBeInTheDocument();
+      });
+      expect(screen.getByText(/主要なファクターショック 25 件中 12 件/)).toBeInTheDocument();
+      expect(screen.getByText(/過去に正の相関が高いファクター同士/)).toBeInTheDocument();
+      expect(screen.getByText(/過去に負の相関が強いファクター同士/)).toBeInTheDocument();
+      expect(screen.getByText(/GOOGL のモデル化P&Lはファクターモデルではなく個別銘柄/)).toBeInTheDocument();
+      expect(screen.getByText(/類似件数: 3\.0000/)).toBeInTheDocument();
+      expect(screen.getByText(/相関係数: 0\.8553/)).toBeInTheDocument();
+      expect(screen.getByText(/個別銘柄寄与: -0\.0088/)).toBeInTheDocument();
+      expect(screen.queryByText(/shock direction differs/i)).toBeNull();
+    } finally {
+      localStorage.removeItem("nami-lang");
+    }
+  });
+
+  it("renders stress results in JPY using the free T-1 USD/JPY FX rate", () => {
+    const env = makeEnvelope(); // total_pnl = -0.10
+    render(
+      <ResultsPanel
+        envelope={env}
+        factorMeta={{}}
+        displayMode="jpy"
+        setDisplayMode={() => {}}
+        fxRates={{
+          base: "USD",
+          rates: { JPY: 150 },
+          as_of: { JPY: "2026-12-09" },
+          source: "yfinance (USDJPY=X)"
+        }}
+        navInput="100000"
+        setNavInput={() => {}}
+        valuationSort={{ key: "delta", dir: "asc" }}
+        setValuationSort={() => {}}
+        canDecompose={false}
+        isDecomposing={false}
+        decomposeProgress={null}
+        onDecompose={() => {}}
+        onOpenMethodology={() => {}}
+        canSave={false}
+        onSave={() => {}}
+      />
+    );
+    // $100,000 * 150 = ¥15,000,000 -> -10% = -¥1,500,000 -> ¥13,500,000 stressed
+    expect(screen.getAllByText("-¥1,500,000").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/¥13,500,000/)).toBeInTheDocument();
+    expect(screen.getByText(/T-1 USD\/JPY 150\.00 \(2026-12-09\)/)).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "¥" })).toHaveAttribute("aria-checked", "true");
   });
 });

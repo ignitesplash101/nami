@@ -556,3 +556,13 @@ class SharedSnapshotRecord(BaseModel):
     result: ScenarioResult
     analog_events_snapshot: dict[str, AnalogEventResponse]
     reproducibility: ScenarioReproducibility
+
+
+class DisplayFxRatesResponse(BaseModel):
+    """Free T-1 display FX rates (USD base) for client-side currency views (e.g. JPY)."""
+
+    model_config = ConfigDict(extra="forbid")
+    base: str = "USD"
+    rates: dict[str, float] = Field(default_factory=dict)
+    as_of: dict[str, str] = Field(default_factory=dict)
+    source: str = "yfinance (USDJPY=X)"

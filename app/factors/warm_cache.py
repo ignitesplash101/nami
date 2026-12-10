@@ -81,6 +81,11 @@ _regime_lock = threading.Lock()
 _regime_fetch_lock = threading.Lock()
 _regime_cache: dict[tuple[int, date], pd.DataFrame] = {}
 
+# Date-keyed in-process cache for free T-1 display FX rates (e.g. USD/JPY).
+_fx_display_lock = threading.Lock()
+_fx_display_fetch_lock = threading.Lock()
+_fx_display_cache: dict[date, dict[str, Any]] = {}
+
 # Date-keyed in-process cache for live benchmark betas (eliminates GCS + ridge
 # on every scenario cache hit for sample & repeat benchmarks).
 _bench_lock = threading.Lock()
@@ -433,6 +438,68 @@ def get_regime_indicators(
         return prices
 
 
+def get_display_fx_rates(
+    *,
+    as_of: date | None = None,
+    fetch_fn: Callable[..., dict[str, tuple[float, date]]] | None = None,
+) -> dict[str, Any]:
+    """Return cached free T-1 display FX rates (USD base, e.g. JPY per 1 USD).
+
+    Uses `app.data.marking.fetch_fx_to_usd({"JPY"}, as_of=target_day)` backed by
+    free yfinance `USDJPY=X` + the 24h GCS market cache. Fails closed with empty
+    `rates` on transient provider outage and never memoizes degraded results.
+    """
+    from app.data.marking import fetch_fx_to_usd as real_fetch_fx
+
+    target_day = as_of or latest_market_date()
+    effective_fn = real_fetch_fx if fetch_fn is None else fetch_fn
+    if effective_fn is not real_fetch_fx:
+        return _build_display_fx_payload(target_day, effective_fn)
+
+    with _fx_display_lock:
+        hit = _fx_display_cache.get(target_day)
+    if hit is not None:
+        return hit
+
+    with _fx_display_fetch_lock:
+        with _fx_display_lock:
+            hit = _fx_display_cache.get(target_day)
+        if hit is not None:
+            return hit
+        payload = _build_display_fx_payload(target_day, real_fetch_fx)
+        if payload["rates"]:
+            with _fx_display_lock:
+                _fx_display_cache.clear()
+                _fx_display_cache[target_day] = payload
+        return payload
+
+
+def _build_display_fx_payload(
+    target_day: date,
+    fetch_fn: Callable[..., dict[str, tuple[float, date]]],
+) -> dict[str, Any]:
+    try:
+        fx = fetch_fn({"JPY"}, as_of=target_day)
+        entry = fx.get("JPY")
+        if entry is not None and entry[0] > 0:
+            usd_per_jpy, fx_date = entry
+            jpy_per_usd = round(1.0 / float(usd_per_jpy), 4)
+            return {
+                "base": "USD",
+                "rates": {"JPY": jpy_per_usd},
+                "as_of": {"JPY": fx_date.isoformat()},
+                "source": "yfinance (USDJPY=X)",
+            }
+    except Exception as exc:  # noqa: BLE001 — fail closed with empty rates
+        logger.warning("Display FX rate fetch unavailable for %s: %s", target_day.isoformat(), exc)
+    return {
+        "base": "USD",
+        "rates": {},
+        "as_of": {},
+        "source": "yfinance (USDJPY=X)",
+    }
+
+
 def get_cached_benchmark_betas(
     benchmark_ticker: str,
     *,
@@ -522,6 +589,8 @@ def clear() -> None:
         _events_matrix_cache.clear()
     with _regime_lock:
         _regime_cache.clear()
+    with _fx_display_lock:
+        _fx_display_cache.clear()
     with _bench_lock:
         _bench_betas_cache.clear()
     with _hot_scenario_lock:

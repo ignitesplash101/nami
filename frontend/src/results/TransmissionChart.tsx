@@ -46,7 +46,7 @@ export function TransmissionChart({
   if (!model.rows.length) {
     return (
       <p className="muted tx-empty">
-        No driver moved this portfolio — the scenario applied no material shocks.
+        {t("No driver moved this portfolio — the scenario applied no material shocks.")}
       </p>
     );
   }
@@ -75,6 +75,8 @@ export function TransmissionChart({
             lang === "ja" && row.kind === "factor" && ja?.factors[row.key]
               ? `${ja.factors[row.key].short} (${row.key})`
               : row.label;
+          const localizedGroup =
+            lang === "ja" ? ja?.groups[row.groupLabel] ?? row.groupLabel : row.groupLabel;
           return (
             <li key={row.id} className={`tx-row ${row.kind}${open ? " is-open" : ""}`}>
               <button
@@ -88,7 +90,7 @@ export function TransmissionChart({
                 <span className="tx-name">
                   <span className="tx-label">{localizedLabel}</span>
                   <span className="tx-group">
-                    {row.groupLabel}
+                    {localizedGroup}
                     {severity ? <span className="tx-severity">{severity}</span> : null}
                   </span>
                 </span>
@@ -109,14 +111,18 @@ export function TransmissionChart({
                       className="tx-strip-stem"
                       style={{ left: `${stemLeft}%`, width: `${stemWidth}%` }}
                     />
-                    {row.analogs.map((analog) => (
-                      <span
-                        key={analog.eventId}
-                        className="tx-strip-analog"
-                        style={{ left: `${analog.pct}%` }}
-                        title={`${analog.name}: ${signedPercent(analog.value, 1)}`}
-                      />
-                    ))}
+                    {row.analogs.map((analog) => {
+                      const evName =
+                        lang === "ja" ? ja?.events[analog.eventId] ?? analog.name : analog.name;
+                      return (
+                        <span
+                          key={analog.eventId}
+                          className="tx-strip-analog"
+                          style={{ left: `${analog.pct}%` }}
+                          title={`${evName}: ${signedPercent(analog.value, 1)}`}
+                        />
+                      );
+                    })}
                     <span className="tx-strip-shock" style={{ left: `${row.strip.shockPct}%` }} />
                   </span>
                   <span className="tx-value tx-shock-value">{signedPercent(row.shock, 1)}</span>
@@ -142,7 +148,9 @@ export function TransmissionChart({
                   <ul className="tx-analog-list" aria-label={`${row.label} in matched events`}>
                     {row.analogs.map((analog) => (
                       <li key={analog.eventId}>
-                        <span>{analog.name}</span>
+                        <span>
+                          {lang === "ja" ? ja?.events[analog.eventId] ?? analog.name : analog.name}
+                        </span>
                         <strong>{signedPercent(analog.value, 1)}</strong>
                       </li>
                     ))}

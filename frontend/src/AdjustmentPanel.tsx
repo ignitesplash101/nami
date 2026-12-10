@@ -6,6 +6,7 @@ import { formatPercent } from "./charts";
 import { ErrorNotice } from "./ErrorNotice";
 import { factorDisplayName } from "./factors";
 import { formatDateTime } from "./format";
+import { useLanguage } from "./i18n";
 import { previewAdjustedPnl } from "./results/adjustPreview";
 import { useToasts } from "./toast";
 import type {
@@ -53,7 +54,12 @@ export function AdjustmentPanel({
 }: AdjustmentPanelProps) {
   const result = envelope.result;
   const cacheKey = envelope.cache_key;
+  const { lang, ja, t } = useLanguage();
   const { push } = useToasts();
+  const factorLabel = (key: string) =>
+    lang === "ja" && ja?.factors[key]
+      ? `${ja.factors[key].full} (${key})`
+      : factorDisplayName(factorMeta, key);
 
   const [rows, setRows] = useState<SliderRow[]>(() => rowsFromResult(result));
   const [adjustmentText, setAdjustmentText] = useState("");
@@ -139,7 +145,7 @@ export function AdjustmentPanel({
         benchmark: result.benchmark_ticker
       });
       onResult(response);
-      push({ variant: "success", message: "Adjustment applied." });
+      push({ variant: "success", message: t("Adjustment applied.") });
     } catch (exc) {
       const err = toApiError(exc);
       if (err.kind === "forbidden") onForbidden?.();
@@ -161,7 +167,7 @@ export function AdjustmentPanel({
         benchmark: result.benchmark_ticker
       });
       onResult(response);
-      push({ variant: "success", message: "Adjustment applied." });
+      push({ variant: "success", message: t("Adjustment applied.") });
       setAdjustmentText("");
     } catch (exc) {
       const err = toApiError(exc);
@@ -185,22 +191,30 @@ export function AdjustmentPanel({
     <section className="result-card adjustment-card">
       <div className="card-heading">
         <div>
-          <p className="eyebrow">Iterate</p>
-          <h3>Adjust factor shocks</h3>
+          <p className="eyebrow">{lang === "ja" ? "反復調整" : "Iterate"}</p>
+          <h3>{t("Adjust factor shocks")}</h3>
           <p className="muted card-subtitle">
-            Edits reuse the original narrative and analogs — they run in seconds.
+            {lang === "ja"
+              ? "元のナラティブと類似イベントを再利用するため数秒で再計算できます。"
+              : "Edits reuse the original narrative and analogs — they run in seconds."}
           </p>
         </div>
         <Sliders size={18} />
       </div>
 
       <div className="adjust-prompt">
-        <label htmlFor="adjustment-text">Describe an adjustment</label>
+        <label htmlFor="adjustment-text">
+          {lang === "ja" ? "調整内容を自然言語で指定" : "Describe an adjustment"}
+        </label>
         <textarea
           id="adjustment-text"
           value={adjustmentText}
           onChange={(event) => setAdjustmentText(event.target.value)}
-          placeholder='e.g. "make rates shock larger", "remove the credit component"'
+          placeholder={
+            lang === "ja"
+              ? "例：「金利ショックを強める」「クレジット要因を除外する」"
+              : 'e.g. "make rates shock larger", "remove the credit component"'
+          }
           disabled={isAdjusting}
         />
         <button
@@ -208,7 +222,7 @@ export function AdjustmentPanel({
           onClick={applyPrompt}
           disabled={isAdjusting || !adjustmentText.trim()}
         >
-          Apply adjustment
+          {lang === "ja" ? "調整を適用" : "Apply adjustment"}
         </button>
       </div>
 
@@ -216,13 +230,19 @@ export function AdjustmentPanel({
         <div className="adjust-preview" role="status">
           {preview.total != null ? (
             <span>
-              After your edits:{" "}
+              {lang === "ja" ? "編集後の試算: " : "After your edits: "}
               <strong className={previewTone}>{formatPercent(preview.total)}</strong>{" "}
-              <span className="muted">preview — Recalculate for exact attribution</span>
+              <span className="muted">
+                {lang === "ja"
+                  ? "プレビュー — 正確な寄与度には「P&Lを再計算」を実行"
+                  : "preview — Recalculate for exact attribution"}
+              </span>
             </span>
           ) : (
             <span className="muted">
-              Preview unavailable for factors re-tuned from 0 — Recalculate for the exact result.
+              {lang === "ja"
+                ? "0から再調整されたファクターはプレビュー不可 — 正確な結果には再計算を実行してください。"
+                : "Preview unavailable for factors re-tuned from 0 — Recalculate for the exact result."}
             </span>
           )}
         </div>
@@ -230,38 +250,45 @@ export function AdjustmentPanel({
 
       <div className="button-row adjust-actions">
         <button className="primary-button" onClick={applyManual} disabled={isAdjusting}>
-          {isAdjusting ? "Recalculating..." : "Recalculate P&L"}
+          {isAdjusting
+            ? lang === "ja"
+              ? "再計算中…"
+              : "Recalculating..."
+            : lang === "ja"
+              ? "P&Lを再計算"
+              : "Recalculate P&L"}
         </button>
         <button className="ghost-button" onClick={resetAll} disabled={isAdjusting}>
-          Reset to canonical
+          {lang === "ja" ? "正規値に戻す" : "Reset to canonical"}
         </button>
         {changedFromCanonical > 0 ? (
           <span className="muted adjust-changed-count">
-            {changedFromCanonical} of {rows.length} changed
+            {lang === "ja"
+              ? `${rows.length} 件中 ${changedFromCanonical} 件を変更`
+              : `${changedFromCanonical} of ${rows.length} changed`}
           </span>
         ) : null}
       </div>
 
       {partition.tunable.length > 0 ? (
         <>
-          <h4 className="adjust-section-title">Fine-tune banded shocks</h4>
+          <h4 className="adjust-section-title">
+            {lang === "ja" ? "根拠バンド内のショックを微調整" : "Fine-tune banded shocks"}
+          </h4>
           <div className="adjust-tunable">
             {partition.tunable.map(({ row, index, p10, p90 }) => {
               const canonical = canonicalShocks.get(row.factor) ?? row.value;
               const changed = Math.abs(row.value - canonical) > 1e-9;
               const isRemoved = row.value === 0 && canonical !== 0;
-              // A single continuous slider can't represent the disjoint valid
-              // domain [p10, p90] ∪ {0} when the envelope is entirely one
-              // sign. Restrict the slider to [p10, p90]; Remove is the only
-              // path to 0, and the slider disables while the value sits
-              // outside the band.
               const sliderOutOfRange = row.value < p10 || row.value > p90;
               return (
                 <div key={row.factor} className={`adjust-row${changed ? " changed" : ""}`}>
                   <div className="adjust-row-head">
-                    <strong>{factorDisplayName(factorMeta, row.factor)}</strong>
+                    <strong>{factorLabel(row.factor)}</strong>
                     <span className="muted">
-                      envelope {formatPercent(p10, 2)} to {formatPercent(p90, 2)}
+                      {lang === "ja"
+                        ? `許容幅 ${formatPercent(p10, 2)} 〜 ${formatPercent(p90, 2)}`
+                        : `envelope ${formatPercent(p10, 2)} to ${formatPercent(p90, 2)}`}
                     </span>
                   </div>
                   <div className="adjust-row-controls">
@@ -330,16 +357,17 @@ export function AdjustmentPanel({
 
       {partition.keepOrRemove.length > 0 ? (
         <div className="keep-remove">
-          <h4 className="adjust-section-title">Keep or remove</h4>
+          <h4 className="adjust-section-title">{t("Keep or remove")}</h4>
           <p className="muted">
-            These shocks have too few analog observations to re-tune (server rule): keep them as
-            proposed, or remove them.
+            {lang === "ja"
+              ? "類似イベント観測数が少ないため幅の微調整はできません（維持または除外のみ）。"
+              : "These shocks have too few analog observations to re-tune (server rule): keep them as proposed, or remove them."}
           </p>
           <div className="keep-remove-chips">
             {partition.keepOrRemove.map(({ row, index }) => {
               const canonical = canonicalShocks.get(row.factor) ?? row.value;
               const isRemoved = row.value === 0 && canonical !== 0;
-              const label = factorDisplayName(factorMeta, row.factor);
+              const label = factorLabel(row.factor);
               const inert = canonical === 0;
               return (
                 <button

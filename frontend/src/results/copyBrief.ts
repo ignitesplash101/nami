@@ -5,6 +5,7 @@ import {
   formatSignedCurrency,
   selectMainAttribution
 } from "../charts";
+import type { JaBundle } from "../i18n";
 import type { FactorMetadataMap, ScenarioRunResponse, SupportedLanguage } from "../types";
 
 function signedPct(value: number): string {
@@ -19,15 +20,21 @@ export function buildExecutiveBrief({
   envelope,
   factorMeta,
   nav,
-  lang = "en"
+  currency: currencyOverride,
+  fxNote,
+  lang = "en",
+  ja = null
 }: {
   envelope: ScenarioRunResponse;
   factorMeta: FactorMetadataMap;
   nav: number | null;
+  currency?: string;
+  fxNote?: string | null;
   lang?: SupportedLanguage;
+  ja?: JaBundle | null;
 }): string {
   const { result, reproducibility } = envelope;
-  const currency = result.reporting_currency ?? "USD";
+  const currency = currencyOverride ?? result.reporting_currency ?? "USD";
   const main = selectMainAttribution(result);
   const factors = factorReasoningRows(result, main.method, factorMeta)
     .filter((row) => !row.isCorrelationCredit)
@@ -55,7 +62,9 @@ export function buildExecutiveBrief({
     lines.push(`- **実効基準日**: ${result.market_date}`);
     lines.push(
       `- **モデル化ポートフォリオP&L**: **${signedPct(totalPnl)}**${
-        dollarPnl && stressedNav ? `（${dollarPnl} / ストレス後NAV ${stressedNav}）` : ""
+        dollarPnl && stressedNav
+          ? `（${dollarPnl} / ストレス後NAV ${stressedNav}${fxNote ? ` · ${fxNote}` : ""}）`
+          : ""
       }`
     );
     if (result.active_return != null && result.benchmark_ticker) {
@@ -78,7 +87,10 @@ export function buildExecutiveBrief({
     lines.push("| ファクター | ショック幅 | P&L寄与 |");
     lines.push("|---|---:|---:|");
     for (const row of factors) {
-      lines.push(`| ${row.factorLabel} | ${signedPct(row.shockApplied)} | ${signedPct(row.contribution)} |`);
+      const fLabel = ja?.factors[row.factor]
+        ? `${ja.factors[row.factor].full} (${row.factor})`
+        : row.factorLabel;
+      lines.push(`| ${fLabel} | ${signedPct(row.shockApplied)} | ${signedPct(row.contribution)} |`);
     }
     lines.push("");
     lines.push("## 影響の大きい保有銘柄（上位5銘柄）");
@@ -111,7 +123,9 @@ export function buildExecutiveBrief({
     lines.push(`- **Effective as-of date**: ${result.market_date}`);
     lines.push(
       `- **Modeled Portfolio P&L**: **${signedPct(totalPnl)}**${
-        dollarPnl && stressedNav ? ` (${dollarPnl} → ${stressedNav} stressed NAV)` : ""
+        dollarPnl && stressedNav
+          ? ` (${dollarPnl} → ${stressedNav} stressed NAV${fxNote ? ` · ${fxNote}` : ""})`
+          : ""
       }`
     );
     if (result.active_return != null && result.benchmark_ticker) {
@@ -134,7 +148,10 @@ export function buildExecutiveBrief({
     lines.push("| Factor | Shock | P&L Contrib |");
     lines.push("|---|---:|---:|");
     for (const row of factors) {
-      lines.push(`| ${row.factorLabel} | ${signedPct(row.shockApplied)} | ${signedPct(row.contribution)} |`);
+      const fLabel = ja?.factors[row.factor]
+        ? `${ja.factors[row.factor].full} (${row.factor})`
+        : row.factorLabel;
+      lines.push(`| ${fLabel} | ${signedPct(row.shockApplied)} | ${signedPct(row.contribution)} |`);
     }
     lines.push("");
     lines.push("## Largest Holding Impacts");

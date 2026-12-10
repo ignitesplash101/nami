@@ -1,4 +1,5 @@
 import type { ApiError, ApiErrorKind } from "./api";
+import type { SupportedLanguage } from "./types";
 
 // Presentation layer for ApiError: maps each error kind to user-facing copy and
 // an optional call-to-action. Kept separate from the transport layer so it is
@@ -13,9 +14,6 @@ export interface ErrorPresentation {
 }
 
 const PRESENTATIONS: Record<ApiErrorKind, (detail: string) => ErrorPresentation> = {
-  // Raw detail passthrough: the server distinguishes "slow down and retry
-  // shortly" (per-IP limiter) from "try again later" (unlock lockout) — both
-  // are already good copy, so don't flatten them into one message.
   rate_limited: (detail) => ({ message: detail, cta: "retry", ctaLabel: "Retry" }),
   budget_exhausted: () => ({
     message: "Daily LLM budget is exhausted. Runs resume tomorrow (00:00 UTC).",
@@ -58,8 +56,6 @@ const PRESENTATIONS: Record<ApiErrorKind, (detail: string) => ErrorPresentation>
     cta: "unlock",
     ctaLabel: "Unlock"
   }),
-  // Mid-stream and bootstrap drops carry purpose-written detail; raw transport
-  // messages ("Failed to fetch") fall back to the generic line.
   network: (detail) => ({
     message:
       detail.startsWith("Connection dropped") ||
@@ -71,9 +67,6 @@ const PRESENTATIONS: Record<ApiErrorKind, (detail: string) => ErrorPresentation>
   }),
   timeout: (detail) => ({ message: detail, cta: "retry", ctaLabel: "Retry" }),
   cancelled: () => ({ message: "Run cancelled.", cta: null, ctaLabel: null }),
-  // Un-coded 503s carry actionable server detail (e.g. the Firestore
-  // missing-index instructions or "yfinance returned no data for ...") — pass
-  // it through; only a bare status line falls back to generic copy.
   unavailable: (detail) => ({
     message: /^\d{3}\s/.test(detail)
       ? "Service temporarily unavailable — retry shortly."
@@ -84,6 +77,81 @@ const PRESENTATIONS: Record<ApiErrorKind, (detail: string) => ErrorPresentation>
   unknown: (detail) => ({ message: detail, cta: "retry", ctaLabel: "Retry" })
 };
 
-export function presentApiError(error: ApiError): ErrorPresentation {
-  return PRESENTATIONS[error.kind](error.detail);
+const PRESENTATIONS_JA: Record<ApiErrorKind, (detail: string) => ErrorPresentation> = {
+  rate_limited: () => ({
+    message: "リクエストが集中しています。少し時間をおいて再試行してください。",
+    cta: "retry",
+    ctaLabel: "再試行"
+  }),
+  budget_exhausted: () => ({
+    message: "1日のLLM予算上限に達しました。翌日（00:00 UTC）に再開します。",
+    cta: "wait_tomorrow",
+    ctaLabel: null
+  }),
+  run_cap: () => ({
+    message: "1日のシナリオ実行上限に達しました。翌日（00:00 UTC）に再開します。",
+    cta: "wait_tomorrow",
+    ctaLabel: null
+  }),
+  expired: () => ({
+    message:
+      "このシナリオのサーバーキャッシュ有効期限が切れました。シナリオを再実行してから再度調整してください。",
+    cta: "rerun",
+    ctaLabel: "シナリオを再実行"
+  }),
+  too_large: () => ({
+    message:
+      "保存データが大きすぎます。メモやタグを減らすか、テーマ感応度を実行する前に保存してください。",
+    cta: "reduce_size",
+    ctaLabel: null
+  }),
+  validation: (detail) => ({ message: detail, cta: null, ctaLabel: null }),
+  rerun_required: (detail) => ({
+    message: `${detail} — この編集はシナリオ本体を変更するため、新規の再実行が必要です。`,
+    cta: "rerun",
+    ctaLabel: "再実行フォームに入力"
+  }),
+  marking_unavailable: () => ({
+    message:
+      "最新の終値または為替レートを取得できないため安全側で中断しました。しばらく待ってから再試行するか、「ウェイト」モードに切り替えてください。",
+    cta: "retry",
+    ctaLabel: "再試行"
+  }),
+  auth: (detail) => ({ message: detail, cta: null, ctaLabel: null }),
+  forbidden: () => ({
+    message: "この操作には管理者モードが必要です（セッション期限切れの可能性があります）。",
+    cta: "unlock",
+    ctaLabel: "解除"
+  }),
+  network: (detail) => ({
+    message: detail.startsWith("Connection dropped")
+      ? "実行中に接続が途切れました。サーバー側で計算が完了してキャッシュに保存されている場合、再試行は即座に完了します。"
+      : detail.startsWith("Connection was interrupted while loading")
+        ? "読み込み中に接続が中断されました。回線復帰またはタブ復帰時に自動再接続します。"
+        : "ネットワークエラーが発生しました。接続をご確認のうえ再試行してください。",
+    cta: "retry",
+    ctaLabel: "再試行"
+  }),
+  timeout: () => ({
+    message:
+      "応答がタイムアウトしました。サーバー側で処理が継続している可能性があるため、少し待って再試行してください。",
+    cta: "retry",
+    ctaLabel: "再試行"
+  }),
+  cancelled: () => ({ message: "実行をキャンセルしました。", cta: null, ctaLabel: null }),
+  unavailable: (detail) => ({
+    message: /^\d{3}\s/.test(detail)
+      ? "サービスが一時的に利用できません。しばらくしてから再試行してください。"
+      : detail,
+    cta: "retry",
+    ctaLabel: "再試行"
+  }),
+  unknown: (detail) => ({ message: detail, cta: "retry", ctaLabel: "再試行" })
+};
+
+export function presentApiError(
+  error: ApiError,
+  lang: SupportedLanguage = "en"
+): ErrorPresentation {
+  return (lang === "ja" ? PRESENTATIONS_JA : PRESENTATIONS)[error.kind](error.detail);
 }

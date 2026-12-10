@@ -37,7 +37,13 @@ import { ScenarioReadout } from "./ScenarioReadout";
 import { TransmissionChart } from "./TransmissionChart";
 import { WaterfallChart } from "./WaterfallChart";
 import { WhatIfStrip } from "./WhatIfStrip";
-import type { FactorMetadataMap, ScenarioResult, ScenarioRunResponse } from "../types";
+import type {
+  DisplayFxRatesResponse,
+  DisplayUnits,
+  FactorMetadataMap,
+  ScenarioResult,
+  ScenarioRunResponse
+} from "../types";
 
 // Admin-only / secondary drill tabs stay out of the initial JS bundle and never
 // mount (or trigger lazy WaterfallSvg downloads) until the user opens that tab.
@@ -79,6 +85,7 @@ export const ResultsPanel = memo(function ResultsPanel({
   factorMeta,
   displayMode,
   setDisplayMode,
+  fxRates = null,
   navInput,
   setNavInput,
   valuationSort,
@@ -107,8 +114,9 @@ export const ResultsPanel = memo(function ResultsPanel({
 }: {
   envelope: ScenarioRunResponse | null;
   factorMeta: FactorMetadataMap;
-  displayMode: "pct" | "usd";
-  setDisplayMode: (mode: "pct" | "usd") => void;
+  displayMode: DisplayUnits;
+  setDisplayMode: (mode: DisplayUnits) => void;
+  fxRates?: DisplayFxRatesResponse | null;
   navInput: string;
   setNavInput: (value: string) => void;
   valuationSort: ValuationSort;
@@ -211,13 +219,25 @@ export const ResultsPanel = memo(function ResultsPanel({
   // edits cannot invalidate chart data until dollar display is active. Note
   // `mainAttribution`, `factorRows` and `readoutMethod` do not depend on nav.
   const pending = envelope?.result ?? null;
-  const currency = pending?.reporting_currency ?? "USD";
+  const usdjpyRate =
+    fxRates?.rates?.JPY != null && Number.isFinite(fxRates.rates.JPY) && fxRates.rates.JPY > 0
+      ? fxRates.rates.JPY
+      : null;
+  const usdjpyDate = fxRates?.as_of?.JPY ?? null;
+  const isJpy = displayMode === "jpy" && usdjpyRate != null;
+  const fxScale = isJpy ? usdjpyRate : 1;
+  const currency = isJpy ? "JPY" : pending?.reporting_currency ?? "USD";
   // Shares (MTM) results carry an authoritative marked NAV (read-only); otherwise
   // NAV is a client-side notional knob — instant what-if, no re-run.
   const isMarked = Boolean(pending?.position_quantities);
-  const nav = isMarked ? pending?.portfolio_nav ?? null : parseNav(navInput);
-  const showDollars = nav != null && displayMode === "usd";
+  const navUsd = isMarked ? pending?.portfolio_nav ?? null : parseNav(navInput);
+  const nav = navUsd != null ? navUsd * fxScale : null;
+  const showDollars = nav != null && (displayMode === "usd" || isJpy);
   const chartNav = showDollars ? nav : null;
+  const fxNote =
+    isJpy && usdjpyRate != null
+      ? `T-1 USD/JPY ${usdjpyRate.toFixed(2)}${usdjpyDate ? ` (${usdjpyDate})` : ""}`
+      : null;
   const maxWaterfallSteps = isPhone ? 9 : 14;
   const mainAttributionMemo = useMemo(
     () => (pending ? selectMainAttribution(pending) : null),
@@ -226,24 +246,63 @@ export const ResultsPanel = memo(function ResultsPanel({
   const attributionMethod = mainAttributionMemo?.method ?? null;
   const waterfallMemo = useMemo(() => {
     if (!pending || !attributionMethod) return null;
-    return chartNav != null
-      ? buildWaterfallDataDollars(
-          pending,
-          attributionMethod,
-          chartNav,
-          currency,
-          factorMeta,
-          zoom,
-          maxWaterfallSteps
-        )
-      : buildWaterfallData(
-          pending,
-          attributionMethod,
-          factorMeta,
-          zoom,
-          maxWaterfallSteps
-        );
-  }, [pending, attributionMethod, chartNav, currency, factorMeta, zoom, maxWaterfallSteps]);
+    const base =
+      chartNav != null
+        ? buildWaterfallDataDollars(
+            pending,
+            attributionMethod,
+            chartNav,
+            currency,
+            factorMeta,
+            zoom,
+            maxWaterfallSteps
+          )
+        : buildWaterfallData(
+            pending,
+            attributionMethod,
+            factorMeta,
+            zoom,
+            maxWaterfallSteps
+          );
+    if (lang !== "ja") return base;
+    return {
+      ...base,
+      bars: base.bars.map((bar) => {
+        if (bar.id === "total") {
+          return { ...bar, shortLabel: "合計", fullLabel: "ポートフォリオ合計 P&L" };
+        }
+        if (bar.id === "residual") {
+          return { ...bar, shortLabel: "未照合", fullLabel: "未照合差額" };
+        }
+        if (bar.id === "factor:other") {
+          return { ...bar, shortLabel: "その他ファクター", fullLabel: "その他ファクター合計" };
+        }
+        if (bar.id === "periphery") {
+          return { ...bar, shortLabel: "個別ショック", fullLabel: "個別銘柄ショック合計" };
+        }
+        if (bar.id === "periphery:other") {
+          return { ...bar, shortLabel: "その他個別", fullLabel: "その他個別銘柄ショック" };
+        }
+        if (bar.id.startsWith("periphery:")) {
+          const ticker = bar.id.slice("periphery:".length);
+          return { ...bar, shortLabel: `${ticker} 個別`, fullLabel: `${ticker} 個別ショック` };
+        }
+        if (bar.id.startsWith("group:")) {
+          const group = bar.id.slice("group:".length);
+          const gLabel = ja?.groups[group] ?? bar.shortLabel;
+          return { ...bar, shortLabel: gLabel, fullLabel: `${gLabel}ファクター群` };
+        }
+        if (bar.id.startsWith("factor:")) {
+          const fKey = bar.id.slice("factor:".length);
+          const jaF = ja?.factors[fKey];
+          if (jaF) {
+            return { ...bar, shortLabel: jaF.short, fullLabel: `${jaF.full} (${fKey})` };
+          }
+        }
+        return bar;
+      })
+    };
+  }, [pending, attributionMethod, chartNav, currency, factorMeta, zoom, maxWaterfallSteps, lang, ja]);
   const transmissionMemo = useMemo(
     () =>
       pending && attributionMethod
@@ -272,8 +331,8 @@ export const ResultsPanel = memo(function ResultsPanel({
     [pending]
   );
   const valuations = useMemo(
-    () => (pending && nav != null ? buildPositionValuations(pending, nav) : []),
-    [pending, nav]
+    () => (pending && nav != null ? buildPositionValuations(pending, nav, fxScale) : []),
+    [pending, nav, fxScale]
   );
   const sortedValuations = useMemo(
     () =>
@@ -297,14 +356,23 @@ export const ResultsPanel = memo(function ResultsPanel({
         : 0,
     [pending]
   );
-  const factorTableSummary = useMemo(
-    () => (pending ? summarizeFactorTable(pending, factorMeta) : undefined),
-    [pending, factorMeta]
-  );
-  const nameTableSummary = useMemo(
-    () => (pending ? summarizeNameTable(pending) : undefined),
-    [pending]
-  );
+  const factorTableSummary = useMemo(() => {
+    if (!pending) return undefined;
+    if (lang !== "ja") return summarizeFactorTable(pending, factorMeta);
+    const active = pending.factor_shocks.filter((s) => Math.abs(s.shock) > 1e-6);
+    if (!active.length) return "ファクターショックなし";
+    const top = [...active].sort((a, b) => Math.abs(b.shock) - Math.abs(a.shock))[0];
+    const topLabel = ja?.factors[top.factor]?.short ?? top.factor;
+    return `${active.length} ファクター · 最大 ${topLabel} (${top.factor}) ${top.shock > 0 ? "+" : ""}${formatPercent(top.shock, 1)}`;
+  }, [pending, factorMeta, lang, ja]);
+  const nameTableSummary = useMemo(() => {
+    if (!pending) return undefined;
+    if (lang !== "ja") return summarizeNameTable(pending);
+    const entries = Object.entries(pending.portfolio_pnl.by_ticker_total);
+    if (!entries.length) return undefined;
+    const worst = [...entries].sort((a, b) => a[1] - b[1])[0];
+    return `${entries.length} 銘柄 · 最大影響 ${worst[0]} ${worst[1] > 0 ? "+" : ""}${formatPercent(worst[1])}`;
+  }, [pending, lang]);
   const sortedTickerTotals = useMemo(
     () =>
       pending
@@ -408,7 +476,10 @@ export const ResultsPanel = memo(function ResultsPanel({
         envelope: committedEnvelope,
         factorMeta,
         nav,
-        lang
+        currency,
+        fxNote,
+        lang,
+        ja
       });
       await navigator.clipboard.writeText(markdown);
       setBriefCopied(true);
@@ -427,6 +498,10 @@ export const ResultsPanel = memo(function ResultsPanel({
         envelope: committedEnvelope,
         factorMeta,
         nav,
+        currency,
+        fxNote,
+        lang,
+        ja,
         theme: readTheme()
       });
     } finally {
@@ -597,7 +672,11 @@ export const ResultsPanel = memo(function ResultsPanel({
                       </td>
                       <td className="num">{formatPercent(row.shockApplied)}</td>
                       <td className="num">{formatPercent(row.contribution)}</td>
-                      <td>{row.reasoning}</td>
+                      <td>
+                        {row.reasoning === "Correlation credit; no explicit shock"
+                          ? t(row.reasoning)
+                          : row.reasoning}
+                      </td>
                     </tr>
                   );
                 })}
@@ -693,7 +772,7 @@ export const ResultsPanel = memo(function ResultsPanel({
                       {isMarked ? sortHeader(t("Mark"), "mark") : null}
                       {sortHeader(t("Value"), "value")}
                       {sortHeader(t("Stressed"), "stressed")}
-                      {sortHeader("Δ$", "delta")}
+                      {sortHeader(currency === "JPY" ? "Δ¥" : "Δ$", "delta")}
                       {sortHeader("Δ%", "deltaPct")}
                     </tr>
                   </thead>
@@ -775,9 +854,13 @@ export const ResultsPanel = memo(function ResultsPanel({
                   <tbody>
                     {result.analogs_selected.map((analog) => {
                       const event = analog_events[analog.event_id];
+                      const eventTitle =
+                        lang === "ja"
+                          ? ja?.events[analog.event_id] ?? event?.name ?? analog.event_id
+                          : event?.name ?? analog.event_id;
                       return (
                         <tr key={analog.event_id}>
-                          <td>{event?.name ?? analog.event_id}</td>
+                          <td>{eventTitle}</td>
                           <td>{event ? `${event.start_date} -> ${event.end_date}` : "n/a"}</td>
                           <td>{analog.why_relevant}</td>
                         </tr>
@@ -828,8 +911,12 @@ export const ResultsPanel = memo(function ResultsPanel({
                 title={t("Which themes matter most")}
                 summary={
                   result.narrative_shapley
-                    ? `${result.narrative_shapley.contributions.length} themes decomposed`
-                    : "admin decomposition — pinned analogs, ~3–15 pipeline runs"
+                    ? lang === "ja"
+                      ? `${result.narrative_shapley.contributions.length} テーマに分解済み`
+                      : `${result.narrative_shapley.contributions.length} themes decomposed`
+                    : lang === "ja"
+                      ? "管理者向け分解 — 類似イベント固定・約3〜15回パイプライン実行"
+                      : "admin decomposition — pinned analogs, ~3–15 pipeline runs"
                 }
                 defaultOpen={Boolean(result.narrative_shapley) || isDecomposing}
                 fullscreenable
@@ -843,8 +930,12 @@ export const ResultsPanel = memo(function ResultsPanel({
                     >
                       {isDecomposing
                         ? decomposeProgress
-                          ? `Testing themes… ${decomposeProgress.done}/${decomposeProgress.total}`
-                          : "Testing themes…"
+                          ? lang === "ja"
+                            ? `テーマ検証中… ${decomposeProgress.done}/${decomposeProgress.total}`
+                            : `Testing themes… ${decomposeProgress.done}/${decomposeProgress.total}`
+                          : lang === "ja"
+                            ? "テーマ検証中…"
+                            : "Testing themes…"
                         : t("Run theme sensitivity")}
                     </button>
                     {isDecomposing && onCancelDecompose ? (
@@ -889,10 +980,19 @@ export const ResultsPanel = memo(function ResultsPanel({
                   </TableScroll>
                 ) : (
                   <p className="muted">
-                    ~3–15 pipeline runs (~30–90s). The marginal shock each theme adds
-                    <em> within the original analog context</em> (analogs pinned, no re-grounding) — a
-                    theme-sensitivity view, illustrative, not causal. Current periphery total:{" "}
-                    {formatPercent(peripheryTotal)}.
+                    {lang === "ja" ? (
+                      <>
+                        約3〜15回のパイプライン実行（約30〜90秒）。元の類似イベント文脈を固定したまま（再検索なし）各テーマの限界ショックを測る<em>テーマ感応度</em>の参考指標であり、因果分解ではありません。現在の個別ショック合計:{" "}
+                        {formatPercent(peripheryTotal)}。
+                      </>
+                    ) : (
+                      <>
+                        ~3–15 pipeline runs (~30–90s). The marginal shock each theme adds
+                        <em> within the original analog context</em> (analogs pinned, no
+                        re-grounding) — a theme-sensitivity view, illustrative, not causal. Current
+                        periphery total: {formatPercent(peripheryTotal)}.
+                      </>
+                    )}
                   </p>
                 )}
               </CollapsibleCard>
@@ -1001,7 +1101,7 @@ export const ResultsPanel = memo(function ResultsPanel({
         <div className="results-toolbar-display" role="group" aria-label="Value and display">
           {isMarked ? (
             <span className="muted nav-marked" title="Marked to the as-of close + FX">
-              NAV <code>{formatCurrency(result.portfolio_nav ?? 0, currency)}</code> · {t("marked")}
+              NAV <code>{formatCurrency(nav ?? 0, currency)}</code> · {t("marked")}
             </span>
           ) : (
             <label className="nav-knob">
@@ -1010,7 +1110,9 @@ export const ResultsPanel = memo(function ResultsPanel({
                 value={navInput}
                 onChange={(event) => {
                   setNavInput(event.target.value);
-                  if (parseNav(event.target.value) != null) setDisplayMode("usd");
+                  if (parseNav(event.target.value) != null && displayMode === "pct") {
+                    setDisplayMode("usd");
+                  }
                 }}
                 onFocus={(event) => event.currentTarget.select()}
                 placeholder="e.g. $1,000,000"
@@ -1027,22 +1129,55 @@ export const ResultsPanel = memo(function ResultsPanel({
             </span>
           ) : null}
           {hasNav ? (
-            <ChoiceGroup
+            <ChoiceGroup<DisplayUnits>
               ariaLabel="P&L units"
               className="segmented results-units"
               value={displayMode}
               onChange={setDisplayMode}
               options={[
-                { key: "pct", label: "%", title: "Show P&L as percentages" },
-                { key: "usd", label: "$", title: "Show P&L in dollars" }
+                { key: "pct", label: "%", title: t("Show P&L as percentages") },
+                { key: "usd", label: "$", title: t("Show P&L in US dollars") },
+                {
+                  key: "jpy",
+                  label: "¥",
+                  disabled: usdjpyRate == null,
+                  title:
+                    usdjpyRate != null
+                      ? `${t("Show P&L in Japanese yen (T-1 FX)")} (${usdjpyRate.toFixed(2)})`
+                      : t("T-1 USD/JPY rate unavailable")
+                }
               ]}
             />
           ) : null}
+          {fxNote ? (
+            <span
+              className="fx-rate-chip"
+              title={
+                lang === "ja"
+                  ? "無料 T-1 終値為替レート（yfinance USDJPY=X）による表示換算"
+                  : "Free T-1 close FX rate (yfinance USDJPY=X) for client-side display conversion"
+              }
+            >
+              {lang === "ja" && usdjpyRate != null
+                ? `T-1 為替 USD/JPY ${usdjpyRate.toFixed(2)}${usdjpyDate ? ` (${usdjpyDate} 終値)` : ""}`
+                : fxNote}
+            </span>
+          ) : null}
         {envelope.reproducibility ? (
           <span className="muted reproducibility-chip">
-            prompt {envelope.reproducibility.prompt_version} · model{" "}
-            {envelope.reproducibility.model_id} · as-of{" "}
-            <code>{envelope.reproducibility.effective_as_of_date}</code>
+            {lang === "ja" ? (
+              <>
+                プロンプト {envelope.reproducibility.prompt_version} · モデル{" "}
+                {envelope.reproducibility.model_id} · 基準日{" "}
+                <code>{envelope.reproducibility.effective_as_of_date}</code>
+              </>
+            ) : (
+              <>
+                prompt {envelope.reproducibility.prompt_version} · model{" "}
+                {envelope.reproducibility.model_id} · as-of{" "}
+                <code>{envelope.reproducibility.effective_as_of_date}</code>
+              </>
+            )}
             <button
               type="button"
               className="chip-copy-btn"

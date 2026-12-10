@@ -10,6 +10,7 @@ const apiMocks = vi.hoisted(() => ({
   getSamplePortfolios: vi.fn(),
   getSampleScenarios: vi.fn(),
   getFactors: vi.fn(),
+  getDisplayFxRates: vi.fn(),
   getMethodology: vi.fn(),
   getSavedScenario: vi.fn(),
   getTickerMetadata: vi.fn(),
@@ -25,6 +26,7 @@ vi.mock("./api", async () => {
     getSamplePortfolios: () => apiMocks.getSamplePortfolios(),
     getSampleScenarios: () => apiMocks.getSampleScenarios(),
     getFactors: () => apiMocks.getFactors(),
+    getDisplayFxRates: () => apiMocks.getDisplayFxRates(),
     getMethodology: () => apiMocks.getMethodology(),
     getSavedScenario: (id: string) => apiMocks.getSavedScenario(id),
     getTickerMetadata: () => apiMocks.getTickerMetadata(),
@@ -84,6 +86,12 @@ describe("App bootstrap recovery", () => {
     apiMocks.getSamplePortfolios.mockResolvedValue(portfolios);
     apiMocks.getSampleScenarios.mockResolvedValue(scenarios);
     apiMocks.getFactors.mockResolvedValue([]);
+    apiMocks.getDisplayFxRates.mockResolvedValue({
+      base: "USD",
+      rates: { JPY: 154.25 },
+      as_of: { JPY: "2026-07-13" },
+      source: "yfinance (USDJPY=X)"
+    });
     apiMocks.getMethodology.mockResolvedValue("# Methodology");
     apiMocks.getTickerMetadata.mockResolvedValue({});
     apiMocks.listSavedScenarios.mockResolvedValue([

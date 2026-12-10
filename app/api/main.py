@@ -35,6 +35,7 @@ from app.api.schemas import (
     BookProfileResponse,
     CreateShareSnapshotRequest,
     CreateShareSnapshotResponse,
+    DisplayFxRatesResponse,
     EventsReplayRequest,
     EventsReplayResponse,
     FactorMetadataResponse,
@@ -155,11 +156,12 @@ def _background_warm() -> None:
         with contextlib.suppress(Exception):
             from google.cloud import firestore  # noqa: F401
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="nami-warm") as pool:
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="nami-warm") as pool:
         futures = [
             pool.submit(_safe, warm_cache.warm),
             pool.submit(_safe, warm_cache.get_event_returns_matrix),
             pool.submit(_safe, warm_cache.get_regime_indicators),
+            pool.submit(_safe, warm_cache.get_display_fx_rates),
             pool.submit(_safe, _warm_imports),
         ]
         for fut in futures:
@@ -1901,6 +1903,18 @@ async def methodology(lang: SupportedLanguage = "en") -> PlainTextResponse:
         _methodology_text(lang),
         headers={"Cache-Control": "public, max-age=300"},
     )
+
+
+@api.get("/api/fx/rates", response_model=DisplayFxRatesResponse)
+def display_fx_rates(response: Response) -> DisplayFxRatesResponse:
+    """Free T-1 FX rates (USD base, e.g. JPY) for optional local-currency stress views.
+
+    Backed by yfinance `USDJPY=X` + 24h GCS cache + date-keyed process warm cache.
+    Fails closed with empty `rates` if unavailable — never returns a guessed rate.
+    """
+    response.headers["Cache-Control"] = "public, max-age=300"
+    payload = warm_cache.get_display_fx_rates()
+    return DisplayFxRatesResponse(**payload)
 
 
 @api.get("/api/meta")

@@ -28,7 +28,7 @@ export const EvidenceBlock = memo(function EvidenceBlock({
   nav: number | null;
   currency: string;
 }) {
-  const { lang, t } = useLanguage();
+  const { lang, ja, t } = useLanguage();
   const ref = useRef<HTMLElement>(null);
   const fs = useFullscreen(ref, { surface: "evidence and bounds" });
   const gauge = useMemo(() => buildEvidenceGauge(result), [result]);
@@ -137,16 +137,19 @@ export const EvidenceBlock = memo(function EvidenceBlock({
               {replayRows.length > 2 ? (
                 <span className="evidence-median" style={{ left: `${gauge.replay.medianPct}%` }} />
               ) : null}
-              {gauge.replay.events.map((event) => (
-                <span
-                  key={event.eventId}
-                  className="evidence-event"
-                  style={{ left: `${event.pct}%` }}
-                  title={`${
-                    replayRows.find((row) => row.eventId === event.eventId)?.name ?? event.eventId
-                  }: ${fmt(event.value)}`}
-                />
-              ))}
+              {gauge.replay.events.map((event) => {
+                const rawName =
+                  replayRows.find((row) => row.eventId === event.eventId)?.name ?? event.eventId;
+                const evName = lang === "ja" ? ja?.events[event.eventId] ?? rawName : rawName;
+                return (
+                  <span
+                    key={event.eventId}
+                    className="evidence-event"
+                    style={{ left: `${event.pct}%` }}
+                    title={`${evName}: ${fmt(event.value)}`}
+                  />
+                );
+              })}
             </EvidenceTrack>
             <span className="evidence-row-value">
               <span className={tone(gauge.replay.min)}>{fmt(gauge.replay.min)}</span>
@@ -183,7 +186,9 @@ export const EvidenceBlock = memo(function EvidenceBlock({
           <ul className="replay-events">
             {replayRows.map((row) => (
               <li key={row.eventId}>
-                <span className="replay-event-name">{row.name}</span>
+                <span className="replay-event-name">
+                  {lang === "ja" ? ja?.events[row.eventId] ?? row.name : row.name}
+                </span>
                 <span className={`replay-event-pnl ${tone(row.pnl)}`}>{fmt(row.pnl)}</span>
                 <span className="replay-coverage">
                   {t("{covered}/{total} factors", { covered: row.covered, total: row.total })}

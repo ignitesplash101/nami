@@ -14,7 +14,7 @@ export const ExposureBreakdown = memo(function ExposureBreakdown({
 }: {
   result: ScenarioResult;
 }) {
-  const { lang, t } = useLanguage();
+  const { lang, ja, t } = useLanguage();
   const [dimension, setDimension] = useState<"sector" | "country">("sector");
   const tickersKey = useMemo(
     () => Object.keys(result.portfolio_holdings).sort().join(","),
@@ -51,9 +51,14 @@ export const ExposureBreakdown = memo(function ExposureBreakdown({
   const rows = useMemo(() => groupByTag(result, meta, dimension), [result, meta, dimension]);
   if (!rows.length) return null;
 
+  const tagLabel = (tag: string) =>
+    lang === "ja"
+      ? (dimension === "sector" ? ja?.sectors[tag] : ja?.countries[tag]) ?? tag
+      : tag;
+
   const summary =
     lang === "ja"
-      ? `${rows[0].tag} ${formatPercent(rows[0].weight, 1)} · ${rows.length} ${
+      ? `${tagLabel(rows[0].tag)} ${formatPercent(rows[0].weight, 1)} · ${rows.length} ${
           dimension === "sector" ? "セクター" : "カ国"
         }`
       : `${rows[0].tag} ${formatPercent(rows[0].weight, 1)} · ${rows.length} ${
@@ -92,7 +97,7 @@ export const ExposureBreakdown = memo(function ExposureBreakdown({
           <tbody>
             {rows.map((row) => (
               <tr key={row.tag}>
-                <td>{row.tag}</td>
+                <td>{tagLabel(row.tag)}</td>
                 <td className="num">{formatPercent(row.weight, 1)}</td>
                 <td className="num">{formatPercent(row.pnl)}</td>
               </tr>

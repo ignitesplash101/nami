@@ -26,7 +26,10 @@ function cleanMarkdownPreview(raw: string): string {
   return plain.length > 260 ? plain.slice(0, 257).trimEnd() + "…" : plain;
 }
 
-function parseMethodologySections(markdown: string): MethodologySection[] {
+function parseMethodologySections(
+  markdown: string,
+  defaultTitle = "Overview"
+): MethodologySection[] {
   return markdown
     .split(/\n---\n/)
     .filter((s) => s.trim())
@@ -34,7 +37,7 @@ function parseMethodologySections(markdown: string): MethodologySection[] {
       const slugComment = rawSection.match(/<!--\s*slug:\s*([a-z0-9-]+)\s*-->/i);
       const section = rawSection.replace(/<!--\s*slug:\s*[a-z0-9-]+\s*-->\s*/gi, "").trim();
       const headingMatch = section.match(/^#+\s+(.+)/m);
-      const title = headingMatch?.[1] ?? "Overview";
+      const title = headingMatch?.[1] ?? defaultTitle;
       const derivedSlug = title
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
@@ -59,8 +62,11 @@ export function MethodologyDrawer({
   initialSection: string | null;
   onClose: () => void;
 }) {
-  const { t } = useLanguage();
-  const sections = useMemo(() => parseMethodologySections(markdown), [markdown]);
+  const { lang, t } = useLanguage();
+  const sections = useMemo(
+    () => parseMethodologySections(markdown, lang === "ja" ? "概要" : "Overview"),
+    [markdown, lang]
+  );
   const [activeSlug, setActiveSlug] = useState<string | null>(null);
   const [expandedSlugs, setExpandedSlugs] = useState<Set<string>>(new Set());
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -149,6 +155,9 @@ export function MethodologyDrawer({
       </nav>
 
       <div className="drawer-body" ref={bodyRef}>
+        {!sections.length ? (
+          <p className="muted">{t("Loading methodology…")}</p>
+        ) : null}
         {sections.map((section) => {
           const isExpanded = expandedSlugs.has(section.slug);
           return (

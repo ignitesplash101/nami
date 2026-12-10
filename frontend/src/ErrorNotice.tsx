@@ -1,6 +1,7 @@
 import { Copy } from "lucide-react";
 import { ApiError } from "./api";
 import { presentApiError } from "./errorCopy";
+import { useLanguage } from "./i18n";
 import { useToasts } from "./toast";
 
 interface ErrorNoticeProps {
@@ -24,6 +25,7 @@ export function ErrorNotice({
   onRerun,
   id
 }: ErrorNoticeProps) {
+  const { lang, t } = useLanguage();
   const { push } = useToasts();
   const className = variant === "banner" ? "error-banner" : "inline-error";
 
@@ -36,7 +38,7 @@ export function ErrorNotice({
   }
 
   const apiError = error;
-  const presentation = presentApiError(apiError);
+  const presentation = presentApiError(apiError, lang);
   const handler =
     presentation.cta === "retry"
       ? onRetry
@@ -50,7 +52,7 @@ export function ErrorNotice({
     if (!apiError.requestId) return;
     try {
       await navigator.clipboard.writeText(apiError.requestId);
-      push({ message: "Request id copied.", variant: "info" });
+      push({ message: t("Request id copied."), variant: "info" });
     } catch {
       // Clipboard unavailable (insecure origin) — no-op.
     }
@@ -70,7 +72,7 @@ export function ErrorNotice({
         <div>
           <span className="error-ref">
             ref: <code>{apiError.requestId}</code>
-            <button type="button" aria-label="Copy request id" onClick={copyRequestId}>
+            <button type="button" aria-label={t("Copy request id")} onClick={copyRequestId}>
               <Copy size={12} />
             </button>
           </span>

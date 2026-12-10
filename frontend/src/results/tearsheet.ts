@@ -6,10 +6,18 @@ import {
   selectMainAttribution
 } from "../charts";
 import { factorDisplayName } from "../factors";
-import type { FactorMetadataMap, ScenarioResult, ScenarioRunResponse } from "../types";
+import type { JaBundle } from "../i18n";
+import type {
+  FactorMetadataMap,
+  ScenarioResult,
+  ScenarioRunResponse,
+  SupportedLanguage
+} from "../types";
 
-const DISCLAIMER_TEXT =
+const DISCLAIMER_TEXT_EN =
   "Hypothetical stress tool; not a forecast, not investment advice, not regulatory stress testing, not a substitute for institutional risk management.";
+const DISCLAIMER_TEXT_JA =
+  "仮想ストレス分析ツールです。予測、投資助言、規制ストレステスト、または機関投資家向けリスク管理の代替ではありません。";
 
 function signedPercent(value: number): string {
   return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
@@ -37,23 +45,27 @@ function wrapLines(
   maxWidth: number,
   maxLines: number
 ): string[] {
-  const words = text.trim().split(/\s+/).filter(Boolean);
+  const cleaned = text.trim();
+  const hasSpaces = /\s/.test(cleaned);
+  // Support both whitespace-delimited languages (EN) and character-wrapped CJK (JA).
+  const tokens = hasSpaces ? cleaned.split(/\s+/).filter(Boolean) : Array.from(cleaned);
+  const joiner = hasSpaces ? " " : "";
   const lines: string[] = [];
   let current = "";
-  for (const word of words) {
-    const candidate = current ? `${current} ${word}` : word;
+  for (const token of tokens) {
+    const candidate = current ? `${current}${joiner}${token}` : token;
     if (ctx.measureText(candidate).width <= maxWidth) {
       current = candidate;
     } else {
       if (current) lines.push(current);
-      current = word;
+      current = token;
       if (lines.length >= maxLines - 1) break;
     }
   }
   if (current && lines.length < maxLines) {
     lines.push(current);
   }
-  if (lines.length === maxLines && words.join(" ").length > lines.join(" ").length) {
+  if (lines.length === maxLines && tokens.join(joiner).length > lines.join(joiner).length) {
     lines[maxLines - 1] = `${lines[maxLines - 1].slice(0, -1).trimEnd()}…`;
   }
   return lines;
@@ -83,11 +95,19 @@ export async function renderTearsheetBlob({
   envelope,
   factorMeta,
   nav,
+  currency: currencyOverride,
+  fxNote,
+  lang = "en",
+  ja = null,
   theme = "dark"
 }: {
   envelope: ScenarioRunResponse;
   factorMeta: FactorMetadataMap;
   nav: number | null;
+  currency?: string;
+  fxNote?: string | null;
+  lang?: SupportedLanguage;
+  ja?: JaBundle | null;
   theme?: "dark" | "light";
 }): Promise<Blob> {
   const W = 1600;
@@ -130,10 +150,13 @@ export async function renderTearsheetBlob({
       };
 
   const { result, analog_events, reproducibility } = envelope;
-  const currency = result.reporting_currency ?? "USD";
+  const isJa = lang === "ja";
+  const currency = currencyOverride ?? result.reporting_currency ?? "USD";
   const totalPnl = result.portfolio_pnl.total_pnl;
   const mainAttr = selectMainAttribution(result);
   const attributionValues = selectedFactorAttribution(result, mainAttr.method);
+  const factorShort = (key: string) =>
+    isJa && ja?.factors[key] ? ja.factors[key].short : factorDisplayName(factorMeta, key, "short");
 
   // Canvas background
   ctx.fillStyle = palette.bg;
@@ -145,20 +168,35 @@ export async function renderTearsheetBlob({
 
   // Header
   ctx.fillStyle = palette.accent;
-  ctx.font = "700 16px system-ui, -apple-system, Segoe UI, sans-serif";
-  ctx.fillText("NAMI · HYPOTHETICAL SCENARIO TEARSHEET", 56, 54);
+  ctx.font = "700 16px system-ui, -apple-system, 'Noto Sans JP', Segoe UI, sans-serif";
+  ctx.fillText(
+    isJa ? "NAMI · 仮想シナリオ・ティアシート" : "NAMI · HYPOTHETICAL SCENARIO TEARSHEET",
+    56,
+    54
+  );
 
   ctx.fillStyle = palette.text;
-  ctx.font = "700 34px Georgia, serif";
-  const bookTitle = result.portfolio_name;
+  ctx.font = isJa
+    ? "700 32px 'Noto Sans JP', 'Hiragino Sans', sans-serif"
+    : "700 34px Georgia, serif";
+  const bookTitle = isJa
+    ? ja?.portfolios[result.portfolio_key]?.name ?? result.portfolio_name
+    : result.portfolio_name;
   ctx.fillText(bookTitle, 56, 98);
 
   ctx.fillStyle = palette.muted;
-  ctx.font = "500 15px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = "500 14px ui-monospace, SFMono-Regular, Menlo, monospace";
   const metaRight = [
-    `as-of ${result.market_date}`,
+    `${isJa ? "基準日" : "as-of"} ${result.market_date}`,
+    fxNote || null,
     reproducibility ? `${reproducibility.model_id} · ${reproducibility.prompt_version}` : null,
-    result.narrative_mode === "analog_only" ? "analog-only" : "grounded"
+    result.narrative_mode === "analog_only"
+      ? isJa
+        ? "類似イベント限定"
+        : "analog-only"
+      : isJa
+        ? "検索根拠付き"
+        : "grounded"
   ]
     .filter(Boolean)
     .join("  ·  ");
@@ -168,7 +206,7 @@ export async function renderTearsheetBlob({
 
   // Scenario prompt strip
   ctx.fillStyle = palette.text2;
-  ctx.font = "500 17px system-ui, -apple-system, Segoe UI, sans-serif";
+  ctx.font = "500 17px system-ui, -apple-system, 'Noto Sans JP', Segoe UI, sans-serif";
   const promptLines = wrapLines(ctx, result.scenario_text, W - 112, 2);
   promptLines.forEach((line, i) => {
     ctx.fillText(line, 56, 130 + i * 24);
@@ -187,16 +225,24 @@ export async function renderTearsheetBlob({
 
   const kpis: Array<{ label: string; value: string; sub: string; color: string }> = [
     {
-      label: "MODELED PORTFOLIO P&L",
+      label: isJa ? "モデル化ポートフォリオ P&L" : "MODELED PORTFOLIO P&L",
       value: signedPercent(totalPnl),
       sub:
         nav != null
-          ? `${formatSignedCurrency(totalPnl * nav, currency)} on ${formatCurrency(nav, currency)}`
-          : "Factor + periphery total",
+          ? `${formatSignedCurrency(totalPnl * nav, currency)} / ${formatCurrency(nav, currency)}`
+          : isJa
+            ? "ファクター＋個別合計"
+            : "Factor + periphery total",
       color: totalPnl < 0 ? palette.down : palette.up
     },
     {
-      label: result.benchmark_ticker ? `ACTIVE VS ${result.benchmark_ticker}` : "ANALOG REPLAY MEDIAN",
+      label: result.benchmark_ticker
+        ? isJa
+          ? `対 ${result.benchmark_ticker} アクティブ`
+          : `ACTIVE VS ${result.benchmark_ticker}`
+        : isJa
+          ? "類似リプレイ中央値"
+          : "ANALOG REPLAY MEDIAN",
       value:
         result.active_return != null
           ? signedPercent(result.active_return)
@@ -205,26 +251,34 @@ export async function renderTearsheetBlob({
             : "—",
       sub: result.benchmark_ticker
         ? result.benchmark_pnl
-          ? `Benchmark ${signedPercent(result.benchmark_pnl.total_pnl)}`
-          : "Relative return"
-        : `${result.analogs_selected.length} matched historical episodes`,
+          ? `${isJa ? "ベンチマーク" : "Benchmark"} ${signedPercent(result.benchmark_pnl.total_pnl)}`
+          : isJa
+            ? "ベンチマーク対比"
+            : "Relative return"
+        : isJa
+          ? `類似イベント ${result.analogs_selected.length} 件`
+          : `${result.analogs_selected.length} matched historical episodes`,
       color:
         (result.active_return ?? result.analog_replay?.median_pnl ?? 0) < 0
           ? palette.down
           : palette.up
     },
     {
-      label: "TOP DRIVER",
+      label: isJa ? "最大ドライバー" : "TOP DRIVER",
       value: topDriver ? signedPercent(topDriver[1]) : "—",
-      sub: topDriver ? factorDisplayName(factorMeta, topDriver[0], "short") : "None",
+      sub: topDriver ? factorShort(topDriver[0]) : isJa ? "なし" : "None",
       color: topDriver && topDriver[1] < 0 ? palette.down : palette.up
     },
     {
-      label: "EVIDENCE & DISPERSION",
+      label: isJa ? "根拠 & 分散フロア" : "EVIDENCE & DISPERSION",
       value: result.pnl_uncertainty
         ? `±${formatPercent(result.pnl_uncertainty.band_1sigma, 1)}`
-        : `${result.analogs_selected.length} analogs`,
-      sub: `${result.analogs_selected.length} analogs · ${result.citations.length} citations · 1σ floor`,
+        : isJa
+          ? `類似 ${result.analogs_selected.length} 件`
+          : `${result.analogs_selected.length} analogs`,
+      sub: isJa
+        ? `類似 ${result.analogs_selected.length} 件 · 参照 ${result.citations.length} 件 · 1σ下限`
+        : `${result.analogs_selected.length} analogs · ${result.citations.length} citations · 1σ floor`,
       color: palette.text
     }
   ];
@@ -266,8 +320,12 @@ export async function renderTearsheetBlob({
   ctx.stroke();
 
   ctx.fillStyle = palette.text;
-  ctx.font = "700 18px system-ui, -apple-system, Segoe UI, sans-serif";
-  ctx.fillText("Top Factor Drivers (Conditional Shapley)", 82, bodyY + 36);
+  ctx.font = "700 18px system-ui, -apple-system, 'Noto Sans JP', Segoe UI, sans-serif";
+  ctx.fillText(
+    isJa ? "主要ファクター寄与度（条件付きShapley）" : "Top Factor Drivers (Conditional Shapley)",
+    82,
+    bodyY + 36
+  );
 
   const top8 = sortedDrivers.slice(0, 8);
   const maxDriver = Math.max(...top8.map(([, v]) => Math.abs(v)), 0.01);
@@ -285,8 +343,8 @@ export async function renderTearsheetBlob({
   top8.forEach(([factorKey, val], idx) => {
     const rowY = bodyY + 76 + idx * 36;
     ctx.fillStyle = palette.text2;
-    ctx.font = "500 14px system-ui, -apple-system, Segoe UI, sans-serif";
-    const label = `${factorDisplayName(factorMeta, factorKey, "short")} (${factorKey})`;
+    ctx.font = "500 14px system-ui, -apple-system, 'Noto Sans JP', Segoe UI, sans-serif";
+    const label = `${factorShort(factorKey)} (${factorKey})`;
     ctx.fillText(label.slice(0, 28), 82, rowY);
 
     const len = Math.max(4, (Math.abs(val) / maxDriver) * (barAreaW / 2 - 6));
@@ -311,8 +369,8 @@ export async function renderTearsheetBlob({
   ctx.stroke();
 
   ctx.fillStyle = palette.text;
-  ctx.font = "700 17px system-ui, -apple-system, Segoe UI, sans-serif";
-  ctx.fillText("Largest Holding Impacts", 82, holdY + 32);
+  ctx.font = "700 17px system-ui, -apple-system, 'Noto Sans JP', Segoe UI, sans-serif";
+  ctx.fillText(isJa ? "影響の大きい保有銘柄" : "Largest Holding Impacts", 82, holdY + 32);
 
   const holdings = Object.entries(result.portfolio_pnl.by_ticker_total)
     .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
@@ -352,11 +410,11 @@ export async function renderTearsheetBlob({
   ctx.stroke();
 
   ctx.fillStyle = palette.text;
-  ctx.font = "700 18px system-ui, -apple-system, Segoe UI, sans-serif";
-  ctx.fillText("Grounded Narrative", rightX + 26, bodyY + 36);
+  ctx.font = "700 18px system-ui, -apple-system, 'Noto Sans JP', Segoe UI, sans-serif";
+  ctx.fillText(isJa ? "根拠付きナラティブ" : "Grounded Narrative", rightX + 26, bodyY + 36);
 
   ctx.fillStyle = palette.text2;
-  ctx.font = "400 15px system-ui, -apple-system, Segoe UI, sans-serif";
+  ctx.font = "400 15px system-ui, -apple-system, 'Noto Sans JP', Segoe UI, sans-serif";
   const narrLines = wrapLines(ctx, result.narrative, rightW - 52, 13);
   narrLines.forEach((line, i) => {
     ctx.fillText(line, rightX + 26, bodyY + 68 + i * 24);
@@ -371,15 +429,18 @@ export async function renderTearsheetBlob({
   ctx.stroke();
 
   ctx.fillStyle = palette.text;
-  ctx.font = "700 17px system-ui, -apple-system, Segoe UI, sans-serif";
-  ctx.fillText("Matched Historical Analogs", rightX + 26, analogY + 32);
+  ctx.font = "700 17px system-ui, -apple-system, 'Noto Sans JP', Segoe UI, sans-serif";
+  ctx.fillText(isJa ? "過去類似イベント" : "Matched Historical Analogs", rightX + 26, analogY + 32);
 
   result.analogs_selected.slice(0, 4).forEach((analog, idx) => {
     const ev = analog_events[analog.event_id];
     const ay = analogY + 62 + idx * 36;
+    const evTitle = isJa
+      ? ja?.events[analog.event_id] ?? ev?.name ?? analog.event_id
+      : ev?.name ?? analog.event_id;
     ctx.fillStyle = palette.accent;
-    ctx.font = "600 14px system-ui, -apple-system, Segoe UI, sans-serif";
-    ctx.fillText(`• ${ev?.name ?? analog.event_id}`, rightX + 26, ay);
+    ctx.font = "600 14px system-ui, -apple-system, 'Noto Sans JP', Segoe UI, sans-serif";
+    ctx.fillText(`• ${evTitle}`, rightX + 26, ay);
 
     if (ev) {
       ctx.fillStyle = palette.muted;
@@ -398,10 +459,16 @@ export async function renderTearsheetBlob({
   ctx.stroke();
 
   ctx.fillStyle = palette.muted;
-  ctx.font = "500 13px system-ui, -apple-system, Segoe UI, sans-serif";
-  ctx.fillText(DISCLAIMER_TEXT, 56, H - 44);
+  ctx.font = "500 13px system-ui, -apple-system, 'Noto Sans JP', Segoe UI, sans-serif";
+  ctx.fillText(isJa ? DISCLAIMER_TEXT_JA : DISCLAIMER_TEXT_EN, 56, H - 44);
   ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-  ctx.fillText("nami — scenario explorer · educational/research use only", 56, H - 20);
+  ctx.fillText(
+    isJa
+      ? "nami — シナリオ・エクスプローラー · 教育・研究用途限定"
+      : "nami — scenario explorer · educational/research use only",
+    56,
+    H - 20
+  );
 
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((blob) => {
@@ -415,6 +482,10 @@ export async function downloadVisualTearsheet(opts: {
   envelope: ScenarioRunResponse;
   factorMeta: FactorMetadataMap;
   nav: number | null;
+  currency?: string;
+  fxNote?: string | null;
+  lang?: SupportedLanguage;
+  ja?: JaBundle | null;
   theme?: "dark" | "light";
 }): Promise<void> {
   const blob = await renderTearsheetBlob(opts);

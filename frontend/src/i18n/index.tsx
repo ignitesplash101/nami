@@ -10,6 +10,11 @@ export interface JaBundle {
   samples: Record<string, { name: string; text: string }>;
   portfolios: Record<string, { name: string; description: string }>;
   tags: Record<string, string>;
+  events: Record<string, string>;
+  sectors: Record<string, string>;
+  countries: Record<string, string>;
+  groups: Record<string, string>;
+  evidenceKeys: Record<string, string>;
   glossary: Record<string, { term: string; plain: string; detail?: string; naiveDetail?: string }>;
 }
 

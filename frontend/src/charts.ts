@@ -510,7 +510,7 @@ export function formatSignedCurrency(value: number, currency = "USD", digits = 0
  */
 export function parseNav(input: string): number | null {
   if (!input) return null;
-  const cleaned = input.trim().toLowerCase().replace(/[$,\s]/g, "");
+  const cleaned = input.trim().toLowerCase().replace(/[¥￥$,\s]/g, "");
   const match = cleaned.match(/^([0-9]*\.?[0-9]+)([kmb])?$/);
   if (!match) return null;
   const mult = match[2] === "k" ? 1e3 : match[2] === "m" ? 1e6 : match[2] === "b" ? 1e9 : 1;
@@ -549,10 +549,17 @@ export interface PositionValuation {
  * linear): value = position_values[t] (marked) ?? weight·NAV (notional);
  * delta = NAV·by_ticker_total[t]; stressed = value + delta.
  */
-export function buildPositionValuations(result: ScenarioResult, nav: number): PositionValuation[] {
+export function buildPositionValuations(
+  result: ScenarioResult,
+  nav: number,
+  fxScale = 1
+): PositionValuation[] {
   return Object.keys(result.portfolio_holdings).map((ticker) => {
     const weight = result.portfolio_holdings[ticker] ?? 0;
-    const value = result.position_values?.[ticker] ?? weight * nav;
+    const value =
+      result.position_values?.[ticker] != null
+        ? result.position_values[ticker] * fxScale
+        : weight * nav;
     const delta = nav * (result.portfolio_pnl.by_ticker_total[ticker] ?? 0);
     return {
       ticker,

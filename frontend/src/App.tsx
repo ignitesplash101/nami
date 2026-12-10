@@ -6,6 +6,7 @@ import {
   ApiError,
   createSharedSnapshot,
   getAccess,
+  getDisplayFxRates,
   getFactors,
   getMethodology,
   getSamplePortfolios,
@@ -58,6 +59,8 @@ import { retryBootGet, settleActiveBootEffect } from "./boot";
 import { useBootRecovery } from "./useBootRecovery";
 import type {
   AccessResponse,
+  DisplayFxRatesResponse,
+  DisplayUnits,
   EventReplayRow,
   FactorMetadataMap,
   SamplePortfolio,
@@ -122,6 +125,7 @@ export default function App() {
   const [portfolios, setPortfolios] = useState<SamplePortfolio[]>([]);
   const [scenarios, setScenarios] = useState<SampleScenario[]>([]);
   const [factorMeta, setFactorMeta] = useState<FactorMetadataMap>({});
+  const [fxRates, setFxRates] = useState<DisplayFxRatesResponse | null>(null);
   const [portfolioKey, setPortfolioKey] = useState("us_tech_growth");
   const [scenarioKey, setScenarioKey] = useState("ai_capex_unwind");
   const [scenarioDraftMode, setScenarioDraftMode] = useState<ScenarioDraftMode>("sample");
@@ -137,8 +141,8 @@ export default function App() {
   // stressed values, position table) is populated out-of-the-box for everyone,
   // incl. visitors. Pure client-side notional scaling — NOT mark-to-market.
   const [navInput, setNavInput] = useState("100000");
-  // Results display: percent (default) vs dollars (enabled once a NAV exists).
-  const [displayMode, setDisplayMode] = useState<"pct" | "usd">("pct");
+  // Results display: percent (default) vs USD vs JPY (T-1 FX).
+  const [displayMode, setDisplayMode] = useState<DisplayUnits>("pct");
   // Position-valuation sort: click a column header to sort, click again to flip.
   // Default = biggest losses first (the decision-relevant view for a shock).
   const [valuationSort, setValuationSort] = useState<ValuationSort>({ key: "delta", dir: "asc" });
@@ -320,12 +324,13 @@ export default function App() {
       // being inside this Promise.all meant NO boot state applied until it landed
       // — access, portfolios, scenarios and the as-of seed all waited behind a
       // document most visitors never open. It now loads with the drawer instead.
-      const [accessResponse, portfolioResponse, scenarioResponse, factorResponse] =
+      const [accessResponse, portfolioResponse, scenarioResponse, factorResponse, fxResponse] =
         await Promise.all([
           retryBootGet(getAccess),
           retryBootGet(getSamplePortfolios),
           retryBootGet(getSampleScenarios),
-          retryBootGet(getFactors).catch(() => [])
+          retryBootGet(getFactors).catch(() => []),
+          getDisplayFxRates().catch(() => null)
         ]);
       if (!active) return;
       applyAccess(accessResponse);
@@ -335,6 +340,7 @@ export default function App() {
       setPortfolios(portfolioResponse);
       setScenarios(scenarioResponse);
       setFactorMeta(factorMap(factorResponse));
+      setFxRates(fxResponse);
       // Seed the DEFAULT selection exactly once per app life. Boot's async work
       // can complete in more than one wave (StrictMode double-invoke in dev,
       // connection-queued fetches), and a late wave re-running these setters
@@ -635,7 +641,10 @@ export default function App() {
       }
       pushToast({
         variant: "success",
-        message: `Read-only share link copied (valid until ${created.expires_at.slice(0, 10)}).`
+        message:
+          lang === "ja"
+            ? `閲覧専用の共有リンクをコピーしました（有効期限: ${created.expires_at.slice(0, 10)}）。`
+            : `Read-only share link copied (valid until ${created.expires_at.slice(0, 10)}).`
       });
     } catch (exc) {
       reportError(exc);
@@ -710,9 +719,10 @@ export default function App() {
     // a fresh result reads the same regardless of where the sub-tab was parked.
     // (Adjustments/decompositions keep the current sub-tab; see the doc note.)
     setResultsTab("drivers");
-    setDisplayMode(
-      response.result.portfolio_nav != null || parseNav(navInput) != null ? "usd" : "pct"
-    );
+    setDisplayMode((prev) => {
+      if (prev === "jpy" && fxRates?.rates?.JPY) return "jpy";
+      return response.result.portfolio_nav != null || parseNav(navInput) != null ? "usd" : "pct";
+    });
   }
 
   function prepareProgrammaticNavigation(
@@ -828,6 +838,7 @@ export default function App() {
   // Only build the palette action list when the palette is open/mounted, and
   // memoize on its visible dependencies so keystrokes in scenario/NAV inputs
   // never churn the command list.
+  const usdjpyRate = fxRates?.rates?.JPY ?? null;
   const hasResult = resultEnvelope != null;
   const hasReproducibility = Boolean(resultEnvelope?.reproducibility);
   const openBookArea = useCallback(() => setActiveArea("book"), []);
@@ -864,8 +875,15 @@ export default function App() {
     if (hasResult) {
       list.push({
         id: "toggle-units",
-        label: t("Toggle dollars / percent view"),
-        run: () => setDisplayMode((mode) => (mode === "usd" ? "pct" : "usd"))
+        label: t("Toggle display units"),
+        run: () =>
+          setDisplayMode((mode) =>
+            mode === "pct"
+              ? "usd"
+              : mode === "usd" && usdjpyRate
+                ? "jpy"
+                : "pct"
+          )
       });
     }
     if (isAdmin && hasReproducibility) {
@@ -905,6 +923,7 @@ export default function App() {
     theme,
     hasResult,
     hasReproducibility,
+    usdjpyRate,
     isAdmin,
     toggleLang,
     toggleTheme,
@@ -1004,12 +1023,20 @@ export default function App() {
     </>
   );
 
+  const activeCurrency = displayMode === "jpy" && usdjpyRate ? "JPY" : "USD";
+  const activeNotionalNav = useMemo(() => {
+    const base = parseNav(navInput);
+    if (base == null) return null;
+    return activeCurrency === "JPY" && usdjpyRate ? base * usdjpyRate : base;
+  }, [navInput, activeCurrency, usdjpyRate]);
+
   const scenarioOutput = (
     <ResultsPanel
       envelope={resultEnvelope}
       factorMeta={factorMeta}
       displayMode={displayMode}
       setDisplayMode={setDisplayMode}
+      fxRates={fxRates}
       navInput={navInput}
       setNavInput={setNavInput}
       valuationSort={valuationSort}
@@ -1070,7 +1097,8 @@ export default function App() {
             : null
         }
         factorMeta={factorMeta}
-        nav={parseNav(navInput)}
+        nav={activeNotionalNav}
+        currency={activeCurrency}
         onSeedFromEvent={handleSeedFromEvent}
         onSeedFromStressPack={handleSeedFromStressPack}
       />
@@ -1082,7 +1110,8 @@ export default function App() {
       <CompareArea
         history={runHistory}
         factorMeta={factorMeta}
-        nav={parseNav(navInput)}
+        nav={activeNotionalNav}
+        currency={activeCurrency}
         onOpenEnvelope={(env, canonical) => {
           setResultEnvelope(env);
           setResultOrigin(env.cache_key ? "live" : "saved");

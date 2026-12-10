@@ -577,3 +577,12 @@ export interface SharedSnapshotRecord {
   analog_events_snapshot: Record<string, AnalogEvent>;
   reproducibility: ScenarioReproducibility;
 }
+
+export interface DisplayFxRatesResponse {
+  base: string;
+  rates: Record<string, number>;
+  as_of: Record<string, string>;
+  source: string;
+}
+
+export type DisplayUnits = "pct" | "usd" | "jpy";

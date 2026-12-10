@@ -55,6 +55,7 @@ export function KnowYourBook({
   unavailableReason,
   factorMeta,
   nav = null,
+  currency = "USD",
   onSeedFromEvent,
   onSeedFromStressPack
 }: {
@@ -73,10 +74,11 @@ export function KnowYourBook({
   unavailableReason: string | null;
   factorMeta: FactorMetadataMap;
   nav?: number | null;
+  currency?: string;
   onSeedFromEvent?: (event: EventReplayRow) => void;
   onSeedFromStressPack?: (row: StressPackScenarioRow) => void;
 }) {
-  const { t } = useLanguage();
+  const { lang, t } = useLanguage();
   const [tab, setTab] = useState<BookTab>("profile");
   const busy = tab === "events" ? replayBusy : profileBusy;
   const hasData =
@@ -156,7 +158,9 @@ export function KnowYourBook({
           {unavailableReason ? <span className="field-note">{unavailableReason}</span> : null}
           {tab === "events" && replayBusy ? (
             <span className="field-note">
-              The first load can take a couple of minutes. Later replays reuse the shared cache.
+              {lang === "ja"
+                ? "初回ロードは1〜2分かかることがあります。2回目以降は共有キャッシュを再利用します。"
+                : "The first load can take a couple of minutes. Later replays reuse the shared cache."}
             </span>
           ) : null}
         </div>
@@ -173,6 +177,7 @@ export function KnowYourBook({
           unavailableReason={unavailableReason}
           factorMeta={factorMeta}
           nav={nav}
+          currency={currency}
           onRunActiveBook={() => onStressPack?.()}
           onRunCustomHoldings={(spec) => onStressPack?.(spec)}
           onSeedScenario={onSeedFromStressPack}
@@ -182,7 +187,7 @@ export function KnowYourBook({
         <EventsBody replay={replay} onSeedFromEvent={onSeedFromEvent} />
       ) : null}
       {tab === "sandbox" && profile ? (
-        <SandboxBody profile={profile} factorMeta={factorMeta} nav={nav} />
+        <SandboxBody profile={profile} factorMeta={factorMeta} nav={nav} currency={currency} />
       ) : null}
     </section>
   );
@@ -219,7 +224,9 @@ function ProfileBody({
     <div className="know-book-body book-profile-layout" aria-label="Book profile">
       <div className="book-profile-summary">
         <p className="muted book-profile-asof">
-          {profile.portfolio_name} · as of {profile.as_of} · {profile.n_factors} factors
+          {lang === "ja"
+            ? `${profile.portfolio_name} · 基準日 ${profile.as_of} · ${profile.n_factors} ファクター`
+            : `${profile.portfolio_name} · as of ${profile.as_of} · ${profile.n_factors} factors`}
         </p>
         <div className="exposure-bars" role="list" aria-label="Portfolio factor exposures">
           {rows.map((row) => (
@@ -288,11 +295,13 @@ function ProfileBody({
 function SandboxBody({
   profile,
   factorMeta,
-  nav
+  nav,
+  currency = "USD"
 }: {
   profile: BookProfile;
   factorMeta: FactorMetadataMap;
   nav: number | null;
+  currency?: string;
 }) {
   const { lang, ja, t } = useLanguage();
   const topFactors = useMemo(
@@ -378,13 +387,22 @@ function SandboxBody({
           <strong className={`sandbox-readout-value ${tone}`}>{signedPercent(totalPnl)}</strong>
           {nav != null ? (
             <span className="muted">
-              {formatSignedCurrency(totalPnl * nav, "USD")} →{" "}
-              {formatCurrency(nav * (1 + totalPnl), "USD")}
+              {formatSignedCurrency(totalPnl * nav, currency)} →{" "}
+              {formatCurrency(nav * (1 + totalPnl), currency)}
             </span>
           ) : null}
           {completion ? (
             <span className={`plausibility-pill is-${completion.plausibility_band}`}>
-              {completion.plausibility_band} · d = {completion.mahalanobis_distance.toFixed(1)} · p{" "}
+              {lang === "ja"
+                ? completion.plausibility_band === "typical"
+                  ? "通常レンジ"
+                  : completion.plausibility_band === "stressed"
+                    ? "ストレス圏"
+                    : completion.plausibility_band === "extreme"
+                      ? "極端イベント"
+                      : "テール領域"
+                : completion.plausibility_band}{" "}
+              · d = {completion.mahalanobis_distance.toFixed(1)} · p{" "}
               {completion.chi2_tail_prob < 0.001
                 ? "<0.1%"
                 : formatPercent(completion.chi2_tail_prob, 1)}
@@ -606,7 +624,7 @@ function EventsBody({
           <tbody>
             {filtered.map((row) => (
               <tr key={row.event_id}>
-                <td>{row.name}</td>
+                <td>{lang === "ja" ? ja?.events[row.event_id] ?? row.name : row.name}</td>
                 <td className="events-replay-window">
                   {row.start_date} → {row.end_date}
                 </td>

@@ -95,6 +95,7 @@ export function StressPackBody({
   unavailableReason,
   factorMeta,
   nav,
+  currency = "USD",
   onRunActiveBook,
   onRunCustomHoldings,
   onSeedScenario
@@ -105,6 +106,7 @@ export function StressPackBody({
   unavailableReason: string | null;
   factorMeta: FactorMetadataMap;
   nav: number | null;
+  currency?: string;
   onRunActiveBook: () => void;
   onRunCustomHoldings: (spec: CustomStressPackSpec) => void;
   onSeedScenario?: (row: StressPackScenarioRow) => void;
@@ -314,9 +316,9 @@ export function StressPackBody({
 
           <div className="know-book-subhead">
             <p className="muted book-profile-asof">
-              {pack.portfolio_name} · as of {pack.as_of} · {pack.n_factors} factors ·{" "}
-              {pack.summary.n_cached_macro} cached macro / {pack.summary.n_historical_median} analog
-              median
+              {lang === "ja"
+                ? `${pack.portfolio_name} · 基準日 ${pack.as_of} · ${pack.n_factors} ファクター · マクロ試算 ${pack.summary.n_cached_macro} 件 / 類似中央値 ${pack.summary.n_historical_median} 件`
+                : `${pack.portfolio_name} · as of ${pack.as_of} · ${pack.n_factors} factors · ${pack.summary.n_cached_macro} cached macro / ${pack.summary.n_historical_median} analog median`}
             </p>
             <button
               type="button"
@@ -335,7 +337,7 @@ export function StressPackBody({
                 <tr>
                   <th>{t("Scenario")}</th>
                   <th className="num">{t("Modeled P&L")}</th>
-                  {nav != null ? <th className="num">Δ$</th> : null}
+                  {nav != null ? <th className="num">{currency === "JPY" ? "Δ¥" : "Δ$"}</th> : null}
                   {pack.benchmark_ticker ? (
                     <th className="num">{t("Active vs {ticker}", { ticker: pack.benchmark_ticker })}</th>
                   ) : null}
@@ -378,7 +380,7 @@ export function StressPackBody({
                       </td>
                       {nav != null ? (
                         <td className={`num ${row.total_pnl < 0 ? "loss" : "gain"}`}>
-                          {formatSignedCurrency(row.total_pnl * nav, "USD")}
+                          {formatSignedCurrency(row.total_pnl * nav, currency)}
                         </td>
                       ) : null}
                       {pack.benchmark_ticker ? (
@@ -433,7 +435,7 @@ export function StressPackBody({
 
           <p className="hint">
             {nav != null
-              ? `${t("Illustrative NAV")}: ${formatCurrency(nav, "USD")}. `
+              ? `${t("Illustrative NAV")}: ${formatCurrency(nav, currency)}. `
               : ""}
             {lang === "ja"
               ? "全9シナリオを現在のファクターベータで一括試算（個別銘柄ショックなし）。キャッシュ済みマクロショックを優先し、未キャッシュのシナリオは該当歴史イベントの中央値を使用します。予測・投資助言ではありません。"

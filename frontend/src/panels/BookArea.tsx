@@ -28,6 +28,7 @@ export function BookArea({
   unavailableReason,
   factorMeta,
   nav = null,
+  currency = "USD",
   onSeedFromEvent,
   onSeedFromStressPack
 }: {
@@ -47,6 +48,7 @@ export function BookArea({
   unavailableReason: string | null;
   factorMeta: FactorMetadataMap;
   nav?: number | null;
+  currency?: string;
   onSeedFromEvent?: (event: EventReplayRow) => void;
   onSeedFromStressPack?: (row: StressPackScenarioRow) => void;
 }) {
@@ -85,6 +87,7 @@ export function BookArea({
         unavailableReason={unavailableReason}
         factorMeta={factorMeta}
         nav={nav}
+        currency={currency}
         onSeedFromEvent={onSeedFromEvent}
         onSeedFromStressPack={onSeedFromStressPack}
       />

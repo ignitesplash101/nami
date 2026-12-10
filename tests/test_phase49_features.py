@@ -368,3 +368,42 @@ def test_shared_snapshot_lifecycle_and_public_read(client, monkeypatch) -> None:
         update={"expires_at": utcnow() - timedelta(minutes=1)}
     )
     assert client.get(f"/api/shared-snapshots/{share_id}").status_code == 404
+
+
+def test_display_fx_rates_endpoint_returns_t1_usdjpy_and_fails_closed(client, monkeypatch) -> None:
+    """GET /api/fx/rates returns free T-1 USD/JPY from yfinance/marking and fails closed on errors."""
+    from app.factors import warm_cache
+
+    warm_cache.clear()
+    # fetch_fx_to_usd returns USD-per-JPY (inverted); 1 / 154.25 -> 154.25 JPY/USD.
+    monkeypatch.setattr(
+        "app.data.marking.fetch_fx_to_usd",
+        lambda currencies, **_kw: {
+            "USD": (1.0, date(2026, 12, 9)),
+            "JPY": (1.0 / 154.25, date(2026, 12, 9)),
+        },
+    )
+    resp = client.get("/api/fx/rates")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["base"] == "USD"
+    assert body["rates"]["JPY"] == pytest.approx(154.25)
+    assert body["as_of"]["JPY"] == "2026-12-09"
+    assert "USDJPY=X" in body["source"]
+
+    # Fail-closed when upstream FX fetch fails (never caches failure, never guesses a rate).
+    warm_cache.clear()
+    monkeypatch.setattr(
+        "app.data.marking.fetch_fx_to_usd",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("yfinance timeout")),
+    )
+    degraded = client.get("/api/fx/rates")
+    assert degraded.status_code == 200
+    assert degraded.json()["rates"] == {}
+
+    # Japanese methodology endpoint carries Phase 49/50 Japanese sections without English headings.
+    ja_doc = client.get("/api/docs/methodology?lang=ja")
+    assert ja_doc.status_code == 200
+    assert "9シナリオ一括ストレス評価" in ja_doc.text
+    assert "円建て（JPY）ストレス表示" in ja_doc.text
+    assert "### Worked example" not in ja_doc.text

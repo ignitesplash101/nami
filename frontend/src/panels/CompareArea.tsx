@@ -30,11 +30,13 @@ export function CompareArea({
   history,
   factorMeta,
   nav,
+  currency: displayCurrency,
   onOpenEnvelope
 }: {
   history: SessionRunEntry[];
   factorMeta: FactorMetadataMap;
   nav: number | null;
+  currency?: string;
   onOpenEnvelope: (envelope: ScenarioRunResponse, canonical?: ScenarioResult | null) => void;
 }) {
   const { lang, ja, t } = useLanguage();
@@ -118,7 +120,7 @@ export function CompareArea({
   const pnlA = resA.portfolio_pnl.total_pnl;
   const pnlB = resB.portfolio_pnl.total_pnl;
   const deltaPnl = pnlB - pnlA;
-  const currency = resA.reporting_currency ?? "USD";
+  const currency = displayCurrency ?? resA.reporting_currency ?? "USD";
 
   return (
     <section className="compare-area" aria-label={t("Compare")}>
