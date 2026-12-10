@@ -1,6 +1,19 @@
 import { Suspense, lazy, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { BarChart3, Check, Copy, Download, ImageDown, PencilLine, Save, Share2, SlidersHorizontal } from "lucide-react";
+import {
+  BarChart3,
+  Check,
+  Copy,
+  Download,
+  ImageDown,
+  PencilLine,
+  RefreshCw,
+  Save,
+  Search,
+  Share2,
+  SlidersHorizontal,
+  X
+} from "lucide-react";
 import {
   buildPositionValuations,
   buildWaterfallData,
@@ -104,6 +117,8 @@ export const ResultsPanel = memo(function ResultsPanel({
   setValuationSort,
   isRunning = false,
   isStale = false,
+  contextDriftNotice = null,
+  onRerunCurrent,
   scrollRef,
   onOpenBook,
   resultsTab,
@@ -137,6 +152,10 @@ export const ResultsPanel = memo(function ResultsPanel({
   isRunning?: boolean;
   // Prior results stay on screen, dimmed + aria-busy, while a re-run streams.
   isStale?: boolean;
+  // Surfaced when the user changes the sidebar portfolio or composer prompt
+  // after a live run so stale results cannot be misread as the new selection.
+  contextDriftNotice?: string | null;
+  onRerunCurrent?: () => void;
   scrollRef?: RefObject<HTMLElement>;
   // Empty-state CTA into the "Your book" area (free pre-run analytics).
   onOpenBook?: () => void;
@@ -208,6 +227,8 @@ export const ResultsPanel = memo(function ResultsPanel({
   // waterfall's "group" zoom rolls the SAME numbers up, so views reconcile by
   // construction.
   const [driversView, setDriversView] = useState<DriversView>("transmission");
+  const [holdingQuery, setHoldingQuery] = useState("");
+  const [holdingPolarity, setHoldingPolarity] = useState<"all" | "losses" | "gains">("all");
   const zoom = driversView === "group" ? "group" : "factor";
   const waterfallCardRef = useRef<HTMLDivElement>(null);
   const waterfallFullscreen = useFullscreen(waterfallCardRef, {
@@ -391,6 +412,59 @@ export const ResultsPanel = memo(function ResultsPanel({
         : [],
     [pending]
   );
+  useEffect(() => {
+    setHoldingQuery("");
+    setHoldingPolarity("all");
+  }, [pending]);
+  const holdingFilterCounts = useMemo(() => {
+    const rows = holdingMemo?.rows ?? [];
+    let losses = 0;
+    let gains = 0;
+    for (const row of rows) {
+      if (row.total < 0) losses += 1;
+      else if (row.total > 0) gains += 1;
+    }
+    return { total: rows.length, losses, gains };
+  }, [holdingMemo]);
+  const normalizedHoldingQuery = holdingQuery.trim().toUpperCase();
+  const holdingFilterActive = normalizedHoldingQuery.length > 0 || holdingPolarity !== "all";
+  const filteredHoldingMemo = useMemo(() => {
+    if (!holdingMemo) return null;
+    if (!holdingFilterActive) return holdingMemo;
+    return {
+      ...holdingMemo,
+      rows: holdingMemo.rows.filter((row) => {
+        if (normalizedHoldingQuery && !row.ticker.toUpperCase().includes(normalizedHoldingQuery)) {
+          return false;
+        }
+        if (holdingPolarity === "losses" && row.total >= 0) return false;
+        if (holdingPolarity === "gains" && row.total <= 0) return false;
+        return true;
+      })
+    };
+  }, [holdingMemo, holdingFilterActive, normalizedHoldingQuery, holdingPolarity]);
+  const filteredTickerTotals = useMemo(() => {
+    if (!holdingFilterActive) return sortedTickerTotals;
+    return sortedTickerTotals.filter(([ticker, total]) => {
+      if (normalizedHoldingQuery && !ticker.toUpperCase().includes(normalizedHoldingQuery)) {
+        return false;
+      }
+      if (holdingPolarity === "losses" && total >= 0) return false;
+      if (holdingPolarity === "gains" && total <= 0) return false;
+      return true;
+    });
+  }, [sortedTickerTotals, holdingFilterActive, normalizedHoldingQuery, holdingPolarity]);
+  const filteredValuations = useMemo(() => {
+    if (!holdingFilterActive) return sortedValuations;
+    return sortedValuations.filter((row) => {
+      if (normalizedHoldingQuery && !row.ticker.toUpperCase().includes(normalizedHoldingQuery)) {
+        return false;
+      }
+      if (holdingPolarity === "losses" && row.delta >= 0) return false;
+      if (holdingPolarity === "gains" && row.delta <= 0) return false;
+      return true;
+    });
+  }, [sortedValuations, holdingFilterActive, normalizedHoldingQuery, holdingPolarity]);
 
   if (!envelope) {
     if (isRunning) {
@@ -713,13 +787,101 @@ export const ResultsPanel = memo(function ResultsPanel({
                   </p>
                 </div>
               </div>
-              <HoldingImpactChart
-                model={holding}
-                showDollars={showDollars}
-                nav={nav}
-                currency={currency}
-                initialRows={isPhone ? 6 : 10}
-              />
+              {holdingFilterCounts.total >= 5 ? (
+                <div
+                  className="holdings-filter-bar"
+                  role="search"
+                  aria-label={lang === "ja" ? "銘柄を絞り込む" : "Filter holdings"}
+                >
+                  <div className="holdings-search-box">
+                    <Search size={14} aria-hidden="true" />
+                    <input
+                      type="search"
+                      value={holdingQuery}
+                      onChange={(event) => setHoldingQuery(event.target.value)}
+                      placeholder={
+                        lang === "ja"
+                          ? "銘柄コードで絞り込み（例: NVDA, 7203.T）…"
+                          : "Filter by ticker (e.g. NVDA, AAPL)…"
+                      }
+                      aria-label={lang === "ja" ? "銘柄コードで絞り込み" : "Filter holdings by ticker"}
+                    />
+                    {holdingQuery ? (
+                      <button
+                        type="button"
+                        className="holdings-clear-btn"
+                        aria-label={lang === "ja" ? "検索をクリア" : "Clear ticker filter"}
+                        onClick={() => setHoldingQuery("")}
+                      >
+                        <X size={13} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </div>
+                  <ChoiceGroup<"all" | "losses" | "gains">
+                    ariaLabel={lang === "ja" ? "損益方向フィルター" : "Holding direction filter"}
+                    className="segmented holdings-polarity"
+                    value={holdingPolarity}
+                    onChange={setHoldingPolarity}
+                    options={[
+                      {
+                        key: "all",
+                        label:
+                          lang === "ja"
+                            ? `すべて (${holdingFilterCounts.total})`
+                            : `All (${holdingFilterCounts.total})`
+                      },
+                      {
+                        key: "losses",
+                        label:
+                          lang === "ja"
+                            ? `下落 (${holdingFilterCounts.losses})`
+                            : `Losses (${holdingFilterCounts.losses})`,
+                        disabled: holdingFilterCounts.losses === 0
+                      },
+                      {
+                        key: "gains",
+                        label:
+                          lang === "ja"
+                            ? `上昇 (${holdingFilterCounts.gains})`
+                            : `Gains (${holdingFilterCounts.gains})`,
+                        disabled: holdingFilterCounts.gains === 0
+                      }
+                    ]}
+                  />
+                  {holdingFilterActive ? (
+                    <span className="holdings-filter-meta">
+                      {lang === "ja"
+                        ? `${holdingFilterCounts.total}銘柄中 ${filteredHoldingMemo?.rows.length ?? 0}件を表示`
+                        : `Showing ${filteredHoldingMemo?.rows.length ?? 0} of ${holdingFilterCounts.total}`}
+                      <button
+                        type="button"
+                        className="scenario-clear-btn"
+                        onClick={() => {
+                          setHoldingQuery("");
+                          setHoldingPolarity("all");
+                        }}
+                      >
+                        {lang === "ja" ? "リセット" : "Reset"}
+                      </button>
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+              {filteredHoldingMemo && filteredHoldingMemo.rows.length > 0 ? (
+                <HoldingImpactChart
+                  model={filteredHoldingMemo}
+                  showDollars={showDollars}
+                  nav={nav}
+                  currency={currency}
+                  initialRows={holdingFilterActive ? filteredHoldingMemo.rows.length : isPhone ? 6 : 10}
+                />
+              ) : (
+                <p className="muted holdings-empty-match">
+                  {lang === "ja"
+                    ? `「${holdingQuery.trim() || holdingPolarity}」に一致する銘柄がありません。`
+                    : `No holdings match "${holdingQuery.trim() || holdingPolarity}".`}
+                </p>
+              )}
             </div>
           ) : null}
           {positionsMounted ? (
@@ -746,7 +908,7 @@ export const ResultsPanel = memo(function ResultsPanel({
                 </tr>
               </thead>
               <tbody>
-                {sortedTickerTotals.map(([ticker, total]) => (
+                {filteredTickerTotals.map(([ticker, total]) => (
                     <tr key={ticker}>
                       <td>{ticker}</td>
                       <td className="num">{formatPercent(result.portfolio_holdings[ticker] ?? 0)}</td>
@@ -792,7 +954,7 @@ export const ResultsPanel = memo(function ResultsPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    {sortedValuations.map((row) => (
+                    {filteredValuations.map((row) => (
                       <tr key={row.ticker}>
                         <td>{row.ticker}</td>
                         <td className="num">{formatPercent(row.weight, 1)}</td>
@@ -1031,6 +1193,21 @@ export const ResultsPanel = memo(function ResultsPanel({
       className={`results-stack${isStale ? " is-stale" : ""}`}
       aria-busy={isStale || undefined}
     >
+      {contextDriftNotice ? (
+        <div className="context-drift-banner" role="status">
+          <span>{contextDriftNotice}</span>
+          {onRerunCurrent ? (
+            <button
+              type="button"
+              className="ghost-button context-drift-btn"
+              onClick={onRerunCurrent}
+            >
+              <RefreshCw size={13} aria-hidden="true" />{" "}
+              {lang === "ja" ? "今すぐ実行" : "Run now"}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <div className="results-answer-band">
         <ScenarioReadout
           result={result}

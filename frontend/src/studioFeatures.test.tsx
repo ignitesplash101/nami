@@ -456,4 +456,60 @@ describe("LanguageProvider & Japanese MethodologyDrawer", () => {
     expect(screen.getByText("Δ€")).toBeInTheDocument();
     expect(screen.getByText(/Notional EUR view/)).toBeInTheDocument();
   });
+
+  it("renders context-drift banner with 1-click re-run and filters Positions by ticker and polarity", () => {
+    const onRerun = vi.fn();
+    const env = makeEnvelope({
+      portfolio_holdings: { AAPL: 0.25, MSFT: 0.25, NVDA: 0.2, GLD: 0.15, XLE: 0.15 },
+      portfolio_pnl: {
+        total_pnl: -0.08,
+        by_factor_naive: { SPY: -0.08 },
+        by_factor_conditional_shapley: { SPY: -0.08 },
+        by_factor_conditional_shapley_explicit: { SPY: -0.08 },
+        by_factor_conditional_shapley_grouped: { market: -0.08 },
+        by_ticker_factor: { AAPL: -0.03, MSFT: -0.03, NVDA: -0.05, GLD: 0.02, XLE: 0.01 },
+        by_ticker_periphery: { AAPL: 0, MSFT: 0, NVDA: 0, GLD: 0, XLE: 0 },
+        by_ticker_total: { AAPL: -0.03, MSFT: -0.03, NVDA: -0.05, GLD: 0.02, XLE: 0.01 }
+      }
+    });
+    render(
+      <ResultsPanel
+        envelope={env}
+        factorMeta={{}}
+        displayMode="pct"
+        setDisplayMode={() => {}}
+        contextDriftNotice="Showing results for US Tech Growth — run to evaluate Japan Equity."
+        onRerunCurrent={onRerun}
+        navInput="100000"
+        setNavInput={() => {}}
+        valuationSort={{ key: "delta", dir: "asc" }}
+        setValuationSort={() => {}}
+        canDecompose={false}
+        isDecomposing={false}
+        decomposeProgress={null}
+        onDecompose={() => {}}
+        onOpenMethodology={() => {}}
+        canSave={false}
+        onSave={() => {}}
+      />
+    );
+
+    expect(
+      screen.getByText("Showing results for US Tech Growth — run to evaluate Japan Equity.")
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Run now" }));
+    expect(onRerun).toHaveBeenCalledTimes(1);
+
+    // Positions filter bar activates for >= 5 holdings
+    fireEvent.click(screen.getByRole("tab", { name: "Positions" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Gains (2)" }));
+    expect(screen.getByText("Showing 2 of 5")).toBeInTheDocument();
+
+    const search = screen.getByLabelText("Filter holdings by ticker");
+    fireEvent.change(search, { target: { value: "GLD" } });
+    expect(screen.getByText("Showing 1 of 5")).toBeInTheDocument();
+
+    fireEvent.change(search, { target: { value: "NOPE" } });
+    expect(screen.getByText(/No holdings match "NOPE"/)).toBeInTheDocument();
+  });
 });

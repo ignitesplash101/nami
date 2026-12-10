@@ -1027,6 +1027,97 @@ export default function App() {
     />
   );
 
+  const localizedPortfolioName =
+    selectedPortfolio && lang === "ja"
+      ? ja?.portfolios[selectedPortfolio.key]?.name ?? selectedPortfolio.name
+      : selectedPortfolio?.name;
+
+  const recentRuns = useMemo(() => {
+    if (runHistory.length < 2) return [];
+    const books = new Set(runHistory.map((item) => item.envelope.result.portfolio_name));
+    const multiBook = books.size > 1;
+    return [...runHistory]
+      .reverse()
+      .slice(0, 5)
+      .map((entry) => {
+        const res = entry.envelope.result;
+        const rawText = res.scenario_text.trim();
+        const sample = scenarios.find((s) => s.text.trim() === rawText);
+        const title = sample
+          ? lang === "ja"
+            ? ja?.samples[sample.key]?.name ?? sample.name
+            : sample.name
+          : rawText.length > 26
+            ? `${rawText.slice(0, 25).trimEnd()}…`
+            : rawText;
+        const bookLabel = multiBook
+          ? lang === "ja"
+            ? ja?.portfolios[res.portfolio_key]?.name ?? res.portfolio_name
+            : res.portfolio_name
+          : null;
+        return {
+          entry,
+          title,
+          bookLabel,
+          pnl: res.portfolio_pnl.total_pnl,
+          active: entry.envelope === resultEnvelope
+        };
+      });
+  }, [runHistory, scenarios, lang, ja, resultEnvelope]);
+
+  const contextDriftNotice = useMemo<string | null>(() => {
+    if (!resultEnvelope || isRunning || resultOrigin !== "live" || sharedSnapshotNotice) {
+      return null;
+    }
+    const res = resultEnvelope.result;
+    const activeBookKey = portfolioMode === "sample" ? portfolioKey : "custom";
+    const activeBookLabel =
+      portfolioMode === "sample"
+        ? localizedPortfolioName ?? portfolioKey
+        : customName.trim() || "Custom Book";
+    const resultBookLabel =
+      lang === "ja"
+        ? ja?.portfolios[res.portfolio_key]?.name ?? res.portfolio_name
+        : res.portfolio_name;
+    const portfolioChanged =
+      activeBookKey !== res.portfolio_key ||
+      (activeBookKey === "custom" && activeBookLabel !== res.portfolio_name);
+    const composerCanonical =
+      scenarioDraftMode === "sample" && selectedScenario
+        ? selectedScenario.text.trim()
+        : scenarioText.trim();
+    const scenarioChanged =
+      Boolean(composerCanonical) && composerCanonical !== res.scenario_text.trim();
+    if (!portfolioChanged && !scenarioChanged) return null;
+    if (portfolioChanged && scenarioChanged) {
+      return lang === "ja"
+        ? `${resultBookLabel} の前回結果を表示中です（ポートフォリオとシナリオが変更されました）。`
+        : `Showing previous results for ${resultBookLabel} — portfolio and scenario changed.`;
+    }
+    if (portfolioChanged) {
+      return lang === "ja"
+        ? `${resultBookLabel} の結果を表示中です — ${activeBookLabel} を評価するには再実行してください。`
+        : `Showing results for ${resultBookLabel} — run to evaluate ${activeBookLabel}.`;
+    }
+    return lang === "ja"
+      ? "前回のシナリオ結果を表示中です — 更新したシナリオを評価するには再実行してください。"
+      : "Showing previous scenario — run to evaluate the updated prompt.";
+  }, [
+    resultEnvelope,
+    isRunning,
+    resultOrigin,
+    sharedSnapshotNotice,
+    portfolioMode,
+    portfolioKey,
+    localizedPortfolioName,
+    customName,
+    lang,
+    ja,
+    scenarioDraftMode,
+    selectedScenario,
+    scenarioText
+  ]);
+
   const scenarioInput = (
     <>
       <ScenarioPanel
@@ -1046,6 +1137,53 @@ export default function App() {
         latestClose={access?.latest_market_date ?? ""}
         textareaRef={scenarioTextareaRef}
       />
+
+      {recentRuns.length >= 2 ? (
+        <nav
+          className="recent-runs-strip"
+          aria-label={lang === "ja" ? "最近の実行結果" : "Recent session runs"}
+        >
+          <span className="recent-runs-label">
+            {lang === "ja" ? "最近の実行" : "Recent runs"}
+          </span>
+          <div className="recent-runs-list">
+            {recentRuns.map((item) => (
+              <button
+                key={item.entry.id}
+                type="button"
+                className={`recent-run-chip${item.active ? " active" : ""}`}
+                aria-current={item.active ? "true" : undefined}
+                onClick={() => {
+                  setResultEnvelope(item.entry.envelope);
+                  setCanonicalSnapshot(
+                    item.entry.canonical !== undefined
+                      ? item.entry.canonical
+                      : item.entry.envelope.result
+                  );
+                  setResultOrigin(item.entry.envelope.cache_key ? "live" : "saved");
+                  setSharedSnapshotNotice(null);
+                }}
+              >
+                <span className="recent-run-title">
+                  {item.bookLabel ? `${item.bookLabel} · ` : ""}
+                  {item.title}
+                </span>
+                <span className={`recent-run-pnl ${item.pnl < 0 ? "down" : item.pnl > 0 ? "up" : ""}`}>
+                  {item.pnl > 0 ? "+" : ""}
+                  {formatPercent(item.pnl, 1)}
+                </span>
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="ghost-button recent-runs-compare"
+            onClick={() => setActiveArea("compare")}
+          >
+            {lang === "ja" ? "比較する →" : "Compare →"}
+          </button>
+        </nav>
+      ) : null}
 
       {resultEnvelope?.result.narrative_mode === "analog_only" ? (
         <BackdatedModeBanner
@@ -1095,6 +1233,8 @@ export default function App() {
       setValuationSort={setValuationSort}
       isRunning={isRunning}
       isStale={isRunning && resultEnvelope != null}
+      contextDriftNotice={contextDriftNotice}
+      onRerunCurrent={handleRun}
       scrollRef={resultsRef}
       onOpenBook={openBookArea}
       resultsTab={resultsTab}
@@ -1255,10 +1395,6 @@ export default function App() {
     ? activeArea
     : "scenario";
   const isScenarioArea = effectiveArea === "scenario";
-  const localizedPortfolioName =
-    selectedPortfolio && lang === "ja"
-      ? ja?.portfolios[selectedPortfolio.key]?.name ?? selectedPortfolio.name
-      : selectedPortfolio?.name;
 
   // Surface every completed run: scroll to results when the user is looking,
   // else a visual-only toast + a scroll deferred until they return. Placed AFTER

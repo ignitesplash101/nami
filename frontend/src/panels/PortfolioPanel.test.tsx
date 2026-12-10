@@ -313,4 +313,31 @@ describe("PortfolioPanel holdings context", () => {
     expect(validatePortfolio).toHaveBeenCalledTimes(1);
     expect(validatePortfolio).toHaveBeenCalledWith({ CURRENT: 1 });
   });
+
+  it("expands +N more holdings in the rail and normalizes unbalanced custom weights", () => {
+    const bigHoldings: Record<string, number> = {};
+    for (let i = 1; i <= 10; i++) bigHoldings[`T${i}`] = 0.1;
+    const sampleView = renderSamplePanel(bigHoldings);
+    const list = screen.getByRole("list", { name: "Largest holdings" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(8);
+    const moreBtn = screen.getByRole("button", { name: "+2 more" });
+    fireEvent.click(moreBtn);
+    expect(within(list).getAllByRole("listitem")).toHaveLength(10);
+    expect(screen.getByRole("button", { name: "Show top 8" })).toBeInTheDocument();
+    sampleView.unmount();
+
+    render(
+      <CustomPanelHarness
+        initialRows={[
+          { id: "r1", ticker: "AAPL", weight: "0.3" },
+          { id: "r2", ticker: "MSFT", weight: "0.5" }
+        ]}
+      />
+    );
+    expect(screen.getByText("Total weight: 80.0%")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Normalize to 100%" }));
+    expect(screen.getByText("Total weight: 100.0%")).toBeInTheDocument();
+    expect(screen.getByLabelText("Weight for holding 1")).toHaveValue("0.3750");
+    expect(screen.getByLabelText("Weight for holding 2")).toHaveValue("0.6250");
+  });
 });

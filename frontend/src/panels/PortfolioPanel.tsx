@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { Table2, Trash2, Upload } from "lucide-react";
 import { toApiError, validatePortfolio } from "../api";
@@ -92,6 +92,39 @@ export function PortfolioPanel({
   }
 
   const admin = Boolean(access?.permissions.custom_portfolio);
+  const weightSumInfo = (() => {
+    if (isShares) return null;
+    let total = 0;
+    let count = 0;
+    for (const row of customRows) {
+      if (!normalizeTicker(row.ticker)) continue;
+      const val = Number(row.weight);
+      if (Number.isFinite(val) && val > 0) {
+        total += val;
+        count += 1;
+      }
+    }
+    if (count === 0) return null;
+    const isPctScale = total > 2;
+    const pctDisplay = isPctScale ? total : total * 100;
+    const balanced = Math.abs(pctDisplay - 100) <= 0.5;
+    return { total, isPctScale, pctDisplay, balanced };
+  })();
+
+  function normalizeCustomWeights() {
+    if (!weightSumInfo || weightSumInfo.total <= 0) return;
+    const targetScale = weightSumInfo.isPctScale ? 100 : 1;
+    const digits = weightSumInfo.isPctScale ? 2 : 4;
+    const next = customRows.map((row) => {
+      const val = Number(row.weight);
+      if (!normalizeTicker(row.ticker) || !Number.isFinite(val) || val <= 0) return row;
+      return {
+        ...row,
+        weight: ((val / weightSumInfo.total) * targetScale).toFixed(digits)
+      };
+    });
+    updateCustomRows(next);
+  }
   return (
     <section className="panel">
       <div className="panel-title">
@@ -221,6 +254,24 @@ export function PortfolioPanel({
               </div>
             ))}
           </div>
+          {weightSumInfo ? (
+            <div className={`weight-total-bar ${weightSumInfo.balanced ? "is-ok" : "is-warn"}`}>
+              <span>
+                {lang === "ja"
+                  ? `合計ウェイト: ${weightSumInfo.pctDisplay.toFixed(1)}%`
+                  : `Total weight: ${weightSumInfo.pctDisplay.toFixed(1)}%`}
+              </span>
+              {!weightSumInfo.balanced ? (
+                <button
+                  type="button"
+                  className="weight-normalize-btn"
+                  onClick={normalizeCustomWeights}
+                >
+                  {lang === "ja" ? "100%に正規化" : "Normalize to 100%"}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           <div className="button-row">
             <button
               className="ghost-button"
@@ -307,8 +358,14 @@ export function summarizeTopHoldings(
 }
 
 function MiniHoldings({ holdings }: { holdings: Record<string, number> }) {
-  const { t } = useLanguage();
-  const summary = summarizeTopHoldings(holdings, 8);
+  const { lang, t } = useLanguage();
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    setExpanded(false);
+  }, [holdings]);
+  const totalCount = Object.keys(holdings).length;
+  const topSummary = summarizeTopHoldings(holdings, 8);
+  const summary = expanded ? summarizeTopHoldings(holdings, totalCount) : topSummary;
   if (!summary.rows.length) {
     return <p className="muted mini-holdings-empty">{t("No holdings available.")}</p>;
   }
@@ -322,7 +379,10 @@ function MiniHoldings({ holdings }: { holdings: Record<string, number> }) {
           coverage: formatPercent(summary.coverage, 1)
         })}
       </p>
-      <ol className="mini-holdings-list" aria-label="Largest holdings">
+      <ol
+        className={`mini-holdings-list${expanded ? " is-expanded" : ""}`}
+        aria-label="Largest holdings"
+      >
         {summary.rows.map((row) => (
           <li key={row.ticker}>
             <span className="mini-holding-ticker">{row.ticker}</span>
@@ -333,8 +393,19 @@ function MiniHoldings({ holdings }: { holdings: Record<string, number> }) {
           </li>
         ))}
       </ol>
-      {summary.remaining ? (
-        <p className="mini-holdings-more">{t("+{count} more", { count: summary.remaining })}</p>
+      {topSummary.remaining > 0 ? (
+        <button
+          type="button"
+          className="mini-holdings-more mini-holdings-more-btn"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          {expanded
+            ? lang === "ja"
+              ? "上位8件のみ表示"
+              : "Show top 8"
+            : t("+{count} more", { count: topSummary.remaining })}
+        </button>
       ) : null}
     </div>
   );
