@@ -51,12 +51,10 @@ import {
   resolveFxRate
 } from "../currency";
 import { RiskDiagnostics } from "./AttributionControl";
-import { HoldingImpactChart } from "./HoldingImpactChart";
 import { SortableTh } from "./primitives";
 import { ScenarioReadout } from "./ScenarioReadout";
 import { TransmissionChart } from "./TransmissionChart";
 import { WaterfallChart } from "./WaterfallChart";
-import { WhatIfStrip } from "./WhatIfStrip";
 import type {
   DisplayCurrency,
   DisplayFxRatesResponse,
@@ -66,8 +64,8 @@ import type {
   ScenarioRunResponse
 } from "../types";
 
-// Admin-only / secondary drill tabs stay out of the initial JS bundle and never
-// mount (or trigger lazy WaterfallSvg downloads) until the user opens that tab.
+// Admin-only / secondary drill tabs & post-run overlays stay out of the initial
+// mobile/desktop JS bundle until a result lands or the user opens that tab.
 const AdjustmentPanel = lazy(() =>
   import("../AdjustmentPanel").then((m) => ({ default: m.AdjustmentPanel }))
 );
@@ -79,6 +77,12 @@ const CoherencePanel = lazy(() =>
 );
 const ExposureBreakdown = lazy(() =>
   import("./ExposureBreakdown").then((m) => ({ default: m.ExposureBreakdown }))
+);
+const HoldingImpactChart = lazy(() =>
+  import("./HoldingImpactChart").then((m) => ({ default: m.HoldingImpactChart }))
+);
+const WhatIfStrip = lazy(() =>
+  import("./WhatIfStrip").then((m) => ({ default: m.WhatIfStrip }))
 );
 
 /** Results sub-tabs: the answer band (readout, evidence, toolbar, NAV metric)
@@ -868,13 +872,17 @@ export const ResultsPanel = memo(function ResultsPanel({
                 </div>
               ) : null}
               {filteredHoldingMemo && filteredHoldingMemo.rows.length > 0 ? (
-                <HoldingImpactChart
-                  model={filteredHoldingMemo}
-                  showDollars={showDollars}
-                  nav={nav}
-                  currency={currency}
-                  initialRows={holdingFilterActive ? filteredHoldingMemo.rows.length : isPhone ? 6 : 10}
-                />
+                <Suspense fallback={null}>
+                  <HoldingImpactChart
+                    model={filteredHoldingMemo}
+                    showDollars={showDollars}
+                    nav={nav}
+                    currency={currency}
+                    initialRows={
+                      holdingFilterActive ? filteredHoldingMemo.rows.length : isPhone ? 6 : 10
+                    }
+                  />
+                </Suspense>
               ) : (
                 <p className="muted holdings-empty-match">
                   {lang === "ja"
@@ -1401,15 +1409,17 @@ export const ResultsPanel = memo(function ResultsPanel({
         ) : null}
         </div>
       </div>
-      <WhatIfStrip
-        key={`${result.market_date}:${result.scenario_text}:${result.portfolio_pnl.total_pnl}`}
-        totalPnl={result.portfolio_pnl.total_pnl}
-        nav={nav}
-        currency={currency}
-        factorShocks={result.factor_shocks}
-        holdings={result.portfolio_holdings}
-        byTickerTotal={result.portfolio_pnl.by_ticker_total}
-      />
+      <Suspense fallback={null}>
+        <WhatIfStrip
+          key={`${result.market_date}:${result.scenario_text}:${result.portfolio_pnl.total_pnl}`}
+          totalPnl={result.portfolio_pnl.total_pnl}
+          nav={nav}
+          currency={currency}
+          factorShocks={result.factor_shocks}
+          holdings={result.portfolio_holdings}
+          byTickerTotal={result.portfolio_pnl.by_ticker_total}
+        />
+      </Suspense>
       <Tabs
         className="results-tabs"
         idBase="results"

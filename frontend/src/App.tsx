@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, BookOpen, Command, Menu, Moon, Sun } from "lucide-react";
+import { Activity, BookOpen, ChevronDown, Command, Menu, Moon, Sun, Table2 } from "lucide-react";
 import { useTheme } from "./theme";
 import { useLanguage } from "./i18n";
 import {
@@ -1545,6 +1545,44 @@ export default function App() {
             "Hypothetical stress tool; not a forecast, not investment advice, not regulatory stress testing, not a substitute for institutional risk management."
           )}
         </div>
+
+        {isMobileOrTablet ? (
+          <button
+            type="button"
+            className="mobile-book-trigger"
+            onClick={openRailDrawer}
+            aria-label={
+              lang === "ja"
+                ? `ポートフォリオを変更（${
+                    portfolioMode === "custom"
+                      ? customName.trim() || "カスタム"
+                      : localizedPortfolioName ?? ""
+                  }）`
+                : `Change portfolio (${
+                    portfolioMode === "custom"
+                      ? customName.trim() || "Custom Book"
+                      : localizedPortfolioName ?? "Portfolio"
+                  })`
+            }
+          >
+            <Table2 size={15} aria-hidden="true" />
+            <span className="mobile-book-name">
+              {portfolioMode === "custom"
+                ? customName.trim() || (lang === "ja" ? "カスタムブック" : "Custom Book")
+                : localizedPortfolioName ?? t("No portfolio")}
+            </span>
+            <span className="mobile-book-meta">
+              {portfolioMode === "sample" && selectedPortfolio
+                ? lang === "ja"
+                  ? `${Object.keys(selectedPortfolio.holdings).length}銘柄`
+                  : `${Object.keys(selectedPortfolio.holdings).length} names`
+                : lang === "ja"
+                  ? "カスタム"
+                  : "Custom"}
+              <ChevronDown size={14} aria-hidden="true" />
+            </span>
+          </button>
+        ) : null}
 
         {sessionExpired && !isAdmin ? (
           <div className="notice session-banner" role="alert">

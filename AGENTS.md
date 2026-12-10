@@ -110,12 +110,12 @@ REQUIRED keys populated. Template: `.env.example`.
 
 ## Phase status
 
-Phases 0–52 shipped (most recently Phase 50: complete Japanese localization
-across diagnostics, methodology, charts, events, and exports, plus free T-1
-USD/JPY stress display; Phase 51: global multi-currency selector tab for
+Phases 0–53 shipped (most recently Phase 51: global multi-currency selector tab for
 USD/JPY/EUR/GBP backed by free T-1 FX rates, NAV conversion & composer UX polish,
 and lazy-bundle slimming; Phase 52: context-drift re-run banner, instant recent-runs
 switcher strip, Positions ticker search & polarity filter, and expandable rail
-holdings + custom weight normalization).
+holdings + custom weight normalization; Phase 53: end-to-end mobile optimization —
+44px single-row phone topbar, 1-tap mobile book bar, redesigned mobile results
+control card, 44px touch-target & iOS anti-zoom hardening, and lazy mobile chunks).
 The full append-only log — one dated entry per phase with scope and rationale —
 lives in [docs/agents/phase-log.md](docs/agents/phase-log.md).
