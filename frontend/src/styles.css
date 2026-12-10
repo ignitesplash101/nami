@@ -958,6 +958,39 @@ input[type="range"]::-moz-range-thumb {
 }
 .scenario-text {
   grid-row: span 2;
+  display: grid;
+  gap: 6px;
+}
+.scenario-text-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.scenario-text-label {
+  display: inline;
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+.scenario-clear-btn {
+  background: transparent;
+  border: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+.scenario-clear-btn:hover {
+  color: var(--accent-ink);
+  background: var(--tint-soft);
 }
 .visitor-scenario-grid .scenario-text {
   grid-row: auto;
@@ -965,12 +998,35 @@ input[type="range"]::-moz-range-thumb {
 }
 .scenario-controls {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: var(--space-3);
   flex-wrap: wrap;
 }
 .scenario-controls .asof-picker {
   margin-top: 0;
+}
+.scenario-shortcut-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+.scenario-shortcut-hint kbd {
+  font-family: inherit;
+  font-size: 0.7rem;
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--code-chip-bg);
+  color: var(--text-2);
+}
+@media (hover: none) {
+  .scenario-shortcut-hint {
+    display: none;
+  }
 }
 
 .scenario-chips-wrap {
@@ -1120,6 +1176,102 @@ input[type="range"]::-moz-range-thumb {
   background: currentColor;
   vertical-align: middle;
   animation: tab-busy-pulse 1.2s ease-in-out infinite;
+}
+
+.tablist-bar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--line);
+}
+.tablist-bar .tablist-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.tablist-bar .tablist {
+  border-bottom: 0;
+}
+.tablist-trailing {
+  display: flex;
+  align-items: center;
+  padding-bottom: 7px;
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+
+.currency-selector {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.currency-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  max-width: 100%;
+}
+.currency-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
+}
+.currency-tabs button:hover:not(:disabled) {
+  color: var(--text);
+}
+.currency-tabs button.active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--line-strong), 0 1px 2px var(--shadow-drawer);
+}
+.currency-tabs button.active .currency-sym {
+  color: var(--accent-ink);
+}
+.currency-tabs button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.currency-sym {
+  font-weight: 700;
+  opacity: 0.85;
+}
+.currency-fx-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-2-line);
+  background: var(--accent-2-soft);
+  color: var(--accent-ink);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .area-tabs .tablist {
@@ -4680,6 +4832,8 @@ th.sortable.num button {
   .segmented button,
   .tablist [role="tab"],
   .results-tabs .tablist [role="tab"],
+  .currency-tabs button,
+  .scenario-clear-btn,
   .kr-chip,
   .chip,
   .guide-link,
@@ -4789,6 +4943,28 @@ th.sortable.num button {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     align-items: stretch;
+  }
+  .scenario-shortcut-hint {
+    display: none;
+  }
+  .tablist-bar {
+    gap: 8px;
+  }
+  .tablist-trailing {
+    width: 100%;
+    padding-bottom: 10px;
+  }
+  .currency-selector {
+    width: 100%;
+  }
+  .currency-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .currency-tabs button {
+    flex: 1 1 auto;
+    padding: 6px 8px;
   }
   .scenario-controls .primary-button {
     width: 100%;

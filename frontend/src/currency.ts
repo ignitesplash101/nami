@@ -1,0 +1,129 @@
+import type {
+  DisplayCurrency,
+  DisplayFxRatesResponse,
+  DisplayUnits,
+  SupportedLanguage
+} from "./types";
+
+export const DISPLAY_CURRENCIES: readonly DisplayCurrency[] = [
+  "USD",
+  "JPY",
+  "EUR",
+  "GBP"
+] as const;
+
+const STORAGE_KEY = "nami-currency";
+
+export const CURRENCY_META: Record<
+  DisplayCurrency,
+  {
+    symbol: string;
+    nameEn: string;
+    nameJa: string;
+    /** Market quote convention: "direct" prints USD/XXX (e.g. USD/JPY 160.73),
+     * "inverse" prints XXX/USD (e.g. EUR/USD 1.080). */
+    pairKind: "direct" | "inverse";
+  }
+> = {
+  USD: { symbol: "$", nameEn: "US Dollar", nameJa: "米ドル", pairKind: "direct" },
+  JPY: { symbol: "¥", nameEn: "Japanese Yen", nameJa: "日本円", pairKind: "direct" },
+  EUR: { symbol: "€", nameEn: "Euro", nameJa: "ユーロ", pairKind: "inverse" },
+  GBP: { symbol: "£", nameEn: "British Pound", nameJa: "英ポンド", pairKind: "inverse" }
+};
+
+export function isDisplayCurrency(value: unknown): value is DisplayCurrency {
+  return typeof value === "string" && (DISPLAY_CURRENCIES as readonly string[]).includes(value);
+}
+
+export function currencySymbol(currency: string): string {
+  return isDisplayCurrency(currency) ? CURRENCY_META[currency].symbol : currency;
+}
+
+export function readPersistedCurrency(): DisplayCurrency {
+  if (typeof window === "undefined") return "USD";
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    return isDisplayCurrency(raw) ? raw : "USD";
+  } catch {
+    return "USD";
+  }
+}
+
+export function persistCurrency(currency: DisplayCurrency): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, currency);
+  } catch {
+    // Storage blocked (private mode / quota) — continue in-memory.
+  }
+}
+
+export function displayModeForCurrency(
+  currency: DisplayCurrency
+): Exclude<DisplayUnits, "pct"> {
+  switch (currency) {
+    case "JPY":
+      return "jpy";
+    case "EUR":
+      return "eur";
+    case "GBP":
+      return "gbp";
+    default:
+      return "usd";
+  }
+}
+
+export function currencyFromDisplayMode(mode: DisplayUnits): DisplayCurrency | null {
+  switch (mode) {
+    case "usd":
+      return "USD";
+    case "jpy":
+      return "JPY";
+    case "eur":
+      return "EUR";
+    case "gbp":
+      return "GBP";
+    default:
+      return null;
+  }
+}
+
+/** Return the T-1 multiplier (target currency units per 1 USD) and as-of date,
+ * or null (fail-closed) when a non-USD rate is missing or non-positive. */
+export function resolveFxRate(
+  currency: DisplayCurrency,
+  fxRates: DisplayFxRatesResponse | null
+): { scale: number; asOf: string | null } | null {
+  if (currency === "USD") return { scale: 1, asOf: null };
+  const raw = fxRates?.rates?.[currency];
+  if (raw == null || !Number.isFinite(raw) || raw <= 0) return null;
+  return { scale: raw, asOf: fxRates?.as_of?.[currency] ?? null };
+}
+
+/** Standard market quote string: "USD/JPY 160.73", "EUR/USD 1.080", "GBP/USD 1.270". */
+export function formatMarketFxQuote(
+  currency: DisplayCurrency,
+  scale: number
+): string {
+  const meta = CURRENCY_META[currency];
+  if (meta.pairKind === "inverse") {
+    return `${currency}/USD ${(1 / scale).toFixed(3)}`;
+  }
+  return `USD/${currency} ${scale.toFixed(2)}`;
+}
+
+/** Full provenance badge text for toolbars, tearsheets, and copied briefs. */
+export function formatFxProvenance(
+  currency: DisplayCurrency,
+  fxRates: DisplayFxRatesResponse | null,
+  lang: SupportedLanguage
+): string | null {
+  if (currency === "USD") return null;
+  const resolved = resolveFxRate(currency, fxRates);
+  if (!resolved) return null;
+  const quote = formatMarketFxQuote(currency, resolved.scale);
+  if (lang === "ja") {
+    return `T-1 為替 ${quote}${resolved.asOf ? ` (${resolved.asOf} 終値)` : ""}`;
+  }
+  return `T-1 ${quote}${resolved.asOf ? ` (${resolved.asOf})` : ""}`;
+}

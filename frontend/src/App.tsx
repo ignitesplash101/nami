@@ -18,6 +18,17 @@ import {
   toApiError
 } from "./api";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ChoiceGroup } from "./ChoiceGroup";
+import {
+  CURRENCY_META,
+  DISPLAY_CURRENCIES,
+  displayModeForCurrency,
+  formatFxProvenance,
+  formatMarketFxQuote,
+  persistCurrency,
+  readPersistedCurrency,
+  resolveFxRate
+} from "./currency";
 // Eager on purpose: its saved-delete overlay lifecycle is covered by a test that
 // cannot resolve a lazy chunk under fake timers, and the panel is small.
 import { SavedScenariosPanel } from "./SavedScenariosPanel";
@@ -59,6 +70,7 @@ import { retryBootGet, settleActiveBootEffect } from "./boot";
 import { useBootRecovery } from "./useBootRecovery";
 import type {
   AccessResponse,
+  DisplayCurrency,
   DisplayFxRatesResponse,
   DisplayUnits,
   EventReplayRow,
@@ -141,7 +153,10 @@ export default function App() {
   // stressed values, position table) is populated out-of-the-box for everyone,
   // incl. visitors. Pure client-side notional scaling — NOT mark-to-market.
   const [navInput, setNavInput] = useState("100000");
-  // Results display: percent (default) vs USD vs JPY (T-1 FX).
+  // Global display currency (persisted in localStorage); fails closed to USD
+  // whenever a non-USD T-1 FX rate is absent.
+  const [selectedCurrency, setSelectedCurrency] = useState<DisplayCurrency>(readPersistedCurrency);
+  // Results display: percent (default) vs selected monetary currency.
   const [displayMode, setDisplayMode] = useState<DisplayUnits>("pct");
   // Position-valuation sort: click a column header to sort, click again to flip.
   // Default = biggest losses first (the decision-relevant view for a shock).
@@ -242,13 +257,20 @@ export default function App() {
   useEffect(() => {
     if (resultEnvelope) {
       const pnl = formatPercent(resultEnvelope.result.portfolio_pnl.total_pnl);
-      const text = resultEnvelope.result.scenario_text.trim();
+      const rawText = resultEnvelope.result.scenario_text.trim();
+      const matchedSample =
+        lang === "ja" ? scenarios.find((item) => item.text.trim() === rawText) : undefined;
+      const text =
+        lang === "ja" && matchedSample
+          ? ja?.samples[matchedSample.key]?.name ?? rawText
+          : rawText;
       const snippet = text.length > 40 ? `${text.slice(0, 39).trimEnd()}…` : text;
       document.title = `${pnl} · ${snippet} — nami`;
     } else {
-      document.title = "nami — scenario explorer";
+      document.title =
+        lang === "ja" ? "nami — シナリオ・エクスプローラー" : "nami — scenario explorer";
     }
-  }, [resultEnvelope]);
+  }, [resultEnvelope, lang, ja, scenarios]);
 
   // One polite live region announces run lifecycle to screen readers with the
   // same stage labels the visual stepper shows. Completion announces the
@@ -719,9 +741,12 @@ export default function App() {
     // a fresh result reads the same regardless of where the sub-tab was parked.
     // (Adjustments/decompositions keep the current sub-tab; see the doc note.)
     setResultsTab("drivers");
-    setDisplayMode((prev) => {
-      if (prev === "jpy" && fxRates?.rates?.JPY) return "jpy";
-      return response.result.portfolio_nav != null || parseNav(navInput) != null ? "usd" : "pct";
+    setDisplayMode(() => {
+      const hasVal = response.result.portfolio_nav != null || parseNav(navInput) != null;
+      if (!hasVal) return "pct";
+      return resolveFxRate(selectedCurrency, fxRates)
+        ? displayModeForCurrency(selectedCurrency)
+        : "usd";
     });
   }
 
@@ -838,14 +863,30 @@ export default function App() {
   // Only build the palette action list when the palette is open/mounted, and
   // memoize on its visible dependencies so keystrokes in scenario/NAV inputs
   // never churn the command list.
-  const usdjpyRate = fxRates?.rates?.JPY ?? null;
+  const resolvedSelectedFx = resolveFxRate(selectedCurrency, fxRates);
+  const effectiveCurrency: DisplayCurrency = resolvedSelectedFx ? selectedCurrency : "USD";
+  const activeFxScale = resolvedSelectedFx?.scale ?? 1;
   const hasResult = resultEnvelope != null;
   const hasReproducibility = Boolean(resultEnvelope?.reproducibility);
   const openBookArea = useCallback(() => setActiveArea("book"), []);
   const setCustomDraftMode = useCallback(() => setScenarioDraftMode("custom"), []);
   const handleForbidden = useCallback(() => void refreshAccess().catch(() => {}), [refreshAccess]);
+  const handleSelectCurrency = useCallback(
+    (next: DisplayCurrency) => {
+      setSelectedCurrency(next);
+      persistCurrency(next);
+      if (resultEnvelope) {
+        const hasVal = resultEnvelope.result.portfolio_nav != null || parseNav(navInput) != null;
+        if (hasVal) setDisplayMode(displayModeForCurrency(next));
+      }
+    },
+    [resultEnvelope, navInput]
+  );
   const commandActions = useMemo<CommandAction[]>(() => {
     if (!paletteMounted) return [];
+    const availableCurrencies = DISPLAY_CURRENCIES.filter(
+      (code) => code === "USD" || resolveFxRate(code, fxRates) != null
+    );
     const list: CommandAction[] = [
       {
         id: "run",
@@ -872,17 +913,25 @@ export default function App() {
         run: toggleTheme
       }
     ];
+    if (availableCurrencies.length > 1) {
+      const nextIdx = (availableCurrencies.indexOf(effectiveCurrency) + 1) % availableCurrencies.length;
+      const nextCcy = availableCurrencies[nextIdx];
+      list.push({
+        id: "cycle-currency",
+        label:
+          lang === "ja"
+            ? `表示通貨を ${CURRENCY_META[nextCcy].symbol} ${nextCcy} に切り替え`
+            : `Switch display currency to ${CURRENCY_META[nextCcy].symbol} ${nextCcy}`,
+        run: () => handleSelectCurrency(nextCcy)
+      });
+    }
     if (hasResult) {
       list.push({
         id: "toggle-units",
         label: t("Toggle display units"),
         run: () =>
           setDisplayMode((mode) =>
-            mode === "pct"
-              ? "usd"
-              : mode === "usd" && usdjpyRate
-                ? "jpy"
-                : "pct"
+            mode === "pct" ? displayModeForCurrency(effectiveCurrency) : "pct"
           )
       });
     }
@@ -923,7 +972,9 @@ export default function App() {
     theme,
     hasResult,
     hasReproducibility,
-    usdjpyRate,
+    effectiveCurrency,
+    fxRates,
+    handleSelectCurrency,
     isAdmin,
     toggleLang,
     toggleTheme,
@@ -1023,12 +1074,12 @@ export default function App() {
     </>
   );
 
-  const activeCurrency = displayMode === "jpy" && usdjpyRate ? "JPY" : "USD";
+  const activeCurrency = effectiveCurrency;
   const activeNotionalNav = useMemo(() => {
     const base = parseNav(navInput);
     if (base == null) return null;
-    return activeCurrency === "JPY" && usdjpyRate ? base * usdjpyRate : base;
-  }, [navInput, activeCurrency, usdjpyRate]);
+    return base * activeFxScale;
+  }, [navInput, activeFxScale]);
 
   const scenarioOutput = (
     <ResultsPanel
@@ -1036,6 +1087,7 @@ export default function App() {
       factorMeta={factorMeta}
       displayMode={displayMode}
       setDisplayMode={setDisplayMode}
+      selectedCurrency={effectiveCurrency}
       fxRates={fxRates}
       navInput={navInput}
       setNavInput={setNavInput}
@@ -1228,6 +1280,51 @@ export default function App() {
       resultsRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: "start" })
   });
 
+  const currencySelectorTab = (
+    <div className="currency-selector">
+      <ChoiceGroup<DisplayCurrency>
+        ariaLabel={lang === "ja" ? "表示通貨" : "Display currency"}
+        className="currency-tabs"
+        value={effectiveCurrency}
+        onChange={handleSelectCurrency}
+        options={DISPLAY_CURRENCIES.map((code) => {
+          const meta = CURRENCY_META[code];
+          const fx = resolveFxRate(code, fxRates);
+          const disabled = code !== "USD" && fx == null;
+          const rateQuote = code !== "USD" && fx ? formatMarketFxQuote(code, fx.scale) : null;
+          const ccyName = lang === "ja" ? meta.nameJa : meta.nameEn;
+          return {
+            key: code,
+            label: (
+              <>
+                <span className="currency-sym" aria-hidden="true">
+                  {meta.symbol}
+                </span>
+                <span>{code}</span>
+              </>
+            ),
+            disabled,
+            title: disabled
+              ? lang === "ja"
+                ? `${ccyName}の T-1 為替レートを取得できません`
+                : `T-1 FX rate for ${code} unavailable`
+              : rateQuote
+                ? `${ccyName} · T-1 ${rateQuote}${fx?.asOf ? ` (${fx.asOf})` : ""}`
+                : ccyName
+          };
+        })}
+      />
+      {effectiveCurrency !== "USD" && resolvedSelectedFx ? (
+        <span
+          className="currency-fx-pill"
+          title={formatFxProvenance(effectiveCurrency, fxRates, lang) ?? undefined}
+        >
+          {formatMarketFxQuote(effectiveCurrency, resolvedSelectedFx.scale)}
+        </span>
+      ) : null}
+    </div>
+  );
+
   return (
     <main className="app-shell">
       <a className="skip-link" href="#workbench">
@@ -1349,6 +1446,7 @@ export default function App() {
           items={areaItems}
           active={effectiveArea}
           onChange={setActiveArea}
+          trailing={currencySelectorTab}
         />
 
         <footer className="app-footer">

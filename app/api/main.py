@@ -1907,10 +1907,10 @@ async def methodology(lang: SupportedLanguage = "en") -> PlainTextResponse:
 
 @api.get("/api/fx/rates", response_model=DisplayFxRatesResponse)
 def display_fx_rates(response: Response) -> DisplayFxRatesResponse:
-    """Free T-1 FX rates (USD base, e.g. JPY) for optional local-currency stress views.
+    """Free T-1 FX rates (USD base: JPY, EUR, GBP) for multi-currency stress views.
 
-    Backed by yfinance `USDJPY=X` + 24h GCS cache + date-keyed process warm cache.
-    Fails closed with empty `rates` if unavailable — never returns a guessed rate.
+    Backed by yfinance FX pairs + 24h GCS cache + date-keyed process warm cache.
+    Fails closed per currency (and empty `rates` on full outage) — never guesses.
     """
     response.headers["Cache-Control"] = "public, max-age=300"
     payload = warm_cache.get_display_fx_rates()

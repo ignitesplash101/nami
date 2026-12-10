@@ -371,16 +371,21 @@ def test_shared_snapshot_lifecycle_and_public_read(client, monkeypatch) -> None:
 
 
 def test_display_fx_rates_endpoint_returns_t1_usdjpy_and_fails_closed(client, monkeypatch) -> None:
-    """GET /api/fx/rates returns free T-1 USD/JPY from yfinance/marking and fails closed on errors."""
+    """GET /api/fx/rates returns free T-1 JPY/EUR/GBP from yfinance/marking and fails closed."""
     from app.factors import warm_cache
 
     warm_cache.clear()
-    # fetch_fx_to_usd returns USD-per-JPY (inverted); 1 / 154.25 -> 154.25 JPY/USD.
+    # fetch_fx_to_usd returns USD-per-unit:
+    # JPY: 1 / 154.25 -> 154.25 JPY/USD
+    # EUR: 1.08 -> 0.9259 EUR/USD
+    # GBP: 1.25 -> 0.8 GBP/USD
     monkeypatch.setattr(
         "app.data.marking.fetch_fx_to_usd",
         lambda currencies, **_kw: {
             "USD": (1.0, date(2026, 12, 9)),
             "JPY": (1.0 / 154.25, date(2026, 12, 9)),
+            "EUR": (1.08, date(2026, 12, 9)),
+            "GBP": (1.25, date(2026, 12, 9)),
         },
     )
     resp = client.get("/api/fx/rates")
@@ -388,8 +393,32 @@ def test_display_fx_rates_endpoint_returns_t1_usdjpy_and_fails_closed(client, mo
     body = resp.json()
     assert body["base"] == "USD"
     assert body["rates"]["JPY"] == pytest.approx(154.25)
+    assert body["rates"]["EUR"] == pytest.approx(round(1.0 / 1.08, 4))
+    assert body["rates"]["GBP"] == pytest.approx(0.8)
     assert body["as_of"]["JPY"] == "2026-12-09"
+    assert body["as_of"]["EUR"] == "2026-12-09"
     assert "USDJPY=X" in body["source"]
+
+    # Partial degradation: if batched fetch raises (e.g. GBP holiday/stale), healthy JPY/EUR survive.
+    warm_cache.clear()
+
+    def _partial_fx(currencies, **_kw):
+        if "GBP" in currencies:
+            raise RuntimeError("GBP stale")
+        out = {"USD": (1.0, date(2026, 12, 9))}
+        if "JPY" in currencies:
+            out["JPY"] = (1.0 / 155.0, date(2026, 12, 9))
+        if "EUR" in currencies:
+            out["EUR"] = (1.10, date(2026, 12, 9))
+        return out
+
+    monkeypatch.setattr("app.data.marking.fetch_fx_to_usd", _partial_fx)
+    partial = client.get("/api/fx/rates")
+    assert partial.status_code == 200
+    partial_rates = partial.json()["rates"]
+    assert partial_rates["JPY"] == pytest.approx(155.0)
+    assert partial_rates["EUR"] == pytest.approx(round(1.0 / 1.10, 4))
+    assert "GBP" not in partial_rates
 
     # Fail-closed when upstream FX fetch fails (never caches failure, never guesses a rate).
     warm_cache.clear()

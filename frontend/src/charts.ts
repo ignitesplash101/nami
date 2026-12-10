@@ -510,7 +510,7 @@ export function formatSignedCurrency(value: number, currency = "USD", digits = 0
  */
 export function parseNav(input: string): number | null {
   if (!input) return null;
-  const cleaned = input.trim().toLowerCase().replace(/[¥￥$,\s]/g, "");
+  const cleaned = input.trim().toLowerCase().replace(/[¥￥$€£,\s]/g, "");
   const match = cleaned.match(/^([0-9]*\.?[0-9]+)([kmb])?$/);
   if (!match) return null;
   const mult = match[2] === "k" ? 1e3 : match[2] === "m" ? 1e6 : match[2] === "b" ? 1e9 : 1;

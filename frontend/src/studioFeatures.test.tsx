@@ -413,8 +413,47 @@ describe("LanguageProvider & Japanese MethodologyDrawer", () => {
     );
     // $100,000 * 150 = ¥15,000,000 -> -10% = -¥1,500,000 -> ¥13,500,000 stressed
     expect(screen.getAllByText("-¥1,500,000").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/¥13,500,000/)).toBeInTheDocument();
+    expect(screen.getByText(/¥15,000,000.*→.*¥13,500,000/)).toBeInTheDocument();
     expect(screen.getByText(/T-1 USD\/JPY 150\.00 \(2026-12-09\)/)).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "¥" })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("renders stress results in EUR with EUR/USD market quote provenance and currency-aware copy", () => {
+    const env = makeEnvelope(); // total_pnl = -0.10
+    render(
+      <ResultsPanel
+        envelope={env}
+        factorMeta={{}}
+        displayMode="eur"
+        selectedCurrency="EUR"
+        setDisplayMode={() => {}}
+        fxRates={{
+          base: "USD",
+          rates: { EUR: 0.9259 },
+          as_of: { EUR: "2026-12-09" },
+          source: "yfinance (USDJPY=X, EURUSD=X, GBPUSD=X)"
+        }}
+        navInput="100000"
+        setNavInput={() => {}}
+        valuationSort={{ key: "delta", dir: "asc" }}
+        setValuationSort={() => {}}
+        canDecompose={false}
+        isDecomposing={false}
+        decomposeProgress={null}
+        onDecompose={() => {}}
+        onOpenMethodology={() => {}}
+        canSave={false}
+        onSave={() => {}}
+      />
+    );
+    // $100,000 * 0.9259 = €92,590 -> -10% = -€9,259 -> €83,331 stressed
+    expect(screen.getAllByText("-€9,259").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/€92,590.*→.*€83,331/)).toBeInTheDocument();
+    expect(screen.getByText(/T-1 EUR\/USD 1\.080 \(2026-12-09\)/)).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "€" })).toHaveAttribute("aria-checked", "true");
+    // Open Positions tab to verify currency-aware Δ€ header & valuation footnote
+    fireEvent.click(screen.getByRole("tab", { name: "Positions" }));
+    expect(screen.getByText("Δ€")).toBeInTheDocument();
+    expect(screen.getByText(/Notional EUR view/)).toBeInTheDocument();
   });
 });

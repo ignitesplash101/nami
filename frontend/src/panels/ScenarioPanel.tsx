@@ -82,12 +82,29 @@ export const ScenarioPanel = memo(function ScenarioPanel({
         </div>
       ) : null}
       <div className="scenario-grid visitor-scenario-grid">
-        <label className="scenario-text">
-          {t("Scenario text")}{" "}
-          {seededFrom ? (
-            <span className="field-note">{t("Seeded from {name}", { name: seededFrom })}</span>
-          ) : null}
+        <div className="scenario-text">
+          <div className="scenario-text-head">
+            <label htmlFor="scenario-text-input" className="scenario-text-label">
+              {t("Scenario text")}{" "}
+              {seededFrom ? (
+                <span className="field-note">{t("Seeded from {name}", { name: seededFrom })}</span>
+              ) : null}
+            </label>
+            {scenarioDraftMode === "custom" && scenarioText.trim() ? (
+              <button
+                type="button"
+                className="scenario-clear-btn"
+                onClick={() => {
+                  setScenarioText("");
+                  textareaRef?.current?.focus();
+                }}
+              >
+                {lang === "ja" ? "クリア" : "Clear"}
+              </button>
+            ) : null}
+          </div>
           <textarea
+            id="scenario-text-input"
             ref={textareaRef}
             className="scenario-text-input"
             value={scenarioText}
@@ -102,7 +119,7 @@ export const ScenarioPanel = memo(function ScenarioPanel({
             disabled={!canEditText}
             placeholder={t("Describe a market shock in plain English.")}
           />
-        </label>
+        </div>
       </div>
       <div className="scenario-controls">
         {isAdmin ? (
@@ -116,6 +133,9 @@ export const ScenarioPanel = memo(function ScenarioPanel({
         <button className="primary-button" onClick={onRun} disabled={runDisabled}>
           {isRunning ? t("Running pipeline...") : t("Run hypothetical stress")}
         </button>
+        <span className="scenario-shortcut-hint" aria-hidden="true">
+          <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd>
+        </span>
       </div>
     </section>
   );

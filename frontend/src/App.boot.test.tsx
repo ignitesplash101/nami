@@ -88,9 +88,9 @@ describe("App bootstrap recovery", () => {
     apiMocks.getFactors.mockResolvedValue([]);
     apiMocks.getDisplayFxRates.mockResolvedValue({
       base: "USD",
-      rates: { JPY: 154.25 },
-      as_of: { JPY: "2026-07-13" },
-      source: "yfinance (USDJPY=X)"
+      rates: { JPY: 154.25, EUR: 0.9259, GBP: 0.7874 },
+      as_of: { JPY: "2026-07-13", EUR: "2026-07-13", GBP: "2026-07-13" },
+      source: "yfinance (USDJPY=X, EURUSD=X, GBPUSD=X)"
     });
     apiMocks.getMethodology.mockResolvedValue("# Methodology");
     apiMocks.getTickerMetadata.mockResolvedValue({});
@@ -184,6 +184,31 @@ describe("App bootstrap recovery", () => {
     expect(screen.queryByRole("tab", { name: "Library" })).toBeNull();
     expect(document.body.style.overflow).toBe("");
 
+    view.unmount();
+  });
+
+  it("exposes a global Currency Selector Tab with persistence and T-1 FX pill", async () => {
+    localStorage.removeItem("nami-currency");
+    const view = render(<App />);
+    await flushAsyncWork();
+
+    const group = screen.getByRole("radiogroup", { name: "Display currency" });
+    expect(group).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "USD" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("radio", { name: "JPY" })).not.toBeDisabled();
+    expect(screen.getByRole("radio", { name: "EUR" })).not.toBeDisabled();
+    expect(screen.getByRole("radio", { name: "GBP" })).not.toBeDisabled();
+
+    act(() => screen.getByRole("radio", { name: "JPY" }).click());
+    expect(screen.getByRole("radio", { name: "JPY" })).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem("nami-currency")).toBe("JPY");
+    expect(screen.getByText("USD/JPY 154.25")).toBeInTheDocument();
+
+    act(() => screen.getByRole("radio", { name: "EUR" }).click());
+    expect(localStorage.getItem("nami-currency")).toBe("EUR");
+    expect(screen.getByText("EUR/USD 1.080")).toBeInTheDocument();
+
+    localStorage.removeItem("nami-currency");
     view.unmount();
   });
 });

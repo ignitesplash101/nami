@@ -438,16 +438,20 @@ def get_regime_indicators(
         return prices
 
 
+DISPLAY_FX_CURRENCIES: tuple[str, ...] = ("JPY", "EUR", "GBP")
+_DISPLAY_FX_SOURCE = "yfinance (USDJPY=X, EURUSD=X, GBPUSD=X)"
+
+
 def get_display_fx_rates(
     *,
     as_of: date | None = None,
     fetch_fn: Callable[..., dict[str, tuple[float, date]]] | None = None,
 ) -> dict[str, Any]:
-    """Return cached free T-1 display FX rates (USD base, e.g. JPY per 1 USD).
+    """Return cached free T-1 display FX rates (USD base, units per 1 USD).
 
-    Uses `app.data.marking.fetch_fx_to_usd({"JPY"}, as_of=target_day)` backed by
-    free yfinance `USDJPY=X` + the 24h GCS market cache. Fails closed with empty
-    `rates` on transient provider outage and never memoizes degraded results.
+    Uses `app.data.marking.fetch_fx_to_usd` for JPY, EUR, and GBP backed by free
+    yfinance FX pairs + the 24h GCS market cache. Fails closed per currency (and
+    with empty `rates` on full outage) without memoizing degraded empty results.
     """
     from app.data.marking import fetch_fx_to_usd as real_fetch_fx
 
@@ -478,25 +482,38 @@ def _build_display_fx_payload(
     target_day: date,
     fetch_fn: Callable[..., dict[str, tuple[float, date]]],
 ) -> dict[str, Any]:
+    rates: dict[str, float] = {}
+    as_of_map: dict[str, str] = {}
     try:
-        fx = fetch_fn({"JPY"}, as_of=target_day)
-        entry = fx.get("JPY")
+        fx = fetch_fn(set(DISPLAY_FX_CURRENCIES), as_of=target_day)
+    except Exception as batch_exc:  # noqa: BLE001 — degrade to per-currency probe
+        fx = {}
+        for ccy in DISPLAY_FX_CURRENCIES:
+            try:
+                single = fetch_fn({ccy}, as_of=target_day)
+                if ccy in single:
+                    fx[ccy] = single[ccy]
+            except Exception:  # noqa: BLE001 — fail closed for unavailable pair
+                continue
+        if not fx:
+            logger.warning(
+                "Display FX rate fetch unavailable for %s: %s",
+                target_day.isoformat(),
+                batch_exc,
+            )
+
+    for ccy in DISPLAY_FX_CURRENCIES:
+        entry = fx.get(ccy)
         if entry is not None and entry[0] > 0:
-            usd_per_jpy, fx_date = entry
-            jpy_per_usd = round(1.0 / float(usd_per_jpy), 4)
-            return {
-                "base": "USD",
-                "rates": {"JPY": jpy_per_usd},
-                "as_of": {"JPY": fx_date.isoformat()},
-                "source": "yfinance (USDJPY=X)",
-            }
-    except Exception as exc:  # noqa: BLE001 — fail closed with empty rates
-        logger.warning("Display FX rate fetch unavailable for %s: %s", target_day.isoformat(), exc)
+            usd_per_unit, fx_date = entry
+            rates[ccy] = round(1.0 / float(usd_per_unit), 4)
+            as_of_map[ccy] = fx_date.isoformat()
+
     return {
         "base": "USD",
-        "rates": {},
-        "as_of": {},
-        "source": "yfinance (USDJPY=X)",
+        "rates": rates,
+        "as_of": as_of_map,
+        "source": _DISPLAY_FX_SOURCE,
     }
 
 

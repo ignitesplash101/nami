@@ -110,12 +110,13 @@ REQUIRED keys populated. Template: `.env.example`.
 
 ## Phase status
 
-Phases 0–50 shipped (most recently Phase 48: Vertex AI streaming API, SSE streaming
-for profile/replay/adjust, Uvicorn keep-alive/proxy tuning, yfinance/GCS retries, and
-frontend auto-reconnect; Phase 49: instant custom-portfolio 9-scenario Stress Pack,
-Ledoit–Wolf coherent shock completion + Mahalanobis plausibility, Hedge & Rebalance
-Explorer, Kuroshio/Washi PNG Tearsheet, 30-day read-only share links, and pre-2019
-vintage backdating; Phase 50: complete Japanese localization across diagnostics,
-methodology, charts, events, and exports, plus free T-1 USD/JPY stress display).
+Phases 0–51 shipped (most recently Phase 49: instant custom-portfolio 9-scenario
+Stress Pack, Ledoit–Wolf coherent shock completion + Mahalanobis plausibility,
+Hedge & Rebalance Explorer, Kuroshio/Washi PNG Tearsheet, 30-day read-only share
+links, and pre-2019 vintage backdating; Phase 50: complete Japanese localization
+across diagnostics, methodology, charts, events, and exports, plus free T-1
+USD/JPY stress display; Phase 51: global multi-currency selector tab for
+USD/JPY/EUR/GBP backed by free T-1 FX rates, NAV conversion & composer UX polish,
+and lazy-bundle slimming).
 The full append-only log — one dated entry per phase with scope and rationale —
 lives in [docs/agents/phase-log.md](docs/agents/phase-log.md).

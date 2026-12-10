@@ -435,10 +435,21 @@ test("bilingual EN/JA switch, What-If overlay, and Compare studio stay accessibl
     ).toBeLessThanOrEqual(overflow.clientWidth + 1);
   }
 
-  // Switch back to English and exercise What-If + Compare tab
+  // Switch back to English and exercise Currency Selector Tab + What-If + Compare tab
   await page.getByRole("button", { name: "英語に切り替え" }).click();
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
   await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+
+  // Switch currency via global Currency Selector Tab: JPY -> EUR -> USD
+  await page.getByRole("radio", { name: "JPY" }).click();
+  await expect(page.locator(".currency-fx-pill")).toHaveText("USD/JPY 154.25");
+  await expect(page.locator(".readout-hero-value")).toContainText("¥");
+  await page.getByRole("radio", { name: "EUR" }).click();
+  await expect(page.locator(".currency-fx-pill")).toHaveText("EUR/USD 1.080");
+  await expect(page.locator(".readout-hero-value")).toContainText("€");
+  await page.getByRole("radio", { name: "USD" }).click();
+  await expect(page.locator(".readout-hero-value")).toContainText("$");
+
   await expect(page.getByRole("button", { name: /Quick What-If/i })).toBeVisible();
   await page.getByRole("button", { name: /Quick What-If/i }).click();
   await page.getByRole("button", { name: "1.5×" }).click();

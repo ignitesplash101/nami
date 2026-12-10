@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import type { SupportedLanguage } from "../types";
+import type { RiskDiagnostic, SupportedLanguage } from "../types";
 
 const STORAGE_KEY = "nami-lang";
 
@@ -15,6 +15,7 @@ export interface JaBundle {
   countries: Record<string, string>;
   groups: Record<string, string>;
   evidenceKeys: Record<string, string>;
+  formatDiagnostic: (diagnostic: RiskDiagnostic, factorName: (key: string) => string) => string;
   glossary: Record<string, { term: string; plain: string; detail?: string; naiveDetail?: string }>;
 }
 

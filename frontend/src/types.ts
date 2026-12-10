@@ -585,4 +585,5 @@ export interface DisplayFxRatesResponse {
   source: string;
 }
 
-export type DisplayUnits = "pct" | "usd" | "jpy";
+export type DisplayCurrency = "USD" | "JPY" | "EUR" | "GBP";
+export type DisplayUnits = "pct" | "usd" | "jpy" | "eur" | "gbp";

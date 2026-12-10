@@ -29,8 +29,15 @@ import { fullscreenChartHeight, useFullscreen, useViewportHeight } from "../useF
 import { useMediaQuery } from "../useMediaQuery";
 import { readTheme } from "../theme";
 import { useLanguage } from "../i18n";
+import {
+  CURRENCY_META,
+  currencyFromDisplayMode,
+  currencySymbol,
+  displayModeForCurrency,
+  formatFxProvenance,
+  resolveFxRate
+} from "../currency";
 import { RiskDiagnostics } from "./AttributionControl";
-import { ExposureBreakdown } from "./ExposureBreakdown";
 import { HoldingImpactChart } from "./HoldingImpactChart";
 import { SortableTh } from "./primitives";
 import { ScenarioReadout } from "./ScenarioReadout";
@@ -38,6 +45,7 @@ import { TransmissionChart } from "./TransmissionChart";
 import { WaterfallChart } from "./WaterfallChart";
 import { WhatIfStrip } from "./WhatIfStrip";
 import type {
+  DisplayCurrency,
   DisplayFxRatesResponse,
   DisplayUnits,
   FactorMetadataMap,
@@ -55,6 +63,9 @@ const MethodologyDiagnostics = lazy(() =>
 );
 const CoherencePanel = lazy(() =>
   import("./CoherencePanel").then((m) => ({ default: m.CoherencePanel }))
+);
+const ExposureBreakdown = lazy(() =>
+  import("./ExposureBreakdown").then((m) => ({ default: m.ExposureBreakdown }))
 );
 
 /** Results sub-tabs: the answer band (readout, evidence, toolbar, NAV metric)
@@ -85,6 +96,7 @@ export const ResultsPanel = memo(function ResultsPanel({
   factorMeta,
   displayMode,
   setDisplayMode,
+  selectedCurrency,
   fxRates = null,
   navInput,
   setNavInput,
@@ -116,6 +128,7 @@ export const ResultsPanel = memo(function ResultsPanel({
   factorMeta: FactorMetadataMap;
   displayMode: DisplayUnits;
   setDisplayMode: (mode: DisplayUnits) => void;
+  selectedCurrency?: DisplayCurrency;
   fxRates?: DisplayFxRatesResponse | null;
   navInput: string;
   setNavInput: (value: string) => void;
@@ -219,25 +232,23 @@ export const ResultsPanel = memo(function ResultsPanel({
   // edits cannot invalidate chart data until dollar display is active. Note
   // `mainAttribution`, `factorRows` and `readoutMethod` do not depend on nav.
   const pending = envelope?.result ?? null;
-  const usdjpyRate =
-    fxRates?.rates?.JPY != null && Number.isFinite(fxRates.rates.JPY) && fxRates.rates.JPY > 0
-      ? fxRates.rates.JPY
-      : null;
-  const usdjpyDate = fxRates?.as_of?.JPY ?? null;
-  const isJpy = displayMode === "jpy" && usdjpyRate != null;
-  const fxScale = isJpy ? usdjpyRate : 1;
-  const currency = isJpy ? "JPY" : pending?.reporting_currency ?? "USD";
+  const modeCurrency = currencyFromDisplayMode(displayMode);
+  const requestedCurrency: DisplayCurrency = selectedCurrency ?? modeCurrency ?? "USD";
+  const resolvedFx = resolveFxRate(requestedCurrency, fxRates);
+  const activeCurrency: DisplayCurrency = resolvedFx ? requestedCurrency : "USD";
+  const fxScale = resolvedFx?.scale ?? 1;
+  const currency =
+    activeCurrency !== "USD" ? activeCurrency : pending?.reporting_currency ?? "USD";
+  const ccySymbol = currencySymbol(currency);
+  const moneyModeKey = displayModeForCurrency(activeCurrency);
   // Shares (MTM) results carry an authoritative marked NAV (read-only); otherwise
   // NAV is a client-side notional knob — instant what-if, no re-run.
   const isMarked = Boolean(pending?.position_quantities);
   const navUsd = isMarked ? pending?.portfolio_nav ?? null : parseNav(navInput);
   const nav = navUsd != null ? navUsd * fxScale : null;
-  const showDollars = nav != null && (displayMode === "usd" || isJpy);
+  const showDollars = nav != null && displayMode !== "pct" && resolvedFx != null;
   const chartNav = showDollars ? nav : null;
-  const fxNote =
-    isJpy && usdjpyRate != null
-      ? `T-1 USD/JPY ${usdjpyRate.toFixed(2)}${usdjpyDate ? ` (${usdjpyDate})` : ""}`
-      : null;
+  const fxNote = formatFxProvenance(activeCurrency, fxRates, lang);
   const maxWaterfallSteps = isPhone ? 9 : 14;
   const mainAttributionMemo = useMemo(
     () => (pending ? selectMainAttribution(pending) : null),
@@ -711,7 +722,11 @@ export const ResultsPanel = memo(function ResultsPanel({
               />
             </div>
           ) : null}
-          {positionsMounted ? <ExposureBreakdown result={result} /> : null}
+          {positionsMounted ? (
+            <Suspense fallback={null}>
+              <ExposureBreakdown result={result} />
+            </Suspense>
+          ) : null}
           <CollapsibleCard
             className="table-card"
             title={t("Name-level contribution")}
@@ -772,7 +787,7 @@ export const ResultsPanel = memo(function ResultsPanel({
                       {isMarked ? sortHeader(t("Mark"), "mark") : null}
                       {sortHeader(t("Value"), "value")}
                       {sortHeader(t("Stressed"), "stressed")}
-                      {sortHeader(currency === "JPY" ? "Δ¥" : "Δ$", "delta")}
+                      {sortHeader(`Δ${ccySymbol}`, "delta")}
                       {sortHeader("Δ%", "deltaPct")}
                     </tr>
                   </thead>
@@ -805,9 +820,13 @@ export const ResultsPanel = memo(function ResultsPanel({
                 </p>
               ) : (
                 <p className="muted">
-                  {lang === "ja"
-                    ? "名目ドル表示 — サンプルウェイト × 運用額（時価評価ではありません）。"
-                    : "Notional dollar view — sample weights × the portfolio value (positions are not marked)."}
+                  {activeCurrency !== "USD"
+                    ? lang === "ja"
+                      ? `名目${CURRENCY_META[activeCurrency].nameJa}換算表示 — サンプルウェイト × 運用額を T-1 為替レートで換算（時価評価ではありません）。`
+                      : `Notional ${activeCurrency} view — sample weights × portfolio value converted at T-1 FX (positions are not marked).`
+                    : lang === "ja"
+                      ? "名目ドル表示 — サンプルウェイト × 運用額（時価評価ではありません）。"
+                      : "Notional dollar view — sample weights × the portfolio value (positions are not marked)."}
                 </p>
               )}
             </CollapsibleCard>
@@ -954,7 +973,7 @@ export const ResultsPanel = memo(function ResultsPanel({
                           <th>#</th>
                           <th>{t("Sub-narrative")}</th>
                           <th className="num">{t("Shapley P&L")}</th>
-                          {hasNav ? <th className="num">$</th> : null}
+                          {hasNav ? <th className="num">{ccySymbol}</th> : null}
                           <th className="num">{t("Relative")}</th>
                         </tr>
                       </thead>
@@ -1105,13 +1124,20 @@ export const ResultsPanel = memo(function ResultsPanel({
             </span>
           ) : (
             <label className="nav-knob">
-              <span>{t("Portfolio value")}</span>
+              <span>
+                {activeCurrency !== "USD"
+                  ? lang === "ja"
+                    ? `${t("Portfolio value")} (USD)`
+                    : `${t("Portfolio value")} (USD)`
+                  : t("Portfolio value")}
+              </span>
               <input
                 value={navInput}
+                list="nami-nav-presets"
                 onChange={(event) => {
                   setNavInput(event.target.value);
                   if (parseNav(event.target.value) != null && displayMode === "pct") {
-                    setDisplayMode("usd");
+                    setDisplayMode(moneyModeKey);
                   }
                 }}
                 onFocus={(event) => event.currentTarget.select()}
@@ -1119,12 +1145,21 @@ export const ResultsPanel = memo(function ResultsPanel({
                 inputMode="decimal"
                 aria-label="Portfolio value (USD) for the dollar view"
               />
+              <datalist id="nami-nav-presets">
+                <option value="100000" />
+                <option value="250000" />
+                <option value="500000" />
+                <option value="1000000" />
+                <option value="5000000" />
+                <option value="10000000" />
+              </datalist>
             </label>
           )}
           {stressedNav != null ? (
             <span
               className={`nav-stressed ${result.portfolio_pnl.total_pnl >= 0 ? "up" : "down"}`}
             >
+              {activeCurrency !== "USD" && nav != null ? `${formatCurrency(nav, currency)} ` : ""}
               → {formatCurrency(stressedNav, currency)} {t("stressed")}
             </span>
           ) : null}
@@ -1132,19 +1167,19 @@ export const ResultsPanel = memo(function ResultsPanel({
             <ChoiceGroup<DisplayUnits>
               ariaLabel="P&L units"
               className="segmented results-units"
-              value={displayMode}
+              value={displayMode === "pct" ? "pct" : moneyModeKey}
               onChange={setDisplayMode}
               options={[
                 { key: "pct", label: "%", title: t("Show P&L as percentages") },
-                { key: "usd", label: "$", title: t("Show P&L in US dollars") },
                 {
-                  key: "jpy",
-                  label: "¥",
-                  disabled: usdjpyRate == null,
+                  key: moneyModeKey,
+                  label: ccySymbol,
                   title:
-                    usdjpyRate != null
-                      ? `${t("Show P&L in Japanese yen (T-1 FX)")} (${usdjpyRate.toFixed(2)})`
-                      : t("T-1 USD/JPY rate unavailable")
+                    activeCurrency === "USD"
+                      ? t("Show P&L in US dollars")
+                      : lang === "ja"
+                        ? `${CURRENCY_META[activeCurrency].nameJa}（${ccySymbol}）で損益を表示（T-1 為替）`
+                        : `Show P&L in ${CURRENCY_META[activeCurrency].nameEn} (${fxNote ?? "T-1 FX"})`
                 }
               ]}
             />
@@ -1154,13 +1189,11 @@ export const ResultsPanel = memo(function ResultsPanel({
               className="fx-rate-chip"
               title={
                 lang === "ja"
-                  ? "無料 T-1 終値為替レート（yfinance USDJPY=X）による表示換算"
-                  : "Free T-1 close FX rate (yfinance USDJPY=X) for client-side display conversion"
+                  ? "無料 T-1 終値為替レート（yfinance）による表示換算"
+                  : "Free T-1 close FX rate (yfinance) for client-side display conversion"
               }
             >
-              {lang === "ja" && usdjpyRate != null
-                ? `T-1 為替 USD/JPY ${usdjpyRate.toFixed(2)}${usdjpyDate ? ` (${usdjpyDate} 終値)` : ""}`
-                : fxNote}
+              {fxNote}
             </span>
           ) : null}
         {envelope.reproducibility ? (

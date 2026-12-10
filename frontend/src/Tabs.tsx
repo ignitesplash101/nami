@@ -26,7 +26,8 @@ export function Tabs<K extends string>({
   onChange,
   ariaLabel,
   idBase,
-  className
+  className,
+  trailing
 }: {
   items: TabItem<K>[];
   active: K;
@@ -34,6 +35,7 @@ export function Tabs<K extends string>({
   ariaLabel: string;
   idBase: string;
   className?: string;
+  trailing?: ReactNode;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef(new Map<K, HTMLButtonElement>());
@@ -57,52 +59,63 @@ export function Tabs<K extends string>({
     select(key);
   }
 
+  const tablistWrap = (
+    <div className={`tablist-wrap${hasOverflow ? " has-overflow" : ""}`}>
+      <div
+        ref={listRef}
+        role="tablist"
+        aria-label={ariaLabel}
+        className="tablist"
+        onKeyDown={(event) => {
+          if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+            event.preventDefault();
+            move(1);
+          } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+            event.preventDefault();
+            move(-1);
+          } else if (event.key === "Home") {
+            event.preventDefault();
+            focusAndSelect(items[0].key);
+          } else if (event.key === "End") {
+            event.preventDefault();
+            focusAndSelect(items[items.length - 1].key);
+          }
+        }}
+      >
+        {items.map((item) => (
+          <button
+            key={item.key}
+            ref={(node) => {
+              if (node) tabRefs.current.set(item.key, node);
+              else tabRefs.current.delete(item.key);
+            }}
+            type="button"
+            role="tab"
+            id={`${idBase}-tab-${item.key}`}
+            aria-selected={active === item.key}
+            aria-controls={`${idBase}-panel-${item.key}`}
+            tabIndex={active === item.key ? 0 : -1}
+            className={active === item.key ? "active" : ""}
+            onClick={() => select(item.key)}
+          >
+            {item.label}
+            {item.busy ? <span className="tab-busy-dot" aria-hidden="true" /> : null}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   return (
     <div className={`tabs${className ? ` ${className}` : ""}`}>
-      <div className={`tablist-wrap${hasOverflow ? " has-overflow" : ""}`}>
-        <div
-          ref={listRef}
-          role="tablist"
-          aria-label={ariaLabel}
-          className="tablist"
-          onKeyDown={(event) => {
-            if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-              event.preventDefault();
-              move(1);
-            } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-              event.preventDefault();
-              move(-1);
-            } else if (event.key === "Home") {
-              event.preventDefault();
-              focusAndSelect(items[0].key);
-            } else if (event.key === "End") {
-              event.preventDefault();
-              focusAndSelect(items[items.length - 1].key);
-            }
-          }}
-        >
-          {items.map((item) => (
-            <button
-              key={item.key}
-              ref={(node) => {
-                if (node) tabRefs.current.set(item.key, node);
-                else tabRefs.current.delete(item.key);
-              }}
-              type="button"
-              role="tab"
-              id={`${idBase}-tab-${item.key}`}
-              aria-selected={active === item.key}
-              aria-controls={`${idBase}-panel-${item.key}`}
-              tabIndex={active === item.key ? 0 : -1}
-              className={active === item.key ? "active" : ""}
-              onClick={() => select(item.key)}
-            >
-              {item.label}
-              {item.busy ? <span className="tab-busy-dot" aria-hidden="true" /> : null}
-            </button>
-          ))}
+      {trailing ? (
+        <div className="tablist-bar">
+          {tablistWrap}
+          <div className="tablist-trailing">{trailing}</div>
         </div>
-      </div>
+      ) : (
+        tablistWrap
+      )}
       {items.map((item) => (
         <div
           key={item.key}
