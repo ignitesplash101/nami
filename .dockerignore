@@ -6,51 +6,26 @@
 
 # Dev-only context (not needed in runtime image)
 CLAUDE.md
+AGENTS.md
 
-# Docs — keep top-level markdown for runtime + package metadata; drop screenshots
+# Docs — keep top-level markdown for runtime; drop screenshots
 docs/screenshots/
 
-# Tests
-tests/
-
-# Python venvs + build artefacts
-.venv/
-venv/
-env/
-ENV/
-env.bak/
-venv.bak/
-__pycache__/
-*.pyc
-*.pyo
-build/
-dist/
-develop-eggs/
-downloads/
-eggs/
-.eggs/
-parts/
-sdist/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
+# Rust build artefacts
+target/
+backend/target/
 
 # Frontend local artefacts
 frontend/node_modules/
 frontend/dist/
 frontend/coverage/
-
-# Package-manager caches
-.uv-cache/
-.poetry-cache/
+frontend/playwright-report/
+frontend/test-results/
 
 # Secrets — mirrors .gitignore's secret block
 .env
 .env.*
 *.env.local
-.streamlit/secrets.toml
 *-service-account*.json
 *-credentials*.json
 service-account*.json
@@ -61,19 +36,12 @@ gcp-key*.json
 gha-creds-*.json
 secrets/
 
-# Tool caches
+# Tool caches / legacy venvs
+.venv/
 .pytest_cache/
-.mypy_cache/
 .ruff_cache/
-.tox/
-.nox/
 .cache
 .coverage
-.coverage.*
-htmlcov/
-coverage.xml
-.hypothesis/
-.ipynb_checkpoints/
 
 # Editor / OS
 .vscode/

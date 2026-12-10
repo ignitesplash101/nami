@@ -4367,6 +4367,52 @@ th.sortable.num button {
   font-family: var(--font-mono);
   font-size: 0.76rem;
 }
+.ops-status-line.is-warn {
+  color: var(--warn-text);
+  overflow-wrap: break-word;
+}
+.ops-status-line.is-danger {
+  color: var(--down-text);
+  overflow-wrap: break-word;
+}
+.ops-badge-group {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.ops-metric-detail {
+  text-align: right;
+}
+.ops-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.3;
+  border: 1px solid var(--line-strong);
+  background: var(--tint-soft);
+  color: var(--text);
+}
+.ops-badge.is-ok {
+  border-color: var(--up);
+  background: var(--up-soft);
+  color: var(--up);
+}
+.ops-badge.is-warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+.ops-badge.is-danger {
+  border-color: var(--down-line);
+  background: var(--down-soft);
+  color: var(--down-text);
+}
 .ops-audit table {
   font-size: 0.78rem;
 }
@@ -4731,6 +4777,10 @@ th.sortable.num button {
 }
 .coherence-note {
   margin: 0;
+}
+.coherence-tension-z {
+  color: var(--warn);
+  font-variant-numeric: tabular-nums;
 }
 .plausibility-pill {
   display: inline-flex;

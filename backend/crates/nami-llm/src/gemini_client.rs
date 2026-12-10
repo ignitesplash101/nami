@@ -1,0 +1,1990 @@
+//! Vertex AI Gemini REST streaming transport (`streamGenerateContent?alt=sse`),
+//! grounding citation extraction, and high-level [`GeminiService`] call wrappers.
+//!
+//! Call 1 (`select_analogs`): structured JSON output, no grounding tools.
+//! Call 2a (`grounded_narrative`): plain text, Google Search grounding, no schema.
+//! Call 2b (`extract_structured_shocks`): structured JSON output, no grounding tools.
+//!
+//! Splitting 2a and 2b prevents the model failure mode where `responseSchema` is
+//! honored while Google Search is skipped, leaving grounding metadata empty.
+
+use std::collections::HashSet;
+use std::fmt::Display;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::NaiveDate;
+use futures_util::{Stream, StreamExt};
+use rand::Rng;
+use serde_json::{json, Map, Value};
+
+use nami_core::config::Config;
+use nami_core::errors::{NamiError, Result};
+use nami_core::events::EventSummary;
+use nami_core::matrix::FactorEnvelope;
+use nami_core::portfolio::Portfolio;
+use nami_core::schemas::{
+    AnalogEventReturns, AnalogSelectionOutput, Citation, DecompositionOutput, FactorShock,
+    ShockEditPatch, ShockProposalOutput,
+};
+use nami_core::traits::{
+    AccessTokenProvider, GeminiTransport, GenerateContentRequest, GenerateContentResponse,
+    GroundingWebChunk, UsageTokens,
+};
+use nami_core::universe::FactorPromptDescription;
+
+use crate::prompts::{
+    analog_grounded_narrative_prompt, analog_selection_prompt, analog_selection_schema,
+    decomposition_prompt, decomposition_schema, format_analog_grounded_narrative_user_message,
+    format_analog_selection_user_message, format_decomposition_user_message,
+    format_grounded_narrative_user_message, format_shock_edit_user_message,
+    format_shock_extraction_user_message, grounded_narrative_prompt, shock_edit_prompt,
+    shock_edit_schema, shock_extraction_prompt, shock_proposal_schema,
+};
+
+/// Per-chunk / header liveness timeout on Vertex AI streaming calls (seconds).
+pub const GEMINI_CALL_TIMEOUT_SECS: u64 = 120;
+
+/// Base backoff delays in milliseconds before retries (3 total attempts).
+pub const GEMINI_RETRY_DELAYS_MS: [u64; 2] = [800, 2000];
+
+/// Coarse call classifier for telemetry, read off the request shape.
+///
+/// Matches Python `call_shape`: `grounded` (Google Search, takes precedence),
+/// `structured` (`response_schema`, no tools), or `plain` (neither).
+pub fn call_shape(req: &GenerateContentRequest) -> &'static str {
+    if req.use_google_search {
+        "grounded"
+    } else if req.response_schema.is_some() {
+        "structured"
+    } else {
+        "plain"
+    }
+}
+
+/// Build the Vertex AI regional/global base host URL (without trailing slash).
+pub fn vertex_base_url(location: &str) -> String {
+    match location {
+        "global" => "https://aiplatform.googleapis.com".to_string(),
+        "us" | "eu" => format!("https://aiplatform.{location}.rep.googleapis.com"),
+        other => format!("https://{other}-aiplatform.googleapis.com"),
+    }
+}
+
+/// Build the full Vertex AI `:streamGenerateContent?alt=sse` endpoint URL.
+pub fn vertex_stream_generate_url(project: &str, location: &str, model: &str) -> String {
+    format!(
+        "{}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse",
+        vertex_base_url(location)
+    )
+}
+
+/// Construct the Vertex AI REST v1 JSON request payload.
+///
+/// Deliberately omits deprecated sampling parameters (`temperature`, `topP`, `topK`).
+pub fn build_vertex_request_body(req: &GenerateContentRequest) -> Value {
+    let mut body = Map::new();
+    body.insert(
+        "contents".to_string(),
+        json!([
+            {
+                "role": "user",
+                "parts": [{ "text": req.user_message }],
+            }
+        ]),
+    );
+
+    if !req.system_instruction.is_empty() {
+        body.insert(
+            "systemInstruction".to_string(),
+            json!({
+                "parts": [{ "text": req.system_instruction }],
+            }),
+        );
+    }
+
+    if req.use_google_search {
+        body.insert("tools".to_string(), json!([{ "googleSearch": {} }]));
+    }
+
+    let mut gen_cfg = Map::new();
+    if let Some(schema) = &req.response_schema {
+        gen_cfg.insert(
+            "responseMimeType".to_string(),
+            Value::String("application/json".to_string()),
+        );
+        gen_cfg.insert("responseSchema".to_string(), schema.clone());
+    }
+    if let Some(level) = &req.thinking_level {
+        if !level.is_empty() {
+            gen_cfg.insert(
+                "thinkingConfig".to_string(),
+                json!({ "thinkingLevel": level }),
+            );
+        }
+    }
+    if !gen_cfg.is_empty() {
+        body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
+    }
+
+    Value::Object(body)
+}
+
+/// True for HTTP status codes eligible for retry on Vertex AI calls.
+pub fn is_transient_http_code(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// True for canonical gRPC status strings eligible for retry on Vertex AI calls.
+pub fn is_transient_grpc_status(status: &str) -> bool {
+    matches!(
+        status,
+        "UNAVAILABLE" | "DEADLINE_EXCEEDED" | "INTERNAL" | "RESOURCE_EXHAUSTED"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct AttemptError {
+    is_timeout: bool,
+    is_transient: bool,
+    kind: String,
+    message: String,
+}
+
+impl AttemptError {
+    fn timeout(timeout_secs: u64, detail: impl Into<String>) -> Self {
+        Self {
+            is_timeout: true,
+            is_transient: true,
+            kind: "Timeout".to_string(),
+            message: format!("timed out after {timeout_secs}s: {}", detail.into()),
+        }
+    }
+
+    fn transport(kind: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            is_timeout: false,
+            is_transient: true,
+            kind: kind.into(),
+            message: message.into(),
+        }
+    }
+
+    fn into_nami_error(self, timeout_secs: u64) -> NamiError {
+        if self.is_timeout {
+            NamiError::GeminiTransient(format!(
+                "Gemini request timed out after {timeout_secs}s — the model call was cut off; retry."
+            ))
+        } else if self.is_transient {
+            NamiError::GeminiTransient(format!(
+                "Gemini service connection interrupted ({}); please retry.",
+                self.kind
+            ))
+        } else {
+            NamiError::Internal(format!(
+                "Vertex AI request failed ({}): {}",
+                self.kind, self.message
+            ))
+        }
+    }
+}
+
+fn classify_vertex_error(
+    http_code: Option<u16>,
+    grpc_status: Option<&str>,
+    message: String,
+) -> AttemptError {
+    // Explicit non-retryable 4xx client errors must never be retried.
+    if let Some(code) = http_code {
+        if matches!(code, 400 | 401 | 403 | 404) {
+            let kind = grpc_status
+                .map(|s| format!("HTTP {code} {s}"))
+                .unwrap_or_else(|| format!("HTTP {code}"));
+            return AttemptError {
+                is_timeout: false,
+                is_transient: false,
+                kind,
+                message,
+            };
+        }
+    }
+
+    let is_timeout = http_code == Some(504) || grpc_status == Some("DEADLINE_EXCEEDED");
+    let is_transient = is_timeout
+        || http_code.is_some_and(is_transient_http_code)
+        || grpc_status.is_some_and(is_transient_grpc_status);
+
+    let kind = match (http_code, grpc_status) {
+        (Some(c), Some(s)) => format!("HTTP {c} {s}"),
+        (Some(c), None) => format!("HTTP {c}"),
+        (None, Some(s)) => s.to_string(),
+        (None, None) => "VertexError".to_string(),
+    };
+
+    AttemptError {
+        is_timeout,
+        is_transient,
+        kind,
+        message,
+    }
+}
+
+fn extract_vertex_error_fields(value: &Value) -> Option<(Option<u16>, Option<String>, String)> {
+    let err_obj = if let Some(obj) = value.get("error").and_then(Value::as_object) {
+        obj
+    } else {
+        value.as_array()?.first()?.get("error")?.as_object()?
+    };
+
+    let code = err_obj
+        .get("code")
+        .and_then(Value::as_u64)
+        .and_then(|c| u16::try_from(c).ok());
+    let status = err_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let message = err_obj
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Vertex AI error")
+        .to_string();
+    Some((code, status, message))
+}
+
+fn classify_reqwest_error(err: &reqwest::Error, timeout_secs: u64) -> AttemptError {
+    if err.is_builder() {
+        return AttemptError {
+            is_timeout: false,
+            is_transient: false,
+            kind: "RequestBuilder".to_string(),
+            message: err.to_string(),
+        };
+    }
+    if err.is_timeout() {
+        return AttemptError::timeout(timeout_secs, err.to_string());
+    }
+    if let Some(status) = err.status() {
+        return classify_vertex_error(Some(status.as_u16()), None, err.to_string());
+    }
+    AttemptError::transport("TransportError", err.to_string())
+}
+
+#[derive(Default)]
+struct StreamAggregator {
+    text_parts: Vec<String>,
+    usage: UsageTokens,
+    grounding_chunks: Vec<GroundingWebChunk>,
+    seen_grounding: HashSet<(String, Option<String>)>,
+}
+
+impl StreamAggregator {
+    fn ingest_chunk(&mut self, value: &Value) -> std::result::Result<(), AttemptError> {
+        if let Some((code, status, msg)) = extract_vertex_error_fields(value) {
+            return Err(classify_vertex_error(code, status.as_deref(), msg));
+        }
+
+        if let Some(usage) = value.get("usageMetadata").and_then(Value::as_object) {
+            let prompt = usage
+                .get("promptTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let candidates = usage
+                .get("candidatesTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let thinking = usage
+                .get("thoughtsTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            self.usage = UsageTokens {
+                tokens_in: prompt,
+                tokens_out: candidates + thinking,
+                thinking,
+            };
+        }
+
+        if let Some(first_candidate) = value
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+        {
+            if let Some(parts) = first_candidate
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    // Exclude internal reasoning/thought parts from response text.
+                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        self.text_parts.push(text.to_string());
+                    }
+                }
+            }
+
+            if let Some(chunks) = first_candidate
+                .get("groundingMetadata")
+                .and_then(|gm| gm.get("groundingChunks"))
+                .and_then(Value::as_array)
+            {
+                for gchunk in chunks {
+                    let Some(web) = gchunk.get("web").and_then(Value::as_object) else {
+                        continue;
+                    };
+                    let Some(uri) = web.get("uri").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if uri.is_empty() {
+                        continue;
+                    }
+                    let title = web
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let key = (uri.to_string(), title.clone());
+                    if self.seen_grounding.insert(key) {
+                        self.grounding_chunks.push(GroundingWebChunk {
+                            uri: uri.to_string(),
+                            title,
+                            raw: gchunk.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn finish(self) -> GenerateContentResponse {
+        let text = if self.text_parts.is_empty() {
+            None
+        } else {
+            Some(self.text_parts.concat())
+        };
+        GenerateContentResponse {
+            text,
+            usage: self.usage,
+            grounding_chunks: self.grounding_chunks,
+        }
+    }
+}
+
+fn process_sse_line(
+    raw_line: &[u8],
+    data_buf: &mut String,
+    agg: &mut StreamAggregator,
+) -> std::result::Result<(), AttemptError> {
+    let trimmed_cr = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+    let line = std::str::from_utf8(trimmed_cr)
+        .map_err(|e| AttemptError::transport("InvalidUtf8Stream", e.to_string()))?;
+
+    if line.is_empty() {
+        if !data_buf.is_empty() {
+            let val: Value = serde_json::from_str(data_buf)
+                .map_err(|e| AttemptError::transport("MalformedSseJson", e.to_string()))?;
+            data_buf.clear();
+            agg.ingest_chunk(&val)?;
+        }
+        return Ok(());
+    }
+
+    // Ignore SSE comments (`: keepalive`) and non-data control fields (`event:`, `id:`, `retry:`).
+    let Some(payload) = line.strip_prefix("data:") else {
+        return Ok(());
+    };
+    let payload = payload.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return Ok(());
+    }
+
+    if !data_buf.is_empty() {
+        data_buf.push('\n');
+    }
+    data_buf.push_str(payload);
+
+    // Vertex AI emits one JSON object per `data:` frame; if complete JSON is present,
+    // ingest immediately so consecutive `data:` frames without blank lines also work.
+    if let Ok(val) = serde_json::from_str::<Value>(data_buf) {
+        data_buf.clear();
+        agg.ingest_chunk(&val)?;
+    }
+
+    Ok(())
+}
+
+async fn parse_vertex_sse_stream_attempt<S, E, F>(
+    stream: S,
+    chunk_timeout: Duration,
+    map_stream_err: F,
+) -> std::result::Result<GenerateContentResponse, AttemptError>
+where
+    S: Stream<Item = std::result::Result<Bytes, E>>,
+    F: Fn(E) -> AttemptError,
+{
+    tokio::pin!(stream);
+    let timeout_secs = chunk_timeout.as_secs();
+    let mut raw_buf: Vec<u8> = Vec::new();
+    let mut data_buf = String::new();
+    let mut agg = StreamAggregator::default();
+
+    loop {
+        let next_item = tokio::time::timeout(chunk_timeout, stream.next())
+            .await
+            .map_err(|_| AttemptError::timeout(timeout_secs, "stream chunk liveness timeout"))?;
+
+        match next_item {
+            None => break,
+            Some(Err(err)) => return Err(map_stream_err(err)),
+            Some(Ok(chunk)) => {
+                raw_buf.extend_from_slice(&chunk);
+                let mut start = 0usize;
+                while let Some(rel_nl) = raw_buf[start..].iter().position(|&b| b == b'\n') {
+                    let end = start + rel_nl;
+                    process_sse_line(&raw_buf[start..end], &mut data_buf, &mut agg)?;
+                    start = end + 1;
+                }
+                if start > 0 {
+                    raw_buf.drain(..start);
+                }
+            }
+        }
+    }
+
+    if !raw_buf.is_empty() {
+        process_sse_line(&raw_buf, &mut data_buf, &mut agg)?;
+    }
+    if !data_buf.is_empty() {
+        let val: Value = serde_json::from_str(&data_buf)
+            .map_err(|e| AttemptError::transport("TruncatedSseJson", e.to_string()))?;
+        agg.ingest_chunk(&val)?;
+    }
+
+    Ok(agg.finish())
+}
+
+/// Parse a Vertex AI `:streamGenerateContent?alt=sse` byte stream incrementally
+/// with per-chunk liveness timeout.
+///
+/// Aggregates non-thought text parts, tracks the latest non-null `usageMetadata`
+/// (folding thinking tokens into `tokens_out`), and deduplicates grounding web chunks
+/// by `(web.uri, web.title)` preserving order.
+pub async fn parse_vertex_sse_stream<S, E>(
+    stream: S,
+    chunk_timeout: Duration,
+) -> Result<GenerateContentResponse>
+where
+    S: Stream<Item = std::result::Result<Bytes, E>>,
+    E: Display,
+{
+    let timeout_secs = chunk_timeout.as_secs();
+    parse_vertex_sse_stream_attempt(stream, chunk_timeout, |err| {
+        AttemptError::transport("StreamError", err.to_string())
+    })
+    .await
+    .map_err(|e| e.into_nami_error(timeout_secs))
+}
+
+fn retry_sleep_duration(base_ms: u64) -> Duration {
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    let jitter_ms = rand::thread_rng().gen_range(0.0..=(base_ms as f64 * 0.25));
+    Duration::from_secs_f64((base_ms as f64 + jitter_ms) / 1000.0)
+}
+
+/// Low-level Vertex AI REST streaming implementation of [`GeminiTransport`].
+#[derive(Clone)]
+pub struct VertexGeminiTransport {
+    project: String,
+    location: String,
+    model: String,
+    token_provider: Arc<dyn AccessTokenProvider>,
+    http_client: reqwest::Client,
+    chunk_timeout: Duration,
+    retry_delays_ms: Vec<u64>,
+    base_url_override: Option<String>,
+}
+
+impl VertexGeminiTransport {
+    pub fn new(
+        config: &Config,
+        token_provider: Arc<dyn AccessTokenProvider>,
+        http_client: reqwest::Client,
+    ) -> Self {
+        Self {
+            project: config.google_cloud_project.clone(),
+            location: config.vertex_ai_location.clone(),
+            model: config.vertex_model_id.clone(),
+            token_provider,
+            http_client,
+            chunk_timeout: Duration::from_secs(GEMINI_CALL_TIMEOUT_SECS),
+            retry_delays_ms: GEMINI_RETRY_DELAYS_MS.to_vec(),
+            base_url_override: None,
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url_override = Some(base_url.into());
+        self
+    }
+
+    pub fn with_chunk_timeout(mut self, timeout: Duration) -> Self {
+        self.chunk_timeout = timeout;
+        self
+    }
+
+    pub fn with_retry_delays_ms(mut self, delays_ms: Vec<u64>) -> Self {
+        self.retry_delays_ms = delays_ms;
+        self
+    }
+
+    pub fn endpoint_url(&self) -> String {
+        match &self.base_url_override {
+            Some(base) => format!(
+                "{}/v1/projects/{}/locations/{}/publishers/google/models/{}:streamGenerateContent?alt=sse",
+                base.trim_end_matches('/'),
+                self.project,
+                self.location,
+                self.model
+            ),
+            None => vertex_stream_generate_url(&self.project, &self.location, &self.model),
+        }
+    }
+
+    async fn send_once(
+        &self,
+        url: &str,
+        token: &str,
+        body: &Value,
+    ) -> std::result::Result<GenerateContentResponse, AttemptError> {
+        let timeout_secs = self.chunk_timeout.as_secs();
+        let req = self
+            .http_client
+            .post(url)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header("X-Server-Timeout", timeout_secs.to_string())
+            .json(body);
+
+        let resp = tokio::time::timeout(self.chunk_timeout, req.send())
+            .await
+            .map_err(|_| AttemptError::timeout(timeout_secs, "waiting for response headers"))?
+            .map_err(|e| classify_reqwest_error(&e, timeout_secs))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let raw_body = tokio::time::timeout(self.chunk_timeout, resp.text())
+                .await
+                .map_err(|_| AttemptError::timeout(timeout_secs, "reading error body"))?
+                .unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw_body) {
+                if let Some((err_code, grpc_status, msg)) = extract_vertex_error_fields(&parsed) {
+                    return Err(classify_vertex_error(
+                        Some(code).or(err_code),
+                        grpc_status.as_deref(),
+                        msg,
+                    ));
+                }
+            }
+            let summary = if raw_body.trim().is_empty() {
+                status
+                    .canonical_reason()
+                    .unwrap_or("HTTP error")
+                    .to_string()
+            } else {
+                raw_body.trim().to_string()
+            };
+            return Err(classify_vertex_error(Some(code), None, summary));
+        }
+
+        parse_vertex_sse_stream_attempt(resp.bytes_stream(), self.chunk_timeout, |e| {
+            classify_reqwest_error(&e, timeout_secs)
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl GeminiTransport for VertexGeminiTransport {
+    async fn generate_content(
+        &self,
+        req: &GenerateContentRequest,
+    ) -> Result<GenerateContentResponse> {
+        let url = self.endpoint_url();
+        let body = build_vertex_request_body(req);
+        let max_attempts = 1 + self.retry_delays_ms.len();
+        let timeout_secs = self.chunk_timeout.as_secs();
+        let shape = call_shape(req);
+
+        for attempt in 0..max_attempts {
+            let token = self.token_provider.access_token().await?;
+            match self.send_once(&url, &token, &body).await {
+                Ok(response) => {
+                    tracing::info!(
+                        shape = shape,
+                        tokens_in = response.usage.tokens_in,
+                        tokens_out = response.usage.tokens_out,
+                        thinking = response.usage.thinking,
+                        "gemini call shape={} tokens_in={} tokens_out={} thinking={}",
+                        shape,
+                        response.usage.tokens_in,
+                        response.usage.tokens_out,
+                        response.usage.thinking,
+                    );
+                    return Ok(response);
+                }
+                Err(err) => {
+                    if err.is_transient && attempt < self.retry_delays_ms.len() {
+                        let sleep_dur = retry_sleep_duration(self.retry_delays_ms[attempt]);
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            max_attempts = max_attempts,
+                            kind = %err.kind,
+                            delay_ms = sleep_dur.as_millis() as u64,
+                            "Transient Gemini stream error (attempt {}/{}, {}): {}; retrying in {:.2}s",
+                            attempt + 1,
+                            max_attempts,
+                            err.kind,
+                            err.message,
+                            sleep_dur.as_secs_f64(),
+                        );
+                        if !sleep_dur.is_zero() {
+                            tokio::time::sleep(sleep_dur).await;
+                        }
+                        continue;
+                    }
+                    return Err(err.into_nami_error(timeout_secs));
+                }
+            }
+        }
+
+        unreachable!("retry loop always returns on final attempt")
+    }
+
+    async fn verify_ready(&self) -> Result<()> {
+        if self.project.trim().is_empty() {
+            return Err(NamiError::Config(
+                "GOOGLE_CLOUD_PROJECT must be non-empty".to_string(),
+            ));
+        }
+        if self.location.trim().is_empty() {
+            return Err(NamiError::Config(
+                "VERTEX_AI_LOCATION must be non-empty".to_string(),
+            ));
+        }
+        if self.model.trim().is_empty() {
+            return Err(NamiError::Config(
+                "VERTEX_MODEL_ID must be non-empty".to_string(),
+            ));
+        }
+        self.token_provider.verify_ready().await
+    }
+}
+
+/// Extract structured [`Citation`] entries from a Gemini response's grounding chunks.
+///
+/// Mirrors `app/llm/grounding.py::extract_citations`.
+pub fn extract_citations(response: &GenerateContentResponse) -> Vec<Citation> {
+    let mut citations = Vec::with_capacity(response.grounding_chunks.len());
+    for chunk in &response.grounding_chunks {
+        if chunk.uri.is_empty() {
+            continue;
+        }
+        let metadata = match &chunk.raw {
+            Value::Object(map) if !map.is_empty() => Some(map.clone()),
+            _ => {
+                let mut web = Map::new();
+                web.insert("uri".to_string(), Value::String(chunk.uri.clone()));
+                web.insert(
+                    "title".to_string(),
+                    chunk
+                        .title
+                        .as_ref()
+                        .map(|t| Value::String(t.clone()))
+                        .unwrap_or(Value::Null),
+                );
+                let mut outer = Map::new();
+                outer.insert("web".to_string(), Value::Object(web));
+                Some(outer)
+            }
+        };
+        citations.push(Citation {
+            url: chunk.uri.clone(),
+            title: chunk.title.clone(),
+            snippet: None,
+            grounding_metadata: metadata,
+        });
+    }
+    citations
+}
+
+/// True iff the response carries at least one valid grounding citation.
+pub fn has_grounding(response: &GenerateContentResponse) -> bool {
+    !extract_citations(response).is_empty()
+}
+
+fn require_json_text<'a>(response: &'a GenerateContentResponse, label: &str) -> Result<&'a str> {
+    match response.text.as_deref() {
+        Some(text) if !text.trim().is_empty() => Ok(text),
+        _ => Err(NamiError::Unavailable(format!(
+            "Gemini returned an empty response during {label}; please retry."
+        ))),
+    }
+}
+
+/// Inputs for [`GeminiService::propose_shocks_with_retry`].
+#[derive(Debug, Clone)]
+pub struct ProposeShocksRequest<'a> {
+    pub scenario_text: &'a str,
+    pub portfolio: &'a Portfolio,
+    pub factor_universe_descriptions: &'a [FactorPromptDescription],
+    pub envelope: &'a FactorEnvelope,
+    pub analog_grounded: bool,
+    pub as_of_date: Option<NaiveDate>,
+    pub selected_analog_events: Option<&'a [EventSummary]>,
+    pub per_event_returns: Option<&'a [AnalogEventReturns]>,
+    pub market_context: Option<&'a Value>,
+    pub language: &'a str,
+}
+
+/// High-level Gemini scenario service wrapping a [`GeminiTransport`].
+#[derive(Clone)]
+pub struct GeminiService {
+    transport: Arc<dyn GeminiTransport>,
+    structured_thinking_level: Option<String>,
+    selection_thinking_level: Option<String>,
+}
+
+impl GeminiService {
+    pub fn new(transport: Arc<dyn GeminiTransport>, config: &Config) -> Self {
+        let structured_thinking_level = config
+            .structured_thinking_level
+            .clone()
+            .filter(|s| !s.is_empty());
+        let selection_thinking_level = config
+            .selection_thinking_level
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| structured_thinking_level.clone());
+        Self {
+            transport,
+            structured_thinking_level,
+            selection_thinking_level,
+        }
+    }
+
+    pub fn transport(&self) -> &Arc<dyn GeminiTransport> {
+        &self.transport
+    }
+
+    pub async fn verify_ready(&self) -> Result<()> {
+        self.transport.verify_ready().await
+    }
+
+    pub fn extract_citations(response: &GenerateContentResponse) -> Vec<Citation> {
+        extract_citations(response)
+    }
+
+    pub async fn select_analogs(
+        &self,
+        scenario_text: &str,
+        event_summaries: &[EventSummary],
+        market_context: Option<&Value>,
+        language: &str,
+    ) -> Result<AnalogSelectionOutput> {
+        let req = GenerateContentRequest {
+            system_instruction: analog_selection_prompt(),
+            user_message: format_analog_selection_user_message(
+                scenario_text,
+                event_summaries,
+                market_context,
+                language,
+            ),
+            use_google_search: false,
+            response_schema: Some(analog_selection_schema()),
+            thinking_level: self.selection_thinking_level.clone(),
+        };
+        let resp = self.transport.generate_content(&req).await?;
+        let text = require_json_text(&resp, "analog selection")?;
+        serde_json::from_str(text).map_err(|e| {
+            NamiError::Unavailable(format!(
+                "Failed to parse Gemini JSON during analog selection: {e}"
+            ))
+        })
+    }
+
+    pub async fn decompose(
+        &self,
+        scenario_text: &str,
+        language: &str,
+    ) -> Result<DecompositionOutput> {
+        let req = GenerateContentRequest {
+            system_instruction: decomposition_prompt(),
+            user_message: format_decomposition_user_message(scenario_text, language),
+            use_google_search: false,
+            response_schema: Some(decomposition_schema()),
+            thinking_level: self.structured_thinking_level.clone(),
+        };
+        let resp = self.transport.generate_content(&req).await?;
+        let text = require_json_text(&resp, "decomposition")?;
+        serde_json::from_str(text).map_err(|e| {
+            NamiError::Unavailable(format!(
+                "Failed to parse Gemini JSON during decomposition: {e}"
+            ))
+        })
+    }
+
+    pub async fn propose_shock_edit(
+        &self,
+        prior_factor_shocks: &[FactorShock],
+        adjustment_text: &str,
+        envelope: &FactorEnvelope,
+        factor_universe_descriptions: &[FactorPromptDescription],
+        language: &str,
+    ) -> Result<ShockEditPatch> {
+        let req = GenerateContentRequest {
+            system_instruction: shock_edit_prompt(),
+            user_message: format_shock_edit_user_message(
+                prior_factor_shocks,
+                adjustment_text,
+                envelope,
+                factor_universe_descriptions,
+                language,
+            ),
+            use_google_search: false,
+            response_schema: Some(shock_edit_schema()),
+            thinking_level: self.structured_thinking_level.clone(),
+        };
+        let resp = self.transport.generate_content(&req).await?;
+        let text = require_json_text(&resp, "shock edit")?;
+        serde_json::from_str(text).map_err(|e| {
+            NamiError::Unavailable(format!(
+                "Failed to parse Gemini JSON during shock edit: {e}"
+            ))
+        })
+    }
+
+    pub async fn grounded_narrative(
+        &self,
+        scenario_text: &str,
+        envelope: &FactorEnvelope,
+        factor_universe_descriptions: &[FactorPromptDescription],
+        portfolio: &Portfolio,
+        market_context: Option<&Value>,
+        language: &str,
+    ) -> Result<(String, Vec<Citation>)> {
+        let req = GenerateContentRequest {
+            system_instruction: grounded_narrative_prompt(),
+            user_message: format_grounded_narrative_user_message(
+                scenario_text,
+                envelope,
+                factor_universe_descriptions,
+                &portfolio.holdings,
+                market_context,
+                language,
+            ),
+            use_google_search: true,
+            response_schema: None,
+            thinking_level: None,
+        };
+        let resp = self.transport.generate_content(&req).await?;
+        let citations = extract_citations(&resp);
+        Ok((resp.text.unwrap_or_default(), citations))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn analog_grounded_narrative(
+        &self,
+        scenario_text: &str,
+        as_of_date: NaiveDate,
+        selected_analog_events: &[EventSummary],
+        envelope: &FactorEnvelope,
+        factor_universe_descriptions: &[FactorPromptDescription],
+        portfolio: &Portfolio,
+        market_context: Option<&Value>,
+        language: &str,
+    ) -> Result<(String, Vec<Citation>)> {
+        let req = GenerateContentRequest {
+            system_instruction: analog_grounded_narrative_prompt(),
+            user_message: format_analog_grounded_narrative_user_message(
+                scenario_text,
+                as_of_date,
+                selected_analog_events,
+                envelope,
+                factor_universe_descriptions,
+                &portfolio.holdings,
+                market_context,
+                language,
+            ),
+            use_google_search: false,
+            response_schema: None,
+            thinking_level: None,
+        };
+        let resp = self.transport.generate_content(&req).await?;
+        Ok((resp.text.unwrap_or_default(), Vec::new()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn extract_structured_shocks(
+        &self,
+        narrative: &str,
+        envelope: &FactorEnvelope,
+        factor_universe_descriptions: &[FactorPromptDescription],
+        portfolio: &Portfolio,
+        prior_errors: Option<&[String]>,
+        per_event_returns: Option<&[AnalogEventReturns]>,
+        market_context: Option<&Value>,
+        language: &str,
+    ) -> Result<ShockProposalOutput> {
+        let req = GenerateContentRequest {
+            system_instruction: shock_extraction_prompt(),
+            user_message: format_shock_extraction_user_message(
+                narrative,
+                envelope,
+                factor_universe_descriptions,
+                &portfolio.holdings,
+                prior_errors,
+                per_event_returns,
+                market_context,
+                language,
+            ),
+            use_google_search: false,
+            response_schema: Some(shock_proposal_schema()),
+            thinking_level: self.structured_thinking_level.clone(),
+        };
+        let resp = self.transport.generate_content(&req).await?;
+        let text = require_json_text(&resp, "shock extraction")?;
+        serde_json::from_str(text).map_err(|e| {
+            NamiError::Unavailable(format!(
+                "Failed to parse Gemini JSON during shock extraction: {e}"
+            ))
+        })
+    }
+
+    /// Two-step shock proposal (Call 2a narrative + Call 2b structured extraction)
+    /// with validation-driven retry.
+    ///
+    /// Generic over `validate_fn` so callers can inject envelope/portfolio validation
+    /// without coupling `nami-llm` directly to math validators.
+    pub async fn propose_shocks_with_retry<V>(
+        &self,
+        req: &ProposeShocksRequest<'_>,
+        validate_fn: V,
+        max_retries: usize,
+    ) -> Result<(ShockProposalOutput, Vec<Citation>)>
+    where
+        V: Fn(&ShockProposalOutput) -> Vec<String>,
+    {
+        let (narrative, citations) = if req.analog_grounded {
+            let (Some(as_of_date), Some(selected_analog_events)) =
+                (req.as_of_date, req.selected_analog_events)
+            else {
+                return Err(NamiError::Validation(
+                    "analog_grounded=true requires as_of_date and selected_analog_events"
+                        .to_string(),
+                ));
+            };
+            self.analog_grounded_narrative(
+                req.scenario_text,
+                as_of_date,
+                selected_analog_events,
+                req.envelope,
+                req.factor_universe_descriptions,
+                req.portfolio,
+                req.market_context,
+                req.language,
+            )
+            .await?
+        } else {
+            let (narrative, citations) = self
+                .grounded_narrative(
+                    req.scenario_text,
+                    req.envelope,
+                    req.factor_universe_descriptions,
+                    req.portfolio,
+                    req.market_context,
+                    req.language,
+                )
+                .await?;
+            if citations.is_empty() {
+                return Err(NamiError::Unavailable(
+                    "Grounded narrative call returned no citations. Gemini did not invoke \
+Google Search, so current-market stress context cannot be returned."
+                        .to_string(),
+                ));
+            }
+            (narrative, citations)
+        };
+
+        let mut prior_errors: Vec<String> = Vec::new();
+        for attempt in 0..=max_retries {
+            let mut shock_output = self
+                .extract_structured_shocks(
+                    &narrative,
+                    req.envelope,
+                    req.factor_universe_descriptions,
+                    req.portfolio,
+                    if attempt > 0 {
+                        Some(prior_errors.as_slice())
+                    } else {
+                        None
+                    },
+                    req.per_event_returns,
+                    req.market_context,
+                    req.language,
+                )
+                .await?;
+            // Preserve the grounded narrative verbatim regardless of what Call 2b echoed.
+            shock_output.narrative = narrative.clone();
+
+            let errors = validate_fn(&shock_output);
+            if errors.is_empty() {
+                return Ok((shock_output, citations));
+            }
+            prior_errors = errors;
+        }
+
+        Err(NamiError::Unavailable(format!(
+            "Shock proposal failed validation after {} attempts: {:?}",
+            max_retries + 1,
+            prior_errors
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use futures_util::stream;
+    use indexmap::IndexMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use nami_core::matrix::EnvelopeRow;
+    use nami_core::schemas::ShockEditScope;
+
+    struct StaticTokenProvider {
+        token: std::result::Result<String, String>,
+    }
+
+    #[async_trait]
+    impl AccessTokenProvider for StaticTokenProvider {
+        async fn access_token(&self) -> Result<String> {
+            self.token
+                .clone()
+                .map_err(|e| NamiError::Unauthorized(e.to_string()))
+        }
+
+        async fn verify_ready(&self) -> Result<()> {
+            self.access_token().await.map(|_| ())
+        }
+    }
+
+    struct MockTransport {
+        requests: Mutex<Vec<GenerateContentRequest>>,
+        responses: Mutex<VecDeque<Result<GenerateContentResponse>>>,
+    }
+
+    impl MockTransport {
+        fn new(responses: Vec<Result<GenerateContentResponse>>) -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+            }
+        }
+
+        fn captured(&self) -> Vec<GenerateContentRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl GeminiTransport for MockTransport {
+        async fn generate_content(
+            &self,
+            req: &GenerateContentRequest,
+        ) -> Result<GenerateContentResponse> {
+            self.requests.lock().unwrap().push(req.clone());
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(NamiError::Internal("no mock response".to_string())))
+        }
+
+        async fn verify_ready(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn sample_portfolio() -> Portfolio {
+        let mut h = IndexMap::new();
+        h.insert("AAPL".to_string(), 0.6);
+        h.insert("MSFT".to_string(), 0.4);
+        Portfolio::new("Test", "Test", h, Some("QQQ".to_string())).unwrap()
+    }
+
+    fn sample_envelope() -> FactorEnvelope {
+        let mut env = FactorEnvelope::new();
+        env.insert(
+            "SPY".to_string(),
+            EnvelopeRow {
+                mean: Some(-0.1),
+                p10: Some(-0.2),
+                p90: Some(0.0),
+                count: 3,
+            },
+        );
+        env
+    }
+
+    #[test]
+    fn vertex_urls_match_location_rules() {
+        assert_eq!(
+            vertex_stream_generate_url("my-proj", "global", "gemini-4-hydrogen"),
+            "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/publishers/google/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            vertex_stream_generate_url("my-proj", "us", "gemini-4-hydrogen"),
+            "https://aiplatform.us.rep.googleapis.com/v1/projects/my-proj/locations/us/publishers/google/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            vertex_stream_generate_url("my-proj", "eu", "gemini-4-hydrogen"),
+            "https://aiplatform.eu.rep.googleapis.com/v1/projects/my-proj/locations/eu/publishers/google/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            vertex_stream_generate_url("my-proj", "asia-northeast1", "gemini-4-hydrogen"),
+            "https://asia-northeast1-aiplatform.googleapis.com/v1/projects/my-proj/locations/asia-northeast1/publishers/google/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn call_shape_classification_matches_python() {
+        let base = GenerateContentRequest {
+            system_instruction: "sys".to_string(),
+            user_message: "user".to_string(),
+            use_google_search: false,
+            response_schema: None,
+            thinking_level: None,
+        };
+        assert_eq!(call_shape(&base), "plain");
+
+        let mut structured = base.clone();
+        structured.response_schema = Some(json!({"type": "OBJECT"}));
+        assert_eq!(call_shape(&structured), "structured");
+
+        let mut grounded = base.clone();
+        grounded.use_google_search = true;
+        assert_eq!(call_shape(&grounded), "grounded");
+
+        // Tools win when both are set.
+        let mut both = structured;
+        both.use_google_search = true;
+        assert_eq!(call_shape(&both), "grounded");
+    }
+
+    #[test]
+    fn request_body_omits_deprecated_sampling_params() {
+        let req = GenerateContentRequest {
+            system_instruction: "sys".to_string(),
+            user_message: "hello".to_string(),
+            use_google_search: false,
+            response_schema: Some(decomposition_schema()),
+            thinking_level: Some("MEDIUM".to_string()),
+        };
+        let body = build_vertex_request_body(&req);
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "hello");
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "sys");
+        assert!(body.get("tools").is_none());
+        let gen = body["generationConfig"].as_object().unwrap();
+        assert_eq!(gen["responseMimeType"], "application/json");
+        assert!(gen.contains_key("responseSchema"));
+        assert_eq!(gen["thinkingConfig"]["thinkingLevel"], "MEDIUM");
+        assert!(!gen.contains_key("temperature"));
+        assert!(!gen.contains_key("topP"));
+        assert!(!gen.contains_key("topK"));
+
+        let grounded_req = GenerateContentRequest {
+            system_instruction: "sys".to_string(),
+            user_message: "hello".to_string(),
+            use_google_search: true,
+            response_schema: None,
+            thinking_level: None,
+        };
+        let grounded_body = build_vertex_request_body(&grounded_req);
+        assert_eq!(grounded_body["tools"], json!([{ "googleSearch": {} }]));
+        assert!(grounded_body.get("generationConfig").is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_parser_skips_thought_parts_splits_utf8_and_dedups_grounding() {
+        let frame1 = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "internal thought", "thought": true },
+                        { "text": "日本語" }
+                    ]
+                },
+                "groundingMetadata": {
+                    "groundingChunks": [
+                        { "web": { "uri": "https://a.example", "title": "A" } },
+                        { "web": { "uri": "", "title": "EmptyUri" } }
+                    ]
+                }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 30
+            }
+        });
+        let frame2 = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "テスト", "thought": false }
+                    ]
+                },
+                "groundingMetadata": {
+                    "groundingChunks": [
+                        { "web": { "uri": "https://a.example", "title": "A" } },
+                        { "web": { "uri": "https://b.example", "title": "B" } }
+                    ]
+                }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 20,
+                "thoughtsTokenCount": 50
+            }
+        });
+
+        let full = format!(": keepalive\r\n\r\ndata: {frame1}\r\n\r\ndata: {frame2}\r\n\r\n");
+        let raw = full.into_bytes();
+        // Deliberately slice in 7-byte chunks to split multibyte UTF-8 kanji across frames.
+        let chunks: Vec<std::result::Result<Bytes, std::io::Error>> = raw
+            .chunks(7)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+
+        let resp = parse_vertex_sse_stream(stream::iter(chunks), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp.text.as_deref(), Some("日本語テスト"));
+        assert_eq!(resp.usage.tokens_in, 100);
+        assert_eq!(resp.usage.thinking, 50);
+        assert_eq!(resp.usage.tokens_out, 70);
+        assert_eq!(resp.grounding_chunks.len(), 2);
+        assert_eq!(resp.grounding_chunks[0].uri, "https://a.example");
+        assert_eq!(resp.grounding_chunks[1].uri, "https://b.example");
+
+        let citations = extract_citations(&resp);
+        assert_eq!(citations.len(), 2);
+        assert_eq!(citations[0].url, "https://a.example");
+        assert_eq!(citations[0].title.as_deref(), Some("A"));
+        assert_eq!(citations[0].snippet, None);
+        assert!(citations[0].grounding_metadata.is_some());
+        assert!(has_grounding(&resp));
+    }
+
+    #[tokio::test]
+    async fn sse_parser_enforces_chunk_liveness_timeout() {
+        let slow_stream = stream::unfold(0u8, |state| async move {
+            if state == 0 {
+                let first = Bytes::from_static(
+                    b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n",
+                );
+                Some((Ok::<Bytes, std::io::Error>(first), 1))
+            } else {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                None
+            }
+        });
+        let err = parse_vertex_sse_stream(slow_stream, Duration::from_millis(40))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NamiError::GeminiTransient(_)));
+        assert!(err.to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn sse_parser_ignores_null_usage_overwrite_and_handles_thought_only_stream() {
+        let frame1 = json!({
+            "candidates": [{ "content": { "parts": [{ "text": "only thinking", "thought": true }] } }],
+            "usageMetadata": { "promptTokenCount": 42, "candidatesTokenCount": 0, "thoughtsTokenCount": 15 }
+        });
+        let frame2 = json!({
+            "candidates": [],
+            "usageMetadata": null
+        });
+        let payload = format!("data: {frame1}\ndata: {frame2}\n");
+        let chunks = vec![Ok::<Bytes, std::io::Error>(Bytes::from(payload))];
+        let resp = parse_vertex_sse_stream(stream::iter(chunks), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp.text, None);
+        assert_eq!(resp.usage.tokens_in, 42);
+        assert_eq!(resp.usage.thinking, 15);
+        assert_eq!(resp.usage.tokens_out, 15);
+        assert!(!has_grounding(&resp));
+    }
+
+    async fn spawn_mock_vertex_server(
+        responses: Vec<(u16, String, Vec<u8>)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded);
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let next_resp = { queue.lock().unwrap().pop_front() };
+                let Some((status, content_type, body)) = next_resp else {
+                    break;
+                };
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16_384];
+                let n = socket.read(&mut buf).await.unwrap();
+                recorded_clone
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        (format!("http://{addr}"), recorded, handle)
+    }
+
+    #[tokio::test]
+    async fn vertex_transport_retries_transient_503_and_sends_required_headers() {
+        let sse_ok = format!(
+            "data: {}\n\n",
+            json!({
+                "candidates": [{"content": {"parts": [{"text": "{\"ok\":true}"}]}}],
+                "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 4, "thoughtsTokenCount": 6}
+            })
+        );
+        let err_503 =
+            json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "try again"}})
+                .to_string();
+        let (base_url, recorded, handle) = spawn_mock_vertex_server(vec![
+            (503, "application/json".to_string(), err_503.into_bytes()),
+            (200, "text/event-stream".to_string(), sse_ok.into_bytes()),
+        ])
+        .await;
+
+        let cfg = Config::default();
+        let transport = VertexGeminiTransport::new(
+            &cfg,
+            Arc::new(StaticTokenProvider {
+                token: Ok("tok-123".to_string()),
+            }),
+            reqwest::Client::new(),
+        )
+        .with_base_url(base_url)
+        .with_retry_delays_ms(vec![0, 0]);
+
+        let req = GenerateContentRequest {
+            system_instruction: "sys".to_string(),
+            user_message: "user".to_string(),
+            use_google_search: false,
+            response_schema: Some(json!({"type": "OBJECT"})),
+            thinking_level: None,
+        };
+        let resp = transport.generate_content(&req).await.unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(resp.text.as_deref(), Some("{\"ok\":true}"));
+        assert_eq!(resp.usage.tokens_in, 12);
+        assert_eq!(resp.usage.tokens_out, 10);
+        assert_eq!(resp.usage.thinking, 6);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let first_lower = reqs[0].to_lowercase();
+        assert!(first_lower.contains("authorization: bearer tok-123"));
+        assert!(first_lower.contains("content-type: application/json"));
+        assert!(first_lower.contains("x-server-timeout: 120"));
+        assert!(reqs[0].contains(":streamGenerateContent?alt=sse"));
+    }
+
+    #[tokio::test]
+    async fn vertex_transport_never_retries_400_and_maps_504_exhaustion_to_transient() {
+        let err_400 =
+            json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "bad schema"}})
+                .to_string();
+        let (base_url_400, recorded_400, handle_400) = spawn_mock_vertex_server(vec![(
+            400,
+            "application/json".to_string(),
+            err_400.into_bytes(),
+        )])
+        .await;
+
+        let cfg = Config::default();
+        let transport_400 = VertexGeminiTransport::new(
+            &cfg,
+            Arc::new(StaticTokenProvider {
+                token: Ok("tok".to_string()),
+            }),
+            reqwest::Client::new(),
+        )
+        .with_base_url(base_url_400)
+        .with_retry_delays_ms(vec![0, 0]);
+
+        let req = GenerateContentRequest {
+            system_instruction: "s".to_string(),
+            user_message: "u".to_string(),
+            use_google_search: false,
+            response_schema: None,
+            thinking_level: None,
+        };
+        let err = transport_400.generate_content(&req).await.unwrap_err();
+        handle_400.await.unwrap();
+        assert!(matches!(err, NamiError::Internal(_)));
+        assert_eq!(recorded_400.lock().unwrap().len(), 1);
+
+        // Exhaust 3 attempts on 504 DEADLINE_EXCEEDED -> GeminiTransient mentioning timeout.
+        let err_504 =
+            json!({"error": {"code": 504, "status": "DEADLINE_EXCEEDED", "message": "deadline"}})
+                .to_string();
+        let (base_url_504, recorded_504, handle_504) = spawn_mock_vertex_server(vec![
+            (
+                504,
+                "application/json".to_string(),
+                err_504.clone().into_bytes(),
+            ),
+            (
+                504,
+                "application/json".to_string(),
+                err_504.clone().into_bytes(),
+            ),
+            (504, "application/json".to_string(), err_504.into_bytes()),
+        ])
+        .await;
+
+        let transport_504 = VertexGeminiTransport::new(
+            &cfg,
+            Arc::new(StaticTokenProvider {
+                token: Ok("tok".to_string()),
+            }),
+            reqwest::Client::new(),
+        )
+        .with_base_url(base_url_504)
+        .with_retry_delays_ms(vec![0, 0]);
+
+        let err = transport_504.generate_content(&req).await.unwrap_err();
+        handle_504.await.unwrap();
+        assert!(matches!(err, NamiError::GeminiTransient(_)));
+        assert!(err.to_string().contains("timed out"));
+        assert_eq!(recorded_504.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn vertex_transport_verify_ready_checks_config_and_token_provider() {
+        let cfg = Config {
+            google_cloud_project: "  ".to_string(),
+            ..Config::default()
+        };
+        let bad = VertexGeminiTransport::new(
+            &cfg,
+            Arc::new(StaticTokenProvider {
+                token: Ok("ok".to_string()),
+            }),
+            reqwest::Client::new(),
+        );
+        assert!(matches!(
+            bad.verify_ready().await.unwrap_err(),
+            NamiError::Config(_)
+        ));
+
+        let ok_cfg = Config::default();
+        let bad_tok = VertexGeminiTransport::new(
+            &ok_cfg,
+            Arc::new(StaticTokenProvider {
+                token: Err("no adc".to_string()),
+            }),
+            reqwest::Client::new(),
+        );
+        assert!(matches!(
+            bad_tok.verify_ready().await.unwrap_err(),
+            NamiError::Unauthorized(_)
+        ));
+
+        let good = VertexGeminiTransport::new(
+            &ok_cfg,
+            Arc::new(StaticTokenProvider {
+                token: Ok("ok".to_string()),
+            }),
+            reqwest::Client::new(),
+        );
+        good.verify_ready().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gemini_service_all_six_calls_and_thinking_level_fallback() {
+        let cfg = Config {
+            structured_thinking_level: Some("HIGH".to_string()),
+            selection_thinking_level: None, // Must inherit structured_thinking_level.
+            ..Config::default()
+        };
+
+        let mock = Arc::new(MockTransport::new(vec![
+            Ok(GenerateContentResponse {
+                text: Some(r#"{"sub_narratives":["a","b"]}"#.to_string()),
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some(
+                    r#"{"selected_events":[{"event_id":"covid-crash-2020","why_relevant":"r"}],"reasoning":"ok"}"#
+                        .to_string(),
+                ),
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some("backdated narrative".to_string()),
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some("live narrative".to_string()),
+                grounding_chunks: vec![GroundingWebChunk {
+                    uri: "https://fed.gov/release".to_string(),
+                    title: Some("Fed".to_string()),
+                    raw: json!({"web": {"uri": "https://fed.gov/release", "title": "Fed"}}),
+                }],
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some(
+                    r#"{"scope":"local","edits":[{"factor":"SPY","new_shock":-0.05,"reasoning":"r"}],"rejection_reason":null}"#
+                        .to_string(),
+                ),
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some(
+                    r#"{"factor_shocks":[{"factor":"SPY","shock":-0.1,"reasoning":"r"}],"periphery_shocks":[],"narrative":"echoed"}"#
+                        .to_string(),
+                ),
+                ..Default::default()
+            }),
+        ]));
+
+        let service = GeminiService::new(mock.clone(), &cfg);
+        let portfolio = sample_portfolio();
+        let env = sample_envelope();
+
+        let dec = service.decompose("rates and oil", "en").await.unwrap();
+        assert_eq!(dec.sub_narratives, vec!["a", "b"]);
+
+        let sel = service
+            .select_analogs("rates", &[], None, "en")
+            .await
+            .unwrap();
+        assert_eq!(sel.selected_events[0].event_id, "covid-crash-2020");
+
+        let (an_text, an_cites) = service
+            .analog_grounded_narrative(
+                "rates",
+                NaiveDate::from_ymd_opt(2025, 1, 2).unwrap(),
+                &[],
+                &env,
+                &[],
+                &portfolio,
+                None,
+                "en",
+            )
+            .await
+            .unwrap();
+        assert_eq!(an_text, "backdated narrative");
+        assert!(an_cites.is_empty());
+
+        let (g_text, g_cites) = service
+            .grounded_narrative("rates", &env, &[], &portfolio, None, "en")
+            .await
+            .unwrap();
+        assert_eq!(g_text, "live narrative");
+        assert_eq!(g_cites.len(), 1);
+
+        let patch = service
+            .propose_shock_edit(&[], "halve spy", &env, &[], "en")
+            .await
+            .unwrap();
+        assert_eq!(patch.scope, ShockEditScope::Local);
+
+        let shocks = service
+            .extract_structured_shocks(
+                "live narrative",
+                &env,
+                &[],
+                &portfolio,
+                None,
+                None,
+                None,
+                "en",
+            )
+            .await
+            .unwrap();
+        assert_eq!(shocks.factor_shocks.len(), 1);
+
+        let captured = mock.captured();
+        assert_eq!(captured.len(), 6);
+        // decompose, select_analogs, propose_shock_edit, extract_structured_shocks get HIGH;
+        // analog_grounded_narrative and grounded_narrative get None.
+        assert_eq!(captured[0].thinking_level.as_deref(), Some("HIGH"));
+        assert_eq!(captured[1].thinking_level.as_deref(), Some("HIGH"));
+        assert_eq!(captured[2].thinking_level, None);
+        assert!(!captured[2].use_google_search);
+        assert_eq!(captured[3].thinking_level, None);
+        assert!(captured[3].use_google_search);
+        assert_eq!(captured[4].thinking_level.as_deref(), Some("HIGH"));
+        assert_eq!(captured[5].thinking_level.as_deref(), Some("HIGH"));
+    }
+
+    #[tokio::test]
+    async fn propose_shocks_with_retry_enforces_citations_overwrites_narrative_and_retries() {
+        let cfg = Config::default();
+        let portfolio = sample_portfolio();
+        let env = sample_envelope();
+
+        // 1) Missing citations on live grounded path fails closed.
+        let no_cite_mock = Arc::new(MockTransport::new(vec![Ok(GenerateContentResponse {
+            text: Some("ungrounded".to_string()),
+            grounding_chunks: Vec::new(),
+            ..Default::default()
+        })]));
+        let svc_no_cite = GeminiService::new(no_cite_mock, &cfg);
+        let req = ProposeShocksRequest {
+            scenario_text: "oil shock",
+            portfolio: &portfolio,
+            factor_universe_descriptions: &[],
+            envelope: &env,
+            analog_grounded: false,
+            as_of_date: None,
+            selected_analog_events: None,
+            per_event_returns: None,
+            market_context: None,
+            language: "en",
+        };
+        let err = svc_no_cite
+            .propose_shocks_with_retry(&req, |_| Vec::new(), 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no citations"));
+
+        // 2) First extraction fails validation, second passes with prior_errors included,
+        //    and narrative is overwritten verbatim from Call 2a.
+        let retry_mock = Arc::new(MockTransport::new(vec![
+            Ok(GenerateContentResponse {
+                text: Some("Authoritative grounded narrative.".to_string()),
+                grounding_chunks: vec![GroundingWebChunk {
+                    uri: "https://example.org/news".to_string(),
+                    title: Some("News".to_string()),
+                    raw: json!({"web": {"uri": "https://example.org/news", "title": "News"}}),
+                }],
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some(
+                    r#"{"factor_shocks":[{"factor":"SPY","shock":-0.5,"reasoning":"too big"}],"periphery_shocks":[],"narrative":"tampered1"}"#
+                        .to_string(),
+                ),
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some(
+                    r#"{"factor_shocks":[{"factor":"SPY","shock":-0.15,"reasoning":"in band"}],"periphery_shocks":[],"narrative":"tampered2"}"#
+                        .to_string(),
+                ),
+                ..Default::default()
+            }),
+        ]));
+        let svc = GeminiService::new(retry_mock.clone(), &cfg);
+        let (out, cites) = svc
+            .propose_shocks_with_retry(
+                &req,
+                |proposal| {
+                    if proposal.factor_shocks[0].shock < -0.2 {
+                        vec!["SPY shock -0.5 outside [-0.2, 0.0]".to_string()]
+                    } else {
+                        Vec::new()
+                    }
+                },
+                1,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.narrative, "Authoritative grounded narrative.");
+        assert_eq!(out.factor_shocks[0].shock, -0.15);
+        assert_eq!(cites.len(), 1);
+        let captured = retry_mock.captured();
+        assert_eq!(captured.len(), 3);
+        assert!(!captured[1].user_message.contains("YOUR PREVIOUS PROPOSAL"));
+        assert!(captured[2]
+            .user_message
+            .contains("SPY shock -0.5 outside [-0.2, 0.0]"));
+
+        // 3) analog_grounded=true without as_of_date fails with Validation error.
+        let bad_backdated = ProposeShocksRequest {
+            analog_grounded: true,
+            ..req
+        };
+        let err = svc
+            .propose_shocks_with_retry(&bad_backdated, |_| Vec::new(), 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NamiError::Validation(_)));
+
+        // 4) analog_grounded=true succeeds with empty citations and overwrites narrative.
+        let backdated_mock = Arc::new(MockTransport::new(vec![
+            Ok(GenerateContentResponse {
+                text: Some("Analog-only backdated narrative.".to_string()),
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some(
+                    r#"{"factor_shocks":[{"factor":"SPY","shock":-0.1,"reasoning":"r"}],"periphery_shocks":[],"narrative":"ignored"}"#
+                        .to_string(),
+                ),
+                ..Default::default()
+            }),
+        ]));
+        let svc_backdated = GeminiService::new(backdated_mock, &cfg);
+        let events = vec![EventSummary {
+            id: "covid-crash-2020".to_string(),
+            name: "COVID".to_string(),
+            start_date: "2020-02-19".to_string(),
+            end_date: "2020-03-23".to_string(),
+            tags: vec!["pandemic".to_string()],
+            description: "Crash".to_string(),
+        }];
+        let ok_backdated = ProposeShocksRequest {
+            analog_grounded: true,
+            as_of_date: NaiveDate::from_ymd_opt(2024, 1, 15),
+            selected_analog_events: Some(&events),
+            ..req
+        };
+        let (out_bd, cites_bd) = svc_backdated
+            .propose_shocks_with_retry(&ok_backdated, |_| Vec::new(), 1)
+            .await
+            .unwrap();
+        assert_eq!(out_bd.narrative, "Analog-only backdated narrative.");
+        assert!(cites_bd.is_empty());
+
+        // 5) Validation failure after exhausting max_retries fails with error.
+        let fail_retry_mock = Arc::new(MockTransport::new(vec![
+            Ok(GenerateContentResponse {
+                text: Some("Analog narrative".to_string()),
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some(
+                    r#"{"factor_shocks":[],"periphery_shocks":[],"narrative":"a"}"#.to_string(),
+                ),
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some(
+                    r#"{"factor_shocks":[],"periphery_shocks":[],"narrative":"b"}"#.to_string(),
+                ),
+                ..Default::default()
+            }),
+        ]));
+        let svc_fail = GeminiService::new(fail_retry_mock, &cfg);
+        let err = svc_fail
+            .propose_shocks_with_retry(&ok_backdated, |_| vec!["always invalid".to_string()], 1)
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("failed validation after 2 attempts"));
+    }
+
+    #[tokio::test]
+    async fn vertex_transport_retries_inline_sse_deadline_and_mid_stream_drop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(Mutex::new(0usize));
+        let attempts_clone = Arc::clone(&attempts);
+
+        let handle = tokio::spawn(async move {
+            // Attempt 1: HTTP 200 SSE with inline 504 DEADLINE_EXCEEDED error frame.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                *attempts_clone.lock().unwrap() += 1;
+                let body = format!(
+                    "data: {}\n\n",
+                    json!({"error": {"code": 504, "status": "DEADLINE_EXCEEDED", "message": "timeout"}})
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            // Attempt 2: HTTP 200 SSE truncated mid-frame then abrupt TCP close.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                *attempts_clone.lock().unwrap() += 1;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n15\r\ndata: {\"candidates\":[\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                drop(sock);
+            }
+            // Attempt 3: clean SSE completion.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                *attempts_clone.lock().unwrap() += 1;
+                let body = format!(
+                    "data: {}\n\n",
+                    json!({
+                        "candidates": [{"content": {"parts": [{"text": "recovered"}]}}],
+                        "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3, "thoughtsTokenCount": 2}
+                    })
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let transport = VertexGeminiTransport::new(
+            &Config::default(),
+            Arc::new(StaticTokenProvider {
+                token: Ok("tok".to_string()),
+            }),
+            reqwest::Client::new(),
+        )
+        .with_base_url(format!("http://{addr}"))
+        .with_retry_delays_ms(vec![0, 0]);
+
+        let req = GenerateContentRequest {
+            system_instruction: "s".to_string(),
+            user_message: "u".to_string(),
+            use_google_search: false,
+            response_schema: None,
+            thinking_level: None,
+        };
+        let resp = transport.generate_content(&req).await.unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(*attempts.lock().unwrap(), 3);
+        assert_eq!(resp.text.as_deref(), Some("recovered"));
+        assert_eq!(resp.usage.tokens_out, 5);
+    }
+
+    #[tokio::test]
+    async fn vertex_transport_never_retries_401_403_404_and_handles_empty_json_response() {
+        for status in [401u16, 403, 404] {
+            let (base_url, recorded, handle) = spawn_mock_vertex_server(vec![(
+                status,
+                "application/json".to_string(),
+                json!({"error": {"code": status, "message": "denied"}})
+                    .to_string()
+                    .into_bytes(),
+            )])
+            .await;
+
+            let transport = VertexGeminiTransport::new(
+                &Config::default(),
+                Arc::new(StaticTokenProvider {
+                    token: Ok("tok".to_string()),
+                }),
+                reqwest::Client::new(),
+            )
+            .with_base_url(base_url)
+            .with_retry_delays_ms(vec![0, 0]);
+
+            let req = GenerateContentRequest {
+                system_instruction: "s".to_string(),
+                user_message: "u".to_string(),
+                use_google_search: false,
+                response_schema: None,
+                thinking_level: None,
+            };
+            let err = transport.generate_content(&req).await.unwrap_err();
+            handle.await.unwrap();
+            assert!(matches!(err, NamiError::Internal(_)));
+            assert_eq!(recorded.lock().unwrap().len(), 1);
+        }
+
+        // Empty/whitespace response during structured call fails cleanly.
+        let empty_mock = Arc::new(MockTransport::new(vec![Ok(GenerateContentResponse {
+            text: Some("   ".to_string()),
+            ..Default::default()
+        })]));
+        let svc = GeminiService::new(empty_mock, &Config::default());
+        let err = svc.decompose("rates", "en").await.unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("empty response during decomposition"));
+
+        // extract_citations synthesizes web metadata when raw is Null.
+        let resp = GenerateContentResponse {
+            text: None,
+            usage: UsageTokens::default(),
+            grounding_chunks: vec![GroundingWebChunk {
+                uri: "https://bis.org/paper".to_string(),
+                title: None,
+                raw: Value::Null,
+            }],
+        };
+        let cites = extract_citations(&resp);
+        assert_eq!(cites.len(), 1);
+        assert_eq!(
+            cites[0].grounding_metadata.as_ref().unwrap()["web"]["uri"],
+            "https://bis.org/paper"
+        );
+    }
+
+    #[test]
+    fn retry_classifier_helpers_cover_all_transient_codes_and_statuses() {
+        for code in [408, 429, 500, 502, 503, 504] {
+            assert!(is_transient_http_code(code));
+        }
+        for code in [200, 400, 401, 403, 404, 422] {
+            assert!(!is_transient_http_code(code));
+        }
+        for status in [
+            "UNAVAILABLE",
+            "DEADLINE_EXCEEDED",
+            "INTERNAL",
+            "RESOURCE_EXHAUSTED",
+        ] {
+            assert!(is_transient_grpc_status(status));
+        }
+        for status in ["INVALID_ARGUMENT", "PERMISSION_DENIED", "NOT_FOUND"] {
+            assert!(!is_transient_grpc_status(status));
+        }
+    }
+}

@@ -38,7 +38,7 @@ This is documented in code, not just docs. Reviewers can grep for the assertion.
 
 ## 3. `PROMPT_VERSION` as the cache-invalidation lever
 
-Defined in [`app/llm/prompts.py::PROMPT_VERSION`](../app/llm/prompts.py) — currently `"v12"`. The version is mixed into the scenario cache key:
+Defined in [`app/llm/prompts.py::PROMPT_VERSION`](../app/llm/prompts.py) — currently `"v13"`. The version is mixed into the scenario cache key:
 
 ```python
 # app/utils/hashing.py::scenario_cache_key
@@ -63,6 +63,7 @@ The full version history is in the file header. Highlights:
 - v9 → v10: factor-universe breadth. Four new factors enter the LLM payload — `EFA` (developed ex-US equities), `HYG` (high-yield credit), `GLD` (gold), `SHY` (short-duration Treasuries), all decimal price returns with horizon-neutral descriptions — and rule 7's overlap enumeration gains `EFA`. The event registry grew 17 → 31 with four new tags (`technology`, `volatility`, `credit`, `disaster`); registry edits ride `events_version`, but the new factor descriptions alone require the prompt bump.
 - v10 → v11: grounded-narrative source quality. Google Search grounding now prefers official public-market sources, academic/institutional research, and major news, while discouraging broker marketing, retail/crypto sites, SEO explainers, and Wikipedia when stronger evidence exists. This is guidance, not an allowlist.
 - v11 → v12: bilingual (`en`/`ja`) narrative and reasoning output (`ScenarioResult.language`, folded into `scenario_cache_key` only when `!= "en"`, structured identifiers strictly canonical ASCII) plus point-in-time market regime & sentiment grounding (`app/factors/regime.py` supplies VIX level/percentile/term structure, macro trends, and held-ticker drawdowns strictly `<= effective_as_of` across analog selection, narrative grounding, and shock extraction; live Search explicitly checks VIX, equity/total put-call ratios, and market sentiment/positioning; directional discipline permits relief rallies and post-selloff rebounds alongside downside stresses).
+- v12 → v13: quantitative coherence & ETF-definition discipline. Factor universe descriptions clarify that all 5 style ETFs (`MTUM`/`QUAL`/`VLUE`/`SIZE`/`USMV`) and sector ETFs are long-only beta-bearing equity ETFs (not market-neutral long-short factors), `QUAL` is overweight high-ROE mega-cap tech/comm, `ACWI` is ~64/25/11 US/DM-ex-US/EM, `XLU` has AI power-demand sensitivity, and `SHY` carries ~1.8y duration scaling. `ANALOG_SELECTION_PROMPT` adds pre-2007 ETF-coverage/horizon awareness; `SHOCK_EXTRACTION_PROMPT` adds quantitative coherence rules (long-only ETF sign discipline, `SPY`/sector and `ACWI`/`SPY`/`EFA` adding-up consistency, macro yield-vs-FX causal consistency, and scaling thin `count < 3` prints to scenario severity). `RiskDiagnostic` adds additive `covariance_tension` and `index_consistency` kinds.
 
 ML-systems framing: this is *experiment versioning*. The prompt, model, data, and code determine cache identity even though an uncached model call is not bit-deterministic. Bump the version when any input to that contract changes.
 

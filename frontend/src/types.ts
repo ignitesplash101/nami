@@ -115,7 +115,9 @@ export interface RiskDiagnostic {
     | "periphery_dominance"
     | "band_coverage"
     | "scenario_vs_replay"
-    | "low_regression_dof";
+    | "low_regression_dof"
+    | "covariance_tension"
+    | "index_consistency";
   severity: "info" | "warning";
   message: string;
   factors: string[];
@@ -402,6 +404,23 @@ export interface EventsReplay {
 
 // --- Operations console (admin) — mirrors app/api/schemas.py ---
 
+export interface CuratedFactorStatus {
+  status: "active" | "stale" | "unavailable";
+  as_of_date: string | null;
+  generated_at: string | null;
+  schema_version: string | null;
+  factor_count: number;
+  event_count: number;
+  fred_series_count: number;
+  qa_passed: boolean | null;
+  blocking_failures: string[];
+  advisory_warnings: string[];
+  shrinkage_delta: number | null;
+  cov_condition_number: number | null;
+  storage_bytes: number | null;
+  fred_as_of_date: string | null;
+}
+
 export interface StatusResponse {
   service: string;
   nami_engine_version: string;
@@ -416,6 +435,7 @@ export interface StatusResponse {
   runs_today: number;
   // Admin-only; null for visitors so spend is not exposed publicly.
   est_cost_today_usd: number | null;
+  curated_factors?: CuratedFactorStatus | null;
 }
 
 export interface UsageSummary {
@@ -492,6 +512,14 @@ export interface ImpliedFactorImpact {
   pnl_impact: number;
 }
 
+export interface TensionedFactorShock {
+  factor: string;
+  proposed_shock: number;
+  conditional_expected: number;
+  conditional_std: number;
+  conditional_z: number;
+}
+
 export interface ShockCompletionResponse {
   anchors: Record<string, number>;
   completed_shocks: Record<string, number>;
@@ -506,6 +534,7 @@ export interface ShockCompletionResponse {
   completed_pnl: number | null;
   completion_delta: number | null;
   top_implied_impacts: ImpliedFactorImpact[];
+  tensioned_shocks?: TensionedFactorShock[];
 }
 
 // --- Instant Multi-Scenario Stress Pack (Phase 49, zero LLM) ---

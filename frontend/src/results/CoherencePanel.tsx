@@ -190,10 +190,36 @@ export function CoherencePanel({
             </div>
           ) : null}
 
+          {data.tensioned_shocks && data.tensioned_shocks.length > 0 ? (
+            <div className="coherence-implied">
+              <span className="coherence-implied-label">
+                {t("Largest conditional tensions (proposed vs. covariance-implied):")}
+              </span>
+              <div className="coherence-implied-chips">
+                {data.tensioned_shocks.slice(0, 5).map((item) => (
+                  <span key={item.factor} className="stress-pack-driver-chip">
+                    {factorLabel(item.factor)} {signedPercent(item.proposed_shock)}{" "}
+                    {lang === "ja" ? "vs 推計" : "vs"}{" "}
+                    {signedPercent(item.conditional_expected)} (
+                    <strong className="coherence-tension-z">
+                      {item.conditional_z > 0 ? "+" : ""}
+                      {item.conditional_z.toFixed(1)}σ
+                    </strong>
+                    )
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
           <p className="hint coherence-note">
             {lang === "ja"
-              ? `明示ショック（${data.dof} ファクター）の同時発生尤度を過去3年のLedoit–Wolf縮小共分散（${data.horizon_weeks}週換算）で評価し、未指定ファクターの条件付き期待変動を補完した参考指標です。`
-              : `Scores the joint Mahalanobis distance of the ${data.dof} explicit shocks under the 3y Ledoit–Wolf shrunk covariance (scaled to ${data.horizon_weeks}w) and projects conditional moves onto unshocked factors.`}
+              ? Object.keys(data.implied_shocks).length === 0
+                ? `全 ${data.dof} ファクターに明示ショックが設定されているため未指定波及は 0% です。同時発生尤度と各ファクターの条件付き乖離（z値）を過去3年のLedoit–Wolf縮小共分散（${data.horizon_weeks}週換算）で評価しています。`
+                : `明示ショック（${data.dof} ファクター）の同時発生尤度を過去3年のLedoit–Wolf縮小共分散（${data.horizon_weeks}週換算）で評価し、未指定ファクターの条件付き期待変動を補完した参考指標です。`
+              : Object.keys(data.implied_shocks).length === 0
+                ? `All ${data.dof} factors were explicitly shocked (zero unshocked spillover). Scores joint Mahalanobis plausibility and leave-one-out conditional tensions under the 3y Ledoit–Wolf shrunk covariance (${data.horizon_weeks}w horizon).`
+                : `Scores the joint Mahalanobis distance of the ${data.dof} explicit shocks under the 3y Ledoit–Wolf shrunk covariance (scaled to ${data.horizon_weeks}w) and projects conditional moves onto unshocked factors.`}
           </p>
         </div>
       ) : null}

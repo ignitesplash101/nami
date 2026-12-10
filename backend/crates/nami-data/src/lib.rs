@@ -1,0 +1,211 @@
+pub mod analogs;
+pub mod firestore;
+pub mod fx;
+pub mod gcp_auth;
+pub mod gcs_cache;
+pub mod market;
+pub mod marking;
+pub mod warm_cache;
+
+pub use analogs::{fetch_event_returns, fetch_event_returns_matrix};
+pub use firestore::{
+    firestore_fields_to_json, firestore_value_to_json, json_to_firestore_fields,
+    json_to_firestore_value, to_list_item, FirestoreRestStore, InMemoryFirestoreStore, BATCH_LIMIT,
+    MAX_FIRESTORE_DOC_BYTES,
+};
+pub use fx::{
+    convert_weekly_returns_to_usd, currency_for_ticker, fx_pair_for_currency, major_currency,
+    minor_unit_scale,
+};
+pub use gcp_auth::{create_service_account_jwt, GcpAuthProvider, StaticTokenProvider};
+pub use gcs_cache::{GcsJsonCache, InMemoryCache};
+pub use market::{YahooMarketData, MARKET_CACHE_PREFIX, MARKET_CACHE_TTL_HOURS};
+pub use marking::{
+    fetch_fx_to_usd, fetch_marks, mark_book, mark_positions, FX_LOOKBACK_DAYS, MARK_LOOKBACK_DAYS,
+    MAX_STALENESS_DAYS,
+};
+pub use warm_cache::{
+    cacheable_event_matrix, demean_factor_history, fetch_factor_returns,
+    fetch_factor_returns_with_history, fetch_regime_indicators, healthy_event_matrix,
+    select_vintage_factors, transient_hole_events, WarmCache, DISPLAY_FX_CURRENCIES,
+    EVENT_MATRIX_CACHE_PREFIX, EVENT_MATRIX_CACHE_TTL_HOURS, REGIME_INDICATOR_TICKERS,
+};
+
+/// RFC 3986 percent-encoding for a single URL path segment or query parameter value
+/// (e.g., encodes `/` as `%2F`, `^` as `%5E`, `=` as `%3D`, `+` as `%2B`).
+pub(crate) fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod test_http {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+
+    #[derive(Debug, Clone)]
+    pub struct MockRequest {
+        pub method: String,
+        pub path: String,
+        pub headers: HashMap<String, String>,
+        pub body: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct MockResponse {
+        pub status: u16,
+        pub content_type: String,
+        pub body: String,
+    }
+
+    impl MockResponse {
+        pub fn json(status: u16, val: Value) -> Self {
+            Self {
+                status,
+                content_type: "application/json".to_string(),
+                body: serde_json::to_string(&val).expect("serialize mock json"),
+            }
+        }
+
+        pub fn text(status: u16, body: impl Into<String>) -> Self {
+            Self {
+                status,
+                content_type: "text/plain".to_string(),
+                body: body.into(),
+            }
+        }
+    }
+
+    pub struct MockServer {
+        addr: SocketAddr,
+        handle: JoinHandle<()>,
+    }
+
+    impl MockServer {
+        pub async fn start<F>(handler: F) -> Self
+        where
+            F: Fn(MockRequest) -> MockResponse + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock listener");
+            let addr = listener.local_addr().expect("mock local_addr");
+            let handler = Arc::new(handler);
+
+            let handle = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let h = handler.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, h).await;
+                    });
+                }
+            });
+
+            Self { addr, handle }
+        }
+
+        pub fn base_url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn handle_connection<F>(mut stream: TcpStream, handler: Arc<F>) -> std::io::Result<()>
+    where
+        F: Fn(MockRequest) -> MockResponse + Send + Sync + 'static,
+    {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0_u8; 2048];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = header_str.split("\r\n");
+        let request_line = lines.next().unwrap_or("");
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET").to_string();
+        let path = parts.next().unwrap_or("/").to_string();
+
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_len {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        let body_end = (body_start + content_len).min(buf.len());
+        let body = String::from_utf8_lossy(&buf[body_start..body_end]).to_string();
+
+        let resp = handler(MockRequest {
+            method,
+            path,
+            headers,
+            body,
+        });
+
+        let reason = match resp.status {
+            200 => "OK",
+            204 => "No Content",
+            400 => "Bad Request",
+            404 => "Not Found",
+            409 => "Conflict",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            503 => "Service Unavailable",
+            _ => "Status",
+        };
+        let wire = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp.status,
+            reason,
+            resp.content_type,
+            resp.body.len(),
+            resp.body
+        );
+        stream.write_all(wire.as_bytes()).await?;
+        stream.shutdown().await?;
+        Ok(())
+    }
+}

@@ -38,6 +38,14 @@ export function formatDiagnosticMessageJa(
   return ja.formatDiagnostic(diagnostic, (key) => localizedFactorName(key, factorMeta, "ja", ja));
 }
 
+const INTEGER_EVIDENCE_KEYS = new Set([
+  "analog_count",
+  "material",
+  "unbanded",
+  "n_obs",
+  "dof"
+]);
+
 function formatEvidenceEntry(
   key: string,
   value: number | string,
@@ -46,7 +54,11 @@ function formatEvidenceEntry(
 ): string {
   const label = lang === "ja" ? ja?.evidenceKeys[key] ?? key : key;
   if (typeof value === "number") {
-    return `${label}: ${formatEvidence(value)}`;
+    const formatted =
+      INTEGER_EVIDENCE_KEYS.has(key) && Number.isInteger(value)
+        ? String(value)
+        : formatEvidence(value);
+    return `${label}: ${formatted}`;
   }
   if (lang === "ja" && key === "direction") {
     const dirJa = value === "milder" ? "緩やか" : value === "harsher" ? "厳しい" : value;

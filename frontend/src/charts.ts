@@ -437,6 +437,7 @@ export interface ScenarioReadout {
   topContribution: number;
   activeReturn: number | null;
   benchmarkTicker: string | null;
+  peripheryTotal: number;
   analogCount: number;
   citationCount: number;
   // ±1σ idio dispersion half-width (decimal); null on older payloads.
@@ -455,6 +456,10 @@ export function buildReadout(
 ): ScenarioReadout {
   const total = result.portfolio_pnl.total_pnl;
   const top = topContributor(result, method, factors);
+  const peripheryTotal = Object.values(result.portfolio_pnl.by_ticker_periphery ?? {}).reduce(
+    (sum, value) => sum + value,
+    0
+  );
   const direction = total > 0.0005 ? "gain" : total < -0.0005 ? "loss" : "flat";
   const magnitude = formatPercent(Math.abs(total));
   const headline =
@@ -469,6 +474,7 @@ export function buildReadout(
     topContribution: top.contribution,
     activeReturn: result.active_return ?? null,
     benchmarkTicker: result.benchmark_ticker ?? null,
+    peripheryTotal,
     analogCount: result.analogs_selected.length,
     citationCount: result.citations.length,
     idioBand: result.pnl_uncertainty?.band_1sigma ?? null

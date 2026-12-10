@@ -8,7 +8,13 @@ import { relativeTime } from "./format";
 import { OverlayShell } from "./OverlayShell";
 import { TableScroll } from "./TableScroll";
 import { useToasts } from "./toast";
-import type { AuditEntry, MetricsResponse, StatusResponse, UsageSummary } from "./types";
+import type {
+  AuditEntry,
+  CuratedFactorStatus,
+  MetricsResponse,
+  StatusResponse,
+  UsageSummary
+} from "./types";
 
 interface OpsDrawerProps {
   isOpen: boolean;
@@ -30,6 +36,41 @@ function meterClass(used: number, cap: number): string {
 function meterWidth(used: number, cap: number): string {
   if (cap <= 0) return "0%";
   return `${Math.min(100, (used / cap) * 100).toFixed(1)}%`;
+}
+
+function curatedStatusLabel(status: CuratedFactorStatus["status"]): string {
+  if (status === "active") return "Active";
+  if (status === "stale") return "Stale (live fallback)";
+  return "Unavailable (live fallback)";
+}
+
+function curatedStatusTone(status: CuratedFactorStatus["status"]): "ok" | "warn" | "danger" {
+  if (status === "active") return "ok";
+  if (status === "stale") return "warn";
+  return "danger";
+}
+
+function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${Math.round(bytes)} B`;
+}
+
+function formatCovarianceHealth(delta: number | null, cond: number | null): string | null {
+  const parts: string[] = [];
+  if (delta != null && Number.isFinite(delta)) {
+    parts.push(`δ ${delta.toFixed(3)}`);
+  }
+  if (cond != null && Number.isFinite(cond)) {
+    parts.push(`κ ${Math.round(cond).toLocaleString("en-US")}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function formatGeneratedAgo(generatedAt: string | null): string | null {
+  if (!generatedAt || !Number.isFinite(Date.parse(generatedAt))) return null;
+  return relativeTime(generatedAt);
 }
 
 export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsDrawerProps) {
@@ -108,6 +149,12 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
       // Clipboard unavailable (insecure origin) — no-op.
     }
   }
+
+  const curated = status?.curated_factors ?? null;
+  const curatedGeneratedAgo = curated ? formatGeneratedAgo(curated.generated_at) : null;
+  const curatedCovHealth = curated
+    ? formatCovarianceHealth(curated.shrinkage_delta, curated.cov_condition_number)
+    : null;
 
   return (
     <OverlayShell
@@ -267,6 +314,71 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
               <p className="muted ops-status-line">
                 {status.environment} · {status.model_id} · prompt {status.prompt_version} ·{" "}
                 {status.ready ? "ready" : "degraded"}
+              </p>
+            ) : null}
+          </section>
+        ) : null}
+
+        {curated ? (
+          <section className="ops-section" aria-label="Curated factor store">
+            <p className="eyebrow">Curated factor store</p>
+            <div className="ops-metric">
+              <span>Status</span>
+              <span className="ops-badge-group">
+                <span className={`ops-badge is-${curatedStatusTone(curated.status)}`}>
+                  {curatedStatusLabel(curated.status)}
+                </span>
+                {curated.qa_passed !== null ? (
+                  <span className={`ops-badge ${curated.qa_passed ? "is-ok" : "is-danger"}`}>
+                    {curated.qa_passed ? "QA pass" : "QA blocked"}
+                  </span>
+                ) : null}
+              </span>
+            </div>
+            <div className="ops-metric">
+              <span>Snapshot as of</span>
+              <span className="ops-metric-detail">
+                <strong>{curated.as_of_date ?? "—"}</strong>
+                {curatedGeneratedAgo ? (
+                  <span className="muted" title={curated.generated_at ?? undefined}>
+                    {" "}
+                    ({curatedGeneratedAgo})
+                  </span>
+                ) : null}
+              </span>
+            </div>
+            <div className="ops-metric">
+              <span>Coverage</span>
+              <span className="ops-metric-detail">
+                {curated.factor_count} factors · {curated.event_count} events ·{" "}
+                {curated.fred_series_count} macro curves
+                {curated.fred_as_of_date ? (
+                  <span className="muted"> · FRED as of {curated.fred_as_of_date}</span>
+                ) : null}
+              </span>
+            </div>
+            {curatedCovHealth ? (
+              <div className="ops-metric">
+                <span>Covariance health</span>
+                <span className="ops-metric-detail">{curatedCovHealth}</span>
+              </div>
+            ) : null}
+            {curated.storage_bytes != null ? (
+              <div className="ops-metric">
+                <span>Snapshot size</span>
+                <span className="ops-metric-detail">
+                  {formatStorageBytes(curated.storage_bytes)}
+                </span>
+              </div>
+            ) : null}
+            {curated.blocking_failures.length > 0 ? (
+              <p className="ops-status-line is-danger">
+                QA blocking: {curated.blocking_failures.join(" · ")}
+              </p>
+            ) : null}
+            {curated.advisory_warnings.length > 0 ? (
+              <p className="ops-status-line is-warn">
+                Advisory: {curated.advisory_warnings.join(" · ")}
               </p>
             ) : null}
           </section>

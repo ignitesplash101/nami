@@ -103,10 +103,27 @@ export const ScenarioReadout = memo(function ScenarioReadout({
             <div>
               <span className="readout-metric-label">
                 {t("Active vs {ticker}", { ticker: readout.benchmarkTicker })}
+                {Math.abs(readout.peripheryTotal) >= 0.005 ? (
+                  <InfoTip label={`About active return vs ${readout.benchmarkTicker}`}>
+                    {lang === "ja"
+                      ? `個別銘柄ショック（${signedPercent(readout.peripheryTotal)}）はポートフォリオのみに適用され、${readout.benchmarkTicker} には適用されません。ファクターのみの対 ${readout.benchmarkTicker} アクティブ: ${signedPercent(readout.activeReturn - readout.peripheryTotal)}。`
+                      : `Single-name periphery shocks (${signedPercent(readout.peripheryTotal)}) apply to this portfolio only, not to ${readout.benchmarkTicker}. Factor-only active vs ${readout.benchmarkTicker}: ${signedPercent(readout.activeReturn - readout.peripheryTotal)}.`}
+                  </InfoTip>
+                ) : null}
               </span>
               <span className="readout-metric-value">{fmtEffect(readout.activeReturn)}</span>
               <span className="readout-metric-sub">
-                {dollars ? signedPercent(readout.activeReturn) : t("relative to the benchmark")}
+                {dollars
+                  ? Math.abs(readout.peripheryTotal) >= 0.005
+                    ? lang === "ja"
+                      ? `${signedPercent(readout.activeReturn)}（ファクターのみ ${signedPercent(readout.activeReturn - readout.peripheryTotal)}）`
+                      : `${signedPercent(readout.activeReturn)} (factor-only ${signedPercent(readout.activeReturn - readout.peripheryTotal)})`
+                    : signedPercent(readout.activeReturn)
+                  : Math.abs(readout.peripheryTotal) >= 0.005
+                    ? lang === "ja"
+                      ? `ファクターのみ ${signedPercent(readout.activeReturn - readout.peripheryTotal)}`
+                      : `factor-only ${signedPercent(readout.activeReturn - readout.peripheryTotal)}`
+                    : t("relative to the benchmark")}
               </span>
             </div>
           ) : null}

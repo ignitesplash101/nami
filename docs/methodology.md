@@ -24,12 +24,15 @@ User prompt + book (+ optional as-of date, language en|ja)
    │       └─ HIT ──► attach post-cache overlays (NAV/MTM, benchmark active return) ──► Response
    │
    ├─► [2] Vintage-controlled market fetch & point-in-time regime snapshot
-   │       • 156w adjusted closes (non-USD listings converted to USD first)
+   │       • Universe data served first from the nightly curated factor store (QA-gated GCS
+   │         Parquet/JSON snapshots with transparent live fallback when stale or unavailable)
+   │       • 156w holding adjusted closes (non-USD listings converted to USD first)
    │       • 26-factor weekly returns + demeaned SHAP background (≥52 complete rows)
    │       • Regime snapshot (≤ effective_as_of): VIX level/1y-percentile/VIX-VIX3M term structure,
-   │         10Y yield, macro trends, and top-10 holding 4w/12w returns & 52w drawdowns
+   │         FRED US 2Y/10Y yields, 2s10s slope, 10Y breakeven, HY/IG corporate credit OAS
+   │         (strictly index ≤ as_of), macro trends, and top-10 holding 4w/12w returns & 52w drawdowns
    │
-   ├─► [3] Three-call grounded LLM chain (Gemini 4 Hydrogen, Vertex AI global, PROMPT_VERSION v12)
+   ├─► [3] Three-call grounded LLM chain (Gemini 4 Hydrogen, Vertex AI global, PROMPT_VERSION v13)
    │       • Call 1  select_analogs       → 2–5 registry events (mechanism + directional regime match)
    │       • Engine  empirical envelope   → per-factor mean / p10 / p90 / count + per-event rows
    │       • Call 2a grounded narrative   → 3–5 sentences citing news, VIX, put-call ratios & sentiment
@@ -128,7 +131,10 @@ is evaluated as a **one-holding portfolio** run through the *same* factor shocks
 produced, giving a benchmark return; **active return = portfolio return − benchmark return**.
 This is computed as a post-pipeline overlay (never cached) so it always reflects the book's
 current benchmark, and it shares the engine's linearity caveat — it is a *factor-model* estimate
-of relative performance under the shock, not a realized tracking result.
+of relative performance under the shock, not a realized tracking result. When portfolio-only
+single-name periphery shocks are material (`≥ 50 bps`), they apply to the portfolio and not to
+the benchmark, so the UI readout and Markdown brief explicitly surface the **factor-only active
+return** (`active_return − Σ periphery`) beside the headline active figure.
 
 **Sector & country exposure.** Each ticker carries a sector and country tag (baked into the
 snapshot from yfinance classification). Exposure breakdowns sum portfolio weight and scenario
@@ -793,6 +799,20 @@ Diagnostics flag review points when:
 - **Low regression dof** — a name has fewer than ~3 observations per ridge
   effective parameter (`(n−1)/(p_eff+1) < 3`); its betas are weakly determined and its
   in-sample R² flattered.
+- **Covariance tension (`covariance_tension`)** — evaluates the shocked vector under the
+  3-year Ledoit–Wolf shrunk covariance scaled to the analog horizon and flags when either
+  joint plausibility lands in `extreme`/`tail` (`χ²` tail probability `< 5%`) with a
+  precision-matrix leave-one-out conditional residual `|z_i| = |(P s)_i| / √P_{ii} ≥ 2.5σ`,
+  or any single factor exceeds `3.5σ` conditional tension against its peers (`proposed` vs
+  `covariance-implied`).
+- **Index adding-up consistency (`index_consistency`)** — checks `ACWI` (~64% US / ~25% DM
+  ex-US / ~11% EM) against `SPY` and `EFA` and warns when a synchronized global selloff or
+  rally implies emerging markets moving in the opposite direction.
+
+Materiality thresholds are factor-aware (`MIN_MATERIAL_SHOCK = 1.0%` for equities/macro,
+scaled down to `0.2%` / 1-week vol for ultra-low-vol short-duration rates like `SHY`), while
+`conditional_cross_credit` checks any nonzero explicit shock (`shock != 0`) so explicitly
+shocked short-duration Treasuries are never misclassified as unshocked.
 
 Each warning includes the relevant tickers/factors, the statistic that fired, and a
 short review message. The correct response is human review or a rerun with clearer
@@ -835,6 +855,86 @@ news-drift variance the theme-sensitivity sum previously carried.
 
 ---
 
+## Curated nightly factor store & data-quality gates
+
+To decouple universe-level data acquisition and quality assurance from live user requests,
+nami maintains a **versioned, nightly curated factor store** in Google Cloud Storage
+(`app/factors/curated_store.py` + `app/factors/curator.py`). A Cloud Run Job
+(`nami-curate-factors`, built from the exact same container image as the serving API so
+factor definitions, event windows, and QA gates never drift) is triggered by Cloud
+Scheduler at `15 21 * * 1-5` UTC (15 minutes ahead of the weekday sample pre-warm) and
+publishes immutable dated snapshots only after passing deterministic circuit breakers.
+
+### Snapshot layout and artifacts
+
+Each passing nightly run writes an immutable directory under
+`curated_factors/v1/snapshots/<YYYY-MM-DD>/` containing nine artifacts, writes the snapshot
+`manifest.json`, and then atomically flips `curated_factors/v1/latest.json` so readers
+never observe a partially written snapshot. Blocked runs leave the previous `latest.json`
+untouched and record a diagnostic audit trail under
+`curated_factors/v1/failed/<YYYY-MM-DD>_<UTC>.json`.
+
+| Artifact | Contents & contract |
+|---|---|
+| `factor_prices_weekly.parquet` | Monday-anchored weekly closes from `1999-01-04` through `as_of` across all 26 factors (ensuring pre-start and post-start ETFs share identical Monday timestamps). |
+| `factor_returns_weekly.parquet` | Weekly simple returns computed from the Monday-anchored factor price panel. |
+| `factor_cov_156w.parquet` | Trailing 156-week `26 × 26` Ledoit–Wolf shrunk weekly factor covariance matrix (correlation shrinkage). |
+| `orthogonal_diagnostics.parquet` | Market-relative (`RelativeBasis`) decomposition against `SPY` per factor: `market_beta`, `raw_vol_ann`, `residual_vol_ann`, and `market_r2`. |
+| `event_returns_matrix.parquet` | Complete `31 × 26` historical analog return matrix; reused from the prior verified snapshot whenever `(events_version, factor_universe_version, market_cache_version)` match unless `--refresh-events` is requested. |
+| `regime_indicators.parquet` | Trailing 104-week `^VIX`, `^VIX3M`, and `^TNX` regime indicators. |
+| `macro_curves_fred.parquet` | Six daily public FRED macro series since `2000-01-01` (`app/data/fred.py`): US 2Y yield (`DGS2`), US 10Y yield (`DGS10`), 10Y–2Y Treasury slope (`T10Y2Y`), US high-yield corporate credit OAS (`BAMLH0A0HYM2`), US investment-grade corporate credit OAS (`BAMLC0A0CM`), and 10Y breakeven inflation (`T10YIE`). |
+| `display_fx_rates.json` | T-1 close FX rates (`USD/JPY`, `EUR/USD`, `GBP/USD`) for multi-currency display overlays. |
+| `manifest.json` | Schema/universe/event/market-cache versions, full QA report, per-artifact SHA-256 checksums and byte sizes, covariance spectral telemetry (`min_eigenvalue`, `condition_number`, `shrinkage_delta`), and `storage_bytes_total`. |
+
+### Fail-closed QA circuit breakers
+
+Before publishing, `validate_curated_bundle` executes **5 blocking gates** and **3 advisory
+fail-open gates**. Any blocking failure aborts publication, preserves the prior `latest.json`,
+writes the failure audit JSON, and exits with status `1`:
+
+| Gate | Tier | Rule |
+|---|---|---|
+| `factor_columns_complete` | Blocking | Exact 26 factor columns with zero duplicates in both prices and returns. |
+| `factor_history_depth` | Blocking | ≥ 140 complete trailing rows (for 156w lookback), ≤ 10-day bar lag vs `as_of`, strictly monotonic unique datetime index. |
+| `factor_return_plausibility` | Blocking | Trailing 52w block completely finite (zero NaN/inf), full history finite, and `max |r| ≤ 0.60` for ETF factors / `≤ 2.50` for high-vol macro indices (`VIX`, `OIL`, `TNX`, `DXY`). |
+| `covariance_health` | Blocking | Exact `26 × 26` finite symmetric (`max_asym ≤ 1e-10`) strictly positive-definite (`min_eig > 0`), condition number `< 1e7`, and Ledoit–Wolf `δ ∈ [0, 1]`. |
+| `event_matrix_integrity` | Blocking | Exact `31 × 26` axes, zero all-NaN rows, zero `±inf`, and zero post-launch transient NaN holes (`_transient_hole_events`). |
+| `regime_indicators_fresh` | Advisory | `^VIX`, `^VIX3M`, and `^TNX` present with ≤ 10-day lag. |
+| `fred_curves_fresh` | Advisory | ≥ 4 of 6 FRED macro series populated with ≤ 14-day lag. |
+| `display_fx_fresh` | Advisory | Positive, finite display FX rates for `JPY`, `EUR`, and `GBP`. |
+
+### Runtime integration & vintage discipline
+
+- **Curated-first with transparent fallback:** `app/factors/warm_cache.py` caches the latest
+  manifest in process for 5 minutes and serves weekly factor returns/SHAP background,
+  Ledoit–Wolf covariance, historical event returns, regime indicators, FRED macro curves
+  (curated-only, fail-open), and display FX directly from GCS Parquet/JSON. If a snapshot
+  is stale or unavailable, daily series fall back transparently to live fetches while
+  immutable version-matched `event_returns_matrix` snapshots continue to be reused.
+- **Strict point-in-time FRED grounding:** `app/factors/regime.py::build_market_regime_context`
+  merges FRED rates (`us2y_yield_pct`, `us2s10s_slope_bps`, `us10y_breakeven_pct`) and
+  credit OAS (`hy_oas_bps`, `ig_oas_bps`, plus 4-week bps changes) via
+  `summarize_fred_macro_context(curves, as_of=as_of_date)`, filtering strictly `index ≤ as_of`
+  so backdated runs never leak future yield curves or credit spreads.
+- **Operational observability:** `GET /api/status` exposes optional `curated_factors`
+  health telemetry (status, as-of date, QA pass/blocked badge, factor/event/FRED coverage,
+  covariance `δ` and condition number `κ`, and snapshot byte size) with zero extra GCS
+  reads when the manifest cache is warm, surfaced in the admin Operations Console.
+
+### Why cross-sectional fundamental risk models remain out of scope
+
+Institutional cross-sectional multi-asset factor risk models estimate pure orthogonalized
+style, sector, and industry factors across thousands of global issuers using point-in-time
+accounting fundamentals, corporate-action-adjusted security masters, and daily covariance
+updates. That class of model remains deliberately out of scope for nami: building or
+redistributing it requires commercial fundamental and security-master data licenses, and
+fixed estimation universes cannot seamlessly score arbitrary user-pasted global tickers.
+nami instead pairs its 26 liquid ETF/index factor proxies with market-orthogonalized
+diagnostics (`orthogonal_diagnostics.parquet`), Ledoit–Wolf shrunk covariance, public FRED
+Treasury and corporate credit OAS curves, and fail-closed nightly QA gates.
+
+---
+
 ## Reproducibility & caching
 
 - Deprecated sampling parameters are omitted; optional structured-call reasoning uses
@@ -847,7 +947,7 @@ news-drift variance the theme-sensitivity sum previously carried.
   + portfolio_key                  # "us_tech_growth" / "custom" / ...
   + market_date.isoformat()
   + vertex_model_id                # gemini-4-hydrogen
-  + PROMPT_VERSION                 # v12 — bumped for any prompt OR schema change
+  + PROMPT_VERSION                 # v13 — bumped for any prompt OR schema change
   + factor_universe_version()      # 12-char hash of FACTORS dict
   + events_version()               # 12-char hash of historical_events.yaml
   + regression_spec                # estimator id|lookback|alpha|min_obs — engine-math lever
@@ -1061,10 +1161,9 @@ that bracket it.
 
 ## Where things live
 
-- Engine math: `app/factors/{universe,regression,shocks,analogs,completion}.py`
+- Engine math & curated factor store: `app/factors/{universe,regression,shocks,analogs,completion,stress_pack,regime,warm_cache,curated_store,curator}.py`
+- Market & macro data: `app/data/{market,fred,fx,marking,cache,sample_portfolios}.py`, `app/utils/hashing.py`
 - LLM pipeline: `app/llm/{schemas,prompts,grounding,validation,gemini_client,scenario}.py`
-- Caching: `app/data/cache.py` (GCS parquet + JSON), `app/utils/hashing.py`
-- Sample portfolios: `app/data/sample_portfolios.py`
 - API: `app/api/main.py`
 - UI: `frontend/src/` (React + TypeScript + React-owned SVG/D3 scales + bilingual EN/JA)
 

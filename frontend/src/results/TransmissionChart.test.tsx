@@ -219,6 +219,41 @@ describe("Drivers card views (Phase 43)", () => {
     expect(loud).toHaveAttribute("open");
     expect(within(loud).getByText("1 warning and 1 informational note")).toBeInTheDocument();
   });
+
+  it("renders integer diagnostic counts without trailing decimals and supports Phase 54 coherence warnings", () => {
+    renderPanel(
+      envelope({
+        risk_diagnostics: [
+          {
+            kind: "band_coverage",
+            severity: "warning",
+            message: "12 of 26 unbanded",
+            factors: ["USMV"],
+            evidence: { unbanded: 12, material: 26 }
+          },
+          {
+            kind: "covariance_tension",
+            severity: "warning",
+            message: "Off-manifold shock vector",
+            factors: ["USMV"],
+            evidence: { mahalanobis_d: 9.42, dof: 26, max_cond_z: 3.85 }
+          },
+          {
+            kind: "index_consistency",
+            severity: "warning",
+            message: "ACWI implies positive EM",
+            factors: ["ACWI", "SPY", "EFA"],
+            evidence: { implied_em: 0.015 }
+          }
+        ]
+      })
+    );
+    const note = screen.getByRole("note", { name: "Risk diagnostics" });
+    expect(note).toHaveAttribute("open");
+    expect(within(note).getByText("unbanded: 12 | material: 26")).toBeInTheDocument();
+    expect(within(note).getByText("Off-manifold shock vector")).toBeInTheDocument();
+    expect(within(note).getByText("ACWI implies positive EM")).toBeInTheDocument();
+  });
 });
 
 describe("ScenarioReadout hero", () => {
@@ -237,5 +272,50 @@ describe("ScenarioReadout hero", () => {
     expect(screen.getByText("-$110,000 on $200,000")).toBeInTheDocument();
     rerender(<ScenarioReadout {...props} showDollars={false} nav={null} />);
     expect(document.querySelector(".readout-hero-alt")).toBeNull();
+  });
+
+  it("discloses factor-only active return when portfolio-only periphery shocks are material", () => {
+    const base = result({
+      benchmark_ticker: "QQQ",
+      active_return: -0.1232,
+      portfolio_pnl: {
+        ...result().portfolio_pnl,
+        by_ticker_periphery: { NVDA: -0.0441, AAPL: 0 }
+      }
+    });
+    const { rerender } = render(
+      <ScenarioReadout
+        result={base}
+        attributionMethod="conditional_explicit"
+        factorMeta={{}}
+        showDollars={false}
+        nav={null}
+        currency="USD"
+      />
+    );
+    expect(screen.getByText("Active vs QQQ")).toBeInTheDocument();
+    expect(screen.getByText("factor-only -7.91%")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "About active return vs QQQ" })
+    ).toBeInTheDocument();
+
+    rerender(
+      <ScenarioReadout
+        result={{
+          ...base,
+          portfolio_pnl: {
+            ...base.portfolio_pnl,
+            by_ticker_periphery: { NVDA: 0, AAPL: 0 }
+          }
+        }}
+        attributionMethod="conditional_explicit"
+        factorMeta={{}}
+        showDollars={false}
+        nav={null}
+        currency="USD"
+      />
+    );
+    expect(screen.getByText("relative to the benchmark")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "About active return vs QQQ" })).toBeNull();
   });
 });

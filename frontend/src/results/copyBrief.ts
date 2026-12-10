@@ -45,6 +45,10 @@ export function buildExecutiveBrief({
     .slice(0, 5);
 
   const totalPnl = result.portfolio_pnl.total_pnl;
+  const peripheryTotal = Object.values(result.portfolio_pnl.by_ticker_periphery ?? {}).reduce(
+    (sum, value) => sum + value,
+    0
+  );
   const dollarPnl = nav != null ? formatSignedCurrency(totalPnl * nav, currency) : null;
   const stressedNav = nav != null ? formatCurrency(nav * (1 + totalPnl), currency) : null;
 
@@ -68,8 +72,12 @@ export function buildExecutiveBrief({
       }`
     );
     if (result.active_return != null && result.benchmark_ticker) {
+      const factorOnlyNote =
+        Math.abs(peripheryTotal) >= 0.005
+          ? `（ファクターのみ ${signedPct(result.active_return - peripheryTotal)} · ベンチマーク未適用の個別銘柄ショック ${signedPct(peripheryTotal)} を含む）`
+          : "";
       lines.push(
-        `- **ベンチマーク対比アクティブ (${result.benchmark_ticker})**: ${signedPct(result.active_return)}`
+        `- **ベンチマーク対比アクティブ (${result.benchmark_ticker})**: ${signedPct(result.active_return)}${factorOnlyNote}`
       );
     }
     if (result.pnl_uncertainty) {
@@ -129,8 +137,12 @@ export function buildExecutiveBrief({
       }`
     );
     if (result.active_return != null && result.benchmark_ticker) {
+      const factorOnlyNote =
+        Math.abs(peripheryTotal) >= 0.005
+          ? ` (factor-only ${signedPct(result.active_return - peripheryTotal)}; includes ${signedPct(peripheryTotal)} portfolio-only single-name shocks not applied to ${result.benchmark_ticker})`
+          : "";
       lines.push(
-        `- **Active return vs ${result.benchmark_ticker}**: ${signedPct(result.active_return)}`
+        `- **Active return vs ${result.benchmark_ticker}**: ${signedPct(result.active_return)}${factorOnlyNote}`
       );
     }
     if (result.pnl_uncertainty) {

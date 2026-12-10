@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nami-core",
+    "crates/nami-math",
+    "crates/nami-data",
+    "crates/nami-llm",
+    "crates/nami-server",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+blake2 = "0.10"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+dotenvy = "0.15"
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+indexmap = { version = "2", features = ["serde"] }
+nalgebra = "0.33"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "rustls-tls-webpki-roots"] }
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yml = "0.0.12"
+sha2 = "0.10"
+statrs = "0.18"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "fs", "trace"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+nami-core = { path = "crates/nami-core" }
+nami-math = { path = "crates/nami-math" }
+nami-data = { path = "crates/nami-data" }
+nami-llm = { path = "crates/nami-llm" }

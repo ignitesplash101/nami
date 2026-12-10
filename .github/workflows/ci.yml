@@ -8,40 +8,38 @@ on:
 
 jobs:
   backend:
-    name: backend (python 3.12)
+    name: backend (rust)
     runs-on: ubuntu-latest
     env:
-      # Dummy values so app.config.load_config() doesn't raise on import.
-      # CI never makes real GCP calls; tests inject InMemoryCache + mock GeminiClient.
+      # Dummy values so config loading does not fail in CI.
+      # CI never makes real GCP calls; tests inject in-memory doubles.
       GOOGLE_CLOUD_PROJECT: ci-dummy-project
       VERTEX_AI_LOCATION: global
       GCS_BUCKET: ci-dummy-bucket
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v3
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          version: "latest"
-          enable-cache: true
+          components: rustfmt, clippy
 
-      - name: Set up Python 3.12
-        run: uv python install 3.12
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
 
-      - name: Install dependencies (incl. dev extras)
-        # dev deps (ruff, black, pytest, pytest-cov) live under [project.optional-dependencies]
-        # in pyproject.toml — plain `uv sync` skips them.
-        run: uv sync --frozen --extra dev
+      - name: Rustfmt check
+        working-directory: backend
+        run: cargo fmt --all -- --check
 
-      - name: Ruff lint
-        run: uv run ruff check .
+      - name: Clippy lint
+        working-directory: backend
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Black formatting check
-        run: uv run black --check .
-
-      - name: Pytest with coverage
-        # Skip network-gated live LLM evals (RUN_NETWORK_TESTS=1 + real $ cost).
-        run: uv run pytest tests/ -v --cov=app --cov-report=term --ignore=tests/test_live_evals.py
+      - name: Cargo test
+        working-directory: backend
+        run: cargo test --workspace --locked
 
   frontend:
     name: frontend (node 20)

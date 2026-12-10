@@ -1,0 +1,36 @@
+pub mod decomposition;
+pub mod gemini_client;
+pub mod metering;
+pub mod narrative_shapley;
+pub mod prompts;
+pub mod scenario;
+
+pub use decomposition::{decompose_scenario, DEFAULT_DECOMPOSITION_TTL_HOURS};
+pub use gemini_client::{
+    build_vertex_request_body, call_shape, extract_citations, has_grounding,
+    is_transient_grpc_status, is_transient_http_code, parse_vertex_sse_stream, vertex_base_url,
+    vertex_stream_generate_url, GeminiService, ProposeShocksRequest, VertexGeminiTransport,
+    GEMINI_CALL_TIMEOUT_SECS, GEMINI_RETRY_DELAYS_MS,
+};
+pub use metering::{
+    cost_usd, enforce_run_cap, today_key, MeteredGeminiTransport, RunTelemetry,
+    RunTelemetrySnapshot, RESERVE_TOKENS_IN, RESERVE_TOKENS_OUT,
+};
+pub use narrative_shapley::{compute_narrative_shapley, compute_shapley_from_payoffs};
+pub use prompts::{
+    analog_grounded_narrative_prompt, analog_selection_prompt, analog_selection_schema,
+    decomposition_prompt, decomposition_schema, envelope_records,
+    format_analog_grounded_narrative_user_message, format_analog_selection_user_message,
+    format_decomposition_user_message, format_grounded_narrative_user_message,
+    format_shock_edit_user_message, format_shock_extraction_user_message,
+    grounded_narrative_prompt, language_instruction, market_context_block, rounded_holdings,
+    shock_edit_prompt, shock_edit_schema, shock_extraction_prompt, shock_proposal_schema,
+    EnvelopePromptRecord, PROMPT_VERSION,
+};
+pub use scenario::{
+    adjust_scenario_shocks, compute_book_profile, compute_events_replay,
+    compute_scenario_cache_key, compute_shock_completion, compute_stress_pack, resolve_benchmark,
+    run_scenario, AdjustScenarioRequest, RunScenarioRequest, ScenarioEngineDeps,
+    ScenarioSingleFlight, SingleFlightGuard, MAX_INFLIGHT_KEYS, MAX_SELECTED_ANALOGS,
+    MIN_ELIGIBLE_ANALOG_EVENTS, MIN_SELECTED_ANALOGS,
+};

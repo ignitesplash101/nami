@@ -1,8 +1,14 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { OpsDrawer } from "./OpsDrawer";
 import { ToastProvider } from "./toast";
-import type { AuditEntry, MetricsResponse, StatusResponse, UsageSummary } from "./types";
+import type {
+  AuditEntry,
+  CuratedFactorStatus,
+  MetricsResponse,
+  StatusResponse,
+  UsageSummary
+} from "./types";
 
 const getUsageMock = vi.fn<() => Promise<UsageSummary>>();
 const getStatusMock = vi.fn<() => Promise<StatusResponse>>();
@@ -34,7 +40,7 @@ function usageFixture(): UsageSummary {
   };
 }
 
-function statusFixture(): StatusResponse {
+function statusFixture(overrides: Partial<StatusResponse> = {}): StatusResponse {
   return {
     service: "nami",
     nami_engine_version: "0.1.0",
@@ -47,7 +53,30 @@ function statusFixture(): StatusResponse {
     daily_cost_cap_usd: 5,
     daily_run_cap: 200,
     runs_today: 12,
-    est_cost_today_usd: 0.42
+    est_cost_today_usd: 0.42,
+    ...overrides
+  };
+}
+
+function curatedFactorsFixture(
+  overrides: Partial<CuratedFactorStatus> = {}
+): CuratedFactorStatus {
+  return {
+    status: "active",
+    as_of_date: "2026-07-24",
+    generated_at: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+    schema_version: "1.0",
+    factor_count: 28,
+    event_count: 31,
+    fred_series_count: 8,
+    qa_passed: true,
+    blocking_failures: [],
+    advisory_warnings: [],
+    shrinkage_delta: 0.1424,
+    cov_condition_number: 1234.6,
+    storage_bytes: 262_144,
+    fred_as_of_date: "2026-07-23",
+    ...overrides
   };
 }
 
@@ -167,5 +196,87 @@ describe("OpsDrawer", () => {
     renderDrawer(true);
     await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
     expect(screen.getByText("Retry")).toBeInTheDocument();
+  });
+
+  it("renders active curated factor store telemetry when present", async () => {
+    getStatusMock.mockResolvedValue(
+      statusFixture({ curated_factors: curatedFactorsFixture() })
+    );
+    renderDrawer(true);
+    const section = await screen.findByLabelText("Curated factor store");
+    expect(within(section).getByText("Active")).toBeInTheDocument();
+    expect(within(section).getByText("QA pass")).toBeInTheDocument();
+    expect(within(section).getByText("2026-07-24")).toBeInTheDocument();
+    expect(within(section).getByText("(2h ago)")).toBeInTheDocument();
+    expect(
+      within(section).getByText(/28 factors · 31 events · 8 macro curves/)
+    ).toBeInTheDocument();
+    expect(within(section).getByText(/FRED as of 2026-07-23/)).toBeInTheDocument();
+    expect(within(section).getByText("δ 0.142 · κ 1,235")).toBeInTheDocument();
+    expect(within(section).getByText("256.0 KiB")).toBeInTheDocument();
+  });
+
+  it("renders stale curated factor store fallback status and advisory warnings", async () => {
+    getStatusMock.mockResolvedValue(
+      statusFixture({
+        curated_factors: curatedFactorsFixture({
+          status: "stale",
+          as_of_date: "2026-07-20",
+          generated_at: null,
+          qa_passed: true,
+          advisory_warnings: ["hy_oas_lag_3d", "vix_gap_1d"],
+          fred_as_of_date: null
+        })
+      })
+    );
+    renderDrawer(true);
+    const section = await screen.findByLabelText("Curated factor store");
+    expect(within(section).getByText("Stale (live fallback)")).toBeInTheDocument();
+    expect(within(section).getByText("QA pass")).toBeInTheDocument();
+    expect(within(section).getByText("2026-07-20")).toBeInTheDocument();
+    expect(within(section).getByText(/hy_oas_lag_3d · vix_gap_1d/)).toBeInTheDocument();
+    expect(within(section).queryByText(/FRED as of/)).toBeNull();
+  });
+
+  it("renders unavailable status, QA blocked badge, blocking failures, and partial metrics cleanly", async () => {
+    getStatusMock.mockResolvedValue(
+      statusFixture({
+        curated_factors: curatedFactorsFixture({
+          status: "unavailable",
+          as_of_date: null,
+          generated_at: null,
+          qa_passed: false,
+          blocking_failures: ["missing_core_factor_returns"],
+          advisory_warnings: [],
+          shrinkage_delta: 0.25,
+          cov_condition_number: null,
+          storage_bytes: 1_572_864
+        })
+      })
+    );
+    renderDrawer(true);
+    const section = await screen.findByLabelText("Curated factor store");
+    expect(within(section).getByText("Unavailable (live fallback)")).toBeInTheDocument();
+    expect(within(section).getByText("QA blocked")).toBeInTheDocument();
+    expect(within(section).getByText("—")).toBeInTheDocument();
+    expect(within(section).getByText("δ 0.250")).toBeInTheDocument();
+    expect(within(section).getByText("1.50 MiB")).toBeInTheDocument();
+    expect(within(section).getByText(/missing_core_factor_returns/)).toBeInTheDocument();
+  });
+
+  it("omits the curated factor store section when curated_factors is absent or null", async () => {
+    const { unmount } = render(
+      <ToastProvider>
+        <OpsDrawer isOpen={true} onClose={() => {}} onRequestPurge={vi.fn()} />
+      </ToastProvider>
+    );
+    await waitFor(() => expect(screen.getByText("12 / 200")).toBeInTheDocument());
+    expect(screen.queryByLabelText("Curated factor store")).toBeNull();
+    unmount();
+
+    getStatusMock.mockResolvedValue(statusFixture({ curated_factors: null }));
+    renderDrawer(true);
+    await waitFor(() => expect(screen.getByText("12 / 200")).toBeInTheDocument());
+    expect(screen.queryByLabelText("Curated factor store")).toBeNull();
   });
 });

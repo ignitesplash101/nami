@@ -359,6 +359,27 @@ describe("LanguageProvider & Japanese MethodologyDrawer", () => {
         message: "The name-specific (periphery) shock drives GOOGL's modeled P&L.",
         factors: [],
         evidence: { factor_contribution: -0.0075, periphery_contribution: -0.0088, ticker: "GOOGL" }
+      },
+      {
+        kind: "covariance_tension",
+        severity: "warning",
+        message: "Shock vector sits far off the 3y Ledoit-Wolf covariance manifold.",
+        factors: ["HYG", "USMV"],
+        evidence: {
+          mahalanobis_d: 6.71,
+          dof: 26,
+          horizon_weeks: 9.5,
+          max_cond_z: -3.93,
+          proposed_shock: -0.055,
+          implied_shock: -0.0191
+        }
+      },
+      {
+        kind: "index_consistency",
+        severity: "warning",
+        message: "ACWI implies positive EM during a global selloff.",
+        factors: ["ACWI", "SPY", "EFA"],
+        evidence: { acwi_shock: -0.085, spy_shock: -0.11, efa_shock: -0.065, implied_em: 0.015 }
       }
     ];
     try {
@@ -375,7 +396,10 @@ describe("LanguageProvider & Japanese MethodologyDrawer", () => {
       expect(screen.getByText(/過去に正の相関が高いファクター同士/)).toBeInTheDocument();
       expect(screen.getByText(/過去に負の相関が強いファクター同士/)).toBeInTheDocument();
       expect(screen.getByText(/GOOGL のモデル化P&Lはファクターモデルではなく個別銘柄/)).toBeInTheDocument();
-      expect(screen.getByText(/類似件数: 3\.0000/)).toBeInTheDocument();
+      expect(screen.getByText(/Ledoit–Wolf共分散構造から大きく乖離/)).toBeInTheDocument();
+      expect(screen.getByText(/新興国株が市場全体と逆方向の \+1\.5%/)).toBeInTheDocument();
+      expect(screen.getByText(/類似件数: 3 \|/)).toBeInTheDocument();
+      expect(screen.getByText(/自由度: 26/)).toBeInTheDocument();
       expect(screen.getByText(/相関係数: 0\.8553/)).toBeInTheDocument();
       expect(screen.getByText(/個別銘柄寄与: -0\.0088/)).toBeInTheDocument();
       expect(screen.queryByText(/shock direction differs/i)).toBeNull();

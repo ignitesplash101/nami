@@ -76,6 +76,26 @@ function formatDiagnosticJa(
       const ticker = String(ev.ticker ?? "");
       return `${ticker} のモデル化P&Lはファクターモデルではなく個別銘柄（ペリフェリー）ショックが主因となっています。ファクター寄与度ビューではこの銘柄の結果を説明できません。`;
     }
+    case "covariance_tension": {
+      const target = diagnostic.factors[0] ? fName(diagnostic.factors[0]) : "主要ファクター";
+      const dist = typeof ev.mahalanobis_d === "number" ? ev.mahalanobis_d.toFixed(1) : "—";
+      const dof = typeof ev.dof === "number" ? Math.round(ev.dof) : "—";
+      const horizon = typeof ev.horizon_weeks === "number" ? ev.horizon_weeks.toFixed(1) : "—";
+      const proposed = signedPct1(ev.proposed_shock);
+      const implied = signedPct1(ev.implied_shock);
+      const zVal =
+        typeof ev.max_cond_z === "number"
+          ? `${ev.max_cond_z > 0 ? "+" : ""}${ev.max_cond_z.toFixed(1)}σ`
+          : "—";
+      return `提案ショック群が過去3年のLedoit–Wolf共分散構造から大きく乖離しています（マハラノビス距離 d = ${dist}、自由度 ${dof}、${horizon}週換算）。最大の条件付き乖離は ${target}（想定 ${proposed} に対し他ショックからの推計 ${implied}、z = ${zVal}）です。相関の高いETF間の逆方向ショックが意図的か確認してください。`;
+    }
+    case "index_consistency": {
+      const acwi = signedPct1(ev.acwi_shock);
+      const spy = signedPct1(ev.spy_shock);
+      const efa = signedPct1(ev.efa_shock);
+      const em = signedPct1(ev.implied_em);
+      return `グローバル株式 (ACWI ${acwi}) のショック幅が米国大型株 (SPY ${spy})・米国除く先進国株式 (EFA ${efa}) と整合していません。ACWI の概算構成比（米国64%・先進国除く米国25%・新興国11%）から逆算すると、新興国株が市場全体と逆方向の ${em} と暗黙仮定されています。`;
+    }
     default:
       return diagnostic.message;
   }
@@ -423,6 +443,8 @@ export const JA_BUNDLE: JaBundle = {
     "Unshocked correlation spillover": "未指定ファクターの波及差分",
     "Horizon / Ledoit–Wolf δ": "想定期間 / 縮小係数 δ",
     "Largest implied moves on unshocked factors:": "未指定ファクターへの主な推計波及:",
+    "Largest conditional tensions (proposed vs. covariance-implied):":
+      "共分散構造から最も乖離しているショック（想定 vs 条件付き推計）:",
     "Hedge / rebalance shift": "ヘッジ・リバランス配分",
     "Hedge sleeve": "ヘッジ先スリーブ",
     "Shift sleeve:": "振替先:",
@@ -685,7 +707,18 @@ export const JA_BUNDLE: JaBundle = {
     scenario_total_pnl: "シナリオ合計P&L",
     replay_min_pnl: "リプレイ最小",
     replay_max_pnl: "リプレイ最大",
-    direction: "乖離方向"
+    direction: "乖離方向",
+    mahalanobis_d: "マハラノビス距離",
+    dof: "自由度",
+    horizon_weeks: "想定週数",
+    max_cond_z: "最大条件付きz値",
+    proposed_shock: "想定ショック",
+    implied_shock: "共分散推計",
+    chi2_tail_prob: "χ²裾確率",
+    acwi_shock: "ACWIショック",
+    spy_shock: "SPYショック",
+    efa_shock: "EFAショック",
+    implied_em: "暗黙の新興国リターン"
   },
   formatDiagnostic: formatDiagnosticJa,
   glossary: {

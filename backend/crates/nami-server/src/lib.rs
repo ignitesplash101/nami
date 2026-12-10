@@ -1,0 +1,188 @@
+pub mod context;
+pub mod errors;
+pub mod logging;
+pub mod metrics;
+pub mod middleware;
+pub mod ratelimit;
+pub mod routes;
+pub mod security;
+pub mod spa;
+pub mod sse;
+pub mod state;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::middleware::from_fn;
+use axum::Router;
+use nami_core::config::Config;
+use nami_core::errors::{NamiError, Result};
+use nami_core::traits::{
+    AccessTokenProvider, GeminiTransport, JsonCache, MarketDataProvider, PersistenceStore,
+};
+use nami_data::{
+    FirestoreRestStore, GcpAuthProvider, GcsJsonCache, WarmCache, YahooMarketData,
+    EVENT_MATRIX_CACHE_PREFIX, MARKET_CACHE_PREFIX,
+};
+use nami_llm::{ScenarioEngineDeps, ScenarioSingleFlight, VertexGeminiTransport};
+
+use crate::logging::emit_json_log;
+use crate::middleware::{
+    build_cors_layer, build_sse_aware_compression_layer, request_context_middleware,
+};
+use crate::ratelimit::InMemoryRateLimiter;
+use crate::spa::{spa_router, SpaConfig};
+use crate::state::{default_cloud_logging_fetcher, default_gcs_ping, AppState};
+
+const REGIME_WARM_LOOKBACK_WEEKS: usize = 52;
+const HTTP_CLIENT_TIMEOUT_SECS: u64 = 30;
+
+/// Mount all 44 `/api/*` routes, the Vite SPA fallback, SSE-aware gzip compression,
+/// structured request-context access logging, and optional CORS.
+pub fn build_router(state: AppState) -> Router {
+    let cors = build_cors_layer(&state.config.cors_allow_origins);
+    let spa = spa_router(state.spa_config.clone());
+
+    let mut router = routes::api_router()
+        .with_state(state)
+        .merge(spa)
+        .layer(build_sse_aware_compression_layer())
+        .layer(from_fn(request_context_middleware));
+
+    if let Some(cors_layer) = cors {
+        router = router.layer(cors_layer);
+    }
+
+    router
+}
+
+/// Construct the production [`AppState`] wired to real GCP ADC, GCS caches,
+/// Yahoo Finance v8 market data, Firestore REST v1 persistence, and Vertex AI Gemini.
+pub fn build_production_state(config: Config) -> Result<AppState> {
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(HTTP_CLIENT_TIMEOUT_SECS))
+        .build()
+        .map_err(|err| NamiError::Config(format!("Failed to build HTTP client: {err}")))?;
+
+    // Dedicated streaming client for Vertex AI: NO overall body `.timeout(...)`,
+    // because `VertexGeminiTransport` enforces its own 120s per-chunk liveness guard
+    // so long grounded thinking chains stay alive while bytes flow.
+    let gemini_http_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|err| NamiError::Config(format!("Failed to build Gemini HTTP client: {err}")))?;
+
+    let auth: Arc<dyn AccessTokenProvider> = Arc::new(GcpAuthProvider::from_config(&config)?);
+
+    let scenario_gcs = Arc::new(GcsJsonCache::new(
+        &config.gcs_bucket,
+        "scenario_cache",
+        Arc::clone(&auth),
+    )?);
+    let decomposition_gcs = Arc::new(GcsJsonCache::new(
+        &config.gcs_bucket,
+        "decomposition_cache",
+        Arc::clone(&auth),
+    )?);
+    let market_gcs = Arc::new(GcsJsonCache::new(
+        &config.gcs_bucket,
+        MARKET_CACHE_PREFIX,
+        Arc::clone(&auth),
+    )?);
+    let event_gcs = Arc::new(GcsJsonCache::new(
+        &config.gcs_bucket,
+        EVENT_MATRIX_CACHE_PREFIX,
+        Arc::clone(&auth),
+    )?);
+
+    let gcs_bucket_ping = default_gcs_ping(Arc::clone(&scenario_gcs));
+
+    let scenario_cache: Arc<dyn JsonCache> = scenario_gcs;
+    let decomposition_cache: Arc<dyn JsonCache> = decomposition_gcs;
+    let market_cache: Arc<dyn JsonCache> = market_gcs;
+    let event_cache: Arc<dyn JsonCache> = event_gcs;
+
+    let market: Arc<dyn MarketDataProvider> = Arc::new(YahooMarketData::with_ttl(
+        Some(market_cache),
+        config.market_data_cache_ttl_hours,
+    )?);
+    let warm_cache = Arc::new(WarmCache::new(Some(event_cache)));
+
+    let store: Arc<dyn PersistenceStore> = Arc::new(FirestoreRestStore::new(
+        &config.google_cloud_project,
+        Arc::clone(&auth),
+    )?);
+    let gemini_transport: Arc<dyn GeminiTransport> = Arc::new(VertexGeminiTransport::new(
+        &config,
+        Arc::clone(&auth),
+        gemini_http_client,
+    ));
+
+    let deps = Arc::new(ScenarioEngineDeps {
+        config: config.clone(),
+        market,
+        warm_cache,
+        scenario_cache,
+        decomposition_cache,
+        single_flight: Arc::new(ScenarioSingleFlight::new()),
+    });
+
+    let llm_limiter = Arc::new(InMemoryRateLimiter::from_spec_str(&config.rate_limit_llm)?);
+    let unlock_limiter = Arc::new(InMemoryRateLimiter::from_spec_str(
+        &config.rate_limit_unlock,
+    )?);
+
+    let metrics_fetcher = default_cloud_logging_fetcher(
+        http_client.clone(),
+        Arc::clone(&auth),
+        config.google_cloud_project.clone(),
+    );
+
+    Ok(AppState {
+        config,
+        deps,
+        store,
+        gemini_transport,
+        auth_provider: Some(auth),
+        gcs_bucket_ping,
+        http_client,
+        llm_limiter,
+        unlock_limiter,
+        passcode_override: None,
+        spa_config: SpaConfig::detect(),
+        docs_dir: None,
+        metrics_fetcher,
+    })
+}
+
+/// Fail-open background startup warm populating in-process factor, event-matrix,
+/// regime-indicator, and display-FX caches off the request path.
+pub async fn background_warm(deps: Arc<ScenarioEngineDeps>) {
+    let lookback = deps.config.beta_lookback_weeks;
+    let market = deps.market.as_ref();
+    let warm_cache = deps.warm_cache.as_ref();
+
+    let ((), event_res, regime_opt, fx_res) = tokio::join!(
+        warm_cache.warm(lookback, market),
+        warm_cache.get_event_returns_matrix(market),
+        warm_cache.get_regime_indicators(REGIME_WARM_LOOKBACK_WEEKS, market),
+        warm_cache.get_display_fx_rates(None, market),
+    );
+
+    if let Err(err) = event_res {
+        tracing::warn!("Background warm: event matrix unavailable ({err})");
+    }
+    if regime_opt.is_none() {
+        tracing::warn!("Background warm: regime indicators unavailable");
+    }
+    if fx_res.rates.is_empty() {
+        tracing::warn!("Background warm: display FX rates empty");
+    }
+
+    emit_json_log(
+        "INFO",
+        "nami.warm",
+        "background startup warm complete",
+        None,
+    );
+}
