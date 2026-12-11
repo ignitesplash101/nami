@@ -4,6 +4,7 @@ use chrono::{Duration, NaiveDate};
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
+use nami_core::curated::OrthogonalFactorRow;
 use nami_core::matrix::TimeSeriesMatrix;
 
 pub const REGIME_INDICATOR_TICKERS: &[&str] = &["^VIX", "^VIX3M", "^TNX"];
@@ -494,6 +495,136 @@ pub fn build_market_regime_context(
     }
 }
 
+/// Explicit-name alias for [`build_market_regime_context`] when passing vintage-safe
+/// FRED macro curves alongside optional Yahoo regime indicators.
+pub fn build_market_regime_context_with_fred(
+    as_of_date: NaiveDate,
+    factor_returns: Option<&TimeSeriesMatrix>,
+    ticker_prices: Option<&TimeSeriesMatrix>,
+    portfolio_holdings: Option<&IndexMap<String, f64>>,
+    regime_prices: Option<&TimeSeriesMatrix>,
+    fred_curves: Option<&TimeSeriesMatrix>,
+) -> Option<Value> {
+    build_market_regime_context(
+        as_of_date,
+        factor_returns,
+        ticker_prices,
+        portfolio_holdings,
+        regime_prices,
+        fred_curves,
+    )
+}
+
+fn clean_zero(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Regress each factor column in `factor_returns` against `SPY` via ordinary least
+/// squares with an intercept over pairwise-finite rows.
+///
+/// For `SPY` itself returns `spy_beta = 1.0`, `spy_r2 = 1.0`, `resid_vol_weekly = 0.0`,
+/// and `spy_corr = 1.0`. Columns with fewer than 3 pairwise-finite rows safely report
+/// `0.0` across all metrics. Returns an empty vector if `SPY` is absent.
+pub fn compute_orthogonal_diagnostics(
+    factor_returns: &TimeSeriesMatrix,
+) -> Vec<OrthogonalFactorRow> {
+    let Some(spy_idx) = factor_returns.col_index("SPY") else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(factor_returns.columns.len());
+    for (ci, factor) in factor_returns.columns.iter().enumerate() {
+        if factor == "SPY" {
+            out.push(OrthogonalFactorRow {
+                factor: factor.clone(),
+                spy_beta: 1.0,
+                spy_r2: 1.0,
+                resid_vol_weekly: 0.0,
+                spy_corr: 1.0,
+            });
+            continue;
+        }
+
+        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(factor_returns.rows.len());
+        for row in &factor_returns.rows {
+            let x = row[spy_idx];
+            let y = row[ci];
+            if x.is_finite() && y.is_finite() {
+                pairs.push((x, y));
+            }
+        }
+
+        let n = pairs.len();
+        if n < 3 {
+            out.push(OrthogonalFactorRow {
+                factor: factor.clone(),
+                spy_beta: 0.0,
+                spy_r2: 0.0,
+                resid_vol_weekly: 0.0,
+                spy_corr: 0.0,
+            });
+            continue;
+        }
+
+        let n_f = n as f64;
+        let mean_x = pairs.iter().map(|(x, _)| *x).sum::<f64>() / n_f;
+        let mean_y = pairs.iter().map(|(_, y)| *y).sum::<f64>() / n_f;
+
+        let mut sxx = 0.0_f64;
+        let mut syy = 0.0_f64;
+        let mut sxy = 0.0_f64;
+        for &(x, y) in &pairs {
+            let dx = x - mean_x;
+            let dy = y - mean_y;
+            sxx += dx * dx;
+            syy += dy * dy;
+            sxy += dx * dy;
+        }
+
+        if !sxx.is_finite() || sxx <= 0.0 || !syy.is_finite() || syy <= 0.0 {
+            let resid_vol = if syy.is_finite() && syy > 0.0 {
+                (syy / (n - 1) as f64).sqrt()
+            } else {
+                0.0
+            };
+            out.push(OrthogonalFactorRow {
+                factor: factor.clone(),
+                spy_beta: 0.0,
+                spy_r2: 0.0,
+                resid_vol_weekly: clean_zero(resid_vol),
+                spy_corr: 0.0,
+            });
+            continue;
+        }
+
+        let spy_beta = sxy / sxx;
+        let spy_corr = (sxy / (sxx * syy).sqrt()).clamp(-1.0, 1.0);
+
+        let resid: Vec<f64> = pairs
+            .iter()
+            .map(|&(x, y)| (y - mean_y) - spy_beta * (x - mean_x))
+            .collect();
+        let mean_e = resid.iter().sum::<f64>() / n_f;
+        let sse: f64 = resid.iter().map(|&e| (e - mean_e).powi(2)).sum();
+        let resid_vol_weekly = (sse / (n - 1) as f64).max(0.0).sqrt();
+        let spy_r2 = (1.0 - sse / syy).clamp(0.0, 1.0);
+
+        out.push(OrthogonalFactorRow {
+            factor: factor.clone(),
+            spy_beta: clean_zero(spy_beta),
+            spy_r2: clean_zero(spy_r2),
+            resid_vol_weekly: clean_zero(resid_vol_weekly),
+            spy_corr: clean_zero(spy_corr),
+        });
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +779,174 @@ mod tests {
         assert_eq!(ctx["credit"]["hy_oas_4w_change_bps"], 40.0);
         assert_eq!(ctx["credit"]["ig_oas_bps"], 95.0);
         assert_eq!(ctx["credit"]["as_of_date"], "2026-11-18");
+    }
+
+    #[test]
+    fn summarize_fred_macro_context_enforces_strict_vintage_cutoff_and_4w_deltas() {
+        let fred = TimeSeriesMatrix {
+            dates: vec![
+                NaiveDate::from_ymd_opt(2026, 10, 10).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 10, 20).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 11, 17).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 11, 18).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            ],
+            columns: vec![
+                "us2y_yield_pct".into(),
+                "us10y_yield_pct".into(),
+                "us2s10s_slope_pct".into(),
+                "hy_oas_pct".into(),
+                "ig_oas_pct".into(),
+                "us10y_breakeven_pct".into(),
+            ],
+            rows: vec![
+                vec![4.50, 4.70, 0.20, 3.10, 0.80, 2.10],
+                vec![4.60, 4.80, 0.20, 3.20, 0.85, 2.15],
+                // Exact 28-day gap from 2026-10-20; us2y is NaN on 11-18 to test finite fallback.
+                vec![4.85, 5.05, 0.20, 3.55, 0.92, 2.18],
+                vec![f64::NAN, 5.10, 0.25, 3.70, 0.98, 2.20],
+                // Post-as_of spike MUST be completely ignored when as_of = 2026-11-18.
+                vec![9.99, 9.99, 5.00, 12.00, 6.00, 8.00],
+            ],
+        };
+
+        // Vintage strictly before all observations -> None.
+        assert!(summarize_fred_macro_context(
+            &fred,
+            Some(NaiveDate::from_ymd_opt(2026, 10, 9).unwrap())
+        )
+        .is_none());
+
+        // Single observation (no >= 28d prior row) -> levels present, 4w deltas omitted.
+        let early = summarize_fred_macro_context(
+            &fred,
+            Some(NaiveDate::from_ymd_opt(2026, 10, 15).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(early["rates"]["us2y_yield_pct"], 4.5);
+        assert!(early["rates"].get("us2y_4w_change_bps").is_none());
+        assert_eq!(early["credit"]["hy_oas_bps"], 310.0);
+        assert!(early["credit"].get("hy_oas_4w_change_bps").is_none());
+        assert_eq!(early["fred_as_of_date"], "2026-10-10");
+
+        // As-of 2026-11-18 ignores 2026-11-25 completely and uses 2026-10-20 for 4w bps deltas.
+        let summary = summarize_fred_macro_context(
+            &fred,
+            Some(NaiveDate::from_ymd_opt(2026, 11, 18).unwrap()),
+        )
+        .unwrap();
+        // us2y falls back to 2026-11-17 (4.85) vs 2026-10-20 (4.60) => +25.0 bps.
+        assert_eq!(summary["rates"]["us2y_yield_pct"], 4.85);
+        assert_eq!(summary["rates"]["us2y_4w_change_bps"], 25.0);
+        // us10y uses 2026-11-18 (5.10) vs 2026-10-20 (4.80) => +30.0 bps.
+        assert_eq!(summary["rates"]["us10y_yield_pct"], 5.1);
+        assert_eq!(summary["rates"]["us10y_4w_change_bps"], 30.0);
+        assert_eq!(summary["rates"]["us2s10s_slope_bps"], 25.0);
+        assert_eq!(summary["rates"]["us10y_breakeven_pct"], 2.2);
+        // Credit OAS in bps + 4w bps deltas.
+        assert_eq!(summary["credit"]["hy_oas_bps"], 370.0);
+        assert_eq!(summary["credit"]["hy_oas_4w_change_bps"], 50.0);
+        assert_eq!(summary["credit"]["ig_oas_bps"], 98.0);
+        assert_eq!(summary["credit"]["ig_oas_4w_change_bps"], 13.0);
+        assert_eq!(summary["fred_as_of_date"], "2026-11-18");
+
+        // Wrapper parity with build_market_regime_context when Yahoo indicators are absent.
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 18).unwrap();
+        let via_wrapper =
+            build_market_regime_context_with_fred(as_of, None, None, None, None, Some(&fred))
+                .unwrap();
+        let via_canonical =
+            build_market_regime_context(as_of, None, None, None, None, Some(&fred)).unwrap();
+        assert_eq!(via_wrapper, via_canonical);
+        assert_eq!(via_wrapper["rates"]["us2y_yield_pct"], 4.85);
+        assert_eq!(via_wrapper["credit"]["ig_oas_4w_change_bps"], 13.0);
+    }
+
+    #[test]
+    fn orthogonal_diagnostics_matches_exact_ols_and_handles_edge_cases() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let dates: Vec<NaiveDate> = (0..8).map(|i| start + Duration::weeks(i)).collect();
+
+        // Centered SPY series and an orthogonal noise vector (sum(spy*eps) == 0, sum(eps) == 0),
+        // so OLS of y = 0.003 + 2.0 * spy + eps recovers beta == 2.0 exactly!
+        let spy = [-0.04, -0.02, -0.01, 0.01, 0.02, 0.04, -0.03, 0.03];
+        let eps = [0.01, -0.01, 0.01, 0.01, -0.01, 0.01, -0.01, -0.01];
+        // Verify orthogonality by construction: sum(spy * eps) == 0.
+        let dot: f64 = spy.iter().zip(eps.iter()).map(|(a, b)| a * b).sum();
+        assert!(dot.abs() < 1e-15);
+
+        let mut rows = Vec::with_capacity(8);
+        for i in 0..8 {
+            let doubled_plus_noise = 0.003 + 2.0 * spy[i] + eps[i];
+            let neg_beta = -1.5 * spy[i] + 0.5 * eps[i];
+            let sparse = if i < 2 { 0.02 * i as f64 } else { f64::NAN };
+            let flat = 0.01;
+            rows.push(vec![spy[i], doubled_plus_noise, neg_beta, sparse, flat]);
+        }
+
+        let ts = TimeSeriesMatrix {
+            dates,
+            columns: vec![
+                "SPY".into(),
+                "DOUBLE".into(),
+                "INV".into(),
+                "SPARSE".into(),
+                "FLAT".into(),
+            ],
+            rows,
+        };
+
+        let diag = compute_orthogonal_diagnostics(&ts);
+        assert_eq!(diag.len(), 5);
+
+        // SPY identity
+        assert_eq!(diag[0].factor, "SPY");
+        assert_eq!(diag[0].spy_beta, 1.0);
+        assert_eq!(diag[0].spy_r2, 1.0);
+        assert_eq!(diag[0].resid_vol_weekly, 0.0);
+        assert_eq!(diag[0].spy_corr, 1.0);
+
+        // Synthetic 2*SPY + orthogonal noise
+        let expected_resid_vol = (eps.iter().map(|e| e * e).sum::<f64>() / 7.0).sqrt();
+        let sxx: f64 = spy.iter().map(|x| x * x).sum();
+        let sse: f64 = eps.iter().map(|e| e * e).sum();
+        let syy = 4.0 * sxx + sse;
+        let expected_r2 = 1.0 - sse / syy;
+        let expected_corr = expected_r2.sqrt();
+
+        assert_eq!(diag[1].factor, "DOUBLE");
+        assert!((diag[1].spy_beta - 2.0).abs() < 1e-12);
+        assert!((diag[1].resid_vol_weekly - expected_resid_vol).abs() < 1e-12);
+        assert!((diag[1].spy_r2 - expected_r2).abs() < 1e-12);
+        assert!((diag[1].spy_corr - expected_corr).abs() < 1e-12);
+        assert!((diag[1].spy_corr.powi(2) - diag[1].spy_r2).abs() < 1e-12);
+
+        // Negative beta factor
+        assert_eq!(diag[2].factor, "INV");
+        assert!((diag[2].spy_beta - (-1.5)).abs() < 1e-12);
+        assert!(diag[2].spy_corr < 0.0);
+        assert!((diag[2].spy_corr.powi(2) - diag[2].spy_r2).abs() < 1e-12);
+
+        // < 3 finite observations safely zeroed
+        assert_eq!(diag[3].factor, "SPARSE");
+        assert_eq!(diag[3].spy_beta, 0.0);
+        assert_eq!(diag[3].spy_r2, 0.0);
+        assert_eq!(diag[3].resid_vol_weekly, 0.0);
+        assert_eq!(diag[3].spy_corr, 0.0);
+
+        // Constant series (zero variance) safely zeroed without NaN
+        assert_eq!(diag[4].factor, "FLAT");
+        assert_eq!(diag[4].spy_beta, 0.0);
+        assert_eq!(diag[4].spy_r2, 0.0);
+        assert_eq!(diag[4].resid_vol_weekly, 0.0);
+        assert_eq!(diag[4].spy_corr, 0.0);
+
+        // Missing SPY returns empty
+        let no_spy = TimeSeriesMatrix {
+            dates: vec![start],
+            columns: vec!["XLK".into()],
+            rows: vec![vec![0.01]],
+        };
+        assert!(compute_orthogonal_diagnostics(&no_spy).is_empty());
     }
 }

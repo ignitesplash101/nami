@@ -34,7 +34,7 @@ pub fn validate_shock_proposal(
 ) -> Vec<String> {
     let mut errors = Vec::new();
 
-    // --- Factor shocks: known factors, no duplicates ---
+    // --- Factor shocks: known factors, no duplicates, finite ---
     let mut valid_factors_sorted: Vec<String> =
         FACTORS.iter().map(|f| f.name.to_string()).collect();
     valid_factors_sorted.sort();
@@ -53,6 +53,12 @@ pub fn validate_shock_proposal(
             errors.push(format!(
                 "Duplicate factor '{}' in factor_shocks.",
                 fs.factor
+            ));
+        }
+        if !fs.shock.is_finite() {
+            errors.push(format!(
+                "Factor '{}' shock is not finite: {}.",
+                fs.factor, fs.shock
             ));
         }
     }
@@ -92,6 +98,9 @@ pub fn validate_shock_proposal(
 
     // --- Envelope band check (count >= 3) ---
     for fs in &output.factor_shocks {
+        if !fs.shock.is_finite() {
+            continue;
+        }
         let Some(row) = envelope.get(&fs.factor) else {
             continue;
         };
@@ -351,6 +360,52 @@ mod tests {
             narrative: "ok".into(),
         };
         assert!(validate_shock_proposal(&out, &env, &test_portfolio()).is_empty());
+    }
+
+    #[test]
+    fn shock_proposal_blocks_non_finite_factor_shocks_without_duplicate_band_errors() {
+        let out = ShockProposalOutput {
+            factor_shocks: vec![
+                FactorShock {
+                    factor: "SPY".into(),
+                    shock: f64::NAN,
+                    reasoning: "nan".into(),
+                },
+                FactorShock {
+                    factor: "VIX".into(),
+                    shock: f64::INFINITY,
+                    reasoning: "pos inf".into(),
+                },
+                FactorShock {
+                    factor: "XLK".into(),
+                    shock: f64::NEG_INFINITY,
+                    reasoning: "neg inf".into(),
+                },
+            ],
+            periphery_shocks: vec![],
+            narrative: "bad".into(),
+        };
+        let errs = validate_shock_proposal(&out, &test_envelope(), &test_portfolio());
+        assert_eq!(
+            errs.len(),
+            3,
+            "expected exactly 3 finiteness errors, got: {errs:?}"
+        );
+        assert!(errs
+            .iter()
+            .any(|e| e == "Factor 'SPY' shock is not finite: NaN."));
+        assert!(errs
+            .iter()
+            .any(|e| e == "Factor 'VIX' shock is not finite: inf."));
+        assert!(errs
+            .iter()
+            .any(|e| e == "Factor 'XLK' shock is not finite: -inf."));
+        assert!(
+            !errs
+                .iter()
+                .any(|e| e.contains("outside the empirical envelope")),
+            "non-finite shocks must not emit duplicate band errors: {errs:?}"
+        );
     }
 
     #[test]

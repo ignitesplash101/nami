@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Archive, Plus } from "lucide-react";
 import {
   createPortfolio,
@@ -42,12 +42,14 @@ export function PortfolioHistoryPanel({
   const [error, setError] = useState<ApiError | string | null>(null);
   const [loading, setLoading] = useState(false);
   const { push } = useToasts();
+  const onForbiddenRef = useRef(onForbidden);
+  onForbiddenRef.current = onForbidden;
 
-  function reportError(exc: unknown) {
+  const reportError = useCallback((exc: unknown) => {
     const err = toApiError(exc);
-    if (err.kind === "forbidden") onForbidden?.();
+    if (err.kind === "forbidden") onForbiddenRef.current?.();
     setError(err);
-  }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -62,11 +64,11 @@ export function PortfolioHistoryPanel({
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
-    // Mount-only fetch; a remount (key change) refetches.
+    // Mount-only fetch (reportError is permanently stable); a remount refetches.
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reportError]);
 
   useEffect(() => {
     if (!activeId) {
@@ -84,7 +86,7 @@ export function PortfolioHistoryPanel({
     return () => {
       cancelled = true;
     };
-  }, [activeId]);
+  }, [activeId, reportError]);
 
   async function handleCreate() {
     if (!newName.trim()) return;

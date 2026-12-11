@@ -1,0 +1,29 @@
+[package]
+name = "nami-curator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nami_curator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nami-curate-factors"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+indexmap.workspace = true
+nalgebra.workspace = true
+nami-core.workspace = true
+nami-data.workspace = true
+nami-math.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

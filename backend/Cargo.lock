@@ -953,6 +953,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nami-curator"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "indexmap",
+ "nalgebra",
+ "nami-core",
+ "nami-data",
+ "nami-math",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "nami-data"
 version = "0.2.0"
 dependencies = [
@@ -961,6 +979,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "futures-util",
+ "hex",
  "indexmap",
  "nami-core",
  "rand 0.8.8",

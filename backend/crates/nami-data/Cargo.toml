@@ -10,6 +10,7 @@ base64.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 indexmap.workspace = true
 nami-core.workspace = true
 rand.workspace = true

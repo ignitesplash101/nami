@@ -7,10 +7,13 @@
 //! analog-selection and live-news drift across subsets.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use chrono::NaiveDate;
-use futures_util::stream::{self, StreamExt};
+use futures_util::future::join_all;
 use indexmap::IndexMap;
+use tokio::sync::Semaphore;
 
 use nami_core::errors::{NamiError, Result};
 use nami_core::portfolio::Portfolio;
@@ -152,46 +155,48 @@ pub async fn compute_narrative_shapley(
     let mut subset_pnls: HashMap<usize, f64> = HashMap::with_capacity(total_subsets);
     subset_pnls.insert(0, 0.0);
 
-    let sub_narratives_ref = &sub_narratives;
-    let portfolio_ref = &portfolio;
-    let pinned_ref = &pinned_ids;
     let language = original_result.language;
+    let semaphore = Arc::new(Semaphore::new(max_workers));
+    let completed = Arc::new(AtomicUsize::new(0));
 
-    let mut stream = stream::iter(1..total_subsets)
-        .map(|mask| async move {
-            let subset_text = (0..n)
-                .filter(|&i| (mask & (1usize << i)) != 0)
-                .map(|i| sub_narratives_ref[i].as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
+    let futures = (1..total_subsets).map(|mask| {
+        let sem = Arc::clone(&semaphore);
+        let done_counter = Arc::clone(&completed);
+        let subset_text = (0..n)
+            .filter(|&i| (mask & (1usize << i)) != 0)
+            .map(|i| sub_narratives[i].as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
 
-            let req = RunScenarioRequest {
-                scenario_text: subset_text,
-                portfolio: portfolio_ref.clone(),
-                portfolio_key: "custom".to_string(),
-                market_date: Some(market_date),
-                position_quantities: None,
-                portfolio_nav: None,
-                reporting_currency: None,
-                benchmark: None,
-                pinned_event_ids: pinned_ref.clone(),
-                language,
-                skip_cache: false,
-            };
+        let req = RunScenarioRequest {
+            scenario_text: subset_text,
+            portfolio: portfolio.clone(),
+            portfolio_key: "custom".to_string(),
+            market_date: Some(market_date),
+            position_quantities: None,
+            portfolio_nav: None,
+            reporting_currency: None,
+            benchmark: None,
+            pinned_event_ids: pinned_ids.clone(),
+            language,
+            skip_cache: false,
+        };
 
+        async move {
+            let _permit = sem.acquire_owned().await.map_err(|e| {
+                NamiError::Internal(format!("Narrative Shapley semaphore closed: {e}"))
+            })?;
             let sub_res = run_scenario(deps, gemini, &req, &NoopProgress).await?;
+            let done = done_counter.fetch_add(1, Ordering::AcqRel) + 1;
+            progress.subset(done, non_empty_count);
             Ok::<(usize, f64), NamiError>((mask, sub_res.portfolio_pnl.total_pnl))
-        })
-        .buffer_unordered(max_workers);
+        }
+    });
 
-    let mut done = 0usize;
-    while let Some(item) = stream.next().await {
+    for item in join_all(futures).await {
         let (mask, pnl) = item?;
         subset_pnls.insert(mask, pnl);
-        done += 1;
-        progress.subset(done, non_empty_count);
     }
-    drop(stream);
 
     let nsr = compute_shapley_from_payoffs(sub_narratives, &subset_pnls)?;
     let mut augmented = original_result.clone();
@@ -202,7 +207,6 @@ pub async fn compute_narrative_shapley(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     use serde_json::{json, Value};
 
@@ -496,5 +500,49 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err5, NamiError::Unavailable(_)));
         assert!(err5.to_string().contains("2-4"));
+    }
+
+    #[test]
+    fn compute_narrative_shapley_future_is_natively_send() {
+        fn assert_send<T: Send>(_: &T) {}
+
+        let market = Arc::new(MockMarketProvider::new());
+        let deps = make_deps(market, Arc::new(InMemoryCache::new()));
+        let transport = Arc::new(DispatchGeminiTransport::standard(vec![], vec![]));
+        let gemini = GeminiService::new(transport, &deps.config);
+        let original = base_result();
+
+        let fut = compute_narrative_shapley(
+            &deps,
+            &gemini,
+            &original,
+            d(2026, 5, 25),
+            &NoopProgress,
+            None,
+        );
+        assert_send(&fut);
+    }
+
+    #[test]
+    fn compute_narrative_shapley_is_tokio_spawnable() {
+        fn assert_spawnable<F: std::future::Future + Send + 'static>(_: F) {}
+
+        let market = Arc::new(MockMarketProvider::new());
+        let deps = make_deps(market, Arc::new(InMemoryCache::new()));
+        let transport = Arc::new(DispatchGeminiTransport::standard(vec![], vec![]));
+        let gemini = GeminiService::new(transport, &deps.config);
+        let original = base_result();
+
+        assert_spawnable(async move {
+            let _ = compute_narrative_shapley(
+                &deps,
+                &gemini,
+                &original,
+                d(2026, 5, 25),
+                &NoopProgress,
+                None,
+            )
+            .await;
+        });
     }
 }

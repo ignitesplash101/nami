@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Copy, Download, RefreshCw } from "lucide-react";
 import { downloadExport, getAuditLog, getMetrics, getStatus, getUsage, toApiError } from "./api";
 import type { ApiError } from "./api";
@@ -85,6 +85,10 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
   const [error, setError] = useState<ApiError | string | null>(null);
   const [exporting, setExporting] = useState(false);
   const { push } = useToasts();
+  // Read through a ref so an inline onForbidden callback never churns `load`
+  // and re-triggers the open-drawer fetch on parent re-renders.
+  const onForbiddenRef = useRef(onForbidden);
+  onForbiddenRef.current = onForbidden;
 
   const load = useCallback(() => {
     setLoading(true);
@@ -105,11 +109,10 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
       })
       .catch((exc) => {
         const err = toApiError(exc);
-        if (err.kind === "forbidden") onForbidden?.();
+        if (err.kind === "forbidden") onForbiddenRef.current?.();
         setError(err);
       })
       .finally(() => setLoading(false));
-    // onForbidden is a stable App-level callback.
   }, [includeSynthetic]);
 
   // Fetch only while open — visitors never mount this and a closed drawer
@@ -134,7 +137,7 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
       push({ variant: "success", message: "Export downloaded." });
     } catch (exc) {
       const err = toApiError(exc);
-      if (err.kind === "forbidden") onForbidden?.();
+      if (err.kind === "forbidden") onForbiddenRef.current?.();
       setError(err);
     } finally {
       setExporting(false);

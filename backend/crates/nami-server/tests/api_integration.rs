@@ -633,6 +633,7 @@ struct TestHarness {
     market: Arc<MockMarketData>,
     gemini: Arc<MockGemini>,
     scenario_cache: Arc<ToggleCache>,
+    warm_cache: Arc<WarmCache>,
     gcs_fail: Arc<AtomicBool>,
     _spa_guard: TempSpaDir,
 }
@@ -653,12 +654,28 @@ impl TestHarness {
         disable_rate_limiters: bool,
         metrics_fetcher: MetricsFetcherFn,
     ) -> Self {
+        Self::with_custom_and_curated(
+            config,
+            passcode_override,
+            disable_rate_limiters,
+            metrics_fetcher,
+            None,
+        )
+    }
+
+    fn with_custom_and_curated(
+        config: Config,
+        passcode_override: Option<String>,
+        disable_rate_limiters: bool,
+        metrics_fetcher: MetricsFetcherFn,
+        curated_store: Option<Arc<dyn nami_core::traits::CuratedFactorStore>>,
+    ) -> Self {
         let store = Arc::new(ToggleStore::new());
         let market = Arc::new(MockMarketData::new());
         let gemini = Arc::new(MockGemini::new());
         let scenario_cache = Arc::new(ToggleCache::new());
         let decomposition_cache = Arc::new(InMemoryCache::new());
-        let warm_cache = Arc::new(WarmCache::new(None));
+        let warm_cache = Arc::new(WarmCache::with_stores(None, curated_store));
         let gcs_fail = Arc::new(AtomicBool::new(false));
         let gcs_fail_ping = Arc::clone(&gcs_fail);
         let gcs_bucket_ping: GcsPingFn = Arc::new(move || {
@@ -675,7 +692,7 @@ impl TestHarness {
         let deps = Arc::new(ScenarioEngineDeps {
             config: config.clone(),
             market: market.clone(),
-            warm_cache,
+            warm_cache: Arc::clone(&warm_cache),
             scenario_cache: scenario_cache.clone(),
             decomposition_cache,
             single_flight: Arc::new(ScenarioSingleFlight::new()),
@@ -714,6 +731,7 @@ impl TestHarness {
             market,
             gemini,
             scenario_cache,
+            warm_cache,
             gcs_fail,
             _spa_guard: spa_guard,
         }
@@ -2313,4 +2331,99 @@ async fn rate_limiter_enforces_coded_429_and_spa_fallback_serves_assets_and_404s
         "public, max-age=31536000, immutable"
     );
     assert_eq!(asset.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+}
+
+#[tokio::test]
+async fn status_surfaces_curated_factor_store_health() {
+    use indexmap::IndexMap;
+    use nami_core::calendar::latest_market_date;
+    use nami_core::curated::{
+        CuratedManifest, CuratedQaReport, CuratedSnapshotBundle, CURATED_SCHEMA_VERSION,
+    };
+    use nami_core::events::events_version;
+    use nami_core::matrix::{CovarianceMatrix, EventReturnsMatrix};
+    use nami_core::traits::CuratedFactorStore;
+    use nami_core::universe::factor_universe_version;
+    use nami_core::MARKET_CACHE_VERSION;
+    use nami_data::InMemoryCuratedFactorStore;
+
+    // 1. No curated store attached -> null
+    let h_none = TestHarness::new();
+    let r0 = h_none.get("/api/status", None).await;
+    assert_eq!(r0.status(), StatusCode::OK);
+    let body0 = read_json(r0).await;
+    assert!(body0["curated_factors"].is_null());
+
+    // 2. Empty store attached -> unavailable
+    let curated = Arc::new(InMemoryCuratedFactorStore::new());
+    let h = TestHarness::with_custom_and_curated(
+        Config::default(),
+        Some("test-passcode".to_string()),
+        true,
+        Arc::new(|_days| Box::pin(async { Ok(Vec::new()) })),
+        Some(curated.clone() as Arc<dyn CuratedFactorStore>),
+    );
+    let r1 = h.get("/api/status", None).await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let body1 = read_json(r1).await;
+    assert_eq!(body1["curated_factors"]["status"], "unavailable");
+
+    // 3. Published fresh snapshot -> active with full Phase 55 metadata
+    let today = latest_market_date();
+    let manifest = CuratedManifest {
+        schema_version: CURATED_SCHEMA_VERSION.to_string(),
+        as_of_date: today.format("%Y-%m-%d").to_string(),
+        generated_at: "2026-12-10T21:15:29Z".to_string(),
+        published: false,
+        lookback_weeks: 156,
+        factor_count: 26,
+        event_count: 31,
+        fred_series_count: 6,
+        fred_as_of_date: Some(today.format("%Y-%m-%d").to_string()),
+        factor_universe_version: factor_universe_version().to_string(),
+        events_version: events_version().unwrap().to_string(),
+        market_cache_version: MARKET_CACHE_VERSION.to_string(),
+        shrinkage_delta: Some(0.071),
+        cov_condition_number: Some(28_450.5),
+        cov_min_eigenvalue: Some(1.4e-6),
+        storage_bytes_total: 0,
+        artifacts: IndexMap::new(),
+        qa: CuratedQaReport {
+            passed: true,
+            blocking_failures: Vec::new(),
+            advisory_warnings: Vec::new(),
+            checks: Vec::new(),
+        },
+    };
+    let bundle = CuratedSnapshotBundle {
+        manifest,
+        factor_prices_weekly: TimeSeriesMatrix::empty(),
+        factor_returns_weekly: TimeSeriesMatrix::empty(),
+        factor_cov_156w: CovarianceMatrix {
+            factors: Vec::new(),
+            data: Vec::new(),
+        },
+        orthogonal_diagnostics: Vec::new(),
+        event_returns_matrix: EventReturnsMatrix {
+            event_ids: Vec::new(),
+            factors: Vec::new(),
+            rows: Vec::new(),
+        },
+        regime_indicators: None,
+        macro_curves_fred: None,
+        display_fx_rates: None,
+    };
+    curated.publish_snapshot(&bundle).await.unwrap();
+    h.warm_cache.clear();
+
+    let r2 = h.get("/api/status", None).await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    let body2 = read_json(r2).await;
+    assert_eq!(body2["curated_factors"]["status"], "active");
+    assert_eq!(body2["curated_factors"]["factor_count"], 26);
+    assert_eq!(body2["curated_factors"]["event_count"], 31);
+    assert_eq!(body2["curated_factors"]["fred_series_count"], 6);
+    assert_eq!(body2["curated_factors"]["qa_passed"], true);
+    assert_eq!(body2["curated_factors"]["schema_version"], "v2");
+    assert!(body2["curated_factors"]["storage_bytes"].as_u64().unwrap() > 0);
 }

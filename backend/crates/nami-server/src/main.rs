@@ -89,10 +89,7 @@ async fn main() {
     // Spawn background warm ONLY after port bind succeeds so startup probes
     // respond immediately while caches warm concurrently.
     let warm_deps = Arc::clone(&state.deps);
-    let runtime_handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        runtime_handle.block_on(background_warm(warm_deps));
-    });
+    tokio::spawn(background_warm(warm_deps));
 
     let mut extra = Map::new();
     extra.insert("addr".to_string(), Value::String(addr.to_string()));

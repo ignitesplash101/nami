@@ -98,6 +98,8 @@ pub async fn status(
     rate_limits.insert("llm".to_string(), state.config.rate_limit_llm.clone());
     rate_limits.insert("unlock".to_string(), state.config.rate_limit_unlock.clone());
 
+    let curated_factors = state.deps.warm_cache.curated_factor_status().await;
+
     Json(StatusResponse {
         service: "nami".to_string(),
         nami_engine_version: NAMI_ENGINE_VERSION.to_string(),
@@ -115,7 +117,7 @@ pub async fn status(
         } else {
             None
         },
-        curated_factors: None,
+        curated_factors,
     })
 }
 

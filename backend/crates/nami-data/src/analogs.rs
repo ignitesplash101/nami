@@ -1,8 +1,10 @@
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use chrono::Duration;
-use futures_util::stream::{self, StreamExt};
+use futures_util::future::try_join_all;
 use indexmap::IndexMap;
+use tokio::sync::Semaphore;
 
 use nami_core::errors::{NamiError, Result};
 use nami_core::events::HistoricalEvent;
@@ -101,27 +103,20 @@ pub async fn fetch_event_returns_matrix(
 ) -> Result<EventReturnsMatrix> {
     validate_event_ids(event_ids, registry)?;
 
-    let events: Vec<(usize, &HistoricalEvent)> = event_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, eid)| (idx, &registry[eid.as_str()]))
-        .collect();
-
-    let concurrency = events.len().clamp(1, EVENT_FETCH_MAX_CONCURRENCY);
-    let results: Vec<Result<(usize, Vec<f64>)>> = stream::iter(events)
-        .map(|(idx, ev)| async move {
-            let row = fetch_event_returns(ev, market).await?;
-            Ok((idx, row))
-        })
-        .buffer_unordered(concurrency)
-        .collect()
-        .await;
-
-    let mut rows: Vec<Vec<f64>> = vec![Vec::new(); event_ids.len()];
-    for item in results {
-        let (idx, row) = item?;
-        rows[idx] = row;
-    }
+    let concurrency = event_ids.len().clamp(1, EVENT_FETCH_MAX_CONCURRENCY);
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let futs = event_ids.iter().map(|eid| {
+        let ev = &registry[eid.as_str()];
+        let sem = Arc::clone(&sem);
+        async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|e| NamiError::Internal(format!("Event fetch semaphore closed: {e}")))?;
+            fetch_event_returns(ev, market).await
+        }
+    });
+    let rows = try_join_all(futs).await?;
 
     Ok(EventReturnsMatrix {
         event_ids: event_ids.to_vec(),
@@ -286,5 +281,39 @@ mod tests {
         assert_eq!(mat.event_ids, ids);
         assert!(max_seen.load(Ordering::SeqCst) <= EVENT_FETCH_MAX_CONCURRENCY);
         assert!(max_seen.load(Ordering::SeqCst) > 1);
+    }
+
+    #[test]
+    fn fetch_event_returns_matrix_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+
+        let reg = IndexMap::new();
+        let ids = vec!["e1".to_string()];
+        let market = AnalogStubMarket {
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+        };
+        let fut = fetch_event_returns_matrix(&ids, &reg, &market);
+        assert_send(&fut);
+    }
+
+    #[tokio::test]
+    async fn fetch_event_returns_matrix_spawns_cleanly_over_dyn_trait() {
+        let mut reg = IndexMap::new();
+        reg.insert(
+            "e1".to_string(),
+            make_event("e1", d(2020, 2, 19), d(2020, 3, 23)),
+        );
+        let ids = vec!["e1".to_string()];
+        let market: Arc<dyn MarketDataProvider> = Arc::new(AnalogStubMarket {
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+        });
+        let handle =
+            tokio::spawn(
+                async move { fetch_event_returns_matrix(&ids, &reg, market.as_ref()).await },
+            );
+        let mat = handle.await.unwrap().unwrap();
+        assert_eq!(mat.event_ids, vec!["e1".to_string()]);
     }
 }

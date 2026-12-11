@@ -36,7 +36,7 @@ use nami_core::traits::{
 use nami_core::universe::FactorPromptDescription;
 
 use crate::prompts::{
-    analog_grounded_narrative_prompt, analog_selection_prompt, analog_selection_schema,
+    analog_grounded_narrative_prompt, analog_selection_prompt_for_events, analog_selection_schema,
     decomposition_prompt, decomposition_schema, format_analog_grounded_narrative_user_message,
     format_analog_selection_user_message, format_decomposition_user_message,
     format_grounded_narrative_user_message, format_shock_edit_user_message,
@@ -799,8 +799,14 @@ impl GeminiService {
         market_context: Option<&Value>,
         language: &str,
     ) -> Result<AnalogSelectionOutput> {
+        let eligible_ids: HashSet<&str> = event_summaries.iter().map(|e| e.id.as_str()).collect();
+        let system_instruction = if eligible_ids.is_empty() {
+            analog_selection_prompt_for_events(None)
+        } else {
+            analog_selection_prompt_for_events(Some(&eligible_ids))
+        };
         let req = GenerateContentRequest {
-            system_instruction: analog_selection_prompt(),
+            system_instruction,
             user_message: format_analog_selection_user_message(
                 scenario_text,
                 event_summaries,

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Command } from "lucide-react";
 import { useLanguage } from "./i18n";
 import { OverlayShell } from "./OverlayShell";
@@ -51,14 +51,16 @@ export function CommandPalette({ isOpen, onClose, actions }: CommandPaletteProps
     action.run();
   };
 
-  const optionId = (action: CommandAction) =>
-    `${idBase}-command-${encodeURIComponent(action.id)}`;
+  const optionId = useCallback(
+    (action: CommandAction) => `${idBase}-command-${encodeURIComponent(action.id)}`,
+    [idBase]
+  );
 
   useEffect(() => {
     const action = filtered[active];
     if (!isOpen || !action) return;
     document.getElementById(optionId(action))?.scrollIntoView?.({ block: "nearest" });
-  }, [active, filtered, isOpen]);
+  }, [active, filtered, isOpen, optionId]);
 
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (event.key === "ArrowDown") {

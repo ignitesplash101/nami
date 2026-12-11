@@ -1,5 +1,7 @@
 pub mod analogs;
+pub mod curated_store;
 pub mod firestore;
+pub mod fred;
 pub mod fx;
 pub mod gcp_auth;
 pub mod gcs_cache;
@@ -8,10 +10,21 @@ pub mod marking;
 pub mod warm_cache;
 
 pub use analogs::{fetch_event_returns, fetch_event_returns_matrix};
+pub use curated_store::{
+    failed_run_object_path, latest_manifest_object_path, slice_curated_factor_returns_with_history,
+    snapshot_object_path, GcsCuratedFactorStore, InMemoryCuratedFactorStore,
+    ARTIFACT_DISPLAY_FX_RATES, ARTIFACT_EVENT_RETURNS_MATRIX, ARTIFACT_FACTOR_COV_156W,
+    ARTIFACT_FACTOR_PRICES_WEEKLY, ARTIFACT_FACTOR_RETURNS_WEEKLY, ARTIFACT_MACRO_CURVES_FRED,
+    ARTIFACT_MANIFEST, ARTIFACT_ORTHOGONAL_DIAGNOSTICS, ARTIFACT_REGIME_INDICATORS,
+};
 pub use firestore::{
     firestore_fields_to_json, firestore_value_to_json, json_to_firestore_fields,
     json_to_firestore_value, to_list_item, FirestoreRestStore, InMemoryFirestoreStore, BATCH_LIMIT,
     MAX_FIRESTORE_DOC_BYTES,
+};
+pub use fred::{
+    fetch_fred_macro_curves, parse_fred_csv, FRED_CSV_BASE_URL, FRED_MACRO_SERIES,
+    FRED_MAX_CONCURRENCY, FRED_REQUEST_TIMEOUT_SECONDS,
 };
 pub use fx::{
     convert_weekly_returns_to_usd, currency_for_ticker, fx_pair_for_currency, major_currency,
@@ -27,8 +40,10 @@ pub use marking::{
 pub use warm_cache::{
     cacheable_event_matrix, demean_factor_history, fetch_factor_returns,
     fetch_factor_returns_with_history, fetch_regime_indicators, healthy_event_matrix,
-    select_vintage_factors, transient_hole_events, WarmCache, DISPLAY_FX_CURRENCIES,
-    EVENT_MATRIX_CACHE_PREFIX, EVENT_MATRIX_CACHE_TTL_HOURS, REGIME_INDICATOR_TICKERS,
+    select_vintage_factors, transient_hole_events, WarmCache, CURATED_MANIFEST_TTL_ERROR_SECONDS,
+    CURATED_MANIFEST_TTL_FRESH_SECONDS, CURATED_MANIFEST_TTL_STALE_SECONDS,
+    DEFAULT_MIN_COMPLETE_HISTORY_ROWS, DISPLAY_FX_CURRENCIES, EVENT_MATRIX_CACHE_PREFIX,
+    EVENT_MATRIX_CACHE_TTL_HOURS, REGIME_INDICATOR_TICKERS,
 };
 
 /// RFC 3986 percent-encoding for a single URL path segment or query parameter value

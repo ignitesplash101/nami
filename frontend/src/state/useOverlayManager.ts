@@ -33,24 +33,27 @@ export function useOverlayManager() {
   const saveDialog = useOverlay();
   const savedDeleteConfirm = useOverlay();
 
+  const { close: closeMethodology } = methodologyDrawer;
+  const { close: closeRail } = railDrawer;
+  const { open: openPalette, close: closePalette } = commandPalette;
+  const { close: closeOps } = opsDrawer;
+  const { close: closePurge } = purgeConfirm;
+  const { close: closeSave } = saveDialog;
+  const { close: closeSavedDelete } = savedDeleteConfirm;
+
   const closeAdminOverlays = useCallback(() => {
-    opsDrawer.close();
-    purgeConfirm.close();
-    saveDialog.close();
-    savedDeleteConfirm.close();
-  }, [opsDrawer.close, purgeConfirm.close, saveDialog.close, savedDeleteConfirm.close]);
+    closeOps();
+    closePurge();
+    closeSave();
+    closeSavedDelete();
+  }, [closeOps, closePurge, closeSave, closeSavedDelete]);
 
   const closeAllOverlays = useCallback(() => {
-    methodologyDrawer.close();
-    railDrawer.close();
-    commandPalette.close();
+    closeMethodology();
+    closeRail();
+    closePalette();
     closeAdminOverlays();
-  }, [
-    closeAdminOverlays,
-    commandPalette.close,
-    methodologyDrawer.close,
-    railDrawer.close
-  ]);
+  }, [closeAdminOverlays, closeMethodology, closePalette, closeRail]);
 
   const prepareOverlayOpen = useCallback(() => {
     dismissFullscreenSurfaces();
@@ -78,8 +81,8 @@ export function useOverlayManager() {
   // registered once.
   const openCommandPalette = useCallback(() => {
     prepareOverlayOpen();
-    commandPalette.open();
-  }, [commandPalette.open, prepareOverlayOpen]);
+    openPalette();
+  }, [openPalette, prepareOverlayOpen]);
 
   function openSaveDialog() {
     prepareOverlayOpen();

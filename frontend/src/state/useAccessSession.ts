@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { getAccess } from "../api";
 import { nextSessionExpired, useAccessWatch } from "../useAccessWatch";
 import type { AccessResponse } from "../types";
@@ -12,7 +12,7 @@ export function useAccessSession() {
   const [sessionExpired, setSessionExpired] = useState(false);
   const accessModeRef = useRef<AccessResponse["access_mode"] | null>(null);
 
-  function applyAccess(next: AccessResponse, opts?: { intentional?: boolean }) {
+  const applyAccess = useCallback((next: AccessResponse, opts?: { intentional?: boolean }) => {
     const prev = accessModeRef.current;
     accessModeRef.current = next.access_mode;
     if (next.access_mode === "admin") {
@@ -21,11 +21,11 @@ export function useAccessSession() {
       setSessionExpired(true);
     }
     setAccess(next);
-  }
+  }, []);
 
-  async function refreshAccess() {
+  const refreshAccess = useCallback(async () => {
     applyAccess(await getAccess());
-  }
+  }, [applyAccess]);
 
   useAccessWatch({ enabled: access != null, onAccess: applyAccess });
 

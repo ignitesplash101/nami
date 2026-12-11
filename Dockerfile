@@ -10,7 +10,7 @@ FROM rust:1-slim-bookworm AS backend-build
 
 WORKDIR /build/backend
 COPY backend/ ./
-RUN cargo build --release --locked --bin nami-server
+RUN cargo build --release --locked --bin nami-server --bin nami-curate-factors
 
 FROM debian:bookworm-slim
 
@@ -21,6 +21,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=backend-build /build/backend/target/release/nami-server /usr/local/bin/nami-server
+COPY --from=backend-build /build/backend/target/release/nami-curate-factors /usr/local/bin/nami-curate-factors
 COPY data/ ./data/
 COPY docs/ ./docs/
 COPY --from=frontend-build /frontend/dist ./frontend/dist

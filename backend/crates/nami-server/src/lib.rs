@@ -18,11 +18,12 @@ use axum::Router;
 use nami_core::config::Config;
 use nami_core::errors::{NamiError, Result};
 use nami_core::traits::{
-    AccessTokenProvider, GeminiTransport, JsonCache, MarketDataProvider, PersistenceStore,
+    AccessTokenProvider, CuratedFactorStore, GeminiTransport, JsonCache, MarketDataProvider,
+    PersistenceStore,
 };
 use nami_data::{
-    FirestoreRestStore, GcpAuthProvider, GcsJsonCache, WarmCache, YahooMarketData,
-    EVENT_MATRIX_CACHE_PREFIX, MARKET_CACHE_PREFIX,
+    FirestoreRestStore, GcpAuthProvider, GcsCuratedFactorStore, GcsJsonCache, WarmCache,
+    YahooMarketData, EVENT_MATRIX_CACHE_PREFIX, MARKET_CACHE_PREFIX,
 };
 use nami_llm::{ScenarioEngineDeps, ScenarioSingleFlight, VertexGeminiTransport};
 
@@ -102,11 +103,19 @@ pub fn build_production_state(config: Config) -> Result<AppState> {
     let market_cache: Arc<dyn JsonCache> = market_gcs;
     let event_cache: Arc<dyn JsonCache> = event_gcs;
 
+    let curated_store: Arc<dyn CuratedFactorStore> = Arc::new(GcsCuratedFactorStore::new(
+        &config.gcs_bucket,
+        Arc::clone(&auth),
+    )?);
+
     let market: Arc<dyn MarketDataProvider> = Arc::new(YahooMarketData::with_ttl(
         Some(market_cache),
         config.market_data_cache_ttl_hours,
     )?);
-    let warm_cache = Arc::new(WarmCache::new(Some(event_cache)));
+    let warm_cache = Arc::new(WarmCache::with_stores(
+        Some(event_cache),
+        Some(curated_store),
+    ));
 
     let store: Arc<dyn PersistenceStore> = Arc::new(FirestoreRestStore::new(
         &config.google_cloud_project,
@@ -162,11 +171,12 @@ pub async fn background_warm(deps: Arc<ScenarioEngineDeps>) {
     let market = deps.market.as_ref();
     let warm_cache = deps.warm_cache.as_ref();
 
-    let ((), event_res, regime_opt, fx_res) = tokio::join!(
+    let ((), event_res, regime_opt, fx_res, _fred_opt) = tokio::join!(
         warm_cache.warm(lookback, market),
         warm_cache.get_event_returns_matrix(market),
         warm_cache.get_regime_indicators(REGIME_WARM_LOOKBACK_WEEKS, market),
         warm_cache.get_display_fx_rates(None, market),
+        warm_cache.get_fred_macro_curves(),
     );
 
     if let Err(err) = event_res {

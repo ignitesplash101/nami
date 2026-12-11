@@ -402,7 +402,7 @@ export interface EventsReplay {
   per_event: EventReplayRow[];
 }
 
-// --- Operations console (admin) — mirrors app/api/schemas.py ---
+// --- Operations console (admin) — mirrors backend/crates/nami-core/src/schemas.rs ---
 
 export interface CuratedFactorStatus {
   status: "active" | "stale" | "unavailable";

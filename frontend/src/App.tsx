@@ -202,8 +202,34 @@ export default function App() {
   // async wave can never clobber a selection the user has already made.
   const bootSeededRef = useRef(false);
 
+  // Normalize any failure into an ApiError; cancelled runs stay silent and a
+  // forbidden response triggers an access re-check (catches stale admin cookies).
+  const reportError = useCallback(
+    (
+      exc: unknown,
+      action: "run" | "decompose" | "boot" | "profile" | "replay" | "stressPack" | null = null
+    ) => {
+      let err = toApiError(exc);
+      if (err.kind === "cancelled") return;
+      if (err.kind === "forbidden") void refreshAccess().catch(() => {});
+      if (action === "boot" && err.kind === "network") {
+        err = new ApiError({
+          status: null,
+          detail:
+            "Connection was interrupted while loading nami. The app retries automatically " +
+            "when you reconnect or return to this tab.",
+          kind: "network"
+        });
+      }
+      lastFailedActionRef.current = action;
+      setBootFailed(action === "boot" && err.kind === "network");
+      setError(err);
+    },
+    [refreshAccess]
+  );
+
   // Run/decompose stream machinery: stage state, sequence guards, cancels.
-  // buildRunPayload / handleRunResult / reportError are hoisted declarations.
+  // buildRunPayload / handleRunResult are hoisted declarations.
   const {
     isRunning,
     isDecomposing,
@@ -437,11 +463,12 @@ export default function App() {
     boot().catch((exc: unknown) => {
       if (active) reportError(exc, "boot");
     });
-    // bootSerial lets the error banner's Retry re-run a failed boot.
+    // bootSerial lets the error banner's Retry re-run a failed boot; applyAccess
+    // and reportError are permanently stable callbacks.
     return () => {
       active = false;
     };
-  }, [bootSerial]);
+  }, [bootSerial, applyAccess, reportError]);
 
   // Fetch the methodology document only once the drawer has actually been opened.
   // Cached per language so switching EN ↔ JA fetches the matching document lazily.
@@ -503,29 +530,6 @@ export default function App() {
     () => scenarios.find((scenario) => scenario.key === scenarioKey) ?? scenarios[0],
     [scenarioKey, scenarios]
   );
-
-  // Normalize any failure into an ApiError; cancelled runs stay silent and a
-  // forbidden response triggers an access re-check (catches stale admin cookies).
-  function reportError(
-    exc: unknown,
-    action: "run" | "decompose" | "boot" | "profile" | "replay" | "stressPack" | null = null
-  ) {
-    let err = toApiError(exc);
-    if (err.kind === "cancelled") return;
-    if (err.kind === "forbidden") void refreshAccess().catch(() => {});
-    if (action === "boot" && err.kind === "network") {
-      err = new ApiError({
-        status: null,
-        detail:
-          "Connection was interrupted while loading nami. The app retries automatically " +
-          "when you reconnect or return to this tab.",
-        kind: "network"
-      });
-    }
-    lastFailedActionRef.current = action;
-    setBootFailed(action === "boot" && err.kind === "network");
-    setError(err);
-  }
 
   function retryBoot() {
     if (lastFailedActionRef.current !== "boot") return;
@@ -1638,7 +1642,7 @@ export default function App() {
               setSavedReloadKey((k) => k + 1);
               pushToast({ variant: "success", message: "Scenario saved to library." });
             }}
-            onForbidden={() => void refreshAccess().catch(() => {})}
+            onForbidden={handleForbidden}
             result={resultEnvelope.result}
             analogEvents={resultEnvelope.analog_events}
             reproducibility={resultEnvelope.reproducibility}
@@ -1656,7 +1660,7 @@ export default function App() {
             isOpen={opsDrawer.isOpen}
             onClose={opsDrawer.close}
             onRequestPurge={requestPurge}
-            onForbidden={() => void refreshAccess().catch(() => {})}
+            onForbidden={handleForbidden}
           />
         </Suspense>
       ) : null}

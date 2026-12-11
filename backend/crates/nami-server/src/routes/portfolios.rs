@@ -26,9 +26,7 @@ use serde::Deserialize;
 
 use crate::context::RequestContext;
 use crate::errors::{map_free_engine_error, ApiError, AppJson, AppQuery};
-use crate::routes::{
-    extract_context, resolve_portfolio, run_non_send_bridge, spawn_non_send_bridge,
-};
+use crate::routes::{extract_context, resolve_portfolio};
 use crate::sse::{sse_channel, sse_response_from_rx, SseEvent};
 use crate::state::AppState;
 
@@ -265,11 +263,9 @@ pub async fn events_replay(
         body.portfolio_name.as_deref(),
         body.portfolio_holdings.as_ref(),
     )?;
-    let deps = state.deps.clone();
-    let replay =
-        run_non_send_bridge(move || async move { compute_events_replay(&deps, &portfolio).await })
-            .await
-            .map_err(map_free_engine_error)?;
+    let replay = compute_events_replay(&state.deps, &portfolio)
+        .await
+        .map_err(map_free_engine_error)?;
     Ok(Json(replay))
 }
 
@@ -329,7 +325,7 @@ pub async fn events_replay_stream(
 
     let (tx, rx) = sse_channel();
     let deps = state.deps.clone();
-    spawn_non_send_bridge(move || events_replay_worker(deps, portfolio, tx));
+    tokio::spawn(events_replay_worker(deps, portfolio, tx));
 
     Ok(sse_response_from_rx(rx))
 }
@@ -395,13 +391,9 @@ pub async fn stress_pack(
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
     let portfolio = resolve_stress_pack_portfolio(&state, &headers, &ctx, &body)?;
-    let deps = state.deps.clone();
-    let benchmark = body.benchmark;
-    let response = run_non_send_bridge(move || async move {
-        compute_stress_pack(&deps, &portfolio, benchmark.as_deref()).await
-    })
-    .await
-    .map_err(map_free_engine_error)?;
+    let response = compute_stress_pack(&state.deps, &portfolio, body.benchmark.as_deref())
+        .await
+        .map_err(map_free_engine_error)?;
     Ok(Json(response))
 }
 
@@ -456,7 +448,7 @@ pub async fn stress_pack_stream(
     let (tx, rx) = sse_channel();
     let deps = state.deps.clone();
     let benchmark = body.benchmark;
-    spawn_non_send_bridge(move || stress_pack_worker(deps, portfolio, benchmark, tx));
+    tokio::spawn(stress_pack_worker(deps, portfolio, benchmark, tx));
 
     Ok(sse_response_from_rx(rx))
 }

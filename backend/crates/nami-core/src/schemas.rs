@@ -933,8 +933,43 @@ pub struct PurgeResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CuratedFactorStatus {
-    pub available: bool,
-    pub latest_as_of: Option<String>,
+    pub status: String,
+    pub as_of_date: Option<String>,
+    pub generated_at: Option<String>,
+    pub schema_version: Option<String>,
+    pub factor_count: usize,
+    pub event_count: usize,
+    pub fred_series_count: usize,
+    pub qa_passed: Option<bool>,
+    #[serde(default)]
+    pub blocking_failures: Vec<String>,
+    #[serde(default)]
+    pub advisory_warnings: Vec<String>,
+    pub shrinkage_delta: Option<f64>,
+    pub cov_condition_number: Option<f64>,
+    pub storage_bytes: Option<usize>,
+    pub fred_as_of_date: Option<String>,
+}
+
+impl CuratedFactorStatus {
+    pub fn unavailable() -> Self {
+        Self {
+            status: "unavailable".to_string(),
+            as_of_date: None,
+            generated_at: None,
+            schema_version: None,
+            factor_count: 0,
+            event_count: 0,
+            fred_series_count: 0,
+            qa_passed: None,
+            blocking_failures: Vec::new(),
+            advisory_warnings: Vec::new(),
+            shrinkage_delta: None,
+            cov_condition_number: None,
+            storage_bytes: None,
+            fred_as_of_date: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

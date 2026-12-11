@@ -2,6 +2,7 @@ substitutions:
   _REGION: asia-northeast1
   _AR_REPO: nami
   _SERVICE: nami
+  _CURATOR_JOB: nami-curate-factors
   _RUNTIME_SA: nami-sa@${PROJECT_ID}.iam.gserviceaccount.com
 
 steps:
@@ -62,6 +63,7 @@ steps:
 
   - id: deploy
     name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    waitFor: ['push']
     entrypoint: gcloud
     args:
       - run
@@ -84,6 +86,26 @@ steps:
       - --allow-unauthenticated
       - --set-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},VERTEX_AI_LOCATION=global,GCS_BUCKET=nami-cache-${PROJECT_ID},ENVIRONMENT=prod,LOG_LEVEL=INFO,RATE_LIMIT_LLM=10/minute,RATE_LIMIT_UNLOCK=5/minute,DAILY_LLM_RUN_CAP=500,DAILY_LLM_COST_CAP_USD=25
       - --set-secrets=PASSCODE=nami-passcode:latest
+
+  - id: deploy-curator-job
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    waitFor: ['push']
+    entrypoint: gcloud
+    args:
+      - run
+      - jobs
+      - deploy
+      - ${_CURATOR_JOB}
+      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE}:${SHORT_SHA}
+      - --region=${_REGION}
+      - --service-account=${_RUNTIME_SA}
+      - --command=/usr/local/bin/nami-curate-factors
+      - --args=
+      - --memory=2Gi
+      - --cpu=2
+      - --task-timeout=600s
+      - --max-retries=2
+      - --set-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},VERTEX_AI_LOCATION=global,GCS_BUCKET=nami-cache-${PROJECT_ID},ENVIRONMENT=prod,LOG_LEVEL=INFO
 
 images:
   - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE}:${SHORT_SHA}

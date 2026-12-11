@@ -1,5 +1,6 @@
 pub mod calendar;
 pub mod config;
+pub mod curated;
 pub mod disclaimers;
 pub mod errors;
 pub mod events;

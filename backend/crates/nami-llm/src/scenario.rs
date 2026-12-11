@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::{Duration, NaiveDate, Utc};
-use futures_util::stream::{self, StreamExt};
+use futures_util::future::join_all;
 use indexmap::IndexMap;
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 
 use nami_core::calendar::{latest_market_date, resolve_effective_market_date};
 use nami_core::config::Config;
@@ -934,7 +934,7 @@ pub async fn run_scenario(
         });
 
     let market_tickers = portfolio_obj.market_tickers();
-    let (prices_res, factors_res, regime_prices) = tokio::join!(
+    let (prices_res, factors_res, regime_prices, fred_curves) = tokio::join!(
         deps.market.fetch_weekly_prices(
             &market_tickers,
             None,
@@ -968,6 +968,7 @@ pub async fn run_scenario(
                     .await
             }
         },
+        deps.warm_cache.get_fred_macro_curves(),
     );
 
     let ticker_prices = prices_res?;
@@ -991,7 +992,7 @@ pub async fn run_scenario(
         Some(&ticker_prices),
         Some(&portfolio_obj.holdings),
         regime_prices.as_ref(),
-        None,
+        fred_curves.as_ref(),
     );
     progress.stage("market", "done");
 
@@ -2045,16 +2046,20 @@ pub async fn compute_stress_pack(
     let samples = sample_portfolios()?;
 
     // Parallelize template lookups across the 9 curated scenarios while preserving
-    // canonical scenario order.
+    // canonical scenario order (natively Send via Semaphore + join_all).
+    let concurrency = STRESS_PACK_MAX_CONCURRENT_LOOKUPS
+        .min(SAMPLE_SCENARIOS.len())
+        .max(1);
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let matrix_ref = &matrix;
     let indexed_specs: Vec<(usize, StressScenarioSpec)> =
-        stream::iter(SAMPLE_SCENARIOS.iter().enumerate())
-            .map(|(idx, sc)| {
-                let matrix_ref = &matrix;
-                async move {
-                    let spec = match lookup_cached_sample_market_shocks(
-                        deps, sc.text, live_as_of, samples,
-                    )
-                    .await
+        join_all(SAMPLE_SCENARIOS.iter().enumerate().map(|(idx, sc)| {
+            let sem = Arc::clone(&sem);
+            async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let spec =
+                    match lookup_cached_sample_market_shocks(deps, sc.text, live_as_of, samples)
+                        .await
                     {
                         Some(template) => StressScenarioSpec {
                             key: sc.key.to_string(),
@@ -2086,12 +2091,10 @@ pub async fn compute_stress_pack(
                             }
                         }
                     };
-                    (idx, spec)
-                }
-            })
-            .buffer_unordered(STRESS_PACK_MAX_CONCURRENT_LOOKUPS.min(SAMPLE_SCENARIOS.len()))
-            .collect()
-            .await;
+                (idx, spec)
+            }
+        }))
+        .await;
 
     let mut ordered = indexed_specs;
     ordered.sort_by_key(|(idx, _)| *idx);

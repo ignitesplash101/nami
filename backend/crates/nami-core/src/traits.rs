@@ -4,11 +4,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 
+use crate::curated::{CuratedManifest, CuratedSnapshotBundle};
 use crate::errors::Result;
-use crate::matrix::{EventReturnsMatrix, TimeSeriesMatrix};
+use crate::matrix::{CovarianceMatrix, EventReturnsMatrix, TimeSeriesMatrix};
 use crate::schemas::{
-    AuditEntry, DailyUsageDoc, PortfolioSnapshotRecord, PurgeResponse, SavedPortfolioRecord,
-    SavedScenarioListItem, SavedScenarioRecord, SharedSnapshotRecord,
+    AuditEntry, DailyUsageDoc, DisplayFxRatesResponse, PortfolioSnapshotRecord, PurgeResponse,
+    SavedPortfolioRecord, SavedScenarioListItem, SavedScenarioRecord, SharedSnapshotRecord,
 };
 
 /// OAuth2 Bearer access token provider for GCP REST APIs (GCS, Firestore, Vertex AI, Cloud Logging).
@@ -177,6 +178,27 @@ impl ProgressSink for NoopProgress {
 
 /// Helper alias for cached event-matrix lookup across crates.
 pub type CachedEventsResult = Result<Option<EventReturnsMatrix>>;
+
+/// Versioned curated nightly factor store abstraction (`curated_factors/v2/` in GCS,
+/// or `InMemoryCuratedFactorStore` in tests).
+#[async_trait]
+pub trait CuratedFactorStore: Send + Sync {
+    async fn load_latest_manifest(&self) -> Result<Option<CuratedManifest>>;
+    async fn load_factor_returns_weekly(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>>;
+    async fn load_factor_prices_weekly(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>>;
+    async fn load_factor_covariance(&self, as_of: &str) -> Result<Option<CovarianceMatrix>>;
+    async fn load_event_returns_matrix(&self, as_of: &str) -> Result<Option<EventReturnsMatrix>>;
+    async fn load_regime_indicators(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>>;
+    async fn load_macro_curves_fred(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>>;
+    async fn load_display_fx_rates(&self, as_of: &str) -> Result<Option<DisplayFxRatesResponse>>;
+    async fn publish_snapshot(&self, bundle: &CuratedSnapshotBundle) -> Result<CuratedManifest>;
+    async fn record_failed_run(
+        &self,
+        as_of: &str,
+        generated_at: &str,
+        manifest: &CuratedManifest,
+    ) -> Result<String>;
+}
 
 /// Helper timestamp formatting.
 pub fn utc_day_key(now: DateTime<Utc>) -> String {

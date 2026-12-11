@@ -33,27 +33,48 @@ export function useRunCompletionSignals({
 }: RunCompletionSignals): void {
   const lastHandledRunSerialRef = useRef(0);
   const pendingScrollSerialRef = useRef<number | null>(null);
+  // Latest-props ref so the effects trigger strictly on runSerial /
+  // isScenarioArea transitions without re-firing or cancelling a pending RAF
+  // when parent callback identities churn between renders.
+  const latestRef = useRef({
+    isScenarioArea,
+    headlinePnl,
+    pushToast,
+    goToScenarioArea,
+    scrollToResults
+  });
+  latestRef.current = {
+    isScenarioArea,
+    headlinePnl,
+    pushToast,
+    goToScenarioArea,
+    scrollToResults
+  };
 
   useEffect(() => {
     // Serial 0 is the initial mount (no run yet); a repeated serial is a plain
     // re-render — neither is a fresh completion to surface.
     if (runSerial === 0 || runSerial === lastHandledRunSerialRef.current) return;
     lastHandledRunSerialRef.current = runSerial;
-    if (isScenarioArea) {
-      scrollToResults();
+    const {
+      isScenarioArea: inScenarioArea,
+      headlinePnl: pnl,
+      pushToast: toast,
+      goToScenarioArea: goToScenario,
+      scrollToResults: scroll
+    } = latestRef.current;
+    if (inScenarioArea) {
+      scroll();
     } else {
       pendingScrollSerialRef.current = runSerial;
-      pushToast({
+      toast({
         variant: "success",
         silent: true,
-        message: `Scenario complete — ${headlinePnl}`,
+        message: `Scenario complete — ${pnl}`,
         actionLabel: "View",
-        onAction: goToScenarioArea
+        onAction: goToScenario
       });
     }
-    // Keyed on runSerial only: the callbacks/labels are read fresh from the
-    // render that bumped the serial, and the ref guard makes handling idempotent
-    // regardless of the other inputs churning between runs.
   }, [runSerial]);
 
   useEffect(() => {
@@ -61,7 +82,7 @@ export function useRunCompletionSignals({
     pendingScrollSerialRef.current = null;
     // The Scenario tab panel just unhid — wait one frame so its layout exists
     // before scrolling the freshly revealed results into view.
-    const frame = requestAnimationFrame(() => scrollToResults());
+    const frame = requestAnimationFrame(() => latestRef.current.scrollToResults());
     return () => cancelAnimationFrame(frame);
   }, [isScenarioArea]);
 }

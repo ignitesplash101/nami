@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BookMarked, Download, Trash2 } from "lucide-react";
 import {
   deleteSavedScenario,
@@ -39,6 +39,8 @@ export function SavedScenariosPanel({
   const [pendingDelete, setPendingDelete] = useState<SavedScenarioListItem | null>(null);
   const [deleting, setDeleting] = useState(false);
   const { push } = useToasts();
+  const onForbiddenRef = useRef(onForbidden);
+  onForbiddenRef.current = onForbidden;
 
   // The registry can close this dialog indirectly (for example, Cmd/Ctrl+K).
   // Clear its item at the state boundary so a later open cannot inherit stale
@@ -47,11 +49,11 @@ export function SavedScenariosPanel({
     if (!isDeleteConfirmOpen) setPendingDelete(null);
   }, [isDeleteConfirmOpen]);
 
-  function reportError(exc: unknown) {
+  const reportError = useCallback((exc: unknown) => {
     const err = toApiError(exc);
-    if (err.kind === "forbidden") onForbidden?.();
+    if (err.kind === "forbidden") onForbiddenRef.current?.();
     setError(err);
-  }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -62,11 +64,7 @@ export function SavedScenariosPanel({
         if (!cancelled) setItems(data);
       })
       .catch((exc) => {
-        if (!cancelled) {
-          const err = toApiError(exc);
-          if (err.kind === "forbidden") onForbidden?.();
-          setError(err);
-        }
+        if (!cancelled) reportError(exc);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -74,8 +72,7 @@ export function SavedScenariosPanel({
     return () => {
       cancelled = true;
     };
-    // onForbidden is a stable App-level callback; reloadKey/tagFilter drive refetches.
-  }, [reloadKey, tagFilter]);
+  }, [reloadKey, tagFilter, reportError]);
 
   async function handleOpen(id: string) {
     try {

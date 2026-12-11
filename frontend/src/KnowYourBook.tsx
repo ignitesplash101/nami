@@ -32,8 +32,10 @@ const SANDBOX_PRESETS: Array<{ key: string; label: string; shocks: Record<string
   { key: "flight", label: "Flight to Quality", shocks: { SPY: -0.12, GLD: 0.1, SHY: 0.02, HYG: -0.1 } }
 ];
 
-function signedPercent(value: number): string {
-  return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
+function signedPercent(value: number, digits = 2): string {
+  const threshold = 0.5 * 10 ** -(digits + 2);
+  const clean = Math.abs(value) < threshold ? 0 : value;
+  return `${clean > 0 ? "+" : ""}${formatPercent(clean, digits)}`;
 }
 
 /** The pre-run "know this book" card: free engine-only analytics (book profile,
@@ -330,6 +332,21 @@ function SandboxBody({
     return sum;
   }, [shocks, profile.factor_exposures]);
 
+  const completionSplit = useMemo(() => {
+    if (!completion) return null;
+    let stated = 0;
+    let implied = 0;
+    for (const [key, shock] of Object.entries(shocks)) {
+      const beta = profile.factor_exposures[key] ?? 0;
+      if (Object.prototype.hasOwnProperty.call(completion.anchors, key)) {
+        stated += beta * shock;
+      } else {
+        implied += beta * shock;
+      }
+    }
+    return { stated, implied };
+  }, [completion, shocks, profile.factor_exposures]);
+
   const activeKeys = useMemo(() => {
     const keys = new Set(topFactors.map((row) => row.key));
     for (const key of Object.keys(shocks)) {
@@ -389,6 +406,31 @@ function SandboxBody({
             <span className="muted">
               {formatSignedCurrency(totalPnl * nav, currency)} →{" "}
               {formatCurrency(nav * (1 + totalPnl), currency)}
+            </span>
+          ) : null}
+          {completion && completionSplit ? (
+            <span className="sandbox-readout-split">
+              <span>
+                {t("Stated")}{" "}
+                <strong
+                  className={
+                    completionSplit.stated < 0 ? "down" : completionSplit.stated > 0 ? "up" : ""
+                  }
+                >
+                  {signedPercent(completionSplit.stated, 1)}
+                </strong>
+              </span>
+              {" · "}
+              <span>
+                {t("Implied")}{" "}
+                <strong
+                  className={
+                    completionSplit.implied < 0 ? "down" : completionSplit.implied > 0 ? "up" : ""
+                  }
+                >
+                  {signedPercent(completionSplit.implied, 1)}
+                </strong>
+              </span>
             </span>
           ) : null}
           {completion ? (
@@ -465,11 +507,30 @@ function SandboxBody({
           const isMacroLevel = key === "VIX" || key === "TNX" || key === "OIL";
           const minPct = isMacroLevel ? -50 : -40;
           const maxPct = isMacroLevel ? 100 : 40;
+          const isActive = Math.abs(shock) > 1e-6;
+          const origin: "anchor" | "implied" | null =
+            completion && isActive
+              ? Object.prototype.hasOwnProperty.call(completion.anchors, key)
+                ? "anchor"
+                : "implied"
+              : null;
           return (
-            <div key={key} className={`sandbox-row${Math.abs(shock) > 1e-6 ? " is-active" : ""}`}>
+            <div
+              key={key}
+              className={`sandbox-row${isActive ? " is-active" : ""}${
+                origin ? ` is-${origin}` : ""
+              }`}
+            >
               <div className="sandbox-row-top">
                 <span className="sandbox-factor-name">{label}</span>
-                <span className="sandbox-factor-meta">β {beta.toFixed(2)}</span>
+                <span className="sandbox-row-tags">
+                  {origin ? (
+                    <span className={`sandbox-origin-badge is-${origin}`}>
+                      {origin === "anchor" ? t("You set") : t("Implied")}
+                    </span>
+                  ) : null}
+                  <span className="sandbox-factor-meta">β {beta.toFixed(2)}</span>
+                </span>
               </div>
               <input
                 type="range"
@@ -481,6 +542,8 @@ function SandboxBody({
                 onChange={(event) => {
                   const pct = Number(event.target.value);
                   setShocks((prev) => ({ ...prev, [key]: pct / 100 }));
+                  setCompletion(null);
+                  setCompleteError(null);
                 }}
               />
               <div className="sandbox-row-bottom">

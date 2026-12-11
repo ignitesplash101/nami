@@ -5,6 +5,7 @@ members = [
     "crates/nami-math",
     "crates/nami-data",
     "crates/nami-llm",
+    "crates/nami-curator",
     "crates/nami-server",
 ]
 

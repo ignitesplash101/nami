@@ -4,7 +4,7 @@
 //! [`PROMPT_VERSION`] is part of the scenario cache key. Bump it in `nami-core`
 //! whenever prompt semantics or `ScenarioResult` shape changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::NaiveDate;
 use indexmap::IndexMap;
@@ -74,6 +74,47 @@ outside the JSON.
 REMINDER: this engine is illustrative and educational, not investment advice.
 "
     )
+}
+
+const CANONICAL_RECOVERY_EXAMPLE_IDS: &[&str] = &[
+    "gfc-trough-recovery-2009",
+    "covid-liquidity-2020",
+    "vaccine-rotation-2020",
+    "fed-pivot-rally-2023",
+];
+
+const RECOVERY_EXAMPLES_SPAN: &str =
+    " (such as gfc-trough-recovery-2009,\n  covid-liquidity-2020, vaccine-rotation-2020, fed-pivot-rally-2023)";
+
+/// Vintage-safe analog-selection prompt that filters the 4 canonical recovery example IDs
+/// to those present in `eligible_event_ids`.
+///
+/// When `eligible_event_ids` is `None` or contains all 4 canonical recovery IDs (every live
+/// run), returns [`analog_selection_prompt`] verbatim (byte-identical, zero cache-key impact).
+/// When a backdated vintage excludes newer recovery episodes, renders only the eligible subset
+/// (or omits the parenthetical when none are eligible) to avoid post-as-of look-ahead leakage.
+pub fn analog_selection_prompt_for_events(eligible_event_ids: Option<&HashSet<&str>>) -> String {
+    let Some(eligible_set) = eligible_event_ids else {
+        return analog_selection_prompt();
+    };
+
+    let eligible_examples: Vec<&str> = CANONICAL_RECOVERY_EXAMPLE_IDS
+        .iter()
+        .copied()
+        .filter(|id| eligible_set.contains(id))
+        .collect();
+
+    if eligible_examples.len() == CANONICAL_RECOVERY_EXAMPLE_IDS.len() {
+        return analog_selection_prompt();
+    }
+
+    let base = analog_selection_prompt();
+    let replacement = if eligible_examples.is_empty() {
+        String::new()
+    } else {
+        format!(" (such as {})", eligible_examples.join(", "))
+    };
+    base.replace(RECOVERY_EXAMPLES_SPAN, &replacement)
 }
 
 pub fn grounded_narrative_prompt() -> String {
@@ -1015,5 +1056,55 @@ mod tests {
         assert_eq!(recs[0].p10, None);
         assert_eq!(recs[0].p90, None);
         assert_eq!(recs[0].count, 0);
+    }
+
+    #[test]
+    fn analog_selection_prompt_for_events_is_byte_identical_live_and_filters_backdated_ids() {
+        let canonical = analog_selection_prompt();
+        assert_eq!(analog_selection_prompt_for_events(None), canonical);
+
+        // Live set containing all 4 canonical recovery IDs must be byte-identical.
+        let all_four: HashSet<&str> = [
+            "gfc-trough-recovery-2009",
+            "covid-liquidity-2020",
+            "vaccine-rotation-2020",
+            "fed-pivot-rally-2023",
+            "dotcom-crash-2000",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            analog_selection_prompt_for_events(Some(&all_four)),
+            canonical
+        );
+
+        // 2019 backdated vintage: only gfc-trough-recovery-2009 existed.
+        let backdated_2019: HashSet<&str> = [
+            "dotcom-crash-2000",
+            "lehman-gfc-2008",
+            "gfc-trough-recovery-2009",
+            "q4-trade-war-2018",
+        ]
+        .into_iter()
+        .collect();
+        let prompt_2019 = analog_selection_prompt_for_events(Some(&backdated_2019));
+        assert!(prompt_2019.contains(
+            "includes recovery and rotation episodes (such as gfc-trough-recovery-2009); include"
+        ));
+        assert!(!prompt_2019.contains("covid-liquidity-2020"));
+        assert!(!prompt_2019.contains("vaccine-rotation-2020"));
+        assert!(!prompt_2019.contains("fed-pivot-rally-2023"));
+
+        // Empty eligible recovery subset omits the parenthetical cleanly.
+        let pre_2009: HashSet<&str> = ["dotcom-crash-2000", "lehman-gfc-2008"]
+            .into_iter()
+            .collect();
+        let prompt_pre_2009 = analog_selection_prompt_for_events(Some(&pre_2009));
+        assert!(prompt_pre_2009.contains("includes recovery and rotation episodes; include"));
+        assert!(!prompt_pre_2009.contains("gfc-trough-recovery-2009"));
+        assert!(!prompt_pre_2009.contains("covid-liquidity-2020"));
+        assert!(!prompt_pre_2009.contains("vaccine-rotation-2020"));
+        assert!(!prompt_pre_2009.contains("fed-pivot-rally-2023"));
+        assert!(!prompt_pre_2009.contains("(such as )"));
     }
 }

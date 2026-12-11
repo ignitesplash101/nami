@@ -22,7 +22,8 @@ rendered on every page.
 ## Stack at a glance
 
 - **Rust (edition 2021)** Cargo workspace under `backend/` (`nami-core`,
-  `nami-math`, `nami-data`, `nami-llm`, `nami-server` on **Axum + Tokio**)
+  `nami-math`, `nami-data`, `nami-llm`, `nami-curator`, `nami-server` on
+  **Axum + Tokio**)
 - **React + TypeScript + Vite + React-owned SVG/D3 scales** frontend under `frontend/`
 - **GCP** — Vertex AI (`gemini-4-hydrogen`, region `global`), Cloud Storage
   (cache + curated factor store), Firestore (REST v1 persistence), Cloud Run
@@ -70,7 +71,7 @@ all 4 REQUIRED keys populated. Template: `.env.example`.
 ## Coding conventions (specific to this repo)
 
 - **Strict Clippy clean (`-D warnings`)** and `cargo fmt --all -- --check` on
-  every change across all 5 workspace crates.
+  every change across all 6 workspace crates.
 - **Explicit typed errors via `NamiError`** (`nami-core/src/errors.rs`); validate
   at boundaries and never silently swallow missing market/FX data (fail closed).
 - **Exact JSON wire contracts** via `#[serde(deny_unknown_fields)]` and explicit
@@ -112,15 +113,13 @@ all 4 REQUIRED keys populated. Template: `.env.example`.
 
 ## Phase status
 
-Phases 0–56 shipped (most recently Phase 54: quantitative coherence &
-diagnostics precision — `PROMPT_VERSION` v13 long-only ETF/index/macro
-coherence rules, `SHY` volatility-aware materiality fix, precision-matrix
-`covariance_tension` & `ACWI` `index_consistency` diagnostics, leave-one-out
-coherence panel tensions, and factor-only benchmark active return disclosure;
-Phase 55: curated nightly factor store & QA circuit breakers on Cloud Run Job
-`nami-curate-factors`; Phase 56: complete backend conversion from Python/FastAPI
-to a 5-crate Rust workspace on Axum + Tokio + pure-Rust math/GCP/Yahoo clients
-with exact `1e-12` numerical parity, byte-identical cache keys & v13 prompts,
-and a ~17 MB static-style release binary on `debian:bookworm-slim`).
+Phases 0–57 shipped (most recently Phase 55: curated nightly factor store & QA
+circuit breakers on Cloud Run Job `nami-curate-factors`; Phase 56: complete
+backend conversion from Python/FastAPI to a Rust workspace on Axum + Tokio +
+pure-Rust math/GCP/Yahoo clients with exact `1e-12` numerical parity and
+byte-identical cache keys & v13 prompts; Phase 57: unified pure-Rust
+`nami-curate-factors` Cloud Run Job, FRED macro CSV client, `curated_factors/v2`
+GCS store + `/api/status` telemetry, native `Send` async pipelines, backdating
+prompt & finiteness hardening, and zero-warning React + Stress Sandbox polish).
 The full append-only log — one dated entry per phase with scope and rationale —
 lives in [docs/agents/phase-log.md](docs/agents/phase-log.md).

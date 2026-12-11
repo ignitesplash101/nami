@@ -28,10 +28,7 @@ use nami_llm::{
 
 use crate::context::RequestContext;
 use crate::errors::{map_adjust_error, map_run_error, ApiError, AppJson};
-use crate::routes::{
-    cached_analog_events, extract_context, resolve_portfolio, run_non_send_bridge,
-    spawn_non_send_bridge,
-};
+use crate::routes::{cached_analog_events, extract_context, resolve_portfolio};
 use crate::security;
 use crate::sse::{sse_channel, sse_response_from_rx, ChannelProgressSink, SseEvent};
 use crate::state::AppState;
@@ -412,14 +409,11 @@ pub async fn run_scenario_handler(
         skip_cache: false,
     };
 
-    let deps = state.deps.clone();
-    let flight_key_for_run = flight_key.clone();
     let progress = CacheHitContextSink { ctx };
-    let result = run_non_send_bridge(move || async move {
-        let _guard = deps.single_flight.acquire(&flight_key_for_run).await;
-        run_scenario(&deps, &gemini, &run_req, &progress).await
-    })
-    .await
+    let result = {
+        let _guard = state.deps.single_flight.acquire(&flight_key).await;
+        run_scenario(&state.deps, &gemini, &run_req, &progress).await
+    }
     .map_err(map_run_error)?;
 
     let cache_key = compute_scenario_cache_key(
@@ -471,7 +465,7 @@ pub async fn run_scenario_stream(
     let language = body.language;
     let benchmark = body.benchmark.clone();
 
-    spawn_non_send_bridge(move || async move {
+    tokio::spawn(async move {
         let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
         let outcome: nami_core::errors::Result<ScenarioRunResponse> = async {
             let flight_key = compute_scenario_cache_key(
@@ -718,20 +712,16 @@ pub async fn decompose(
     require_decompose_admin(&state, &headers, &ctx)?;
 
     let (gemini, _telemetry) = state.metered_gemini().await?;
-    let deps = state.deps.clone();
     let source_result = body.result;
     let market_date = source_result.market_date;
-    let result = run_non_send_bridge(move || async move {
-        compute_narrative_shapley(
-            &deps,
-            &gemini,
-            &source_result,
-            market_date,
-            &NoopProgress,
-            None,
-        )
-        .await
-    })
+    let result = compute_narrative_shapley(
+        &state.deps,
+        &gemini,
+        &source_result,
+        market_date,
+        &NoopProgress,
+        None,
+    )
     .await
     .map_err(map_run_error)?;
 
@@ -760,7 +750,7 @@ pub async fn decompose_stream(
     let deps = state.deps.clone();
     let source_result = body.result;
 
-    spawn_non_send_bridge(move || async move {
+    tokio::spawn(async move {
         let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
         let market_date = source_result.market_date;
         match compute_narrative_shapley(&deps, &gemini, &source_result, market_date, &sink, None)

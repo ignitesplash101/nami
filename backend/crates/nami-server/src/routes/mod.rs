@@ -120,36 +120,6 @@ pub fn resolve_portfolio(
     ))
 }
 
-/// Bridge helper for upstream `nami-data`/`nami-llm` futures whose internal
-/// `stream::iter(...).buffer_unordered(...)` closures trigger rustc's higher-ranked
-/// lifetime `Send` limitation (rust-lang/rust#100013) under `axum` handlers and
-/// `tokio::spawn`. Executes the future on the current Tokio runtime handle from a
-/// blocking pool worker so callers stay `Send + 'static` without modifying sibling crates.
-pub(crate) async fn run_non_send_bridge<F, Fut, T>(make_fut: F) -> T
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = T>,
-    T: Send + 'static,
-{
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || handle.block_on(make_fut()))
-        .await
-        .expect("async bridge worker panicked")
-}
-
-/// Detached variant of [`run_non_send_bridge`] for SSE stream workers that must
-/// continue warming caches / single-flight even if the HTTP client disconnects.
-pub(crate) fn spawn_non_send_bridge<F, Fut>(make_fut: F)
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()>,
-{
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        handle.block_on(make_fut());
-    });
-}
-
 /// Mount all 44 `/api/*` endpoints onto a single stateful router.
 pub fn api_router() -> Router<AppState> {
     Router::new()
