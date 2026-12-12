@@ -28,8 +28,10 @@ The name *nami* (波) is Japanese for "wave" — markets move in waves, factor s
 - **[Completion study](docs/completion-study.md)** — what a scenario's unnamed factors should do, measured on 85 historical pairs with no language model
 - **[Shock calibration](docs/shock-calibration.md)** — the model's shock sizes against history, backdated and leave-one-out
 - **[Feature tour](docs/feature-tour.md)** — portfolio analytics, evidence surfaces, workflow, accessibility, and operations
-- **[Remote MCP server](docs/mcp-server.md)** — admin-only Streamable HTTP `/mcp` endpoint, built-in OAuth 2.1 + PKCE + DCR, and tool catalog
-- **[Predictive Stress Testing (Experimental)](docs/predictive-stress-testing.md)** — disabled-by-default admin 1-week FHS + Conditional Student-$t_5$ Monte Carlo VaR/ES engine, spend controls, and rollback runbook
+- **[Remote MCP server](docs/mcp-server.md)** — admin-only Streamable HTTP `/mcp` endpoint, built-in OAuth 2.1 + PKCE + DCR + granular scopes, and full 39-tool catalog (34 core/wealth + 5 Predictive Stress VaR/ES tools)
+- **[Feature parity matrix](docs/feature-parity-matrix.md)** — complete Web UI ↔ HTTP API ↔ MCP tool/resource/prompt parity reference
+- **[Security & operations runbook](docs/security-operations.md)** — least-privilege IAM, optional RFC 6238 TOTP MFA, AES-256-GCM field encryption, privacy mode, retention, backup, and rollback procedures
+- **[Predictive Stress Testing (Experimental)](docs/predictive-stress-testing.md)** — admin-only 1-week Filtered Historical Simulation + Conditional Student-$t_5$ Monte Carlo VaR/ES engine (`$0` baseline & replay, capped paid refresh, walk-forward validation)
 
 ---
 
@@ -73,7 +75,7 @@ Every saved result carries full reproducibility metadata (model id, prompt versi
   - **Coherent shock completion & Mahalanobis plausibility:** Ledoit–Wolf shrunk 3-year factor covariance computes Gaussian conditional completion (`s_u = Σ_ua Σ_aa⁻¹ a`) and exact joint χ² plausibility (`typical | stressed | extreme | tail`) both in the *Stress sandbox* and on every Results *Drivers* tab (*Direct shocked factors P&L* vs *With correlated completion*).
   - **Hedge & Rebalance Explorer (`Quick What-If`):** Scale scenario severity (`0.25×–2.5×`) and shift `0–50%` into `CASH`, defensive factor sleeves (`SHY`, `GLD`, `USMV`, `XLP`, `XLE` using the scenario's own proposed shocks), or `Trim top loser` without mutating canonical results or exports.
   - **Side-by-side Compare studio, 31-event replay screen, visual PNG tearsheets, & read-only share links:** Compare any two session runs, filter and seed scenarios from historical replays, download a theme-aware 1600×1040 PNG executive tearsheet (with embedded disclaimer) or Markdown brief, or publish immutable 30-day `?share=<token>` read-only links.
-- **Interface and exports.** Responsive "Kuroshio & Washi" dual-theme architectural studio with bespoke contour-wave artwork, strict `script-src 'self'` CSP, end-to-end model inference and SSE streaming with 5s heartbeats and automatic client reconnect, accessible controls, ZIP/PNG/Markdown/JSON exports, operational guardrails, and automated release checks (99.54 KiB gzip initial JS / 100 KiB budget).
+- **Interface and exports.** Responsive "Kuroshio & Washi" dual-theme architectural studio with bespoke contour-wave artwork, strict `script-src 'self'` CSP, end-to-end model inference and SSE streaming with 5s heartbeats and automatic client reconnect, accessible controls, ZIP/PNG/Markdown/JSON exports, operational guardrails, and automated release checks (89.77 KiB gzip initial JS / 100 KiB budget, 11.08 KiB / 45 KiB lazy chart, 21.87 KiB / 25 KiB CSS).
 
 See the **[complete feature tour](docs/feature-tour.md)** for the portfolio analytics,
 validation surfaces, analyst workflows, and production controls behind the demo.
@@ -95,9 +97,15 @@ Region split: Cloud Run + GCS + Firestore + Artifact Registry in `asia-northeast
 
 ## Visitor vs admin
 
-The deployed app is publicly viewable. Visitor mode is strictly limited to the 4 curated sample portfolios — allowing sample scenarios or custom stress text, `$0`-LLM / LLM multi-horizon paths, the 9-scenario Stress Pack, Ledoit–Wolf shock coherence, linear hedges, browser-local scenario history (**IndexedDB**), PNG tearsheets, and public `?share=<token>` read-only snapshots — while keeping all custom and saved portfolio features, backdating, MTM, cloud writes, and `/mcp` strictly restricted to admin mode.
+The deployed app is publicly viewable. Visitor mode is strictly limited to the 4 curated sample portfolios — allowing sample scenarios or custom stress text, `$0`-LLM / LLM multi-horizon paths, the 9-scenario Stress Pack, Ledoit–Wolf shock coherence, linear hedges, browser-local scenario history (**IndexedDB**), PNG tearsheets, public `?share=<token>` read-only snapshots, and anonymous zero-PII feature-interest feedback with open-source self-hosting links — while keeping all custom/saved portfolio management, MTM valuation, portfolio groups, optimization, VaR/ES predictive stress, backdating, cloud writes, and `/mcp` completely hidden and enforced behind `403 Forbidden` / `401 Unauthorized` server-side boundaries.
 
-Admin mode is unlocked by a passcode held in the secret store (`nami-passcode:latest`). Admin enables: persistent saved portfolios (both percentage weights incl. long/short and mark-to-market share quantities, with benchmark, default NAV, CSV/paste import, and dated snapshots), a dedicated top-level **Optimize** studio for zero-LLM factor-risk and stress-aware portfolio optimization (`Stress-hardened`, `Min volatility`, `Risk parity`, `Factor hedge`, `Views / Max Sharpe` with Black–Litterman views, `Track benchmark`, candidate hedge sleeves, live-synced 7-point Risk-vs-Turnover frontier, before/after factor exposure shifts, and actionable trade sheets), full LLM runs on saved & custom portfolios, benchmark overrides, slider/prompt shock adjustments, fixed-context theme sensitivity (experimental 2^N subset Shapley), backdated as-of dates (including pre-2019 vintage factor selection), saved-scenario library, operations metrics, publishing 30-day read-only share links, and remote AI client access via the embedded OAuth 2.1 Streamable HTTP **MCP server (`/mcp`)** (20 tools, 5 resources, 3 prompts).
+Admin mode is unlocked by a passcode held in the secret store (`nami-passcode:latest`) with optional RFC 6238 TOTP MFA (`ADMIN_TOTP_SECRET`) and optional AES-256-GCM field-level encryption at rest (`PORTFOLIO_ENCRYPTION_KEY`). Admin enables:
+- **Multi-asset household wealth management & 9-currency MTM (`USD/JPY/SGD/HKD/EUR/GBP/CAD/AUD/CHF`):** persistent portfolios mixing actual shares, Japanese 10,000-unit mutual funds, cryptocurrency quantities, cash balances, manually valued assets (e.g. DC pensions), liabilities, and percentage weights — surfaced consistently across **Book**, **Horizons**, **Optimize**, **Stress**, and **MCP**.
+- **Nested & dynamic Boolean tag portfolio groups:** zero-duplication hierarchical groups with cycle/double-count protection, first-class tags (`AND/OR/NOT` dynamic filters, overlapping thematic exposure without NAV inflation), persistent instrument risk proxies (keeping accounting MTM strictly separate from risk modeling), interactive SVG treemap, daily local+FX P&L waterfall, liquidity tiers, and dry-run-first multi-source reconciliation (`CSV/TSV`, Rakuten, FSMOne, Money Forward, crypto).
+- **Transaction-aware performance, enhanced risk & reverse stress:** TWR, MWR/XIRR, realized/unrealized P&L, Sharpe/Sortino/max drawdown, Euler MCTR/CCTR risk-vs-capital scatter, clustered correlation matrix, cross-account overlap detection, minimum-Mahalanobis reverse stress solver, multi-book stress comparison matrix, and non-destructive What-If simulation.
+- **Executable-share portfolio optimizer:** dedicated top-level **Optimize** studio across 6 goal-first presets (`Stress-hardened`, `Min volatility`, `Risk parity`, `Factor hedge`, `Views / Max Sharpe` with Black–Litterman views, `Track benchmark`), candidate hedge sleeves, household guardrails (NISA/Retirement wrapper preservation, tag caps, owner isolation, available-cash-only), share rounding (`integer`, `exchange_lot` 100-share JP/SG/HK lots, `fractional`), post-rounding volatility/stress recalculation, live-synced Risk-vs-Turnover frontier, exact **Current → Target → Buy/Sell share counts**, and persistent allocation drift tracking.
+- **Experimental Predictive Stress Testing (1-week FHS + Conditional Student-$t_5$ Monte Carlo VaR/ES):** separated `$0` Filtered Historical Simulation baseline, explicit capped paid Gemini macro scenario refresh (`$0.20`/refresh, `$5.00`/mo cap, zero holdings/PII in prompts, `$0` deterministic fallback), seeded `10k`/`100k` shared-path replay across multi-book & Before/After edits, worst-1% tail driver attribution, and walk-forward forecast validation (toggleable via `PREDICTIVE_STRESS_ENABLED`; library default `false`, enabled with spend caps in the consolidated production deploy).
+- **Full remote MCP server (`/mcp`):** built-in OAuth 2.1 + PKCE (`S256`) + DCR with granular scopes (`nami:admin` + 9 fine-grained scopes), exposing **39 tools** (`34` core/wealth + `5` Predictive Stress VaR/ES tools when enabled), **9 static + 2 template resources**, and **8 workflow prompts** with 100% shared Rust business logic and calculation parity.
 
 ## Architecture overview
 
@@ -160,11 +168,12 @@ The dev frontend proxies API calls to `localhost:8080`. To exercise the full pip
 ```bash
 cd backend && cargo fmt --all -- --check
 cd backend && cargo clippy --workspace --all-targets -- -D warnings
-cd backend && cargo test --workspace --locked   # 238 unit, parity, API & doc-sync tests
-cd frontend && npm test -- --run                # 387 vitest + RTL unit tests
+cd backend && cargo test --workspace --locked   # 296 unit, parity, wealth, predictive-stress, API & doc-sync tests
+cd frontend && npm test -- --run                # 400 vitest + RTL unit tests
+cd frontend && npm run test:budget              # bundle-budget script tests
 cd frontend && npm run build                    # TypeScript + Vite production build
-cd frontend && npm run bundle:check             # gzip release budgets (run after build)
-cd frontend && npm run e2e                      # 17 mocked responsive/a11y browser checks (Chromium/Firefox/WebKit)
+cd frontend && npm run bundle:check             # gzip release budgets (89.77 / 100 KiB initial JS, 21.87 / 25 KiB CSS)
+cd frontend && npm run e2e                      # responsive, visitor-isolation & a11y browser checks
 ```
 
 ## Deploying to Cloud Run

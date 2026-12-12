@@ -45,7 +45,7 @@
 
 ---
 
-## Tool Catalog (34 Tools — 100% Feature Parity with Web App)
+## Tool Catalog (39 Tools Full Deploy — 34 Core/Wealth + 5 Predictive Stress VaR/ES)
 
 Every analytical tool accepts the unified server-side selector (`portfolio_id`, `group_id`, `portfolio_ids`, `dynamic_group_id`, `tag_filter`, `position_ids`, `snapshot_id`, `portfolio_key`, `portfolio_holdings`, `reporting_currency`, `as_of_date`, `include_proxies`).
 
@@ -103,8 +103,8 @@ Every analytical tool accepts the unified server-side selector (`portfolio_id`, 
 - **Resources (9 static + 2 templates):** `nami://portfolios`, `nami://portfolios/{portfolio_id}`, `nami://groups`, `nami://groups/{group_id}`, `nami://tags`, `nami://instruments`, `nami://optimizations`, `nami://household/balance-sheet`, `nami://factors`, `nami://scenarios/samples`, `nami://methodology`
 - **Prompts (7 default; +1 when Predictive Stress is enabled):** `stress_test_portfolio`, `portfolio_risk_review`, `optimize_and_hedge_portfolio`, `household_daily_review`, `rebalance_and_tax_aware_optimize`, `reconcile_external_holdings`, `monthly_investment_report` (plus `predictive_stress_review` when `PREDICTIVE_STRESS_ENABLED=true`)
 
-### Experimental Predictive Stress Testing (Feature-Flagged: `PREDICTIVE_STRESS_ENABLED=true`, default `false`)
-Hidden from `tools/list` and blocked on direct calls whenever `PREDICTIVE_STRESS_ENABLED=false`. When enabled, adds 5 admin tools (+1 prompt) backed by `predictive_stress_service` with identical Web↔MCP calculations:
+### Experimental Predictive Stress Testing / VaR & ES (`PREDICTIVE_STRESS_ENABLED=true` in consolidated prod deploy; library default `false`)
+Hidden from `tools/list` and blocked on direct calls whenever `PREDICTIVE_STRESS_ENABLED=false`. Enabled in the consolidated production Cloud Run deploy (`cloudbuild.yaml`) with strict spend ceilings (`$0.20`/refresh, `$5.00`/month, `PREDICTIVE_STRESS_ALLOW_SEARCH=false`), adding 5 admin tools (+1 prompt = **39 tools**, **8 prompts** total) backed by `predictive_stress_service` with identical Web↔MCP calculations:
 
 | Tool | Scope | Paid AI? | Purpose |
 | --- | --- | --- | --- |

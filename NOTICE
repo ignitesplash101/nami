@@ -1,11 +1,15 @@
 nami
 Copyright (c) 2026 Ryan Seet
 
-This product (including its source code, documentation, and bespoke visual
-assets) is licensed under the MIT License (see LICENSE).
-Third-party historical market data and external news citations retrieved at
-runtime remain subject to their respective providers' terms of service.
+This product (including its Rust backend, React frontend, multi-asset portfolio
+valuation/optimization/VaR analytics, embedded OAuth 2.1 MCP server,
+documentation, and bespoke visual assets) is licensed under the MIT License
+(see LICENSE).
+
+Third-party historical market data, FX rates, official yield curves, and
+external news citations retrieved at runtime remain subject to their respective
+providers' terms of service.
 
 This product is an independent educational and research tool and is not
-investment advice, regulatory stress testing, or a substitute for
+investment advice, regulatory stress testing, a forecast, or a substitute for
 institutional risk management.
