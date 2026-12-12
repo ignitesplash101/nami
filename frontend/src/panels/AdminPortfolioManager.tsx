@@ -1,40 +1,228 @@
-/** Strictly admin-only Portfolio Groups, Tag Studio, Instrument Proxies & Data Reconciliation (Phases 3, 4, 6, 13).
+/** Strictly admin-only Portfolio Groups, Tag Studio, Auto-Tag Rules, Instrument Proxies & Data Reconciliation (Phases 3, 4, 6, 13).
  * Lazy-loaded strictly inside admin Library so visitors download 0 bytes. */
-import { Camera, CheckCircle2, Copy, FolderPlus, Layers, RefreshCw, Tag, Trash2, Upload } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { scaleLinear } from "d3-scale";
+import {
+  Camera,
+  CheckCircle2,
+  Copy,
+  FolderPlus,
+  History,
+  Layers,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Tag,
+  Trash2,
+  Upload
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError } from "../api";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
 import type {
+  AssetClass,
+  GroupSnapshotRecord,
   InstrumentRecord,
+  LiquidityTier,
   PortfolioGroupRecord,
   PortfolioValuationResponse,
   ReconciliationReport,
+  RiskAnalyticsResponse,
+  RiskProxyMode,
   SavedPortfolioRecord,
   TagAnalyticsResponse,
   TagDefinition,
   TagFilterExpr,
-  TagOverlapMode
+  TagOverlapMode,
+  TagRuleRecord
 } from "../types";
 import {
   analyzeTags,
   archivePortfolio,
+  bulkAssignTags,
+  compareGroups,
   createPortfolioGroup,
+  deleteInstrument,
   deletePortfolioGroup,
   deleteTag,
+  deleteTagRule,
   duplicatePortfolio,
+  evaluateRiskAnalytics,
+  listGroupSnapshots,
   listInstruments,
+  listTagRules,
   listTags,
   mergeTags,
   previewPortfolioGroup,
   reconcilePortfolio,
   restorePortfolio,
   saveGroupSnapshot,
-  upsertTag
+  updatePortfolioGroup,
+  upsertInstrument,
+  upsertTag,
+  upsertTagRule
 } from "../wealthApi";
-import { ADMIN_CURRENCIES, fmtMoney, fmtPct } from "../wealthFormat";
+import { ADMIN_CURRENCIES, fmtMoney, fmtPct, fmtSignedMoney } from "../wealthFormat";
 
 type ManagerTab = "groups" | "tags" | "instruments" | "reconcile";
+
+type RuleFieldKind =
+  | "has_tag"
+  | "asset_class_in"
+  | "currency_in"
+  | "account_in"
+  | "owner_in"
+  | "tax_wrapper_in"
+  | "liquidity_in"
+  | "ticker_in"
+  | "untagged";
+
+interface ClauseDraft {
+  id: string;
+  negate: boolean;
+  field: RuleFieldKind;
+  value: string;
+}
+
+const TAG_SWATCHES = [
+  "#3b82f6",
+  "#10b981",
+  "#f59e0b",
+  "#ef4444",
+  "#8b5cf6",
+  "#ec4899",
+  "#06b6d4",
+  "#64748b"
+];
+
+const ASSET_CLASSES: AssetClass[] = [
+  "us_equity",
+  "jp_equity",
+  "sg_equity",
+  "hk_equity",
+  "etf",
+  "jp_mutual_fund",
+  "intl_mutual_fund",
+  "money_market_fund",
+  "govt_bond",
+  "corp_bond",
+  "dc_pension",
+  "retirement_account",
+  "crypto_btc",
+  "crypto_eth",
+  "crypto_lst",
+  "crypto_other",
+  "cash",
+  "bank_deposit",
+  "manual_asset",
+  "liability"
+];
+
+const PROXY_MODES: RiskProxyMode[] = [
+  "direct_market",
+  "etf_proxy",
+  "composite_proxy",
+  "currency_hedged_proxy",
+  "custom_factors",
+  "lookthrough",
+  "unmodeled"
+];
+
+function clauseToExpr(c: ClauseDraft): TagFilterExpr {
+  const vals = c.value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  let inner: TagFilterExpr;
+  switch (c.field) {
+    case "has_tag":
+      inner = { op: "has_tag", tag: vals[0] || "AI" };
+      break;
+    case "asset_class_in":
+      inner = { op: "asset_class_in", values: vals as AssetClass[] };
+      break;
+    case "currency_in":
+      inner = { op: "currency_in", values: vals.map((v) => v.toUpperCase()) };
+      break;
+    case "account_in":
+      inner = { op: "account_in", values: vals };
+      break;
+    case "owner_in":
+      inner = { op: "owner_in", values: vals };
+      break;
+    case "tax_wrapper_in":
+      inner = { op: "tax_wrapper_in", values: vals };
+      break;
+    case "liquidity_in":
+      inner = { op: "liquidity_in", values: vals as LiquidityTier[] };
+      break;
+    case "ticker_in":
+      inner = { op: "ticker_in", values: vals.map((v) => v.toUpperCase()) };
+      break;
+    case "untagged":
+      inner = { op: "untagged" };
+      break;
+  }
+  return c.negate ? { op: "not", clause: inner } : inner;
+}
+
+function clausesFromExpr(expr: TagFilterExpr | null | undefined): {
+  comb: "and" | "or";
+  clauses: ClauseDraft[];
+} {
+  if (!expr) {
+    return { comb: "and", clauses: [{ id: "c1", negate: false, field: "has_tag", value: "AI" }] };
+  }
+  const unwrap = (node: TagFilterExpr, idx: number): ClauseDraft => {
+    if (node.op === "not") {
+      const inner = unwrap(node.clause, idx);
+      return { ...inner, negate: !inner.negate };
+    }
+    if (node.op === "has_tag") return { id: `c_${idx}`, negate: false, field: "has_tag", value: node.tag };
+    if (node.op === "untagged") return { id: `c_${idx}`, negate: false, field: "untagged", value: "" };
+    if (node.op === "asset_class_in")
+      return { id: `c_${idx}`, negate: false, field: "asset_class_in", value: node.values.join(", ") };
+    if (node.op === "currency_in")
+      return { id: `c_${idx}`, negate: false, field: "currency_in", value: node.values.join(", ") };
+    if (node.op === "account_in")
+      return { id: `c_${idx}`, negate: false, field: "account_in", value: node.values.join(", ") };
+    if (node.op === "owner_in")
+      return { id: `c_${idx}`, negate: false, field: "owner_in", value: node.values.join(", ") };
+    if (node.op === "tax_wrapper_in")
+      return { id: `c_${idx}`, negate: false, field: "tax_wrapper_in", value: node.values.join(", ") };
+    if (node.op === "liquidity_in")
+      return { id: `c_${idx}`, negate: false, field: "liquidity_in", value: node.values.join(", ") };
+    if (node.op === "ticker_in")
+      return { id: `c_${idx}`, negate: false, field: "ticker_in", value: node.values.join(", ") };
+    return { id: `c_${idx}`, negate: false, field: "has_tag", value: "AI" };
+  };
+  if (expr.op === "and" || expr.op === "or") {
+    return {
+      comb: expr.op,
+      clauses: expr.clauses.length > 0 ? expr.clauses.map((c, i) => unwrap(c, i)) : [{ id: "c0", negate: false, field: "has_tag", value: "AI" }]
+    };
+  }
+  return { comb: "and", clauses: [unwrap(expr, 0)] };
+}
+
+function summarizeRule(expr: TagFilterExpr | null | undefined): string {
+  if (!expr) return "—";
+  switch (expr.op) {
+    case "and":
+      return expr.clauses.map(summarizeRule).join(" AND ");
+    case "or":
+      return `(${expr.clauses.map(summarizeRule).join(" OR ")})`;
+    case "not":
+      return `NOT (${summarizeRule(expr.clause)})`;
+    case "has_tag":
+      return `#${expr.tag}`;
+    case "untagged":
+      return "untagged";
+    default:
+      return `${expr.op.replace("_in", "")} ∈ [${expr.values.join(",")}]`;
+  }
+}
 
 export function AdminPortfolioManager({
   savedPortfolios,
@@ -54,11 +242,13 @@ export function AdminPortfolioManager({
   onForbidden?: () => void;
 }) {
   const { lang } = useLanguage();
+  const isJa = lang === "ja";
   const [tab, setTab] = useState<ManagerTab>("groups");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Group builder state
+  // Group builder + editor state
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [gName, setGName] = useState("");
   const [gDesc, setGDesc] = useState("");
   const [gKind, setGKind] = useState<"static" | "dynamic">("static");
@@ -67,34 +257,79 @@ export function AdminPortfolioManager({
   const [gExcluded, setGExcluded] = useState<string[]>([]);
   const [gCcy, setGCcy] = useState(reportingCurrency || "JPY");
   const [gBenchmark, setGBenchmark] = useState("ACWI");
-  const [gDynPreset, setGDynPreset] = useState("tag");
-  const [gDynTag, setGDynTag] = useState("AI");
-  const [gDynExcludeTag, setGDynExcludeTag] = useState("");
+  const [gDynCombinator, setGDynCombinator] = useState<"and" | "or">("and");
+  const [gDynClauses, setGDynClauses] = useState<ClauseDraft[]>([
+    { id: "c1", negate: false, field: "has_tag", value: "AI" }
+  ]);
   const [previewVal, setPreviewVal] = useState<PortfolioValuationResponse | null>(null);
 
-  // Tags state
+  // Group snapshot history & group comparison
+  const [snapGroupId, setSnapGroupId] = useState<string | null>(null);
+  const [groupSnaps, setGroupSnaps] = useState<GroupSnapshotRecord[]>([]);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [compareRows, setCompareRows] = useState<PortfolioValuationResponse[]>([]);
+  const [compareBusy, setCompareBusy] = useState(false);
+
+  // Tags & Auto-Classification Rules state
   const [tags, setTags] = useState<TagDefinition[]>([]);
+  const [tagRules, setTagRules] = useState<TagRuleRecord[]>([]);
+  const [editingTagId, setEditingTagId] = useState<string>("");
   const [newTagName, setNewTagName] = useState("");
   const [newTagCategory, setNewTagCategory] = useState("theme");
+  const [newTagColor, setNewTagColor] = useState(TAG_SWATCHES[0]);
+  const [newTagDesc, setNewTagDesc] = useState("");
   const [mergeFrom, setMergeFrom] = useState("");
   const [mergeTo, setMergeTo] = useState("");
   const [overlapMode, setOverlapMode] = useState<TagOverlapMode>("overlapping_thematic");
+  const [tagVarHorizon, setTagVarHorizon] = useState<1 | 4>(1);
   const [tagReport, setTagReport] = useState<TagAnalyticsResponse | null>(null);
+  const [tagRisk, setTagRisk] = useState<RiskAnalyticsResponse | null>(null);
+  const [tagBusy, setTagBusy] = useState(false);
 
-  // Instruments state
+  // Auto-tag rule draft
+  const [ruleName, setRuleName] = useState("");
+  const [ruleField, setRuleField] = useState<RuleFieldKind>("ticker_in");
+  const [ruleValue, setRuleValue] = useState("NVDA, TSM, AVGO");
+  const [ruleAssignTags, setRuleAssignTags] = useState("AI, Semiconductors");
+
+  // Cross-portfolio bulk tagging draft
+  const [bulkPortId, setBulkPortId] = useState(savedPortfolios[0]?.id ?? "");
+  const [bulkAddStr, setBulkAddStr] = useState("");
+  const [bulkRemStr, setBulkRemStr] = useState("");
+
+  // Instruments & Risk Proxies state
   const [instruments, setInstruments] = useState<InstrumentRecord[]>([]);
+  const [instSearch, setInstSearch] = useState("");
+  const [showInstForm, setShowInstForm] = useState(false);
+  const [iId, setIId] = useState("");
+  const [iName, setIName] = useState("");
+  const [iTicker, setITicker] = useState("");
+  const [iClass, setIClass] = useState<AssetClass>("jp_mutual_fund");
+  const [iCcy, setICcy] = useState("JPY");
+  const [iMult, setIMult] = useState("0.0001");
+  const [iBench, setIBench] = useState("");
+  const [iProxyMode, setIProxyMode] = useState<RiskProxyMode>("etf_proxy");
+  const [iProxyWeights, setIProxyWeights] = useState("VT:1.0");
+  const [iHedged, setIHedged] = useState(false);
+  const [iNotes, setINotes] = useState("");
 
   // Reconciliation state
   const [recPortfolioId, setRecPortfolioId] = useState(savedPortfolios[0]?.id ?? "");
   const [recFormat, setRecFormat] = useState("csv");
   const [recSource, setRecSource] = useState("Brokerage Export");
+  const [recMarkMissing, setRecMarkMissing] = useState(false);
   const [recRaw, setRecRaw] = useState("");
   const [recReport, setRecReport] = useState<ReconciliationReport | null>(null);
 
   const loadAux = useCallback(async () => {
     try {
-      const [tList, instList] = await Promise.all([listTags(), listInstruments()]);
+      const [tList, rList, instList] = await Promise.all([
+        listTags(),
+        listTagRules().catch(() => [] as TagRuleRecord[]),
+        listInstruments()
+      ]);
       setTags(tList);
+      setTagRules(rList);
       setInstruments(instList);
     } catch (exc) {
       if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
@@ -109,35 +344,79 @@ export function AdminPortfolioManager({
     if (!recPortfolioId && savedPortfolios[0]?.id) {
       setRecPortfolioId(savedPortfolios[0].id);
     }
-  }, [savedPortfolios, recPortfolioId]);
+    if (!bulkPortId && savedPortfolios[0]?.id) {
+      setBulkPortId(savedPortfolios[0].id);
+    }
+  }, [savedPortfolios, recPortfolioId, bulkPortId]);
+
+  const tagColorMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const tg of tags) m.set(tg.name.toLowerCase(), tg.color);
+    return m;
+  }, [tags]);
 
   function buildDynamicRule(): TagFilterExpr {
-    if (gDynPreset === "liquid_ex_retirement") {
-      return {
-        op: "and",
-        clauses: [
-          { op: "liquidity_in", values: ["immediate", "short_term", "liquid"] },
-          { op: "not", clause: { op: "liquidity_in", values: ["retirement"] } }
-        ]
-      };
+    const valid = gDynClauses.map(clauseToExpr);
+    if (valid.length === 0) return { op: "has_tag", tag: "AI" };
+    if (valid.length === 1) return valid[0];
+    return { op: gDynCombinator, clauses: valid };
+  }
+
+  function applyRulePreset(preset: string) {
+    if (preset === "nisa") {
+      setGDynCombinator("and");
+      setGDynClauses([{ id: "p1", negate: false, field: "tax_wrapper_in", value: "NISA" }]);
+    } else if (preset === "liquid_ex_retirement") {
+      setGDynCombinator("and");
+      setGDynClauses([
+        { id: "p1", negate: false, field: "liquidity_in", value: "immediate, short_term, liquid" },
+        { id: "p2", negate: true, field: "liquidity_in", value: "retirement" }
+      ]);
+    } else if (preset === "crypto") {
+      setGDynCombinator("and");
+      setGDynClauses([
+        { id: "p1", negate: false, field: "asset_class_in", value: "crypto_btc, crypto_eth, crypto_lst, crypto_other" }
+      ]);
+    } else if (preset === "core_ex_spec") {
+      setGDynCombinator("and");
+      setGDynClauses([
+        { id: "p1", negate: false, field: "has_tag", value: "Core" },
+        { id: "p2", negate: true, field: "has_tag", value: "Speculative" }
+      ]);
     }
-    if (gDynPreset === "crypto") {
-      return {
-        op: "asset_class_in",
-        values: ["crypto_btc", "crypto_eth", "crypto_lst", "crypto_other"]
-      };
+  }
+
+  function startEditGroup(g: PortfolioGroupRecord) {
+    setEditingGroupId(g.id);
+    setGName(g.name);
+    setGDesc(g.description);
+    setGKind(g.kind);
+    setGMembers(g.member_portfolio_ids);
+    setGSubGroups(g.member_group_ids);
+    setGExcluded(g.excluded_portfolio_ids);
+    setGCcy(g.reporting_currency || reportingCurrency || "JPY");
+    setGBenchmark(g.benchmark ?? "");
+    if (g.kind === "dynamic") {
+      const parsed = clausesFromExpr(g.dynamic_rule);
+      setGDynCombinator(parsed.comb);
+      setGDynClauses(parsed.clauses);
     }
-    if (gDynPreset === "nisa") {
-      return { op: "tax_wrapper_in", values: ["NISA"] };
-    }
-    const base: TagFilterExpr = { op: "has_tag", tag: gDynTag.trim() || "AI" };
-    if (gDynExcludeTag.trim()) {
-      return {
-        op: "and",
-        clauses: [base, { op: "not", clause: { op: "has_tag", tag: gDynExcludeTag.trim() } }]
-      };
-    }
-    return base;
+    setPreviewVal(null);
+  }
+
+  function resetGroupForm() {
+    setEditingGroupId(null);
+    setGName("");
+    setGDesc("");
+    setGKind("static");
+    setGMembers([]);
+    setGSubGroups([]);
+    setGExcluded([]);
+    setGCcy(reportingCurrency || "JPY");
+    setGBenchmark("ACWI");
+    setGDynCombinator("and");
+    setGDynClauses([{ id: "c1", negate: false, field: "has_tag", value: "AI" }]);
+    setPreviewVal(null);
   }
 
   async function handlePreviewGroup() {
@@ -160,46 +439,261 @@ export function AdminPortfolioManager({
     }
   }
 
-  async function handleCreateGroup(e: React.FormEvent) {
+  async function handleSaveGroup(e: React.FormEvent) {
     e.preventDefault();
     if (!gName.trim()) return;
     setError(null);
     setNotice(null);
+    const payload = {
+      name: gName.trim(),
+      description: gDesc.trim(),
+      kind: gKind,
+      member_portfolio_ids: gKind === "static" ? gMembers : [],
+      member_group_ids: gKind === "static" ? gSubGroups : [],
+      excluded_portfolio_ids: gKind === "static" ? gExcluded : [],
+      dynamic_rule: gKind === "dynamic" ? buildDynamicRule() : null,
+      benchmark: gBenchmark.trim() || null,
+      reporting_currency: gCcy
+    };
     try {
-      const created = await createPortfolioGroup({
-        name: gName.trim(),
-        description: gDesc.trim(),
-        kind: gKind,
-        member_portfolio_ids: gMembers,
-        member_group_ids: gSubGroups,
-        excluded_portfolio_ids: gExcluded,
-        dynamic_rule: gKind === "dynamic" ? buildDynamicRule() : null,
-        benchmark: gBenchmark.trim() || null,
-        reporting_currency: gCcy
-      });
-      setGName("");
-      setGDesc("");
-      setPreviewVal(null);
-      setNotice(lang === "ja" ? `グループ「${created.name}」を作成しました。` : `Created group "${created.name}".`);
+      if (editingGroupId) {
+        const updated = await updatePortfolioGroup(editingGroupId, payload);
+        setNotice(isJa ? `グループ「${updated.name}」を更新しました。` : `Updated group "${updated.name}".`);
+      } else {
+        const created = await createPortfolioGroup(payload);
+        setNotice(isJa ? `グループ「${created.name}」を作成しました。` : `Created group "${created.name}".`);
+      }
+      resetGroupForm();
       onGroupsChanged();
     } catch (exc) {
-      setError(exc instanceof Error ? exc.message : "Could not create group.");
+      setError(exc instanceof Error ? exc.message : "Could not save group.");
+    }
+  }
+
+  async function handleOpenSnapshots(gid: string) {
+    if (snapGroupId === gid) {
+      setSnapGroupId(null);
+      return;
+    }
+    setError(null);
+    try {
+      const list = await listGroupSnapshots(gid);
+      setGroupSnaps(list);
+      setSnapGroupId(gid);
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "Could not load snapshots.");
+    }
+  }
+
+  async function handleCompareGroups() {
+    const ids = compareIds.length >= 2 ? compareIds : groups.slice(0, 5).map((g) => g.id);
+    if (ids.length === 0) return;
+    setCompareBusy(true);
+    setError(null);
+    try {
+      const res = await compareGroups(
+        ids.map((id) => ({ group_id: id, reporting_currency: reportingCurrency || "JPY" }))
+      );
+      setCompareRows(res);
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "Group comparison failed.");
+    } finally {
+      setCompareBusy(false);
     }
   }
 
   async function handleAnalyzeTags() {
     setError(null);
+    setTagBusy(true);
     try {
       const allIds = savedPortfolios.filter((p) => !p.archived).map((p) => p.id);
-      const rep = await analyzeTags(
-        { portfolio_ids: allIds, reporting_currency: reportingCurrency || "JPY" },
-        overlapMode
-      );
+      const sel = { portfolio_ids: allIds, reporting_currency: reportingCurrency || "JPY" };
+      const [rep, rk] = await Promise.all([
+        analyzeTags(sel, overlapMode),
+        evaluateRiskAnalytics(sel, tagVarHorizon).catch(() => null)
+      ]);
       setTagReport(rep);
+      setTagRisk(rk);
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : "Tag analysis failed.");
+    } finally {
+      setTagBusy(false);
     }
   }
+
+  // Enrich tagReport rows with structural Euler Risk Share & Component VaR95 / ES99
+  const enrichedTagRows = useMemo(() => {
+    if (!tagReport) return [];
+    const riskByTag = new Map<string, { riskShare: number; compVar95: number | null; compEs99: number | null }>();
+    if (tagRisk) {
+      const var95Amt =
+        tagRisk.var_es.var_95_reporting ??
+        (tagReport.consolidated_nav > 0 ? Math.abs(tagRisk.var_es.var_95_pct) * tagReport.consolidated_nav : null);
+      const es99Amt =
+        tagRisk.var_es.es_99_reporting ??
+        (tagReport.consolidated_nav > 0 ? Math.abs(tagRisk.var_es.es_99_pct) * tagReport.consolidated_nav : null);
+      for (const pt of tagRisk.risk_vs_capital) {
+        const tgList = pt.tags.length > 0 ? pt.tags : ["Untagged"];
+        const shareMult = overlapMode === "fractional" ? 1 / tgList.length : 1;
+        const targetTags = overlapMode === "mutually_exclusive" ? [tgList[0]] : tgList;
+        for (const tg of targetTags) {
+          const k = tg.toLowerCase();
+          const cur = riskByTag.get(k) ?? { riskShare: 0, compVar95: 0, compEs99: 0 };
+          const rs = pt.risk_contribution_share * shareMult;
+          cur.riskShare += rs;
+          if (var95Amt != null) cur.compVar95 = (cur.compVar95 ?? 0) + rs * Math.abs(var95Amt);
+          if (es99Amt != null) cur.compEs99 = (cur.compEs99 ?? 0) + rs * Math.abs(es99Amt);
+          riskByTag.set(k, cur);
+        }
+      }
+    }
+    return tagReport.rows.map((r) => {
+      const rk = riskByTag.get(r.tag.toLowerCase());
+      const ratio = rk && Math.abs(r.weight_of_nav) > 1e-4 ? rk.riskShare / Math.abs(r.weight_of_nav) : null;
+      return {
+        ...r,
+        riskShare: rk?.riskShare ?? null,
+        riskRatio: ratio,
+        compVar95: rk?.compVar95 ?? null,
+        compEs99: rk?.compEs99 ?? null
+      };
+    });
+  }, [tagReport, tagRisk, overlapMode]);
+
+  async function handleSaveTagRule(e: React.FormEvent) {
+    e.preventDefault();
+    const assign = ruleAssignTags
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!ruleName.trim() || assign.length === 0) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const expr = clauseToExpr({ id: "r", negate: false, field: ruleField, value: ruleValue });
+      await upsertTagRule({
+        id: "",
+        name: ruleName.trim(),
+        filter: expr,
+        assign_tags: assign,
+        enabled: true
+      });
+      setRuleName("");
+      setNotice(isJa ? "自動分類ルールを保存しました。" : "Saved auto-classification tag rule.");
+      await loadAux();
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "Could not save tag rule.");
+    }
+  }
+
+  async function handlePortfolioBulkTag(e: React.FormEvent) {
+    e.preventDefault();
+    if (!bulkPortId) return;
+    const addTags = bulkAddStr
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const remTags = bulkRemStr
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (addTags.length === 0 && remTags.length === 0) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await bulkAssignTags({
+        portfolio_id: bulkPortId,
+        add_tags: addTags.length > 0 ? addTags : undefined,
+        remove_tags: remTags.length > 0 ? remTags : undefined
+      });
+      setBulkAddStr("");
+      setBulkRemStr("");
+      setNotice(isJa ? "選択ポートフォリオの全ポジションへタグを一括反映しました。" : "Applied bulk tag update to all positions in selected portfolio.");
+      onPortfoliosChanged();
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "Bulk tag assignment failed.");
+    }
+  }
+
+  function startEditInstrument(inst: InstrumentRecord) {
+    setShowInstForm(true);
+    setIId(inst.instrument_id);
+    setIName(inst.name);
+    setITicker(inst.ticker);
+    setIClass(inst.asset_class);
+    setICcy(inst.currency);
+    setIMult(String(inst.unit_multiplier));
+    setIBench(inst.benchmark ?? "");
+    setIProxyMode(inst.risk_proxy.mode);
+    setIProxyWeights(
+      Object.entries(inst.risk_proxy.proxy_weights)
+        .map(([k, w]) => `${k}:${w}`)
+        .join(", ")
+    );
+    setIHedged(Boolean(inst.risk_proxy.currency_hedged));
+    setINotes(inst.notes ?? "");
+  }
+
+  async function handleSaveInstrument(e: React.FormEvent) {
+    e.preventDefault();
+    if (!iTicker.trim() || !iName.trim()) return;
+    setError(null);
+    setNotice(null);
+    const weights: Record<string, number> = {};
+    for (const part of iProxyWeights.split(",")) {
+      const [k, rawW] = part.split(":").map((s) => s.trim());
+      if (k) {
+        const w = rawW ? Number(rawW) : 1.0;
+        if (Number.isFinite(w) && w !== 0) weights[k.toUpperCase()] = w;
+      }
+    }
+    const multNum = Number(iMult) || 1;
+    try {
+      await upsertInstrument({
+        instrument_id: iId || `custom_${iTicker.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_")}`,
+        name: iName.trim(),
+        ticker: iTicker.trim().toUpperCase(),
+        asset_class: iClass,
+        currency: iCcy,
+        unit_multiplier: multNum,
+        quotation_convention: multNum === 0.0001 ? "per_10000_units" : "per_unit",
+        benchmark: iBench.trim() || null,
+        hedged_currency: iHedged ? iCcy : null,
+        risk_proxy: {
+          mode: iProxyMode,
+          proxy_weights: weights,
+          currency_hedged: iHedged,
+          hedge_currency: iHedged ? iCcy : null,
+          benchmark: iBench.trim() || null,
+          confidence: "user_defined",
+          provenance: "admin_ui"
+        },
+        custom: true,
+        notes: iNotes.trim()
+      });
+      setNotice(isJa ? `銘柄・プロキシ「${iName.trim()}」を保存しました。` : `Saved instrument & proxy "${iName.trim()}".`);
+      setShowInstForm(false);
+      setIId("");
+      setIName("");
+      setITicker("");
+      await loadAux();
+      onPortfoliosChanged();
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "Could not save instrument.");
+    }
+  }
+
+  const filteredInstruments = useMemo(() => {
+    const q = instSearch.trim().toLowerCase();
+    if (!q) return instruments;
+    return instruments.filter(
+      (i) =>
+        i.name.toLowerCase().includes(q) ||
+        i.ticker.toLowerCase().includes(q) ||
+        i.asset_class.toLowerCase().includes(q) ||
+        (i.benchmark ?? "").toLowerCase().includes(q)
+    );
+  }, [instruments, instSearch]);
 
   async function handleReconcile(apply: boolean) {
     if (!recPortfolioId || !recRaw.trim()) return;
@@ -210,14 +704,15 @@ export function AdminPortfolioManager({
         portfolio_id: recPortfolioId,
         provider: recFormat,
         raw_text: recRaw,
-        dry_run: !apply
+        dry_run: !apply,
+        mark_missing_removed: recMarkMissing
       });
       setRecReport(rep);
       if (apply) {
         setNotice(
-          lang === "ja"
-            ? `照合結果を適用しました（追加 ${rep.added_count} · 変更 ${rep.changed_count}）。`
-            : `Applied reconciliation (${rep.added_count} added, ${rep.changed_count} updated).`
+          isJa
+            ? `照合結果を適用しました（追加 ${rep.added_count} · 変更 ${rep.changed_count} · 削除 ${rep.removed_count}）。`
+            : `Applied reconciliation (${rep.added_count} added, ${rep.changed_count} updated, ${rep.removed_count} removed).`
         );
         onPortfoliosChanged();
       }
@@ -226,15 +721,27 @@ export function AdminPortfolioManager({
     }
   }
 
+  function handleUploadReconcileFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setRecSource(file.name);
+    if (file.name.toLowerCase().endsWith(".tsv")) setRecFormat("tsv");
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") setRecRaw(reader.result);
+    };
+    reader.readAsText(file);
+  }
+
   return (
     <div className="wm-portfolio-manager">
       <div className="wm-tabs" role="tablist">
         {(
           [
-            ["groups", lang === "ja" ? "ポートフォリオ・グループ" : "Portfolio Groups"],
-            ["tags", lang === "ja" ? "タグ & テーマ分析" : "Tags & Themes"],
-            ["instruments", lang === "ja" ? "銘柄辞書・リスクプロキシ" : "Instruments & Proxies"],
-            ["reconcile", lang === "ja" ? "データ取込・照合" : "Sync & Reconcile"]
+            ["groups", isJa ? "ポートフォリオ・グループ" : "Portfolio Groups"],
+            ["tags", isJa ? "タグ & 自動ルール・VaR分析" : "Tags, Rules & Tag VaR"],
+            ["instruments", isJa ? "銘柄辞書・リスクプロキシ" : "Instruments & Proxies"],
+            ["reconcile", isJa ? "データ取込・照合" : "Sync & Reconcile"]
           ] as Array<[ManagerTab, string]>
         ).map(([k, label]) => (
           <button
@@ -255,93 +762,255 @@ export function AdminPortfolioManager({
 
       {tab === "groups" ? (
         <>
-          {/* Existing Groups List */}
+          {/* Existing Groups List with Edit, Snapshots, Compare, Open, Delete */}
           {groups.length > 0 ? (
-            <TableScroll>
-              <table className="data-table" style={{ marginBottom: 14 }}>
-                <thead>
-                  <tr>
-                    <th>{lang === "ja" ? "グループ名" : "Group"}</th>
-                    <th>{lang === "ja" ? "種別" : "Kind"}</th>
-                    <th>{lang === "ja" ? "構成" : "Members"}</th>
-                    <th>{lang === "ja" ? "通貨" : "CCY"}</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {groups.map((g) => (
-                    <tr key={g.id}>
-                      <td>
-                        <strong>{g.name}</strong>
-                        {g.description ? <div className="muted" style={{ fontSize: "0.73rem" }}>{g.description}</div> : null}
-                      </td>
-                      <td>
-                        <span className="meta-pill">{g.kind}</span>
-                      </td>
-                      <td>
-                        {g.kind === "static"
-                          ? `${g.member_portfolio_ids.length} portfolios${g.member_group_ids.length ? ` + ${g.member_group_ids.length} groups` : ""}`
-                          : lang === "ja"
-                            ? "動的タグルール"
-                            : "Dynamic rule"}
-                      </td>
-                      <td>{g.reporting_currency}</td>
-                      <td className="num">
-                        <div className="wm-inline-row" style={{ justifyContent: "flex-end" }}>
-                          <button type="button" className="ghost-button" onClick={() => onSelectGroup(g.id)}>
-                            <Layers size={13} /> {lang === "ja" ? "選択" : "Open"}
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost-button"
-                            title="Save group snapshot"
-                            onClick={async () => {
-                              await saveGroupSnapshot(g.id, "Manual snapshot");
-                              setNotice(`Saved snapshot for ${g.name}`);
-                            }}
-                          >
-                            <Camera size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost-button"
-                            aria-label={`Delete ${g.name}`}
-                            onClick={async () => {
-                              await deletePortfolioGroup(g.id);
-                              onGroupsChanged();
-                            }}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </td>
+            <div style={{ marginBottom: 14 }}>
+              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                <strong style={{ fontSize: "0.85rem" }}>
+                  {isJa ? "保存済みグループ一覧" : "Saved Portfolio Groups"} ({groups.length})
+                </strong>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  disabled={compareBusy || groups.length < 1}
+                  onClick={() => void handleCompareGroups()}
+                >
+                  <Layers size={13} />{" "}
+                  {compareBusy
+                    ? "…"
+                    : compareIds.length >= 2
+                      ? isJa
+                        ? `選択${compareIds.length}グループ比較`
+                        : `Compare ${compareIds.length} selected`
+                      : isJa
+                        ? "全グループ比較"
+                        : "Compare groups"}
+                </button>
+              </div>
+              <TableScroll>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 26 }} />
+                      <th>{isJa ? "グループ名" : "Group"}</th>
+                      <th>{isJa ? "種別" : "Kind"}</th>
+                      <th>{isJa ? "構成 / ルール" : "Members / Rule"}</th>
+                      <th>{isJa ? "通貨" : "CCY"}</th>
+                      <th />
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </TableScroll>
+                  </thead>
+                  <tbody>
+                    {groups.map((g) => (
+                      <tr key={g.id}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${g.name} for comparison`}
+                            checked={compareIds.includes(g.id)}
+                            onChange={(e) =>
+                              setCompareIds((prev) =>
+                                e.target.checked ? [...prev, g.id] : prev.filter((x) => x !== g.id)
+                              )
+                            }
+                          />
+                        </td>
+                        <td>
+                          <strong>{g.name}</strong>
+                          {g.description ? <div className="muted" style={{ fontSize: "0.73rem" }}>{g.description}</div> : null}
+                        </td>
+                        <td>
+                          <span className="meta-pill">{g.kind}</span>
+                        </td>
+                        <td style={{ fontSize: "0.78rem" }}>
+                          {g.kind === "static"
+                            ? `${g.member_portfolio_ids.length} portfolios${g.member_group_ids.length ? ` + ${g.member_group_ids.length} groups` : ""}`
+                            : summarizeRule(g.dynamic_rule)}
+                        </td>
+                        <td>{g.reporting_currency}</td>
+                        <td className="num">
+                          <div className="wm-inline-row" style={{ justifyContent: "flex-end" }}>
+                            <button type="button" className="ghost-button" onClick={() => onSelectGroup(g.id)}>
+                              <Layers size={13} /> {isJa ? "開く" : "Open"}
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost-button"
+                              title={isJa ? "グループ編集" : "Edit group"}
+                              onClick={() => startEditGroup(g)}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost-button"
+                              title={isJa ? "スナップショット保存" : "Save group snapshot"}
+                              onClick={async () => {
+                                await saveGroupSnapshot(g.id, "Manual snapshot");
+                                setNotice(`Saved snapshot for ${g.name}`);
+                                if (snapGroupId === g.id) {
+                                  const list = await listGroupSnapshots(g.id);
+                                  setGroupSnaps(list);
+                                }
+                              }}
+                            >
+                              <Camera size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost-button"
+                              title={isJa ? "スナップショット履歴" : "Snapshot history"}
+                              onClick={() => void handleOpenSnapshots(g.id)}
+                            >
+                              <History size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost-button"
+                              aria-label={`Delete ${g.name}`}
+                              onClick={async () => {
+                                await deletePortfolioGroup(g.id);
+                                onGroupsChanged();
+                              }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </TableScroll>
+            </div>
           ) : null}
 
-          {/* Create Group Form */}
-          <form className="wm-drawer-box" onSubmit={(e) => void handleCreateGroup(e)}>
-            <strong style={{ display: "block", marginBottom: 8 }}>
-              <FolderPlus size={14} style={{ verticalAlign: "middle", marginRight: 5 }} />
-              {lang === "ja" ? "新規ポートフォリオ・グループ作成（重複排除・動的集計）" : "Create Portfolio Group (Dynamic Reference, Zero Duplication)"}
-            </strong>
+          {/* Group Snapshot History Drawer */}
+          {snapGroupId ? (
+            <div className="wm-drawer-box" style={{ marginBottom: 14 }}>
+              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                <strong>
+                  {isJa ? "グループ・スナップショット履歴" : "Group Snapshot History"} —{" "}
+                  {groups.find((g) => g.id === snapGroupId)?.name}
+                </strong>
+                <button type="button" className="ghost-button" onClick={() => setSnapGroupId(null)}>
+                  ×
+                </button>
+              </div>
+              {groupSnaps.length === 0 ? (
+                <p className="muted" style={{ margin: 0, fontSize: "0.78rem" }}>
+                  {isJa ? "保存済みスナップショットはまだありません。" : "No saved snapshots for this group yet."}
+                </p>
+              ) : (
+                <TableScroll>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Date</th>
+                        <th className="num">NAV</th>
+                        <th className="num">Cash</th>
+                        <th className="num">Positions</th>
+                        <th>Notes</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {groupSnaps.map((s) => (
+                        <tr key={s.id}>
+                          <td><code>{s.as_of_date}</code></td>
+                          <td className="num"><strong>{fmtMoney(s.nav, s.reporting_currency)}</strong></td>
+                          <td className="num">{fmtMoney(s.cash_balance, s.reporting_currency, true)}</td>
+                          <td className="num">{s.position_count}</td>
+                          <td>{s.notes || "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </TableScroll>
+              )}
+            </div>
+          ) : null}
+
+          {/* Side-by-Side Group Comparison */}
+          {compareRows.length > 0 ? (
+            <div className="result-card" style={{ marginBottom: 14 }}>
+              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                <h4 style={{ margin: 0 }}>{isJa ? "グループ横断比較" : "Side-by-Side Group Comparison"}</h4>
+                <button type="button" className="ghost-button" onClick={() => setCompareRows([])}>
+                  ×
+                </button>
+              </div>
+              {(() => {
+                const maxNav = Math.max(1, ...compareRows.map((r) => Math.abs(r.nav)));
+                return (
+                  <TableScroll>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Group</th>
+                          <th className="num">NAV</th>
+                          <th style={{ width: 120 }}>Scale</th>
+                          <th className="num">Cash</th>
+                          <th className="num">Daily P&L</th>
+                          <th className="num">Positions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {compareRows.map((r) => (
+                          <tr key={r.scope_label}>
+                            <td><strong>{r.scope_label}</strong></td>
+                            <td className="num"><strong>{fmtMoney(r.nav, r.reporting_currency)}</strong></td>
+                            <td>
+                              <div className="wm-bar-track">
+                                <div className="wm-bar-fill" style={{ width: `${Math.min(100, (Math.abs(r.nav) / maxNav) * 100)}%` }} />
+                              </div>
+                            </td>
+                            <td className="num">{fmtMoney(r.cash_balance, r.reporting_currency, true)}</td>
+                            <td className={`num ${(r.daily_pnl ?? 0) >= 0 ? "up" : "down"}`}>
+                              {fmtSignedMoney(r.daily_pnl, r.reporting_currency, true)} ({fmtPct(r.daily_return_pct, 2, true)})
+                            </td>
+                            <td className="num">{r.positions.length}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </TableScroll>
+                );
+              })()}
+            </div>
+          ) : null}
+
+          {/* Create / Edit Group Form with Composable Boolean Rule Builder */}
+          <form className="wm-drawer-box" onSubmit={(e) => void handleSaveGroup(e)}>
+            <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+              <strong>
+                <FolderPlus size={14} style={{ verticalAlign: "middle", marginRight: 5 }} />
+                {editingGroupId
+                  ? isJa ? "グループ設定を編集" : "Edit Portfolio Group"
+                  : isJa ? "新規ポートフォリオ・グループ作成（重複排除・動的集計）" : "Create Portfolio Group (Dynamic Reference, Zero Duplication)"}
+              </strong>
+              {editingGroupId ? (
+                <button type="button" className="ghost-button" onClick={resetGroupForm}>
+                  {isJa ? "編集をキャンセル" : "Cancel edit"}
+                </button>
+              ) : null}
+            </div>
             <div className="wm-form-grid">
               <label>
-                <span>{lang === "ja" ? "グループ名" : "Group name"}</span>
+                <span>{isJa ? "グループ名" : "Group name"}</span>
                 <input value={gName} onChange={(e) => setGName(e.target.value)} placeholder="Household Consolidated" required />
               </label>
               <label>
-                <span>{lang === "ja" ? "種別" : "Kind"}</span>
+                <span>{isJa ? "説明 (任意)" : "Description (opt)"}</span>
+                <input value={gDesc} onChange={(e) => setGDesc(e.target.value)} placeholder="Core + Retirement" />
+              </label>
+              <label>
+                <span>{isJa ? "種別" : "Kind"}</span>
                 <select value={gKind} onChange={(e) => setGKind(e.target.value as "static" | "dynamic")}>
-                  <option value="static">{lang === "ja" ? "静的 / ネスト統合" : "Static / Nested Group"}</option>
-                  <option value="dynamic">{lang === "ja" ? "動的タグルール" : "Dynamic Tag Rule Group"}</option>
+                  <option value="static">{isJa ? "静的 / ネスト統合" : "Static / Nested Group"}</option>
+                  <option value="dynamic">{isJa ? "動的ブール・タグルール" : "Dynamic Boolean Tag Rule"}</option>
                 </select>
               </label>
               <label>
-                <span>{lang === "ja" ? "表示通貨" : "Currency"}</span>
+                <span>{isJa ? "表示通貨" : "Currency"}</span>
                 <select value={gCcy} onChange={(e) => setGCcy(e.target.value)}>
                   {ADMIN_CURRENCIES.map((c) => (
                     <option key={c} value={c}>
@@ -351,7 +1020,7 @@ export function AdminPortfolioManager({
                 </select>
               </label>
               <label>
-                <span>{lang === "ja" ? "ベンチマーク" : "Benchmark"}</span>
+                <span>{isJa ? "ベンチマーク" : "Benchmark"}</span>
                 <input value={gBenchmark} onChange={(e) => setGBenchmark(e.target.value)} placeholder="ACWI / SPY" />
               </label>
             </div>
@@ -359,16 +1028,16 @@ export function AdminPortfolioManager({
             {gKind === "static" ? (
               <div style={{ marginBottom: 10 }}>
                 <div className="wm-inline-row" style={{ marginBottom: 6 }}>
-                  <span style={{ fontSize: "0.78rem" }}>{lang === "ja" ? "含めるポートフォリオ:" : "Include portfolios:"}</span>
+                  <span style={{ fontSize: "0.78rem" }}>{isJa ? "含めるポートフォリオ:" : "Include portfolios:"}</span>
                   <button
                     type="button"
                     className="ghost-button"
                     onClick={() => setGMembers(savedPortfolios.filter((p) => !p.archived).map((p) => p.id))}
                   >
-                    {lang === "ja" ? "全選択" : "Select all"}
+                    {isJa ? "全選択" : "Select all"}
                   </button>
                   <button type="button" className="ghost-button" onClick={() => setGMembers([])}>
-                    {lang === "ja" ? "解除" : "Clear"}
+                    {isJa ? "解除" : "Clear"}
                   </button>
                 </div>
                 <div className="wm-inline-row">
@@ -390,14 +1059,14 @@ export function AdminPortfolioManager({
                       );
                     })}
                 </div>
-                {groups.length > 0 ? (
+                {groups.filter((g) => g.kind === "static" && g.id !== editingGroupId).length > 0 ? (
                   <div style={{ marginTop: 8 }}>
                     <span style={{ fontSize: "0.78rem", display: "block", marginBottom: 4 }}>
-                      {lang === "ja" ? "ネストする子グループ (任意):" : "Include nested sub-groups (optional):"}
+                      {isJa ? "ネストする子グループ (任意):" : "Include nested sub-groups (optional):"}
                     </span>
                     <div className="wm-inline-row">
                       {groups
-                        .filter((g) => g.kind === "static")
+                        .filter((g) => g.kind === "static" && g.id !== editingGroupId)
                         .map((g) => {
                           const on = gSubGroups.includes(g.id);
                           return (
@@ -421,7 +1090,7 @@ export function AdminPortfolioManager({
                 {savedPortfolios.length > 1 ? (
                   <div style={{ marginTop: 8 }}>
                     <span style={{ fontSize: "0.78rem", display: "block", marginBottom: 4 }}>
-                      {lang === "ja" ? "除外するポートフォリオ (任意):" : "Exclude portfolios (optional):"}
+                      {isJa ? "除外するポートフォリオ (任意):" : "Exclude portfolios (optional):"}
                     </span>
                     <div className="wm-inline-row">
                       {savedPortfolios.map((p) => {
@@ -444,37 +1113,113 @@ export function AdminPortfolioManager({
                 ) : null}
               </div>
             ) : (
-              <div className="wm-form-grid">
-                <label>
-                  <span>{lang === "ja" ? "ルールプリセット" : "Rule preset"}</span>
-                  <select value={gDynPreset} onChange={(e) => setGDynPreset(e.target.value)}>
-                    <option value="tag">{lang === "ja" ? "タグ一致 (AND NOT 除外可)" : "Has Tag (with optional NOT exclude)"}</option>
-                    <option value="nisa">{lang === "ja" ? "NISA 口座すべて" : "All NISA Wrapper Holdings"}</option>
-                    <option value="liquid_ex_retirement">{lang === "ja" ? "流動資産（年金除外）" : "Liquid Assets Excluding Retirement"}</option>
-                    <option value="crypto">{lang === "ja" ? "暗号資産すべて" : "All Cryptocurrency Holdings"}</option>
+              <div style={{ marginBottom: 10 }}>
+                <div className="wm-inline-row" style={{ marginBottom: 8 }}>
+                  <span style={{ fontSize: "0.76rem" }}>{isJa ? "クイック構成:" : "Quick presets:"}</span>
+                  <button type="button" className="ghost-button" onClick={() => applyRulePreset("core_ex_spec")}>
+                    Core AND NOT Speculative
+                  </button>
+                  <button type="button" className="ghost-button" onClick={() => applyRulePreset("nisa")}>
+                    NISA Only
+                  </button>
+                  <button type="button" className="ghost-button" onClick={() => applyRulePreset("liquid_ex_retirement")}>
+                    Liquid ex-Retirement
+                  </button>
+                  <button type="button" className="ghost-button" onClick={() => applyRulePreset("crypto")}>
+                    All Crypto
+                  </button>
+                  <select
+                    aria-label="Boolean combinator"
+                    value={gDynCombinator}
+                    onChange={(e) => setGDynCombinator(e.target.value as "and" | "or")}
+                  >
+                    <option value="and">Match ALL (AND)</option>
+                    <option value="or">Match ANY (OR)</option>
                   </select>
-                </label>
-                {gDynPreset === "tag" ? (
-                  <>
-                    <label>
-                      <span>{lang === "ja" ? "必須タグ" : "Include Tag"}</span>
-                      <input value={gDynTag} onChange={(e) => setGDynTag(e.target.value)} placeholder="AI / Semiconductors / Core" />
+                </div>
+                {gDynClauses.map((cl, idx) => (
+                  <div key={cl.id} className="wm-inline-row" style={{ marginBottom: 6 }}>
+                    <label className="wm-check-label" style={{ fontSize: "0.76rem" }}>
+                      <input
+                        type="checkbox"
+                        checked={cl.negate}
+                        onChange={(e) =>
+                          setGDynClauses((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, negate: e.target.checked } : x))
+                          )
+                        }
+                      />
+                      NOT
                     </label>
-                    <label>
-                      <span>{lang === "ja" ? "除外タグ (NOT)" : "Exclude Tag (NOT)"}</span>
-                      <input value={gDynExcludeTag} onChange={(e) => setGDynExcludeTag(e.target.value)} placeholder="Speculative / Spouse" />
-                    </label>
-                  </>
-                ) : null}
+                    <select
+                      value={cl.field}
+                      onChange={(e) =>
+                        setGDynClauses((prev) =>
+                          prev.map((x, i) => (i === idx ? { ...x, field: e.target.value as RuleFieldKind } : x))
+                        )
+                      }
+                    >
+                      <option value="has_tag">Has Tag (#)</option>
+                      <option value="tax_wrapper_in">Tax Wrapper in</option>
+                      <option value="asset_class_in">Asset Class in</option>
+                      <option value="currency_in">Currency in</option>
+                      <option value="account_in">Account in</option>
+                      <option value="owner_in">Owner in</option>
+                      <option value="liquidity_in">Liquidity Tier in</option>
+                      <option value="ticker_in">Ticker in</option>
+                      <option value="untagged">Untagged positions</option>
+                    </select>
+                    {cl.field !== "untagged" ? (
+                      <input
+                        style={{ flex: 1, minWidth: 160 }}
+                        value={cl.value}
+                        onChange={(e) =>
+                          setGDynClauses((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, value: e.target.value } : x))
+                          )
+                        }
+                        placeholder={
+                          cl.field === "has_tag"
+                            ? "AI / Semiconductors / Core"
+                            : "Comma-separated values (e.g. USD, JPY)"
+                        }
+                      />
+                    ) : null}
+                    {gDynClauses.length > 1 ? (
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        onClick={() => setGDynClauses((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        ×
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() =>
+                    setGDynClauses((prev) => [
+                      ...prev,
+                      { id: `c_${Date.now()}`, negate: false, field: "has_tag", value: "" }
+                    ])
+                  }
+                >
+                  <Plus size={13} /> {isJa ? "条件を追加" : "Add condition"}
+                </button>
               </div>
             )}
 
             <div className="wm-inline-row">
               <button type="button" className="ghost-button" onClick={() => void handlePreviewGroup()}>
-                <RefreshCw size={14} /> {lang === "ja" ? "合算MTMプレビュー" : "Preview combined MTM"}
+                <RefreshCw size={14} /> {isJa ? "合算MTMプレビュー" : "Preview combined MTM"}
               </button>
               <button type="submit" className="primary-button">
-                <FolderPlus size={14} /> {lang === "ja" ? "グループ保存" : "Save as group"}
+                <FolderPlus size={14} />{" "}
+                {editingGroupId
+                  ? isJa ? "グループ更新" : "Update group"
+                  : isJa ? "グループ保存" : "Save as group"}
               </button>
             </div>
             {previewVal ? (
@@ -490,7 +1235,7 @@ export function AdminPortfolioManager({
           {savedPortfolios.length > 0 ? (
             <div style={{ marginTop: 14 }}>
               <strong style={{ fontSize: "0.84rem", display: "block", marginBottom: 6 }}>
-                {lang === "ja" ? "ポートフォリオ管理 (複製・アーカイブ)" : "Portfolio Lifecycle (Duplicate / Archive / Restore)"}
+                {isJa ? "ポートフォリオ管理 (複製・アーカイブ)" : "Portfolio Lifecycle (Duplicate / Archive / Restore)"}
               </strong>
               <div className="wm-inline-row">
                 {savedPortfolios.map((p) => (
@@ -533,14 +1278,21 @@ export function AdminPortfolioManager({
 
       {tab === "tags" ? (
         <>
+          {/* Tag Catalog CRUD with Colors & Description */}
           <div className="wm-drawer-box" style={{ marginBottom: 12 }}>
+            <strong style={{ display: "block", marginBottom: 8 }}>
+              <Tag size={14} style={{ verticalAlign: "middle", marginRight: 5 }} />
+              {editingTagId
+                ? isJa ? "タグ定義を編集" : "Edit Tag Definition"
+                : isJa ? "タグ辞書・カラー・統合管理" : "Tag Catalog, Colors & Merge"}
+            </strong>
             <div className="wm-form-grid">
               <label>
-                <span>{lang === "ja" ? "新規タグ名" : "New tag name"}</span>
+                <span>{isJa ? "タグ名" : "Tag name"}</span>
                 <input value={newTagName} onChange={(e) => setNewTagName(e.target.value)} placeholder="Semiconductors" />
               </label>
               <label>
-                <span>{lang === "ja" ? "カテゴリ" : "Category"}</span>
+                <span>{isJa ? "カテゴリ" : "Category"}</span>
                 <select value={newTagCategory} onChange={(e) => setNewTagCategory(e.target.value)}>
                   {["theme", "strategy", "owner", "account", "geography", "tax_treatment", "liquidity", "risk", "custom"].map(
                     (c) => (
@@ -551,35 +1303,92 @@ export function AdminPortfolioManager({
                   )}
                 </select>
               </label>
-              <div style={{ display: "flex", alignItems: "flex-end" }}>
+              <label>
+                <span>{isJa ? "説明 (任意)" : "Description (opt)"}</span>
+                <input value={newTagDesc} onChange={(e) => setNewTagDesc(e.target.value)} placeholder="AI compute & foundry supply chain" />
+              </label>
+              <label>
+                <span>{isJa ? "カラー" : "Color"}</span>
+                <div className="wm-inline-row" style={{ gap: 5, paddingTop: 4 }}>
+                  {TAG_SWATCHES.map((col) => (
+                    <button
+                      key={col}
+                      type="button"
+                      aria-label={`Color ${col}`}
+                      onClick={() => setNewTagColor(col)}
+                      style={{
+                        width: 20,
+                        height: 20,
+                        minHeight: 20,
+                        padding: 0,
+                        borderRadius: "50%",
+                        background: col,
+                        border: newTagColor === col ? "2px solid var(--text)" : "1px solid var(--line)",
+                        cursor: "pointer"
+                      }}
+                    />
+                  ))}
+                </div>
+              </label>
+              <div style={{ display: "flex", alignItems: "flex-end", gap: 6 }}>
                 <button
                   type="button"
                   className="primary-button"
                   onClick={async () => {
                     if (!newTagName.trim()) return;
                     await upsertTag({
-                      id: "",
+                      id: editingTagId,
                       name: newTagName.trim(),
                       category: newTagCategory,
-                      color: "#3b82f6",
-                      description: ""
+                      color: newTagColor,
+                      description: newTagDesc.trim()
                     });
+                    setEditingTagId("");
                     setNewTagName("");
+                    setNewTagDesc("");
                     await loadAux();
                   }}
                 >
-                  <Tag size={14} /> {lang === "ja" ? "タグ作成" : "Create tag"}
+                  <Tag size={14} /> {editingTagId ? (isJa ? "更新" : "Update") : isJa ? "タグ作成" : "Save tag"}
                 </button>
+                {editingTagId ? (
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    onClick={() => {
+                      setEditingTagId("");
+                      setNewTagName("");
+                      setNewTagDesc("");
+                    }}
+                  >
+                    ×
+                  </button>
+                ) : null}
               </div>
             </div>
             <div className="wm-inline-row" style={{ marginTop: 8 }}>
               {tags.map((tg) => (
                 <span key={tg.id} className="wm-tag-pill">
-                  {tg.category}:{tg.name}
+                  <span className="wm-tag-dot" style={{ background: tg.color }} />
                   <button
                     type="button"
                     className="ghost-button"
-                    style={{ padding: "0 4px" }}
+                    style={{ padding: "0 2px", minHeight: 18, border: "none" }}
+                    title={tg.description || "Click to edit tag"}
+                    onClick={() => {
+                      setEditingTagId(tg.id);
+                      setNewTagName(tg.name);
+                      setNewTagCategory(tg.category);
+                      setNewTagColor(tg.color);
+                      setNewTagDesc(tg.description ?? "");
+                    }}
+                  >
+                    {tg.category}:{tg.name}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    style={{ padding: "0 4px", minHeight: 18 }}
                     onClick={async () => {
                       await deleteTag(tg.id);
                       await loadAux();
@@ -604,13 +1413,104 @@ export function AdminPortfolioManager({
                   setMergeFrom("");
                   setMergeTo("");
                   onPortfoliosChanged();
+                  await loadAux();
                 }}
               >
-                {lang === "ja" ? "タグ統合" : "Merge tags"}
+                {isJa ? "タグ統合" : "Merge tags"}
               </button>
             </div>
           </div>
 
+          {/* Auto-Classification Tag Rules + Cross-Portfolio Bulk Tagging */}
+          <div className="wm-grid-2" style={{ marginBottom: 12 }}>
+            <form className="wm-drawer-box" style={{ marginTop: 0 }} onSubmit={(e) => void handleSaveTagRule(e)}>
+              <strong style={{ display: "block", marginBottom: 6, fontSize: "0.84rem" }}>
+                {isJa ? "自動タグ分類ルール" : "Auto-Classification Tag Rules"} ({tagRules.length})
+              </strong>
+              <div className="wm-form-grid">
+                <label>
+                  <span>{isJa ? "ルール名" : "Rule name"}</span>
+                  <input value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="AI Semis Auto-Tag" required />
+                </label>
+                <label>
+                  <span>{isJa ? "条件項目" : "Match field"}</span>
+                  <select value={ruleField} onChange={(e) => setRuleField(e.target.value as RuleFieldKind)}>
+                    <option value="ticker_in">Tickers in</option>
+                    <option value="asset_class_in">Asset Class in</option>
+                    <option value="currency_in">Currency in</option>
+                    <option value="account_in">Account in</option>
+                    <option value="tax_wrapper_in">Tax Wrapper in</option>
+                    <option value="owner_in">Owner in</option>
+                  </select>
+                </label>
+                <label>
+                  <span>{isJa ? "一致値 (カンマ区切り)" : "Values (comma-sep)"}</span>
+                  <input value={ruleValue} onChange={(e) => setRuleValue(e.target.value)} placeholder="NVDA, TSM, AVGO" />
+                </label>
+                <label>
+                  <span>{isJa ? "付与するタグ" : "Assign tags"}</span>
+                  <input value={ruleAssignTags} onChange={(e) => setRuleAssignTags(e.target.value)} placeholder="AI, Semiconductors" required />
+                </label>
+              </div>
+              <button type="submit" className="ghost-button">
+                <Plus size={13} /> {isJa ? "ルール追加" : "Add auto-rule"}
+              </button>
+              {tagRules.length > 0 ? (
+                <div className="wm-inline-row" style={{ marginTop: 8 }}>
+                  {tagRules.map((r) => (
+                    <span key={r.id} className="wm-tag-pill">
+                      <strong>{r.name}</strong>: {summarizeRule(r.filter)} →{" "}
+                      {r.assign_tags.map((t) => `#${t}`).join(" ")}
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        style={{ padding: "0 4px", minHeight: 18 }}
+                        onClick={async () => {
+                          await deleteTagRule(r.id);
+                          await loadAux();
+                        }}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </form>
+
+            <form className="wm-drawer-box" style={{ marginTop: 0 }} onSubmit={(e) => void handlePortfolioBulkTag(e)}>
+              <strong style={{ display: "block", marginBottom: 6, fontSize: "0.84rem" }}>
+                {isJa ? "ポートフォリオ単位の一括タグ付け" : "Bulk Tag All Positions in a Portfolio"}
+              </strong>
+              <div className="wm-form-grid">
+                <label>
+                  <span>{isJa ? "対象ポートフォリオ" : "Portfolio"}</span>
+                  <select value={bulkPortId} onChange={(e) => setBulkPortId(e.target.value)}>
+                    {savedPortfolios
+                      .filter((p) => !p.archived)
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <label>
+                  <span>{isJa ? "追加タグ" : "Add tags"}</span>
+                  <input value={bulkAddStr} onChange={(e) => setBulkAddStr(e.target.value)} placeholder="Core, NISA" />
+                </label>
+                <label>
+                  <span>{isJa ? "解除タグ" : "Remove tags"}</span>
+                  <input value={bulkRemStr} onChange={(e) => setBulkRemStr(e.target.value)} placeholder="Speculative" />
+                </label>
+              </div>
+              <button type="submit" className="ghost-button" disabled={!bulkPortId}>
+                <Tag size={13} /> {isJa ? "一括適用" : "Apply bulk tags"}
+              </button>
+            </form>
+          </div>
+
+          {/* Tag Exposure + Structural Risk & Component VaR Analytics */}
           <div className="wm-inline-row" style={{ marginBottom: 10 }}>
             <select value={overlapMode} onChange={(e) => setOverlapMode(e.target.value as TagOverlapMode)}>
               <option value="overlapping_thematic">Overlapping Thematic (may exceed 100%)</option>
@@ -618,8 +1518,16 @@ export function AdminPortfolioManager({
               <option value="mutually_exclusive">Mutually Exclusive (primary tag)</option>
               <option value="unique_consolidated">Unique Consolidated</option>
             </select>
-            <button type="button" className="primary-button" onClick={() => void handleAnalyzeTags()}>
-              {lang === "ja" ? "全口座タグ集計" : "Analyze Tag Exposures"}
+            <select
+              aria-label="Tag VaR horizon"
+              value={tagVarHorizon}
+              onChange={(e) => setTagVarHorizon(Number(e.target.value) as 1 | 4)}
+            >
+              <option value={1}>1W Comp VaR/ES</option>
+              <option value={4}>1M Comp VaR/ES</option>
+            </select>
+            <button type="button" className="primary-button" disabled={tagBusy} onClick={() => void handleAnalyzeTags()}>
+              {tagBusy ? "…" : isJa ? "全口座タグ集計 & VaR分析" : "Analyze Tag Exposures & VaR"}
             </button>
           </div>
           {tagReport ? (
@@ -630,25 +1538,111 @@ export function AdminPortfolioManager({
                 {tagReport.untagged_position_count} (
                 {fmtMoney(tagReport.untagged_value_reporting, tagReport.reporting_currency, true)})
               </p>
+              {enrichedTagRows.length > 0 ? (
+                <div style={{ marginBottom: 10 }}>
+                  {(() => {
+                    const top = enrichedTagRows.slice(0, 10);
+                    const W = 680;
+                    const rowH = 26;
+                    const pad = { l: 118, r: 155, t: 22, b: 8 };
+                    const H = pad.t + top.length * rowH + pad.b;
+                    const maxP = Math.max(
+                      0.15,
+                      ...top.map((r) => Math.max(Math.abs(r.weight_of_nav), Math.abs(r.riskShare ?? 0)))
+                    ) * 1.1;
+                    const sx = scaleLinear().domain([0, maxP]).range([pad.l, W - pad.r]);
+                    return (
+                      <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Tag Capital Weight vs Risk Share">
+                        <rect x={pad.l} y={6} width={9} height={7} rx={2} fill="var(--accent)" opacity={0.65} />
+                        <text x={pad.l + 13} y={13} fontSize={8.5} fill="var(--muted)">Capital Wt %</text>
+                        <rect x={pad.l + 96} y={6} width={9} height={7} rx={2} fill="var(--down)" opacity={0.85} />
+                        <text x={pad.l + 109} y={13} fontSize={8.5} fill="var(--muted)">Risk / VaR Share %</text>
+                        {top.map((r, idx) => {
+                          const y = pad.t + idx * rowH;
+                          const wCap = Math.max(2, sx(Math.max(0, r.weight_of_nav)) - pad.l);
+                          const wRisk = r.riskShare != null ? Math.max(1, sx(Math.max(0, r.riskShare)) - pad.l) : 0;
+                          const hot = r.riskRatio != null && r.riskRatio > 1.25;
+                          return (
+                            <g key={r.tag}>
+                              <text x={pad.l - 8} y={y + 15} fontSize={10} fontWeight={500} fill="var(--text)" textAnchor="end">
+                                #{r.tag.slice(0, 14)}
+                              </text>
+                              <rect x={pad.l} y={y + 3} width={wCap} height={7} rx={2} fill="var(--accent)" opacity={0.6} />
+                              {wRisk > 0 ? (
+                                <rect
+                                  x={pad.l}
+                                  y={y + 12}
+                                  width={wRisk}
+                                  height={9}
+                                  rx={2}
+                                  fill={hot ? "var(--down)" : "var(--accent-2)"}
+                                  opacity={0.85}
+                                />
+                              ) : null}
+                              <text
+                                x={W - 8}
+                                y={y + 15}
+                                fontSize={9.5}
+                                fill={hot ? "var(--down)" : "var(--text-2)"}
+                                textAnchor="end"
+                              >
+                                {fmtPct(r.weight_of_nav, 1)}
+                                {r.riskShare != null ? ` → ${fmtPct(r.riskShare, 1)} risk` : ""}
+                              </text>
+                            </g>
+                          );
+                        })}
+                      </svg>
+                    );
+                  })()}
+                </div>
+              ) : null}
               <TableScroll>
                 <table className="data-table">
                   <thead>
                     <tr>
                       <th>Tag</th>
+                      <th className="num">Pos</th>
                       <th className="num">MTM</th>
                       <th className="num">Weight</th>
-                      <th className="num">Positions</th>
+                      <th className="num">Daily P&L</th>
+                      <th className="num">Unrealized</th>
+                      <th className="num">Risk Share</th>
+                      <th className="num">{tagVarHorizon}W VaR95</th>
+                      <th className="num">{tagVarHorizon}W ES99</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {tagReport.rows.map((b) => (
+                    {enrichedTagRows.map((b) => (
                       <tr key={b.tag}>
                         <td>
-                          <strong>#{b.tag}</strong>
+                          <span className="wm-tag-label">
+                            {tagColorMap.get(b.tag.toLowerCase()) ? (
+                              <span className="wm-tag-dot" style={{ background: tagColorMap.get(b.tag.toLowerCase()) }} />
+                            ) : null}
+                            <strong>#{b.tag}</strong>
+                          </span>
                         </td>
-                        <td className="num">{fmtMoney(b.value_reporting, tagReport.reporting_currency)}</td>
-                        <td className="num">{fmtPct(b.weight_of_nav, 1)}</td>
                         <td className="num">{b.position_count}</td>
+                        <td className="num"><strong>{fmtMoney(b.value_reporting, tagReport.reporting_currency)}</strong></td>
+                        <td className="num">{fmtPct(b.weight_of_nav, 1)}</td>
+                        <td className={`num ${b.daily_pnl_reporting >= 0 ? "up" : "down"}`}>
+                          {fmtSignedMoney(b.daily_pnl_reporting, tagReport.reporting_currency, true)}
+                        </td>
+                        <td className={`num ${b.unrealized_pnl_reporting >= 0 ? "up" : "down"}`}>
+                          {fmtSignedMoney(b.unrealized_pnl_reporting, tagReport.reporting_currency, true)}
+                        </td>
+                        <td className={`num ${b.riskRatio != null && b.riskRatio > 1.25 ? "down" : ""}`}>
+                          {b.riskShare != null
+                            ? `${fmtPct(b.riskShare, 1)}${b.riskRatio != null ? ` (${b.riskRatio.toFixed(1)}×)` : ""}`
+                            : "—"}
+                        </td>
+                        <td className="num down">
+                          {b.compVar95 != null ? fmtMoney(b.compVar95, tagReport.reporting_currency, true) : "—"}
+                        </td>
+                        <td className="num down">
+                          {b.compEs99 != null ? fmtMoney(b.compEs99, tagReport.reporting_currency, true) : "—"}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -660,54 +1654,185 @@ export function AdminPortfolioManager({
       ) : null}
 
       {tab === "instruments" ? (
-        <TableScroll>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>{lang === "ja" ? "銘柄・ファンド" : "Instrument"}</th>
-                <th>Class</th>
-                <th>CCY / Mult</th>
-                <th>{lang === "ja" ? "ベンチマーク" : "Benchmark"}</th>
-                <th>{lang === "ja" ? "リスクプロキシ" : "Risk Proxy"}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {instruments.map((inst) => (
-                <tr key={inst.instrument_id}>
-                  <td>
-                    <strong>{inst.name}</strong>
-                    <div className="muted" style={{ fontSize: "0.73rem" }}>
-                      <code>{inst.ticker}</code>
-                    </div>
-                  </td>
-                  <td>{inst.asset_class}</td>
-                  <td>
-                    {inst.currency} ×{inst.unit_multiplier}
-                  </td>
-                  <td>{inst.benchmark || "—"}</td>
-                  <td>
-                    {Object.entries(inst.risk_proxy.proxy_weights)
-                      .map(([k, w]) => `${k} ${fmtPct(w, 0)}`)
-                      .join(" + ") || inst.risk_proxy.mode}
-                  </td>
+        <>
+          <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+            <label className="wm-inline-row" style={{ fontSize: "0.8rem" }}>
+              <Search size={14} />
+              <input
+                value={instSearch}
+                onChange={(e) => setInstSearch(e.target.value)}
+                placeholder={isJa ? "銘柄・投信・ベンチマーク検索" : "Search instrument, ticker, benchmark…"}
+              />
+            </label>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => {
+                setShowInstForm((v) => !v);
+                setIId("");
+              }}
+            >
+              <Plus size={14} /> {isJa ? "カスタム銘柄・プロキシ登録" : "Add custom instrument / proxy"}
+            </button>
+          </div>
+
+          {showInstForm ? (
+            <form className="wm-drawer-box" style={{ marginBottom: 12 }} onSubmit={(e) => void handleSaveInstrument(e)}>
+              <strong style={{ display: "block", marginBottom: 8 }}>
+                {iId
+                  ? isJa ? "銘柄・リスクプロキシを編集" : "Edit Instrument & Risk Proxy"
+                  : isJa ? "カスタム銘柄 & リスクプロキシ作成" : "Create Custom Instrument & Risk Proxy"}
+              </strong>
+              <div className="wm-form-grid">
+                <label>
+                  <span>{isJa ? "銘柄名" : "Name"}</span>
+                  <input value={iName} onChange={(e) => setIName(e.target.value)} placeholder="eMAXIS Slim All Country" required />
+                </label>
+                <label>
+                  <span>Ticker / Code</span>
+                  <input value={iTicker} onChange={(e) => setITicker(e.target.value)} placeholder="EMAXIS-AC" required />
+                </label>
+                <label>
+                  <span>{isJa ? "資産クラス" : "Asset Class"}</span>
+                  <select value={iClass} onChange={(e) => setIClass(e.target.value as AssetClass)}>
+                    {ASSET_CLASSES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span>{isJa ? "通貨" : "Currency"}</span>
+                  <select value={iCcy} onChange={(e) => setICcy(e.target.value)}>
+                    {ADMIN_CURRENCIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span>{isJa ? "単位乗数 (投信0.0001)" : "Unit mult"}</span>
+                  <input type="number" step="any" value={iMult} onChange={(e) => setIMult(e.target.value)} />
+                </label>
+                <label>
+                  <span>{isJa ? "ベンチマーク" : "Benchmark"}</span>
+                  <input value={iBench} onChange={(e) => setIBench(e.target.value)} placeholder="ACWI / Global Equity" />
+                </label>
+                <label>
+                  <span>{isJa ? "プロキシ種別" : "Proxy mode"}</span>
+                  <select value={iProxyMode} onChange={(e) => setIProxyMode(e.target.value as RiskProxyMode)}>
+                    {PROXY_MODES.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span>{isJa ? "プロキシ比率 (例: VT:1.0)" : "Proxy weights (e.g. SPY:0.6, AGG:0.4)"}</span>
+                  <input value={iProxyWeights} onChange={(e) => setIProxyWeights(e.target.value)} placeholder="VT:1.0" />
+                </label>
+              </div>
+              <div className="wm-inline-row">
+                <label className="wm-check-label">
+                  <input type="checkbox" checked={iHedged} onChange={(e) => setIHedged(e.target.checked)} />
+                  {isJa ? "為替ヘッジあり" : "Currency hedged"}
+                </label>
+                <input
+                  style={{ flex: 1 }}
+                  value={iNotes}
+                  onChange={(e) => setINotes(e.target.value)}
+                  placeholder={isJa ? "出典・メモ" : "Provenance / notes…"}
+                />
+                <button type="submit" className="primary-button">
+                  {isJa ? "保存" : "Save instrument"}
+                </button>
+                <button type="button" className="ghost-button" onClick={() => setShowInstForm(false)}>
+                  ×
+                </button>
+              </div>
+            </form>
+          ) : null}
+
+          <TableScroll>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>{isJa ? "銘柄・ファンド" : "Instrument"}</th>
+                  <th>Class</th>
+                  <th>CCY / Mult</th>
+                  <th>{isJa ? "ベンチマーク" : "Benchmark"}</th>
+                  <th>{isJa ? "リスクプロキシ" : "Risk Proxy"}</th>
+                  <th />
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </TableScroll>
+              </thead>
+              <tbody>
+                {filteredInstruments.map((inst) => (
+                  <tr key={inst.instrument_id}>
+                    <td>
+                      <strong>{inst.name}</strong>
+                      <div className="muted" style={{ fontSize: "0.73rem" }}>
+                        <code>{inst.ticker}</code>
+                        {inst.custom ? " · custom" : ""}
+                      </div>
+                    </td>
+                    <td>{inst.asset_class}</td>
+                    <td>
+                      {inst.currency} ×{inst.unit_multiplier}
+                    </td>
+                    <td>{inst.benchmark || "—"}</td>
+                    <td>
+                      {Object.entries(inst.risk_proxy.proxy_weights)
+                        .map(([k, w]) => `${k} ${fmtPct(w, 0)}`)
+                        .join(" + ") || inst.risk_proxy.mode}
+                      {inst.risk_proxy.currency_hedged ? " (Hedged)" : ""}
+                    </td>
+                    <td className="num">
+                      <div className="wm-inline-row" style={{ justifyContent: "flex-end" }}>
+                        <button
+                          type="button"
+                          className="ghost-button"
+                          title={isJa ? "プロキシ編集" : "Edit proxy"}
+                          onClick={() => startEditInstrument(inst)}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                        {inst.custom ? (
+                          <button
+                            type="button"
+                            className="ghost-button"
+                            aria-label={`Delete ${inst.name}`}
+                            onClick={async () => {
+                              await deleteInstrument(inst.instrument_id);
+                              await loadAux();
+                            }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        ) : null}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableScroll>
+        </>
       ) : null}
 
       {tab === "reconcile" ? (
         <div className="wm-drawer-box">
           <strong style={{ display: "block", marginBottom: 8 }}>
             <Upload size={14} style={{ verticalAlign: "middle", marginRight: 5 }} />
-            {lang === "ja"
+            {isJa
               ? "CSV / 楽天証券 / FSMOne / Money Forward 照合（先にドライランで差分確認）"
               : "Import & Reconcile (CSV, Rakuten, FSMOne, Money Forward, Crypto — Dry-Run Preview First)"}
           </strong>
           <div className="wm-form-grid">
             <label>
-              <span>{lang === "ja" ? "対象ポートフォリオ" : "Target portfolio"}</span>
+              <span>{isJa ? "対象ポートフォリオ" : "Target portfolio"}</span>
               <select value={recPortfolioId} onChange={(e) => setRecPortfolioId(e.target.value)}>
                 {savedPortfolios.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -717,7 +1842,7 @@ export function AdminPortfolioManager({
               </select>
             </label>
             <label>
-              <span>{lang === "ja" ? "フォーマット" : "Format"}</span>
+              <span>{isJa ? "フォーマット" : "Format"}</span>
               <select value={recFormat} onChange={(e) => setRecFormat(e.target.value)}>
                 <option value="csv">CSV</option>
                 <option value="tsv">TSV</option>
@@ -728,8 +1853,12 @@ export function AdminPortfolioManager({
               </select>
             </label>
             <label>
-              <span>{lang === "ja" ? "データ元" : "Source label"}</span>
+              <span>{isJa ? "データ元" : "Source label"}</span>
               <input value={recSource} onChange={(e) => setRecSource(e.target.value)} />
+            </label>
+            <label>
+              <span>{isJa ? "CSV/TSVファイル読込" : "Upload CSV / TSV file"}</span>
+              <input type="file" accept=".csv,.tsv,.txt" onChange={handleUploadReconcileFile} />
             </label>
           </div>
           <textarea
@@ -739,9 +1868,21 @@ export function AdminPortfolioManager({
             onChange={(e) => setRecRaw(e.target.value)}
             placeholder={"ticker,quantity,currency,avg_cost\nNVDA,100,USD,105\n7203.T,200,JPY,2800"}
           />
+          <div className="wm-inline-row" style={{ marginBottom: 8 }}>
+            <label className="wm-check-label">
+              <input
+                type="checkbox"
+                checked={recMarkMissing}
+                onChange={(e) => setRecMarkMissing(e.target.checked)}
+              />
+              {isJa
+                ? "取込ファイルに無い既存ポジションを削除対象としてマークする"
+                : "Mark existing positions missing from import as removed"}
+            </label>
+          </div>
           <div className="wm-inline-row">
             <button type="button" className="ghost-button" onClick={() => void handleReconcile(false)}>
-              {lang === "ja" ? "ドライラン差分確認" : "Preview diff (Dry-run)"}
+              {isJa ? "ドライラン差分確認" : "Preview diff (Dry-run)"}
             </button>
             <button
               type="button"
@@ -749,7 +1890,7 @@ export function AdminPortfolioManager({
               disabled={!recReport}
               onClick={() => void handleReconcile(true)}
             >
-              <CheckCircle2 size={14} /> {lang === "ja" ? "照合を適用" : "Apply reconciliation"}
+              <CheckCircle2 size={14} /> {isJa ? "照合を適用" : "Apply reconciliation"}
             </button>
           </div>
           {recReport ? (

@@ -135,10 +135,15 @@ const SaveScenarioDialog = lazy(() =>
 const AdminPortfolioManager = lazy(() =>
   import("./panels/AdminPortfolioManager").then((m) => ({ default: m.AdminPortfolioManager }))
 );
+const AdminPredictiveStressTab = lazy(() =>
+  import("./panels/AdminPredictiveStressTab").then((m) => ({
+    default: m.AdminPredictiveStressTab
+  }))
+);
 
 /** Top-level workbench areas. Persistent chrome (topbar, disclaimer, banners,
  * rail, footer) stays OUTSIDE the tabs; each area owns one job. */
-type AreaKey = "scenario" | "book" | "horizons" | "optimize" | "compare" | "library";
+type AreaKey = "scenario" | "book" | "horizons" | "var" | "optimize" | "compare" | "library";
 
 function initialArea(): AreaKey {
   if (typeof window === "undefined") return "scenario";
@@ -147,13 +152,15 @@ function initialArea(): AreaKey {
     ? "book"
     : view === "horizons"
       ? "horizons"
-      : view === "optimize"
-        ? "optimize"
-        : view === "compare"
-          ? "compare"
-          : view === "library"
-            ? "library"
-            : "scenario";
+      : view === "var"
+        ? "var"
+        : view === "optimize"
+          ? "optimize"
+          : view === "compare"
+            ? "compare"
+            : view === "library"
+              ? "library"
+              : "scenario";
 }
 
 function isPrivatePortfolioKey(key: string | null | undefined): boolean {
@@ -196,6 +203,8 @@ export default function App() {
   const [mtmBusy, setMtmBusy] = useState(false);
   const [mtmError, setMtmError] = useState<string | null>(null);
   const [mtmRefreshEpoch, setMtmRefreshEpoch] = useState(0);
+  const [includeProxies, setIncludeProxies] = useState(true);
+  const [manualFxOverrides, setManualFxOverrides] = useState<Record<string, number>>({});
   // Default every book to a $100k notional value so the dollar view (P&L,
   // stressed values, position table) is populated out-of-the-box for everyone,
   // incl. visitors. Pure client-side notional scaling — NOT mark-to-market.
@@ -240,6 +249,7 @@ export default function App() {
   const [activeArea, setActiveArea] = useState<AreaKey>(initialArea);
   const [bookMounted, setBookMounted] = useState(() => initialArea() === "book");
   const [horizonsMounted, setHorizonsMounted] = useState(() => initialArea() === "horizons");
+  const [varMounted, setVarMounted] = useState(() => initialArea() === "var");
   const [optimizeMounted, setOptimizeMounted] = useState(() => initialArea() === "optimize");
   const [compareMounted, setCompareMounted] = useState(() => initialArea() === "compare");
   const [libraryMounted, setLibraryMounted] = useState(() => initialArea() === "library");
@@ -336,18 +346,18 @@ export default function App() {
       return {
         group_id: activeGroup.id,
         reporting_currency: adminCurrency,
-        include_proxies: true
+        include_proxies: includeProxies
       };
     }
     if (activeSavedPortfolio) {
       return {
         portfolio_id: activeSavedPortfolio.id,
         reporting_currency: adminCurrency,
-        include_proxies: true
+        include_proxies: includeProxies
       };
     }
     return null;
-  }, [isAdmin, portfolioMode, activeGroup, activeSavedPortfolio, adminCurrency]);
+  }, [isAdmin, portfolioMode, activeGroup, activeSavedPortfolio, adminCurrency, includeProxies]);
   const editingSavedPortfolio = useMemo(
     () => savedPortfolios.find((portfolio) => portfolio.id === editingSavedPortfolioId) ?? null,
     [editingSavedPortfolioId, savedPortfolios]
@@ -629,6 +639,7 @@ export default function App() {
   useEffect(() => {
     if (activeArea === "book") setBookMounted(true);
     else if (activeArea === "horizons") setHorizonsMounted(true);
+    else if (activeArea === "var") setVarMounted(true);
     else if (activeArea === "optimize") setOptimizeMounted(true);
     else if (activeArea === "compare") setCompareMounted(true);
     else if (activeArea === "library") setLibraryMounted(true);
@@ -649,10 +660,13 @@ export default function App() {
     if (!access) return;
     if (isAdmin) {
       wasAdminRef.current = true;
+      if (!access.predictive_stress_enabled && activeArea === "var") {
+        setActiveArea("scenario");
+      }
       return;
     }
     closeAdminOverlays();
-    if (activeArea === "library" || activeArea === "optimize") {
+    if (activeArea === "library" || activeArea === "optimize" || activeArea === "var") {
       setActiveArea("scenario");
     }
     if (wasAdminRef.current) {
@@ -660,8 +674,11 @@ export default function App() {
       handleCancelRun();
       handleCancelDecompose();
       cancelAllFreeAnalytics();
+      setVarMounted(false);
       setOptimizeMounted(false);
       setLibraryMounted(false);
+      setIncludeProxies(true);
+      setManualFxOverrides({});
       setSessionIsolationEpoch((e) => e + 1);
       setCustomName("Custom Book");
       setCustomRows(defaultCustomRows);
@@ -760,7 +777,12 @@ export default function App() {
     setMtmBusy(true);
     setMtmError(null);
     void import("./wealthApi")
-      .then((m) => m.evaluateMtmValuation(activeWealthSelector))
+      .then((m) =>
+        m.evaluateMtmValuation(
+          activeWealthSelector,
+          Object.keys(manualFxOverrides).length > 0 ? manualFxOverrides : undefined
+        )
+      )
       .then((val) => {
         if (active) setActiveMtmValuation(val);
       })
@@ -775,7 +797,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [isAdmin, activeWealthSelector, mtmRefreshEpoch, savedPortfoliosEpoch, groupsEpoch]);
+  }, [isAdmin, activeWealthSelector, manualFxOverrides, mtmRefreshEpoch, savedPortfoliosEpoch, groupsEpoch]);
 
   const selectedPortfolio = useMemo(
     () => portfolios.find((portfolio) => portfolio.key === portfolioKey) ?? portfolios[0],
@@ -1307,6 +1329,13 @@ export default function App() {
       });
     }
     if (isAdmin) {
+      if (access?.predictive_stress_enabled) {
+        list.push({
+          id: "area-var",
+          label: lang === "ja" ? "VaR & 予測ストレスへ移動" : "Go to VaR & Predictive Stress",
+          run: () => setActiveArea("var")
+        });
+      }
       list.push({
         id: "area-optimize",
         label: t("Go to Optimize"),
@@ -1344,6 +1373,7 @@ export default function App() {
     fxRates,
     handleSelectCurrency,
     isAdmin,
+    access?.predictive_stress_enabled,
     toggleLang,
     toggleTheme,
     openMethodology,
@@ -1805,6 +1835,12 @@ export default function App() {
     setActiveArea("optimize");
   }, [prepareProgrammaticNavigation]);
 
+  const openVarArea = useCallback(() => {
+    setVarMounted(true);
+    prepareProgrammaticNavigation("var");
+    setActiveArea("var");
+  }, [prepareProgrammaticNavigation]);
+
   const missingBook = (portfolioMode === "saved" && !activeSavedPortfolio && !activeGroup) ||
     (portfolioMode === "custom" && !Object.keys(customHoldingsMemo).length);
   const bookArea = bookMounted ? (
@@ -1857,7 +1893,12 @@ export default function App() {
                 groups: portfolioGroups,
                 onPortfoliosChanged: () => setSavedPortfoliosEpoch((e) => e + 1),
                 onForbidden: handleForbidden,
-                predictiveStressEnabled: Boolean(access?.predictive_stress_enabled)
+                predictiveStressEnabled: Boolean(access?.predictive_stress_enabled),
+                includeProxies,
+                onToggleIncludeProxies: setIncludeProxies,
+                manualFxOverrides,
+                onChangeManualFx: setManualFxOverrides,
+                onOpenVarStudio: access?.predictive_stress_enabled ? openVarArea : undefined
               }
             : null
         }
@@ -1867,9 +1908,10 @@ export default function App() {
                 selector: {
                   portfolio_id: savedPortfolios[0]?.id,
                   reporting_currency: adminCurrency,
-                  include_proxies: true
+                  include_proxies: includeProxies
                 },
                 currency: adminCurrency,
+                activeScopeLabel: savedPortfolios[0]?.name ?? activePortfolioDisplayName,
                 savedPortfolios,
                 groups: portfolioGroups,
                 onForbidden: handleForbidden
@@ -1879,6 +1921,52 @@ export default function App() {
       />
     </Suspense>
   ) : null;
+
+  const varTargetPortfolio = activeSavedPortfolio ?? savedPortfolios.find((p) => p.is_default) ?? savedPortfolios[0] ?? null;
+  const varSelector: UnifiedPortfolioSelector = activeWealthSelector
+    ? activeWealthSelector
+    : varTargetPortfolio
+      ? {
+          portfolio_id: varTargetPortfolio.id,
+          reporting_currency: adminCurrency,
+          include_proxies: includeProxies
+        }
+      : {
+          portfolio_key: portfolioKey,
+          reporting_currency: adminCurrency,
+          include_proxies: includeProxies
+        };
+  const varScopeLabel = activeGroup
+    ? `${activeGroup.name} (${activeGroup.kind === "dynamic" ? "Dynamic Group" : "Group"})`
+    : activeSavedPortfolio
+      ? activeSavedPortfolio.name
+      : varTargetPortfolio
+        ? varTargetPortfolio.name
+        : activePortfolioDisplayName;
+
+  const varArea =
+    isAdmin && Boolean(access?.predictive_stress_enabled) && varMounted ? (
+      <section
+        className="var-area"
+        aria-label={lang === "ja" ? "VaR & 予測ストレス" : "VaR & Predictive Stress"}
+      >
+        <h2 className="area-heading">
+          {lang === "ja" ? "1週間 モンテカルロ VaR & 予測ストレス" : "1-Week Monte Carlo VaR & Predictive Stress"}
+        </h2>
+        <Suspense fallback={null}>
+          <AdminPredictiveStressTab
+            key={`var-${sessionIsolationEpoch}`}
+            selector={varSelector}
+            currency={activeMtmValuation?.reporting_currency ?? adminCurrency}
+            activeScopeLabel={varScopeLabel}
+            activeMtmNav={activeWealthSelector ? activeMtmValuation?.nav ?? null : null}
+            savedPortfolios={savedPortfolios}
+            groups={portfolioGroups}
+            onForbidden={handleForbidden}
+          />
+        </Suspense>
+      </section>
+    ) : null;
 
   const optimizeArea = isAdmin && optimizeMounted ? (
     <Suspense fallback={null}>
@@ -2130,6 +2218,19 @@ export default function App() {
     { key: "scenario", description: lang === "ja" ? "市場イベントを試算" : "Model a market event", label: t("Scenario"), content: scenarioArea, busy: isRunning || isDecomposing },
     { key: "book", description: lang === "ja" ? "保有銘柄と過去の危機を分析" : "Inspect holdings and replay past crises", label: t("Your book"), content: bookArea },
     { key: "horizons", description: lang === "ja" ? "時間軸でシナリオを追う" : "Follow a scenario over time", label: t("Horizons"), content: horizonsArea },
+    ...(isAdmin && Boolean(access?.predictive_stress_enabled)
+      ? [
+          {
+            key: "var" as const,
+            description:
+              lang === "ja"
+                ? "1週間モンテカルロVaRと条件付きストレス"
+                : "1W Monte Carlo VaR & conditional stress",
+            label: "VaR",
+            content: varArea
+          }
+        ]
+      : []),
     ...(isAdmin ? [{ key: "optimize" as const, label: t("Optimize"), content: optimizeArea }] : []),
     {
       key: "compare",

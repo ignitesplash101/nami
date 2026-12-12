@@ -1,7 +1,7 @@
 /** Admin-only Performance, Transaction Ledger & Attribution view (Phase 8). */
 import { scaleLinear } from "d3-scale";
-import { Plus, RefreshCw, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { Plus, RefreshCw, Trash2, Upload } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError } from "../api";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
@@ -14,6 +14,7 @@ import type {
 import {
   deleteTransaction,
   evaluatePerformance,
+  importTransactions,
   listTransactions,
   recordTransaction
 } from "../wealthApi";
@@ -50,7 +51,11 @@ export function AdminPerformanceTab({
   const [txs, setTxs] = useState<TransactionRecord[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
+  const [showImport, setShowImport] = useState(false);
+  const [importCsv, setImportCsv] = useState("");
+  const [attrDim, setAttrDim] = useState<string>("security");
 
   // Add transaction form state
   const [txDate, setTxDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -143,10 +148,85 @@ export function AdminPerformanceTab({
     }
   }
 
+  async function handleImportCsv(e: React.FormEvent) {
+    e.preventDefault();
+    if (!portfolioId || !importCsv.trim()) return;
+    setError(null);
+    setNotice(null);
+    const lines = importCsv
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const parsed: TransactionRecord[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const cols = lines[i].split(",").map((c) => c.trim());
+      if (i === 0 && cols[0]?.toLowerCase().includes("date")) continue;
+      if (cols.length < 3) continue;
+      const trade_date = cols[0] || new Date().toISOString().slice(0, 10);
+      const rawKind = (cols[1] || "buy").toLowerCase() as TransactionKind;
+      const kind: TransactionKind = TX_KINDS.includes(rawKind) ? rawKind : "buy";
+      const ticker = (cols[2] || "").toUpperCase();
+      const qty = Number(cols[3] || "0") || 0;
+      const price = cols[4] ? Number(cols[4]) : null;
+      const gross = cols[5] ? Number(cols[5]) : price != null ? qty * price : 0;
+      const ccyCol = (cols[6] || currency || "USD").toUpperCase();
+      const fee = Number(cols[7] || "0") || 0;
+      const tax = Number(cols[8] || "0") || 0;
+      const notes = cols[9] || "";
+      parsed.push({
+        id: "",
+        portfolio_id: portfolioId,
+        trade_date,
+        kind,
+        ticker,
+        quantity: qty,
+        price: price != null && Number.isFinite(price) ? price : null,
+        gross_amount: Number.isFinite(gross) ? gross : 0,
+        fee,
+        tax,
+        currency: ccyCol,
+        notes,
+        idempotency_key: `csv:${portfolioId}:${trade_date}:${kind}:${ticker}:${qty}:${gross}`,
+        created_at: new Date().toISOString()
+      });
+    }
+    if (parsed.length === 0) {
+      setError(lang === "ja" ? "有効な取引行が見つかりませんでした。" : "No valid CSV transaction rows found.");
+      return;
+    }
+    try {
+      const res = await importTransactions(parsed);
+      setNotice(
+        lang === "ja"
+          ? `${res.imported}件の取引を取り込みました（重複スキップ ${res.skipped_duplicates}件）。`
+          : `Imported ${res.imported} transaction(s) (${res.skipped_duplicates} duplicates skipped).`
+      );
+      setImportCsv("");
+      setShowImport(false);
+      await load();
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "Failed to import transactions.");
+    }
+  }
+
   const ccy = perf?.reporting_currency || currency;
   const hist = perf?.nav_history ?? [];
-  const secAttr = (perf?.attribution ?? []).filter((a) => a.dimension === "security");
-  const otherAttr = (perf?.attribution ?? []).filter((a) => a.dimension !== "security");
+  const allAttr = useMemo(() => perf?.attribution ?? [], [perf?.attribution]);
+  const attrDimensions = useMemo(() => {
+    const dims = Array.from(new Set(allAttr.map((a) => a.dimension)));
+    return dims.length > 0 ? dims : ["security"];
+  }, [allAttr]);
+  const activeAttrDim = attrDimensions.includes(attrDim) ? attrDim : attrDimensions[0];
+  const chartAttrRows = useMemo(
+    () =>
+      allAttr
+        .filter((a) => a.dimension === activeAttrDim)
+        .sort((a, b) => Math.abs(b.contribution_reporting) - Math.abs(a.contribution_reporting))
+        .slice(0, 10),
+    [allAttr, activeAttrDim]
+  );
+  const secAttr = allAttr.filter((a) => a.dimension === "security");
+  const otherAttr = allAttr.filter((a) => a.dimension !== "security");
 
   return (
     <div className="wm-perf-tab">
@@ -169,9 +249,14 @@ export function AdminPerformanceTab({
         </div>
         <div className="wm-inline-row">
           {portfolioId ? (
-            <button type="button" className="ghost-button" onClick={() => setShowAdd((v) => !v)}>
-              <Plus size={14} /> {lang === "ja" ? "取引を記録" : "Record transaction"}
-            </button>
+            <>
+              <button type="button" className="ghost-button" onClick={() => setShowAdd((v) => !v)}>
+                <Plus size={14} /> {lang === "ja" ? "取引を記録" : "Record transaction"}
+              </button>
+              <button type="button" className="ghost-button" onClick={() => setShowImport((v) => !v)}>
+                <Upload size={14} /> {lang === "ja" ? "CSV一括取込" : "Import CSV"}
+              </button>
+            </>
           ) : null}
           <button type="button" className="ghost-button" disabled={busy} onClick={() => void load()}>
             <RefreshCw size={14} /> {lang === "ja" ? "更新" : "Refresh"}
@@ -180,6 +265,30 @@ export function AdminPerformanceTab({
       </div>
 
       {error ? <p className="down">{error}</p> : null}
+      {notice ? <p className="up">{notice}</p> : null}
+
+      {showImport && portfolioId ? (
+        <form className="wm-drawer-box" style={{ marginBottom: 12 }} onSubmit={(e) => void handleImportCsv(e)}>
+          <strong style={{ display: "block", marginBottom: 6 }}>
+            {lang === "ja" ? "取引履歴CSV一括取込（重複排除対応）" : "Bulk Import Transactions CSV (Idempotent)"}
+          </strong>
+          <textarea
+            rows={4}
+            style={{ width: "100%", marginBottom: 8 }}
+            value={importCsv}
+            onChange={(e) => setImportCsv(e.target.value)}
+            placeholder={"date,kind,ticker,quantity,price,gross_amount,currency,fee,tax,notes\n2026-01-15,buy,NVDA,20,135,2700,USD,0,0,Initial lot"}
+          />
+          <div className="wm-inline-row">
+            <button type="submit" className="primary-button">
+              <Upload size={14} /> {lang === "ja" ? "取込実行" : "Import transactions"}
+            </button>
+            <button type="button" className="ghost-button" onClick={() => setShowImport(false)}>
+              {lang === "ja" ? "閉じる" : "Cancel"}
+            </button>
+          </div>
+        </form>
+      ) : null}
 
       {showAdd ? (
         <form className="wm-drawer-box" onSubmit={(e) => void handleAddTx(e)}>
@@ -325,38 +434,80 @@ export function AdminPerformanceTab({
 
           {hist.length >= 2 ? (
             <div className="result-card" style={{ marginBottom: 14 }}>
-              <h4>{lang === "ja" ? "NAV & ドローダウン推移" : "Historical NAV & Drawdown"}</h4>
+              <h4>{lang === "ja" ? "NAV & ドローダウン推移" : "Historical NAV & Underwater Drawdown"}</h4>
               {(() => {
                 const W = 680;
-                const H = 190;
-                const pad = { l: 58, r: 16, t: 14, b: 26 };
+                const H = 175;
+                const pad = { l: 64, r: 16, t: 14, b: 24 };
                 const vals = hist.map((p) => p.nav);
+                const minV = Math.min(...vals) * 0.97;
+                const maxV = Math.max(...vals) * 1.03;
                 const sx = scaleLinear()
                   .domain([0, Math.max(1, hist.length - 1)])
                   .range([pad.l, W - pad.r]);
-                const sy = scaleLinear()
-                  .domain([Math.min(...vals) * 0.96, Math.max(...vals) * 1.04])
-                  .range([H - pad.b, pad.t]);
+                const sy = scaleLinear().domain([minV, maxV]).range([H - pad.b, pad.t]);
                 const navPath = hist
                   .map((pt, i) => `${i === 0 ? "M" : "L"}${sx(i).toFixed(1)},${sy(pt.nav).toFixed(1)}`)
                   .join(" ");
+                const areaPath = `${navPath} L${sx(hist.length - 1).toFixed(1)},${(H - pad.b).toFixed(1)} L${sx(0).toFixed(1)},${(H - pad.b).toFixed(1)} Z`;
+
+                const ddH = 92;
+                const ddPad = { l: 64, r: 16, t: 10, b: 22 };
+                const minDd = Math.min(-0.02, ...hist.map((p) => p.drawdown)) * 1.15;
+                const syDd = scaleLinear().domain([minDd, 0]).range([ddH - ddPad.b, ddPad.t]);
+                const ddLine = hist
+                  .map((pt, i) => `${i === 0 ? "M" : "L"}${sx(i).toFixed(1)},${syDd(pt.drawdown).toFixed(1)}`)
+                  .join(" ");
+                const ddArea = `M${sx(0).toFixed(1)},${syDd(0).toFixed(1)} ${hist
+                  .map((pt, i) => `L${sx(i).toFixed(1)},${syDd(pt.drawdown).toFixed(1)}`)
+                  .join(" ")} L${sx(hist.length - 1).toFixed(1)},${syDd(0).toFixed(1)} Z`;
+
                 return (
-                  <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Historical NAV">
-                    <path d={navPath} fill="none" stroke="var(--accent)" strokeWidth={2.2} />
-                    {hist.map((pt, i) => (
-                      <circle key={pt.date} cx={sx(i)} cy={sy(pt.nav)} r={3} fill="var(--accent)">
-                        <title>
-                          {pt.date}: {fmtMoney(pt.nav, ccy)} (DD {fmtPct(pt.drawdown, 1)})
-                        </title>
-                      </circle>
-                    ))}
-                    <text x={pad.l} y={H - 6} fontSize={10} fill="var(--muted)">
-                      {hist[0]?.date}
-                    </text>
-                    <text x={W - pad.r} y={H - 6} fontSize={10} fill="var(--muted)" textAnchor="end">
-                      {hist[hist.length - 1]?.date}
-                    </text>
-                  </svg>
+                  <>
+                    <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Historical NAV">
+                      <line x1={pad.l} y1={pad.t} x2={W - pad.r} y2={pad.t} stroke="var(--line)" strokeDasharray="3 3" />
+                      <line x1={pad.l} y1={H - pad.b} x2={W - pad.r} y2={H - pad.b} stroke="var(--line-strong)" />
+                      <text x={pad.l - 6} y={pad.t + 4} fontSize={8.5} fill="var(--muted)" textAnchor="end">
+                        {fmtMoney(maxV, ccy, true)}
+                      </text>
+                      <text x={pad.l - 6} y={H - pad.b} fontSize={8.5} fill="var(--muted)" textAnchor="end">
+                        {fmtMoney(minV, ccy, true)}
+                      </text>
+                      <path d={areaPath} fill="var(--accent-soft)" opacity={0.45} />
+                      <path d={navPath} fill="none" stroke="var(--accent)" strokeWidth={2.2} />
+                      {hist.map((pt, i) => (
+                        <circle key={pt.date} cx={sx(i)} cy={sy(pt.nav)} r={3} fill="var(--accent)">
+                          <title>
+                            {pt.date}: {fmtMoney(pt.nav, ccy)} (DD {fmtPct(pt.drawdown, 1)})
+                          </title>
+                        </circle>
+                      ))}
+                      <text x={pad.l} y={H - 6} fontSize={9.5} fill="var(--muted)">
+                        {hist[0]?.date}
+                      </text>
+                      <text x={W - pad.r} y={H - 6} fontSize={9.5} fill="var(--muted)" textAnchor="end">
+                        {hist[hist.length - 1]?.date}
+                      </text>
+                    </svg>
+                    <svg
+                      className="wm-svg"
+                      style={{ marginTop: 8 }}
+                      viewBox={`0 0 ${W} ${ddH}`}
+                      role="img"
+                      aria-label="Underwater Drawdown Curve"
+                    >
+                      <line x1={ddPad.l} y1={syDd(0)} x2={W - ddPad.r} y2={syDd(0)} stroke="var(--line-strong)" />
+                      <text x={ddPad.l - 6} y={syDd(0) + 3} fontSize={8.5} fill="var(--muted)" textAnchor="end">0%</text>
+                      <text x={ddPad.l - 6} y={ddH - ddPad.b} fontSize={8.5} fill="var(--down)" textAnchor="end">
+                        {fmtPct(minDd, 1)}
+                      </text>
+                      <path d={ddArea} fill="var(--down-soft)" opacity={0.75} />
+                      <path d={ddLine} fill="none" stroke="var(--down)" strokeWidth={1.6} />
+                      <text x={ddPad.l + 4} y={ddH - 5} fontSize={8.5} fill="var(--muted)">
+                        {lang === "ja" ? "ピークからのドローダウン (%)" : "Drawdown from running peak (%)"}
+                      </text>
+                    </svg>
+                  </>
                 );
               })()}
             </div>
@@ -379,6 +530,74 @@ export function AdminPerformanceTab({
                   </span>
                 ))}
               </div>
+            </div>
+          ) : null}
+
+          {chartAttrRows.length > 0 ? (
+            <div className="result-card" style={{ marginBottom: 14 }}>
+              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                <h4 style={{ margin: 0 }}>
+                  {lang === "ja" ? "損益寄与バーチャート" : "P&L Attribution Diverging Bars"}
+                </h4>
+                <div className="wm-inline-row" style={{ gap: 4 }}>
+                  {attrDimensions.map((dim) => (
+                    <button
+                      key={dim}
+                      type="button"
+                      className={`wm-tab${activeAttrDim === dim ? " is-active" : ""}`}
+                      style={{ padding: "3px 9px", fontSize: "0.74rem" }}
+                      onClick={() => setAttrDim(dim)}
+                    >
+                      {dim}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {(() => {
+                const W = 680;
+                const rowH = 22;
+                const pad = { l: 118, r: 105, t: 8, b: 8 };
+                const H = pad.t + chartAttrRows.length * rowH + pad.b;
+                const maxAbs = Math.max(1, ...chartAttrRows.map((r) => Math.abs(r.contribution_reporting))) * 1.1;
+                const mid = pad.l + (W - pad.l - pad.r) / 2;
+                const halfSpan = (W - pad.l - pad.r) / 2;
+                return (
+                  <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="P&L Attribution Chart">
+                    <line x1={mid} y1={pad.t} x2={mid} y2={H - pad.b} stroke="var(--line-strong)" />
+                    {chartAttrRows.map((r, idx) => {
+                      const y = pad.t + idx * rowH;
+                      const pos = r.contribution_reporting >= 0;
+                      const barW = Math.max(2, (Math.abs(r.contribution_reporting) / maxAbs) * halfSpan);
+                      const x = pos ? mid : mid - barW;
+                      return (
+                        <g key={`${r.dimension}-${r.key}`}>
+                          <text x={pad.l - 8} y={y + 14} fontSize={9.5} fill="var(--text)" textAnchor="end">
+                            {r.key.slice(0, 15)}
+                          </text>
+                          <rect
+                            x={x}
+                            y={y + 4}
+                            width={barW}
+                            height={13}
+                            rx={2}
+                            fill={pos ? "var(--up)" : "var(--down)"}
+                            opacity={0.82}
+                          />
+                          <text
+                            x={W - 8}
+                            y={y + 14}
+                            fontSize={9.5}
+                            fill={pos ? "var(--up-text)" : "var(--down-text)"}
+                            textAnchor="end"
+                          >
+                            {fmtSignedMoney(r.contribution_reporting, ccy, true)}
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </svg>
+                );
+              })()}
             </div>
           ) : null}
 

@@ -233,6 +233,15 @@ export function recordTransaction(tx: TransactionRecord): Promise<TransactionRec
   return adminJson("/api/transactions", { method: "POST", body: JSON.stringify(tx) });
 }
 
+export function importTransactions(
+  transactions: TransactionRecord[]
+): Promise<{ imported: number; skipped_duplicates: number }> {
+  return adminJson("/api/transactions/import", {
+    method: "POST",
+    body: JSON.stringify({ transactions })
+  });
+}
+
 export function deleteTransaction(id: string): Promise<{ deleted: string }> {
   return adminJson(`/api/transactions/${encodeURIComponent(id)}`, { method: "DELETE" });
 }

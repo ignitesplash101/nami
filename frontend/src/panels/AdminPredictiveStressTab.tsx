@@ -60,6 +60,8 @@ type DriverSubTab = "positions" | "factors" | "currencies" | "tags";
 export interface AdminPredictiveStressTabProps {
   selector: UnifiedPortfolioSelector;
   currency: string;
+  activeScopeLabel?: string;
+  activeMtmNav?: number | null;
   savedPortfolios: SavedPortfolioRecord[];
   groups: PortfolioGroupRecord[];
   onForbidden?: () => void;
@@ -68,6 +70,8 @@ export interface AdminPredictiveStressTabProps {
 export function AdminPredictiveStressTab({
   selector,
   currency,
+  activeScopeLabel,
+  activeMtmNav,
   savedPortfolios,
   groups,
   onForbidden
@@ -383,43 +387,69 @@ export function AdminPredictiveStressTab({
       {error ? <p className="down" role="alert">{error}</p> : null}
       {notice ? <p className="up" role="status">{notice}</p> : null}
 
+      {/* Active Target Book Context Bar */}
+      {activeScopeLabel ? (
+        <div className="wm-mtm-bar" style={{ marginBottom: 0 }}>
+          <span>
+            {isJa ? "対象ブック" : "Active target"}: <strong>{activeScopeLabel}</strong>
+          </span>
+          {activeMtmNav != null && activeMtmNav > 0 ? (
+            <span>
+              {isJa ? "ライブMTM純資産" : "Live MTM NAV"}:{" "}
+              <strong>{fmtMoney(activeMtmNav, currency)}</strong>
+            </span>
+          ) : null}
+          <span className="meta-pill">{currency}</span>
+          <span className="muted" style={{ fontSize: "0.76rem" }}>
+            {isJa
+              ? "サイドバーから保存済みポートフォリオ・グループを切替可能"
+              : "Switch saved portfolios or groups anytime from the sidebar"}
+          </span>
+        </div>
+      ) : null}
+
       {/* 3 Explicit Separated Actions */}
       <div className="ps-actions-grid">
         {/* Action 1: Statistical Baseline (No AI) */}
         <section className="result-card">
-          <h4>1. {isJa ? "統計ベースライン実行（AIなし・$0）" : "Statistical Baseline (No AI · $0)"}</h4>
-          <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
-            {isJa
-              ? "同期標準化リターンを現在ボラティリティへリスケールした1週間FHSモンテカルロ。"
-              : "1-week Filtered Historical Simulation using synchronized EWMA-rescaled returns. Zero Gemini calls."}
-          </p>
-          <div className="wm-form-grid">
-            <label>
-              <span>{isJa ? "パス数" : "Path tier"}</span>
-              <select value={tier} onChange={(e) => setTier(e.target.value as "preview" | "detailed")}>
-                <option value="preview">Preview — 10,000 paths</option>
-                <option value="detailed">Detailed — 100,000 paths</option>
-              </select>
-            </label>
-            <label>
-              <span>{isJa ? "乱数シード" : "Seed"}</span>
-              <input
-                type="number"
-                min={0}
-                value={seedInput}
-                onChange={(e) => setSeedInput(e.target.value)}
-              />
-            </label>
-            <label>
-              <span>{isJa ? `損失閾値 (${currency})` : `Custom loss threshold (${currency})`}</span>
-              <input
-                type="number"
-                min={0}
-                placeholder="e.g. 25000"
-                value={customThresholdAmt}
-                onChange={(e) => setCustomThresholdAmt(e.target.value)}
-              />
-            </label>
+          <div>
+            <div className="ps-step-head">
+              <h4 style={{ margin: 0 }}>1. {isJa ? "統計ベースライン (FHS VaR)" : "Statistical Baseline (FHS VaR)"}</h4>
+              <span className="ps-step-badge">$0 · No AI</span>
+            </div>
+            <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
+              {isJa
+                ? "同期標準化リターンを現在ボラティリティへリスケールした1週間FHSモンテカルロ。"
+                : "1-week Filtered Historical Simulation using synchronized EWMA-rescaled returns. Zero Gemini calls."}
+            </p>
+            <div className="wm-form-grid">
+              <label style={{ gridColumn: "1 / -1" }}>
+                <span>{isJa ? "パス数" : "Path tier"}</span>
+                <select value={tier} onChange={(e) => setTier(e.target.value as "preview" | "detailed")}>
+                  <option value="preview">Preview — 10,000 paths</option>
+                  <option value="detailed">Detailed — 100,000 paths</option>
+                </select>
+              </label>
+              <label>
+                <span>{isJa ? "乱数シード" : "Seed"}</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={seedInput}
+                  onChange={(e) => setSeedInput(e.target.value)}
+                />
+              </label>
+              <label>
+                <span>{isJa ? `損失閾値 (${currency})` : `Loss threshold (${currency})`}</span>
+                <input
+                  type="number"
+                  min={0}
+                  placeholder="e.g. 25000"
+                  value={customThresholdAmt}
+                  onChange={(e) => setCustomThresholdAmt(e.target.value)}
+                />
+              </label>
+            </div>
           </div>
           <button
             type="button"
@@ -438,35 +468,40 @@ export function AdminPredictiveStressTab({
 
         {/* Action 2: Explicit Gemini Scenario Refresh (with pre-dispatch cost estimate + No-AI fallback) */}
         <section className="result-card">
-          <h4>2. {isJa ? "Geminiシナリオ更新（明示的課金）" : "Refresh Scenario Set (Explicit Paid AI)"}</h4>
-          <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
-            {isJa
-              ? "保有銘柄・数量・個人情報は一切送信せず、共有市場スナップショットから1回のGemini呼出で複数シナリオを生成します。"
-              : "One shared market snapshot → one Gemini request proposing coherent multi-factor shocks. Zero holdings, quantities, or PII sent."}
-          </p>
-          <textarea
-            rows={2}
-            style={{ width: "100%", marginBottom: 8 }}
-            value={themePrompt}
-            onChange={(e) => setThemePrompt(e.target.value)}
-            placeholder="Macro theme (no holdings or personal data)..."
-          />
-          {estimate ? (
-            <div className="ps-estimate-box">
-              <span>
-                Est. input <strong>{estimate.estimated_input_tokens.toLocaleString()}</strong> tok · Max out+think{" "}
-                <strong>{estimate.max_output_tokens.toLocaleString()}</strong> tok
-              </span>
-              <span>
-                Per attempt: <strong>${estimate.estimated_cost_per_attempt_usd.toFixed(4)}</strong> · Worst-case (
-                {estimate.max_attempts}×): <strong>${estimate.worst_case_refresh_cost_usd.toFixed(4)}</strong> (cap $
-                {estimate.per_refresh_cap_usd.toFixed(2)})
-              </span>
-              {estimate.blocking_reason ? (
-                <span className="down">{estimate.blocking_reason}</span>
-              ) : null}
+          <div>
+            <div className="ps-step-head">
+              <h4 style={{ margin: 0 }}>2. {isJa ? "マクロシナリオ更新" : "Refresh Macro Scenario Set"}</h4>
+              <span className="ps-step-badge">Paid AI / $0 Fallback</span>
             </div>
-          ) : null}
+            <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
+              {isJa
+                ? "保有銘柄・数量・個人情報は一切送信せず、共有市場スナップショットから1回のGemini呼出で複数シナリオを生成します。"
+                : "One shared market snapshot → one Gemini request proposing coherent multi-factor shocks. Zero holdings, quantities, or PII sent."}
+            </p>
+            <textarea
+              rows={2}
+              style={{ width: "100%", marginBottom: 8 }}
+              value={themePrompt}
+              onChange={(e) => setThemePrompt(e.target.value)}
+              placeholder="Macro theme (no holdings or personal data)..."
+            />
+            {estimate ? (
+              <div className="ps-estimate-box">
+                <span>
+                  Est. input <strong>{estimate.estimated_input_tokens.toLocaleString()}</strong> tok · Max out+think{" "}
+                  <strong>{estimate.max_output_tokens.toLocaleString()}</strong> tok
+                </span>
+                <span>
+                  Per attempt: <strong>${estimate.estimated_cost_per_attempt_usd.toFixed(4)}</strong> · Worst-case (
+                  {estimate.max_attempts}×): <strong>${estimate.worst_case_refresh_cost_usd.toFixed(4)}</strong> (cap $
+                  {estimate.per_refresh_cap_usd.toFixed(2)})
+                </span>
+                {estimate.blocking_reason ? (
+                  <span className="down">{estimate.blocking_reason}</span>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
           <div className="wm-inline-row" style={{ marginTop: 8 }}>
             <button
               type="button"
@@ -506,89 +541,94 @@ export function AdminPredictiveStressTab({
 
         {/* Action 3: Replay Saved Scenario Set (No AI) */}
         <section className="result-card">
-          <h4>3. {isJa ? "保存済みセットをリプレイ（AIなし・$0）" : "Replay Saved Scenario Set (No AI · $0)"}</h4>
-          <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
-            {isJa
-              ? "同一シードのパスを別の保有構成・複数ブック・仮想取引前後にAI課金ゼロで再実行します。"
-              : "Rerun identical seeded paths on different books or proposed edits with zero AI spend."}
-          </p>
-          <label style={{ display: "block", marginBottom: 8 }}>
-            <span>{isJa ? "保存済みシナリオセット" : "Saved scenario set"}</span>
-            <select
-              style={{ width: "100%" }}
-              value={selectedSetId}
-              onChange={(e) => setSelectedSetId(e.target.value)}
-            >
-              {scenarioSets.length === 0 ? (
-                <option value="">{isJa ? "（未保存 — 上で作成）" : "(None saved — refresh or use fallback)"}</option>
-              ) : (
-                scenarioSets.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.market_as_of_date} · {s.scenarios.length} scenarios ·{" "}
-                    {s.source === "gemini" ? "Gemini" : "No-AI"} {s.is_stale ? " [STALE]" : ""}
-                  </option>
-                ))
-              )}
-            </select>
-          </label>
-          {selectedSet?.is_stale ? (
-            <p className="down" style={{ fontSize: "0.76rem", margin: "4px 0" }}>
-              <AlertTriangle size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-              {selectedSet.stale_reason}
+          <div>
+            <div className="ps-step-head">
+              <h4 style={{ margin: 0 }}>3. {isJa ? "保存済みセットをリプレイ" : "Replay Saved Scenario Set"}</h4>
+              <span className="ps-step-badge">$0 · Seeded Replay</span>
+            </div>
+            <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
+              {isJa
+                ? "同一シードのパスを別の保有構成・複数ブック・仮想取引前後にAI課金ゼロで再実行します。"
+                : "Rerun identical seeded paths on different books or proposed edits with zero AI spend."}
             </p>
-          ) : null}
-          <div className="wm-inline-row" style={{ marginBottom: 8 }}>
-            <label className="wm-check-label">
-              <input
-                type="checkbox"
-                checked={allowStaleReplay}
-                onChange={(e) => setAllowStaleReplay(e.target.checked)}
-              />{" "}
-              {isJa ? "古いデータの明示リプレイを許可" : "Allow stale replay"}
+            <label style={{ display: "block", marginBottom: 8 }}>
+              <span>{isJa ? "保存済みシナリオセット" : "Saved scenario set"}</span>
+              <select
+                style={{ width: "100%" }}
+                value={selectedSetId}
+                onChange={(e) => setSelectedSetId(e.target.value)}
+              >
+                {scenarioSets.length === 0 ? (
+                  <option value="">{isJa ? "（未保存 — 上で作成）" : "(None saved — refresh or use fallback)"}</option>
+                ) : (
+                  scenarioSets.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.market_as_of_date} · {s.scenarios.length} scenarios ·{" "}
+                      {s.source === "gemini" ? "Gemini" : "No-AI"} {s.is_stale ? " [STALE]" : ""}
+                    </option>
+                  ))
+                )}
+              </select>
             </label>
-            <label className="wm-check-label">
-              <input
-                type="checkbox"
-                checked={useJudgmentalMixture}
-                onChange={(e) => setUseJudgmentalMixture(e.target.checked)}
-              />{" "}
-              {isJa ? "手動ウェイト混合（未校正）" : "Specify judgmental weights"}
-            </label>
-          </div>
-          {useJudgmentalMixture && selectedSet ? (
-            <div className="ps-weights-box">
-              <div className="muted" style={{ fontSize: "0.72rem", marginBottom: 4 }}>
-                Must sum to 1.0 (labeled as uncalibrated scenario-weighted stress result):
-              </div>
-              <div className="wm-inline-row">
-                <label>
-                  <span>baseline</span>
-                  <input
-                    type="number"
-                    step="0.05"
-                    style={{ width: 64 }}
-                    value={weightInputs.baseline ?? "0.6"}
-                    onChange={(e) => setWeightInputs((p) => ({ ...p, baseline: e.target.value }))}
-                  />
-                </label>
-                {selectedSet.scenarios.map((sc) => (
-                  <label key={sc.scenario_id}>
-                    <span>{sc.scenario_id}</span>
+            {selectedSet?.is_stale ? (
+              <p className="down" style={{ fontSize: "0.76rem", margin: "4px 0" }}>
+                <AlertTriangle size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+                {selectedSet.stale_reason}
+              </p>
+            ) : null}
+            <div className="wm-inline-row" style={{ marginBottom: 8 }}>
+              <label className="wm-check-label">
+                <input
+                  type="checkbox"
+                  checked={allowStaleReplay}
+                  onChange={(e) => setAllowStaleReplay(e.target.checked)}
+                />{" "}
+                {isJa ? "古いデータの明示リプレイを許可" : "Allow stale replay"}
+              </label>
+              <label className="wm-check-label">
+                <input
+                  type="checkbox"
+                  checked={useJudgmentalMixture}
+                  onChange={(e) => setUseJudgmentalMixture(e.target.checked)}
+                />{" "}
+                {isJa ? "手動ウェイト混合（未校正）" : "Specify judgmental weights"}
+              </label>
+            </div>
+            {useJudgmentalMixture && selectedSet ? (
+              <div className="ps-weights-box">
+                <div className="muted" style={{ fontSize: "0.72rem", marginBottom: 4 }}>
+                  Must sum to 1.0 (labeled as uncalibrated scenario-weighted stress result):
+                </div>
+                <div className="wm-inline-row">
+                  <label>
+                    <span>baseline</span>
                     <input
                       type="number"
                       step="0.05"
                       style={{ width: 64 }}
-                      value={weightInputs[sc.scenario_id] ?? "0.2"}
-                      onChange={(e) =>
-                        setWeightInputs((p) => ({ ...p, [sc.scenario_id]: e.target.value }))
-                      }
+                      value={weightInputs.baseline ?? "0.6"}
+                      onChange={(e) => setWeightInputs((p) => ({ ...p, baseline: e.target.value }))}
                     />
                   </label>
-                ))}
+                  {selectedSet.scenarios.map((sc) => (
+                    <label key={sc.scenario_id}>
+                      <span>{sc.scenario_id}</span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        style={{ width: 64 }}
+                        value={weightInputs[sc.scenario_id] ?? "0.2"}
+                        onChange={(e) =>
+                          setWeightInputs((p) => ({ ...p, [sc.scenario_id]: e.target.value }))
+                        }
+                      />
+                    </label>
+                  ))}
+                </div>
               </div>
-            </div>
-          ) : null}
-          <div className="wm-inline-row">
+            ) : null}
+          </div>
+          <div className="wm-inline-row" style={{ marginTop: 8 }}>
             <button
               type="button"
               className="primary-button"
@@ -618,6 +658,46 @@ export function AdminPredictiveStressTab({
           </div>
         </section>
       </div>
+
+      {/* Selected Scenario Set Shock Preview */}
+      {selectedSet && selectedSet.scenarios.length > 0 ? (
+        <section className="result-card">
+          <div className="wm-inline-row" style={{ justifyContent: "space-between" }}>
+            <strong style={{ fontSize: "0.86rem" }}>
+              {isJa ? "選択中のシナリオセット内訳" : "Selected Scenario Set Preview"} ·{" "}
+              <code>{selectedSet.market_as_of_date}</code> ({selectedSet.source === "gemini" ? "Gemini" : "No-AI Fallback"})
+            </strong>
+            <span className="meta-pill">
+              {selectedSet.scenarios.length} {isJa ? "シナリオ" : "scenarios"} · {selectedSet.horizon_weeks}W
+            </span>
+          </div>
+          <div className="ps-scenario-preview">
+            {selectedSet.scenarios.map((sc) => (
+              <div key={sc.scenario_id} className="ps-scenario-card">
+                <strong>{sc.title}</strong>
+                {sc.market_hypothesis ? (
+                  <span className="muted" style={{ lineHeight: 1.35 }}>
+                    {sc.market_hypothesis.slice(0, 140)}
+                    {sc.market_hypothesis.length > 140 ? "…" : ""}
+                  </span>
+                ) : null}
+                <div className="wm-inline-row" style={{ gap: 4, marginTop: 2 }}>
+                  {sc.factor_shocks.slice(0, 6).map((fs) => (
+                    <span key={fs.factor} className="wm-tag-pill">
+                      <code>{fs.factor}</code>{" "}
+                      <strong className={fs.shock < 0 ? "down" : "up"}>
+                        {fs.unit === "yield_change"
+                          ? `${fs.shock >= 0 ? "+" : ""}${Math.round(fs.shock * 10000)}bp`
+                          : fmtPct(fs.shock, 1, true)}
+                      </strong>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {/* Multi-Book Selection + Non-Destructive Hypothetical Position Edits */}
       <div className="wm-grid-2" style={{ marginTop: 12 }}>
@@ -673,7 +753,7 @@ export function AdminPredictiveStressTab({
         <section className="result-card">
           <h4>{isJa ? "仮想ポジション変更（保存保有は非変更）" : "Proposed Position Change (Before vs. After · Non-Destructive)"}</h4>
           <div className="wm-form-grid">
-            <label>
+            <label style={{ gridColumn: "1 / -1" }}>
               <span>Action</span>
               <select
                 value={editAction}
@@ -790,13 +870,70 @@ export function AdminPredictiveStressTab({
             ) : null}
           </div>
 
-          {/* Baseline vs Conditional Loss Quantiles & Tail Means Table */}
+          {/* Executive 4-Card Hero VaR / ES KPI Strip */}
+          <div className="wm-strip">
+            <div className="wm-kpi">
+              <span className="wm-kpi-label">{isJa ? "1週間 95% VaR" : "1W VaR 95%"}</span>
+              <span className="wm-kpi-val down">{fmtMoney(activeMetric.var_95_reporting, ccy)}</span>
+              <span className="wm-kpi-sub">
+                {fmtPct(activeMetric.var_95_pct, 2)} of NAV · ±{fmtPct(activeMetric.var_95_se_pct, 2)} SE
+              </span>
+            </div>
+            <div className="wm-kpi">
+              <span className="wm-kpi-label">{isJa ? "1週間 95% ES (CVaR)" : "1W Expected Shortfall 95%"}</span>
+              <span className="wm-kpi-val down">{fmtMoney(activeMetric.es_95_reporting, ccy)}</span>
+              <span className="wm-kpi-sub">
+                {fmtPct(activeMetric.es_95_pct, 2)} of NAV · ±{fmtPct(activeMetric.es_95_se_pct, 2)} SE
+              </span>
+            </div>
+            <div className="wm-kpi">
+              <span className="wm-kpi-label">{isJa ? "1週間 99% VaR" : "1W VaR 99%"}</span>
+              <span className="wm-kpi-val down">{fmtMoney(activeMetric.var_99_reporting, ccy)}</span>
+              <span className="wm-kpi-sub">
+                {fmtPct(activeMetric.var_99_pct, 2)} of NAV · ±{fmtPct(activeMetric.var_99_se_pct, 2)} SE
+              </span>
+            </div>
+            <div className="wm-kpi">
+              <span className="wm-kpi-label">{isJa ? "1週間 99% ES (テール平均)" : "1W Expected Shortfall 99%"}</span>
+              <span className="wm-kpi-val down">{fmtMoney(activeMetric.es_99_reporting, ccy)}</span>
+              <span className="wm-kpi-sub">
+                {fmtPct(activeMetric.es_99_pct, 2)} of NAV
+                {activeMetric.delta_vs_baseline_es99_reporting != null
+                  ? ` · Δ ${fmtSignedMoney(activeMetric.delta_vs_baseline_es99_reporting, ccy, true)}`
+                  : ` · ±${fmtPct(activeMetric.es_99_se_pct, 2)} SE`}
+              </span>
+            </div>
+          </div>
+
+          {/* Baseline vs Conditional Loss Quantiles & Tail Means Table + Comparison Chart */}
           <div className="result-card" style={{ marginBottom: 12 }}>
-            <h4>
-              {isJa
-                ? `ベースライン VaR/ES と条件付きストレス損失比較 — ${activeBook.book_name}`
-                : `Baseline VaR/ES vs. Conditional Stress Loss Quantiles — ${activeBook.book_name}`}
-            </h4>
+            <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+              <h4 style={{ margin: 0 }}>
+                {isJa
+                  ? `ベースライン VaR/ES と条件付きストレス損失比較 — ${activeBook.book_name}`
+                  : `Baseline VaR/ES vs. Conditional Stress Loss Quantiles — ${activeBook.book_name}`}
+              </h4>
+              <span className="muted" style={{ fontSize: "0.75rem" }}>
+                {isJa ? "行またはバーをクリックして分布・寄与を切替" : "Click any row or bar to inspect distribution & tail drivers"}
+              </span>
+            </div>
+            {(() => {
+              const allMetrics = [
+                activeBook.baseline,
+                ...activeBook.conditional_scenarios,
+                ...(activeBook.weighted_mixture ? [activeBook.weighted_mixture] : [])
+              ];
+              return allMetrics.length > 1 ? (
+                <div style={{ marginBottom: 12 }}>
+                  <ScenarioTailComparisonSvg
+                    metrics={allMetrics}
+                    activeKey={activeMetricKey}
+                    currency={ccy}
+                    onSelect={setActiveMetricKey}
+                  />
+                </div>
+              ) : null;
+            })()}
             <TableScroll>
               <table className="data-table">
                 <thead>
@@ -968,35 +1105,70 @@ export function AdminPredictiveStressTab({
             </div>
 
             {driverTab === "positions" ? (
-              <TableScroll>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Ticker</th>
-                      <th>CCY</th>
-                      <th className="num">Weight</th>
-                      <th className="num">Tail Mean Loss</th>
-                      <th className="num">Share of ES99</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {activeMetric.tail_drivers.positions.slice(0, 15).map((p) => (
-                      <tr key={p.position_id}>
-                        <td>
-                          <strong>{p.ticker}</strong>{" "}
-                          <span className="muted" style={{ fontSize: "0.75rem" }}>{p.name}</span>
-                        </td>
-                        <td>{p.currency}</td>
-                        <td className="num">{fmtPct(p.weight, 1)}</td>
-                        <td className={`num ${p.tail_mean_loss_reporting > 0 ? "down" : "up"}`}>
-                          {fmtMoney(p.tail_mean_loss_reporting, ccy)} ({fmtPct(p.tail_mean_loss_pct_of_nav, 2)})
-                        </td>
-                        <td className="num">{fmtPct(p.share_of_es99, 1)}</td>
+              <>
+                {activeMetric.tail_drivers.positions.length > 0 ? (
+                  <div style={{ marginBottom: 10 }}>
+                    <TailRiskComparisonSvg
+                      title={
+                        isJa
+                          ? "銘柄別：資本ウェイト vs ES99 テールリスク寄与率"
+                          : "Capital Weight vs. Share of Worst-1% Tail Loss (ES99)"
+                      }
+                      rows={activeMetric.tail_drivers.positions.slice(0, 10).map((p) => ({
+                        id: p.position_id,
+                        label: p.ticker,
+                        capitalPct: p.weight,
+                        tailSharePct: p.share_of_es99,
+                        lossAmt: p.tail_mean_loss_reporting
+                      }))}
+                      currency={ccy}
+                    />
+                  </div>
+                ) : null}
+                <TableScroll>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Ticker / Tags</th>
+                        <th>CCY</th>
+                        <th className="num">Weight</th>
+                        <th className="num">Tail Mean Loss (ES99)</th>
+                        <th className="num">Share of ES99</th>
+                        <th className="num">Tail Risk / Cap</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </TableScroll>
+                    </thead>
+                    <tbody>
+                      {activeMetric.tail_drivers.positions.slice(0, 15).map((p) => {
+                        const ratio = Math.abs(p.weight) > 1e-4 ? p.share_of_es99 / Math.abs(p.weight) : null;
+                        return (
+                          <tr key={p.position_id}>
+                            <td>
+                              <strong>{p.ticker}</strong>{" "}
+                              <span className="muted" style={{ fontSize: "0.75rem" }}>{p.name}</span>
+                              {p.tags.length > 0 ? (
+                                <div className="wm-inline-row" style={{ gap: 3, marginTop: 2 }}>
+                                  {p.tags.slice(0, 4).map((tg) => (
+                                    <span key={tg} className="wm-tag-pill">#{tg}</span>
+                                  ))}
+                                </div>
+                              ) : null}
+                            </td>
+                            <td>{p.currency}</td>
+                            <td className="num">{fmtPct(p.weight, 1)}</td>
+                            <td className={`num ${p.tail_mean_loss_reporting > 0 ? "down" : "up"}`}>
+                              {fmtMoney(p.tail_mean_loss_reporting, ccy)} ({fmtPct(p.tail_mean_loss_pct_of_nav, 2)})
+                            </td>
+                            <td className="num"><strong>{fmtPct(p.share_of_es99, 1)}</strong></td>
+                            <td className={`num ${ratio != null && ratio > 1.25 ? "down" : ""}`}>
+                              {ratio != null ? `${ratio.toFixed(2)}×` : "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </TableScroll>
+              </>
             ) : null}
 
             {driverTab === "factors" ? (
@@ -1009,6 +1181,42 @@ export function AdminPredictiveStressTab({
                   Reconciliation gap:{" "}
                   <code>{activeMetric.tail_drivers.es99_reconciliation_gap_reporting.toFixed(4)}</code>
                 </p>
+                {activeMetric.tail_drivers.factors.length > 0 ? (
+                  <div style={{ marginBottom: 10 }}>
+                    <FactorTailBarSvg
+                      rows={[
+                        ...activeMetric.tail_drivers.factors.slice(0, 8).map((f) => ({
+                          id: f.factor,
+                          label: f.factor,
+                          lossAmt: f.tail_mean_loss_reporting,
+                          sharePct: f.share_of_es99,
+                          anchored: f.is_anchored
+                        })),
+                        {
+                          id: "__residual__",
+                          label: "Idio / Resid",
+                          lossAmt: activeMetric.tail_drivers.residual_tail_loss_reporting,
+                          sharePct:
+                            activeMetric.es_99_reporting > 1e-6
+                              ? activeMetric.tail_drivers.residual_tail_loss_reporting / activeMetric.es_99_reporting
+                              : 0,
+                          anchored: false
+                        },
+                        {
+                          id: "__fx__",
+                          label: "FX Transl.",
+                          lossAmt: activeMetric.tail_drivers.fx_translation_tail_loss_reporting,
+                          sharePct:
+                            activeMetric.es_99_reporting > 1e-6
+                              ? activeMetric.tail_drivers.fx_translation_tail_loss_reporting / activeMetric.es_99_reporting
+                              : 0,
+                          anchored: false
+                        }
+                      ]}
+                      currency={ccy}
+                    />
+                  </div>
+                ) : null}
                 <TableScroll>
                   <table className="data-table">
                     <thead>
@@ -1046,30 +1254,58 @@ export function AdminPredictiveStressTab({
             ) : null}
 
             {driverTab === "currencies" ? (
-              <TableScroll>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Currency</th>
-                      <th className="num">Exposure</th>
-                      <th className="num">Tail Mean Loss</th>
-                      <th className="num">Share of ES99</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {activeMetric.tail_drivers.currencies.map((c) => (
-                      <tr key={c.currency}>
-                        <td><strong>{c.currency}</strong></td>
-                        <td className="num">{fmtMoney(c.exposure_reporting, ccy)} ({fmtPct(c.exposure_weight, 1)})</td>
-                        <td className={`num ${c.tail_mean_loss_reporting > 0 ? "down" : "up"}`}>
-                          {fmtMoney(c.tail_mean_loss_reporting, ccy)}
-                        </td>
-                        <td className="num">{fmtPct(c.share_of_es99, 1)}</td>
+              <>
+                {activeMetric.tail_drivers.currencies.length > 0 ? (
+                  <div style={{ marginBottom: 10 }}>
+                    <TailRiskComparisonSvg
+                      title={
+                        isJa
+                          ? "通貨別：保有比率 vs ES99 テールリスク寄与率"
+                          : "Currency Exposure Weight vs. Share of ES99"
+                      }
+                      rows={activeMetric.tail_drivers.currencies.map((c) => ({
+                        id: c.currency,
+                        label: c.currency,
+                        capitalPct: c.exposure_weight,
+                        tailSharePct: c.share_of_es99,
+                        lossAmt: c.tail_mean_loss_reporting
+                      }))}
+                      currency={ccy}
+                    />
+                  </div>
+                ) : null}
+                <TableScroll>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Currency</th>
+                        <th className="num">Exposure</th>
+                        <th className="num">Tail Mean Loss</th>
+                        <th className="num">Share of ES99</th>
+                        <th className="num">Tail Risk / Cap</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </TableScroll>
+                    </thead>
+                    <tbody>
+                      {activeMetric.tail_drivers.currencies.map((c) => {
+                        const ratio = Math.abs(c.exposure_weight) > 1e-4 ? c.share_of_es99 / Math.abs(c.exposure_weight) : null;
+                        return (
+                          <tr key={c.currency}>
+                            <td><strong>{c.currency}</strong></td>
+                            <td className="num">{fmtMoney(c.exposure_reporting, ccy)} ({fmtPct(c.exposure_weight, 1)})</td>
+                            <td className={`num ${c.tail_mean_loss_reporting > 0 ? "down" : "up"}`}>
+                              {fmtMoney(c.tail_mean_loss_reporting, ccy)}
+                            </td>
+                            <td className="num"><strong>{fmtPct(c.share_of_es99, 1)}</strong></td>
+                            <td className={`num ${ratio != null && ratio > 1.25 ? "down" : ""}`}>
+                              {ratio != null ? `${ratio.toFixed(2)}×` : "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </TableScroll>
+              </>
             ) : null}
 
             {driverTab === "tags" ? (
@@ -1077,29 +1313,64 @@ export function AdminPredictiveStressTab({
                 <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
                   {activeMetric.tail_drivers.tag_overlap_explanation}
                 </p>
+                {activeMetric.tail_drivers.tags.length > 0 ? (
+                  <div style={{ marginBottom: 10 }}>
+                    <TailRiskComparisonSvg
+                      title={
+                        isJa
+                          ? "タグ・テーマ別：資本ウェイト vs ES99 テールリスク寄与率（重複許容）"
+                          : "Tag / Theme Weight vs. Share of ES99 (Overlapping Thematic)"
+                      }
+                      rows={activeMetric.tail_drivers.tags.slice(0, 10).map((t) => ({
+                        id: t.tag,
+                        label: `#${t.tag}`,
+                        capitalPct: t.exposure_weight,
+                        tailSharePct: t.share_of_es99,
+                        lossAmt: t.tail_mean_loss_reporting
+                      }))}
+                      currency={ccy}
+                    />
+                  </div>
+                ) : null}
                 <TableScroll>
                   <table className="data-table">
                     <thead>
                       <tr>
                         <th>Tag</th>
                         <th className="num">Positions</th>
-                        <th className="num">Exposure</th>
-                        <th className="num">Tail Mean Loss</th>
+                        <th className="num">Exposure (% NAV)</th>
+                        <th className="num">Tail Mean Loss (ES99)</th>
+                        <th className="num">Tag Tail Loss %</th>
                         <th className="num">Share of ES99</th>
+                        <th className="num">Tail Risk / Cap</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {activeMetric.tail_drivers.tags.map((t) => (
-                        <tr key={t.tag}>
-                          <td><strong>#{t.tag}</strong></td>
-                          <td className="num">{t.position_count}</td>
-                          <td className="num">{fmtMoney(t.exposure_reporting, ccy)}</td>
-                          <td className={`num ${t.tail_mean_loss_reporting > 0 ? "down" : "up"}`}>
-                            {fmtMoney(t.tail_mean_loss_reporting, ccy)}
-                          </td>
-                          <td className="num">{fmtPct(t.share_of_es99, 1)}</td>
-                        </tr>
-                      ))}
+                      {activeMetric.tail_drivers.tags.map((t) => {
+                        const tagLossPct =
+                          t.exposure_reporting > 1e-4 ? t.tail_mean_loss_reporting / t.exposure_reporting : null;
+                        const ratio =
+                          Math.abs(t.exposure_weight) > 1e-4 ? t.share_of_es99 / Math.abs(t.exposure_weight) : null;
+                        return (
+                          <tr key={t.tag}>
+                            <td><strong>#{t.tag}</strong></td>
+                            <td className="num">{t.position_count}</td>
+                            <td className="num">
+                              {fmtMoney(t.exposure_reporting, ccy)} ({fmtPct(t.exposure_weight, 1)})
+                            </td>
+                            <td className={`num ${t.tail_mean_loss_reporting > 0 ? "down" : "up"}`}>
+                              {fmtMoney(t.tail_mean_loss_reporting, ccy)}
+                            </td>
+                            <td className={`num ${tagLossPct != null && tagLossPct > 0 ? "down" : "up"}`}>
+                              {tagLossPct != null ? fmtPct(-tagLossPct, 1, true) : "—"}
+                            </td>
+                            <td className="num"><strong>{fmtPct(t.share_of_es99, 1)}</strong></td>
+                            <td className={`num ${ratio != null && ratio > 1.25 ? "down" : ""}`}>
+                              {ratio != null ? `${ratio.toFixed(2)}×` : "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </TableScroll>
@@ -1285,15 +1556,21 @@ function LossDistributionSvg({
 }) {
   const bins = metric.histogram;
   const W = 480;
-  const H = 200;
-  const pad = { l: 42, r: 16, t: 18, b: 30 };
+  const H = 224;
+  const pad = { l: 42, r: 22, t: 30, b: 38 };
   const minX = Math.min(...bins.map((b) => b.bin_start_pct), baseline.var_95_pct);
   const maxX = Math.max(...bins.map((b) => b.bin_end_pct), metric.es_99_pct, baseline.es_99_pct);
   const spanX = Math.max(0.01, maxX - minX);
   const maxP = Math.max(0.01, ...bins.map((b) => b.probability));
 
-  const sx = scaleLinear().domain([minX - spanX * 0.04, maxX + spanX * 0.06]).range([pad.l, W - pad.r]);
+  const sx = scaleLinear().domain([minX - spanX * 0.04, maxX + spanX * 0.08]).range([pad.l, W - pad.r]);
   const sy = scaleLinear().domain([0, maxP * 1.15]).range([H - pad.b, pad.t]);
+  const ticks = sx.ticks(5);
+  const showBaseRef = metric.metric_kind !== "fhs_baseline";
+  const x95 = sx(metric.var_95_pct);
+  const x99 = sx(metric.var_99_pct);
+  const xEs99 = sx(metric.es_99_pct);
+  const es99Overlap = Math.abs(xEs99 - x95) < 58;
 
   return (
     <svg
@@ -1303,6 +1580,14 @@ function LossDistributionSvg({
       aria-label={`Loss distribution for ${metric.label}`}
     >
       <line x1={pad.l} y1={H - pad.b} x2={W - pad.r} y2={H - pad.b} stroke="var(--line-strong)" />
+      {ticks.map((tk) => (
+        <g key={tk}>
+          <line x1={sx(tk)} y1={H - pad.b} x2={sx(tk)} y2={H - pad.b + 4} stroke="var(--line-strong)" />
+          <text x={sx(tk)} y={H - pad.b + 15} fontSize={8.5} fill="var(--muted)" textAnchor="middle">
+            {fmtPct(tk, 0)}
+          </text>
+        </g>
+      ))}
       {bins.map((b, i) => {
         const x1 = sx(b.bin_start_pct);
         const x2 = sx(b.bin_end_pct);
@@ -1327,34 +1612,264 @@ function LossDistributionSvg({
           </rect>
         );
       })}
+      {/* Baseline ES99 reference line when inspecting conditional stress */}
+      {showBaseRef ? (
+        <line
+          x1={sx(baseline.es_99_pct)}
+          y1={pad.t}
+          x2={sx(baseline.es_99_pct)}
+          y2={H - pad.b}
+          stroke="var(--muted)"
+          strokeDasharray="2 3"
+          strokeWidth={1.1}
+        />
+      ) : null}
       {/* VaR 95 marker */}
       <line
-        x1={sx(metric.var_95_pct)}
+        x1={x95}
         y1={pad.t}
-        x2={sx(metric.var_95_pct)}
+        x2={x95}
         y2={H - pad.b}
         stroke="var(--warn)"
         strokeDasharray="3 3"
         strokeWidth={1.3}
       />
-      <text x={sx(metric.var_95_pct)} y={pad.t - 4} fontSize={9} fill="var(--warn)" textAnchor="middle">
-        Q95
+      <text x={x95} y={13} fontSize={8.5} fill="var(--warn)" textAnchor="middle">
+        VaR95 {fmtPct(metric.var_95_pct, 1)}
       </text>
+      {/* VaR 99 marker */}
+      <line
+        x1={x99}
+        y1={pad.t}
+        x2={x99}
+        y2={H - pad.b}
+        stroke="var(--accent-2)"
+        strokeDasharray="2 2"
+        strokeWidth={1.2}
+      />
       {/* ES 99 marker */}
       <line
-        x1={sx(metric.es_99_pct)}
+        x1={xEs99}
         y1={pad.t}
-        x2={sx(metric.es_99_pct)}
+        x2={xEs99}
         y2={H - pad.b}
         stroke="var(--down)"
-        strokeWidth={1.6}
+        strokeWidth={1.7}
       />
-      <text x={sx(metric.es_99_pct)} y={pad.t - 4} fontSize={9} fill="var(--down)" textAnchor="middle">
-        ES99 ({fmtPct(metric.es_99_pct, 1)})
+      <text
+        x={Math.min(W - pad.r - 4, Math.max(pad.l + 24, xEs99))}
+        y={es99Overlap ? 24 : 13}
+        fontSize={8.5}
+        fontWeight={600}
+        fill="var(--down)"
+        textAnchor="middle"
+      >
+        ES99 {fmtPct(metric.es_99_pct, 1)}
       </text>
-      <text x={W / 2} y={H - 6} fontSize={10} fill="var(--muted)" textAnchor="middle">
+      <text x={W / 2} y={H - 5} fontSize={9.5} fill="var(--muted)" textAnchor="middle">
         1-Week Portfolio Loss (% of NAV, positive = loss)
       </text>
+    </svg>
+  );
+}
+
+/** Side-by-side 1W VaR 95% and ES 99% horizontal comparison bars across Baseline & Conditional scenarios. */
+function ScenarioTailComparisonSvg({
+  metrics,
+  activeKey,
+  currency,
+  onSelect
+}: {
+  metrics: DistributionRiskMetrics[];
+  activeKey: string;
+  currency: string;
+  onSelect: (key: string) => void;
+}) {
+  const W = 680;
+  const rowH = 34;
+  const pad = { l: 175, r: 120, t: 22, b: 12 };
+  const H = pad.t + metrics.length * rowH + pad.b;
+  const maxPct = Math.max(0.05, ...metrics.map((m) => Math.max(m.es_99_pct, m.var_95_pct))) * 1.1;
+  const sx = scaleLinear().domain([0, maxPct]).range([pad.l, W - pad.r]);
+
+  return (
+    <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Baseline vs Conditional Stress VaR95 and ES99">
+      <rect x={pad.l} y={6} width={10} height={7} rx={2} fill="var(--warn)" opacity={0.85} />
+      <text x={pad.l + 14} y={13} fontSize={9} fill="var(--muted)">1W VaR 95%</text>
+      <rect x={pad.l + 90} y={6} width={10} height={7} rx={2} fill="var(--down)" opacity={0.85} />
+      <text x={pad.l + 104} y={13} fontSize={9} fill="var(--muted)">1W ES 99% (Worst 1% Tail Mean)</text>
+      {metrics.map((m, idx) => {
+        const mKey =
+          m.metric_kind === "scenario_weighted_stress_result"
+            ? "weighted_mixture"
+            : (m.scenario_id ?? "baseline");
+        const selected = activeKey === mKey;
+        const y = pad.t + idx * rowH;
+        const w95 = Math.max(2, sx(Math.max(0, m.var_95_pct)) - pad.l);
+        const wEs = Math.max(2, sx(Math.max(0, m.es_99_pct)) - pad.l);
+        const shortLbl = m.label.length > 26 ? `${m.label.slice(0, 25)}…` : m.label;
+        return (
+          <g key={mKey} style={{ cursor: "pointer" }} onClick={() => onSelect(mKey)}>
+            {selected ? (
+              <rect
+                x={4}
+                y={y - 2}
+                width={W - 8}
+                height={rowH - 2}
+                rx={5}
+                fill="var(--accent-soft)"
+              />
+            ) : null}
+            <text
+              x={pad.l - 8}
+              y={y + 15}
+              fontSize={10}
+              fontWeight={selected ? 600 : 400}
+              fill="var(--text)"
+              textAnchor="end"
+            >
+              {shortLbl}
+            </text>
+            <rect x={pad.l} y={y + 3} width={w95} height={9} rx={2} fill="var(--warn)" opacity={0.82}>
+              <title>{m.label} VaR95: {fmtMoney(m.var_95_reporting, currency)} ({fmtPct(m.var_95_pct, 2)})</title>
+            </rect>
+            <rect x={pad.l} y={y + 14} width={wEs} height={11} rx={2} fill="var(--down)" opacity={0.85}>
+              <title>{m.label} ES99: {fmtMoney(m.es_99_reporting, currency)} ({fmtPct(m.es_99_pct, 2)})</title>
+            </rect>
+            <text x={pad.l + wEs + 6} y={y + 23} fontSize={9.5} fontWeight={600} fill="var(--down)">
+              {fmtMoney(m.es_99_reporting, currency, true)} ({fmtPct(m.es_99_pct, 1)})
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+/** Dual horizontal bar chart comparing Capital Weight % vs Share of Worst-1% Tail Risk (ES99) for Positions, Tags, or Currencies. */
+function TailRiskComparisonSvg({
+  title,
+  rows,
+  currency
+}: {
+  title: string;
+  rows: Array<{ id: string; label: string; capitalPct: number; tailSharePct: number; lossAmt: number }>;
+  currency: string;
+}) {
+  const W = 680;
+  const rowH = 26;
+  const pad = { l: 118, r: 155, t: 24, b: 8 };
+  const H = pad.t + rows.length * rowH + pad.b;
+  const maxPct = Math.max(0.15, ...rows.map((r) => Math.max(Math.abs(r.capitalPct), Math.abs(r.tailSharePct)))) * 1.1;
+  const sx = scaleLinear().domain([0, maxPct]).range([pad.l, W - pad.r]);
+
+  return (
+    <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={title}>
+      <text x={10} y={14} fontSize={9.5} fontWeight={600} fill="var(--text-2)">{title}</text>
+      <rect x={W - 152} y={7} width={9} height={7} rx={2} fill="var(--muted)" opacity={0.55} />
+      <text x={W - 139} y={14} fontSize={8.5} fill="var(--muted)">Cap Wt</text>
+      <rect x={W - 88} y={7} width={9} height={7} rx={2} fill="var(--down)" opacity={0.85} />
+      <text x={W - 75} y={14} fontSize={8.5} fill="var(--muted)">ES99 Share</text>
+      {rows.map((r, idx) => {
+        const y = pad.t + idx * rowH;
+        const wCap = Math.max(1, sx(Math.max(0, r.capitalPct)) - pad.l);
+        const wTail = Math.max(1, sx(Math.max(0, r.tailSharePct)) - pad.l);
+        const ratio = Math.abs(r.capitalPct) > 1e-4 ? r.tailSharePct / Math.abs(r.capitalPct) : null;
+        const hot = ratio != null && ratio > 1.25;
+        return (
+          <g key={r.id}>
+            <text x={pad.l - 8} y={y + 15} fontSize={10} fontWeight={500} fill="var(--text)" textAnchor="end">
+              {r.label.slice(0, 15)}
+            </text>
+            <rect x={pad.l} y={y + 3} width={wCap} height={7} rx={2} fill="var(--muted)" opacity={0.48}>
+              <title>{r.label} Capital Weight: {fmtPct(r.capitalPct, 1)}</title>
+            </rect>
+            <rect
+              x={pad.l}
+              y={y + 12}
+              width={wTail}
+              height={9}
+              rx={2}
+              fill={hot ? "var(--down)" : "var(--accent)"}
+              opacity={0.85}
+            >
+              <title>
+                {r.label} ES99 Share: {fmtPct(r.tailSharePct, 1)} ({fmtMoney(r.lossAmt, currency)})
+              </title>
+            </rect>
+            <text
+              x={W - 8}
+              y={y + 16}
+              fontSize={9.5}
+              fill={hot ? "var(--down)" : "var(--text-2)"}
+              fontWeight={hot ? 600 : 400}
+              textAnchor="end"
+            >
+              {fmtPct(r.tailSharePct, 1)} · {fmtMoney(r.lossAmt, currency, true)}
+              {ratio != null ? ` (${ratio.toFixed(1)}×)` : ""}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+/** Ranked horizontal bar chart for Factor + Residual + FX ES99 tail loss attribution. */
+function FactorTailBarSvg({
+  rows,
+  currency
+}: {
+  rows: Array<{ id: string; label: string; lossAmt: number; sharePct: number; anchored: boolean }>;
+  currency: string;
+}) {
+  const W = 680;
+  const rowH = 22;
+  const pad = { l: 105, r: 120, t: 10, b: 8 };
+  const H = pad.t + rows.length * rowH + pad.b;
+  const maxAbs = Math.max(1, ...rows.map((r) => Math.abs(r.lossAmt))) * 1.1;
+  const mid = pad.l + (W - pad.l - pad.r) * 0.25;
+  const maxRight = W - pad.r - mid;
+  const maxLeft = mid - pad.l;
+
+  return (
+    <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Factor ES99 Tail Loss Decomposition">
+      <line x1={mid} y1={pad.t} x2={mid} y2={H - pad.b} stroke="var(--line-strong)" />
+      {rows.map((r, idx) => {
+        const y = pad.t + idx * rowH;
+        const isLoss = r.lossAmt >= 0;
+        const barW = isLoss
+          ? Math.max(2, (r.lossAmt / maxAbs) * maxRight)
+          : Math.max(2, (Math.abs(r.lossAmt) / maxAbs) * maxLeft);
+        const x = isLoss ? mid : mid - barW;
+        return (
+          <g key={r.id}>
+            <text x={pad.l - 8} y={y + 14} fontSize={9.5} fill="var(--text)" textAnchor="end">
+              {r.label.slice(0, 14)}
+            </text>
+            <rect
+              x={x}
+              y={y + 4}
+              width={barW}
+              height={13}
+              rx={2}
+              fill={isLoss ? (r.anchored ? "var(--down)" : "var(--accent)") : "var(--up)"}
+              opacity={0.82}
+            >
+              <title>{r.label}: {fmtMoney(r.lossAmt, currency)} ({fmtPct(r.sharePct, 1)} of ES99)</title>
+            </rect>
+            <text
+              x={W - 8}
+              y={y + 14}
+              fontSize={9.5}
+              fill={isLoss ? "var(--down)" : "var(--up)"}
+              textAnchor="end"
+            >
+              {fmtMoney(r.lossAmt, currency, true)} ({fmtPct(r.sharePct, 1)})
+            </text>
+          </g>
+        );
+      })}
     </svg>
   );
 }

@@ -1,8 +1,9 @@
 /** Admin-only Interactive What-If Portfolio Workspace (Phase 12). */
 import { Play, Plus, Save, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ApiError } from "../api";
 import { useLanguage } from "../i18n";
+import { TableScroll } from "../TableScroll";
 import type {
   UnifiedPortfolioSelector,
   WhatIfAction,
@@ -37,7 +38,9 @@ export function AdminWhatIfTab({
   const [error, setError] = useState<string | null>(null);
 
   // Quick-add draft controls
-  const [kind, setKind] = useState<"buy_shares" | "sell_shares" | "cashflow" | "fx_override" | "price_shock">("sell_shares");
+  const [kind, setKind] = useState<
+    "buy_shares" | "sell_shares" | "set_weight" | "cashflow" | "fx_override" | "price_shock"
+  >("sell_shares");
   const [ticker, setTicker] = useState("NVDA");
   const [numVal, setNumVal] = useState("10");
   const [actCcy, setActCcy] = useState(currency || "USD");
@@ -58,6 +61,9 @@ export function AdminWhatIfTab({
     } else if (kind === "sell_shares") {
       if (!ticker.trim()) return;
       next = { type: "sell_shares", ticker: ticker.trim().toUpperCase(), shares: Math.abs(v) };
+    } else if (kind === "set_weight") {
+      if (!ticker.trim()) return;
+      next = { type: "set_weight", ticker: ticker.trim().toUpperCase(), weight: Math.max(0, v) / 100 };
     } else if (kind === "cashflow") {
       next = { type: "cashflow", amount_reporting: v, currency: actCcy };
     } else if (kind === "fx_override") {
@@ -100,6 +106,31 @@ export function AdminWhatIfTab({
 
   const ccy = sim?.reporting_currency || currency;
 
+  const positionDiffs = useMemo(() => {
+    if (!sim) return [];
+    const byTicker = new Map<
+      string,
+      { ticker: string; beforeMtm: number; afterMtm: number; beforeWt: number; afterWt: number }
+    >();
+    for (const p of sim.before.positions) {
+      const k = p.ticker.toUpperCase();
+      const cur = byTicker.get(k) ?? { ticker: k, beforeMtm: 0, afterMtm: 0, beforeWt: 0, afterWt: 0 };
+      cur.beforeMtm += p.reporting_market_value ?? 0;
+      cur.beforeWt += p.weight_nav ?? 0;
+      byTicker.set(k, cur);
+    }
+    for (const p of sim.after.positions) {
+      const k = p.ticker.toUpperCase();
+      const cur = byTicker.get(k) ?? { ticker: k, beforeMtm: 0, afterMtm: 0, beforeWt: 0, afterWt: 0 };
+      cur.afterMtm += p.reporting_market_value ?? 0;
+      cur.afterWt += p.weight_nav ?? 0;
+      byTicker.set(k, cur);
+    }
+    return Array.from(byTicker.values())
+      .map((r) => ({ ...r, deltaMtm: r.afterMtm - r.beforeMtm, deltaWt: r.afterWt - r.beforeWt }))
+      .sort((a, b) => Math.abs(b.deltaMtm) - Math.abs(a.deltaMtm));
+  }, [sim]);
+
   return (
     <div className="wm-whatif-tab">
       <div className="result-card" style={{ marginBottom: 14 }}>
@@ -111,18 +142,25 @@ export function AdminWhatIfTab({
               value={kind}
               onChange={(e) =>
                 setKind(
-                  e.target.value as "buy_shares" | "sell_shares" | "cashflow" | "fx_override" | "price_shock"
+                  e.target.value as
+                    | "buy_shares"
+                    | "sell_shares"
+                    | "set_weight"
+                    | "cashflow"
+                    | "fx_override"
+                    | "price_shock"
                 )
               }
             >
               <option value="buy_shares">{lang === "ja" ? "株数買い増し" : "Buy Shares"}</option>
               <option value="sell_shares">{lang === "ja" ? "株数売却" : "Sell Shares"}</option>
+              <option value="set_weight">{lang === "ja" ? "目標ウェイト指定 (%)" : "Set Target Weight (%)"}</option>
               <option value="cashflow">{lang === "ja" ? "現金入出金" : "Deposit / Withdraw Cash"}</option>
               <option value="fx_override">{lang === "ja" ? "為替レート仮定" : "Override FX Rate"}</option>
               <option value="price_shock">{lang === "ja" ? "価格変動 (%)" : "Hypothetical Price Move (%)"}</option>
             </select>
           </label>
-          {kind === "buy_shares" || kind === "sell_shares" || kind === "price_shock" ? (
+          {kind === "buy_shares" || kind === "sell_shares" || kind === "set_weight" || kind === "price_shock" ? (
             <label>
               <span>Ticker</span>
               <input value={ticker} onChange={(e) => setTicker(e.target.value)} placeholder="NVDA" />
@@ -145,17 +183,21 @@ export function AdminWhatIfTab({
                 ? lang === "ja"
                   ? "株数"
                   : "Shares"
-                : kind === "cashflow"
+                : kind === "set_weight"
                   ? lang === "ja"
-                    ? "金額 (+/-)"
-                    : "Amount (+/-)"
-                  : kind === "fx_override"
+                    ? "目標比率 (%)"
+                    : "Target Wt (%)"
+                  : kind === "cashflow"
                     ? lang === "ja"
-                      ? "対表示通貨レート"
-                      : "FX Rate"
-                    : lang === "ja"
-                      ? "変動率 (%)"
-                      : "Move (%)"}
+                      ? "金額 (+/-)"
+                      : "Amount (+/-)"
+                    : kind === "fx_override"
+                      ? lang === "ja"
+                        ? "対表示通貨レート"
+                        : "FX Rate"
+                      : lang === "ja"
+                        ? "変動率 (%)"
+                        : "Move (%)"}
             </span>
             <input type="number" step="any" value={numVal} onChange={(e) => setNumVal(e.target.value)} />
           </label>
@@ -242,6 +284,49 @@ export function AdminWhatIfTab({
               {fmtPct(sim.worst_stress_before, 1, true)} → {fmtPct(sim.worst_stress_after, 1, true)}
             </span>
           </div>
+        </div>
+      ) : null}
+
+      {sim && positionDiffs.length > 0 ? (
+        <div className="result-card" style={{ marginBottom: 14 }}>
+          <h4>{lang === "ja" ? "ポジション別 Before → After 差分" : "Position-Level Before vs. After Shift"}</h4>
+          <TableScroll>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Ticker</th>
+                  <th className="num">{lang === "ja" ? "変更前 MTM (比率)" : "Before MTM (Wt)"}</th>
+                  <th className="num">{lang === "ja" ? "変更後 MTM (比率)" : "After MTM (Wt)"}</th>
+                  <th className="num">{lang === "ja" ? "差分" : "Delta"}</th>
+                  <th style={{ width: 110 }}>{lang === "ja" ? "構成比変化" : "Weight Shift"}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {positionDiffs.slice(0, 16).map((row) => (
+                  <tr key={row.ticker}>
+                    <td><strong>{row.ticker}</strong></td>
+                    <td className="num">
+                      {fmtMoney(row.beforeMtm, ccy, true)} ({fmtPct(row.beforeWt, 1)})
+                    </td>
+                    <td className="num">
+                      <strong>{fmtMoney(row.afterMtm, ccy, true)}</strong> ({fmtPct(row.afterWt, 1)})
+                    </td>
+                    <td className={`num ${row.deltaMtm > 0.01 ? "up" : row.deltaMtm < -0.01 ? "down" : ""}`}>
+                      {fmtSignedMoney(row.deltaMtm, ccy, true)} ({fmtPct(row.deltaWt, 1, true)})
+                    </td>
+                    <td>
+                      <div className="wm-bar-track">
+                        <div
+                          className="wm-bar-fill"
+                          style={{ width: `${Math.min(100, Math.abs(row.afterWt) * 100)}%` }}
+                        />
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableScroll>
         </div>
       ) : null}
 

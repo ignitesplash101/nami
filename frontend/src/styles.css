@@ -7121,8 +7121,15 @@ th.sortable.num button {
 .wm-mtm-bar label.wm-inline-row { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; width: auto; margin: 0; white-space: nowrap; }
 .wm-mtm-bar input[type="checkbox"] { width: 15px; height: 15px; min-height: 0; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .wm-mtm-bar select { width: auto; }
-.wm-tag-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: .72rem; border: 1px solid var(--line); background: var(--surface-2); color: var(--text-2); }
+.wm-tag-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: .74rem; border: 1px solid var(--line); background: var(--surface-2); color: var(--text-2); }
+.wm-tag-pill input[type="checkbox"] { width: 14px; height: 14px; min-height: 0; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.wm-tag-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.wm-bulk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; margin-bottom: 10px; border: 1px solid var(--accent-2-line); border-radius: 10px; background: var(--accent-soft); font-size: .8rem; }
+.wm-bar-track { height: 7px; border-radius: 999px; background: var(--surface-2); overflow: hidden; min-width: 72px; }
+.wm-bar-fill { height: 100%; border-radius: 999px; background: var(--accent); }
 .wm-inline-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wm-inline-row > select, .wm-inline-row > input:not([type="checkbox"]) { width: auto; max-width: 100%; }
+.wm-tag-label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .wm-heat-cell { font-size: .75rem; text-align: center; font-variant-numeric: tabular-nums; border-radius: 4px; padding: 4px 6px; }
 .wm-drawer-box { padding: 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface-2); margin-top: 10px; }
 .wm-check-label { display: inline-flex; align-items: center; gap: 6px; font-size: .8rem; color: var(--text-2); cursor: pointer; }
@@ -7133,8 +7140,12 @@ th.sortable.num button {
 .ps-workbench > *, .ps-workbench .result-card { min-width: 0; max-width: 100%; }
 .ps-banner { border-left: 3px solid var(--accent-2); background: var(--inset); }
 .ps-budget-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.ps-actions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; min-width: 0; }
-.ps-actions-grid > * { min-width: 0; }
+.ps-actions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr)); gap: 12px; min-width: 0; }
+.ps-actions-grid > * { min-width: 0; display: flex; flex-direction: column; justify-content: space-between; }
+.ps-step-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.ps-step-badge { font-size: .7rem; font-weight: 600; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--surface-2); color: var(--text-2); white-space: nowrap; }
+.ps-scenario-preview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px; margin-top: 8px; }
+.ps-scenario-card { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: .76rem; display: flex; flex-direction: column; gap: 4px; }
 .ps-estimate-box, .ps-weights-box { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; font-size: .8rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 @media (max-width: 1079.98px) {
   .wm-tab, .ps-workbench button { min-height: 44px; }
