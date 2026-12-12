@@ -13,6 +13,8 @@ interface SleeveOption {
   label: string;
   shock: number;
   note: string;
+  available: boolean;
+  source: "cash" | "explicit" | "implied" | "trim" | "unavailable";
 }
 
 function signedPercent(value: number): string {
@@ -22,13 +24,15 @@ function signedPercent(value: number): string {
 /** Instant zero-LLM linear what-if & hedge explorer for any user (including
  * visitors). Scales total P&L by a shock severity multiplier and shifts a
  * configurable slice into CASH, defensive factor ETFs (using the scenario's
- * own proposed shocks), or trims the top losing holding — without touching
+ * explicit shock or covariance-implied completion, never phantom 0%), or trims
+ * the top losing holding (capped at its actual weight) — without touching
  * canonical results, cache state, or exports. */
 export function WhatIfStrip({
   totalPnl,
   nav,
   currency,
   factorShocks,
+  completedShocks,
   holdings,
   byTickerTotal
 }: {
@@ -36,6 +40,7 @@ export function WhatIfStrip({
   nav: number | null;
   currency: string;
   factorShocks?: FactorShock[];
+  completedShocks?: Record<string, number> | null;
   holdings?: Record<string, number>;
   byTickerTotal?: Record<string, number>;
 }) {
@@ -51,12 +56,20 @@ export function WhatIfStrip({
     return map;
   }, [factorShocks]);
 
+  const { hasShorts, isDollarNeutral } = useMemo(() => {
+    if (!holdings) return { hasShorts: false, isDollarNeutral: false };
+    const weights = Object.values(holdings);
+    const shortExists = weights.some((w) => w < -1e-9);
+    const net = weights.reduce((acc, w) => acc + w, 0);
+    return { hasShorts: shortExists, isDollarNeutral: shortExists && Math.abs(net) < 0.05 };
+  }, [holdings]);
+
   const worstHolding = useMemo(() => {
     if (!holdings || !byTickerTotal) return null;
     let best: { ticker: string; weight: number; pnl: number } | null = null;
     for (const [ticker, pnl] of Object.entries(byTickerTotal)) {
       const weight = holdings[ticker] ?? 0;
-      if (weight <= 0 || pnl >= 0) continue;
+      if (Math.abs(weight) <= 1e-9 || pnl >= 0) continue;
       if (!best || pnl < best.pnl) {
         best = { ticker, weight, pnl };
       }
@@ -64,12 +77,19 @@ export function WhatIfStrip({
     return best;
   }, [holdings, byTickerTotal]);
 
+  const trimMaxPct = useMemo(() => {
+    if (!worstHolding) return 50;
+    return Math.max(1, Math.min(50, Math.round(Math.abs(worstHolding.weight) * 100)));
+  }, [worstHolding]);
+
   const sleeveOptions = useMemo<SleeveOption[]>(() => {
     const base: SleeveOption[] = [
       {
         key: "CASH",
         label: "CASH",
         shock: 0,
+        available: true,
+        source: "cash",
         note: lang === "ja" ? "ショック 0.00%" : "0.00% shock"
       }
     ];
@@ -82,49 +102,109 @@ export function WhatIfStrip({
       { key: "XLE", label: "XLE" }
     ];
     for (const c of candidates) {
-      const shock = shockByFactor[c.key] ?? 0;
-      base.push({
-        key: c.key,
-        label: c.label,
-        shock,
-        note:
-          c.key in shockByFactor
-            ? lang === "ja"
+      if (c.key in shockByFactor) {
+        const shock = shockByFactor[c.key];
+        base.push({
+          key: c.key,
+          label: c.label,
+          shock,
+          available: true,
+          source: "explicit",
+          note:
+            lang === "ja"
               ? `シナリオ想定 ${signedPercent(shock)}`
               : `${signedPercent(shock)} scenario shock`
-            : lang === "ja"
-              ? "0%（シナリオ未指定）"
-              : "0% (unshocked in scenario)"
-      });
+        });
+      } else if (
+        completedShocks &&
+        c.key in completedShocks &&
+        Number.isFinite(completedShocks[c.key])
+      ) {
+        const shock = completedShocks[c.key];
+        base.push({
+          key: c.key,
+          label: c.label,
+          shock,
+          available: true,
+          source: "implied",
+          note:
+            lang === "ja"
+              ? `共分散推計 ${signedPercent(shock)}（未指定ファクター補完）`
+              : `${signedPercent(shock)} covariance-implied (unshocked in scenario)`
+        });
+      } else {
+        base.push({
+          key: c.key,
+          label: c.label,
+          shock: 0,
+          available: false,
+          source: "unavailable",
+          note:
+            lang === "ja"
+              ? "シナリオ未指定・補完データなし（利用不可）"
+              : "Unavailable — not shocked and no covariance completion on this payload"
+        });
+      }
     }
     if (worstHolding) {
+      const isShort = worstHolding.weight < 0;
+      const absW = Math.abs(worstHolding.weight);
       base.push({
         key: "TRIM_WORST",
-        label: lang === "ja" ? `${worstHolding.ticker} を圧縮` : `Trim ${worstHolding.ticker}`,
+        label: isShort
+          ? lang === "ja"
+            ? `${worstHolding.ticker} を買戻し`
+            : `Cover ${worstHolding.ticker}`
+          : lang === "ja"
+            ? `${worstHolding.ticker} を圧縮`
+            : `Trim ${worstHolding.ticker}`,
         shock: 0,
-        note:
-          lang === "ja"
-            ? `${worstHolding.ticker} の最大 ${formatPercent(worstHolding.weight, 1)} をキャッシュへ振替`
-            : `Moves up to ${formatPercent(worstHolding.weight, 1)} of ${worstHolding.ticker} to CASH`
+        available: true,
+        source: "trim",
+        note: isShort
+          ? lang === "ja"
+            ? `${worstHolding.ticker} のショート最大 ${formatPercent(absW, 1)} を買戻し`
+            : `Covers up to ${formatPercent(absW, 1)} short notional in ${worstHolding.ticker}`
+          : lang === "ja"
+            ? `${worstHolding.ticker} の最大 ${formatPercent(absW, 1)} をキャッシュへ振替`
+            : `Moves up to ${formatPercent(absW, 1)} of ${worstHolding.ticker} to CASH`
       });
     }
     return base;
-  }, [factorShocks, shockByFactor, worstHolding, lang]);
+  }, [factorShocks, shockByFactor, completedShocks, worstHolding, lang]);
 
   const activeSleeve =
-    sleeveOptions.find((opt) => opt.key === sleeve) ?? sleeveOptions[0];
+    sleeveOptions.find((opt) => opt.key === sleeve && opt.available) ?? sleeveOptions[0];
 
-  const shiftFrac = cashPct / 100;
+  const sliderMax = activeSleeve.key === "TRIM_WORST" ? trimMaxPct : 50;
+  const sliderStep = activeSleeve.key === "TRIM_WORST" && sliderMax < 5 ? 1 : 5;
+  const effectiveCashPct = Math.min(cashPct, sliderMax);
+  const shiftPresets = useMemo(() => {
+    if (activeSleeve.key !== "TRIM_WORST") return [0, 10, 20, 30, 40];
+    const base = [0, 10, 20, 30, 40].filter((p) => p <= sliderMax);
+    if (!base.includes(sliderMax)) base.push(sliderMax);
+    return base;
+  }, [activeSleeve.key, sliderMax]);
+
+  const shiftFrac = effectiveCashPct / 100;
   const scaledPnl = useMemo(() => {
+    let raw: number;
     if (activeSleeve.key === "TRIM_WORST" && worstHolding) {
-      const trimmedWeight = Math.min(shiftFrac, worstHolding.weight);
-      const removedRatio = worstHolding.weight > 0 ? trimmedWeight / worstHolding.weight : 0;
-      return (totalPnl - worstHolding.pnl * removedRatio) * scale;
+      const absW = Math.abs(worstHolding.weight);
+      const trimmedWeight = Math.min(shiftFrac, absW);
+      const removedRatio = absW > 0 ? trimmedWeight / absW : 0;
+      raw = (totalPnl - worstHolding.pnl * removedRatio) * scale;
+    } else if (isDollarNeutral && activeSleeve.key === "CASH") {
+      // On dollar-neutral L/S books, raising cash de-grosses the book proportionally.
+      raw = totalPnl * scale * (1 - shiftFrac);
+    } else {
+      raw = totalPnl * scale * (1 - shiftFrac) + activeSleeve.shock * scale * shiftFrac;
     }
-    return totalPnl * scale * (1 - shiftFrac) + activeSleeve.shock * scale * shiftFrac;
-  }, [activeSleeve, worstHolding, shiftFrac, totalPnl, scale]);
+    // Long-only equity portfolios cannot lose more than 100% of NAV (limited liability).
+    return !hasShorts ? Math.max(-1.0, raw) : raw;
+  }, [activeSleeve, worstHolding, shiftFrac, totalPnl, scale, hasShorts, isDollarNeutral]);
 
-  const isModified = scale !== 1 || cashPct !== 0;
+  const isModified = scale !== 1 || effectiveCashPct !== 0;
   const diffPnl = scaledPnl - totalPnl;
   const stressedNav = nav != null ? nav * (1 + scaledPnl) : null;
   const tone = scaledPnl < 0 ? "down" : scaledPnl > 0 ? "up" : "";
@@ -145,7 +225,7 @@ export function WhatIfStrip({
           <span>{t("Quick What-If")}</span>
           <span className="whatif-pill">
             {scale.toFixed(2).replace(/\.00$/, "")}×
-            {cashPct > 0 ? ` · ${cashPct}% ${activeSleeve.label}` : ""}
+            {effectiveCashPct > 0 ? ` · ${effectiveCashPct}% ${activeSleeve.label}` : ""}
           </span>
           {isModified ? (
             <strong className={`whatif-preview-val ${tone}`}>
@@ -206,24 +286,24 @@ export function WhatIfStrip({
                   {activeSleeve.key === "CASH" ? t("Cash cushion") : t("Hedge / rebalance shift")}
                 </label>
                 <span className="whatif-readout">
-                  {cashPct}% {activeSleeve.label}
+                  {effectiveCashPct}% {activeSleeve.label}
                 </span>
               </div>
               <input
                 id="whatif-cash-slider"
                 type="range"
                 min={0}
-                max={50}
-                step={5}
-                value={cashPct}
+                max={sliderMax}
+                step={sliderStep}
+                value={effectiveCashPct}
                 onChange={(event) => setCashPct(Number(event.target.value))}
               />
               <div className="whatif-presets">
-                {[0, 10, 20, 30, 40].map((pct) => (
+                {shiftPresets.map((pct) => (
                   <button
                     key={pct}
                     type="button"
-                    className={`whatif-preset${cashPct === pct ? " is-selected" : ""}`}
+                    className={`whatif-preset${effectiveCashPct === pct ? " is-selected" : ""}`}
                     onClick={() => setCashPct(pct)}
                   >
                     {pct}%
@@ -242,16 +322,21 @@ export function WhatIfStrip({
                     key={opt.key}
                     type="button"
                     className={`whatif-preset${activeSleeve.key === opt.key ? " is-selected" : ""}`}
+                    disabled={!opt.available}
                     onClick={() => {
                       setSleeve(opt.key);
-                      if (cashPct === 0 && opt.key !== "CASH") setCashPct(10);
+                      const maxForOpt = opt.key === "TRIM_WORST" ? trimMaxPct : 50;
+                      const seed = cashPct === 0 && opt.key !== "CASH" ? 10 : cashPct;
+                      setCashPct(Math.min(seed, maxForOpt));
                     }}
                     title={opt.note}
                   >
                     {opt.label}
-                    {opt.key !== "CASH" && opt.key !== "TRIM_WORST" && opt.key in shockByFactor
+                    {opt.source === "explicit"
                       ? ` (${signedPercent(opt.shock)})`
-                      : ""}
+                      : opt.source === "implied"
+                        ? ` (~${signedPercent(opt.shock)})`
+                        : ""}
                   </button>
                 ))}
               </div>

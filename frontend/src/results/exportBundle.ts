@@ -54,6 +54,12 @@ function baseFiles({
       ["citations", result.citations.length],
       ["selected_analogs", result.analogs_selected.length],
       ["idio_band_1sigma", result.pnl_uncertainty?.band_1sigma ?? null],
+      ["idio_vol_method", result.pnl_uncertainty?.idio_vol_method ?? null],
+      ["plausibility_band", result.shock_completion?.plausibility_band ?? null],
+      [
+        "plausibility_student_t_p",
+        result.shock_completion?.student_t_tail_prob ?? null
+      ],
       ["severity_worst", result.severity_ladder?.worst_pnl ?? null],
       ["severity_base", result.severity_ladder?.base_pnl ?? null],
       ["severity_best", result.severity_ladder?.best_pnl ?? null],
@@ -86,6 +92,8 @@ function baseFiles({
       "envelope_mean",
       "envelope_p10",
       "envelope_p90",
+      "envelope_min",
+      "envelope_max",
       "envelope_count"
     ],
     rows: [...factorKeys].map((factor) => {
@@ -103,6 +111,8 @@ function baseFiles({
         envelopeRow?.mean ?? null,
         envelopeRow?.p10 ?? null,
         envelopeRow?.p90 ?? null,
+        envelopeRow?.min ?? null,
+        envelopeRow?.max ?? null,
         envelopeRow?.count ?? null
       ];
     })

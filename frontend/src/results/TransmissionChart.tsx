@@ -3,8 +3,10 @@ import { ChevronDown } from "lucide-react";
 import { formatPercent, formatSignedCurrency } from "../charts";
 import { GLOSSARY } from "../copy/glossary";
 import { InfoTip } from "../copy/InfoTip";
+import { formatFactorShock } from "../factors";
 import { useLanguage } from "../i18n";
 import type { TransmissionModel, TransmissionRow } from "../impact";
+import type { FactorMetadataMap } from "../types";
 
 function signedPercent(value: number, digits = 2): string {
   return `${value > 0 ? "+" : ""}${formatPercent(value, digits)}`;
@@ -22,7 +24,8 @@ export function TransmissionChart({
   nav,
   currency,
   degraded,
-  initialRows
+  initialRows,
+  factorMeta
 }: {
   model: TransmissionModel;
   showDollars: boolean;
@@ -30,6 +33,7 @@ export function TransmissionChart({
   currency: string;
   degraded: boolean;
   initialRows: number;
+  factorMeta?: FactorMetadataMap;
 }) {
   const { lang, ja, t } = useLanguage();
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -64,9 +68,13 @@ export function TransmissionChart({
           const detailId = `${idBase}-${row.id}`;
           const stemLeft = Math.min(row.strip.zeroPct, row.strip.shockPct);
           const stemWidth = Math.abs(row.strip.shockPct - row.strip.zeroPct);
+          const fmtMove = (value: number) =>
+            row.kind === "factor"
+              ? formatFactorShock(row.key, value, factorMeta, 1)
+              : signedPercent(value, 1);
           const analogSpan = row.analogs.length
             ? `; in ${row.analogs.length} matched events it moved ${row.analogs
-                .map((analog) => signedPercent(analog.value, 1))
+                .map((analog) => fmtMove(analog.value))
                 .join(", ")}`
             : "";
           const severityKey = SEVERITY_COPY[row.severity];
@@ -84,7 +92,7 @@ export function TransmissionChart({
                 className="tx-row-button"
                 aria-expanded={open}
                 aria-controls={detailId}
-                aria-label={`${localizedLabel}: scenario move ${signedPercent(row.shock, 1)}${analogSpan}; effect on P&L ${fmtEffect(row.contribution)}. ${open ? "Hide" : "Show"} reasoning.`}
+                aria-label={`${localizedLabel}: scenario move ${fmtMove(row.shock)}${analogSpan}; effect on P&L ${fmtEffect(row.contribution)}. ${open ? "Hide" : "Show"} reasoning.`}
                 onClick={() => setExpanded(open ? null : row.id)}
               >
                 <span className="tx-name">
@@ -119,13 +127,13 @@ export function TransmissionChart({
                           key={analog.eventId}
                           className="tx-strip-analog"
                           style={{ left: `${analog.pct}%` }}
-                          title={`${evName}: ${signedPercent(analog.value, 1)}`}
+                          title={`${evName}: ${fmtMove(analog.value)}`}
                         />
                       );
                     })}
                     <span className="tx-strip-shock" style={{ left: `${row.strip.shockPct}%` }} />
                   </span>
-                  <span className="tx-value tx-shock-value">{signedPercent(row.shock, 1)}</span>
+                  <span className="tx-value tx-shock-value">{fmtMove(row.shock)}</span>
                 </span>
                 <span className="tx-impact">
                   <span className="tx-bar-track">
@@ -151,7 +159,7 @@ export function TransmissionChart({
                         <span>
                           {lang === "ja" ? ja?.events[analog.eventId] ?? analog.name : analog.name}
                         </span>
-                        <strong>{signedPercent(analog.value, 1)}</strong>
+                        <strong>{fmtMove(analog.value)}</strong>
                       </li>
                     ))}
                   </ul>
@@ -171,8 +179,16 @@ export function TransmissionChart({
                 {row.range ? (
                   <p className="muted">
                     {lang === "ja"
-                      ? `典型的な類似イベント範囲 (p10–p90): ${signedPercent(row.range.low, 1)} 〜 ${signedPercent(row.range.high, 1)}`
-                      : `Typical matched-event range (p10–p90): ${signedPercent(row.range.low, 1)} to ${signedPercent(row.range.high, 1)}.`}
+                      ? `典型的な類似イベント範囲 (p10–p90): ${fmtMove(row.range.low)} 〜 ${fmtMove(row.range.high)}${
+                          row.range.min !== undefined && row.range.max !== undefined
+                            ? `（全観測幅 ${fmtMove(row.range.min)} 〜 ${fmtMove(row.range.max)}）`
+                            : ""
+                        }`
+                      : `Typical matched-event range (p10–p90): ${fmtMove(row.range.low)} to ${fmtMove(row.range.high)}${
+                          row.range.min !== undefined && row.range.max !== undefined
+                            ? ` (hard bounds ${fmtMove(row.range.min)} to ${fmtMove(row.range.max)})`
+                            : ""
+                        }.`}
                   </p>
                 ) : null}
               </div>
@@ -215,6 +231,9 @@ export function TransmissionChart({
       <div className="tx-legend">
         <span className="tx-key">
           <span className="tx-key-shock" aria-hidden="true" /> {t("Scenario move")}
+          <InfoTip label={t("About the scenario move")}>
+            {moveGlossary.plain} {moveGlossary.detail}
+          </InfoTip>
         </span>
         {model.analogCount ? (
           <span className="tx-key">
@@ -225,11 +244,8 @@ export function TransmissionChart({
           <span className="tx-key-range" aria-hidden="true" /> {t("Typical range (p10–p90)")}
         </span>
         <span className="tx-key-note">
-          {t("Each move is scaled to its own history; effects share one scale.")}
-          <InfoTip label="About the scenario move">
-            {moveGlossary.plain} {moveGlossary.detail}
-          </InfoTip>
-          <InfoTip label="About the effect on your P&L">
+          <span>{t("Each move is scaled to its own history; effects share one scale.")}</span>
+          <InfoTip label={t("About the effect on your P&L")}>
             {effectGlossary.plain} {degraded ? effectGlossary.naiveDetail : effectGlossary.detail}
           </InfoTip>
         </span>

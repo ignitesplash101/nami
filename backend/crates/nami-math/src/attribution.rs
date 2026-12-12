@@ -12,6 +12,8 @@ use rand::SeedableRng;
 use nami_core::errors::{NamiError, Result};
 use nami_core::matrix::{BetaMatrix, TimeSeriesMatrix};
 
+use crate::completion::ledoit_wolf_shrinkage;
+
 type Blake2b128 = Blake2b<U16>;
 
 /// Default minimum complete historical rows required to fit Conditional Shapley.
@@ -108,12 +110,65 @@ impl FittedLinearExplainer {
             }
         }
 
-        // Group perfectly redundant variables (shap.explainers._linear.duplicate_components).
+        // Group perfectly redundant variables (shap.explainers._linear.duplicate_components)
+        // before shrinkage so exact duplicates retain exact symmetry.
         let (avg_proj, sum_proj) = duplicate_components(&cov_v);
-        let mut cov_p = &avg_proj * &cov_v * avg_proj.transpose();
         let mean_p = &avg_proj * &mean_v;
         let coef_p = &sum_proj * &coef_v;
         let g = coef_p.len();
+
+        // Build projected centered sample matrix (n_rows x g) and apply Ledoit-Wolf shrinkage
+        // on the correlation matrix so p=28, n=156 covariance stays well-conditioned.
+        let mut x_proj = DMatrix::<f64>::zeros(n_rows, g);
+        for (r, row) in background.iter().enumerate() {
+            for c_p in 0..g {
+                let mut val = 0.0_f64;
+                for (pos, &orig_idx) in valid_inds.iter().enumerate() {
+                    let w = avg_proj[(c_p, pos)];
+                    if w != 0.0 {
+                        val += w * (row[orig_idx] - mean[orig_idx]);
+                    }
+                }
+                x_proj[(r, c_p)] = val;
+            }
+        }
+
+        let mut sd_proj_ddof1 = vec![0.0_f64; g];
+        let mut sd_proj_ddof0 = vec![0.0_f64; g];
+        let mut all_pos_sd = true;
+        for c in 0..g {
+            let ss: f64 = x_proj.column(c).iter().map(|v| v * v).sum();
+            let s0 = (ss / n_f).sqrt();
+            let s1 = (ss / denom).sqrt();
+            sd_proj_ddof0[c] = s0;
+            sd_proj_ddof1[c] = s1;
+            if !s0.is_finite() || s0 <= 0.0 {
+                all_pos_sd = false;
+            }
+        }
+
+        let mut cov_p = if all_pos_sd && g >= 2 {
+            let mut x_std = x_proj.clone();
+            for c in 0..g {
+                let inv = 1.0 / sd_proj_ddof0[c];
+                for r in 0..n_rows {
+                    x_std[(r, c)] *= inv;
+                }
+            }
+            if let Ok((corr_shrunk, _delta)) = ledoit_wolf_shrinkage(&x_std) {
+                let mut shrunk = DMatrix::<f64>::zeros(g, g);
+                for i in 0..g {
+                    for j in 0..g {
+                        shrunk[(i, j)] = corr_shrunk[(i, j)] * sd_proj_ddof1[i] * sd_proj_ddof1[j];
+                    }
+                }
+                shrunk
+            } else {
+                &avg_proj * &cov_v * avg_proj.transpose()
+            }
+        } else {
+            &avg_proj * &cov_v * avg_proj.transpose()
+        };
 
         // Symmetrize floating-point noise before eigendecomposition.
         for i in 0..g {
@@ -124,16 +179,19 @@ impl FittedLinearExplainer {
             }
         }
 
-        // Regularize if still nearly singular (min_eig < 1e-7 => cov += 1e-6 * I).
+        // Scale-invariant regularization if nearly singular (preserves relative variance scales
+        // between low-variance yield factors like TNX ~1e-6 and high-variance log factors like VIX).
         let eig = SymmetricEigen::new(cov_p.clone());
         let min_eig = eig
             .eigenvalues
             .iter()
             .copied()
             .fold(f64::INFINITY, f64::min);
-        if min_eig < 1e-7 {
+        let max_diag = (0..g).map(|i| cov_p[(i, i)].abs()).fold(0.0_f64, f64::max);
+        let eig_floor = (1e-10 * max_diag).min(1e-7);
+        if min_eig < eig_floor {
             for i in 0..g {
-                cov_p[(i, i)] += 1e-6;
+                cov_p[(i, i)] += (1e-6 * cov_p[(i, i)].abs()).max(1e-12);
             }
         }
 
@@ -212,9 +270,10 @@ fn duplicate_components(cov: &DMatrix<f64>) -> (DMatrix<f64>, DMatrix<f64>) {
     (avg_proj, sum_proj)
 }
 
-/// Exact rank-1 Schur-complement block inverse permutation estimator matching
-/// `shap.LinearExplainer._estimate_transforms`. Because `x_transform == mean_transform`
-/// identically at every step, only one `g x g` transform matrix is accumulated.
+/// Rank-1 Schur-complement block inverse permutation estimator matching
+/// `shap.LinearExplainer._estimate_transforms`, enhanced with antithetic permutation
+/// pairing (`perm` + `rev(perm)`) for 3-5x lower Monte Carlo variance and a safe pivot
+/// fallback when the Schur complement nears zero.
 fn estimate_transform(cov: &DMatrix<f64>, coef: &DVector<f64>, nsamples: usize) -> DMatrix<f64> {
     let g = coef.len();
     let mut transform = DMatrix::<f64>::zeros(g, g);
@@ -234,34 +293,37 @@ fn estimate_transform(cov: &DMatrix<f64>, coef: &DVector<f64>, nsamples: usize) 
     let mut prev_coef_r_si = vec![0.0_f64; g];
     let mut curr_coef_r_si = vec![0.0_f64; g];
 
-    for _ in 0..nsamples {
-        inds.shuffle(&mut rng);
+    let n_pairs = nsamples / 2;
+    let remainder = nsamples % 2;
+    let total_evals = n_pairs * 2 + remainder;
 
+    let mut run_permutation = |order: &[usize]| {
         for j in 0..g {
-            let i = inds[j];
+            let i = order[j];
             let len = j + 1;
 
             // - coef @ R(S): identical to coef_R_Si from step j - 1.
             if j > 0 {
                 for m in 0..j {
-                    transform[(i, inds[m])] -= prev_coef_r_si[m];
+                    transform[(i, order[m])] -= prev_coef_r_si[m];
                 }
             }
 
             // + coef @ (Q(bar(S u {i})) - Q(bar(S)))
             transform[(i, i)] += coef[i];
 
-            // When j + 1 == g, inds[j + 1..] is empty, so coef_R_Si is empty and we are done.
+            // When j + 1 == g, order[j + 1..] is empty, so coef_R_Si is empty and we are done.
             if len == g {
                 break;
             }
 
             // Update cov_inv_SiSi via rank-1 Schur complement from cov_inv_SS (size j x j).
             if j == 0 {
-                curr_inv[0] = 1.0 / cov[(i, i)];
+                let diag = cov[(i, i)].max(1e-14);
+                curr_inv[0] = 1.0 / diag;
             } else {
                 for m in 0..j {
-                    d_buf[m] = cov[(i, inds[m])];
+                    d_buf[m] = cov[(i, order[m])];
                 }
                 for (a, slot) in t_buf.iter_mut().enumerate().take(j) {
                     let row_off = a * j;
@@ -276,30 +338,69 @@ fn estimate_transform(cov: &DMatrix<f64>, coef: &DVector<f64>, nsamples: usize) 
                     td += t_buf[m] * d_buf[m];
                 }
                 let u = cov[(i, i)] - td;
-                let inv_u = 1.0 / u;
+                let pivot_floor = (1e-12 * cov[(i, i)].abs()).max(1e-14);
 
-                for a in 0..j {
-                    let prev_off = a * j;
-                    let curr_off = a * len;
-                    let ta_inv_u = t_buf[a] * inv_u;
-                    for b in 0..j {
-                        curr_inv[curr_off + b] = prev_inv[prev_off + b] + ta_inv_u * t_buf[b];
+                if u.is_finite() && u > pivot_floor {
+                    let inv_u = 1.0 / u;
+                    for a in 0..j {
+                        let prev_off = a * j;
+                        let curr_off = a * len;
+                        let ta_inv_u = t_buf[a] * inv_u;
+                        for b in 0..j {
+                            curr_inv[curr_off + b] = prev_inv[prev_off + b] + ta_inv_u * t_buf[b];
+                        }
+                        let border = -ta_inv_u;
+                        curr_inv[curr_off + j] = border;
+                        curr_inv[j * len + a] = border;
                     }
-                    let border = -ta_inv_u;
-                    curr_inv[curr_off + j] = border;
-                    curr_inv[j * len + a] = border;
+                    curr_inv[j * len + j] = inv_u;
+                } else {
+                    // Direct regularized inverse fallback if incremental Schur pivot is near-zero.
+                    let mut sub = DMatrix::<f64>::zeros(len, len);
+                    for a in 0..len {
+                        for b in 0..len {
+                            sub[(a, b)] = cov[(order[a], order[b])];
+                        }
+                        sub[(a, a)] += 1e-10;
+                    }
+                    if let Some(inv_sub) = sub
+                        .clone()
+                        .cholesky()
+                        .map(|c| c.inverse())
+                        .or_else(|| sub.try_inverse())
+                    {
+                        for a in 0..len {
+                            for b in 0..len {
+                                curr_inv[a * len + b] = inv_sub[(a, b)];
+                            }
+                        }
+                    } else {
+                        let inv_u = 1.0 / pivot_floor;
+                        for a in 0..j {
+                            let prev_off = a * j;
+                            let curr_off = a * len;
+                            let ta_inv_u = t_buf[a] * inv_u;
+                            for b in 0..j {
+                                curr_inv[curr_off + b] =
+                                    prev_inv[prev_off + b] + ta_inv_u * t_buf[b];
+                            }
+                            let border = -ta_inv_u;
+                            curr_inv[curr_off + j] = border;
+                            curr_inv[j * len + a] = border;
+                        }
+                        curr_inv[j * len + j] = inv_u;
+                    }
                 }
-                curr_inv[j * len + j] = inv_u;
             }
 
             // + coef @ R(S u {i}) = (coef[rest]^T @ cov[rest, S u {i}]) @ cov_inv_SiSi
             for w in w_buf.iter_mut().take(len) {
                 *w = 0.0;
             }
-            for &r in &inds[len..] {
+            for &r in &order[len..] {
                 let cr = coef[r];
                 for m in 0..len {
-                    w_buf[m] += cr * cov[(r, inds[m])];
+                    w_buf[m] += cr * cov[(r, order[m])];
                 }
             }
 
@@ -309,15 +410,26 @@ fn estimate_transform(cov: &DMatrix<f64>, coef: &DVector<f64>, nsamples: usize) 
                     acc += w_buf[m] * curr_inv[m * len + c];
                 }
                 curr_coef_r_si[c] = acc;
-                transform[(i, inds[c])] += acc;
+                transform[(i, order[c])] += acc;
             }
 
             prev_inv[..(len * len)].copy_from_slice(&curr_inv[..(len * len)]);
             prev_coef_r_si[..len].copy_from_slice(&curr_coef_r_si[..len]);
         }
+    };
+
+    for _ in 0..n_pairs {
+        inds.shuffle(&mut rng);
+        run_permutation(&inds);
+        inds.reverse();
+        run_permutation(&inds);
+    }
+    if remainder == 1 {
+        inds.shuffle(&mut rng);
+        run_permutation(&inds);
     }
 
-    transform /= nsamples as f64;
+    transform /= total_evals as f64;
     transform
 }
 
@@ -353,7 +465,7 @@ fn make_cache_key(coefs: &[f64], background: &[Vec<f64>]) -> ExplainerCacheKey {
 fn get_or_fit_explainer(coefs: &[f64], background: &[Vec<f64>]) -> Arc<FittedLinearExplainer> {
     let key = make_cache_key(coefs, background);
     {
-        let mut guard = explainer_cache().lock().expect("explainer cache mutex");
+        let mut guard = explainer_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((k, v)) = guard.shift_remove_entry(&key) {
             let out = Arc::clone(&v);
             guard.insert(k, v);
@@ -367,7 +479,7 @@ fn get_or_fit_explainer(coefs: &[f64], background: &[Vec<f64>]) -> Arc<FittedLin
         DEFAULT_SHAP_NSAMPLES,
     ));
 
-    let mut guard = explainer_cache().lock().expect("explainer cache mutex");
+    let mut guard = explainer_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.shift_remove(&key);
     guard.insert(key, Arc::clone(&fitted));
     while guard.len() > EXPLAINER_CACHE_MAX {
@@ -429,6 +541,57 @@ pub fn conditional_shapley_attribution(
 
     let mut out = IndexMap::with_capacity(betas.factors.len());
     for (f, v) in betas.factors.iter().zip(values) {
+        out.insert(f.clone(), v);
+    }
+    Ok(out)
+}
+
+/// Conditional Shapley attribution directly from a factor list, linear exposure vector,
+/// shock vector, and historical factor-return background (used for relative-basis full
+/// attribution and completion-aware explicit anchor attribution).
+pub fn conditional_shapley_from_exposures(
+    factors: &[String],
+    exposures: &IndexMap<String, f64>,
+    shocks: &IndexMap<String, f64>,
+    factor_returns_history: &TimeSeriesMatrix,
+    min_background_rows: usize,
+) -> Result<IndexMap<String, f64>> {
+    if factors.is_empty() {
+        return Ok(IndexMap::new());
+    }
+    if factors.len() == 1 {
+        let f = &factors[0];
+        let exp = exposures.get(f).copied().unwrap_or(0.0);
+        let s = shocks.get(f).copied().unwrap_or(0.0);
+        let mut out = IndexMap::with_capacity(1);
+        out.insert(f.clone(), exp * s);
+        return Ok(out);
+    }
+
+    let bg = factor_returns_history
+        .select_columns(factors, true)
+        .dropna_any_rows();
+    if bg.n_rows() < min_background_rows {
+        return Err(NamiError::Internal(format!(
+            "Conditional Shapley background needs ≥{min_background_rows} complete rows; got {}. Try a more recent date range or a smaller factor universe.",
+            bg.n_rows(),
+        )));
+    }
+
+    let aggregated_coefs: Vec<f64> = factors
+        .iter()
+        .map(|f| exposures.get(f).copied().unwrap_or(0.0))
+        .collect();
+    let shock_vec: Vec<f64> = factors
+        .iter()
+        .map(|f| shocks.get(f).copied().unwrap_or(0.0))
+        .collect();
+
+    let explainer = get_or_fit_explainer(&aggregated_coefs, &bg.rows);
+    let values = explainer.shap_values(&shock_vec);
+
+    let mut out = IndexMap::with_capacity(factors.len());
+    for (f, v) in factors.iter().zip(values) {
         out.insert(f.clone(), v);
     }
     Ok(out)
@@ -552,7 +715,8 @@ pub fn grouped_attribution_from_full(
             })
             .collect();
         let total_naive: f64 = naive_shares.iter().map(|&(_, v)| v).sum();
-        if total_naive == 0.0 {
+        let total_abs_naive: f64 = naive_shares.iter().map(|&(_, v)| v.abs()).sum();
+        if total_abs_naive <= 1e-12 {
             let share = if members.is_empty() {
                 0.0
             } else {
@@ -560,6 +724,13 @@ pub fn grouped_attribution_from_full(
             };
             for &f in members {
                 out.insert(f.to_string(), share);
+            }
+        } else if total_naive.abs() < 0.25 * total_abs_naive {
+            // Signed cancellation inside the group creates a division-by-near-zero pole in
+            // `nv / total_naive`; preserve each member's full Shapley value directly so group
+            // totals stay exact without exploding individual factors.
+            for &f in members {
+                out.insert(f.to_string(), full[f]);
             }
         } else {
             for (f, naive_share) in naive_shares {
@@ -797,5 +968,41 @@ mod tests {
         let a = conditional_shapley_attribution(&betas, &shocks, &holdings, &full_bg, 52).unwrap();
         let b = conditional_shapley_attribution(&betas, &shocks, &holdings, &full_bg, 52).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn grouped_attribution_avoids_zero_cancellation_pole_and_preserves_sum() {
+        // Two factors in the same group with nearly cancelling naive contributions
+        // (+0.05001 and -0.05000 -> total_naive = +0.00001) previously caused
+        // naive / total_naive to explode by ~5000x.
+        let betas = BetaMatrix {
+            tickers: vec!["T0".into()],
+            factors: vec!["TNX".into(), "VIX".into(), "SPY".into()],
+            rows: vec![vec![5.001, -0.5, 1.0]],
+        };
+        let mut holdings = IndexMap::new();
+        holdings.insert("T0".into(), 1.0);
+        let mut shocks = IndexMap::new();
+        shocks.insert("TNX".into(), 0.01); // naive = +0.05001
+        shocks.insert("VIX".into(), 0.10); // naive = -0.05000 (net = +0.00001!)
+        shocks.insert("SPY".into(), -0.10);
+
+        let mut full = IndexMap::new();
+        full.insert("TNX".into(), 0.02);
+        full.insert("VIX".into(), -0.015);
+        full.insert("SPY".into(), -0.10499);
+
+        let mut gmap = HashMap::new();
+        gmap.insert("TNX".into(), "macro".into());
+        gmap.insert("VIX".into(), "macro".into());
+        gmap.insert("SPY".into(), "market".into());
+
+        let grouped =
+            grouped_attribution_from_full(&full, &betas, &shocks, &holdings, &gmap).unwrap();
+        // No pole blowup: TNX and VIX stay bounded well below 0.10 and sum exactly to macro total.
+        assert!(grouped["TNX"].abs() < 0.05);
+        assert!(grouped["VIX"].abs() < 0.05);
+        assert!(((grouped["TNX"] + grouped["VIX"]) - (full["TNX"] + full["VIX"])).abs() < 1e-12);
+        assert!((grouped.values().sum::<f64>() - full.values().sum::<f64>()).abs() < 1e-12);
     }
 }

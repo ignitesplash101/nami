@@ -34,6 +34,7 @@ pub const ARTIFACT_ORTHOGONAL_DIAGNOSTICS: &str = "orthogonal_diagnostics.json";
 pub const ARTIFACT_EVENT_RETURNS_MATRIX: &str = "event_returns_matrix.json";
 pub const ARTIFACT_REGIME_INDICATORS: &str = "regime_indicators.json";
 pub const ARTIFACT_MACRO_CURVES_FRED: &str = "macro_curves_fred.json";
+pub const ARTIFACT_MACRO_CURVES_JGB: &str = "macro_curves_jgb.json";
 pub const ARTIFACT_DISPLAY_FX_RATES: &str = "display_fx_rates.json";
 pub const ARTIFACT_MANIFEST: &str = "manifest.json";
 
@@ -231,6 +232,17 @@ fn prepare_snapshot_artifacts(
         )?;
     }
 
+    if let Some(ref jgb) = bundle.macro_curves_jgb {
+        encode_artifact(
+            ARTIFACT_MACRO_CURVES_JGB,
+            &jgb.to_cache_payload(),
+            Some(jgb.n_rows()),
+            Some(jgb.n_cols()),
+            &mut artifacts,
+            &mut prepared,
+        )?;
+    }
+
     if let Some(ref fx) = bundle.display_fx_rates {
         encode_artifact(
             ARTIFACT_DISPLAY_FX_RATES,
@@ -307,7 +319,7 @@ pub fn slice_curated_factor_returns_with_history(
     (raw, history)
 }
 
-/// GCS-backed versioned curated factor store (`curated_factors/v2/`).
+/// GCS-backed versioned curated factor store (`curated_factors/v3/`).
 pub struct GcsCuratedFactorStore {
     client: reqwest::Client,
     bucket: String,
@@ -382,8 +394,11 @@ impl GcsCuratedFactorStore {
                 Ok(resp) => {
                     let status = resp.status();
                     if is_retryable_status(status) && attempt + 1 < total_attempts {
-                        let body = resp.text().await.unwrap_or_default();
-                        last_err = Some(format!("HTTP {status}: {body}"));
+                        let body = crate::read_text_limited(resp, 64 * 1024)
+                            .await
+                            .unwrap_or_default();
+                        tracing::warn!(op = op_name, status = %status, body = %body, "Retryable GCS curated store status");
+                        last_err = Some(format!("HTTP {status}"));
                         tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt]))
                             .await;
                         continue;
@@ -391,14 +406,15 @@ impl GcsCuratedFactorStore {
                     return Ok(resp);
                 }
                 Err(err) => {
-                    if is_retryable_reqwest_err(&err) && attempt + 1 < total_attempts {
-                        last_err = Some(err.to_string());
+                    let safe_err = err.without_url();
+                    if is_retryable_reqwest_err(&safe_err) && attempt + 1 < total_attempts {
+                        last_err = Some(safe_err.to_string());
                         tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt]))
                             .await;
                         continue;
                     }
                     return Err(NamiError::Unavailable(format!(
-                        "GCS curated store {op_name} request failed: {err}"
+                        "GCS curated store {op_name} request failed: {safe_err}"
                     )));
                 }
             }
@@ -428,13 +444,19 @@ impl GcsCuratedFactorStore {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::read_text_limited(resp, 64 * 1024)
+                .await
+                .unwrap_or_default();
+            tracing::warn!(object_path, status = %status, body = %body, "GCS curated download failed");
             return Err(NamiError::Unavailable(format!(
-                "GCS curated download ({object_path}) returned HTTP {status}: {body}"
+                "GCS curated download returned HTTP {status}"
             )));
         }
 
-        let parsed: T = resp.json().await.map_err(|e| {
+        let bytes = crate::read_bytes_limited(resp, crate::MAX_CURATED_ARTIFACT_BYTES)
+            .await
+            .map_err(|e| NamiError::Unavailable(format!("GCS curated read failed: {e}")))?;
+        let parsed: T = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::Unavailable(format!(
                 "GCS curated JSON decode failed for {object_path}: {e}"
             ))
@@ -463,9 +485,12 @@ impl GcsCuratedFactorStore {
             Ok(())
         } else {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::read_text_limited(resp, 64 * 1024)
+                .await
+                .unwrap_or_default();
+            tracing::warn!(object_path, status = %status, body = %body, "GCS curated upload failed");
             Err(NamiError::Unavailable(format!(
-                "GCS curated upload ({object_path}) returned HTTP {status}: {body}"
+                "GCS curated upload returned HTTP {status}"
             )))
         }
     }
@@ -543,6 +568,11 @@ impl CuratedFactorStore for GcsCuratedFactorStore {
 
     async fn load_macro_curves_fred(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>> {
         self.load_time_series(as_of, ARTIFACT_MACRO_CURVES_FRED)
+            .await
+    }
+
+    async fn load_macro_curves_jgb(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>> {
+        self.load_time_series(as_of, ARTIFACT_MACRO_CURVES_JGB)
             .await
     }
 
@@ -713,6 +743,10 @@ impl CuratedFactorStore for InMemoryCuratedFactorStore {
         self.read_time_series(as_of, ARTIFACT_MACRO_CURVES_FRED)
     }
 
+    async fn load_macro_curves_jgb(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>> {
+        self.read_time_series(as_of, ARTIFACT_MACRO_CURVES_JGB)
+    }
+
     async fn load_display_fx_rates(&self, as_of: &str) -> Result<Option<DisplayFxRatesResponse>> {
         let path = snapshot_object_path(as_of, ARTIFACT_DISPLAY_FX_RATES);
         self.read_json(&path)
@@ -834,6 +868,8 @@ mod tests {
             event_count: 1,
             fred_series_count: 2,
             fred_as_of_date: Some("2026-12-08".to_string()),
+            jgb_series_count: 0,
+            jgb_as_of_date: None,
             factor_universe_version: factor_universe_version().to_string(),
             events_version: "ev-v1".to_string(),
             market_cache_version: MARKET_CACHE_VERSION.to_string(),
@@ -859,6 +895,7 @@ mod tests {
             event_returns_matrix: events,
             regime_indicators: Some(regime),
             macro_curves_fred: Some(fred),
+            macro_curves_jgb: None,
             display_fx_rates: Some(fx),
         }
     }
@@ -1157,14 +1194,14 @@ mod tests {
             rows,
         };
 
-        // 1. Live slice (end = None, lookback = 100): all 26 factors kept, trailing 100 rows, valid history
+        // 1. Live slice (end = None, lookback = 100): all 28 factors kept, trailing 100 rows, valid history
         let (live_raw, live_hist) = slice_curated_factor_returns_with_history(&full, None, 100);
         assert_eq!(live_raw.n_rows(), 100);
-        assert_eq!(live_raw.n_cols(), 26);
+        assert_eq!(live_raw.n_cols(), 28);
         assert_eq!(*live_raw.dates.last().unwrap(), *dates.last().unwrap());
         let live_hist = live_hist.expect("live demeaned history");
         assert_eq!(live_hist.n_rows(), 100);
-        assert_eq!(live_hist.n_cols(), 26);
+        assert_eq!(live_hist.n_cols(), 28);
         // Column means of demeaned history must be 0
         for ci in 0..live_hist.n_cols() {
             let mean: f64 =
@@ -1175,16 +1212,16 @@ mod tests {
         // 2. Exclusive-end backdate before XLC has 40 observations (cutoff = 2018-09-03):
         //    - Every surviving date is strictly < 2018-09-03
         //    - XLC has ~10 obs (< MIN_REGRESSION_WEEKS=40) -> dropped cleanly!
-        //    - Remaining 25 factors have full complete rows -> demeaned history succeeds!
+        //    - Remaining 27 factors have full complete rows -> demeaned history succeeds!
         let cutoff = d(2018, 9, 3);
         let (vintage_raw, vintage_hist) =
             slice_curated_factor_returns_with_history(&full, Some(cutoff), 100);
         assert_eq!(vintage_raw.n_rows(), 100);
         assert!(vintage_raw.dates.iter().all(|&dt| dt < cutoff));
-        assert_eq!(vintage_raw.n_cols(), 25);
+        assert_eq!(vintage_raw.n_cols(), 27);
         assert!(vintage_raw.col_index("XLC").is_none());
         let vintage_hist = vintage_hist.expect("vintage demeaned history without XLC");
-        assert_eq!(vintage_hist.n_cols(), 25);
+        assert_eq!(vintage_hist.n_cols(), 27);
         assert_eq!(vintage_hist.n_rows(), 100);
 
         // 3. Cutoff right on a boundary date excludes that exact date

@@ -5,29 +5,39 @@ use axum::extract::{Extension, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::NaiveDate;
 use http::header::CACHE_CONTROL;
 use http::{HeaderMap, HeaderValue};
 use indexmap::IndexMap;
+use nami_core::calendar::{latest_market_date, validate_market_date};
 use nami_core::portfolio::{
     sample_portfolios as load_sample_portfolios, ticker_metadata as load_ticker_metadata,
-    validate_holdings, Portfolio, TickerMetaEntry,
+    validate_holdings, validate_nav, Portfolio, TickerMetaEntry,
 };
 use nami_core::schemas::{
     BookProfileRequest, BookProfileResponse, EventsReplayRequest, EventsReplayResponse,
+    HorizonPathRequest, HorizonPathResponse, PortfolioOptimizeRequest, PortfolioOptimizeResponse,
     PortfolioValidationRequest, PortfolioValidationResponse, SamplePortfolioResponse,
     ShockCompletionRequest, ShockCompletionResponse, StressPackRequest, StressPackResponse,
     TickerMetadataResponse,
 };
+use nami_core::traits::NoopProgress;
 use nami_core::universe::{factor_metadata, FactorMetadata};
+use nami_data::mark_book;
 use nami_llm::{
-    compute_book_profile, compute_events_replay, compute_shock_completion, compute_stress_pack,
+    compute_book_profile, compute_events_replay, compute_horizon_path_free,
+    compute_shock_completion, compute_stress_pack, optimize_portfolio,
+    OptimizePortfolioEngineRequest,
 };
 use serde::Deserialize;
 
 use crate::context::RequestContext;
 use crate::errors::{map_free_engine_error, ApiError, AppJson, AppQuery};
-use crate::routes::{extract_context, resolve_portfolio};
-use crate::sse::{sse_channel, sse_response_from_rx, SseEvent};
+use crate::routes::{
+    extract_context, extract_saved_portfolio_id, resolve_portfolio, resolve_saved_portfolio,
+    resolve_saved_portfolio_as_weights,
+};
+use crate::sse::{sse_channel, sse_response_from_rx_abort_on_drop, ChannelProgressSink, SseEvent};
 use crate::state::AppState;
 
 const PUBLIC_CACHE_300: &str = "public, max-age=300";
@@ -50,7 +60,16 @@ pub fn router() -> Router<AppState> {
             "/api/portfolios/stress-pack-stream",
             post(stress_pack_stream),
         )
+        .route("/api/portfolios/optimize", post(optimize_portfolio_route))
+        .route(
+            "/api/portfolios/optimize-stream",
+            post(optimize_portfolio_stream),
+        )
         .route("/api/factors/complete-shocks", post(complete_shocks))
+        .route(
+            "/api/factors/complete-horizon-path",
+            post(complete_horizon_path),
+        )
 }
 
 fn cached_sample_portfolios() -> Result<&'static Vec<SamplePortfolioResponse>, ApiError> {
@@ -126,7 +145,7 @@ pub async fn ticker_metadata(
     Ok(response)
 }
 
-/// `GET /api/factors` — 26-factor universe metadata.
+/// `GET /api/factors` — 28-factor universe metadata.
 pub async fn factors() -> Response {
     let mut response = Json(cached_factors()).into_response();
     response
@@ -135,33 +154,49 @@ pub async fn factors() -> Response {
     response
 }
 
-/// `POST /api/portfolio/validate` — validate & normalize raw portfolio weight rows.
+/// `POST /api/portfolio/validate` — admin-only validation & normalization of raw portfolio weight rows.
 pub async fn validate_portfolio(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
     AppJson(body): AppJson<PortfolioValidationRequest>,
-) -> Json<PortfolioValidationResponse> {
+) -> Result<Json<PortfolioValidationResponse>, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Validating custom portfolios")?;
     let (holdings, errors) = validate_holdings(&body.holdings);
-    let total_weight: f64 = holdings.values().sum();
-    Json(PortfolioValidationResponse {
+    let net_exposure: f64 = holdings.values().sum();
+    let gross_exposure: f64 = holdings.values().map(|w| w.abs()).sum();
+    Ok(Json(PortfolioValidationResponse {
         ok: errors.is_empty(),
         errors,
         normalized_holdings: holdings,
-        total_weight,
-    })
+        total_weight: net_exposure,
+        gross_exposure: Some(gross_exposure),
+        net_exposure: Some(net_exposure),
+    }))
 }
 
-fn resolve_free_engine_portfolio(
+async fn resolve_free_engine_portfolio(
     state: &AppState,
     headers: &HeaderMap,
     ctx: &RequestContext,
     portfolio_key: Option<&str>,
+    saved_portfolio_id: Option<&str>,
     portfolio_name: Option<&str>,
     portfolio_holdings: Option<&IndexMap<String, f64>>,
 ) -> Result<Portfolio, ApiError> {
     let mode = state.access_mode(headers, Some(ctx));
-    if mode == "visitor" && (portfolio_holdings.is_some() || portfolio_name.is_some()) {
+    let saved_id = extract_saved_portfolio_id(saved_portfolio_id, portfolio_key);
+    if mode == "visitor"
+        && (saved_id.is_some() || portfolio_holdings.is_some() || portfolio_name.is_some())
+    {
         return Err(ApiError::forbidden(
-            "Visitor mode does not support: portfolio_holdings, portfolio_name.",
+            "Visitor mode does not support: saved_portfolio_id, portfolio_holdings, portfolio_name.",
         ));
+    }
+    if let Some(id) = saved_id {
+        let (portfolio, _key) = resolve_saved_portfolio_as_weights(state, id, None).await?;
+        return Ok(portfolio);
     }
     let (portfolio, _key) =
         resolve_portfolio(portfolio_key, portfolio_name, portfolio_holdings, mode)?;
@@ -182,9 +217,11 @@ pub async fn book_profile(
         &headers,
         &ctx,
         body.portfolio_key.as_deref(),
+        body.saved_portfolio_id.as_deref(),
         body.portfolio_name.as_deref(),
         body.portfolio_holdings.as_ref(),
-    )?;
+    )
+    .await?;
     let profile = compute_book_profile(&state.deps, &portfolio)
         .await
         .map_err(map_free_engine_error)?;
@@ -205,13 +242,15 @@ pub async fn book_profile_stream(
         &headers,
         &ctx,
         body.portfolio_key.as_deref(),
+        body.saved_portfolio_id.as_deref(),
         body.portfolio_name.as_deref(),
         body.portfolio_holdings.as_ref(),
-    )?;
+    )
+    .await?;
 
     let (tx, rx) = sse_channel();
     let deps = state.deps.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _ = tx
             .send(SseEvent::Stage {
                 stage: "market".to_string(),
@@ -243,7 +282,7 @@ pub async fn book_profile_stream(
         }
     });
 
-    Ok(sse_response_from_rx(rx))
+    Ok(sse_response_from_rx_abort_on_drop(rx, handle))
 }
 
 /// `POST /api/portfolios/events-replay` — LLM-free replay across all 31 historical events.
@@ -260,9 +299,11 @@ pub async fn events_replay(
         &headers,
         &ctx,
         body.portfolio_key.as_deref(),
+        body.saved_portfolio_id.as_deref(),
         body.portfolio_name.as_deref(),
         body.portfolio_holdings.as_ref(),
-    )?;
+    )
+    .await?;
     let replay = compute_events_replay(&state.deps, &portfolio)
         .await
         .map_err(map_free_engine_error)?;
@@ -319,26 +360,47 @@ pub async fn events_replay_stream(
         &headers,
         &ctx,
         body.portfolio_key.as_deref(),
+        body.saved_portfolio_id.as_deref(),
         body.portfolio_name.as_deref(),
         body.portfolio_holdings.as_ref(),
-    )?;
+    )
+    .await?;
 
     let (tx, rx) = sse_channel();
     let deps = state.deps.clone();
-    tokio::spawn(events_replay_worker(deps, portfolio, tx));
+    let handle = tokio::spawn(events_replay_worker(deps, portfolio, tx));
 
-    Ok(sse_response_from_rx(rx))
+    Ok(sse_response_from_rx_abort_on_drop(rx, handle))
 }
 
-fn resolve_stress_pack_portfolio(
+async fn resolve_stress_pack_portfolio(
     state: &AppState,
     headers: &HeaderMap,
     ctx: &RequestContext,
     body: &StressPackRequest,
 ) -> Result<Portfolio, ApiError> {
     // Tag access_mode for observability; stress pack is zero-LLM and open to visitors
-    // on both sample books and custom weight holdings.
-    let _ = state.access_mode(headers, Some(ctx));
+    // on curated sample books only. Custom holdings, saved books, and benchmark overrides
+    // require admin mode.
+    let mode = state.access_mode(headers, Some(ctx));
+    let saved_id = extract_saved_portfolio_id(
+        body.saved_portfolio_id.as_deref(),
+        body.portfolio_key.as_deref(),
+    );
+    if mode == "visitor"
+        && (saved_id.is_some()
+            || body.portfolio_holdings.is_some()
+            || body.portfolio_name.is_some()
+            || body.benchmark.is_some())
+    {
+        return Err(ApiError::forbidden(
+            "Custom and saved portfolios require admin mode.",
+        ));
+    }
+    if let Some(id) = saved_id {
+        let (portfolio, _key) = resolve_saved_portfolio_as_weights(state, id, None).await?;
+        return Ok(portfolio);
+    }
 
     if let Some(ref raw_holdings) = body.portfolio_holdings {
         let (holdings, errors) = validate_holdings(raw_holdings);
@@ -390,8 +452,9 @@ pub async fn stress_pack(
 ) -> Result<Json<StressPackResponse>, ApiError> {
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
-    let portfolio = resolve_stress_pack_portfolio(&state, &headers, &ctx, &body)?;
-    let response = compute_stress_pack(&state.deps, &portfolio, body.benchmark.as_deref())
+    let portfolio = resolve_stress_pack_portfolio(&state, &headers, &ctx, &body).await?;
+    let effective_benchmark = body.benchmark.as_deref().or(portfolio.benchmark.as_deref());
+    let response = compute_stress_pack(&state.deps, &portfolio, effective_benchmark)
         .await
         .map_err(map_free_engine_error)?;
     Ok(Json(response))
@@ -443,14 +506,14 @@ pub async fn stress_pack_stream(
 ) -> Result<Response, ApiError> {
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
-    let portfolio = resolve_stress_pack_portfolio(&state, &headers, &ctx, &body)?;
+    let portfolio = resolve_stress_pack_portfolio(&state, &headers, &ctx, &body).await?;
 
     let (tx, rx) = sse_channel();
     let deps = state.deps.clone();
-    let benchmark = body.benchmark;
-    tokio::spawn(stress_pack_worker(deps, portfolio, benchmark, tx));
+    let benchmark = body.benchmark.or_else(|| portfolio.benchmark.clone());
+    let handle = tokio::spawn(stress_pack_worker(deps, portfolio, benchmark, tx));
 
-    Ok(sse_response_from_rx(rx))
+    Ok(sse_response_from_rx_abort_on_drop(rx, handle))
 }
 
 /// `POST /api/factors/complete-shocks` — zero-LLM Ledoit-Wolf Gaussian shock completion,
@@ -463,10 +526,31 @@ pub async fn complete_shocks(
 ) -> Result<Json<ShockCompletionResponse>, ApiError> {
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
-    let _ = state.access_mode(&headers, Some(&ctx));
+    let mode = state.access_mode(&headers, Some(&ctx));
+    if let Some(as_of) = body.as_of_date {
+        validate_market_date(as_of, latest_market_date())
+            .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    }
+
+    let saved_id = extract_saved_portfolio_id(
+        body.saved_portfolio_id.as_deref(),
+        body.portfolio_key.as_deref(),
+    );
+    if mode == "visitor"
+        && (saved_id.is_some()
+            || body.portfolio_holdings.is_some()
+            || body.portfolio_name.is_some())
+    {
+        return Err(ApiError::forbidden(
+            "Custom and saved portfolios require admin mode.",
+        ));
+    }
 
     let portfolio_ref: Option<Portfolio> = if body.exposures.is_none() {
-        if let Some(ref raw_holdings) = body.portfolio_holdings {
+        if let Some(id) = saved_id {
+            let (p, _k) = resolve_saved_portfolio_as_weights(&state, id, body.as_of_date).await?;
+            Some(p)
+        } else if let Some(ref raw_holdings) = body.portfolio_holdings {
             let (holdings, errors) = validate_holdings(raw_holdings);
             if !errors.is_empty() {
                 return Err(ApiError::bad_request_errors(errors));
@@ -508,9 +592,323 @@ pub async fn complete_shocks(
         body.horizon_weeks,
         body.exposures.as_ref(),
         portfolio_ref.as_ref(),
+        body.as_of_date,
     )
     .await
     .map_err(map_free_engine_error)?;
 
     Ok(Json(result))
+}
+
+/// `POST /api/factors/complete-horizon-path` — zero-LLM multi-horizon macro completion,
+/// dual plausibility, compounded path pricing, and path-consistent Conditional Shapley
+/// (visitors may run curated sample books only; custom/saved books require admin mode).
+pub async fn complete_horizon_path(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppJson(body): AppJson<HorizonPathRequest>,
+) -> Result<Json<HorizonPathResponse>, ApiError> {
+    let ctx = extract_context(ext);
+    state.check_llm_limit(&ctx)?;
+    let mode = state.access_mode(&headers, Some(&ctx));
+    if let Some(as_of) = body.as_of_date {
+        validate_market_date(as_of, latest_market_date())
+            .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    }
+
+    let saved_id = extract_saved_portfolio_id(
+        body.saved_portfolio_id.as_deref(),
+        body.portfolio_key.as_deref(),
+    );
+    if mode == "visitor"
+        && (saved_id.is_some()
+            || body.portfolio_holdings.is_some()
+            || body.portfolio_name.is_some()
+            || body.benchmark.is_some())
+    {
+        return Err(ApiError::forbidden(
+            "Custom and saved portfolios require admin mode.",
+        ));
+    }
+
+    let (portfolio, portfolio_key): (Portfolio, String) = if let Some(id) = saved_id {
+        resolve_saved_portfolio_as_weights(&state, id, body.as_of_date).await?
+    } else if let Some(ref raw_holdings) = body.portfolio_holdings {
+        let (holdings, errors) = validate_holdings(raw_holdings);
+        if !errors.is_empty() {
+            return Err(ApiError::bad_request_errors(errors));
+        }
+        let name = body
+            .portfolio_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Custom portfolio")
+            .to_string();
+        let p = Portfolio::new(
+            name,
+            "User-supplied portfolio",
+            holdings,
+            body.benchmark.clone(),
+        )
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        (p, "custom".to_string())
+    } else {
+        let key = body
+            .portfolio_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("us_tech_growth");
+        let samples = load_sample_portfolios().map_err(|e| ApiError::internal(e.to_string()))?;
+        let Some(sample) = samples.get(key) else {
+            return Err(ApiError::bad_request(format!(
+                "Unknown sample portfolio: {key}"
+            )));
+        };
+        (sample.clone(), key.to_string())
+    };
+
+    let source_mode = match body.source_mode.as_deref().map(str::trim) {
+        Some("merged") => "merged",
+        Some("llm") => "llm",
+        _ => "sandbox",
+    };
+    let narrative_raw = body.narrative.as_deref().unwrap_or("");
+    let narrative: String = narrative_raw.chars().take(4_000).collect();
+    let macro_assumptions: Vec<String> = body
+        .macro_assumptions
+        .iter()
+        .take(20)
+        .map(|s| s.chars().take(400).collect())
+        .collect();
+
+    let effective_benchmark = body.benchmark.as_deref().or(portfolio.benchmark.as_deref());
+    let resp = compute_horizon_path_free(
+        &state.deps,
+        &portfolio,
+        &portfolio_key,
+        &body.checkpoints,
+        body.weight_mode,
+        effective_benchmark,
+        body.as_of_date,
+        source_mode,
+        &narrative,
+        &macro_assumptions,
+    )
+    .await
+    .map_err(map_free_engine_error)?;
+
+    Ok(Json(resp))
+}
+
+async fn resolve_optimize_engine_request(
+    state: &AppState,
+    body: PortfolioOptimizeRequest,
+) -> Result<OptimizePortfolioEngineRequest, ApiError> {
+    let as_of_date = match body.as_of_date.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let parsed = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .map_err(|_| ApiError::unprocessable("as_of_date must be YYYY-MM-DD."))?;
+            validate_market_date(parsed, latest_market_date())
+                .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+            Some(parsed)
+        }
+        _ => None,
+    };
+
+    let mut inherited_nav: Option<f64> = None;
+    let saved_id = extract_saved_portfolio_id(
+        body.saved_portfolio_id.as_deref(),
+        body.portfolio_key.as_deref(),
+    );
+
+    let (portfolio, portfolio_key): (Portfolio, String) = if let Some(id) = saved_id {
+        let resolved = resolve_saved_portfolio(state, id).await?;
+        if let Some(ref qtys) = resolved.position_quantities {
+            let mark_date = as_of_date.unwrap_or_else(latest_market_date);
+            let ccy = resolved.reporting_currency.as_deref().unwrap_or("USD");
+            let marked = mark_book(qtys, mark_date, ccy, state.deps.market.as_ref())
+                .await
+                .map_err(map_free_engine_error)?;
+            inherited_nav = Some(marked.nav);
+            let p = Portfolio::new(
+                resolved.record.name,
+                resolved.record.description,
+                marked.weights,
+                resolved.record.benchmark,
+            )
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            (p, resolved.portfolio_key)
+        } else {
+            inherited_nav = resolved.default_nav;
+            (resolved.portfolio, resolved.portfolio_key)
+        }
+    } else if let Some(ref raw_holdings) = body.portfolio_holdings {
+        let (holdings, errors) = validate_holdings(raw_holdings);
+        if !errors.is_empty() {
+            return Err(ApiError::bad_request_errors(errors));
+        }
+        let name = body
+            .portfolio_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Custom portfolio")
+            .to_string();
+        let p = Portfolio::new(
+            name,
+            "User-supplied portfolio",
+            holdings,
+            body.benchmark.clone(),
+        )
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        (p, "custom".to_string())
+    } else {
+        let key = body
+            .portfolio_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("msci_world");
+        let samples = load_sample_portfolios().map_err(|e| ApiError::internal(e.to_string()))?;
+        let Some(sample) = samples.get(key) else {
+            return Err(ApiError::bad_request(format!(
+                "Unknown sample portfolio: {key}"
+            )));
+        };
+        (sample.clone(), key.to_string())
+    };
+
+    let portfolio_nav = match body.portfolio_nav.or(inherited_nav) {
+        Some(raw) => {
+            let (v, errs) = validate_nav(raw);
+            if !errs.is_empty() {
+                return Err(ApiError::unprocessable_errors(errs));
+            }
+            Some(v)
+        }
+        None => None,
+    };
+
+    let benchmark = body
+        .benchmark
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+        .or_else(|| portfolio.benchmark.clone());
+
+    Ok(OptimizePortfolioEngineRequest {
+        portfolio,
+        portfolio_key,
+        benchmark,
+        portfolio_nav,
+        as_of_date,
+        goal: body.goal,
+        book_mode: body.book_mode,
+        candidate_tickers: body.candidate_tickers,
+        max_weight: body.max_weight,
+        min_weight: body.min_weight,
+        max_gross_exposure: body.max_gross_exposure,
+        max_turnover: body.max_turnover,
+        min_position_weight: body.min_position_weight,
+        transaction_cost_bps: body.transaction_cost_bps,
+        risk_aversion: body.risk_aversion,
+        factor_bounds: body.factor_bounds,
+        ticker_bounds: body.ticker_bounds,
+        locked_tickers: body.locked_tickers,
+        excluded_tickers: body.excluded_tickers,
+        max_stress_loss: body.max_stress_loss,
+        stress_scenario_keys: body.stress_scenario_keys,
+        custom_stress_shocks: body.custom_stress_shocks,
+        views: body.views,
+        include_frontier: body.include_frontier,
+    })
+}
+
+/// `POST /api/portfolios/optimize` — admin-only zero-LLM factor-risk & stress-aware portfolio optimizer.
+pub async fn optimize_portfolio_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppJson(body): AppJson<PortfolioOptimizeRequest>,
+) -> Result<Json<PortfolioOptimizeResponse>, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Portfolio optimization")?;
+    state.check_llm_limit(&ctx)?;
+    let req = resolve_optimize_engine_request(&state, body).await?;
+    let target_id = format!("{}:{}", req.portfolio_key, req.goal.as_str());
+
+    let resp = optimize_portfolio(&state.deps, &req, &NoopProgress)
+        .await
+        .map_err(map_free_engine_error)?;
+
+    state
+        .audit(
+            "portfolio.optimize",
+            "portfolio",
+            Some(target_id),
+            Some(&ctx),
+        )
+        .await;
+
+    Ok(Json(resp))
+}
+
+/// `POST /api/portfolios/optimize-stream` — admin-only SSE streaming variant of `/api/portfolios/optimize`.
+pub async fn optimize_portfolio_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppJson(body): AppJson<PortfolioOptimizeRequest>,
+) -> Result<Response, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Portfolio optimization")?;
+    state.check_llm_limit(&ctx)?;
+    let req = resolve_optimize_engine_request(&state, body).await?;
+
+    let (tx, rx) = sse_channel();
+    let deps = state.deps.clone();
+    let state_bg = state.clone();
+    let ctx_bg = ctx.clone();
+    let target_id = format!("{}:{}", req.portfolio_key, req.goal.as_str());
+
+    let handle = tokio::spawn(async move {
+        let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
+        match optimize_portfolio(&deps, &req, &sink).await {
+            Ok(resp) => {
+                state_bg
+                    .audit(
+                        "portfolio.optimize",
+                        "portfolio",
+                        Some(target_id),
+                        Some(&ctx_bg),
+                    )
+                    .await;
+                match serde_json::to_value(resp) {
+                    Ok(val) => {
+                        let _ = tx.send(SseEvent::Done { result: val }).await;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(SseEvent::Error {
+                                message: format!("Failed to serialize optimizer result: {err}"),
+                                code: None,
+                            })
+                            .await;
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = tx
+                    .send(SseEvent::Error {
+                        message: err.to_string(),
+                        code: err.sse_error_code(),
+                    })
+                    .await;
+            }
+        }
+    });
+
+    Ok(sse_response_from_rx_abort_on_drop(rx, handle))
 }

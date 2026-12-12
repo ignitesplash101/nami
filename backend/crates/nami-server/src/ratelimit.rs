@@ -7,10 +7,12 @@ use nami_core::errors::{NamiError, Result};
 
 pub const RATE_LIMIT_EXCEEDED_DETAIL: &str = "Rate limit exceeded; slow down and retry shortly.";
 
-/// Prune idle IP entries every N checks (or when table exceeds max idle threshold)
-/// so memory stays bounded under rotating source IPs.
+/// Prune idle IP entries periodically so memory stays bounded under rotating source IPs
+/// without risking O(N^2) mutex starvation when active distinct IPs exceed `PRUNE_SIZE_THRESHOLD`.
 const PRUNE_EVERY_N_CHECKS: usize = 256;
 const PRUNE_SIZE_THRESHOLD: usize = 1024;
+const MIN_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_TRACKED_KEYS: usize = 10_000;
 
 /// Parsed slowapi-compatible rate-limit specification (`"<count>/<period>"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +99,7 @@ impl FromStr for RateLimitSpec {
 struct BucketState {
     entries: HashMap<String, VecDeque<Instant>>,
     checks_since_prune: usize,
+    last_pruned_at: Option<Instant>,
 }
 
 /// Per-instance in-memory sliding-window rate limiter keyed by trusted client IP.
@@ -148,10 +151,23 @@ impl InMemoryRateLimiter {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.checks_since_prune += 1;
 
+        let due_for_interval_prune = guard
+            .last_pruned_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= MIN_PRUNE_INTERVAL);
         if guard.checks_since_prune >= PRUNE_EVERY_N_CHECKS
-            || guard.entries.len() > PRUNE_SIZE_THRESHOLD
+            || (guard.entries.len() > PRUNE_SIZE_THRESHOLD && due_for_interval_prune)
         {
             Self::prune_locked(&mut guard, now, window);
+        }
+
+        if !guard.entries.contains_key(ip) && guard.entries.len() >= MAX_TRACKED_KEYS {
+            Self::prune_locked(&mut guard, now, window);
+            if guard.entries.len() >= MAX_TRACKED_KEYS {
+                // Hard ceiling reached under unique-IP flood: fail closed to protect 512 MiB RAM.
+                return Err(NamiError::RateLimited(
+                    RATE_LIMIT_EXCEEDED_DETAIL.to_string(),
+                ));
+            }
         }
 
         let queue = guard.entries.entry(ip.to_string()).or_default();
@@ -178,6 +194,7 @@ impl InMemoryRateLimiter {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.entries.clear();
         guard.checks_since_prune = 0;
+        guard.last_pruned_at = None;
     }
 
     /// Number of currently tracked IPs in memory (exposed for observability/tests).
@@ -200,7 +217,15 @@ impl InMemoryRateLimiter {
             }
             !queue.is_empty()
         });
+        if state.entries.capacity() > PRUNE_SIZE_THRESHOLD * 4
+            && state.entries.len() < state.entries.capacity() / 4
+        {
+            state
+                .entries
+                .shrink_to(state.entries.len().max(PRUNE_SIZE_THRESHOLD));
+        }
         state.checks_since_prune = 0;
+        state.last_pruned_at = Some(now);
     }
 }
 
@@ -326,5 +351,25 @@ mod tests {
             let _ = limiter.check_at("8.8.8.8", t1);
         }
         assert_eq!(limiter.tracked_ip_count(), 1);
+    }
+
+    #[test]
+    fn unique_ip_flood_hits_hard_ceiling_and_fails_closed() {
+        let limiter = InMemoryRateLimiter::from_spec_str("2/minute").unwrap();
+        let t0 = Instant::now();
+        for i in 0..MAX_TRACKED_KEYS {
+            let a = (i / 256) % 256;
+            let b = i % 256;
+            assert!(
+                limiter.check_at(&format!("198.18.{a}.{b}"), t0).is_ok(),
+                "slot {i} should succeed before ceiling"
+            );
+        }
+        assert_eq!(limiter.tracked_ip_count(), MAX_TRACKED_KEYS);
+        // Any brand-new IP beyond MAX_TRACKED_KEYS must fail closed instead of growing unbounded.
+        let overflow = limiter.check_at("8.8.4.4", t0);
+        assert!(matches!(overflow, Err(NamiError::RateLimited(_))));
+        // Existing tracked IPs still retain their remaining quota.
+        assert!(limiter.check_at("198.18.0.0", t0).is_ok());
     }
 }

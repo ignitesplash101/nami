@@ -5,7 +5,7 @@ import { AccessPanel } from "./AccessPanel";
 import { PortfolioPanel } from "./PortfolioPanel";
 import type { HoldingRow, HoldingUnits, PortfolioMode } from "../holdings";
 import { useLanguage } from "../i18n";
-import type { AccessResponse, SamplePortfolio } from "../types";
+import type { AccessResponse, SamplePortfolio, SavedPortfolioRecord } from "../types";
 
 export const RailContent = memo(function RailContent({
   access,
@@ -25,6 +25,17 @@ export const RailContent = memo(function RailContent({
   setCustomUnits,
   customBenchmark,
   setCustomBenchmark,
+  savedPortfolios,
+  savedPortfolioId,
+  onSelectSavedPortfolio,
+  onEditSavedPortfolio,
+  onCreateNewPortfolio,
+  onManageLibrary,
+  editingSavedPortfolio,
+  onSavedPortfolioSaved,
+  onUnlinkEditingPortfolio,
+  navInput,
+  onForbidden,
   onOpenOperations
 }: {
   access: AccessResponse | null;
@@ -44,6 +55,17 @@ export const RailContent = memo(function RailContent({
   setCustomUnits: (units: HoldingUnits) => void;
   customBenchmark: string;
   setCustomBenchmark: (ticker: string) => void;
+  savedPortfolios?: SavedPortfolioRecord[];
+  savedPortfolioId?: string | null;
+  onSelectSavedPortfolio?: (id: string) => void;
+  onEditSavedPortfolio?: (rec: SavedPortfolioRecord) => void;
+  onCreateNewPortfolio?: () => void;
+  onManageLibrary?: () => void;
+  editingSavedPortfolio?: SavedPortfolioRecord | null;
+  onSavedPortfolioSaved?: (rec: SavedPortfolioRecord) => void;
+  onUnlinkEditingPortfolio?: () => void;
+  navInput?: string;
+  onForbidden?: () => void;
   onOpenOperations?: () => void;
 }) {
   const { t } = useLanguage();
@@ -82,6 +104,17 @@ export const RailContent = memo(function RailContent({
         setCustomUnits={setCustomUnits}
         customBenchmark={customBenchmark}
         setCustomBenchmark={setCustomBenchmark}
+        savedPortfolios={savedPortfolios}
+        savedPortfolioId={savedPortfolioId}
+        onSelectSavedPortfolio={onSelectSavedPortfolio}
+        onEditSavedPortfolio={onEditSavedPortfolio}
+        onCreateNewPortfolio={onCreateNewPortfolio}
+        onManageLibrary={onManageLibrary}
+        editingSavedPortfolio={editingSavedPortfolio}
+        onSavedPortfolioSaved={onSavedPortfolioSaved}
+        onUnlinkEditingPortfolio={onUnlinkEditingPortfolio}
+        navInput={navInput}
+        onForbidden={onForbidden}
       />
       <AccessPanel
         access={access}

@@ -1,8 +1,9 @@
 use std::env;
+use std::fmt;
 
 use crate::errors::{NamiError, Result};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub google_cloud_project: String,
     pub vertex_ai_location: String,
@@ -29,6 +30,70 @@ pub struct Config {
     pub daily_llm_cost_cap_usd: f64,
     pub price_input_per_mtok: f64,
     pub price_output_per_mtok: f64,
+    /// Optional static Bearer key for headless MCP clients (in addition to OAuth 2.1 tokens).
+    pub mcp_api_key: Option<String>,
+    /// Optional canonical public base URL (e.g. `https://nami.example.com`) used for OAuth 2.1
+    /// issuer / resource metadata when behind proxies; auto-derived from headers when unset.
+    pub public_base_url: Option<String>,
+    /// Optional comma-separated host allowlist for OAuth 2.1 Dynamic Client Registration redirects.
+    /// When empty, any valid `https://` redirect URI plus loopback (`localhost`/`127.0.0.1`) is accepted.
+    pub mcp_allowed_redirect_hosts: Vec<String>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("google_cloud_project", &self.google_cloud_project)
+            .field("vertex_ai_location", &self.vertex_ai_location)
+            .field("gcs_bucket", &self.gcs_bucket)
+            .field(
+                "google_application_credentials",
+                &self
+                    .google_application_credentials
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("vertex_model_id", &self.vertex_model_id)
+            .field("structured_thinking_level", &self.structured_thinking_level)
+            .field("selection_thinking_level", &self.selection_thinking_level)
+            .field(
+                "market_data_cache_ttl_hours",
+                &self.market_data_cache_ttl_hours,
+            )
+            .field("llm_cache_ttl_days", &self.llm_cache_ttl_days)
+            .field("beta_lookback_weeks", &self.beta_lookback_weeks)
+            .field("ridge_alpha", &self.ridge_alpha)
+            .field(
+                "narrative_shapley_max_workers",
+                &self.narrative_shapley_max_workers,
+            )
+            .field("log_level", &self.log_level)
+            .field("environment", &self.environment)
+            .field(
+                "sentry_dsn",
+                &self.sentry_dsn.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cors_allow_origins", &self.cors_allow_origins)
+            .field("rate_limit_default", &self.rate_limit_default)
+            .field("rate_limit_llm", &self.rate_limit_llm)
+            .field("rate_limit_unlock", &self.rate_limit_unlock)
+            .field("unlock_max_failures", &self.unlock_max_failures)
+            .field("unlock_window_seconds", &self.unlock_window_seconds)
+            .field("daily_llm_run_cap", &self.daily_llm_run_cap)
+            .field("daily_llm_cost_cap_usd", &self.daily_llm_cost_cap_usd)
+            .field("price_input_per_mtok", &self.price_input_per_mtok)
+            .field("price_output_per_mtok", &self.price_output_per_mtok)
+            .field(
+                "mcp_api_key",
+                &self.mcp_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("public_base_url", &self.public_base_url)
+            .field(
+                "mcp_allowed_redirect_hosts",
+                &self.mcp_allowed_redirect_hosts,
+            )
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -59,6 +124,9 @@ impl Default for Config {
             daily_llm_cost_cap_usd: 25.0,
             price_input_per_mtok: 1.50,
             price_output_per_mtok: 7.50,
+            mcp_api_key: None,
+            public_base_url: None,
+            mcp_allowed_redirect_hosts: Vec::new(),
         }
     }
 }
@@ -166,9 +234,9 @@ pub fn load_config() -> Result<Config> {
     };
 
     Ok(Config {
-        google_cloud_project: env::var("GOOGLE_CLOUD_PROJECT").unwrap(),
-        vertex_ai_location: env::var("VERTEX_AI_LOCATION").unwrap(),
-        gcs_bucket: env::var("GCS_BUCKET").unwrap(),
+        google_cloud_project: non_empty_env("GOOGLE_CLOUD_PROJECT").unwrap(),
+        vertex_ai_location: non_empty_env("VERTEX_AI_LOCATION").unwrap(),
+        gcs_bucket: non_empty_env("GCS_BUCKET").unwrap(),
         google_application_credentials: non_empty_env("GOOGLE_APPLICATION_CREDENTIALS"),
         vertex_model_id,
         structured_thinking_level,
@@ -193,5 +261,10 @@ pub fn load_config() -> Result<Config> {
         daily_llm_cost_cap_usd: parse_f64("DAILY_LLM_COST_CAP_USD", 25.0)?,
         price_input_per_mtok: parse_f64("PRICE_INPUT_PER_MTOK", 1.50)?,
         price_output_per_mtok: parse_f64("PRICE_OUTPUT_PER_MTOK", 7.50)?,
+        mcp_api_key: non_empty_env("MCP_API_KEY"),
+        public_base_url: non_empty_env("PUBLIC_BASE_URL")
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty()),
+        mcp_allowed_redirect_hosts: split_origins(non_empty_env("MCP_ALLOWED_REDIRECT_HOSTS")),
     })
 }

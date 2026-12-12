@@ -8,7 +8,7 @@ Source-of-truth for everything below is [`docs/methodology.md`](methodology.md),
 
 ## 1. Three-call Gemini pipeline (not one mega-prompt)
 
-A scenario run executes three distinct Gemini calls in sequence, with different `(system_instruction, tools, response_schema)` configs per call. Orchestration is in [`app/llm/scenario.py::run_scenario`](../app/llm/scenario.py); the calls themselves in [`app/llm/gemini_client.py::GeminiClient`](../app/llm/gemini_client.py).
+A scenario run executes three distinct Gemini calls in sequence, with different `(system_instruction, tools, response_schema)` configs per call. Orchestration is in [`backend/crates/nami-llm/src/scenario.rs::run_scenario`](../backend/crates/nami-llm/src/scenario.rs); the calls themselves in [`backend/crates/nami-llm/src/gemini_client.rs::GeminiService`](../backend/crates/nami-llm/src/gemini_client.rs).
 
 | call | tools | response_schema | purpose |
 |---|---|---|---|
@@ -38,7 +38,7 @@ This is documented in code, not just docs. Reviewers can grep for the assertion.
 
 ## 3. `PROMPT_VERSION` as the cache-invalidation lever
 
-Defined in [`app/llm/prompts.py::PROMPT_VERSION`](../app/llm/prompts.py) — currently `"v13"`. The version is mixed into the scenario cache key:
+Defined in [`backend/crates/nami-llm/src/prompts.rs::PROMPT_VERSION`](../backend/crates/nami-llm/src/prompts.rs) — currently `"v15"`. The version is mixed into the scenario cache key:
 
 ```python
 # app/utils/hashing.py::scenario_cache_key
@@ -64,6 +64,8 @@ The full version history is in the file header. Highlights:
 - v10 → v11: grounded-narrative source quality. Google Search grounding now prefers official public-market sources, academic/institutional research, and major news, while discouraging broker marketing, retail/crypto sites, SEO explainers, and Wikipedia when stronger evidence exists. This is guidance, not an allowlist.
 - v11 → v12: bilingual (`en`/`ja`) narrative and reasoning output (`ScenarioResult.language`, folded into `scenario_cache_key` only when `!= "en"`, structured identifiers strictly canonical ASCII) plus point-in-time market regime & sentiment grounding (`app/factors/regime.py` supplies VIX level/percentile/term structure, macro trends, and held-ticker drawdowns strictly `<= effective_as_of` across analog selection, narrative grounding, and shock extraction; live Search explicitly checks VIX, equity/total put-call ratios, and market sentiment/positioning; directional discipline permits relief rallies and post-selloff rebounds alongside downside stresses).
 - v12 → v13: quantitative coherence & ETF-definition discipline. Factor universe descriptions clarify that all 5 style ETFs (`MTUM`/`QUAL`/`VLUE`/`SIZE`/`USMV`) and sector ETFs are long-only beta-bearing equity ETFs (not market-neutral long-short factors), `QUAL` is overweight high-ROE mega-cap tech/comm, `ACWI` is ~64/25/11 US/DM-ex-US/EM, `XLU` has AI power-demand sensitivity, and `SHY` carries ~1.8y duration scaling. `ANALOG_SELECTION_PROMPT` adds pre-2007 ETF-coverage/horizon awareness; `SHOCK_EXTRACTION_PROMPT` adds quantitative coherence rules (long-only ETF sign discipline, `SPY`/sector and `ACWI`/`SPY`/`EFA` adding-up consistency, macro yield-vs-FX causal consistency, and scaling thin `count < 3` prints to scenario severity). `RiskDiagnostic` adds additive `covariance_tension` and `index_consistency` kinds.
+- v13 → v14: Phase 58 quantitative methodology overhaul — 28 native-unit factors adding `EWJ` (Japan equities) and `USDJPY` (log change), switching `TNX` to additive decimal yield changes (`+0.0100 = +100 bps`) and `VIX`/`OIL`/`DXY`/`USDJPY` to natural-log changes; market-orthogonal relative factor basis (`ridge-rel-v3`); horizon-aware conditional Gaussian completion (`ScenarioResult.shock_completion`) priced directly into headline P&L with AR(1) `VIX` scaling and multivariate Student-t₅ plausibility; hard validation bounds relaxed to analog `[min, max]` while `[p10, p90]` guides typical moves; empirical portfolio residual dispersion (`idio_vol_method`); check #13 `periphery_vol_outlier`; and signed long/short portfolios.
+- v14 → v15: Phase 61 LLM-first quantitative reset — Gemini synthesizes a complete, coherent shock vector directly across affected factors (priced directly in `RelativeBasis` without 3y covariance overwrite; `shock_completion` stays advisory), plus scenario-intrinsic `horizon_weeks` and coherent ray scales `(mild_scale, severe_scale)` driving on-manifold severity ladders; analog envelopes become advisory (`outside_analog_range` diagnostic #14 + physical sanity bounds); `shock_edit_prompt` coherently re-synchronizes correlated factors on thematic edits; and tiered market-orthogonal ridge (`ridge-rel-v4`) rides `regression_spec`.
 
 ML-systems framing: this is *experiment versioning*. The prompt, model, data, and code determine cache identity even though an uncached model call is not bit-deterministic. Bump the version when any input to that contract changes.
 
@@ -97,7 +99,7 @@ Two adjustment modes:
 - **LLM** (free-text): `adjustment_text: str`. A 4th Gemini call (`propose_shock_edit`) returns a typed `ShockEditPatch` with `scope: Literal["local", "rerun_required"]`. `scope="local"` is applied; `scope="rerun_required"` is rejected with a 422 + `rejection_reason` so the UI can offer a "rerun full scenario" CTA.
 
 Three non-obvious validation rules:
-- **Zero-removal carve-out**: `new_shock == 0.0` is always accepted regardless of envelope. Otherwise must be in `[p10, p90]` when the factor's analog `count >= 3`. (`validate_shock_proposal` blocks out-of-envelope *initial* proposals too — but only after a one-retry repair loop and only at `count >= 3`; adjustment rejects immediately.)
+- **Zero-removal carve-out**: `new_shock == 0.0` is always accepted regardless of envelope (removing the anchor so conditional completion imputes its market-consistent move). Otherwise must be in `[min, max]` when the factor's analog `count >= 3` (`[p10, p90]` is shown as the typical range). (`validate_shock_proposal` blocks out-of-envelope *initial* proposals too — after a one-retry repair loop and only at `count >= 3`; adjustment rejects immediately.)
 - **Low-evidence keep-or-remove**: when a factor's envelope `count < 3` the band is interpolation-shaped, so the only valid overrides are the canonical shock itself or `0.0` — mirroring the proposal-side count gate. Binds sliders, LLM patches, and direct API calls identically.
 - **No client-supplied prior**: clients echo back the `cache_key` from the original run; the server re-fetches the canonical result. Tamper-proof.
 
@@ -137,6 +139,21 @@ Every saved scenario (Firestore `saved_scenarios/{id}`) stores a full `ScenarioR
 Saved records also inline the *full* `ScenarioResult` and the *full* event details for selected analogs — no foreign-keys, no GCS-cache dereferences. The GCS scenario cache has a 7-day TTL; a Firestore saved record outlives that without breakage.
 
 What this buys: a scenario saved today can be re-rendered a year later from the Firestore record alone, even if the live events YAML or the sample-portfolio definitions have drifted. The only thing that *can't* be reproduced bit-for-bit is the underlying Gemini model itself.
+
+---
+
+## 8. Multi-horizon macro staging (`HORIZON_PROMPT_VERSION = "h2"`, Phase 59/61)
+
+Alongside the single-episode 3-call pipeline (`PROMPT_VERSION = "v15"`), nami provides a dedicated **2-step LLM-First Multi-Horizon pipeline** in [`backend/crates/nami-llm/src/scenario.rs::run_horizon_scenario`](../backend/crates/nami-llm/src/scenario.rs) and [`backend/crates/nami-llm/src/gemini_client.rs::propose_horizon_shocks_with_retry`](../backend/crates/nami-llm/src/gemini_client.rs) over `POST /api/scenarios/horizon-path` and SSE `POST /api/scenarios/horizon-path-stream`:
+
+| step | tools | response_schema | purpose |
+|---|---|---|---|
+| Horizon narrative (Call 1) | `google_search` (live) / none (backdated) | **none** (plain text) | Ground the multi-horizon macro thesis in current news + FRED/US Treasury & MOF JGB curves, or strictly point-in-time `AS-OF DATE` market context when backdated (`horizon_backdated_narrative_prompt`) |
+| Structured horizon shocks (Call 2) | none | `HorizonMacroProposalOutput` (`horizon_macro_proposal_schema`, OpenAPI-safe with zero `minItems`/`maxItems`) | Propose cumulative macro anchors AND broad/regional/sector equity overrides (`SPY` required) plus optional periphery shocks for every requested checkpoint in exact order |
+
+- **Separate cache namespace (`hp_<sha256>`):** Keyed by `horizon_scenario_cache_key` (`backend/crates/nami-core/src/hashing.rs`) over scenario text, portfolio key + holdings, ordered `(label, horizon_weeks)` slots, `weight_mode`, effective `market_date`, `model_id`, `HORIZON_PROMPT_VERSION = "h2"`, `factor_universe_version`, `regression_spec`, resolved `benchmark_ticker`, optional `structured_thinking_level`, and non-English `language`. Single-episode `PROMPT_VERSION = "v15"` keys are untouched.
+- **Physical validation & advisory rolling-`m` envelopes:** `nami-math::horizon::validate_horizon_proposal` rejects wrong checkpoint count/labels, unknown or duplicate factor/periphery keys, and physically impossible moves (`≤ -95%` equity, `|TNX| > 2,500 bps`, `|log| > 3.5`, `|periphery| > 75%`), feeding violations back to Gemini for a single structured retry while surfacing vintage rolling-`m` exceedances transparently in `rolling_envelope_breaches`.
+- **Zero-LLM sibling endpoint:** `POST /api/factors/complete-horizon-path` executes the exact same deterministic completion, dual plausibility, compounded path pricing, and Conditional Shapley attribution without touching Gemini — powering the interactive term-structure matrix edits, Japan/Global macro presets, and merging 2–5 browser-saved scenarios.
 
 ---
 

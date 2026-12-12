@@ -46,8 +46,16 @@ export interface TransmissionRow {
   reasoning: string;
   /** Realized move of this factor in each selected analog event, in selection order. */
   analogs: AnalogMove[];
-  /** Analog-envelope p10–p90 band; null when the evidence is thin (count < 3) or absent. */
-  range: { low: number; high: number; lowPct: number; highPct: number; count: number } | null;
+  /** Analog-envelope p10–p90 typical band (with optional min–max hard bounds); null when count < 3. */
+  range: {
+    low: number;
+    high: number;
+    lowPct: number;
+    highPct: number;
+    count: number;
+    min?: number;
+    max?: number;
+  } | null;
   strip: { zeroPct: number; shockPct: number };
   impact: { leftPct: number; widthPct: number };
   /** Where the scenario move sits against the analog moves, for the plain-language cue. */
@@ -117,7 +125,7 @@ export function buildTransmissionModel(
 
   type Draft = Omit<TransmissionRow, "strip" | "impact" | "severity" | "analogs" | "range"> & {
     analogValues: { eventId: string; name: string; value: number }[];
-    envelope: { p10: number; p90: number; count: number } | null;
+    envelope: { p10: number; p90: number; min?: number; max?: number; count: number } | null;
   };
   const drafts: Draft[] = [];
 
@@ -138,7 +146,13 @@ export function buildTransmissionModel(
       Number.isFinite(env.p90) &&
       Number.isFinite(env.count) &&
       env.count >= 3
-        ? { p10: env.p10, p90: env.p90, count: env.count }
+        ? {
+            p10: env.p10,
+            p90: env.p90,
+            min: Number.isFinite(env.min) ? env.min : undefined,
+            max: Number.isFinite(env.max) ? env.max : undefined,
+            count: env.count
+          }
         : null;
     drafts.push({
       id: `factor:${factor}`,
@@ -197,7 +211,14 @@ export function buildTransmissionModel(
             [
               draft.shock,
               ...analogValues.map((analog) => analog.value),
-              ...(envelope ? [envelope.p10, envelope.p90] : [])
+              ...(envelope
+                ? [
+                    envelope.p10,
+                    envelope.p90,
+                    ...(envelope.min !== undefined ? [envelope.min] : []),
+                    ...(envelope.max !== undefined ? [envelope.max] : [])
+                  ]
+                : [])
             ],
             STRIP_PADDING
           );
@@ -219,7 +240,9 @@ export function buildTransmissionModel(
             high: envelope.p90,
             lowPct: pctOf(envelope.p10, lo, hi),
             highPct: pctOf(envelope.p90, lo, hi),
-            count: envelope.count
+            count: envelope.count,
+            ...(envelope.min !== undefined ? { min: envelope.min } : {}),
+            ...(envelope.max !== undefined ? { max: envelope.max } : {})
           }
         : null,
       strip: { zeroPct: pctOf(0, lo, hi), shockPct: pctOf(draft.shock, lo, hi) },

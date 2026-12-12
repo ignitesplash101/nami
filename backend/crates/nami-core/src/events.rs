@@ -237,7 +237,7 @@ mod tests {
         assert_eq!(events.len(), 31);
         assert!(events.contains_key("covid-crash-2020"));
         assert!(events.contains_key("ai-capex-shock-2025"));
-        assert_eq!(events_version().unwrap(), "b5690fd2e9ab");
+        assert_eq!(events_version().unwrap(), "5be8155aae73");
     }
 
     #[test]

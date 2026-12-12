@@ -15,8 +15,14 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/access", get(access))
-        .route("/api/auth/unlock", post(unlock))
-        .route("/api/auth/lock", post(lock))
+        .route(
+            "/api/auth/unlock",
+            post(unlock).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/auth/lock",
+            post(lock).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
 }
 
 /// `GET /api/access` — current access mode, capabilities, and market/sample dates.

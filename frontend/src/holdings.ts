@@ -10,7 +10,7 @@ export interface HoldingRow {
   weight: string;
 }
 
-export type PortfolioMode = "sample" | "custom";
+export type PortfolioMode = "sample" | "saved" | "custom";
 export type ScenarioDraftMode = "sample" | "custom";
 export type HoldingUnits = "weights" | "shares";
 
@@ -24,7 +24,7 @@ export function holdingsFromRows(rows: HoldingRow[]): Record<string, number> {
   for (const row of rows) {
     const ticker = normalizeTicker(row.ticker);
     if (!ticker) continue;
-    holdings[ticker] = Number(row.weight);
+    holdings[ticker] = (holdings[ticker] ?? 0) + Number(row.weight);
   }
   return holdings;
 }
@@ -34,13 +34,28 @@ export function parseCsv(text: string): HoldingRow[] {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-  const dataLines = lines[0]?.toLowerCase().includes("ticker") ? lines.slice(1) : lines;
+  const firstLower = lines[0]?.toLowerCase() ?? "";
+  const isHeader =
+    firstLower.includes("ticker") ||
+    firstLower.includes("symbol") ||
+    firstLower.includes("weight") ||
+    firstLower.includes("shares") ||
+    firstLower.includes("quantity");
+  const dataLines = isHeader ? lines.slice(1) : lines;
   return dataLines.map((line, index) => {
-    const [ticker, weight] = line.split(",").map((part) => part.trim());
+    const parts = line.includes(",")
+      ? line.split(",")
+      : line.includes("\t")
+        ? line.split("\t")
+        : line.includes(";")
+          ? line.split(";")
+          : line.split(/\s+/);
+    const ticker = (parts[0] ?? "").trim().replace(/^["']|["']$/g, "");
+    const rawNum = (parts[1] ?? "").trim().replace(/^["']|["']$/g, "").replace(/%$/, "");
     return {
       id: `csv-${index}-${ticker}`,
-      ticker: normalizeTicker(ticker ?? ""),
-      weight: weight ?? ""
+      ticker: normalizeTicker(ticker),
+      weight: rawNum
     };
   });
 }

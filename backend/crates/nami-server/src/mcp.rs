@@ -1,0 +1,4374 @@
+//! Embedded Streamable HTTP Model Context Protocol (MCP) server mounted at `/mcp`.
+//!
+//! Speaks JSON-RPC 2.0 over Streamable HTTP (protocol revisions `2025-06-18` and
+//! `2025-03-26`), protected by the built-in OAuth 2.1 + PKCE authorization server
+//! (`oauth.rs`) or an optional static `MCP_API_KEY` Bearer credential.
+//!
+//! Exposes admin portfolio CRUD & snapshots, zero-LLM analytics (factor profile,
+//! 9-scenario stress pack, 31-event historical replay, shock completion, multi-horizon
+//! trajectory), metered LLM stress scenarios & adjustments, saved scenario history,
+//! generic `search`/`fetch` connectors, MCP resources, and workflow prompts.
+
+use std::convert::Infallible;
+use std::fmt::Write as _;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Extension, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use chrono::NaiveDate;
+use futures_util::stream;
+use http::header::{
+    ACCEPT, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ALLOW, CACHE_CONTROL, CONTENT_TYPE,
+    ORIGIN, VARY,
+};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use indexmap::IndexMap;
+use nami_core::calendar::{latest_market_date, validate_market_date};
+use nami_core::config::Config;
+use nami_core::disclaimers::DISCLAIMER_SHORT;
+use nami_core::portfolio::{
+    sample_portfolios, validate_holdings, validate_nav, validate_quantities, Portfolio,
+};
+use nami_core::samples::{sample_scenario_by_key, scenario_fallback_events, SAMPLE_SCENARIOS};
+use nami_core::schemas::{
+    HorizonCheckpointInput, HorizonPathResponse, HorizonWeightMode, OptimizationBookMode,
+    OptimizationGoal, OptimizerBound, OptimizerView, PortfolioHoldingsMode,
+    PortfolioOptimizeResponse, PortfolioSnapshotRequest, SavePortfolioRequest,
+    SavedPortfolioRecord, ScenarioResult, ScenarioRunResponse, SupportedLanguage,
+    UpdatePortfolioRequest,
+};
+use nami_core::traits::NoopProgress;
+use nami_core::universe::factor_metadata;
+use nami_core::NAMI_ENGINE_VERSION;
+use nami_data::mark_book;
+use nami_llm::{
+    adjust_scenario_shocks, compute_book_profile, compute_events_replay, compute_horizon_path_free,
+    compute_scenario_cache_key, compute_shock_completion, compute_stress_pack,
+    default_tactical_horizons, optimize_portfolio, run_horizon_scenario, run_scenario,
+    AdjustScenarioRequest, OptimizePortfolioEngineRequest, RunHorizonScenarioRequest,
+    RunScenarioRequest,
+};
+use serde_json::{json, Map, Value};
+use tokio::sync::{mpsc, Semaphore};
+use uuid::Uuid;
+
+use crate::context::RequestContext;
+use crate::errors::{
+    map_adjust_error, map_free_engine_error, map_run_error, map_store_error, ApiError,
+};
+use crate::oauth::{self, McpCaller};
+use crate::ratelimit::{InMemoryRateLimiter, RateLimitSpec};
+use crate::routes::saved::{
+    create_validated_portfolio, create_validated_snapshot, update_validated_portfolio,
+};
+use crate::routes::scenarios::{
+    build_reproducibility, MAX_SCENARIO_TEXT_CHARS, MIN_SCENARIO_TEXT_CHARS,
+};
+use crate::routes::{
+    cached_analog_events, extract_context, resolve_saved_portfolio, SAVED_PORTFOLIO_KEY_PREFIX,
+};
+use crate::state::AppState;
+
+pub const MCP_PROTOCOL_LATEST: &str = "2025-06-18";
+pub const MCP_PROTOCOL_COMPAT: &str = "2025-03-26";
+
+const MAX_MCP_BODY_BYTES: usize = 1_048_576; // 1 MiB
+const MAX_MCP_BATCH_LEN: usize = 16;
+const SSE_HEARTBEAT_SECS: u64 = 5;
+const GET_SSE_KEEPALIVE_SECS: u64 = 15;
+const GET_SSE_MAX_TICKS: usize = 8; // 120s finite lifetime so idle GET /mcp streams never pin Cloud Run slots
+const MAX_CONCURRENT_MCP_GET_SSE: usize = 4;
+
+fn mcp_get_sse_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_GET_SSE)))
+}
+
+fn mcp_post_limiter() -> &'static InMemoryRateLimiter {
+    static LIM: OnceLock<InMemoryRateLimiter> = OnceLock::new();
+    LIM.get_or_init(|| {
+        InMemoryRateLimiter::new(RateLimitSpec {
+            max_requests: 60,
+            window_secs: 60,
+        })
+    })
+}
+
+struct AbortOnDropHandle(tokio::task::AbortHandle);
+impl Drop for AbortOnDropHandle {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+const MCP_SESSION_HEADER: HeaderName = HeaderName::from_static("mcp-session-id");
+const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
+
+const JSONRPC_PARSE_ERROR: i64 = -32700;
+const JSONRPC_INVALID_REQUEST: i64 = -32600;
+const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+const JSONRPC_INVALID_PARAMS: i64 = -32602;
+const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+const MCP_RESOURCE_NOT_FOUND: i64 = -32002;
+
+const LONG_RUNNING_TOOLS: &[&str] = &[
+    "run_stress_scenario",
+    "adjust_scenario_shocks",
+    "run_horizon_scenario",
+    "run_stress_pack",
+    "profile_portfolio",
+    "replay_historical_events",
+    "complete_factor_shocks",
+    "compute_horizon_path",
+    "optimize_portfolio",
+];
+
+pub fn router() -> Router<AppState> {
+    Router::new().route(
+        "/mcp",
+        post(mcp_post)
+            .get(mcp_get)
+            .delete(mcp_delete)
+            .options(mcp_options)
+            .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES)),
+    )
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    let host_no_port = if let Some(v6) = host.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    matches!(host_no_port, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// MCP Streamable HTTP DNS-rebinding defense: non-browser MCP clients omit `Origin` and
+/// are allowed; browser requests carrying an `Origin` must match `public_origin`, an
+/// explicitly configured `CORS_ALLOW_ORIGINS` entry, or loopback in non-prod environments.
+fn validate_mcp_origin(config: &Config, headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let Some(raw) = headers.get(ORIGIN) else {
+        return Ok(None);
+    };
+    let Ok(origin_str) = raw.to_str() else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid_origin", "detail": "Invalid Origin header." })),
+        )
+            .into_response());
+    };
+    let origin = origin_str.trim().trim_end_matches('/');
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid_origin", "detail": "Rejected null/empty Origin header." })),
+        )
+            .into_response());
+    }
+
+    let expected = oauth::public_origin(config, headers);
+    let matches_self = origin.eq_ignore_ascii_case(expected.trim_end_matches('/'));
+    let matches_cors = config.cors_allow_origins.iter().any(|o| {
+        let trimmed = o.trim().trim_end_matches('/');
+        !trimmed.is_empty() && trimmed != "*" && trimmed.eq_ignore_ascii_case(origin)
+    });
+    let matches_dev_loopback =
+        !config.environment.eq_ignore_ascii_case("prod") && is_loopback_origin(origin);
+
+    if matches_self || matches_cors || matches_dev_loopback {
+        Ok(Some(origin.to_string()))
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden_origin",
+                "detail": "Origin is not allowed to access /mcp."
+            })),
+        )
+            .into_response())
+    }
+}
+
+fn sanitize_session_id(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(&MCP_SESSION_HEADER)?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > 128 {
+        return None;
+    }
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+fn apply_mcp_headers(
+    headers: &mut HeaderMap,
+    session_id: Option<&str>,
+    validated_origin: Option<&str>,
+) {
+    if let Some(orig) = validated_origin {
+        if let Ok(val) = HeaderValue::from_str(orig) {
+            headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
+            headers.insert(VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
+        ),
+    );
+    headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Mcp-Session-Id, WWW-Authenticate"),
+    );
+    if let Some(sid) = session_id {
+        if let Ok(val) = HeaderValue::from_str(sid) {
+            headers.insert(MCP_SESSION_HEADER, val);
+        }
+    }
+}
+
+async fn mcp_options(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let validated_origin = match validate_mcp_origin(&state.config, &headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    apply_mcp_headers(resp.headers_mut(), None, validated_origin.as_deref());
+    resp
+}
+
+async fn mcp_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+) -> Response {
+    let validated_origin = match validate_mcp_origin(&state.config, &headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let ctx = extract_context(ext);
+    if let Err(unauth) = oauth::authorize_mcp_request(&state, &headers, Some(&ctx)).await {
+        return unauth;
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    apply_mcp_headers(resp.headers_mut(), None, validated_origin.as_deref());
+    resp
+}
+
+async fn mcp_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+) -> Response {
+    let validated_origin = match validate_mcp_origin(&state.config, &headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let ctx = extract_context(ext);
+    if let Err(unauth) = oauth::authorize_mcp_request(&state, &headers, Some(&ctx)).await {
+        return unauth;
+    }
+
+    let accepts_sse = headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+    if !accepts_sse {
+        let mut resp = (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(json!({
+                "detail": "Send POST /mcp with JSON-RPC 2.0 or GET /mcp with Accept: text/event-stream."
+            })),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            ALLOW,
+            HeaderValue::from_static("POST, GET, DELETE, OPTIONS"),
+        );
+        apply_mcp_headers(resp.headers_mut(), None, validated_origin.as_deref());
+        return resp;
+    }
+
+    let Ok(permit) = Arc::clone(mcp_get_sse_semaphore()).try_acquire_owned() else {
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "detail": "Too many concurrent GET /mcp SSE streams; retry shortly."
+            })),
+        )
+            .into_response();
+        apply_mcp_headers(resp.headers_mut(), None, validated_origin.as_deref());
+        return resp;
+    };
+
+    let session_id = sanitize_session_id(&headers);
+
+    let keepalive_stream = stream::unfold((0usize, permit), |(tick, permit)| async move {
+        if tick == 0 {
+            return Some((
+                Ok::<Bytes, Infallible>(Bytes::from_static(b": connected\n\n")),
+                (1, permit),
+            ));
+        }
+        if tick > GET_SSE_MAX_TICKS {
+            drop(permit);
+            return None;
+        }
+        tokio::time::sleep(Duration::from_secs(GET_SSE_KEEPALIVE_SECS)).await;
+        Some((
+            Ok(Bytes::from_static(b": keepalive\n\n")),
+            (tick + 1, permit),
+        ))
+    });
+
+    let mut resp = Response::new(Body::from_stream(keepalive_stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut()
+        .insert(X_ACCEL_BUFFERING, HeaderValue::from_static("no"));
+    apply_mcp_headers(
+        resp.headers_mut(),
+        session_id.as_deref(),
+        validated_origin.as_deref(),
+    );
+    resp
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        },
+    })
+}
+
+fn json_http_response(
+    status: StatusCode,
+    payload: Value,
+    session_id: Option<&str>,
+    validated_origin: Option<&str>,
+) -> Response {
+    let mut resp = (status, Json(payload)).into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_mcp_headers(resp.headers_mut(), session_id, validated_origin);
+    resp
+}
+
+fn request_wants_sse(headers: &HeaderMap, messages: &[Value]) -> bool {
+    let accepts_sse = headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+    if !accepts_sse {
+        return false;
+    }
+    messages.iter().any(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("tools/call")
+            && msg
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| LONG_RUNNING_TOOLS.contains(&name))
+    })
+}
+
+async fn mcp_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    body: Bytes,
+) -> Response {
+    let validated_origin = match validate_mcp_origin(&state.config, &headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let ctx = extract_context(ext);
+    let caller = match oauth::authorize_mcp_request(&state, &headers, Some(&ctx)).await {
+        Ok(c) => c,
+        Err(unauth) => return unauth,
+    };
+
+    if !state.llm_limiter.disabled && mcp_post_limiter().check(&ctx.client_ip).is_err() {
+        return json_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            jsonrpc_err(
+                Value::Null,
+                JSONRPC_INVALID_REQUEST,
+                "MCP rate limit exceeded; slow down and retry shortly.",
+            ),
+            None,
+            validated_origin.as_deref(),
+        );
+    }
+
+    if body.len() > MAX_MCP_BODY_BYTES {
+        return json_http_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            jsonrpc_err(
+                Value::Null,
+                JSONRPC_INVALID_REQUEST,
+                "Request body exceeds 1 MiB limit.",
+            ),
+            None,
+            validated_origin.as_deref(),
+        );
+    }
+
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return json_http_response(
+                StatusCode::BAD_REQUEST,
+                jsonrpc_err(
+                    Value::Null,
+                    JSONRPC_PARSE_ERROR,
+                    format!("Malformed JSON payload: {err}"),
+                ),
+                None,
+                validated_origin.as_deref(),
+            );
+        }
+    };
+
+    let (messages, is_batch) = match parsed {
+        Value::Object(_) => (vec![parsed], false),
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return json_http_response(
+                    StatusCode::BAD_REQUEST,
+                    jsonrpc_err(
+                        Value::Null,
+                        JSONRPC_INVALID_REQUEST,
+                        "Empty JSON-RPC batch.",
+                    ),
+                    None,
+                    validated_origin.as_deref(),
+                );
+            }
+            if arr.len() > MAX_MCP_BATCH_LEN {
+                return json_http_response(
+                    StatusCode::BAD_REQUEST,
+                    jsonrpc_err(
+                        Value::Null,
+                        JSONRPC_INVALID_REQUEST,
+                        format!(
+                            "JSON-RPC batch size ({}) exceeds maximum of {MAX_MCP_BATCH_LEN}.",
+                            arr.len()
+                        ),
+                    ),
+                    None,
+                    validated_origin.as_deref(),
+                );
+            }
+            (arr, true)
+        }
+        _ => {
+            return json_http_response(
+                StatusCode::BAD_REQUEST,
+                jsonrpc_err(
+                    Value::Null,
+                    JSONRPC_INVALID_REQUEST,
+                    "JSON-RPC body must be an object or non-empty array.",
+                ),
+                None,
+                validated_origin.as_deref(),
+            );
+        }
+    };
+
+    let incoming_session = sanitize_session_id(&headers);
+
+    let has_initialize = messages
+        .iter()
+        .any(|m| m.get("method").and_then(Value::as_str) == Some("initialize"));
+    let session_id = if has_initialize {
+        Some(incoming_session.unwrap_or_else(|| Uuid::new_v4().to_string()))
+    } else {
+        incoming_session
+    };
+
+    let origin = oauth::public_origin(&state.config, &headers);
+
+    // Notifications-only payloads require HTTP 202 Accepted with no body per Streamable HTTP spec.
+    let all_notifications = messages.iter().all(|m| {
+        m.is_object() && m.get("id").is_none() && m.get("method").and_then(Value::as_str).is_some()
+    });
+    if all_notifications {
+        let mut resp = StatusCode::ACCEPTED.into_response();
+        apply_mcp_headers(
+            resp.headers_mut(),
+            session_id.as_deref(),
+            validated_origin.as_deref(),
+        );
+        return resp;
+    }
+
+    if request_wants_sse(&headers, &messages) {
+        let (tx, rx) = mpsc::channel::<String>(4);
+        let state_bg = state.clone();
+        let ctx_bg = ctx.clone();
+        let caller_bg = caller.clone();
+        let origin_bg = origin.clone();
+        let worker_handle = tokio::spawn(async move {
+            let responses =
+                execute_messages(&state_bg, &ctx_bg, &caller_bg, &origin_bg, messages).await;
+            if let Some(payload) = collapse_responses(responses, is_batch) {
+                if let Ok(serialized) = serde_json::to_string(&payload) {
+                    let _ = tx.send(serialized).await;
+                }
+            }
+        });
+        let abort_guard = AbortOnDropHandle(worker_handle.abort_handle());
+
+        let heartbeat = Duration::from_secs(SSE_HEARTBEAT_SECS);
+        let sse_stream = stream::unfold(
+            (false, false, rx, heartbeat, abort_guard),
+            |(preamble_sent, finished, mut rx, heartbeat, abort_guard)| async move {
+                if finished {
+                    return None;
+                }
+                if !preamble_sent {
+                    return Some((
+                        Ok::<Bytes, Infallible>(Bytes::from_static(b": connected\n\n")),
+                        (true, false, rx, heartbeat, abort_guard),
+                    ));
+                }
+                match tokio::time::timeout(heartbeat, rx.recv()).await {
+                    Ok(Some(json_line)) => Some((
+                        Ok(Bytes::from(format!(
+                            "event: message\ndata: {json_line}\n\n"
+                        ))),
+                        (true, true, rx, heartbeat, abort_guard),
+                    )),
+                    Ok(None) => None,
+                    Err(_) => Some((
+                        Ok(Bytes::from_static(b": keepalive\n\n")),
+                        (true, false, rx, heartbeat, abort_guard),
+                    )),
+                }
+            },
+        );
+
+        let mut resp = Response::new(Body::from_stream(sse_stream));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        resp.headers_mut()
+            .insert(X_ACCEL_BUFFERING, HeaderValue::from_static("no"));
+        apply_mcp_headers(
+            resp.headers_mut(),
+            session_id.as_deref(),
+            validated_origin.as_deref(),
+        );
+        return resp;
+    }
+
+    let responses = execute_messages(&state, &ctx, &caller, &origin, messages).await;
+    match collapse_responses(responses, is_batch) {
+        Some(payload) => json_http_response(
+            StatusCode::OK,
+            payload,
+            session_id.as_deref(),
+            validated_origin.as_deref(),
+        ),
+        None => {
+            let mut resp = StatusCode::ACCEPTED.into_response();
+            apply_mcp_headers(
+                resp.headers_mut(),
+                session_id.as_deref(),
+                validated_origin.as_deref(),
+            );
+            resp
+        }
+    }
+}
+
+fn collapse_responses(mut responses: Vec<Value>, is_batch: bool) -> Option<Value> {
+    if responses.is_empty() {
+        return None;
+    }
+    if is_batch {
+        Some(Value::Array(responses))
+    } else {
+        Some(responses.remove(0))
+    }
+}
+
+async fn execute_messages(
+    state: &AppState,
+    ctx: &RequestContext,
+    caller: &McpCaller,
+    origin: &str,
+    messages: Vec<Value>,
+) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if let Some(resp) = dispatch_jsonrpc(state, ctx, caller, origin, msg).await {
+            out.push(resp);
+        }
+    }
+    out
+}
+
+async fn dispatch_jsonrpc(
+    state: &AppState,
+    ctx: &RequestContext,
+    caller: &McpCaller,
+    origin: &str,
+    msg: Value,
+) -> Option<Value> {
+    let Some(obj) = msg.as_object() else {
+        return Some(jsonrpc_err(
+            Value::Null,
+            JSONRPC_INVALID_REQUEST,
+            "Each JSON-RPC message must be a JSON object.",
+        ));
+    };
+
+    let id = obj.get("id").cloned();
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return id.map(|req_id| {
+            jsonrpc_err(req_id, JSONRPC_INVALID_REQUEST, "Missing JSON-RPC method.")
+        });
+    };
+
+    // Notifications carry no `id` and expect no JSON-RPC response object.
+    let req_id = id?;
+
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let response = match method {
+        "initialize" => handle_initialize(&params),
+        "ping" => Ok(json!({})),
+        "logging/setLevel" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/call" => handle_tools_call(state, ctx, caller, origin, &params).await,
+        "resources/list" => Ok(json!({ "resources": static_resource_definitions() })),
+        "resources/templates/list" => Ok(json!({ "resourceTemplates": resource_templates() })),
+        "resources/read" => handle_resources_read(state, &params).await,
+        "prompts/list" => Ok(json!({ "prompts": prompt_definitions() })),
+        "prompts/get" => handle_prompts_get(&params),
+        _ => Err((
+            JSONRPC_METHOD_NOT_FOUND,
+            format!("Unsupported MCP method: {method}"),
+        )),
+    };
+
+    Some(match response {
+        Ok(result) => jsonrpc_ok(req_id, result),
+        Err((code, message)) => jsonrpc_err(req_id, code, message),
+    })
+}
+
+fn handle_initialize(params: &Value) -> Result<Value, (i64, String)> {
+    let requested = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(MCP_PROTOCOL_LATEST);
+    let negotiated = if requested == MCP_PROTOCOL_COMPAT {
+        MCP_PROTOCOL_COMPAT
+    } else {
+        MCP_PROTOCOL_LATEST
+    };
+
+    let instructions = format!(
+        "nami is a hypothetical equity portfolio stress explorer and factor-risk portfolio optimizer with \
+         admin-managed personal portfolios, zero-LLM analytics (28-factor ridge regression, 9-scenario stress pack, \
+         31-event historical replay, Ledoit-Wolf shock completion, 1W-3Y macro trajectories, and factor-risk / \
+         stress-hardened portfolio optimization), and grounded LLM stress scenarios. \
+         Start by calling `list_portfolios` to discover the user's saved books (weights or mark-to-market shares) \
+         and sample books. Prefer zero-LLM tools (`profile_portfolio`, `run_stress_pack`, `replay_historical_events`, \
+         `complete_factor_shocks`, `compute_horizon_path`, `optimize_portfolio`) for fast screening and rebalancing, \
+         and call `run_stress_scenario` or `run_horizon_scenario` for custom natural-language macro stress analysis. \
+         Always preserve nami's framing: {DISCLAIMER_SHORT}"
+    );
+
+    Ok(json!({
+        "protocolVersion": negotiated,
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+            "prompts": { "listChanged": false },
+        },
+        "serverInfo": {
+            "name": "nami",
+            "title": "nami Portfolio Stress Explorer",
+            "version": NAMI_ENGINE_VERSION,
+        },
+        "instructions": instructions,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tool Catalog (20 tools)
+// ---------------------------------------------------------------------------
+
+fn tool_annotations(
+    title: &str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+) -> Value {
+    json!({
+        "title": title,
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    })
+}
+
+fn portfolio_selector_properties() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert(
+        "portfolio_id".to_string(),
+        json!({
+            "type": "string",
+            "description": "Saved admin portfolio ID (from list_portfolios). Takes priority over portfolio_key and portfolio_name."
+        }),
+    );
+    m.insert(
+        "portfolio_name".to_string(),
+        json!({
+            "type": "string",
+            "description": "Saved admin portfolio name (case-insensitive match) or sample book name when portfolio_id is omitted."
+        }),
+    );
+    m.insert(
+        "portfolio_key".to_string(),
+        json!({
+            "type": "string",
+            "description": "Sample portfolio key ('msci_world', 'us_tech_growth', 'defensive_mix', 'japan_equity') or 'saved:<id>'."
+        }),
+    );
+    m.insert(
+        "portfolio_holdings".to_string(),
+        json!({
+            "type": "object",
+            "additionalProperties": { "type": "number" },
+            "description": "Ad-hoc ticker-to-weight map (decimal weights such as 0.25 for 25%, or signed long/short weights). Used only if no saved portfolio is referenced."
+        }),
+    );
+    m.insert(
+        "position_quantities".to_string(),
+        json!({
+            "type": "object",
+            "additionalProperties": { "type": "number" },
+            "description": "Ad-hoc ticker-to-share-count map (positive share counts, marked to market in USD)."
+        }),
+    );
+    m
+}
+
+fn tool_definitions() -> Vec<Value> {
+    let mut profile_props = portfolio_selector_properties();
+    profile_props.insert(
+        "as_of_date".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional YYYY-MM-DD valuation date for mark-to-market shares portfolios (defaults to latest NYSE close)."
+        }),
+    );
+
+    let mut stress_pack_props = portfolio_selector_properties();
+    stress_pack_props.insert(
+        "benchmark".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional benchmark ticker override (e.g. 'SPY', 'ACWI', 'QQQ'). Defaults to the portfolio's configured benchmark."
+        }),
+    );
+
+    let mut replay_props = portfolio_selector_properties();
+    replay_props.insert(
+        "tag".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional historical event tag filter (e.g. 'inflation', 'banking', 'volatility', 'currency', 'pandemic')."
+        }),
+    );
+    replay_props.insert(
+        "limit".to_string(),
+        json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Maximum number of events to return, sorted by worst portfolio P&L first (default 31)."
+        }),
+    );
+
+    let mut complete_props = portfolio_selector_properties();
+    complete_props.insert(
+        "anchors".to_string(),
+        json!({
+            "type": "object",
+            "additionalProperties": { "type": "number" },
+            "description": "Map of factor key to native-unit shock (equity/credit/commodity/FX decimal returns like -0.10 = -10%; rate yield changes like +0.01 = +100 bps; VIX log return)."
+        }),
+    );
+    complete_props.insert(
+        "horizon_weeks".to_string(),
+        json!({
+            "type": "number",
+            "minimum": 0.2,
+            "maximum": 156,
+            "description": "Shock horizon in weeks (default 4.0)."
+        }),
+    );
+    complete_props.insert(
+        "as_of_date".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional YYYY-MM-DD market as-of date."
+        }),
+    );
+
+    let mut horizon_free_props = portfolio_selector_properties();
+    horizon_free_props.insert(
+        "checkpoints".to_string(),
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "description": "Ordered cumulative macro checkpoints from short to long horizon.",
+            "items": {
+                "type": "object",
+                "required": ["label", "horizon_weeks", "macro_anchors"],
+                "properties": {
+                    "label": { "type": "string", "description": "Checkpoint label such as '1M', '3M', '1Y'." },
+                    "horizon_weeks": { "type": "number", "description": "Cumulative horizon in weeks (1.0 to 156.0)." },
+                    "macro_anchors": {
+                        "type": "object",
+                        "additionalProperties": { "type": "number" },
+                        "description": "Cumulative macro factor shocks at this checkpoint."
+                    },
+                    "overrides": {
+                        "type": "object",
+                        "additionalProperties": { "type": "number" },
+                        "description": "Optional explicit equity/sector/style factor overrides."
+                    },
+                    "periphery_shocks": {
+                        "type": "object",
+                        "additionalProperties": { "type": "number" },
+                        "description": "Optional holding-specific residual shocks."
+                    },
+                    "narrative_note": { "type": "string" }
+                }
+            }
+        }),
+    );
+    horizon_free_props.insert(
+        "weight_mode".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["buy_and_hold", "rebalanced"],
+            "description": "Compounding convention across checkpoints (default 'buy_and_hold')."
+        }),
+    );
+    horizon_free_props.insert("benchmark".to_string(), json!({ "type": "string" }));
+    horizon_free_props.insert(
+        "as_of_date".to_string(),
+        json!({ "type": "string", "description": "Optional YYYY-MM-DD market as-of date." }),
+    );
+    horizon_free_props.insert("narrative".to_string(), json!({ "type": "string" }));
+
+    let mut optimize_props = portfolio_selector_properties();
+    optimize_props.insert(
+        "goal".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["min_volatility", "risk_parity", "stress_hardened", "factor_target", "max_sharpe", "track_benchmark"],
+            "default": "min_volatility",
+            "description": "Optimization objective: 'min_volatility' (lowest total factor+specific vol), 'risk_parity' (Equal Risk Contribution across holdings), 'stress_hardened' (minimize worst-case / tail stress loss across Stress Pack & custom shocks), 'factor_target' (hit factor bounds/targets with minimum deviation from current book), 'max_sharpe' (Black-Litterman equilibrium + optional return views), or 'track_benchmark' (minimum active tracking error)."
+        }),
+    );
+    optimize_props.insert(
+        "book_mode".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["long_only", "funded_long_short", "dollar_neutral"],
+            "default": "long_only",
+            "description": "Position sign & leverage regime: 'long_only' (w >= 0, sum = 100%), 'funded_long_short' (net = 100%, e.g. 130/30), or 'dollar_neutral' (net = 0%)."
+        }),
+    );
+    optimize_props.insert(
+        "candidate_tickers".to_string(),
+        json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional liquid hedge sleeves or new candidate tickers allowed to enter from 0% starting weight (e.g. ['CASH', 'SHY', 'TLT', 'GLD', 'USMV', 'XLP', 'XLE', 'UUP'])."
+        }),
+    );
+    optimize_props.insert(
+        "max_weight".to_string(),
+        json!({
+            "type": "number",
+            "description": "Maximum single-position weight as a decimal (e.g. 0.25 = 25%)."
+        }),
+    );
+    optimize_props.insert(
+        "min_weight".to_string(),
+        json!({
+            "type": "number",
+            "description": "Minimum single-position weight as a decimal (>= 0 in long_only; negative allowed in long/short modes)."
+        }),
+    );
+    optimize_props.insert(
+        "max_gross_exposure".to_string(),
+        json!({
+            "type": "number",
+            "description": "Maximum gross exposure sum(|w|) for funded_long_short (e.g. 1.6 = 130/30) or dollar_neutral (e.g. 2.0 = 100/100)."
+        }),
+    );
+    optimize_props.insert(
+        "max_turnover".to_string(),
+        json!({
+            "type": "number",
+            "description": "Maximum one-way turnover 0.5 * sum(|w - w0|) as a decimal (e.g. 0.20 = 20% one-way rebalance budget)."
+        }),
+    );
+    optimize_props.insert(
+        "min_position_weight".to_string(),
+        json!({
+            "type": "number",
+            "default": 0.005,
+            "description": "Dust cleanup threshold for tiny positions (default 0.005 = 0.50%). Set 0 to disable."
+        }),
+    );
+    optimize_props.insert(
+        "transaction_cost_bps".to_string(),
+        json!({
+            "type": "number",
+            "default": 10.0,
+            "description": "Assumed one-way transaction cost in basis points (default 10 bps)."
+        }),
+    );
+    optimize_props.insert(
+        "risk_aversion".to_string(),
+        json!({
+            "type": "number",
+            "description": "Optional risk aversion lambda for max_sharpe/mean-variance (omit to sweep for maximum Sharpe)."
+        }),
+    );
+    optimize_props.insert(
+        "factor_bounds".to_string(),
+        json!({
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {
+                    "min": { "type": "number" },
+                    "max": { "type": "number" },
+                    "target": { "type": "number" }
+                }
+            },
+            "description": "Absolute-unit factor exposure limits or targets keyed by factor ID (e.g. {\"SPY\": {\"max\": 0.75}, \"TNX\": {\"min\": -0.15, \"max\": 0.15}})."
+        }),
+    );
+    optimize_props.insert(
+        "ticker_bounds".to_string(),
+        json!({
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {
+                    "min": { "type": "number" },
+                    "max": { "type": "number" },
+                    "target": { "type": "number" }
+                }
+            },
+            "description": "Optional per-ticker weight min/max/target overrides (decimals)."
+        }),
+    );
+    optimize_props.insert(
+        "locked_tickers".to_string(),
+        json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Tickers pinned to their exact current weight."
+        }),
+    );
+    optimize_props.insert(
+        "excluded_tickers".to_string(),
+        json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Tickers forced to 0% weight (exclusions)."
+        }),
+    );
+    optimize_props.insert(
+        "max_stress_loss".to_string(),
+        json!({
+            "type": "number",
+            "description": "Maximum tolerated loss (positive decimal, e.g. 0.12 keeps every stress scenario P&L >= -12%)."
+        }),
+    );
+    optimize_props.insert(
+        "stress_scenario_keys".to_string(),
+        json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional subset of Stress Pack scenario keys to harden against (empty = all 9 scenarios)."
+        }),
+    );
+    optimize_props.insert(
+        "custom_stress_shocks".to_string(),
+        json!({
+            "type": "object",
+            "additionalProperties": { "type": "number" },
+            "description": "Optional custom absolute-unit factor shock vector (e.g. {\"SPY\": -0.20, \"TNX\": 0.015}) included in Stress-Hardened optimization and comparison."
+        }),
+    );
+    optimize_props.insert(
+        "views".to_string(),
+        json!({
+            "type": "array",
+            "description": "Optional Black-Litterman expected-return views for max_sharpe.",
+            "items": {
+                "type": "object",
+                "required": ["ticker", "expected_return_annual"],
+                "properties": {
+                    "ticker": { "type": "string" },
+                    "expected_return_annual": { "type": "number", "description": "Annualized expected return or relative spread (e.g. 0.15 = +15%/yr)." },
+                    "confidence": { "type": "number", "default": 0.5, "description": "Conviction in (0.05, 0.99]." },
+                    "vs_ticker": { "type": "string", "description": "Optional short leg for relative view (ticker outperforms vs_ticker)." }
+                }
+            }
+        }),
+    );
+    optimize_props.insert(
+        "portfolio_nav".to_string(),
+        json!({
+            "type": "number",
+            "description": "Optional portfolio value in USD for trade notional sizing and dollar cost estimates (automatically inherited from saved portfolios when omitted)."
+        }),
+    );
+    optimize_props.insert(
+        "as_of_date".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional YYYY-MM-DD market as-of date."
+        }),
+    );
+    optimize_props.insert(
+        "include_frontier".to_string(),
+        json!({
+            "type": "boolean",
+            "default": true,
+            "description": "Whether to return the 7-point Risk-vs-Turnover frontier curve (default true)."
+        }),
+    );
+    optimize_props.insert(
+        "save_as_portfolio_name".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional: if provided, immediately saves the optimized weights as a new saved admin portfolio under this name."
+        }),
+    );
+
+    let mut run_scenario_props = portfolio_selector_properties();
+    run_scenario_props.insert(
+        "scenario_text".to_string(),
+        json!({
+            "type": "string",
+            "description": "Natural-language description of the hypothetical market stress (10-2000 characters). Either scenario_text or sample_scenario_key is required."
+        }),
+    );
+    run_scenario_props.insert(
+        "sample_scenario_key".to_string(),
+        json!({
+            "type": "string",
+            "description": "Curated sample scenario key (from list_factors_and_samples) when scenario_text is omitted."
+        }),
+    );
+    run_scenario_props.insert(
+        "portfolio_nav".to_string(),
+        json!({
+            "type": "number",
+            "description": "Optional portfolio NAV in USD for dollar P&L reporting on weight-based portfolios (overrides saved default_nav)."
+        }),
+    );
+    run_scenario_props.insert(
+        "benchmark".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional benchmark ticker (e.g. 'SPY', 'ACWI') for active return computation."
+        }),
+    );
+    run_scenario_props.insert(
+        "as_of_date".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional YYYY-MM-DD historical backdating date (defaults to latest NYSE close)."
+        }),
+    );
+    run_scenario_props.insert(
+        "language".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["en", "ja"],
+            "description": "Output language for narrative and reasoning (default 'en')."
+        }),
+    );
+
+    let mut horizon_llm_props = portfolio_selector_properties();
+    horizon_llm_props.insert(
+        "scenario_text".to_string(),
+        json!({
+            "type": "string",
+            "description": "Natural-language multi-horizon macro thesis (10-2000 characters)."
+        }),
+    );
+    horizon_llm_props.insert(
+        "sample_scenario_key".to_string(),
+        json!({ "type": "string" }),
+    );
+    horizon_llm_props.insert(
+        "horizons".to_string(),
+        json!({
+            "type": "array",
+            "description": "Optional custom horizon slots (defaults to tactical 1W/1M/3M/6M/1Y ladder).",
+            "items": {
+                "type": "object",
+                "required": ["label", "horizon_weeks"],
+                "properties": {
+                    "label": { "type": "string" },
+                    "horizon_weeks": { "type": "number" }
+                }
+            }
+        }),
+    );
+    horizon_llm_props.insert(
+        "weight_mode".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["buy_and_hold", "rebalanced"],
+        }),
+    );
+    horizon_llm_props.insert("benchmark".to_string(), json!({ "type": "string" }));
+    horizon_llm_props.insert(
+        "as_of_date".to_string(),
+        json!({ "type": "string", "description": "Optional YYYY-MM-DD market as-of date." }),
+    );
+    horizon_llm_props.insert(
+        "language".to_string(),
+        json!({ "type": "string", "enum": ["en", "ja"] }),
+    );
+
+    vec![
+        json!({
+            "name": "list_portfolios",
+            "description": "List all saved admin portfolios (weights and mark-to-market shares) along with nami's curated sample portfolios.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_samples": {
+                        "type": "boolean",
+                        "description": "Whether to include curated sample portfolios alongside saved admin portfolios (default true)."
+                    }
+                }
+            },
+            "annotations": tool_annotations("List Portfolios", true, false, true, false),
+        }),
+        json!({
+            "name": "get_portfolio",
+            "description": "Fetch full holdings, share quantities, benchmark, default NAV, metadata, and dated historical snapshots for a saved admin portfolio or sample portfolio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "portfolio_id": { "type": "string", "description": "Saved admin portfolio ID." },
+                    "portfolio_name": { "type": "string", "description": "Saved or sample portfolio name (case-insensitive)." },
+                    "portfolio_key": { "type": "string", "description": "Sample portfolio key or 'saved:<id>'." }
+                }
+            },
+            "annotations": tool_annotations("Get Portfolio Details", true, false, true, false),
+        }),
+        json!({
+            "name": "create_portfolio",
+            "description": "Create and persist a new admin portfolio supporting either percentage weights (long-only or long/short) or share quantities (mark-to-market in USD).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "Portfolio display name (1-200 chars)." },
+                    "description": { "type": "string", "description": "Optional portfolio description or mandate notes." },
+                    "holdings_mode": {
+                        "type": "string",
+                        "enum": ["weights", "shares"],
+                        "description": "Whether this portfolio stores target weights ('weights') or share counts ('shares', marked to market in USD). Auto-inferred as 'shares' if position_quantities is given."
+                    },
+                    "holdings": {
+                        "type": "object",
+                        "additionalProperties": { "type": "number" },
+                        "description": "Ticker-to-weight map (decimal weights, e.g. 0.40 for 40%, or signed L/S weights)."
+                    },
+                    "position_quantities": {
+                        "type": "object",
+                        "additionalProperties": { "type": "number" },
+                        "description": "Ticker-to-share-count map for 'shares' (MTM) portfolios."
+                    },
+                    "benchmark": { "type": "string", "description": "Optional benchmark ticker (e.g. 'SPY', 'ACWI', 'QQQ')." },
+                    "default_nav": { "type": "number", "description": "Optional default NAV in USD for weight-mode portfolios." },
+                    "reporting_currency": { "type": "string", "description": "Optional reporting currency (currently 'USD')." },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional categorization tags."
+                    },
+                    "is_default": { "type": "boolean", "description": "Mark this portfolio as the admin's default book." },
+                    "owner_label": { "type": "string" }
+                }
+            },
+            "annotations": tool_annotations("Create Saved Portfolio", false, false, false, false),
+        }),
+        json!({
+            "name": "update_portfolio",
+            "description": "Update an existing saved admin portfolio's holdings, share quantities, metadata, benchmark, default NAV, tags, or default flag. Pass null for optional fields to clear them.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["portfolio_id"],
+                "properties": {
+                    "portfolio_id": { "type": "string", "description": "Saved portfolio ID to update." },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "holdings_mode": { "type": "string", "enum": ["weights", "shares"] },
+                    "holdings": {
+                        "type": "object",
+                        "additionalProperties": { "type": "number" }
+                    },
+                    "position_quantities": {
+                        "type": ["object", "null"],
+                        "additionalProperties": { "type": "number" }
+                    },
+                    "benchmark": { "type": ["string", "null"] },
+                    "default_nav": { "type": ["number", "null"] },
+                    "reporting_currency": { "type": ["string", "null"] },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "is_default": { "type": "boolean" },
+                    "owner_label": { "type": ["string", "null"] },
+                    "save_snapshot": {
+                        "type": "boolean",
+                        "description": "When true and holdings are present, also records a dated holdings snapshot."
+                    },
+                    "snapshot_date": { "type": "string", "description": "YYYY-MM-DD date for the optional snapshot (defaults to latest NYSE close)." },
+                    "snapshot_notes": { "type": "string", "description": "Notes for the optional snapshot." }
+                }
+            },
+            "annotations": tool_annotations("Update Saved Portfolio", false, false, true, false),
+        }),
+        json!({
+            "name": "delete_portfolio",
+            "description": "Permanently delete a saved admin portfolio and all of its dated snapshots. Requires confirm=true.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["portfolio_id", "confirm"],
+                "properties": {
+                    "portfolio_id": { "type": "string", "description": "Saved portfolio ID to delete." },
+                    "confirm": { "type": "boolean", "description": "Must be true to confirm irreversible deletion." }
+                }
+            },
+            "annotations": tool_annotations("Delete Saved Portfolio", false, true, true, false),
+        }),
+        json!({
+            "name": "save_portfolio_snapshot",
+            "description": "Record a dated point-in-time holdings snapshot under an existing saved admin portfolio (for backdated stress testing and history tracking).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["portfolio_id"],
+                "properties": {
+                    "portfolio_id": { "type": "string" },
+                    "as_of_date": { "type": "string", "description": "YYYY-MM-DD snapshot date (must be on or before latest NYSE close; defaults to latest NYSE close)." },
+                    "holdings": {
+                        "type": "object",
+                        "additionalProperties": { "type": "number" },
+                        "description": "Optional weight holdings map; defaults to the saved portfolio's current weight holdings."
+                    },
+                    "notes": { "type": "string" },
+                    "owner_label": { "type": "string" }
+                }
+            },
+            "annotations": tool_annotations("Save Portfolio Snapshot", false, false, false, false),
+        }),
+        json!({
+            "name": "profile_portfolio",
+            "description": "Zero-LLM factor exposure profile: computes 28-factor ridge betas, per-name R-squared, and weekly idiosyncratic 1-sigma band for any saved, sample, or inline portfolio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": profile_props,
+            },
+            "annotations": tool_annotations("Profile Portfolio Factor Exposures", true, false, true, false),
+        }),
+        json!({
+            "name": "run_stress_pack",
+            "description": "Zero-LLM 9-scenario stress scorecard: evaluates a portfolio across nami's 9 curated macro regimes (AI capex unwind, sovereign yield spike, tariffs, energy shock, private credit, inflation hike, yen carry, banking stress, pandemic) with benchmark active returns.",
+            "inputSchema": {
+                "type": "object",
+                "properties": stress_pack_props,
+            },
+            "annotations": tool_annotations("Run 9-Scenario Stress Pack", true, false, true, false),
+        }),
+        json!({
+            "name": "replay_historical_events",
+            "description": "Zero-LLM historical crisis replay: replays a portfolio's current factor exposures across nami's 31 curated historical stress episodes (2000-2025) using peak-to-trough factor moves.",
+            "inputSchema": {
+                "type": "object",
+                "properties": replay_props,
+            },
+            "annotations": tool_annotations("Replay Historical Stress Events", true, false, true, false),
+        }),
+        json!({
+            "name": "complete_factor_shocks",
+            "description": "Zero-LLM Ledoit-Wolf covariance shock completion: given anchor shocks on one or more factors, infers conditional implied shocks across all 28 factors, Student-t5 plausibility band, tensioned shocks, and portfolio P&L impact.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["anchors"],
+                "properties": complete_props,
+            },
+            "annotations": tool_annotations("Complete Factor Shocks", true, false, true, false),
+        }),
+        json!({
+            "name": "compute_horizon_path",
+            "description": "Zero-LLM multi-horizon macro trajectory (1W to 3Y): completes macro anchors at each checkpoint, compounds buy-and-hold or rebalanced P&L, computes drawdowns, rolling-window plausibility, and path-consistent factor attribution.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["checkpoints"],
+                "properties": horizon_free_props,
+            },
+            "annotations": tool_annotations("Compute Multi-Horizon Trajectory", true, false, true, false),
+        }),
+        json!({
+            "name": "optimize_portfolio",
+            "description": "Zero-LLM institutional factor-risk & stress-aware portfolio optimizer: optimizes any saved, sample, or inline portfolio across 6 goal-first presets (min_volatility, risk_parity, stress_hardened, factor_target, max_sharpe with Black-Litterman views, track_benchmark), optional candidate hedge sleeves, turnover/position/factor/stress-loss guardrails, human-readable infeasibility diagnostics with closest-feasible fallback, before/after 9-scenario Stress Pack proof, 7-point Risk-vs-Turnover frontier, actionable trade sheet, and optional 1-step save as a new portfolio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": optimize_props,
+            },
+            "annotations": tool_annotations("Optimize Portfolio (Factor Risk & Stress)", false, false, false, false),
+        }),
+        json!({
+            "name": "run_stress_scenario",
+            "description": "Run a full grounded LLM hypothetical stress scenario on a portfolio: retrieves current macro context and historical analogs, derives 28-factor + periphery shocks, prices portfolio & benchmark P&L, computes Conditional Shapley attribution, severity ladder, and risk diagnostics, and returns a cache_key for follow-up shock adjustments.",
+            "inputSchema": {
+                "type": "object",
+                "properties": run_scenario_props,
+            },
+            "annotations": tool_annotations("Run Grounded LLM Stress Scenario", true, false, false, true),
+        }),
+        json!({
+            "name": "adjust_scenario_shocks",
+            "description": "Modify factor shocks on an existing scenario run (via its cache_key) either with explicit numeric overrides or with a natural-language adjustment instruction, and reprice portfolio P&L and attribution.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["cache_key"],
+                "properties": {
+                    "cache_key": { "type": "string", "description": "cache_key returned by run_stress_scenario." },
+                    "overrides": {
+                        "type": "object",
+                        "additionalProperties": { "type": "number" },
+                        "description": "Partial or full factor-to-shock map (partial maps merge onto the cached scenario's remaining factors; mutually exclusive with adjustment_text)."
+                    },
+                    "adjustment_text": {
+                        "type": "string",
+                        "description": "Natural-language tweak to the scenario's shocks (mutually exclusive with overrides)."
+                    },
+                    "benchmark": { "type": "string" }
+                }
+            },
+            "annotations": tool_annotations("Adjust Scenario Shocks", true, false, false, true),
+        }),
+        json!({
+            "name": "run_horizon_scenario",
+            "description": "Run a full grounded LLM multi-horizon macro trajectory (1W to 3Y) for a natural-language macro thesis on a portfolio, producing checkpoint shocks, compounded drawdowns, holding trajectories, and rolling plausibility.",
+            "inputSchema": {
+                "type": "object",
+                "properties": horizon_llm_props,
+            },
+            "annotations": tool_annotations("Run LLM Multi-Horizon Scenario", true, false, false, true),
+        }),
+        json!({
+            "name": "list_factors_and_samples",
+            "description": "List nami's 28-factor risk universe (keys, groups, native units, descriptions), 9 curated sample stress scenarios, and 31 historical analog events.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group": {
+                        "type": "string",
+                        "description": "Optional factor group filter (e.g. 'market', 'style', 'sector', 'rates', 'credit', 'commodity', 'fx', 'volatility')."
+                    }
+                }
+            },
+            "annotations": tool_annotations("List Factors and Sample Scenarios", true, false, true, false),
+        }),
+        json!({
+            "name": "list_saved_scenarios",
+            "description": "List previously saved stress scenario runs stored in nami's admin library, with optional tag filter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tag": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                }
+            },
+            "annotations": tool_annotations("List Saved Scenarios", true, false, true, false),
+        }),
+        json!({
+            "name": "get_saved_scenario",
+            "description": "Fetch the full persisted result, shocks, attribution, citations, and reproducibility metadata for a saved scenario ID.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["scenario_id"],
+                "properties": {
+                    "scenario_id": { "type": "string" }
+                }
+            },
+            "annotations": tool_annotations("Get Saved Scenario", true, false, true, false),
+        }),
+        json!({
+            "name": "search",
+            "description": "Search across saved admin portfolios, curated sample portfolios, saved scenarios, sample scenarios, and historical stress events. Returns canonical IDs compatible with `fetch`.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "Search query keywords." }
+                }
+            },
+            "annotations": tool_annotations("Search nami Library", true, false, true, false),
+        }),
+        json!({
+            "name": "fetch",
+            "description": "Fetch the full contents of a single nami document by its canonical ID returned from `search` (e.g. 'portfolio:<id>', 'sample_portfolio:<key>', 'saved_scenario:<id>', 'sample_scenario:<key>', 'event:<id>').",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Canonical document identifier from `search`." }
+                }
+            },
+            "annotations": tool_annotations("Fetch nami Document", true, false, true, false),
+        }),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Tool Execution Dispatch & Argument Helpers
+// ---------------------------------------------------------------------------
+
+struct ToolOutcome {
+    text: String,
+    structured: Value,
+}
+
+fn tool_ok(text: String, structured: Value) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": structured,
+        "isError": false,
+    })
+}
+
+fn tool_err(message: impl Into<String>) -> Value {
+    let msg = message.into();
+    json!({
+        "content": [{ "type": "text", "text": msg }],
+        "isError": true,
+    })
+}
+
+fn api_error_text(err: ApiError) -> String {
+    if let Some(detail) = err.body.get("detail") {
+        if let Some(s) = detail.as_str() {
+            return s.to_string();
+        }
+        if let Some(arr) = detail.get("errors").and_then(Value::as_array) {
+            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                return joined.join("; ");
+            }
+        }
+        return detail.to_string();
+    }
+    format!("Request failed with status {}", err.status.as_u16())
+}
+
+fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn req_str(args: &Map<String, Value>, key: &str) -> Result<String, String> {
+    opt_str(args, key)
+        .map(str::to_string)
+        .ok_or_else(|| format!("Missing required string parameter '{key}'."))
+}
+
+fn opt_bool(args: &Map<String, Value>, key: &str) -> Option<bool> {
+    args.get(key).and_then(Value::as_bool)
+}
+
+fn opt_f64(args: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("Parameter '{key}' must be a finite number.")),
+    }
+}
+
+fn opt_usize(args: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("Parameter '{key}' must be a non-negative integer.")),
+    }
+}
+
+fn opt_date(args: &Map<String, Value>, key: &str) -> Result<Option<NaiveDate>, String> {
+    let Some(raw) = opt_str(args, key) else {
+        return Ok(None);
+    };
+    let parsed = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .map_err(|_| format!("Parameter '{key}' must be formatted as YYYY-MM-DD."))?;
+    validate_market_date(parsed, latest_market_date()).map_err(|e| e.to_string())?;
+    Ok(Some(parsed))
+}
+
+fn opt_f64_map(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<IndexMap<String, f64>>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(obj)) => {
+            let mut out = IndexMap::with_capacity(obj.len());
+            for (k, v) in obj {
+                let Some(num) = v.as_f64().filter(|n| n.is_finite()) else {
+                    return Err(format!("Parameter '{key}.{k}' must be a finite number."));
+                };
+                out.insert(k.clone(), num);
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(format!(
+            "Parameter '{key}' must be an object mapping strings to numbers."
+        )),
+    }
+}
+
+fn opt_string_vec(args: &Map<String, Value>, key: &str) -> Result<Option<Vec<String>>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(format!("Parameter '{key}' must be an array of strings."));
+                };
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(format!("Parameter '{key}' must be an array of strings.")),
+    }
+}
+
+fn opt_nullable_string(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<Option<String>>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(format!("Parameter '{key}' must be a string or null.")),
+    }
+}
+
+fn opt_nullable_f64(args: &Map<String, Value>, key: &str) -> Result<Option<Option<f64>>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(|n| Some(Some(n)))
+            .ok_or_else(|| format!("Parameter '{key}' must be a finite number or null.")),
+    }
+}
+
+fn opt_nullable_f64_map(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<Option<IndexMap<String, f64>>>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(_) => opt_f64_map(args, key).map(Some),
+    }
+}
+
+fn parse_holdings_mode(raw: &str) -> Result<PortfolioHoldingsMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "weights" => Ok(PortfolioHoldingsMode::Weights),
+        "shares" => Ok(PortfolioHoldingsMode::Shares),
+        other => Err(format!(
+            "Invalid holdings_mode '{other}'. Expected 'weights' or 'shares'."
+        )),
+    }
+}
+
+fn parse_weight_mode(args: &Map<String, Value>) -> Result<HorizonWeightMode, String> {
+    match opt_str(args, "weight_mode") {
+        None | Some("buy_and_hold") => Ok(HorizonWeightMode::BuyAndHold),
+        Some("rebalanced") => Ok(HorizonWeightMode::Rebalanced),
+        Some(other) => Err(format!(
+            "Invalid weight_mode '{other}'. Expected 'buy_and_hold' or 'rebalanced'."
+        )),
+    }
+}
+
+fn parse_language(args: &Map<String, Value>) -> Result<SupportedLanguage, String> {
+    match opt_str(args, "language") {
+        None | Some("en") | Some("EN") => Ok(SupportedLanguage::En),
+        Some("ja") | Some("JA") => Ok(SupportedLanguage::Ja),
+        Some(other) => Err(format!(
+            "Invalid language '{other}'. Expected 'en' or 'ja'."
+        )),
+    }
+}
+
+fn fmt_pct(x: f64) -> String {
+    format!("{:+.2}%", x * 100.0)
+}
+
+fn fmt_usd(x: f64) -> String {
+    let sign = if x < 0.0 { "-" } else { "+" };
+    let abs = x.abs();
+    if abs >= 1_000_000.0 {
+        format!("{sign}${:.2}M", abs / 1_000_000.0)
+    } else if abs >= 1_000.0 {
+        format!("{sign}${:.1}k", abs / 1_000.0)
+    } else {
+        format!("{sign}${abs:.0}")
+    }
+}
+
+/// Resolve a portfolio reference from MCP tool arguments into a weight-space [`Portfolio`].
+/// Supports `portfolio_id`, `portfolio_key` (`"saved:<id>"` or sample key), `portfolio_name`
+/// (matching saved portfolios first, then sample books), inline `position_quantities` (auto-MTM),
+/// inline `portfolio_holdings`, or falls back to the admin's default saved portfolio (or `msci_world`).
+async fn resolve_mcp_portfolio_as_weights(
+    state: &AppState,
+    args: &Map<String, Value>,
+    as_of: Option<NaiveDate>,
+) -> Result<(Portfolio, String), String> {
+    let resolved = resolve_mcp_portfolio_full(state, args).await?;
+    if let Some(ref qtys) = resolved.quantities {
+        let mark_date = as_of.unwrap_or_else(latest_market_date);
+        let ccy = resolved.currency.as_deref().unwrap_or("USD");
+        let marked = mark_book(qtys, mark_date, ccy, state.deps.market.as_ref())
+            .await
+            .map_err(|e| api_error_text(map_free_engine_error(e)))?;
+        let portfolio = Portfolio::new(
+            resolved.portfolio.name,
+            resolved.portfolio.description,
+            marked.weights,
+            resolved.benchmark,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((portfolio, resolved.portfolio_key))
+    } else {
+        Ok((resolved.portfolio, resolved.portfolio_key))
+    }
+}
+
+struct McpResolvedPortfolio {
+    portfolio: Portfolio,
+    portfolio_key: String,
+    quantities: Option<IndexMap<String, f64>>,
+    default_nav: Option<f64>,
+    currency: Option<String>,
+    benchmark: Option<String>,
+}
+
+async fn find_saved_portfolio_id_by_name(
+    state: &AppState,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let target = name.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let saved = state
+        .store
+        .list_portfolios()
+        .await
+        .map_err(|e| api_error_text(map_store_error(e)))?;
+
+    if let Some(exact) = saved
+        .iter()
+        .find(|p| p.name.trim().to_ascii_lowercase() == target)
+    {
+        return Ok(Some(exact.id.clone()));
+    }
+    let partial: Vec<&SavedPortfolioRecord> = saved
+        .iter()
+        .filter(|p| p.name.trim().to_ascii_lowercase().contains(&target))
+        .collect();
+    if partial.len() == 1 {
+        return Ok(Some(partial[0].id.clone()));
+    }
+    if partial.len() > 1 {
+        let names: Vec<String> = partial
+            .iter()
+            .map(|p| format!("'{}' (id={})", p.name, p.id))
+            .collect();
+        return Err(format!(
+            "Ambiguous portfolio_name '{name}'. Matching saved portfolios: {}. Pass portfolio_id instead.",
+            names.join(", ")
+        ));
+    }
+    Ok(None)
+}
+
+async fn resolve_mcp_portfolio_full(
+    state: &AppState,
+    args: &Map<String, Value>,
+) -> Result<McpResolvedPortfolio, String> {
+    let raw_id = opt_str(args, "portfolio_id")
+        .or_else(|| opt_str(args, "saved_portfolio_id"))
+        .map(|s| s.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX).unwrap_or(s))
+        .or_else(|| {
+            opt_str(args, "portfolio_key").and_then(|k| k.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX))
+        });
+
+    let inline_holdings = opt_f64_map(args, "portfolio_holdings")?;
+    let inline_quantities = opt_f64_map(args, "position_quantities")?;
+    let explicit_benchmark = opt_str(args, "benchmark").map(|s| s.to_ascii_uppercase());
+
+    if let Some(saved_id) = raw_id {
+        let saved = resolve_saved_portfolio(state, saved_id)
+            .await
+            .map_err(api_error_text)?;
+        let benchmark = explicit_benchmark.or_else(|| saved.portfolio.benchmark.clone());
+        return Ok(McpResolvedPortfolio {
+            portfolio: saved.portfolio,
+            portfolio_key: saved.portfolio_key,
+            quantities: saved.position_quantities,
+            default_nav: saved.default_nav,
+            currency: saved.reporting_currency,
+            benchmark,
+        });
+    }
+
+    if let Some(qtys) = inline_quantities {
+        let (quantities, errors) = validate_quantities(&qtys);
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        let total: f64 = quantities.values().sum();
+        let provisional: IndexMap<String, f64> = quantities
+            .iter()
+            .map(|(t, &q)| (t.clone(), q / total))
+            .collect();
+        let name = opt_str(args, "portfolio_name")
+            .unwrap_or("Custom (MTM)")
+            .to_string();
+        let portfolio = Portfolio::new(
+            name,
+            "Ad-hoc mark-to-market shares portfolio",
+            provisional,
+            explicit_benchmark.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(McpResolvedPortfolio {
+            portfolio,
+            portfolio_key: "custom".to_string(),
+            quantities: Some(quantities),
+            default_nav: None,
+            currency: Some("USD".to_string()),
+            benchmark: explicit_benchmark,
+        });
+    }
+
+    if let Some(raw_holdings) = inline_holdings {
+        let (holdings, errors) = validate_holdings(&raw_holdings);
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        let name = opt_str(args, "portfolio_name")
+            .unwrap_or("Custom portfolio")
+            .to_string();
+        let portfolio = Portfolio::new(
+            name,
+            "Ad-hoc weight portfolio",
+            holdings,
+            explicit_benchmark.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(McpResolvedPortfolio {
+            portfolio,
+            portfolio_key: "custom".to_string(),
+            quantities: None,
+            default_nav: None,
+            currency: None,
+            benchmark: explicit_benchmark,
+        });
+    }
+
+    if let Some(name) = opt_str(args, "portfolio_name") {
+        if let Some(saved_id) = find_saved_portfolio_id_by_name(state, name).await? {
+            let saved = resolve_saved_portfolio(state, &saved_id)
+                .await
+                .map_err(api_error_text)?;
+            let benchmark = explicit_benchmark.or_else(|| saved.portfolio.benchmark.clone());
+            return Ok(McpResolvedPortfolio {
+                portfolio: saved.portfolio,
+                portfolio_key: saved.portfolio_key,
+                quantities: saved.position_quantities,
+                default_nav: saved.default_nav,
+                currency: saved.reporting_currency,
+                benchmark,
+            });
+        }
+        let samples = sample_portfolios().map_err(|e| e.to_string())?;
+        let lower = name.to_ascii_lowercase();
+        if let Some((key, sample)) = samples
+            .iter()
+            .find(|(k, p)| k.to_ascii_lowercase() == lower || p.name.to_ascii_lowercase() == lower)
+        {
+            let benchmark = explicit_benchmark.or_else(|| sample.benchmark.clone());
+            return Ok(McpResolvedPortfolio {
+                portfolio: sample.clone(),
+                portfolio_key: key.clone(),
+                quantities: None,
+                default_nav: None,
+                currency: None,
+                benchmark,
+            });
+        }
+        return Err(format!(
+            "No saved or sample portfolio matched '{name}'. Call list_portfolios to see available portfolios."
+        ));
+    }
+
+    if let Some(key) = opt_str(args, "portfolio_key") {
+        let samples = sample_portfolios().map_err(|e| e.to_string())?;
+        let Some(sample) = samples.get(key) else {
+            return Err(format!(
+                "Unknown sample portfolio_key '{key}'. Call list_portfolios to see valid keys."
+            ));
+        };
+        let benchmark = explicit_benchmark.or_else(|| sample.benchmark.clone());
+        return Ok(McpResolvedPortfolio {
+            portfolio: sample.clone(),
+            portfolio_key: key.to_string(),
+            quantities: None,
+            default_nav: None,
+            currency: None,
+            benchmark,
+        });
+    }
+
+    // No explicit portfolio provided: prefer admin's default saved portfolio if configured.
+    if let Ok(saved_list) = state.store.list_portfolios().await {
+        if let Some(default_rec) = saved_list.into_iter().find(|p| p.is_default) {
+            let saved = resolve_saved_portfolio(state, &default_rec.id)
+                .await
+                .map_err(api_error_text)?;
+            let benchmark = explicit_benchmark.or_else(|| saved.portfolio.benchmark.clone());
+            return Ok(McpResolvedPortfolio {
+                portfolio: saved.portfolio,
+                portfolio_key: saved.portfolio_key,
+                quantities: saved.position_quantities,
+                default_nav: saved.default_nav,
+                currency: saved.reporting_currency,
+                benchmark,
+            });
+        }
+    }
+
+    let samples = sample_portfolios().map_err(|e| e.to_string())?;
+    let sample = samples
+        .get("msci_world")
+        .ok_or_else(|| "Default sample portfolio 'msci_world' missing.".to_string())?;
+    let benchmark = explicit_benchmark.or_else(|| sample.benchmark.clone());
+    Ok(McpResolvedPortfolio {
+        portfolio: sample.clone(),
+        portfolio_key: "msci_world".to_string(),
+        quantities: None,
+        default_nav: None,
+        currency: None,
+        benchmark,
+    })
+}
+
+async fn handle_tools_call(
+    state: &AppState,
+    ctx: &RequestContext,
+    caller: &McpCaller,
+    origin: &str,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return Err((JSONRPC_INVALID_PARAMS, "Missing tool 'name'.".to_string()));
+    };
+    let args_val = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let Some(args) = args_val.as_object() else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "Tool 'arguments' must be a JSON object.".to_string(),
+        ));
+    };
+
+    let outcome = match name {
+        "list_portfolios" => tool_list_portfolios(state, args).await,
+        "get_portfolio" => tool_get_portfolio(state, args).await,
+        "create_portfolio" => tool_create_portfolio(state, ctx, args).await,
+        "update_portfolio" => tool_update_portfolio(state, ctx, args).await,
+        "delete_portfolio" => tool_delete_portfolio(state, ctx, args).await,
+        "save_portfolio_snapshot" => tool_save_portfolio_snapshot(state, ctx, args).await,
+        "profile_portfolio" => tool_profile_portfolio(state, ctx, args).await,
+        "run_stress_pack" => tool_run_stress_pack(state, ctx, args).await,
+        "replay_historical_events" => tool_replay_historical_events(state, ctx, args).await,
+        "complete_factor_shocks" => tool_complete_factor_shocks(state, ctx, args).await,
+        "compute_horizon_path" => tool_compute_horizon_path(state, ctx, args).await,
+        "optimize_portfolio" => tool_optimize_portfolio(state, ctx, args).await,
+        "run_stress_scenario" => tool_run_stress_scenario(state, ctx, args).await,
+        "adjust_scenario_shocks" => tool_adjust_scenario_shocks(state, ctx, args).await,
+        "run_horizon_scenario" => tool_run_horizon_scenario(state, ctx, args).await,
+        "list_factors_and_samples" => tool_list_factors_and_samples(args),
+        "list_saved_scenarios" => tool_list_saved_scenarios(state, args).await,
+        "get_saved_scenario" => tool_get_saved_scenario(state, args).await,
+        "search" => tool_search(state, origin, args).await,
+        "fetch" => tool_fetch(state, origin, args).await,
+        other => {
+            return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool '{other}'.")));
+        }
+    };
+
+    let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
+    state
+        .audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx))
+        .await;
+
+    Ok(match outcome {
+        Ok(res) => tool_ok(res.text, res.structured),
+        Err(err_msg) => tool_err(err_msg),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tool Implementations — Portfolio CRUD & Snapshots
+// ---------------------------------------------------------------------------
+
+async fn tool_list_portfolios(
+    state: &AppState,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    let include_samples = opt_bool(args, "include_samples").unwrap_or(true);
+    let saved = state
+        .store
+        .list_portfolios()
+        .await
+        .map_err(|e| api_error_text(map_store_error(e)))?;
+
+    let saved_json: Vec<Value> = saved
+        .iter()
+        .map(|p| {
+            let n_positions = if p.holdings_mode == PortfolioHoldingsMode::Shares {
+                p.position_quantities.as_ref().map_or(0, IndexMap::len)
+            } else {
+                p.holdings.len()
+            };
+            json!({
+                "id": p.id,
+                "portfolio_key": format!("{SAVED_PORTFOLIO_KEY_PREFIX}{}", p.id),
+                "name": p.name,
+                "description": p.description,
+                "holdings_mode": p.holdings_mode,
+                "n_positions": n_positions,
+                "holdings": p.holdings,
+                "position_quantities": p.position_quantities,
+                "benchmark": p.benchmark,
+                "default_nav": p.default_nav,
+                "reporting_currency": p.reporting_currency,
+                "tags": p.tags,
+                "is_default": p.is_default,
+                "created_at": p.created_at,
+                "updated_at": p.updated_at,
+            })
+        })
+        .collect();
+
+    let mut samples_json = Vec::new();
+    if include_samples {
+        let samples = sample_portfolios().map_err(|e| e.to_string())?;
+        for (key, p) in samples {
+            samples_json.push(json!({
+                "key": key,
+                "name": p.name,
+                "description": p.description,
+                "n_positions": p.holdings.len(),
+                "benchmark": p.benchmark,
+                "holdings": p.holdings,
+            }));
+        }
+    }
+
+    let mut md = String::new();
+    let _ = writeln!(md, "### Saved Admin Portfolios ({})", saved.len());
+    if saved.is_empty() {
+        let _ = writeln!(
+            md,
+            "No saved portfolios yet. Use `create_portfolio` to store your own book (weights or share quantities)."
+        );
+    } else {
+        for p in &saved {
+            let n_pos = if p.holdings_mode == PortfolioHoldingsMode::Shares {
+                p.position_quantities.as_ref().map_or(0, IndexMap::len)
+            } else {
+                p.holdings.len()
+            };
+            let def_tag = if p.is_default { " [default]" } else { "" };
+            let bench = p
+                .benchmark
+                .as_deref()
+                .map(|b| format!(" · bench {b}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                md,
+                "- **{}** (`{}`){def_tag} — {} mode, {n_pos} positions{bench}",
+                p.name,
+                p.id,
+                p.holdings_mode.as_str()
+            );
+        }
+    }
+    if include_samples {
+        let _ = writeln!(md, "\n### Sample Portfolios ({})", samples_json.len());
+        for s in &samples_json {
+            let _ = writeln!(
+                md,
+                "- **{}** (`{}`) — {} positions",
+                s["name"].as_str().unwrap_or(""),
+                s["key"].as_str().unwrap_or(""),
+                s["n_positions"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({
+            "saved_portfolios": saved_json,
+            "sample_portfolios": samples_json,
+        }),
+    })
+}
+
+async fn tool_get_portfolio(
+    state: &AppState,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    let raw_id = opt_str(args, "portfolio_id")
+        .or_else(|| opt_str(args, "saved_portfolio_id"))
+        .map(|s| s.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX).unwrap_or(s))
+        .or_else(|| {
+            opt_str(args, "portfolio_key").and_then(|k| k.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX))
+        });
+
+    let matched_saved_id = if let Some(id) = raw_id {
+        Some(id.to_string())
+    } else if let Some(name) = opt_str(args, "portfolio_name") {
+        find_saved_portfolio_id_by_name(state, name).await?
+    } else {
+        None
+    };
+
+    if let Some(id) = matched_saved_id {
+        let rec = state
+            .store
+            .get_portfolio(&id)
+            .await
+            .map_err(|e| api_error_text(map_store_error(e)))?
+            .ok_or_else(|| format!("Saved portfolio '{id}' not found."))?;
+        let snapshots = state
+            .store
+            .list_snapshots(&id)
+            .await
+            .map_err(|e| api_error_text(map_store_error(e)))?;
+
+        let mut md = format!(
+            "### {} (`{}`)\nMode: `{}` · Default: `{}`",
+            rec.name,
+            rec.id,
+            rec.holdings_mode.as_str(),
+            rec.is_default
+        );
+        if let Some(ref b) = rec.benchmark {
+            let _ = write!(md, " · Benchmark: `{b}`");
+        }
+        if let Some(nav) = rec.default_nav {
+            let _ = write!(md, " · Default NAV: ${nav:.0}");
+        }
+        let _ = writeln!(md);
+        if !rec.description.is_empty() {
+            let _ = writeln!(md, "{}\n", rec.description);
+        }
+        if rec.holdings_mode == PortfolioHoldingsMode::Shares {
+            if let Some(ref qtys) = rec.position_quantities {
+                let _ = writeln!(md, "**Positions (shares):**");
+                for (t, q) in qtys {
+                    let _ = writeln!(md, "- `{t}`: {q}");
+                }
+            }
+        } else if !rec.holdings.is_empty() {
+            let _ = writeln!(md, "**Holdings (weights):**");
+            for (t, w) in &rec.holdings {
+                let _ = writeln!(md, "- `{t}`: {:.2}%", w * 100.0);
+            }
+        }
+        if !snapshots.is_empty() {
+            let _ = writeln!(md, "\n**Snapshots ({}):**", snapshots.len());
+            for s in snapshots.iter().take(10) {
+                let _ = writeln!(
+                    md,
+                    "- `{}` ({}, {} holdings) {}",
+                    s.id,
+                    s.as_of_date.format("%Y-%m-%d"),
+                    s.holdings.len(),
+                    s.notes
+                );
+            }
+        }
+
+        return Ok(ToolOutcome {
+            text: md,
+            structured: json!({
+                "kind": "saved",
+                "portfolio": rec,
+                "snapshots": snapshots,
+            }),
+        });
+    }
+
+    let samples = sample_portfolios().map_err(|e| e.to_string())?;
+    let sample_lookup = opt_str(args, "portfolio_key").or_else(|| opt_str(args, "portfolio_name"));
+    let Some(query) = sample_lookup else {
+        return Err(
+            "Provide portfolio_id, portfolio_name, or portfolio_key to fetch a portfolio."
+                .to_string(),
+        );
+    };
+    let lower = query.to_ascii_lowercase();
+    let Some((key, sample)) = samples
+        .iter()
+        .find(|(k, p)| k.to_ascii_lowercase() == lower || p.name.to_ascii_lowercase() == lower)
+    else {
+        return Err(format!("No saved or sample portfolio matched '{query}'."));
+    };
+
+    let mut md = format!(
+        "### {} (sample `{key}`)\n{}\n\n**Holdings:**\n",
+        sample.name, sample.description
+    );
+    for (t, w) in &sample.holdings {
+        let _ = writeln!(md, "- `{t}`: {:.2}%", w * 100.0);
+    }
+
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({
+            "kind": "sample",
+            "key": key,
+            "name": sample.name,
+            "description": sample.description,
+            "benchmark": sample.benchmark,
+            "holdings": sample.holdings,
+        }),
+    })
+}
+
+async fn tool_create_portfolio(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    let name = req_str(args, "name")?;
+    let description = opt_str(args, "description").unwrap_or("").to_string();
+    let owner_label = opt_str(args, "owner_label").map(str::to_string);
+    let holdings = opt_f64_map(args, "holdings")?.unwrap_or_default();
+    let position_quantities = opt_f64_map(args, "position_quantities")?;
+    let holdings_mode = match opt_str(args, "holdings_mode") {
+        Some(raw) => parse_holdings_mode(raw)?,
+        None => {
+            if position_quantities.as_ref().is_some_and(|m| !m.is_empty()) {
+                PortfolioHoldingsMode::Shares
+            } else {
+                PortfolioHoldingsMode::Weights
+            }
+        }
+    };
+    let benchmark = opt_str(args, "benchmark").map(str::to_string);
+    let default_nav = opt_f64(args, "default_nav")?;
+    let reporting_currency = opt_str(args, "reporting_currency").map(str::to_string);
+    let tags = opt_string_vec(args, "tags")?.unwrap_or_default();
+    let is_default = opt_bool(args, "is_default").unwrap_or(false);
+
+    let req = SavePortfolioRequest {
+        name,
+        description,
+        owner_label,
+        holdings_mode,
+        holdings,
+        position_quantities,
+        benchmark,
+        default_nav,
+        reporting_currency,
+        tags,
+        is_default,
+    };
+
+    let created = create_validated_portfolio(state, req, Some(ctx))
+        .await
+        .map_err(api_error_text)?;
+
+    let n_pos = if created.holdings_mode == PortfolioHoldingsMode::Shares {
+        created
+            .position_quantities
+            .as_ref()
+            .map_or(0, IndexMap::len)
+    } else {
+        created.holdings.len()
+    };
+    let md = format!(
+        "Created saved portfolio **{}** (`{}`) — mode `{}`, {} positions{}.",
+        created.name,
+        created.id,
+        created.holdings_mode.as_str(),
+        n_pos,
+        if created.is_default {
+            " (set as default)"
+        } else {
+            ""
+        }
+    );
+
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({
+            "portfolio": created,
+            "portfolio_key": format!("{SAVED_PORTFOLIO_KEY_PREFIX}{}", created.id),
+        }),
+    })
+}
+
+async fn tool_update_portfolio(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    let raw_id = req_str(args, "portfolio_id")?;
+    let portfolio_id = raw_id
+        .strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX)
+        .unwrap_or(&raw_id)
+        .to_string();
+
+    let holdings_mode = match opt_str(args, "holdings_mode") {
+        Some(raw) => Some(parse_holdings_mode(raw)?),
+        None => None,
+    };
+
+    let req = UpdatePortfolioRequest {
+        name: opt_str(args, "name").map(str::to_string),
+        description: args
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        owner_label: opt_nullable_string(args, "owner_label")?,
+        holdings_mode,
+        holdings: opt_f64_map(args, "holdings")?,
+        position_quantities: opt_nullable_f64_map(args, "position_quantities")?,
+        benchmark: opt_nullable_string(args, "benchmark")?,
+        default_nav: opt_nullable_f64(args, "default_nav")?,
+        reporting_currency: opt_nullable_string(args, "reporting_currency")?,
+        tags: opt_string_vec(args, "tags")?,
+        is_default: opt_bool(args, "is_default"),
+    };
+
+    let updated = update_validated_portfolio(state, &portfolio_id, req, Some(ctx))
+        .await
+        .map_err(api_error_text)?;
+
+    let mut snapshot_record = None;
+    if opt_bool(args, "save_snapshot").unwrap_or(false) && !updated.holdings.is_empty() {
+        let snap_date = opt_date(args, "snapshot_date")?.unwrap_or_else(latest_market_date);
+        let snap_notes = opt_str(args, "snapshot_notes").unwrap_or("").to_string();
+        let snap_req = PortfolioSnapshotRequest {
+            as_of_date: snap_date,
+            holdings: updated.holdings.clone(),
+            notes: snap_notes,
+            owner_label: updated.owner_label.clone(),
+        };
+        let snap = create_validated_snapshot(state, &portfolio_id, snap_req, Some(ctx))
+            .await
+            .map_err(api_error_text)?;
+        snapshot_record = Some(snap);
+    }
+
+    let snap_msg = snapshot_record
+        .as_ref()
+        .map(|s| {
+            format!(
+                " and saved snapshot `{}` for {}",
+                s.id,
+                s.as_of_date.format("%Y-%m-%d")
+            )
+        })
+        .unwrap_or_default();
+
+    Ok(ToolOutcome {
+        text: format!(
+            "Updated portfolio **{}** (`{}`){snap_msg}.",
+            updated.name, updated.id
+        ),
+        structured: json!({
+            "portfolio": updated,
+            "snapshot": snapshot_record,
+        }),
+    })
+}
+
+async fn tool_delete_portfolio(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    let raw_id = req_str(args, "portfolio_id")?;
+    let portfolio_id = raw_id
+        .strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX)
+        .unwrap_or(&raw_id)
+        .to_string();
+    if !opt_bool(args, "confirm").unwrap_or(false) {
+        return Err(
+            "Deletion requires confirm=true. Ask the user to confirm before deleting a saved portfolio."
+                .to_string(),
+        );
+    }
+
+    let existing = state
+        .store
+        .get_portfolio(&portfolio_id)
+        .await
+        .map_err(|e| api_error_text(map_store_error(e)))?
+        .ok_or_else(|| format!("Saved portfolio '{portfolio_id}' not found."))?;
+
+    let removed_snapshots = state
+        .store
+        .delete_portfolio(&portfolio_id)
+        .await
+        .map_err(|e| api_error_text(map_store_error(e)))?;
+    state
+        .audit(
+            "portfolio.delete",
+            "portfolio",
+            Some(portfolio_id.clone()),
+            Some(ctx),
+        )
+        .await;
+
+    Ok(ToolOutcome {
+        text: format!(
+            "Deleted saved portfolio **{}** (`{}`) along with {removed_snapshots} snapshot(s).",
+            existing.name, portfolio_id
+        ),
+        structured: json!({
+            "deleted": true,
+            "portfolio_id": portfolio_id,
+            "portfolio_name": existing.name,
+            "snapshots_deleted": removed_snapshots,
+        }),
+    })
+}
+
+async fn tool_save_portfolio_snapshot(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    let raw_id = req_str(args, "portfolio_id")?;
+    let portfolio_id = raw_id
+        .strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX)
+        .unwrap_or(&raw_id)
+        .to_string();
+
+    let as_of_date = opt_date(args, "as_of_date")?.unwrap_or_else(latest_market_date);
+    let holdings = match opt_f64_map(args, "holdings")? {
+        Some(h) if !h.is_empty() => h,
+        _ => {
+            let existing = state
+                .store
+                .get_portfolio(&portfolio_id)
+                .await
+                .map_err(|e| api_error_text(map_store_error(e)))?
+                .ok_or_else(|| format!("Saved portfolio '{portfolio_id}' not found."))?;
+            if existing.holdings.is_empty() {
+                return Err(
+                    "Provide `holdings` weight map (this portfolio has no inline weight holdings to snapshot)."
+                        .to_string(),
+                );
+            }
+            existing.holdings
+        }
+    };
+
+    let req = PortfolioSnapshotRequest {
+        as_of_date,
+        holdings,
+        notes: opt_str(args, "notes").unwrap_or("").to_string(),
+        owner_label: opt_str(args, "owner_label").map(str::to_string),
+    };
+    let snap = create_validated_snapshot(state, &portfolio_id, req, Some(ctx))
+        .await
+        .map_err(api_error_text)?;
+
+    Ok(ToolOutcome {
+        text: format!(
+            "Saved snapshot `{}` for portfolio `{}` as of {} ({} holdings).",
+            snap.id,
+            portfolio_id,
+            snap.as_of_date.format("%Y-%m-%d"),
+            snap.holdings.len()
+        ),
+        structured: json!({ "snapshot": snap }),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tool Implementations — Zero-LLM Analytics
+// ---------------------------------------------------------------------------
+
+async fn tool_profile_portfolio(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    state.check_llm_limit(ctx).map_err(api_error_text)?;
+    let as_of = opt_date(args, "as_of_date")?;
+    if let Some(d) = as_of {
+        if d > latest_market_date() {
+            return Err("as_of_date cannot be after the latest NYSE close.".to_string());
+        }
+    }
+    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, as_of).await?;
+    let profile = compute_book_profile(&state.deps, &portfolio)
+        .await
+        .map_err(|e| api_error_text(map_free_engine_error(e)))?;
+
+    let mut sorted_betas: Vec<(&String, &f64)> = profile.factor_exposures.iter().collect();
+    sorted_betas.sort_by(|a, b| {
+        b.1.abs()
+            .partial_cmp(&a.1.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut md = format!(
+        "### Factor Profile — {} (as of {})\n1w idiosyncratic ±1σ band: ±{:.2}% · Factors: {}\n\n**Largest factor exposures (β):**\n",
+        profile.portfolio_name,
+        profile.as_of,
+        profile.idio_band_weekly * 100.0,
+        profile.n_factors
+    );
+    for (factor, beta) in sorted_betas.iter().take(10) {
+        let _ = writeln!(md, "- `{factor}`: {beta:+.3}");
+    }
+    let _ = writeln!(md, "\n**Per-name regression fit (top 10 by |weight|):**");
+    let mut names = profile.per_name.clone();
+    names.sort_by(|a, b| {
+        b.weight
+            .abs()
+            .partial_cmp(&a.weight.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for row in names.iter().take(10) {
+        let r2_str = row
+            .r2
+            .map(|r| format!("{:.1}%", r * 100.0))
+            .unwrap_or_else(|| "n/a".to_string());
+        let _ = writeln!(
+            md,
+            "- `{}` ({:.1}%): R²={r2_str}, n_obs={}",
+            row.ticker,
+            row.weight * 100.0,
+            row.n_obs.unwrap_or(0)
+        );
+    }
+    let _ = writeln!(md, "\n_{DISCLAIMER_SHORT}_");
+
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({
+            "portfolio_key": portfolio_key,
+            "profile": profile,
+            "disclaimer": DISCLAIMER_SHORT,
+        }),
+    })
+}
+
+async fn tool_run_stress_pack(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    state.check_llm_limit(ctx).map_err(api_error_text)?;
+    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, None).await?;
+    let benchmark_override = opt_str(args, "benchmark").map(|s| s.to_ascii_uppercase());
+    let effective_benchmark = benchmark_override
+        .as_deref()
+        .or(portfolio.benchmark.as_deref());
+
+    let pack = compute_stress_pack(&state.deps, &portfolio, effective_benchmark)
+        .await
+        .map_err(|e| api_error_text(map_free_engine_error(e)))?;
+
+    let mut md = format!(
+        "### 9-Scenario Stress Pack — {} (as of {})\n",
+        pack.portfolio_name, pack.as_of
+    );
+    if let (Some(ref w_name), Some(w_pnl)) =
+        (&pack.summary.worst_scenario_name, pack.summary.worst_pnl)
+    {
+        let _ = writeln!(
+            md,
+            "Worst: **{w_name}** ({}) · Avg across 9 regimes: {}",
+            fmt_pct(w_pnl),
+            fmt_pct(pack.summary.avg_pnl)
+        );
+    }
+    if let Some(ref f) = pack.summary.most_fragile_factor {
+        let _ = write!(md, "Most fragile factor: `{f}`");
+        if let Some(ref t) = pack.summary.most_fragile_ticker {
+            let _ = write!(md, " · Most fragile ticker: `{t}`");
+        }
+        let _ = writeln!(md);
+    }
+    let _ = writeln!(
+        md,
+        "\n| Scenario | Portfolio P&L | Active vs Bench | Source |"
+    );
+    let _ = writeln!(md, "| --- | ---: | ---: | --- |");
+    for row in &pack.scenarios {
+        let active = row
+            .active_return
+            .map(fmt_pct)
+            .unwrap_or_else(|| "—".to_string());
+        let _ = writeln!(
+            md,
+            "| {} (`{}`) | {} | {} | {} |",
+            row.name,
+            row.key,
+            fmt_pct(row.total_pnl),
+            active,
+            row.source
+        );
+    }
+    let _ = writeln!(md, "\n_{DISCLAIMER_SHORT}_");
+
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({
+            "portfolio_key": portfolio_key,
+            "stress_pack": pack,
+            "disclaimer": DISCLAIMER_SHORT,
+        }),
+    })
+}
+
+async fn tool_replay_historical_events(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    state.check_llm_limit(ctx).map_err(api_error_text)?;
+    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, None).await?;
+    let tag_filter = opt_str(args, "tag").map(|t| t.to_ascii_lowercase());
+    let limit = opt_usize(args, "limit")?.unwrap_or(31).clamp(1, 50);
+
+    let replay = compute_events_replay(&state.deps, &portfolio)
+        .await
+        .map_err(|e| api_error_text(map_free_engine_error(e)))?;
+
+    let mut rows = replay.per_event.clone();
+    if let Some(ref tag) = tag_filter {
+        rows.retain(|r| r.tags.iter().any(|t| t.to_ascii_lowercase() == *tag));
+    }
+    rows.sort_by(|a, b| {
+        a.replay_pnl
+            .partial_cmp(&b.replay_pnl)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    rows.truncate(limit);
+
+    let mut md = format!(
+        "### Historical Event Replay — {} (as of {}, showing {} of {} events)\n\n",
+        replay.portfolio_name,
+        replay.as_of,
+        rows.len(),
+        replay.per_event.len()
+    );
+    let _ = writeln!(md, "| Event | Window | Replay P&L | Factors |");
+    let _ = writeln!(md, "| --- | --- | ---: | ---: |");
+    for r in &rows {
+        let _ = writeln!(
+            md,
+            "| {} (`{}`) | {} → {} | {} | {} |",
+            r.name,
+            r.event_id,
+            r.start_date,
+            r.end_date,
+            fmt_pct(r.replay_pnl),
+            r.n_factors_covered
+        );
+    }
+    let _ = writeln!(md, "\n_{DISCLAIMER_SHORT}_");
+
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({
+            "portfolio_key": portfolio_key,
+            "portfolio_name": replay.portfolio_name,
+            "as_of": replay.as_of,
+            "n_factors": replay.n_factors,
+            "events": rows,
+            "disclaimer": DISCLAIMER_SHORT,
+        }),
+    })
+}
+
+async fn tool_complete_factor_shocks(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    state.check_llm_limit(ctx).map_err(api_error_text)?;
+    let anchors = opt_f64_map(args, "anchors")?
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            "Parameter 'anchors' must be a non-empty factor-to-shock object.".to_string()
+        })?;
+    let horizon_weeks = opt_f64(args, "horizon_weeks")?.unwrap_or(4.0);
+    let as_of = opt_date(args, "as_of_date")?;
+    if let Some(d) = as_of {
+        if d > latest_market_date() {
+            return Err("as_of_date cannot be after the latest NYSE close.".to_string());
+        }
+    }
+
+    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, as_of).await?;
+    let result = compute_shock_completion(
+        &state.deps,
+        &anchors,
+        horizon_weeks,
+        None,
+        Some(&portfolio),
+        as_of,
+    )
+    .await
+    .map_err(|e| api_error_text(map_free_engine_error(e)))?;
+
+    let mut md = format!(
+        "### Conditional Shock Completion — {} ({horizon_weeks:.1}w horizon)\nPlausibility: **{:?}** (Mahalanobis d={:.2}, dof={})\n",
+        portfolio.name, result.plausibility_band, result.mahalanobis_distance, result.dof
+    );
+    if let (Some(a_pnl), Some(c_pnl)) = (result.anchored_pnl, result.completed_pnl) {
+        let _ = writeln!(
+            md,
+            "Anchored P&L: {} → Completed P&L: **{}** (implied spillover: {})",
+            fmt_pct(a_pnl),
+            fmt_pct(c_pnl),
+            fmt_pct(c_pnl - a_pnl)
+        );
+    }
+    if !result.top_implied_impacts.is_empty() {
+        let _ = writeln!(md, "\n**Top implied factor impacts:**");
+        for imp in result.top_implied_impacts.iter().take(6) {
+            let _ = writeln!(
+                md,
+                "- `{}`: implied shock {:+.4}, exposure {:+.2}, P&L {}",
+                imp.factor,
+                imp.implied_shock,
+                imp.exposure,
+                fmt_pct(imp.pnl_impact)
+            );
+        }
+    }
+    let _ = writeln!(md, "\n_{DISCLAIMER_SHORT}_");
+
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({
+            "portfolio_key": portfolio_key,
+            "completion": result,
+            "disclaimer": DISCLAIMER_SHORT,
+        }),
+    })
+}
+
+async fn tool_compute_horizon_path(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    state.check_llm_limit(ctx).map_err(api_error_text)?;
+    let raw_checkpoints = args
+        .get("checkpoints")
+        .ok_or_else(|| "Missing required parameter 'checkpoints'.".to_string())?;
+    let checkpoints: Vec<HorizonCheckpointInput> = serde_json::from_value(raw_checkpoints.clone())
+        .map_err(|e| format!("Invalid 'checkpoints' array: {e}"))?;
+    let weight_mode = parse_weight_mode(args)?;
+    let as_of = opt_date(args, "as_of_date")?;
+    if let Some(d) = as_of {
+        if d > latest_market_date() {
+            return Err("as_of_date cannot be after the latest NYSE close.".to_string());
+        }
+    }
+    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, as_of).await?;
+    let benchmark_override = opt_str(args, "benchmark").map(|s| s.to_ascii_uppercase());
+    let effective_benchmark = benchmark_override
+        .as_deref()
+        .or(portfolio.benchmark.as_deref());
+    let narrative = opt_str(args, "narrative").unwrap_or("");
+
+    let resp = compute_horizon_path_free(
+        &state.deps,
+        &portfolio,
+        &portfolio_key,
+        &checkpoints,
+        weight_mode,
+        effective_benchmark,
+        as_of,
+        "sandbox",
+        narrative,
+        &[],
+    )
+    .await
+    .map_err(|e| api_error_text(map_free_engine_error(e)))?;
+
+    let md = format_horizon_summary(&resp);
+    Ok(ToolOutcome {
+        text: md,
+        structured: serde_json::to_value(&resp).map_err(|e| e.to_string())?,
+    })
+}
+
+fn parse_optimization_goal(args: &Map<String, Value>) -> Result<OptimizationGoal, String> {
+    match opt_str(args, "goal") {
+        None | Some("min_volatility") => Ok(OptimizationGoal::MinVolatility),
+        Some("risk_parity") => Ok(OptimizationGoal::RiskParity),
+        Some("stress_hardened") => Ok(OptimizationGoal::StressHardened),
+        Some("factor_target") => Ok(OptimizationGoal::FactorTarget),
+        Some("max_sharpe") => Ok(OptimizationGoal::MaxSharpe),
+        Some("track_benchmark") => Ok(OptimizationGoal::TrackBenchmark),
+        Some(other) => Err(format!(
+            "Invalid goal '{other}'. Expected one of: min_volatility, risk_parity, stress_hardened, factor_target, max_sharpe, track_benchmark."
+        )),
+    }
+}
+
+fn parse_optimization_book_mode(args: &Map<String, Value>) -> Result<OptimizationBookMode, String> {
+    match opt_str(args, "book_mode") {
+        None | Some("long_only") => Ok(OptimizationBookMode::LongOnly),
+        Some("funded_long_short") => Ok(OptimizationBookMode::FundedLongShort),
+        Some("dollar_neutral") => Ok(OptimizationBookMode::DollarNeutral),
+        Some(other) => Err(format!(
+            "Invalid book_mode '{other}'. Expected 'long_only', 'funded_long_short', or 'dollar_neutral'."
+        )),
+    }
+}
+
+fn parse_optimizer_bounds(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<IndexMap<String, OptimizerBound>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(IndexMap::new());
+    };
+    if val.is_null() {
+        return Ok(IndexMap::new());
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "Parameter '{key}' must be an object mapping keys to {{min, max, target}} bounds."
+        ));
+    };
+    let mut out = IndexMap::with_capacity(obj.len());
+    for (k, raw_b) in obj {
+        let bound: OptimizerBound = serde_json::from_value(raw_b.clone())
+            .map_err(|e| format!("Invalid bound for '{key}.{k}': {e}"))?;
+        out.insert(k.clone(), bound);
+    }
+    Ok(out)
+}
+
+fn parse_optimizer_views(args: &Map<String, Value>) -> Result<Vec<OptimizerView>, String> {
+    let Some(val) = args.get("views") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_value(val.clone()).map_err(|e| format!("Invalid 'views' parameter: {e}"))
+}
+
+fn format_optimize_summary(
+    resp: &PortfolioOptimizeResponse,
+    saved_record: Option<&SavedPortfolioRecord>,
+) -> String {
+    let mut md = format!(
+        "### Portfolio Optimization — {} (as of {})\n",
+        resp.portfolio_name, resp.as_of
+    );
+    let _ = writeln!(
+        md,
+        "**Goal:** `{}` · **Mode:** `{}` · **Status:** `{}` · **One-way turnover:** {:.1}% (est. cost {:.1} bps{})",
+        resp.goal.as_str(),
+        resp.book_mode.as_str(),
+        resp.solver_status,
+        resp.turnover_one_way * 100.0,
+        resp.estimated_cost_bps,
+        resp.estimated_cost_usd
+            .map(|c| format!(", {}", fmt_usd(-c)))
+            .unwrap_or_default()
+    );
+    if let Some(saved) = saved_record {
+        let _ = writeln!(
+            md,
+            "**Saved as new portfolio:** `{}` (`saved:{}`)",
+            saved.name, saved.id
+        );
+    }
+
+    md.push_str("\n| Metric | Current | Optimized | Change |\n| --- | ---: | ---: | ---: |\n");
+    let _ = writeln!(
+        md,
+        "| Annualized Vol | {:.2}% | {:.2}% | {:+.2} pp |",
+        resp.current.annualized_vol * 100.0,
+        resp.optimized.annualized_vol * 100.0,
+        (resp.optimized.annualized_vol - resp.current.annualized_vol) * 100.0
+    );
+    let _ = writeln!(
+        md,
+        "| Factor Risk Share | {:.1}% | {:.1}% | {:+.1} pp |",
+        resp.current.factor_risk_share * 100.0,
+        resp.optimized.factor_risk_share * 100.0,
+        (resp.optimized.factor_risk_share - resp.current.factor_risk_share) * 100.0
+    );
+    let _ = writeln!(
+        md,
+        "| Worst Stress Pack P&L | {} ({}) | {} ({}) | {:+.2} pp |",
+        fmt_pct(resp.current.worst_stress_pnl),
+        resp.current.worst_stress_name,
+        fmt_pct(resp.optimized.worst_stress_pnl),
+        resp.optimized.worst_stress_name,
+        (resp.optimized.worst_stress_pnl - resp.current.worst_stress_pnl) * 100.0
+    );
+    let _ = writeln!(
+        md,
+        "| Stress Tail CVaR | {} | {} | {:+.2} pp |",
+        fmt_pct(resp.current.cvar_stress_pnl),
+        fmt_pct(resp.optimized.cvar_stress_pnl),
+        (resp.optimized.cvar_stress_pnl - resp.current.cvar_stress_pnl) * 100.0
+    );
+    if let (Some(cte), Some(ote)) = (resp.current.tracking_error, resp.optimized.tracking_error) {
+        let _ = writeln!(
+            md,
+            "| Tracking Error vs {} | {:.2}% | {:.2}% | {:+.2} pp |",
+            resp.benchmark_ticker.as_deref().unwrap_or("benchmark"),
+            cte * 100.0,
+            ote * 100.0,
+            (ote - cte) * 100.0
+        );
+    }
+    let _ = writeln!(
+        md,
+        "| Diversification Ratio / Effective Bets | {:.2}x / {:.1} | {:.2}x / {:.1} | — |",
+        resp.current.diversification_ratio,
+        resp.current.effective_n_risk,
+        resp.optimized.diversification_ratio,
+        resp.optimized.effective_n_risk
+    );
+
+    if !resp.trades.is_empty() {
+        md.push_str("\n**Top Rebalance Trades:**\n| Ticker | Action | Current | Optimized | Delta | Risk Share |\n| --- | --- | ---: | ---: | ---: | ---: |\n");
+        for row in resp.trades.iter().take(15) {
+            let _ = writeln!(
+                md,
+                "| `{}` | {} | {:.1}% | {:.1}% | {:+.1}%{} | {:.1}% -> {:.1}% |",
+                row.ticker,
+                row.action,
+                row.current_weight * 100.0,
+                row.optimized_weight * 100.0,
+                row.delta_weight * 100.0,
+                row.notional_delta_usd
+                    .map(|u| format!(" ({})", fmt_usd(u)))
+                    .unwrap_or_default(),
+                row.current_risk_share * 100.0,
+                row.optimized_risk_share * 100.0
+            );
+        }
+    }
+
+    let relaxed: Vec<&nami_core::schemas::OptimizerConstraintDiagnostic> = resp
+        .constraint_diagnostics
+        .iter()
+        .filter(|d| d.status == "relaxed")
+        .collect();
+    if !relaxed.is_empty() {
+        md.push_str("\n**Relaxed Constraints (closest feasible returned):**\n");
+        for d in relaxed {
+            let _ = writeln!(md, "- {}", d.message);
+        }
+    }
+
+    if !resp.warnings.is_empty() {
+        md.push_str("\n**Notes:**\n");
+        for w in &resp.warnings {
+            let _ = writeln!(md, "- {w}");
+        }
+    }
+
+    let _ = writeln!(md, "\n_{}_", resp.disclaimer);
+    md
+}
+
+async fn tool_optimize_portfolio(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    state.check_llm_limit(ctx).map_err(api_error_text)?;
+    let as_of = opt_date(args, "as_of_date")?;
+    if let Some(d) = as_of {
+        if d > latest_market_date() {
+            return Err("as_of_date cannot be after the latest NYSE close.".to_string());
+        }
+    }
+
+    let resolved = resolve_mcp_portfolio_full(state, args).await?;
+    let mut inherited_nav = resolved.default_nav;
+    let portfolio = if let Some(ref qtys) = resolved.quantities {
+        let mark_date = as_of.unwrap_or_else(latest_market_date);
+        let ccy = resolved.currency.as_deref().unwrap_or("USD");
+        let marked = mark_book(qtys, mark_date, ccy, state.deps.market.as_ref())
+            .await
+            .map_err(|e| api_error_text(map_free_engine_error(e)))?;
+        inherited_nav = Some(marked.nav);
+        Portfolio::new(
+            resolved.portfolio.name.clone(),
+            resolved.portfolio.description.clone(),
+            marked.weights,
+            resolved.benchmark.clone(),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        resolved.portfolio.clone()
+    };
+
+    let portfolio_nav = match opt_f64(args, "portfolio_nav")?.or(inherited_nav) {
+        Some(raw) => {
+            let (v, errs) = validate_nav(raw);
+            if !errs.is_empty() {
+                return Err(errs.join("; "));
+            }
+            Some(v)
+        }
+        None => None,
+    };
+
+    let goal = parse_optimization_goal(args)?;
+    let book_mode = parse_optimization_book_mode(args)?;
+    let candidate_tickers = opt_string_vec(args, "candidate_tickers")?.unwrap_or_default();
+    let max_weight = opt_f64(args, "max_weight")?;
+    let min_weight = opt_f64(args, "min_weight")?;
+    let max_gross_exposure = opt_f64(args, "max_gross_exposure")?;
+    let max_turnover = opt_f64(args, "max_turnover")?;
+    let min_position_weight = opt_f64(args, "min_position_weight")?.unwrap_or(0.005);
+    let transaction_cost_bps = opt_f64(args, "transaction_cost_bps")?.unwrap_or(10.0);
+    let risk_aversion = opt_f64(args, "risk_aversion")?;
+    let factor_bounds = parse_optimizer_bounds(args, "factor_bounds")?;
+    let ticker_bounds = parse_optimizer_bounds(args, "ticker_bounds")?;
+    let locked_tickers = opt_string_vec(args, "locked_tickers")?.unwrap_or_default();
+    let excluded_tickers = opt_string_vec(args, "excluded_tickers")?.unwrap_or_default();
+    let max_stress_loss = opt_f64(args, "max_stress_loss")?;
+    let stress_scenario_keys = opt_string_vec(args, "stress_scenario_keys")?.unwrap_or_default();
+    let custom_stress_shocks = opt_f64_map(args, "custom_stress_shocks")?;
+    let views = parse_optimizer_views(args)?;
+    let include_frontier = opt_bool(args, "include_frontier").unwrap_or(true);
+    let save_as_name = opt_str(args, "save_as_portfolio_name").map(str::to_string);
+
+    let req = OptimizePortfolioEngineRequest {
+        portfolio,
+        portfolio_key: resolved.portfolio_key.clone(),
+        benchmark: resolved.benchmark.clone(),
+        portfolio_nav,
+        as_of_date: as_of,
+        goal,
+        book_mode,
+        candidate_tickers,
+        max_weight,
+        min_weight,
+        max_gross_exposure,
+        max_turnover,
+        min_position_weight,
+        transaction_cost_bps,
+        risk_aversion,
+        factor_bounds,
+        ticker_bounds,
+        locked_tickers,
+        excluded_tickers,
+        max_stress_loss,
+        stress_scenario_keys,
+        custom_stress_shocks,
+        views,
+        include_frontier,
+    };
+
+    let resp = optimize_portfolio(&state.deps, &req, &NoopProgress)
+        .await
+        .map_err(|e| api_error_text(map_free_engine_error(e)))?;
+
+    let mut saved_record: Option<SavedPortfolioRecord> = None;
+    if let Some(new_name) = save_as_name {
+        if !resp.optimized.holdings.is_empty() {
+            let save_req = SavePortfolioRequest {
+                name: new_name,
+                description: format!(
+                    "Optimized from {} via {} ({}) on {}",
+                    resp.portfolio_name,
+                    resp.goal.as_str(),
+                    resp.book_mode.as_str(),
+                    resp.as_of
+                ),
+                owner_label: None,
+                holdings_mode: PortfolioHoldingsMode::Weights,
+                holdings: resp.optimized.holdings.clone(),
+                position_quantities: None,
+                benchmark: resp.benchmark_ticker.clone(),
+                default_nav: resp.portfolio_nav,
+                reporting_currency: Some("USD".to_string()),
+                tags: vec!["optimized".to_string(), resp.goal.as_str().to_string()],
+                is_default: false,
+            };
+            let created = create_validated_portfolio(state, save_req, Some(ctx))
+                .await
+                .map_err(api_error_text)?;
+            saved_record = Some(created);
+        }
+    }
+
+    let md = format_optimize_summary(&resp, saved_record.as_ref());
+    let mut structured = serde_json::to_value(&resp).map_err(|e| e.to_string())?;
+    if let (Some(obj), Some(ref saved)) = (structured.as_object_mut(), &saved_record) {
+        obj.insert(
+            "saved_portfolio".to_string(),
+            serde_json::to_value(saved).map_err(|e| e.to_string())?,
+        );
+    }
+
+    Ok(ToolOutcome {
+        text: md,
+        structured,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tool Implementations — Metered LLM Scenarios & Trajectories
+// ---------------------------------------------------------------------------
+
+fn resolve_mcp_scenario_text(
+    args: &Map<String, Value>,
+) -> Result<(String, Option<String>), String> {
+    if let Some(raw) = opt_str(args, "scenario_text") {
+        let len = raw.chars().count();
+        if !(MIN_SCENARIO_TEXT_CHARS..=MAX_SCENARIO_TEXT_CHARS).contains(&len) {
+            return Err(format!(
+                "scenario_text must be between {MIN_SCENARIO_TEXT_CHARS} and {MAX_SCENARIO_TEXT_CHARS} characters."
+            ));
+        }
+        return Ok((raw.to_string(), None));
+    }
+    if let Some(key) = opt_str(args, "sample_scenario_key") {
+        let Some(sample) = sample_scenario_by_key(key) else {
+            return Err(format!(
+                "Unknown sample_scenario_key '{key}'. Call list_factors_and_samples for valid keys."
+            ));
+        };
+        return Ok((sample.text.to_string(), Some(key.to_string())));
+    }
+    Err("Provide either 'scenario_text' or 'sample_scenario_key'.".to_string())
+}
+
+fn format_scenario_summary(resp: &ScenarioRunResponse) -> String {
+    let r: &ScenarioResult = &resp.result;
+    let mut md = format!(
+        "### Hypothetical Stress Result — {} (as of {})\n",
+        r.portfolio_name,
+        r.market_date.format("%Y-%m-%d")
+    );
+    let _ = write!(
+        md,
+        "**Modeled Portfolio P&L:** {}",
+        fmt_pct(r.portfolio_pnl.total_pnl)
+    );
+    if let Some(nav) = r.portfolio_nav {
+        let _ = write!(
+            md,
+            " ({} on ${nav:.0} NAV)",
+            fmt_usd(nav * r.portfolio_pnl.total_pnl)
+        );
+    }
+    if let (Some(ref b), Some(active)) = (&r.benchmark_ticker, r.active_return) {
+        let _ = write!(md, " · **Active vs {b}:** {}", fmt_pct(active));
+    }
+    let _ = writeln!(md);
+
+    if let Some(ref ladder) = r.severity_ladder {
+        let _ = writeln!(
+            md,
+            "**Severity ladder:** Mild {} / Base {} / Severe {}",
+            fmt_pct(ladder.best_pnl),
+            fmt_pct(ladder.base_pnl),
+            fmt_pct(ladder.worst_pnl)
+        );
+    }
+    if let Some(ref unc) = r.pnl_uncertainty {
+        let _ = writeln!(
+            md,
+            "**Idiosyncratic ±1σ band ({:.1}w):** ±{:.2}%",
+            unc.horizon_weeks,
+            unc.band_1sigma * 100.0
+        );
+    }
+    if let Some(ref sc) = r.shock_completion {
+        let _ = writeln!(
+            md,
+            "**Plausibility:** {:?} (d={:.2})",
+            sc.plausibility_band, sc.mahalanobis_distance
+        );
+    }
+    if let Some(ref ck) = resp.cache_key {
+        let _ = writeln!(md, "**cache_key (for `adjust_scenario_shocks`):** `{ck}`");
+    }
+
+    let _ = writeln!(md, "\n**Narrative:** {}\n", r.narrative);
+
+    let mut top_factors: Vec<(&String, &f64)> = r
+        .portfolio_pnl
+        .by_factor_conditional_shapley
+        .as_ref()
+        .unwrap_or(&r.portfolio_pnl.by_factor_naive)
+        .iter()
+        .collect();
+    top_factors.sort_by(|a, b| {
+        b.1.abs()
+            .partial_cmp(&a.1.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if !top_factors.is_empty() {
+        let _ = writeln!(md, "**Top factor P&L contributors:**");
+        for (f, contrib) in top_factors.iter().take(6) {
+            let _ = writeln!(md, "- `{f}`: {}", fmt_pct(**contrib));
+        }
+    }
+
+    let mut top_tickers: Vec<(&String, &f64)> = r.portfolio_pnl.by_ticker_total.iter().collect();
+    top_tickers.sort_by(|a, b| {
+        b.1.abs()
+            .partial_cmp(&a.1.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if !top_tickers.is_empty() {
+        let _ = writeln!(md, "\n**Top holding impacts:**");
+        for (t, contrib) in top_tickers.iter().take(6) {
+            let _ = writeln!(md, "- `{t}`: {}", fmt_pct(**contrib));
+        }
+    }
+
+    if !r.risk_diagnostics.is_empty() {
+        let _ = writeln!(
+            md,
+            "\n**Risk diagnostics ({}):** {}",
+            r.risk_diagnostics.len(),
+            r.risk_diagnostics
+                .iter()
+                .take(3)
+                .map(|d| d.message.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+    }
+    let _ = writeln!(md, "\n_{DISCLAIMER_SHORT}_");
+    md
+}
+
+fn format_horizon_summary(resp: &HorizonPathResponse) -> String {
+    let mut md = format!(
+        "### Multi-Horizon Trajectory — {} (as of {}, {})\n",
+        resp.portfolio_name,
+        resp.as_of,
+        resp.weight_mode.as_str()
+    );
+    let _ = writeln!(
+        md,
+        "**Trough:** {} at `{}` · **Terminal:** {}",
+        fmt_pct(resp.summary.trough_pnl),
+        resp.summary.trough_horizon,
+        fmt_pct(resp.summary.terminal_pnl)
+    );
+    if !resp.narrative.is_empty() {
+        let _ = writeln!(md, "\n{}\n", resp.narrative);
+    }
+    let _ = writeln!(
+        md,
+        "| Horizon | Weeks | Cumulative P&L | Leg P&L | Plausibility |"
+    );
+    let _ = writeln!(md, "| --- | ---: | ---: | ---: | --- |");
+    for cp in &resp.checkpoints {
+        let _ = writeln!(
+            md,
+            "| {} | {:.1} | {} | {} | {:?} |",
+            cp.label,
+            cp.horizon_weeks,
+            fmt_pct(cp.cumulative_pnl),
+            fmt_pct(cp.leg_pnl),
+            cp.cumulative_plausibility.plausibility_band
+        );
+    }
+    let _ = writeln!(md, "\n_{}_", resp.disclaimer);
+    md
+}
+
+async fn tool_run_stress_scenario(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    state.check_llm_limit(ctx).map_err(api_error_text)?;
+    let (scenario_text, sample_tag) = resolve_mcp_scenario_text(args)?;
+    let as_of = opt_date(args, "as_of_date")?;
+    if let Some(d) = as_of {
+        if d > latest_market_date() {
+            return Err("as_of_date cannot be after the latest NYSE close.".to_string());
+        }
+    }
+    let language = parse_language(args)?;
+    let resolved = resolve_mcp_portfolio_full(state, args).await?;
+
+    let nav = if resolved.quantities.is_some() {
+        None
+    } else {
+        match opt_f64(args, "portfolio_nav")?.or(resolved.default_nav) {
+            Some(raw) => {
+                let (valid_nav, errs) = validate_nav(raw);
+                if !errs.is_empty() {
+                    return Err(errs.join("; "));
+                }
+                Some(valid_nav)
+            }
+            None => None,
+        }
+    };
+    let currency = if resolved.quantities.is_some() || nav.is_some() {
+        Some("USD".to_string())
+    } else {
+        None
+    };
+
+    ctx.tag_run_dimensions(
+        Some(sample_tag.as_deref().unwrap_or("mcp_custom")),
+        Some(resolved.portfolio_key.as_str()),
+    );
+
+    let (gemini, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
+
+    let flight_key = compute_scenario_cache_key(
+        &scenario_text,
+        &resolved.portfolio_key,
+        &resolved.portfolio.holdings,
+        &state.config,
+        as_of,
+        resolved.quantities.as_ref(),
+        None,
+        language,
+    )
+    .map_err(|e| api_error_text(map_run_error(e)))?;
+
+    let run_req = RunScenarioRequest {
+        scenario_text: scenario_text.clone(),
+        portfolio: resolved.portfolio.clone(),
+        portfolio_key: resolved.portfolio_key.clone(),
+        market_date: as_of,
+        position_quantities: resolved.quantities.clone(),
+        portfolio_nav: nav,
+        reporting_currency: currency,
+        benchmark: resolved.benchmark.clone(),
+        pinned_event_ids: None,
+        language,
+        skip_cache: false,
+    };
+
+    let result = {
+        let _guard = state.deps.single_flight.acquire(&flight_key).await;
+        run_scenario(&state.deps, &gemini, &run_req, &NoopProgress)
+            .await
+            .map_err(|e| api_error_text(map_run_error(e)))?
+    };
+
+    let cache_key = if as_of == Some(result.market_date) {
+        flight_key
+    } else {
+        compute_scenario_cache_key(
+            &scenario_text,
+            &resolved.portfolio_key,
+            &resolved.portfolio.holdings,
+            &state.config,
+            Some(result.market_date),
+            resolved.quantities.as_ref(),
+            None,
+            language,
+        )
+        .map_err(|e| api_error_text(map_run_error(e)))?
+    };
+
+    let reproducibility = build_reproducibility(
+        &state.config,
+        &result,
+        &resolved.portfolio_key,
+        result.requested_as_of_date.unwrap_or(result.market_date),
+        result.market_date,
+    )
+    .map_err(|e| api_error_text(map_run_error(e)))?;
+
+    let analog_events = cached_analog_events()
+        .map_err(|e| api_error_text(map_run_error(e)))?
+        .clone();
+
+    let resp = ScenarioRunResponse {
+        result,
+        analog_events,
+        cache_key: Some(cache_key),
+        reproducibility: Some(reproducibility),
+    };
+
+    let md = format_scenario_summary(&resp);
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({
+            "cache_key": resp.cache_key,
+            "result": resp.result,
+            "reproducibility": resp.reproducibility,
+            "disclaimer": DISCLAIMER_SHORT,
+        }),
+    })
+}
+
+async fn tool_adjust_scenario_shocks(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    state.check_llm_limit(ctx).map_err(api_error_text)?;
+    let cache_key = req_str(args, "cache_key")?;
+    let raw_overrides = opt_f64_map(args, "overrides")?;
+    let adjustment_text = opt_str(args, "adjustment_text").map(str::to_string);
+    if raw_overrides.is_some() == adjustment_text.is_some() {
+        return Err("Provide exactly one of 'overrides' or 'adjustment_text'.".to_string());
+    }
+    let benchmark = opt_str(args, "benchmark").map(|s| s.to_ascii_uppercase());
+
+    // Merge partial MCP overrides onto the cached canonical factor map so callers
+    // can tweak a single factor (e.g. `{"SPY": -0.20}`) without repeating every
+    // unchanged factor; unknown keys still pass through for canonical validation.
+    let overrides = match raw_overrides {
+        Some(partial) => {
+            if partial.is_empty() {
+                return Err("Provide at least one factor override in 'overrides'.".to_string());
+            }
+            let use_hot = state.deps.scenario_cache.uses_hot_lru();
+            let mut cached_opt = if use_hot {
+                state.deps.warm_cache.get_hot_scenario(&cache_key)
+            } else {
+                None
+            };
+            if cached_opt.is_none() {
+                let ttl_hours = 24 * state.deps.config.llm_cache_ttl_days;
+                match state
+                    .deps
+                    .scenario_cache
+                    .get_json(&cache_key, ttl_hours)
+                    .await
+                {
+                    Ok(hit) => cached_opt = hit,
+                    Err(err) => {
+                        return Err(api_error_text(map_adjust_error(
+                            nami_core::errors::NamiError::ScenarioCacheUnavailable(format!(
+                                "Scenario cache unavailable: {err}"
+                            )),
+                        )));
+                    }
+                }
+            }
+            let Some(cached_val) = cached_opt else {
+                return Err(api_error_text(map_adjust_error(
+                    nami_core::errors::NamiError::Expired(
+                        "Scenario cache entry has expired; please re-run the scenario.".to_string(),
+                    ),
+                )));
+            };
+            let canonical: ScenarioResult = serde_json::from_value(cached_val)
+                .map_err(|e| format!("Cached scenario payload could not be decoded: {e}"))?;
+            let mut merged: IndexMap<String, f64> = canonical
+                .factor_shocks
+                .iter()
+                .map(|fs| (fs.factor.clone(), fs.shock))
+                .collect();
+            for (k, v) in partial {
+                if let Some(existing_key) = merged
+                    .keys()
+                    .find(|ek| ek.eq_ignore_ascii_case(&k))
+                    .cloned()
+                {
+                    merged.insert(existing_key, v);
+                } else {
+                    merged.insert(k, v);
+                }
+            }
+            Some(merged)
+        }
+        None => None,
+    };
+
+    let (gemini, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
+    let adj_req = AdjustScenarioRequest {
+        cache_key: cache_key.clone(),
+        overrides,
+        adjustment_text,
+        benchmark,
+    };
+    let result = adjust_scenario_shocks(&state.deps, &gemini, &adj_req)
+        .await
+        .map_err(|e| api_error_text(map_adjust_error(e)))?;
+
+    let analog_events = cached_analog_events()
+        .map_err(|e| api_error_text(map_adjust_error(e)))?
+        .clone();
+    let resp = ScenarioRunResponse {
+        result,
+        analog_events,
+        cache_key: Some(cache_key),
+        reproducibility: None,
+    };
+
+    let md = format_scenario_summary(&resp);
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({
+            "cache_key": resp.cache_key,
+            "result": resp.result,
+            "disclaimer": DISCLAIMER_SHORT,
+        }),
+    })
+}
+
+async fn tool_run_horizon_scenario(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    state.check_llm_limit(ctx).map_err(api_error_text)?;
+    let (scenario_text, sample_tag) = resolve_mcp_scenario_text(args)?;
+    let as_of = opt_date(args, "as_of_date")?;
+    if let Some(d) = as_of {
+        if d > latest_market_date() {
+            return Err("as_of_date cannot be after the latest NYSE close.".to_string());
+        }
+    }
+    let weight_mode = parse_weight_mode(args)?;
+    let language = parse_language(args)?;
+    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, as_of).await?;
+    let benchmark = opt_str(args, "benchmark")
+        .map(|s| s.to_ascii_uppercase())
+        .or_else(|| portfolio.benchmark.clone());
+
+    let horizons: Vec<(String, f64)> = match args.get("horizons") {
+        None | Some(Value::Null) => default_tactical_horizons(),
+        Some(Value::Array(arr)) if arr.is_empty() => default_tactical_horizons(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let label = item
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Each horizon slot needs a non-empty 'label'.".to_string())?;
+                let weeks = item
+                    .get("horizon_weeks")
+                    .and_then(Value::as_f64)
+                    .filter(|w| w.is_finite() && *w > 0.0)
+                    .ok_or_else(|| {
+                        "Each horizon slot needs a positive finite 'horizon_weeks'.".to_string()
+                    })?;
+                out.push((label.to_string(), weeks));
+            }
+            out
+        }
+        Some(_) => return Err("Parameter 'horizons' must be an array.".to_string()),
+    };
+
+    ctx.tag_run_dimensions(
+        Some(sample_tag.as_deref().unwrap_or("mcp_horizon")),
+        Some(portfolio_key.as_str()),
+    );
+
+    let (gemini, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
+    let req = RunHorizonScenarioRequest {
+        scenario_text,
+        horizons,
+        weight_mode,
+        portfolio,
+        portfolio_key,
+        market_date: as_of,
+        benchmark,
+        language,
+        skip_cache: false,
+    };
+
+    let resp = run_horizon_scenario(&state.deps, &gemini, &req, &NoopProgress)
+        .await
+        .map_err(|e| api_error_text(map_run_error(e)))?;
+
+    let md = format_horizon_summary(&resp);
+    Ok(ToolOutcome {
+        text: md,
+        structured: serde_json::to_value(&resp).map_err(|e| e.to_string())?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tool Implementations — Discovery, Saved Scenarios, Search & Fetch
+// ---------------------------------------------------------------------------
+
+fn tool_list_factors_and_samples(args: &Map<String, Value>) -> Result<ToolOutcome, String> {
+    let group_filter = opt_str(args, "group").map(|g| g.to_ascii_lowercase());
+    let mut factors = factor_metadata();
+    if let Some(ref g) = group_filter {
+        factors.retain(|f| f.group.to_ascii_lowercase() == *g);
+    }
+
+    let scenarios: Vec<Value> = SAMPLE_SCENARIOS
+        .iter()
+        .map(|s| {
+            json!({
+                "key": s.key,
+                "name": s.name,
+                "text": s.text,
+            })
+        })
+        .collect();
+
+    let events = cached_analog_events().map_err(|e| e.to_string())?;
+    let event_list: Vec<Value> = events
+        .values()
+        .map(|ev| {
+            json!({
+                "event_id": ev.event_id,
+                "name": ev.name,
+                "start_date": ev.start_date,
+                "end_date": ev.end_date,
+                "tags": ev.tags,
+            })
+        })
+        .collect();
+
+    let mut md = format!("### Factor Universe ({} factors)\n", factors.len());
+    for f in &factors {
+        let _ = writeln!(
+            md,
+            "- `{}` ({}, {}): {} — {}",
+            f.key,
+            f.group,
+            f.unit.as_str(),
+            f.display_name,
+            f.description
+        );
+    }
+    let _ = writeln!(md, "\n### Sample Scenarios ({})", scenarios.len());
+    for s in SAMPLE_SCENARIOS {
+        let _ = writeln!(md, "- `{}` — **{}**", s.key, s.name);
+    }
+    let _ = writeln!(
+        md,
+        "\n### Historical Analog Events: {} episodes",
+        event_list.len()
+    );
+
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({
+            "factors": factors,
+            "sample_scenarios": scenarios,
+            "historical_events": event_list,
+        }),
+    })
+}
+
+async fn tool_list_saved_scenarios(
+    state: &AppState,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    let tag = opt_str(args, "tag");
+    let limit = opt_usize(args, "limit")?.unwrap_or(20).clamp(1, 100);
+
+    let items = state
+        .store
+        .list_scenarios(tag, limit)
+        .await
+        .map_err(|e| api_error_text(map_store_error(e)))?;
+
+    let mut md = format!("### Saved Scenarios ({})\n", items.len());
+    if items.is_empty() {
+        let _ = writeln!(md, "No saved scenarios found.");
+    } else {
+        for item in &items {
+            let _ = writeln!(
+                md,
+                "- **{}** (`{}`) — {} · P&L {} · as of {}",
+                item.name,
+                item.id,
+                item.portfolio_name,
+                fmt_pct(item.total_pnl),
+                item.effective_as_of_date.format("%Y-%m-%d")
+            );
+        }
+    }
+
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({ "scenarios": items }),
+    })
+}
+
+async fn tool_get_saved_scenario(
+    state: &AppState,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    let id = req_str(args, "scenario_id")?;
+    let rec = state
+        .store
+        .get_scenario(&id)
+        .await
+        .map_err(|e| api_error_text(map_store_error(e)))?
+        .ok_or_else(|| format!("Saved scenario '{id}' not found."))?;
+
+    let md = format!(
+        "### Saved Scenario — {} (`{}`)\nPortfolio: **{}** (`{}`) · Market date: {} · Modeled P&L: **{}**\n\n**Narrative:** {}\n\n_{DISCLAIMER_SHORT}_",
+        rec.name,
+        rec.id,
+        rec.portfolio_name,
+        rec.portfolio_key,
+        rec.result.market_date.format("%Y-%m-%d"),
+        fmt_pct(rec.result.portfolio_pnl.total_pnl),
+        rec.result.narrative
+    );
+
+    Ok(ToolOutcome {
+        text: md,
+        structured: json!({ "scenario": rec }),
+    })
+}
+
+fn matches_query(haystack: &str, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let lower = haystack.to_ascii_lowercase();
+    tokens.iter().all(|tok| lower.contains(tok))
+}
+
+async fn tool_search(
+    state: &AppState,
+    origin: &str,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    let query = opt_str(args, "query").unwrap_or("");
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut results: Vec<Value> = Vec::new();
+
+    // 1. Saved admin portfolios
+    if let Ok(saved) = state.store.list_portfolios().await {
+        for p in saved {
+            let tickers: Vec<&str> = if p.holdings_mode == PortfolioHoldingsMode::Shares {
+                p.position_quantities
+                    .as_ref()
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .unwrap_or_default()
+            } else {
+                p.holdings.keys().map(String::as_str).collect()
+            };
+            let hay = format!(
+                "{} {} {} {} {}",
+                p.name,
+                p.description,
+                p.tags.join(" "),
+                p.benchmark.as_deref().unwrap_or(""),
+                tickers.join(" ")
+            );
+            if matches_query(&hay, &tokens) {
+                results.push(json!({
+                    "id": format!("portfolio:{}", p.id),
+                    "title": format!("Saved Portfolio: {}", p.name),
+                    "text": format!(
+                        "{} mode · {} positions ({}) · {}",
+                        p.holdings_mode.as_str(),
+                        tickers.len(),
+                        tickers.iter().take(8).copied().collect::<Vec<_>>().join(", "),
+                        p.description
+                    ),
+                    "url": format!("{origin}/#portfolio={}", p.id),
+                }));
+            }
+        }
+    }
+
+    // 2. Saved scenarios
+    if let Ok(scenarios) = state.store.list_scenarios(None, 50).await {
+        for s in scenarios {
+            let hay = format!("{} {} {}", s.name, s.portfolio_name, s.tags.join(" "));
+            if matches_query(&hay, &tokens) {
+                results.push(json!({
+                    "id": format!("saved_scenario:{}", s.id),
+                    "title": format!("Saved Scenario: {}", s.name),
+                    "text": format!(
+                        "Portfolio: {} · P&L {} · as of {}",
+                        s.portfolio_name,
+                        fmt_pct(s.total_pnl),
+                        s.effective_as_of_date.format("%Y-%m-%d")
+                    ),
+                    "url": format!("{origin}/#scenario={}", s.id),
+                }));
+            }
+        }
+    }
+
+    // 3. Curated sample portfolios
+    if let Ok(samples) = sample_portfolios() {
+        for (key, p) in samples {
+            let tickers: Vec<&str> = p.holdings.keys().map(String::as_str).collect();
+            let hay = format!("{} {} {} {}", key, p.name, p.description, tickers.join(" "));
+            if matches_query(&hay, &tokens) {
+                results.push(json!({
+                    "id": format!("sample_portfolio:{key}"),
+                    "title": format!("Sample Portfolio: {}", p.name),
+                    "text": format!("{} ({} holdings)", p.description, p.holdings.len()),
+                    "url": format!("{origin}/#sample-portfolio={key}"),
+                }));
+            }
+        }
+    }
+
+    // 4. Sample scenarios
+    for s in SAMPLE_SCENARIOS {
+        let hay = format!("{} {} {}", s.key, s.name, s.text);
+        if matches_query(&hay, &tokens) {
+            results.push(json!({
+                "id": format!("sample_scenario:{}", s.key),
+                "title": format!("Sample Scenario: {}", s.name),
+                "text": s.text,
+                "url": format!("{origin}/#sample-scenario={}", s.key),
+            }));
+        }
+    }
+
+    // 5. Historical analog events
+    if let Ok(events) = cached_analog_events() {
+        for ev in events.values() {
+            let hay = format!(
+                "{} {} {} {}",
+                ev.event_id,
+                ev.name,
+                ev.tags.join(" "),
+                ev.description
+            );
+            if matches_query(&hay, &tokens) {
+                results.push(json!({
+                    "id": format!("event:{}", ev.event_id),
+                    "title": format!("Historical Event: {}", ev.name),
+                    "text": format!(
+                        "{} to {} · {} — {}",
+                        ev.start_date,
+                        ev.end_date,
+                        ev.tags.join(", "),
+                        ev.description
+                    ),
+                    "url": format!("{origin}/#event={}", ev.event_id),
+                }));
+            }
+        }
+    }
+
+    results.truncate(20);
+    let payload = json!({ "results": results });
+    let text = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    Ok(ToolOutcome {
+        text,
+        structured: payload,
+    })
+}
+
+async fn tool_fetch(
+    state: &AppState,
+    origin: &str,
+    args: &Map<String, Value>,
+) -> Result<ToolOutcome, String> {
+    let raw_id = req_str(args, "id")?;
+    let (prefix, key) = raw_id.split_once(':').ok_or_else(|| {
+        "Invalid id format. Expected '<kind>:<id>' returned by `search` (e.g. 'portfolio:<id>')."
+            .to_string()
+    })?;
+
+    let payload = match prefix {
+        "portfolio" => {
+            let rec = state
+                .store
+                .get_portfolio(key)
+                .await
+                .map_err(|e| api_error_text(map_store_error(e)))?
+                .ok_or_else(|| format!("Saved portfolio '{key}' not found."))?;
+            let snaps = state
+                .store
+                .list_snapshots(key)
+                .await
+                .map_err(|e| api_error_text(map_store_error(e)))?;
+            let body = serde_json::to_string_pretty(&json!({
+                "portfolio": rec,
+                "snapshots": snaps,
+            }))
+            .map_err(|e| e.to_string())?;
+            json!({
+                "id": raw_id,
+                "title": format!("Saved Portfolio: {}", rec.name),
+                "text": body,
+                "url": format!("{origin}/#portfolio={key}"),
+                "metadata": {
+                    "kind": "portfolio",
+                    "holdings_mode": rec.holdings_mode,
+                    "is_default": rec.is_default,
+                },
+            })
+        }
+        "sample_portfolio" => {
+            let samples = sample_portfolios().map_err(|e| e.to_string())?;
+            let p = samples
+                .get(key)
+                .ok_or_else(|| format!("Sample portfolio '{key}' not found."))?;
+            let body = serde_json::to_string_pretty(&json!({
+                "key": key,
+                "name": p.name,
+                "description": p.description,
+                "benchmark": p.benchmark,
+                "holdings": p.holdings,
+            }))
+            .map_err(|e| e.to_string())?;
+            json!({
+                "id": raw_id,
+                "title": format!("Sample Portfolio: {}", p.name),
+                "text": body,
+                "url": format!("{origin}/#sample-portfolio={key}"),
+                "metadata": { "kind": "sample_portfolio" },
+            })
+        }
+        "saved_scenario" => {
+            let rec = state
+                .store
+                .get_scenario(key)
+                .await
+                .map_err(|e| api_error_text(map_store_error(e)))?
+                .ok_or_else(|| format!("Saved scenario '{key}' not found."))?;
+            let body = serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?;
+            json!({
+                "id": raw_id,
+                "title": format!("Saved Scenario: {}", rec.name),
+                "text": body,
+                "url": format!("{origin}/#scenario={key}"),
+                "metadata": {
+                    "kind": "saved_scenario",
+                    "portfolio_name": rec.portfolio_name,
+                    "total_pnl": rec.result.portfolio_pnl.total_pnl,
+                },
+            })
+        }
+        "sample_scenario" => {
+            let s = sample_scenario_by_key(key)
+                .ok_or_else(|| format!("Sample scenario '{key}' not found."))?;
+            let body = serde_json::to_string_pretty(&json!({
+                "key": s.key,
+                "name": s.name,
+                "text": s.text,
+                "fallback_events": scenario_fallback_events(s.key),
+            }))
+            .map_err(|e| e.to_string())?;
+            json!({
+                "id": raw_id,
+                "title": format!("Sample Scenario: {}", s.name),
+                "text": body,
+                "url": format!("{origin}/#sample-scenario={key}"),
+                "metadata": { "kind": "sample_scenario" },
+            })
+        }
+        "event" => {
+            let events = cached_analog_events().map_err(|e| e.to_string())?;
+            let ev = events
+                .get(key)
+                .ok_or_else(|| format!("Historical event '{key}' not found."))?;
+            let body = serde_json::to_string_pretty(ev).map_err(|e| e.to_string())?;
+            json!({
+                "id": raw_id,
+                "title": format!("Historical Event: {}", ev.name),
+                "text": body,
+                "url": format!("{origin}/#event={key}"),
+                "metadata": {
+                    "kind": "event",
+                    "start_date": ev.start_date,
+                    "end_date": ev.end_date,
+                    "tags": ev.tags,
+                },
+            })
+        }
+        other => {
+            return Err(format!("Unsupported fetch prefix '{other}'."));
+        }
+    };
+
+    let text = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    Ok(ToolOutcome {
+        text,
+        structured: payload,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// MCP Resources & Prompts
+// ---------------------------------------------------------------------------
+
+fn static_resource_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "uri": "nami://portfolios",
+            "name": "Portfolios",
+            "title": "Saved Admin & Sample Portfolios",
+            "description": "All saved admin portfolios and curated sample books.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "nami://factors",
+            "name": "Factors",
+            "title": "28-Factor Risk Universe",
+            "description": "Complete 28-factor metadata including groups and native return/yield units.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "nami://scenarios/samples",
+            "name": "Sample Scenarios",
+            "title": "9 Curated Macro Stress Scenarios",
+            "description": "Curated stress scenario prompts and keys.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "nami://methodology",
+            "name": "Methodology",
+            "title": "nami Quantitative Methodology & Framing",
+            "description": "Overview of nami's tiered orthogonal ridge factor model, Conditional Shapley attribution, and educational disclaimer.",
+            "mimeType": "text/markdown",
+        }),
+    ]
+}
+
+fn resource_templates() -> Vec<Value> {
+    vec![json!({
+        "uriTemplate": "nami://portfolios/{portfolio_id}",
+        "name": "Saved Portfolio by ID",
+        "description": "Holdings, metadata, and dated snapshots for a specific saved admin portfolio.",
+        "mimeType": "application/json",
+    })]
+}
+
+async fn handle_resources_read(state: &AppState, params: &Value) -> Result<Value, (i64, String)> {
+    let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "Missing resource 'uri'.".to_string(),
+        ));
+    };
+
+    if uri == "nami://portfolios" {
+        let saved = state
+            .store
+            .list_portfolios()
+            .await
+            .map_err(|e| (JSONRPC_INTERNAL_ERROR, api_error_text(map_store_error(e))))?;
+        let samples = sample_portfolios().map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?;
+        let text = serde_json::to_string_pretty(&json!({
+            "saved_portfolios": saved,
+            "sample_portfolios": samples,
+        }))
+        .map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?;
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text,
+            }]
+        }));
+    }
+
+    if let Some(pid) = uri.strip_prefix("nami://portfolios/") {
+        let rec = state
+            .store
+            .get_portfolio(pid)
+            .await
+            .map_err(|e| (JSONRPC_INTERNAL_ERROR, api_error_text(map_store_error(e))))?
+            .ok_or_else(|| {
+                (
+                    MCP_RESOURCE_NOT_FOUND,
+                    format!("Portfolio resource '{uri}' not found."),
+                )
+            })?;
+        let snapshots = state
+            .store
+            .list_snapshots(pid)
+            .await
+            .map_err(|e| (JSONRPC_INTERNAL_ERROR, api_error_text(map_store_error(e))))?;
+        let text = serde_json::to_string_pretty(&json!({
+            "portfolio": rec,
+            "snapshots": snapshots,
+        }))
+        .map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?;
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text,
+            }]
+        }));
+    }
+
+    if uri == "nami://factors" {
+        let text = serde_json::to_string_pretty(&factor_metadata())
+            .map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?;
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text,
+            }]
+        }));
+    }
+
+    if uri == "nami://scenarios/samples" {
+        let text = serde_json::to_string_pretty(SAMPLE_SCENARIOS)
+            .map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?;
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text,
+            }]
+        }));
+    }
+
+    if uri == "nami://methodology" {
+        let text = format!(
+            "# nami Quantitative Methodology\n\n\
+             - **Factor model:** 28-factor tiered market-orthogonal ridge regression (`ridge-rel-v4`) over weekly returns with native units (simple returns for equities/credit/commodities/FX, decimal yield changes for rates, log-return for VIX).\n\
+             - **Shock completion & plausibility:** Ledoit-Wolf shrinkage covariance across the 28-factor universe with Student-t5 multivariate tail plausibility and leave-one-out tension diagnostics.\n\
+             - **Attribution:** Antithetic Ledoit-Wolf Conditional Shapley attribution (explicit & grouped).\n\
+             - **Multi-horizon trajectories (1W-3Y):** Compounded buy-and-hold or rebalanced paths with limited-liability floors and rolling-window empirical envelopes.\n\
+             - **Disclaimer:** {DISCLAIMER_SHORT}\n"
+        );
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/markdown",
+                "text": text,
+            }]
+        }));
+    }
+
+    Err((
+        MCP_RESOURCE_NOT_FOUND,
+        format!("Unknown resource URI: {uri}"),
+    ))
+}
+
+fn prompt_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "stress_test_portfolio",
+            "title": "Stress Test a Portfolio",
+            "description": "Guided workflow to load a saved portfolio, inspect its factor profile, and run a hypothetical macro stress scenario.",
+            "arguments": [
+                {
+                    "name": "portfolio",
+                    "description": "Optional saved portfolio name or ID (defaults to user's default saved portfolio).",
+                    "required": false,
+                },
+                {
+                    "name": "scenario",
+                    "description": "Natural-language description of the macro stress event to test.",
+                    "required": false,
+                }
+            ]
+        }),
+        json!({
+            "name": "portfolio_risk_review",
+            "title": "Comprehensive Portfolio Risk Review",
+            "description": "Zero-LLM risk audit combining factor exposures, 9-scenario stress pack, and worst historical crisis replays.",
+            "arguments": [
+                {
+                    "name": "portfolio",
+                    "description": "Optional saved portfolio name or ID.",
+                    "required": false,
+                }
+            ]
+        }),
+        json!({
+            "name": "optimize_and_hedge_portfolio",
+            "title": "Optimize & Stress-Hedge a Portfolio",
+            "description": "Guided workflow to profile a portfolio, optimize it for risk/stress resilience with optional hedge sleeves and turnover guardrails, and review the trade sheet.",
+            "arguments": [
+                {
+                    "name": "portfolio",
+                    "description": "Optional saved portfolio name or ID (defaults to user's default saved portfolio).",
+                    "required": false,
+                },
+                {
+                    "name": "goal",
+                    "description": "Optimization goal (e.g. 'stress_hardened', 'risk_parity', 'min_volatility', 'factor_target', 'max_sharpe', 'track_benchmark').",
+                    "required": false,
+                }
+            ]
+        }),
+    ]
+}
+
+fn handle_prompts_get(params: &Value) -> Result<Value, (i64, String)> {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return Err((JSONRPC_INVALID_PARAMS, "Missing prompt 'name'.".to_string()));
+    };
+    let args = params
+        .get("arguments")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let portfolio_hint = args
+        .get("portfolio")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match name {
+        "stress_test_portfolio" => {
+            let scenario_hint = args
+                .get("scenario")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("the stress scenario described by the user");
+            let book_clause = portfolio_hint
+                .map(|p| format!("portfolio '{p}'"))
+                .unwrap_or_else(|| {
+                    "the user's default saved portfolio (call list_portfolios first)".to_string()
+                });
+            Ok(json!({
+                "description": "Run a grounded hypothetical stress test against a portfolio.",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "1. Call `list_portfolios` to locate {book_clause}.\n\
+                             2. Call `profile_portfolio` to inspect key factor exposures.\n\
+                             3. Call `run_stress_scenario` for {scenario_hint}.\n\
+                             4. Summarize modeled P&L, active return vs benchmark, severity ladder, top factor/ticker drivers, plausibility band, and key risk diagnostics. Include the educational disclaimer."
+                        ),
+                    }
+                }]
+            }))
+        }
+        "portfolio_risk_review" => {
+            let book_clause = portfolio_hint
+                .map(|p| format!("portfolio '{p}'"))
+                .unwrap_or_else(|| "the user's default saved portfolio".to_string());
+            Ok(json!({
+                "description": "Zero-LLM portfolio risk review across factors, 9 stress regimes, and 31 historical crises.",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Perform a fast zero-LLM risk review of {book_clause}:\n\
+                             1. Call `list_portfolios` to identify the exact portfolio ID.\n\
+                             2. Call `profile_portfolio`, `run_stress_pack`, and `replay_historical_events` (limit=10).\n\
+                             3. Present key hidden factor concentrations, worst stress pack regimes, worst historical replays, and actionable observations (with educational disclaimer)."
+                        ),
+                    }
+                }]
+            }))
+        }
+        "optimize_and_hedge_portfolio" => {
+            let book_clause = portfolio_hint
+                .map(|p| format!("portfolio '{p}'"))
+                .unwrap_or_else(|| "the user's default saved portfolio".to_string());
+            let goal_hint = args
+                .get("goal")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("stress_hardened");
+            Ok(json!({
+                "description": "Optimize and hedge a portfolio using nami's factor-risk & stress-aware optimizer.",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Optimize {book_clause} with goal '{goal_hint}':\n\
+                             1. Call `list_portfolios` to locate the exact portfolio ID and benchmark.\n\
+                             2. Call `optimize_portfolio` with goal='{goal_hint}', sensible guardrails (e.g. max_weight, max_turnover), and liquid candidate_tickers such as ['CASH', 'SHY', 'TLT', 'GLD', 'USMV'] where appropriate.\n\
+                             3. Present the before-vs-after volatility, factor vs. specific risk split, worst Stress Pack drawdown improvement, Risk-vs-Turnover frontier, and exact trade sheet. Offer to save the optimized book with `save_as_portfolio_name` or run a deep LLM stress test on it. Include the educational disclaimer."
+                        ),
+                    }
+                }]
+            }))
+        }
+        other => Err((JSONRPC_INVALID_PARAMS, format!("Unknown prompt '{other}'."))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_catalog_has_unique_names_and_valid_schemas() {
+        let tools = tool_definitions();
+        assert_eq!(tools.len(), 20);
+        let mut names = std::collections::HashSet::new();
+        for t in &tools {
+            let name = t["name"].as_str().expect("tool name");
+            assert!(names.insert(name), "duplicate tool name {name}");
+            assert_eq!(t["inputSchema"]["type"].as_str(), Some("object"));
+            assert!(t["annotations"]["title"].as_str().is_some());
+        }
+    }
+
+    #[test]
+    fn initialize_negotiates_latest_and_compat_protocol_versions() {
+        let latest = handle_initialize(&json!({ "protocolVersion": "2025-06-18" })).unwrap();
+        assert_eq!(latest["protocolVersion"], MCP_PROTOCOL_LATEST);
+
+        let compat = handle_initialize(&json!({ "protocolVersion": "2025-03-26" })).unwrap();
+        assert_eq!(compat["protocolVersion"], MCP_PROTOCOL_COMPAT);
+
+        let unknown = handle_initialize(&json!({ "protocolVersion": "2099-01-01" })).unwrap();
+        assert_eq!(unknown["protocolVersion"], MCP_PROTOCOL_LATEST);
+    }
+
+    #[test]
+    fn request_wants_sse_triggers_only_for_long_running_tools_with_sse_accept() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        let long_msg = vec![json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "run_stress_scenario", "arguments": {} }
+        })];
+        let fast_msg = vec![json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "list_portfolios", "arguments": {} }
+        })];
+        assert!(request_wants_sse(&headers, &long_msg));
+        assert!(!request_wants_sse(&headers, &fast_msg));
+
+        let mut json_only = HeaderMap::new();
+        json_only.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        assert!(!request_wants_sse(&json_only, &long_msg));
+    }
+}

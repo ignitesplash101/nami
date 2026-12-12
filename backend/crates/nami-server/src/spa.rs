@@ -112,6 +112,45 @@ pub fn resolve_safe_file(base_dir: &Path, rel_path: &str) -> Option<PathBuf> {
     }
 }
 
+/// Async equivalent of [`resolve_safe_file`] so request handlers avoid blocking Tokio workers.
+async fn resolve_safe_file_async(base_dir: &Path, raw_rel: &str) -> Option<PathBuf> {
+    if raw_rel.contains('\0') || raw_rel.contains('\\') {
+        return None;
+    }
+    let trimmed = raw_rel.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let rel = Path::new(trimmed);
+    let mut has_component = false;
+    for component in rel.components() {
+        match component {
+            Component::Normal(_) => has_component = true,
+            Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_)
+            | Component::CurDir => return None,
+        }
+    }
+    if !has_component {
+        return None;
+    }
+
+    let canonical_base = tokio::fs::canonicalize(base_dir).await.ok()?;
+    let candidate = canonical_base.join(rel);
+    let canonical_candidate = tokio::fs::canonicalize(&candidate).await.ok()?;
+    let meta = tokio::fs::metadata(&canonical_candidate).await.ok()?;
+
+    if canonical_candidate.starts_with(&canonical_base) && meta.is_file() {
+        Some(canonical_candidate)
+    } else {
+        None
+    }
+}
+
+const SPA_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
 fn json_not_found(detail: &str, method: &Method) -> Response {
     let payload = serde_json::json!({ "detail": detail }).to_string();
     let len = payload.len();
@@ -163,6 +202,16 @@ async fn file_response(path: &Path, cache_control: &'static str, method: &Method
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if mime.starts_with("text/html") {
+        response.headers_mut().insert(
+            http::header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(SPA_CONTENT_SECURITY_POLICY),
+        );
+        response.headers_mut().insert(
+            http::HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
+    }
     if let Ok(len_header) = HeaderValue::from_str(&len.to_string()) {
         response.headers_mut().insert(CONTENT_LENGTH, len_header);
     }
@@ -176,7 +225,7 @@ pub async fn serve_asset(
     AxumPath(path): AxumPath<String>,
 ) -> Response {
     let assets_dir = config.dist_dir.join("assets");
-    match resolve_safe_file(&assets_dir, &path) {
+    match resolve_safe_file_async(&assets_dir, &path).await {
         Some(file) => file_response(&file, CACHE_IMMUTABLE, &method).await,
         None => json_not_found("Not found", &method),
     }
@@ -191,20 +240,31 @@ pub async fn spa_fallback(
     let raw_path = path.map(|AxumPath(p)| p).unwrap_or_default();
     let trimmed = raw_path.trim_start_matches('/');
 
-    // 1. Unknown API routes must return honest JSON 404s, never masked HTML 200s.
-    if trimmed == "api" || trimmed.starts_with("api/") {
+    // 1. Unknown API, MCP, OAuth, and well-known routes must return honest JSON 404s,
+    // never masked HTML 200s.
+    if trimmed == "api"
+        || trimmed.starts_with("api/")
+        || trimmed == "mcp"
+        || trimmed.starts_with("mcp/")
+        || trimmed == "oauth"
+        || trimmed.starts_with("oauth/")
+        || trimmed == ".well-known"
+        || trimmed.starts_with(".well-known/")
+    {
         return json_not_found("Not found", &method);
     }
 
     // 2. Missing frontend build surfaces an explicit 404.
     let index = config.dist_dir.join("index.html");
-    if !index.is_file() {
+    let index_exists = tokio::fs::metadata(&index).await.is_ok_and(|m| m.is_file());
+    if !index_exists {
         return json_not_found("Frontend build not found.", &method);
     }
 
-    // 3. Non-empty path resolving safely inside `dist_dir` serves static root files (1h cache).
-    if !trimmed.is_empty() {
-        if let Some(file) = resolve_safe_file(&config.dist_dir, trimmed) {
+    // 3. Non-empty path (excluding `index.html`, which must always use `no-cache`) resolving
+    // safely inside `dist_dir` serves static root files (1h cache).
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("index.html") {
+        if let Some(file) = resolve_safe_file_async(&config.dist_dir, trimmed).await {
             return file_response(&file, CACHE_ROOT_STATIC, &method).await;
         }
     }
@@ -561,5 +621,45 @@ mod tests {
             "application/json"
         );
         assert!(to_bytes(resp.into_body(), 1024).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn index_html_sets_no_cache_strict_csp_and_coop() {
+        let (_guard, dist) = build_fixture();
+        let app = spa_router(SpaConfig::new(dist));
+        for uri in ["/", "/index.html", "/deep/client/route"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-cache"),
+                "uri={uri} must never be cached as static asset"
+            );
+            let csp = resp
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .expect("CSP header on SPA shell");
+            assert!(csp.contains("script-src 'self'"));
+            assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
+            assert!(csp.contains("frame-ancestors 'none'"));
+            assert_eq!(
+                resp.headers()
+                    .get("cross-origin-opener-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("same-origin")
+            );
+        }
     }
 }

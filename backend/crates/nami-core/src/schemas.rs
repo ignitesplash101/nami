@@ -80,6 +80,10 @@ pub enum RiskDiagnosticKind {
     CovarianceTension,
     #[serde(rename = "index_consistency")]
     IndexConsistency,
+    #[serde(rename = "periphery_vol_outlier")]
+    PeripheryVolOutlier,
+    #[serde(rename = "outside_analog_range")]
+    OutsideAnalogRange,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +151,12 @@ pub struct ShockProposalOutput {
     pub factor_shocks: Vec<FactorShock>,
     pub periphery_shocks: Vec<PeripheryShock>,
     pub narrative: String,
+    #[serde(default)]
+    pub horizon_weeks: Option<f64>,
+    #[serde(default)]
+    pub mild_scale: Option<f64>,
+    #[serde(default)]
+    pub severe_scale: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,6 +198,8 @@ pub struct NarrativeShapleyResult {
     pub subset_pnls: IndexMap<String, f64>,
     pub total_pnl: f64,
     pub n_subsets_evaluated: usize,
+    #[serde(default)]
+    pub headline_gap: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -267,6 +279,8 @@ pub struct PnLUncertainty {
     pub band_1sigma: f64,
     pub portfolio_idio_vol_weekly: f64,
     pub horizon_weeks: f64,
+    #[serde(default)]
+    pub idio_vol_method: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -295,6 +309,10 @@ pub struct SeverityLadder {
     pub best_pnl: f64,
     pub n_banded: usize,
     pub n_held: usize,
+    #[serde(default)]
+    pub mild_scale: Option<f64>,
+    #[serde(default)]
+    pub severe_scale: Option<f64>,
 }
 
 fn default_portfolio_name() -> String {
@@ -364,6 +382,8 @@ pub struct ScenarioResult {
     pub active_return: Option<f64>,
     #[serde(default)]
     pub language: SupportedLanguage,
+    #[serde(default)]
+    pub shock_completion: Option<ShockCompletionResponse>,
 }
 
 // ---------------------------------------------------------------------------
@@ -388,10 +408,18 @@ pub struct AccessResponse {
     pub sample_weights_as_of: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnlockRequest {
     pub passcode: String,
+}
+
+impl std::fmt::Debug for UnlockRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnlockRequest")
+            .field("passcode", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +458,10 @@ pub struct PortfolioValidationResponse {
     pub errors: Vec<String>,
     pub normalized_holdings: IndexMap<String, f64>,
     pub total_weight: f64,
+    #[serde(default)]
+    pub gross_exposure: Option<f64>,
+    #[serde(default)]
+    pub net_exposure: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +493,8 @@ pub struct ScenarioRunRequest {
     #[serde(default)]
     pub portfolio_key: Option<String>,
     #[serde(default)]
+    pub saved_portfolio_id: Option<String>,
+    #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
     pub portfolio_holdings: Option<IndexMap<String, f64>>,
@@ -476,6 +510,8 @@ pub struct ScenarioRunRequest {
     pub benchmark: Option<String>,
     #[serde(default)]
     pub language: SupportedLanguage,
+    #[serde(default)]
+    pub shock_completion: Option<ShockCompletionResponse>,
 }
 
 fn default_market_data_source() -> String {
@@ -555,6 +591,8 @@ pub struct BookProfileRequest {
     #[serde(default)]
     pub portfolio_key: Option<String>,
     #[serde(default)]
+    pub saved_portfolio_id: Option<String>,
+    #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
     pub portfolio_holdings: Option<IndexMap<String, f64>>,
@@ -588,6 +626,8 @@ pub struct EventsReplayRequest {
     #[serde(default)]
     pub portfolio_key: Option<String>,
     #[serde(default)]
+    pub saved_portfolio_id: Option<String>,
+    #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
     pub portfolio_holdings: Option<IndexMap<String, f64>>,
@@ -620,6 +660,8 @@ pub struct EventsReplayResponse {
 pub struct StressPackRequest {
     #[serde(default)]
     pub portfolio_key: Option<String>,
+    #[serde(default)]
+    pub saved_portfolio_id: Option<String>,
     #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
@@ -710,9 +752,13 @@ pub struct ShockCompletionRequest {
     #[serde(default)]
     pub portfolio_key: Option<String>,
     #[serde(default)]
+    pub saved_portfolio_id: Option<String>,
+    #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
     pub portfolio_holdings: Option<IndexMap<String, f64>>,
+    #[serde(default)]
+    pub as_of_date: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -744,6 +790,10 @@ pub struct ShockCompletionResponse {
     pub mahalanobis_distance: f64,
     pub dof: usize,
     pub chi2_tail_prob: f64,
+    #[serde(default)]
+    pub student_t_tail_prob: Option<f64>,
+    #[serde(default)]
+    pub tail_model: Option<String>,
     pub plausibility_band: PlausibilityBand,
     pub shrinkage_delta: f64,
     #[serde(default)]
@@ -854,7 +904,34 @@ pub struct SharedSnapshotRecord {
     pub reproducibility: ScenarioReproducibility,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortfolioHoldingsMode {
+    #[default]
+    Weights,
+    Shares,
+}
+
+impl PortfolioHoldingsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PortfolioHoldingsMode::Weights => "weights",
+            PortfolioHoldingsMode::Shares => "shares",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavePortfolioRequest {
     pub name: String,
@@ -862,9 +939,52 @@ pub struct SavePortfolioRequest {
     pub description: String,
     #[serde(default)]
     pub owner_label: Option<String>,
+    #[serde(default)]
+    pub holdings_mode: PortfolioHoldingsMode,
+    #[serde(default)]
+    pub holdings: IndexMap<String, f64>,
+    #[serde(default)]
+    pub position_quantities: Option<IndexMap<String, f64>>,
+    #[serde(default)]
+    pub benchmark: Option<String>,
+    #[serde(default)]
+    pub default_nav: Option<f64>,
+    #[serde(default)]
+    pub reporting_currency: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub is_default: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePortfolioRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub owner_label: Option<Option<String>>,
+    #[serde(default)]
+    pub holdings_mode: Option<PortfolioHoldingsMode>,
+    #[serde(default)]
+    pub holdings: Option<IndexMap<String, f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub position_quantities: Option<Option<IndexMap<String, f64>>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub benchmark: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub default_nav: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub reporting_currency: Option<Option<String>>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedPortfolioRecord {
     pub id: String,
@@ -872,10 +992,58 @@ pub struct SavedPortfolioRecord {
     #[serde(default)]
     pub description: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
     #[serde(default = "default_created_by")]
     pub created_by: String,
     #[serde(default)]
     pub owner_label: Option<String>,
+    #[serde(default)]
+    pub holdings_mode: PortfolioHoldingsMode,
+    #[serde(default)]
+    pub holdings: IndexMap<String, f64>,
+    #[serde(default)]
+    pub position_quantities: Option<IndexMap<String, f64>>,
+    #[serde(default)]
+    pub benchmark: Option<String>,
+    #[serde(default)]
+    pub default_nav: Option<f64>,
+    #[serde(default)]
+    pub reporting_currency: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthClientRecord {
+    pub client_id: String,
+    #[serde(default)]
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub token_endpoint_auth_method: String,
+    #[serde(default)]
+    pub client_secret_hash: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthAuthCodeRecord {
+    pub code_hash: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub code_challenge_method: String,
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub scope: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -949,6 +1117,10 @@ pub struct CuratedFactorStatus {
     pub cov_condition_number: Option<f64>,
     pub storage_bytes: Option<usize>,
     pub fred_as_of_date: Option<String>,
+    #[serde(default)]
+    pub jgb_series_count: usize,
+    #[serde(default)]
+    pub jgb_as_of_date: Option<String>,
 }
 
 impl CuratedFactorStatus {
@@ -968,6 +1140,8 @@ impl CuratedFactorStatus {
             cov_condition_number: None,
             storage_bytes: None,
             fred_as_of_date: None,
+            jgb_series_count: 0,
+            jgb_as_of_date: None,
         }
     }
 }
@@ -1116,4 +1290,556 @@ pub struct MarkResult {
     pub fx_rates: IndexMap<String, f64>,
     pub fx_date_by_currency: IndexMap<String, String>,
     pub reporting_currency: String,
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Horizon Macro Stress & Trajectory Schemas (Phase 59)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HorizonWeightMode {
+    #[default]
+    BuyAndHold,
+    Rebalanced,
+}
+
+impl HorizonWeightMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HorizonWeightMode::BuyAndHold => "buy_and_hold",
+            HorizonWeightMode::Rebalanced => "rebalanced",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonSlotInput {
+    pub label: String,
+    pub horizon_weeks: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonCheckpointInput {
+    pub label: String,
+    pub horizon_weeks: f64,
+    #[serde(default)]
+    pub macro_anchors: IndexMap<String, f64>,
+    #[serde(default)]
+    pub overrides: IndexMap<String, f64>,
+    #[serde(default)]
+    pub periphery_shocks: IndexMap<String, f64>,
+    #[serde(default)]
+    pub narrative_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonPathRequest {
+    pub checkpoints: Vec<HorizonCheckpointInput>,
+    #[serde(default)]
+    pub weight_mode: HorizonWeightMode,
+    #[serde(default)]
+    pub portfolio_key: Option<String>,
+    #[serde(default)]
+    pub saved_portfolio_id: Option<String>,
+    #[serde(default)]
+    pub portfolio_name: Option<String>,
+    #[serde(default)]
+    pub portfolio_holdings: Option<IndexMap<String, f64>>,
+    #[serde(default)]
+    pub benchmark: Option<String>,
+    #[serde(default)]
+    pub as_of_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub source_mode: Option<String>,
+    #[serde(default)]
+    pub narrative: Option<String>,
+    #[serde(default)]
+    pub macro_assumptions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonScenarioRunRequest {
+    #[serde(default)]
+    pub scenario_text: Option<String>,
+    #[serde(default)]
+    pub sample_scenario_key: Option<String>,
+    #[serde(default)]
+    pub horizons: Vec<HorizonSlotInput>,
+    #[serde(default)]
+    pub weight_mode: HorizonWeightMode,
+    #[serde(default)]
+    pub portfolio_key: Option<String>,
+    #[serde(default)]
+    pub saved_portfolio_id: Option<String>,
+    #[serde(default)]
+    pub portfolio_name: Option<String>,
+    #[serde(default)]
+    pub portfolio_holdings: Option<IndexMap<String, f64>>,
+    #[serde(default)]
+    pub benchmark: Option<String>,
+    #[serde(default)]
+    pub as_of_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub language: SupportedLanguage,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollingEnvelopeRow {
+    pub factor: String,
+    pub horizon_weeks: usize,
+    pub n_windows: usize,
+    pub n_valid_weeks: usize,
+    pub n_effective_blocks: f64,
+    pub banded: bool,
+    pub min: f64,
+    pub p05: f64,
+    pub p10: f64,
+    pub median: f64,
+    pub p90: f64,
+    pub p95: f64,
+    pub max: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonPlausibilitySummary {
+    pub mahalanobis_distance: f64,
+    pub dof: usize,
+    pub chi2_tail_prob: f64,
+    pub student_t_tail_prob: f64,
+    pub plausibility_band: PlausibilityBand,
+    #[serde(default)]
+    pub tensioned_shocks: Vec<TensionedFactorShock>,
+    #[serde(default)]
+    pub variance_model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonCheckpointResult {
+    pub label: String,
+    pub horizon_weeks: f64,
+    pub dt_weeks: f64,
+    pub macro_anchors: IndexMap<String, f64>,
+    pub overrides: IndexMap<String, f64>,
+    pub periphery_shocks: IndexMap<String, f64>,
+    pub completed_shocks: IndexMap<String, f64>,
+    pub implied_shocks: IndexMap<String, f64>,
+    pub macro_only_completed_shocks: IndexMap<String, f64>,
+    pub leg_shocks: IndexMap<String, f64>,
+    pub cumulative_pnl: f64,
+    pub leg_pnl: f64,
+    pub linear_cumulative_pnl: f64,
+    pub limited_liability_floor_delta: f64,
+    pub macro_implied_cumulative_pnl: f64,
+    pub override_delta_cumulative_pnl: f64,
+    pub periphery_cumulative_pnl: f64,
+    pub macro_implied_leg_pnl: f64,
+    pub override_delta_leg_pnl: f64,
+    pub periphery_leg_pnl: f64,
+    #[serde(default)]
+    pub benchmark_cumulative_pnl: Option<f64>,
+    #[serde(default)]
+    pub active_return: Option<f64>,
+    pub drawdown_from_peak: f64,
+    pub idio_band_1sigma: f64,
+    pub idio_vol_method: String,
+    pub by_factor_cumulative: IndexMap<String, f64>,
+    pub by_factor_leg: IndexMap<String, f64>,
+    pub by_group_cumulative: IndexMap<String, f64>,
+    pub by_group_leg: IndexMap<String, f64>,
+    pub by_ticker_cumulative_pnl: IndexMap<String, f64>,
+    pub by_ticker_cumulative_return: IndexMap<String, f64>,
+    pub by_ticker_notional: IndexMap<String, f64>,
+    pub cumulative_plausibility: HorizonPlausibilitySummary,
+    pub leg_plausibility: HorizonPlausibilitySummary,
+    #[serde(default)]
+    pub rolling_envelope_breaches: Vec<String>,
+    #[serde(default)]
+    pub narrative_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonHoldingTrajectory {
+    pub ticker: String,
+    pub initial_weight: f64,
+    pub cumulative_pnls: Vec<f64>,
+    pub cumulative_returns: Vec<f64>,
+    pub max_drawdown: f64,
+    pub trough_horizon: String,
+    pub terminal_pnl: f64,
+    pub terminal_return: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonPathSummary {
+    pub trough_pnl: f64,
+    pub trough_drawdown: f64,
+    pub trough_horizon: String,
+    pub terminal_pnl: f64,
+    #[serde(default)]
+    pub terminal_active_return: Option<f64>,
+    #[serde(default)]
+    pub peak_driver_factor: Option<String>,
+    #[serde(default)]
+    pub peak_driver_pnl: Option<f64>,
+    pub any_limited_liability_floor: bool,
+    pub n_horizons: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonPathResponse {
+    pub portfolio_name: String,
+    pub portfolio_key: String,
+    pub portfolio_holdings: IndexMap<String, f64>,
+    pub as_of: String,
+    pub weight_mode: HorizonWeightMode,
+    pub is_dollar_neutral: bool,
+    #[serde(default)]
+    pub benchmark_ticker: Option<String>,
+    #[serde(default)]
+    pub scenario_text: String,
+    #[serde(default)]
+    pub narrative: String,
+    #[serde(default)]
+    pub macro_assumptions: Vec<String>,
+    #[serde(default)]
+    pub citations: Vec<Citation>,
+    pub checkpoints: Vec<HorizonCheckpointResult>,
+    pub holdings_trajectory: Vec<HorizonHoldingTrajectory>,
+    pub summary: HorizonPathSummary,
+    #[serde(default)]
+    pub rolling_envelopes: IndexMap<String, Vec<RollingEnvelopeRow>>,
+    #[serde(default)]
+    pub diagnostics: Vec<RiskDiagnostic>,
+    pub shrinkage_delta: f64,
+    pub source_mode: String,
+    #[serde(default)]
+    pub language: SupportedLanguage,
+    #[serde(default)]
+    pub cache_key: Option<String>,
+    pub disclaimer: String,
+}
+
+/// Structured LLM output for one-shot multi-horizon macro shock generation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonCheckpointProposal {
+    pub label: String,
+    pub horizon_weeks: f64,
+    pub narrative_note: String,
+    pub macro_anchors: Vec<FactorShock>,
+    #[serde(default)]
+    pub overrides: Vec<FactorShock>,
+    #[serde(default)]
+    pub periphery_shocks: Vec<PeripheryShock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonMacroProposalOutput {
+    pub narrative: String,
+    #[serde(default)]
+    pub macro_assumptions: Vec<String>,
+    pub checkpoints: Vec<HorizonCheckpointProposal>,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 63: Factor-Risk & Stress-Aware Portfolio Optimizer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationGoal {
+    /// Minimize total annualized volatility (factor + specific risk).
+    #[default]
+    MinVolatility,
+    /// Equal Risk Contribution (Risk Parity) across risk-bearing holdings.
+    RiskParity,
+    /// Minimize worst-case / tail stress loss across Stress Pack & historical crises.
+    StressHardened,
+    /// Hit explicit factor exposure bounds/targets with minimum deviation from current book.
+    FactorTarget,
+    /// Maximize risk-adjusted return using reverse-optimized equilibrium + optional views.
+    MaxSharpe,
+    /// Minimize active tracking error relative to the portfolio benchmark.
+    TrackBenchmark,
+}
+
+impl OptimizationGoal {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::MinVolatility => "min_volatility",
+            Self::RiskParity => "risk_parity",
+            Self::StressHardened => "stress_hardened",
+            Self::FactorTarget => "factor_target",
+            Self::MaxSharpe => "max_sharpe",
+            Self::TrackBenchmark => "track_benchmark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationBookMode {
+    /// Non-negative weights summing to 100%.
+    #[default]
+    LongOnly,
+    /// Signed long/short weights with 100% net exposure and bounded gross leverage.
+    FundedLongShort,
+    /// Signed long/short weights with 0% net exposure and bounded gross leverage.
+    DollarNeutral,
+}
+
+impl OptimizationBookMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LongOnly => "long_only",
+            Self::FundedLongShort => "funded_long_short",
+            Self::DollarNeutral => "dollar_neutral",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizerBound {
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub target: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizerView {
+    /// Primary ticker (absolute return view, or long leg if `vs_ticker` is set).
+    pub ticker: String,
+    /// Annualized expected return (or outperformance spread if `vs_ticker` is set), e.g. 0.12 = +12%/yr.
+    pub expected_return_annual: f64,
+    /// Conviction in `(0, 1]`; higher pulls Black–Litterman posterior closer to the view (default 0.5).
+    #[serde(default = "default_view_confidence")]
+    pub confidence: f64,
+    /// Optional short-leg ticker for a relative return view (`ticker` outperforms `vs_ticker`).
+    #[serde(default)]
+    pub vs_ticker: Option<String>,
+}
+
+fn default_view_confidence() -> f64 {
+    0.5
+}
+
+fn default_include_frontier() -> bool {
+    true
+}
+
+fn default_transaction_cost_bps() -> f64 {
+    10.0
+}
+
+fn default_min_position_weight() -> f64 {
+    0.005
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioOptimizeRequest {
+    #[serde(default)]
+    pub saved_portfolio_id: Option<String>,
+    #[serde(default)]
+    pub portfolio_key: Option<String>,
+    #[serde(default)]
+    pub portfolio_holdings: Option<IndexMap<String, f64>>,
+    #[serde(default)]
+    pub portfolio_name: Option<String>,
+    #[serde(default)]
+    pub benchmark: Option<String>,
+    #[serde(default)]
+    pub portfolio_nav: Option<f64>,
+    #[serde(default)]
+    pub as_of_date: Option<String>,
+    #[serde(default)]
+    pub goal: OptimizationGoal,
+    #[serde(default)]
+    pub book_mode: OptimizationBookMode,
+    /// Optional liquid hedge or candidate tickers allowed to enter from 0% starting weight.
+    #[serde(default)]
+    pub candidate_tickers: Vec<String>,
+    /// Global maximum single-position weight (decimal, e.g. 0.25 = 25%).
+    #[serde(default)]
+    pub max_weight: Option<f64>,
+    /// Global minimum single-position weight (decimal; >= 0 in LongOnly, negative allowed in L/S).
+    #[serde(default)]
+    pub min_weight: Option<f64>,
+    /// Maximum gross exposure sum(|w_i|) for L/S modes (e.g. 1.6 for 130/30, 2.0 for 100/100).
+    #[serde(default)]
+    pub max_gross_exposure: Option<f64>,
+    /// Maximum one-way turnover 0.5 * sum(|w - w0|) in [0, 5].
+    #[serde(default)]
+    pub max_turnover: Option<f64>,
+    /// Dust cleanup threshold for tiny positions (default 0.005 = 50 bps).
+    #[serde(default = "default_min_position_weight")]
+    pub min_position_weight: f64,
+    /// One-way transaction cost assumption in basis points (default 10 bps).
+    #[serde(default = "default_transaction_cost_bps")]
+    pub transaction_cost_bps: f64,
+    /// Risk aversion parameter for Mean-Variance / Black–Litterman (default 2.5).
+    #[serde(default)]
+    pub risk_aversion: Option<f64>,
+    /// Absolute-unit factor exposure bounds/targets keyed by factor ID (e.g. SPY, TNX, XLK).
+    #[serde(default)]
+    pub factor_bounds: IndexMap<String, OptimizerBound>,
+    /// Per-ticker weight bound overrides.
+    #[serde(default)]
+    pub ticker_bounds: IndexMap<String, OptimizerBound>,
+    /// Tickers pinned to their exact current weight.
+    #[serde(default)]
+    pub locked_tickers: Vec<String>,
+    /// Tickers forced to 0% weight (exclusions).
+    #[serde(default)]
+    pub excluded_tickers: Vec<String>,
+    /// Maximum tolerated loss (positive decimal, e.g. 0.12 = -12% floor) across stress scenarios.
+    #[serde(default)]
+    pub max_stress_loss: Option<f64>,
+    /// Optional subset of Stress Pack scenario keys to harden against (empty = all 9 + worst crises).
+    #[serde(default)]
+    pub stress_scenario_keys: Vec<String>,
+    /// Optional custom factor shock vector to include in Stress-Hardened / stress floor constraints.
+    #[serde(default)]
+    pub custom_stress_shocks: Option<IndexMap<String, f64>>,
+    /// Optional expected-return / relative-conviction views for Black–Litterman Max Sharpe.
+    #[serde(default)]
+    pub views: Vec<OptimizerView>,
+    /// Whether to compute the 7-point Risk-vs-Turnover frontier curve (default true).
+    #[serde(default = "default_include_frontier")]
+    pub include_frontier: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizerConstraintDiagnostic {
+    pub constraint: String,
+    pub status: String, // "satisfied" | "binding" | "relaxed"
+    pub target: String,
+    pub achieved: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizerPortfolioSummary {
+    pub holdings: IndexMap<String, f64>,
+    pub annualized_vol: f64,
+    pub factor_vol: f64,
+    pub specific_vol: f64,
+    pub factor_risk_share: f64,
+    pub expected_return_annual: f64,
+    pub sharpe_ratio: f64,
+    #[serde(default)]
+    pub tracking_error: Option<f64>,
+    pub diversification_ratio: f64,
+    pub effective_n_weights: f64,
+    pub effective_n_risk: f64,
+    pub gross_exposure: f64,
+    pub net_exposure: f64,
+    pub worst_stress_pnl: f64,
+    pub worst_stress_name: String,
+    pub cvar_stress_pnl: f64,
+    pub factor_exposures: IndexMap<String, f64>,
+    pub factor_risk_by_group: IndexMap<String, f64>,
+    pub risk_contribution_by_ticker: IndexMap<String, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizerTradeRow {
+    pub ticker: String,
+    pub current_weight: f64,
+    pub optimized_weight: f64,
+    pub delta_weight: f64,
+    pub current_risk_share: f64,
+    pub optimized_risk_share: f64,
+    pub marginal_risk: f64,
+    pub implied_return_annual: f64,
+    #[serde(default)]
+    pub notional_delta_usd: Option<f64>,
+    /// `"buy" | "sell" | "add_hedge" | "exit" | "short" | "cover" | "hold"`.
+    pub action: String,
+    pub is_candidate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizerStressComparisonRow {
+    pub key: String,
+    pub name: String,
+    pub current_pnl: f64,
+    pub optimized_pnl: f64,
+    pub delta_pnl: f64,
+    pub is_custom: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizerFrontierDetail {
+    pub summary: OptimizerPortfolioSummary,
+    pub trades: Vec<OptimizerTradeRow>,
+    pub stress_comparison: Vec<OptimizerStressComparisonRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizerFrontierPoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<OptimizerFrontierDetail>,
+    pub label: String,
+    pub turnover: f64,
+    pub annualized_vol: f64,
+    pub expected_return_annual: f64,
+    pub worst_stress_pnl: f64,
+    #[serde(default)]
+    pub tracking_error: Option<f64>,
+    pub holdings: IndexMap<String, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioOptimizeResponse {
+    pub portfolio_name: String,
+    pub as_of: String,
+    pub goal: OptimizationGoal,
+    pub book_mode: OptimizationBookMode,
+    #[serde(default)]
+    pub benchmark_ticker: Option<String>,
+    #[serde(default)]
+    pub portfolio_nav: Option<f64>,
+    pub feasible: bool,
+    pub solver_status: String,
+    pub solver_iterations: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub constraint_diagnostics: Vec<OptimizerConstraintDiagnostic>,
+    pub current: OptimizerPortfolioSummary,
+    pub optimized: OptimizerPortfolioSummary,
+    pub trades: Vec<OptimizerTradeRow>,
+    pub turnover_one_way: f64,
+    pub estimated_cost_bps: f64,
+    #[serde(default)]
+    pub estimated_cost_usd: Option<f64>,
+    pub stress_comparison: Vec<OptimizerStressComparisonRow>,
+    #[serde(default)]
+    pub frontier: Vec<OptimizerFrontierPoint>,
+    pub disclaimer: String,
 }

@@ -41,6 +41,15 @@ export function SavedScenariosPanel({
   const { push } = useToasts();
   const onForbiddenRef = useRef(onForbidden);
   onForbiddenRef.current = onForbidden;
+  const openGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      openGenRef.current += 1;
+    };
+  }, []);
 
   // The registry can close this dialog indirectly (for example, Cmd/Ctrl+K).
   // Clear its item at the state boundary so a later open cannot inherit stale
@@ -75,8 +84,10 @@ export function SavedScenariosPanel({
   }, [reloadKey, tagFilter, reportError]);
 
   async function handleOpen(id: string) {
+    const gen = ++openGenRef.current;
     try {
       const rec = await getSavedScenario(id);
+      if (!mountedRef.current || openGenRef.current !== gen) return;
       onOpen({
         result: rec.result,
         analog_events: rec.analog_events_snapshot,
@@ -88,7 +99,7 @@ export function SavedScenariosPanel({
       url.searchParams.set("saved", id);
       window.history.replaceState({}, "", url.toString());
     } catch (exc) {
-      reportError(exc);
+      if (mountedRef.current && openGenRef.current === gen) reportError(exc);
     }
   }
 

@@ -16,7 +16,11 @@ on:
       limit:
         description: "Warm at most N combinations (0 = all; scheduled default 16 keeps daily spend steady)"
         required: false
-        default: "16"
+        type: number
+        default: 16
+
+permissions:
+  contents: read
 
 # Never let two warms overlap — a slow run must not be joined by the next day's.
 concurrency:
@@ -39,7 +43,10 @@ jobs:
       # Stdlib only — no `uv sync`, no GCP credentials, no repo install. The script
       # calls the same public endpoint a visitor does.
       - name: Warm the scenario cache
+        env:
+          NAMI_BASE_URL: ${{ vars.NAMI_BASE_URL }}
+          PREWARM_LIMIT: ${{ github.event.inputs.limit || '16' }}
         run: |
           python scripts/prewarm_samples.py \
-            --base-url "${{ vars.NAMI_BASE_URL }}" \
-            --limit "${{ github.event.inputs.limit || 16 }}"
+            --base-url "$NAMI_BASE_URL" \
+            --limit "$PREWARM_LIMIT"

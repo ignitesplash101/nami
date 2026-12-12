@@ -89,8 +89,18 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
   // and re-triggers the open-drawer fetch on parent re-renders.
   const onForbiddenRef = useRef(onForbidden);
   onForbiddenRef.current = onForbidden;
+  const loadGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current += 1;
+    };
+  }, []);
 
   const load = useCallback(() => {
+    const gen = ++loadGenRef.current;
     setLoading(true);
     setError(null);
     Promise.all([
@@ -102,23 +112,32 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
       getMetrics(7, includeSynthetic).catch(() => null)
     ])
       .then(([usageResponse, statusResponse, auditResponse, metricsResponse]) => {
+        if (!mountedRef.current || loadGenRef.current !== gen) return;
         setUsage(usageResponse);
         setStatus(statusResponse);
         setAudit(auditResponse);
         setMetrics(metricsResponse);
       })
       .catch((exc) => {
+        if (!mountedRef.current || loadGenRef.current !== gen) return;
         const err = toApiError(exc);
         if (err.kind === "forbidden") onForbiddenRef.current?.();
         setError(err);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (mountedRef.current && loadGenRef.current === gen) setLoading(false);
+      });
   }, [includeSynthetic]);
 
   // Fetch only while open — visitors never mount this and a closed drawer
   // costs nothing.
   useEffect(() => {
-    if (isOpen) load();
+    if (isOpen) {
+      load();
+    } else {
+      loadGenRef.current += 1;
+      setLoading(false);
+    }
   }, [isOpen, load]);
 
   async function handleExport() {
@@ -355,8 +374,12 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
               <span className="ops-metric-detail">
                 {curated.factor_count} factors · {curated.event_count} events ·{" "}
                 {curated.fred_series_count} macro curves
+                {curated.jgb_series_count ? ` · ${curated.jgb_series_count} JGB` : ""}
                 {curated.fred_as_of_date ? (
                   <span className="muted"> · FRED as of {curated.fred_as_of_date}</span>
+                ) : null}
+                {curated.jgb_as_of_date ? (
+                  <span className="muted"> · JGB as of {curated.jgb_as_of_date}</span>
                 ) : null}
               </span>
             </div>

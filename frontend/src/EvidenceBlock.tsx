@@ -59,7 +59,7 @@ export const EvidenceBlock = memo(function EvidenceBlock({
     <section
       className="evidence-block fullscreen-surface"
       ref={ref}
-      aria-label="Evidence and bounds"
+      aria-label={lang === "ja" ? "根拠とレンジ比較" : "Evidence and bounds"}
     >
       <div className="evidence-head">
         <p className="readout-eyebrow">{t("Evidence & bounds")}</p>

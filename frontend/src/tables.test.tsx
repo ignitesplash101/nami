@@ -106,11 +106,11 @@ describe("numeric table system", () => {
     }
   });
 
-  it("exposes aria-sort on valuation headers and toggles via SortableTh", () => {
+  it("exposes aria-sort on valuation headers and toggles via SortableTh", async () => {
     const { setValuationSort } = renderResults();
-    // The valuation table lives in the Positions sub-tab (hidden by default).
+    // The valuation table lives in the Positions sub-tab (lazy-loaded on first click).
     fireEvent.click(screen.getByRole("tab", { name: "Positions" }));
-    const deltaHeader = screen.getByRole("button", { name: /Δ\$/ }).closest("th");
+    const deltaHeader = (await screen.findByRole("button", { name: /Δ\$/ })).closest("th");
     expect(deltaHeader).toHaveAttribute("aria-sort", "ascending");
     expect(deltaHeader).toHaveClass("sortable", "num");
 
@@ -118,7 +118,7 @@ describe("numeric table system", () => {
     expect(setValuationSort).toHaveBeenCalledWith({ key: "value", dir: "desc" });
   });
 
-  it("wraps every results table in table-wrap for the anchored scroll fade", () => {
+  it("wraps every results table in table-wrap for the anchored scroll fade", async () => {
     const { container } = render(
       <ResultsPanel
         envelope={envelopeFixture()}
@@ -138,6 +138,11 @@ describe("numeric table system", () => {
         onSave={() => {}}
       />
     );
+    // Latch-mount lazy Positions and Story sub-tabs so all 4 results tables render.
+    fireEvent.click(screen.getByRole("tab", { name: "Positions" }));
+    await screen.findByRole("button", { name: /Δ\$/ });
+    fireEvent.click(screen.getByRole("tab", { name: "Story" }));
+    await screen.findByText("Analog event");
     // Factor shocks, name-level, analogs (TableCard) + valuation table.
     expect(container.querySelectorAll(".table-wrap > .table-scroll").length).toBeGreaterThanOrEqual(
       4

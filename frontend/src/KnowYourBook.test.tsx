@@ -37,12 +37,14 @@ function sandboxProfileFixture(): BookProfile {
 function completionFixture(): ShockCompletionResponse {
   return {
     anchors: { SPY: -0.1 },
-    completed_shocks: { SPY: -0.1, XLK: -0.15, GLD: 0.002 },
-    implied_shocks: { XLK: -0.15, GLD: 0.002 },
+    completed_shocks: { SPY: -0.1, XLK: -0.15, GLD: 0.00001 },
+    implied_shocks: { XLK: -0.15, GLD: 0.00001 },
     horizon_weeks: 4,
     mahalanobis_distance: 1.9,
     dof: 1,
     chi2_tail_prob: 0.057,
+    student_t_tail_prob: 0.115,
+    tail_model: "student_t_5",
     plausibility_band: "stressed",
     shrinkage_delta: 0.14,
     anchored_pnl: -0.042,
@@ -259,5 +261,112 @@ describe("KnowYourBook", () => {
     expect(document.querySelector(".sandbox-readout-split")).toHaveTextContent(
       "指定 -4.2% · 連想補完 -2.4%"
     );
+  });
+
+  it("retains low-vol SHY and bps-formatted TNX completions, shows p(t₅), and renders tension chips", async () => {
+    const profile: BookProfile = {
+      ...sandboxProfileFixture(),
+      factor_exposures: { SPY: 0.5, TNX: -4.0, SHY: 0.3 },
+      n_factors: 3
+    };
+    completeShocksMock.mockResolvedValueOnce({
+      anchors: { SPY: -0.1 },
+      completed_shocks: { SPY: -0.1, TNX: -0.0035, SHY: 0.003 },
+      implied_shocks: { TNX: -0.0035, SHY: 0.003 },
+      horizon_weeks: 4,
+      mahalanobis_distance: 2.3,
+      dof: 1,
+      chi2_tail_prob: 0.021,
+      student_t_tail_prob: 0.082,
+      tail_model: "student_t_5",
+      plausibility_band: "stressed",
+      shrinkage_delta: 0.12,
+      anchored_pnl: -0.05,
+      completed_pnl: -0.0351,
+      completion_delta: 0.0149,
+      top_implied_impacts: [],
+      tensioned_shocks: [
+        {
+          factor: "TNX",
+          proposed_shock: 0.01,
+          conditional_expected: -0.0035,
+          conditional_std: 0.003,
+          conditional_z: 4.5
+        }
+      ]
+    });
+
+    render(
+      <KnowYourBook
+        profile={profile}
+        replay={null}
+        profileBusy={false}
+        replayBusy={false}
+        onProfile={() => {}}
+        onReplay={() => {}}
+        unavailableReason={null}
+        factorMeta={{}}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("radio", { name: "Stress sandbox" }));
+    const spySlider = screen.getByRole("slider", { name: /SPY.*shock percent/i });
+    const tnxSlider = screen.getByRole("slider", { name: /TNX.*shock bps/i });
+    const shySlider = screen.getByRole("slider", { name: /SHY.*shock percent/i });
+
+    fireEvent.change(spySlider, { target: { value: "-10" } });
+    fireEvent.click(screen.getByRole("button", { name: /Complete correlated factors/i }));
+
+    await waitFor(() => {
+      expect(document.querySelector(".plausibility-pill")).toHaveTextContent(/p\(t₅\)\s+8\.2%/);
+    });
+
+    // Neither TNX (-35 bps) nor SHY (+0.30%) was wiped out by 0.5% rounding!
+    const tnxRow = tnxSlider.closest(".sandbox-row") as HTMLElement;
+    const shyRow = shySlider.closest(".sandbox-row") as HTMLElement;
+    expect(within(tnxRow).getByText("Implied")).toBeInTheDocument();
+    expect(within(tnxRow).getByText("-35 bps")).toBeInTheDocument();
+    expect(within(shyRow).getByText("Implied")).toBeInTheDocument();
+    expect(within(shyRow).getByText("+0.30%")).toBeInTheDocument();
+
+    // Tensioned shocks render in sandbox with bps formatting for TNX
+    expect(screen.getByText(/\+100 bps vs -35 bps/)).toBeInTheDocument();
+    expect(screen.getByText("+4.5σ")).toBeInTheDocument();
+  });
+
+  it("hides custom ticker paste in Stress Pack for visitors and shows it for admins", () => {
+    const { rerender } = render(
+      <KnowYourBook
+        bookName="MSCI World"
+        profile={null}
+        replay={null}
+        profileBusy={false}
+        replayBusy={false}
+        onProfile={() => {}}
+        onReplay={() => {}}
+        unavailableReason={null}
+        factorMeta={{}}
+      />
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "Stress pack" }));
+    expect(
+      screen.queryByRole("button", { name: /Score any custom tickers/i })
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <KnowYourBook
+        bookName="MSCI World"
+        profile={null}
+        replay={null}
+        profileBusy={false}
+        replayBusy={false}
+        onProfile={() => {}}
+        onReplay={() => {}}
+        unavailableReason={null}
+        factorMeta={{}}
+        canCustomPortfolio
+      />
+    );
+    expect(screen.getByRole("button", { name: /Score any custom tickers/i })).toBeInTheDocument();
   });
 });

@@ -27,13 +27,16 @@ pub const MIN_COMPRESSION_BYTES: u16 = 1024;
 
 /// SSE streaming paths that MUST bypass gzip compression so deflate buffers never
 /// stall progress events or keepalive heartbeats.
-pub const SSE_STREAM_PATHS: [&str; 6] = [
+pub const SSE_STREAM_PATHS: [&str; 9] = [
     "/api/scenarios/run-stream",
     "/api/scenarios/decompose-stream",
     "/api/scenarios/adjust-shocks-stream",
+    "/api/scenarios/horizon-path-stream",
     "/api/portfolios/profile-stream",
     "/api/portfolios/events-replay-stream",
     "/api/portfolios/stress-pack-stream",
+    "/api/portfolios/optimize-stream",
+    "/mcp",
 ];
 
 pub fn is_sse_stream_path(path: &str) -> bool {
@@ -92,9 +95,29 @@ pub fn is_routable_ip(ip: &str) -> bool {
     }
 }
 
+/// Canonicalize a client IP for rate-limiting and hashing: normalizes IPv4-mapped IPv6
+/// back to IPv4 and aggregates public IPv6 addresses to `/64` so a single `/64` host
+/// allocation cannot rotate `/128` suffixes to bypass rate limits or lockouts.
+pub fn canonicalize_client_ip(addr: IpAddr) -> String {
+    match addr {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return mapped_v4.to_string();
+            }
+            if v6.is_loopback() || v6.is_unspecified() {
+                return v6.to_string();
+            }
+            let segs = v6.segments();
+            let prefix = Ipv6Addr::new(segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0);
+            format!("{prefix}/64")
+        }
+    }
+}
+
 /// Best-effort trusted client IP: scans `X-Forwarded-For` RIGHT-TO-LEFT and returns the
 /// first publicly routable hop (ignoring attacker-prepended left entries), falling back
-/// to `peer`, then `"unknown"`.
+/// to `peer`, then `"unknown"`. IPv6 addresses are aggregated to `/64`.
 pub fn client_ip_from_headers(headers: &HeaderMap, peer: Option<IpAddr>) -> String {
     let xff_values: Vec<&str> = headers
         .get_all("x-forwarded-for")
@@ -106,16 +129,33 @@ pub fn client_ip_from_headers(headers: &HeaderMap, peer: Option<IpAddr>) -> Stri
         for hop in raw_header.split(',').rev() {
             let trimmed = hop.trim();
             if !trimmed.is_empty() && is_routable_ip(trimmed) {
-                return trimmed.to_string();
+                if let Ok(parsed) = trimmed.parse::<IpAddr>() {
+                    return canonicalize_client_ip(parsed);
+                }
             }
         }
     }
 
     if let Some(peer_ip) = peer {
-        return peer_ip.to_string();
+        return canonicalize_client_ip(peer_ip);
     }
 
     "unknown".to_string()
+}
+
+fn sanitize_request_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 struct AccessLogGuard<F>
@@ -166,14 +206,12 @@ pub async fn request_context_middleware_with_logger<F>(
 where
     F: FnOnce(&RequestContext, &str, &str, u16, f64) + Send + 'static,
 {
-    let request_id = req
-        .headers()
-        .get(REQUEST_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(new_request_id);
+    let request_id = sanitize_request_id(
+        req.headers()
+            .get(REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok()),
+    )
+    .unwrap_or_else(new_request_id);
 
     let peer_ip = req
         .extensions()
@@ -187,10 +225,21 @@ where
         .headers()
         .get(SYNTHETIC_HEADER)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| !s.trim().is_empty());
+        .is_some_and(|s| {
+            let t = s.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        });
     if is_synthetic {
         ctx.tag_synthetic(true);
     }
+
+    let is_https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.rsplit(',').next())
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+        || req.uri().scheme_str() == Some("https");
 
     let method = req.method().to_string();
     let path = req.uri().path().to_string();
@@ -204,6 +253,33 @@ where
         parts
             .headers
             .insert(HeaderName::from_static(REQUEST_ID_HEADER), val);
+    }
+    // Baseline defensive HTTP security headers on all API & SPA responses.
+    parts
+        .headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    parts
+        .headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
+    parts
+        .headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("strict-origin-when-cross-origin"));
+    parts
+        .headers
+        .entry(HeaderName::from_static("permissions-policy"))
+        .or_insert(HeaderValue::from_static(
+            "camera=(), microphone=(), geolocation=()",
+        ));
+    if is_https {
+        parts
+            .headers
+            .entry(header::STRICT_TRANSPORT_SECURITY)
+            .or_insert(HeaderValue::from_static(
+                "max-age=31536000; includeSubDomains",
+            ));
     }
 
     // Preserve exact byte length on Content-Length before converting to a streaming body
@@ -340,8 +416,9 @@ pub fn build_sse_aware_compression_layer() -> SseAwareCompressionLayer {
     SseAwareCompressionLayer
 }
 
-/// Build an opt-in CORS layer exposing `X-Request-ID` and `X-Error-Code` with credentials enabled.
+/// Build an opt-in CORS layer exposing `X-Request-ID` and `X-Error-Code`.
 /// Returns `None` when `origins` is empty (same-origin default).
+/// Security invariant (CWE-942): wildcard `"*"` NEVER enables `allow_credentials(true)`.
 pub fn build_cors_layer(origins: &[String]) -> Option<CorsLayer> {
     let cleaned: Vec<&str> = origins
         .iter()
@@ -353,23 +430,33 @@ pub fn build_cors_layer(origins: &[String]) -> Option<CorsLayer> {
         return None;
     }
 
-    let allow_origin = if cleaned.contains(&"*") {
-        // Mirror origin rather than literal `*` so `allow_credentials(true)` stays spec-valid.
-        AllowOrigin::mirror_request()
-    } else {
-        let parsed: Vec<HeaderValue> = cleaned
-            .into_iter()
-            .filter_map(|origin| HeaderValue::from_str(origin).ok())
-            .collect();
-        if parsed.is_empty() {
-            return None;
-        }
-        AllowOrigin::list(parsed)
-    };
+    if cleaned.contains(&"*") {
+        tracing::warn!(
+            "CORS_ALLOW_ORIGINS contains '*'; disabling Access-Control-Allow-Credentials to prevent credentialed cross-origin reflection."
+        );
+        return Some(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::any())
+                .allow_methods(AllowMethods::mirror_request())
+                .allow_headers(AllowHeaders::mirror_request())
+                .expose_headers([
+                    HeaderName::from_static(REQUEST_ID_HEADER),
+                    HeaderName::from_static(ERROR_CODE_HEADER),
+                ]),
+        );
+    }
+
+    let parsed: Vec<HeaderValue> = cleaned
+        .into_iter()
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
 
     Some(
         CorsLayer::new()
-            .allow_origin(allow_origin)
+            .allow_origin(AllowOrigin::list(parsed))
             .allow_credentials(true)
             .allow_methods(AllowMethods::mirror_request())
             .allow_headers(AllowHeaders::mirror_request())
@@ -784,7 +871,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cors_wildcard_with_credentials_mirrors_origin_and_handles_preflight() {
+    async fn cors_wildcard_disables_credentials_and_handles_preflight() {
         let cors = build_cors_layer(&["*".to_string()]).unwrap();
         let app = Router::new()
             .route("/api/health", get(|| async { "ok" }))
@@ -813,14 +900,99 @@ mod tests {
                 .headers()
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .unwrap(),
-            "https://client.example"
+            "*"
         );
-        assert_eq!(
+        assert!(
             preflight
                 .headers()
                 .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
-                .unwrap(),
-            "true"
+                .is_none(),
+            "wildcard CORS must never emit Access-Control-Allow-Credentials"
         );
+    }
+
+    #[tokio::test]
+    async fn ipv6_canonicalization_sanitized_request_id_and_permissions_policy() {
+        // IPv6 /64 aggregation: distinct host addresses inside one /64 map to one bucket.
+        let mut h1 = HeaderMap::new();
+        h1.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("2606:4700:4700:1234::1"),
+        );
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("2606:4700:4700:1234::9999"),
+        );
+        assert_eq!(
+            client_ip_from_headers(&h1, None),
+            "2606:4700:4700:1234::/64"
+        );
+        assert_eq!(
+            client_ip_from_headers(&h1, None),
+            client_ip_from_headers(&h2, None)
+        );
+        // IPv4-mapped IPv6 normalizes to bare IPv4.
+        let mut h3 = HeaderMap::new();
+        h3.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("::ffff:8.8.8.8"),
+        );
+        assert_eq!(client_ip_from_headers(&h3, None), "8.8.8.8");
+
+        // Middleware replaces oversized / invalid X-Request-ID and emits fixed Permissions-Policy
+        // plus HSTS only when the rightmost X-Forwarded-Proto hop is https.
+        let app = Router::new()
+            .route("/api/ping", get(|| async { "ok" }))
+            .layer(from_fn(|req, next| {
+                request_context_middleware_with_logger(req, next, |_, _, _, _, _| {})
+            }));
+
+        let bad_id = "x".repeat(80);
+        let resp = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/api/ping")
+                    .header(REQUEST_ID_HEADER, &bad_id)
+                    .header("x-forwarded-proto", "https, http")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let echoed = resp
+            .headers()
+            .get(REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_ne!(echoed, bad_id);
+        assert_eq!(echoed.len(), 32);
+        assert_eq!(
+            resp.headers()
+                .get("permissions-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("camera=(), microphone=(), geolocation=()")
+        );
+        // Rightmost proto is http -> no HSTS even though attacker prepended https.
+        assert!(resp
+            .headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .is_none());
+
+        let https_resp = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/api/ping")
+                    .header("x-forwarded-proto", "http, https")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(https_resp
+            .headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .is_some());
     }
 }

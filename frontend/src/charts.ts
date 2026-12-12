@@ -1,4 +1,4 @@
-import { FALLBACK_FACTORS, factorDisplayName } from "./factors";
+import { FALLBACK_FACTORS, factorDisplayName, factorUnit, formatFactorShock } from "./factors";
 import type {
   AnalogEvent,
   AttributionMethod,
@@ -576,7 +576,7 @@ export function buildPositionValuations(
       value,
       stressed: value + delta,
       delta,
-      deltaPct: value !== 0 ? delta / value : 0
+      deltaPct: value !== 0 ? delta / Math.abs(value) : 0
     };
   });
 }
@@ -643,8 +643,17 @@ export interface BookExposureRow {
   exposure: number;
 }
 
+/** Unit-normalized ranking magnitude for Book Profile sorting:
+ *  `yield_change` (TNX) betas represent % impact per +100 bps (0.01), whereas
+ *  equity/macro betas represent % impact per +1% (0.01). Scale yield betas by
+ *  0.1 (+10 bps comparable move) so TNX does not falsely dominate SPY in rank/bar width. */
+export function bookExposureSortMagnitude(key: string, exposure: number): number {
+  const scale = factorUnit(undefined, key) === "yield_change" ? 0.1 : 1;
+  return Math.abs(exposure) * scale;
+}
+
 /** Top-|exposure| portfolio betas (Σ weight × beta per factor) for the free
- *  book profile — presentation-sorted, engine values untouched. */
+ *  book profile — unit-normalized ranking, engine values untouched. */
 export function buildBookProfileRows(
   exposures: Record<string, number>,
   labelFor: (key: string) => string,
@@ -652,7 +661,7 @@ export function buildBookProfileRows(
 ): BookExposureRow[] {
   return Object.entries(exposures)
     .map(([key, exposure]) => ({ key, label: labelFor(key), exposure }))
-    .sort((a, b) => Math.abs(b.exposure) - Math.abs(a.exposure))
+    .sort((a, b) => bookExposureSortMagnitude(b.key, b.exposure) - bookExposureSortMagnitude(a.key, a.exposure))
     .slice(0, limit);
 }
 
@@ -752,7 +761,7 @@ export function summarizeFactorTable(result: ScenarioResult, factors?: FactorMet
   return `${shocked.length} factor${shocked.length === 1 ? "" : "s"} shocked · top ${factorDisplayName(
     factors,
     top.factor
-  )} ${formatPercent(top.shock)}`;
+  )} ${formatFactorShock(top.factor, top.shock, factors, 2)}`;
 }
 
 /** Collapsed-state summary for the name-level table: "N holdings · worst {ticker} {pnl}". */

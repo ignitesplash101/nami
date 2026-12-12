@@ -1,4 +1,4 @@
-import type { FactorMetadata, FactorMetadataMap } from "./types";
+import type { FactorMetadata, FactorMetadataMap, FactorReturnUnit } from "./types";
 
 export const FALLBACK_FACTORS: FactorMetadataMap = {
   SPY: {
@@ -7,7 +7,8 @@ export const FALLBACK_FACTORS: FactorMetadataMap = {
     group: "market",
     short_label: "US large-cap",
     display_name: "US large-cap equities",
-    description: "S&P 500 ETF; weekly % return."
+    description: "S&P 500 ETF; weekly % return.",
+    unit: "simple_return"
   },
   ACWI: {
     key: "ACWI",
@@ -15,9 +16,11 @@ export const FALLBACK_FACTORS: FactorMetadataMap = {
     group: "market",
     short_label: "Global equities",
     display_name: "Global equities",
-    description: "MSCI All Country World ETF; weekly % return."
+    description: "MSCI All Country World ETF; weekly % return.",
+    unit: "simple_return"
   },
   EFA: label("EFA", "market", "DM ex-US equities", "Developed ex-US equities"),
+  EWJ: label("EWJ", "market", "Japan equities", "Japan equities"),
   XLK: label("XLK", "sector", "US technology", "US technology"),
   XLF: label("XLF", "sector", "US financials", "US financials"),
   XLE: label("XLE", "sector", "US energy", "US energy"),
@@ -34,10 +37,11 @@ export const FALLBACK_FACTORS: FactorMetadataMap = {
   VLUE: label("VLUE", "style", "Value", "Value stocks"),
   SIZE: label("SIZE", "style", "Small-cap tilt", "Small-cap tilt"),
   USMV: label("USMV", "style", "Low volatility", "Low-volatility stocks"),
-  TNX: label("TNX", "macro", "US 10Y yield", "US 10Y yield", "^TNX"),
-  DXY: label("DXY", "macro", "US dollar", "US dollar", "DX-Y.NYB"),
-  VIX: label("VIX", "macro", "Equity volatility", "Equity volatility", "^VIX"),
-  OIL: label("OIL", "macro", "Oil price", "Oil price", "CL=F"),
+  TNX: label("TNX", "macro", "US 10Y yield", "US 10Y yield", "^TNX", "yield_change"),
+  DXY: label("DXY", "macro", "US dollar", "US dollar", "DX-Y.NYB", "log_return"),
+  USDJPY: label("USDJPY", "macro", "USD/JPY", "USD/JPY exchange rate", "USDJPY=X", "log_return"),
+  VIX: label("VIX", "macro", "Equity volatility", "Equity volatility", "^VIX", "log_return"),
+  OIL: label("OIL", "macro", "Oil price", "Oil price", "CL=F", "log_return"),
   HYG: label("HYG", "macro", "High-yield credit", "High-yield credit"),
   GLD: label("GLD", "macro", "Gold", "Gold"),
   SHY: label("SHY", "macro", "Short Treasuries", "Short-duration Treasuries")
@@ -48,7 +52,8 @@ function label(
   group: FactorMetadata["group"],
   shortLabel: string,
   displayName: string,
-  ticker = key
+  ticker = key,
+  unit: FactorReturnUnit = "simple_return"
 ): FactorMetadata {
   return {
     key,
@@ -56,7 +61,8 @@ function label(
     group,
     short_label: shortLabel,
     display_name: displayName,
-    description: displayName
+    description: displayName,
+    unit
   };
 }
 
@@ -65,6 +71,72 @@ export function factorMap(items: FactorMetadata[]): FactorMetadataMap {
     ...FALLBACK_FACTORS,
     ...Object.fromEntries(items.map((item) => [item.key, item]))
   };
+}
+
+export function factorUnit(
+  factors: FactorMetadataMap | undefined,
+  key: string
+): FactorReturnUnit {
+  const unit = factors?.[key]?.unit ?? FALLBACK_FACTORS[key]?.unit;
+  if (unit === "yield_change" || unit === "log_return" || unit === "simple_return") {
+    return unit;
+  }
+  return "simple_return";
+}
+
+/** Format a factor shock in its native unit:
+ *  - `yield_change` (TNX): signed basis points (`+75 bps`, `-25 bps`, `0 bps`)
+ *  - `log_return` (VIX/OIL/DXY/USDJPY): exact cumulative percentage move `exp(v) - 1`
+ *    so VIX `+0.693` displays as `+100.0%` rather than raw log `+69.3%`
+ *  - `simple_return` (equity/bond ETFs): signed percentage (`-10.0%`, `+12.0%`). */
+export function formatFactorShock(
+  key: string,
+  value: number,
+  factors?: FactorMetadataMap,
+  digits = 1
+): string {
+  const unit = factorUnit(factors, key);
+  if (unit === "yield_change") {
+    const bps = value * 10_000;
+    const clean = Math.abs(bps) < 0.05 ? 0 : bps;
+    const prefix = clean > 0 ? "+" : "";
+    const formatted =
+      Math.abs(clean - Math.round(clean)) < 0.05 ? String(Math.round(clean)) : clean.toFixed(1);
+    return `${prefix}${formatted} bps`;
+  }
+  const displayVal = unit === "log_return" ? Math.exp(value) - 1 : value;
+  const threshold = 0.5 * 10 ** -(digits + 2);
+  const clean = Math.abs(displayVal) < threshold ? 0 : displayVal;
+  const prefix = clean > 0 ? "+" : "";
+  return `${prefix}${(clean * 100).toFixed(digits)}%`;
+}
+
+/** Convert an engine factor shock to user-facing input units (bps for yield_change,
+ *  exact percentage move `(exp(v)-1)*100` for log_return, `v*100` for simple_return). */
+export function factorShockToInputValue(
+  key: string,
+  value: number,
+  factors?: FactorMetadataMap
+): number {
+  const unit = factorUnit(factors, key);
+  if (unit === "yield_change") return Math.round(value * 10_000);
+  if (unit === "log_return") return Number(((Math.exp(value) - 1) * 100).toFixed(2));
+  return Number((value * 100).toFixed(2));
+}
+
+/** Convert a user-facing input value (bps or %) back to the engine's native factor shock unit. */
+export function inputValueToFactorShock(
+  key: string,
+  input: number,
+  factors?: FactorMetadataMap
+): number {
+  const unit = factorUnit(factors, key);
+  if (unit === "yield_change") return input / 10_000;
+  if (unit === "log_return") {
+    const safePct = Math.max(-95, input);
+    return Math.log(1 + safePct / 100);
+  }
+  return input / 100;
 }
 
 export function factorDisplayName(

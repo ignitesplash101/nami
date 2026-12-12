@@ -6,6 +6,10 @@ import type {
   DisplayFxRatesResponse,
   EventsReplay,
   FactorMetadata,
+  HorizonCheckpointInput,
+  HorizonPathResponse,
+  HorizonSlotInput,
+  HorizonWeightMode,
   MetricsResponse,
   PortfolioSnapshotRecord,
   PortfolioValidationResponse,
@@ -329,45 +333,62 @@ export async function getTickerMetadata(tickers?: string[]): Promise<TickerMetad
   return body.ticker_meta;
 }
 
-export function profileBook(payload: {
-  portfolio_key?: string;
-  portfolio_name?: string;
-  portfolio_holdings?: Record<string, number>;
-}): Promise<BookProfile> {
+export function profileBook(
+  payload: {
+    portfolio_key?: string;
+    saved_portfolio_id?: string;
+    portfolio_name?: string;
+    portfolio_holdings?: Record<string, number>;
+  },
+  options?: { signal?: AbortSignal }
+): Promise<BookProfile> {
   return streamJsonPost<BookProfile>("/api/portfolios/profile-stream", payload, {
     idleTimeoutMs: LONG_REQUEST_TIMEOUT_MS,
-    reconnectDelaysMs: STREAM_RECONNECT_DELAYS_MS
+    reconnectDelaysMs: STREAM_RECONNECT_DELAYS_MS,
+    signal: options?.signal
   });
 }
 
-export function replayEvents(payload: {
-  portfolio_key?: string;
-  portfolio_name?: string;
-  portfolio_holdings?: Record<string, number>;
-}): Promise<EventsReplay> {
+export function replayEvents(
+  payload: {
+    portfolio_key?: string;
+    saved_portfolio_id?: string;
+    portfolio_name?: string;
+    portfolio_holdings?: Record<string, number>;
+  },
+  options?: { signal?: AbortSignal }
+): Promise<EventsReplay> {
   return streamJsonPost<EventsReplay>("/api/portfolios/events-replay-stream", payload, {
     idleTimeoutMs: LONG_REQUEST_TIMEOUT_MS,
-    reconnectDelaysMs: STREAM_RECONNECT_DELAYS_MS
+    reconnectDelaysMs: STREAM_RECONNECT_DELAYS_MS,
+    signal: options?.signal
   });
 }
 
-export function runStressPack(payload: {
-  portfolio_key?: string;
-  portfolio_name?: string;
-  portfolio_holdings?: Record<string, number>;
-  benchmark?: string | null;
-}): Promise<StressPackResponse> {
+export function runStressPack(
+  payload: {
+    portfolio_key?: string;
+    saved_portfolio_id?: string;
+    portfolio_name?: string;
+    portfolio_holdings?: Record<string, number>;
+    benchmark?: string | null;
+  },
+  options?: { signal?: AbortSignal }
+): Promise<StressPackResponse> {
   return streamJsonPost<StressPackResponse>("/api/portfolios/stress-pack-stream", payload, {
     idleTimeoutMs: LONG_REQUEST_TIMEOUT_MS,
-    reconnectDelaysMs: STREAM_RECONNECT_DELAYS_MS
+    reconnectDelaysMs: STREAM_RECONNECT_DELAYS_MS,
+    signal: options?.signal
   });
 }
 
 export function completeShocks(payload: {
   anchors: Record<string, number>;
   horizon_weeks?: number;
+  as_of_date?: string | null;
   exposures?: Record<string, number>;
   portfolio_key?: string;
+  saved_portfolio_id?: string;
   portfolio_name?: string;
   portfolio_holdings?: Record<string, number>;
 }): Promise<ShockCompletionResponse> {
@@ -418,6 +439,7 @@ export interface RunScenarioPayload {
   sample_scenario_key?: string;
   scenario_text?: string;
   portfolio_key?: string;
+  saved_portfolio_id?: string;
   portfolio_name?: string;
   portfolio_holdings?: Record<string, number>;
   // Backdated runs (admin-only): YYYY-MM-DD. Server resolves to the last NYSE
@@ -442,10 +464,11 @@ export function runScenario(payload: RunScenarioPayload): Promise<ScenarioRunRes
   });
 }
 
-// Abort the stream if no progress event arrives for this long. The run pipeline
-// is ~10-20s and the slowest single stage (grounded narrative) is well under
-// this, so an idle gap this large means the server stopped responding.
+// Abort the stream if no progress event arrives for this long.
 const RUN_SSE_IDLE_TIMEOUT_MS = 60_000;
+// Multi-horizon trajectories run grounded thinking across 2–5 horizons and can
+// take 90–140s on cold cache; give mobile clients a generous idle window.
+const HORIZON_SSE_IDLE_TIMEOUT_MS = 180_000;
 // Decomposition gaps between subset events are much longer (each subset is a
 // full pipeline rerun), so its idle window is wider.
 const DECOMPOSE_SSE_IDLE_TIMEOUT_MS = 120_000;
@@ -501,8 +524,8 @@ async function streamSse(url: string, body: unknown, opts: StreamSseOptions): Pr
     new ApiError({
       status: null,
       detail:
-        `Stream timed out after ${Math.round(opts.idleTimeoutMs / 1000)}s — no progress arrived. ` +
-        "The server may still finish and warm the cache, so retrying can be instant.",
+        `Taking longer than expected (timed out after ${Math.round(opts.idleTimeoutMs / 1000)}s) — ` +
+        "tap Retry to fetch the result once ready.",
       kind: "timeout"
     });
   const cleanup = () => {
@@ -666,27 +689,35 @@ async function streamJsonPost<T>(
   }
 }
 
-export async function runScenarioStream(
-  payload: RunScenarioPayload,
+async function streamReconnectingResult<T>(
+  path: string,
+  payload: unknown,
   onProgress: (event: SseProgressEvent) => void,
   options?: {
     signal?: AbortSignal;
     onReconnecting?: (attempt: number) => void;
     reconnectDelaysMs?: readonly number[];
+    idleTimeoutMs?: number;
+    retryOnTimeout?: boolean;
   }
-): Promise<ScenarioRunResponse> {
+): Promise<T> {
   const delays = options?.reconnectDelaysMs ?? STREAM_RECONNECT_DELAYS_MS;
+  const idleTimeoutMs = options?.idleTimeoutMs ?? RUN_SSE_IDLE_TIMEOUT_MS;
   for (let attempt = 0; ; attempt += 1) {
-    let finalResult: ScenarioRunResponse | null = null;
+    let finalResult: T | null = null;
     try {
-      await streamSse("/api/scenarios/run-stream", payload, {
-        idleTimeoutMs: RUN_SSE_IDLE_TIMEOUT_MS,
+      await streamSse(path, payload, {
+        idleTimeoutMs,
         signal: options?.signal,
         onEvent: (event) => {
           onProgress(event);
-          if (event.stage === "done" && event.result) {
-            finalResult = event.result;
+          const raw = event as unknown as Record<string, unknown>;
+          if (raw.stage === "done" && raw.result) {
+            finalResult = raw.result as T;
           }
+        },
+        onJsonFallback: (json) => {
+          finalResult = json as T;
         }
       });
       if (!finalResult) {
@@ -699,16 +730,33 @@ export async function runScenarioStream(
       return finalResult;
     } catch (exc) {
       const delayMs = delays[attempt];
-      // Reconnecting is cost-safe: `/api/scenarios/run-stream` single-flights by
-      // cache key and caches results in GCS + hot LRU, so re-attaching joins the
-      // live server worker or picks up the finished result in milliseconds.
-      if (!isTransientGatewayOrNetwork(exc) || delayMs === undefined) {
+      const canRetry =
+        isTransientGatewayOrNetwork(exc) ||
+        (Boolean(options?.retryOnTimeout) && exc instanceof ApiError && exc.kind === "timeout");
+      if (!canRetry || delayMs === undefined) {
         throw exc;
       }
       options?.onReconnecting?.(attempt + 1);
       await sleepAbortable(delayMs, options?.signal);
     }
   }
+}
+
+export function runScenarioStream(
+  payload: RunScenarioPayload,
+  onProgress: (event: SseProgressEvent) => void,
+  options?: {
+    signal?: AbortSignal;
+    onReconnecting?: (attempt: number) => void;
+    reconnectDelaysMs?: readonly number[];
+  }
+): Promise<ScenarioRunResponse> {
+  return streamReconnectingResult<ScenarioRunResponse>(
+    "/api/scenarios/run-stream",
+    payload,
+    onProgress,
+    options
+  );
 }
 
 export function decomposeScenario(result: ScenarioResult): Promise<ScenarioRunResponse> {
@@ -757,6 +805,68 @@ export function adjustScenarioShocks(
   return streamJsonPost<ScenarioRunResponse>("/api/scenarios/adjust-shocks-stream", payload, {
     idleTimeoutMs: LONG_REQUEST_TIMEOUT_MS
   });
+}
+
+// --- Multi-Horizon Macro Stress & Trajectory (Phase 59) ---
+
+export interface CompleteHorizonPathPayload {
+  checkpoints: HorizonCheckpointInput[];
+  weight_mode?: HorizonWeightMode;
+  portfolio_key?: string;
+  saved_portfolio_id?: string;
+  portfolio_name?: string;
+  portfolio_holdings?: Record<string, number>;
+  benchmark?: string;
+  as_of_date?: string;
+  source_mode?: "sandbox" | "merged" | "llm";
+  narrative?: string;
+  macro_assumptions?: string[];
+}
+
+export function completeHorizonPath(
+  payload: CompleteHorizonPathPayload,
+  options?: { signal?: AbortSignal }
+): Promise<HorizonPathResponse> {
+  return requestJson<HorizonPathResponse>(
+    "/api/factors/complete-horizon-path",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal: options?.signal
+    },
+    { timeoutMs: LONG_REQUEST_TIMEOUT_MS }
+  );
+}
+
+export interface RunHorizonScenarioPayload {
+  scenario_text?: string;
+  sample_scenario_key?: string;
+  horizons?: HorizonSlotInput[];
+  weight_mode?: HorizonWeightMode;
+  portfolio_key?: string;
+  saved_portfolio_id?: string;
+  portfolio_name?: string;
+  portfolio_holdings?: Record<string, number>;
+  benchmark?: string;
+  as_of_date?: string;
+  language?: SupportedLanguage;
+}
+
+export function runHorizonPathStream(
+  payload: RunHorizonScenarioPayload,
+  onProgress: (event: SseProgressEvent) => void,
+  options?: { signal?: AbortSignal; onReconnecting?: (attempt: number) => void }
+): Promise<HorizonPathResponse> {
+  return streamReconnectingResult<HorizonPathResponse>(
+    "/api/scenarios/horizon-path-stream",
+    payload,
+    onProgress,
+    {
+      ...options,
+      idleTimeoutMs: HORIZON_SSE_IDLE_TIMEOUT_MS,
+      retryOnTimeout: true
+    }
+  );
 }
 
 // --- Saved analytics (Firestore-backed) ---

@@ -340,4 +340,111 @@ describe("PortfolioPanel holdings context", () => {
     expect(screen.getByLabelText("Weight for holding 1")).toHaveValue("0.3750");
     expect(screen.getByLabelText("Weight for holding 2")).toHaveValue("0.6250");
   });
+
+  it("hides My portfolios from visitors and lets admins select saved portfolios", async () => {
+    const visitorAccess: AccessResponse = {
+      ...adminAccess,
+      access_mode: "visitor",
+      permissions: {
+        custom_portfolio: false,
+        free_text_scenario: false,
+        narrative_decomposition: false
+      }
+    };
+    const { rerender } = render(
+      <PortfolioPanel
+        access={visitorAccess}
+        portfolios={[samplePortfolio]}
+        portfolioKey="sample"
+        setPortfolioKey={() => {}}
+        portfolioMode="saved"
+        setPortfolioMode={() => {}}
+        customName="Custom book"
+        setCustomName={() => {}}
+        customRows={[]}
+        setCustomRows={() => {}}
+        customUnits="weights"
+        setCustomUnits={() => {}}
+        customBenchmark=""
+        setCustomBenchmark={() => {}}
+        savedPortfolios={[
+          {
+            id: "p1",
+            name: "Secret Admin Book",
+            description: "Admin only",
+            created_at: "2026-07-10T00:00:00Z",
+            created_by: "admin",
+            owner_label: null,
+            holdings_mode: "weights",
+            holdings: { AAPL: 0.6, MSFT: 0.4 },
+            is_default: true
+          }
+        ]}
+        savedPortfolioId="p1"
+      />
+    );
+
+    expect(screen.queryByRole("radio", { name: "My portfolios" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Secret Admin Book")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Sample book")).toBeInTheDocument();
+
+    const onSelectSaved = vi.fn();
+    const onEditSaved = vi.fn();
+    rerender(
+      <PortfolioPanel
+        access={adminAccess}
+        portfolios={[samplePortfolio]}
+        portfolioKey="sample"
+        setPortfolioKey={() => {}}
+        portfolioMode="saved"
+        setPortfolioMode={() => {}}
+        customName="Custom book"
+        setCustomName={() => {}}
+        customRows={[]}
+        setCustomRows={() => {}}
+        customUnits="weights"
+        setCustomUnits={() => {}}
+        customBenchmark=""
+        setCustomBenchmark={() => {}}
+        savedPortfolios={[
+          {
+            id: "p1",
+            name: "Core Equity",
+            description: "Admin long book",
+            created_at: "2026-07-10T00:00:00Z",
+            created_by: "admin",
+            owner_label: null,
+            holdings_mode: "weights",
+            holdings: { AAPL: 0.6, MSFT: 0.4 },
+            benchmark: "SPY",
+            is_default: true
+          },
+          {
+            id: "p2",
+            name: "Shares MTM Book",
+            description: "",
+            created_at: "2026-07-10T00:00:00Z",
+            created_by: "admin",
+            owner_label: null,
+            holdings_mode: "shares",
+            position_quantities: { NVDA: 50, MSFT: 20 }
+          }
+        ]}
+        savedPortfolioId="p1"
+        onSelectSavedPortfolio={onSelectSaved}
+        onEditSavedPortfolio={onEditSaved}
+      />
+    );
+
+    expect(screen.getByRole("radio", { name: "My portfolios" })).toHaveAttribute(
+      "aria-checked",
+      "true"
+    );
+    const savedSelect = await screen.findByLabelText("My portfolios", {}, { timeout: 5000 });
+    fireEvent.change(savedSelect, { target: { value: "p2" } });
+    expect(onSelectSaved).toHaveBeenCalledWith("p2");
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit in Custom" }));
+    expect(onEditSaved).toHaveBeenCalledWith(expect.objectContaining({ id: "p1" }));
+  });
 });

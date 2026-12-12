@@ -1,8 +1,10 @@
 pub mod context;
 pub mod errors;
 pub mod logging;
+pub mod mcp;
 pub mod metrics;
 pub mod middleware;
+pub mod oauth;
 pub mod ratelimit;
 pub mod routes;
 pub mod security;
@@ -13,8 +15,11 @@ pub mod state;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::middleware::from_fn;
+use axum::extract::State;
+use axum::middleware::{from_fn, from_fn_with_state, Next};
+use axum::response::IntoResponse;
 use axum::Router;
+use http::Method;
 use nami_core::config::Config;
 use nami_core::errors::{NamiError, Result};
 use nami_core::traits::{
@@ -38,13 +43,40 @@ use crate::state::{default_cloud_logging_fetcher, default_gcs_ping, AppState};
 const REGIME_WARM_LOOKBACK_WEEKS: usize = 52;
 const HTTP_CLIENT_TIMEOUT_SECS: u64 = 30;
 
-/// Mount all 44 `/api/*` routes, the Vite SPA fallback, SSE-aware gzip compression,
-/// structured request-context access logging, and optional CORS.
+/// Defense-in-depth CSRF check on cookie-authenticated state-changing `/api/*` routes.
+async fn api_csrf_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> axum::response::Response {
+    if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        let expected_origin = oauth::public_origin(&state.config, req.headers());
+        if let Err(msg) = security::verify_same_origin_csrf(
+            req.headers(),
+            &expected_origin,
+            &state.config.cors_allow_origins,
+        ) {
+            return crate::errors::ApiError::forbidden(msg).into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Mount all `/api/*` routes, the built-in OAuth 2.1 authorization server,
+/// the embedded Streamable HTTP MCP server (`/mcp`), the Vite SPA fallback,
+/// SSE-aware gzip compression, structured request-context access logging, and optional CORS.
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.config.cors_allow_origins);
     let spa = spa_router(state.spa_config.clone());
 
-    let mut router = routes::api_router()
+    let api = routes::api_router().layer(from_fn_with_state(state.clone(), api_csrf_middleware));
+
+    let mut router = api
+        .merge(oauth::router())
+        .merge(mcp::router())
         .with_state(state)
         .merge(spa)
         .layer(build_sse_aware_compression_layer())
@@ -171,12 +203,13 @@ pub async fn background_warm(deps: Arc<ScenarioEngineDeps>) {
     let market = deps.market.as_ref();
     let warm_cache = deps.warm_cache.as_ref();
 
-    let ((), event_res, regime_opt, fx_res, _fred_opt) = tokio::join!(
+    let ((), event_res, regime_opt, fx_res, _fred_opt, _jgb_opt) = tokio::join!(
         warm_cache.warm(lookback, market),
         warm_cache.get_event_returns_matrix(market),
         warm_cache.get_regime_indicators(REGIME_WARM_LOOKBACK_WEEKS, market),
         warm_cache.get_display_fx_rates(None, market),
         warm_cache.get_fred_macro_curves(),
+        warm_cache.get_jgb_macro_curves(),
     );
 
     if let Err(err) = event_res {

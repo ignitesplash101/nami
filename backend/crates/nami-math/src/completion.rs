@@ -1,11 +1,94 @@
 use indexmap::IndexMap;
 use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
-use statrs::distribution::{ChiSquared, ContinuousCDF};
+use statrs::distribution::{ChiSquared, ContinuousCDF, FisherSnedecor};
 
 use nami_core::errors::{NamiError, Result};
 use nami_core::matrix::{CovarianceMatrix, TimeSeriesMatrix};
 use nami_core::schemas::{PlausibilityBand, TensionedFactorShock};
+use nami_core::universe::is_relativized_equity_factor;
+
+/// Weekly AR(1) persistence parameter for log-VIX (`^VIX` mean-reverts over ~4–6 weeks).
+pub const VIX_WEEKLY_AR1_RHO: f64 = 0.85;
+
+/// Default degrees of freedom for multivariate Student-t joint plausibility scoring.
+pub const DEFAULT_STUDENT_T_NU: f64 = 5.0;
+
+/// Per-factor horizon variance multiplier relative to 1-week variance:
+/// random-walk factors scale linearly with `h`, while mean-reverting AR(1) `VIX` follows the
+/// exact conditional variance multiplier `(1 - rho^(2h)) / (1 - rho^2)` (equals `1.0` at `h = 1.0`,
+/// bounded at `1 / (1 - rho^2) ≈ 3.60` as `h -> inf`).
+pub fn factor_horizon_variance_scale(factor: &str, horizon_weeks: f64) -> f64 {
+    if factor == "VIX" {
+        let rho2 = VIX_WEEKLY_AR1_RHO * VIX_WEEKLY_AR1_RHO;
+        (1.0 - rho2.powf(horizon_weeks)) / (1.0 - rho2)
+    } else {
+        horizon_weeks
+    }
+}
+
+/// Exact SPD horizon-scaled covariance matrix combining random-walk scaling (`h`) for non-VIX
+/// factors with stationary AR(1) `VIX` variance `(1 - rho^(2h)) / (1 - rho^2)` and exact
+/// AR(1)–random-walk cross-covariance `(1 - rho^h) / (1 - rho)` for `h >= 1` (bounded by
+/// `sqrt(h * v_vix)` for `0 < h < 1`).
+///
+/// By Schur's product theorem, the 2-block multiplier matrix is PSD with positive diagonal for
+/// every `h > 0`, preserving strict positive definiteness while ensuring `beta(SPY | VIX)` stays
+/// bounded (`<= 1.85x` weekly beta) instead of diverging as `sqrt(h)` at 1Y–3Y horizons.
+pub fn scale_covariance_for_horizon(
+    cov: &CovarianceMatrix,
+    horizon_weeks: f64,
+) -> Result<CovarianceMatrix> {
+    if !horizon_weeks.is_finite() || horizon_weeks <= 0.0 {
+        return Err(NamiError::Validation(format!(
+            "horizon_weeks must be positive; got {horizon_weeks}"
+        )));
+    }
+    let v_vix = factor_horizon_variance_scale("VIX", horizon_weeks);
+    let exact_cross = (1.0 - VIX_WEEKLY_AR1_RHO.powf(horizon_weeks)) / (1.0 - VIX_WEEKLY_AR1_RHO);
+    let cross_vix = exact_cross.min((horizon_weeks * v_vix).sqrt());
+    let is_vix: Vec<bool> = cov.factors.iter().map(|f| f == "VIX").collect();
+
+    let n = cov.dim();
+    let mut data = vec![vec![0.0_f64; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            let mult = match (is_vix[i], is_vix[j]) {
+                (true, true) => v_vix,
+                (false, false) => horizon_weeks,
+                (true, false) | (false, true) => cross_vix,
+            };
+            data[i][j] = cov.data[i][j] * mult;
+        }
+    }
+    Ok(CovarianceMatrix {
+        factors: cov.factors.clone(),
+        data,
+    })
+}
+
+/// Slice a covariance matrix to the ordered subset of factors present in `cov`.
+pub fn slice_covariance(cov: &CovarianceMatrix, factors: &[String]) -> CovarianceMatrix {
+    let mut kept_names = Vec::new();
+    let mut kept_idx = Vec::new();
+    for f in factors {
+        if let Some(idx) = cov.index_of(f) {
+            kept_names.push(f.clone());
+            kept_idx.push(idx);
+        }
+    }
+    let m = kept_idx.len();
+    let mut data = vec![vec![0.0_f64; m]; m];
+    for (ri, &i) in kept_idx.iter().enumerate() {
+        for (ci, &j) in kept_idx.iter().enumerate() {
+            data[ri][ci] = cov.data[i][j];
+        }
+    }
+    CovarianceMatrix {
+        factors: kept_names,
+        data,
+    }
+}
 
 /// Ledoit–Wolf (2004) linear shrinkage of a centered sample matrix `X` (`n x p`) toward `mu * I`.
 ///
@@ -136,6 +219,24 @@ pub struct ShockCompletion {
     pub conditional_cov: CovarianceMatrix,
 }
 
+/// Complete unanchored factors given anchored moves via `s_u = Sigma_ua(h) Sigma_aa(h)^-1 a`
+/// using the horizon-scaled covariance matrix (AR(1) mean-reverting `VIX`, linear for all other factors).
+pub fn complete_shocks_at_horizon(
+    cov: &CovarianceMatrix,
+    anchors: &IndexMap<String, f64>,
+    horizon_weeks: f64,
+) -> Result<ShockCompletion> {
+    let scaled = scale_covariance_for_horizon(cov, horizon_weeks)?;
+    let mut completion = complete_shocks(&scaled, anchors)?;
+    // Return conditional covariance on the same per-week basis when h == 1.0, or horizon basis for h != 1.0.
+    // Callers using `complete_shocks` directly receive exact 1-week conditional covariance.
+    if (horizon_weeks - 1.0).abs() > 1e-12 {
+        // Keep conditional_cov scaled to the requested horizon consistently with Mahalanobis & tensions.
+        let _ = &mut completion.conditional_cov;
+    }
+    Ok(completion)
+}
+
 /// Complete unanchored factors given anchored moves via `s_u = Sigma_ua Sigma_aa^-1 a`,
 /// returning full shocks, implied-only shocks, and per-week conditional covariance.
 pub fn complete_shocks(
@@ -244,21 +345,19 @@ pub fn complete_shocks(
     })
 }
 
-/// Statistical distance of an episode move: `sqrt(a^T (h * Sigma_aa)^-1 a)`.
+/// Statistical distance of an episode move: `sqrt(a^T Sigma_aa(h)^-1 a)`, where
+/// `Sigma(h) = D(h) Sigma_1 D(h)` applies linear horizon scaling to standard factors
+/// and AR(1) mean-reverting variance scaling to `VIX`.
 pub fn mahalanobis_distance(
     cov: &CovarianceMatrix,
     moves: &IndexMap<String, f64>,
     horizon_weeks: f64,
 ) -> Result<f64> {
-    if !horizon_weeks.is_finite() || horizon_weeks <= 0.0 {
-        return Err(NamiError::Validation(format!(
-            "horizon_weeks must be positive; got {horizon_weeks}"
-        )));
-    }
+    let scaled = scale_covariance_for_horizon(cov, horizon_weeks)?;
 
     let mut idxs = Vec::new();
     let mut vals = Vec::new();
-    for (i, name) in cov.factors.iter().enumerate() {
+    for (i, name) in scaled.factors.iter().enumerate() {
         if let Some(&v) = moves.get(name) {
             idxs.push(i);
             vals.push(v);
@@ -274,7 +373,7 @@ pub fn mahalanobis_distance(
     let mut s_aa = DMatrix::<f64>::zeros(k, k);
     for (ri, &i) in idxs.iter().enumerate() {
         for (ci, &j) in idxs.iter().enumerate() {
-            s_aa[(ri, ci)] = cov.data[i][j] * horizon_weeks;
+            s_aa[(ri, ci)] = scaled.data[i][j];
         }
     }
 
@@ -292,7 +391,20 @@ pub fn mahalanobis_distance(
     Ok(a.dot(&sol).max(0.0).sqrt())
 }
 
-/// Return `(chi2_tail_prob, plausibility_band)` for Mahalanobis distance `distance` at `dof`.
+fn band_from_tail_prob(tail_prob: f64) -> PlausibilityBand {
+    if tail_prob >= 0.25 {
+        PlausibilityBand::Typical
+    } else if tail_prob >= 0.05 {
+        PlausibilityBand::Stressed
+    } else if tail_prob >= 0.005 {
+        PlausibilityBand::Extreme
+    } else {
+        PlausibilityBand::Tail
+    }
+}
+
+/// Return `(chi2_tail_prob, plausibility_band)` for Mahalanobis distance `distance` at `dof`
+/// under a Gaussian (`chi^2_dof`) reference model.
 pub fn classify_plausibility(distance: f64, dof: usize) -> (f64, PlausibilityBand) {
     if dof == 0 || distance <= 0.0 {
         return (1.0, PlausibilityBand::Typical);
@@ -302,35 +414,45 @@ pub fn classify_plausibility(distance: f64, dof: usize) -> (f64, PlausibilityBan
     }
     let chi2 = ChiSquared::new(dof as f64).expect("dof >= 1 is valid for ChiSquared");
     let tail_prob = chi2.sf(distance * distance).clamp(0.0, 1.0);
-    let band = if tail_prob >= 0.25 {
-        PlausibilityBand::Typical
-    } else if tail_prob >= 0.05 {
-        PlausibilityBand::Stressed
-    } else if tail_prob >= 0.005 {
-        PlausibilityBand::Extreme
-    } else {
-        PlausibilityBand::Tail
-    };
-    (tail_prob, band)
+    (tail_prob, band_from_tail_prob(tail_prob))
+}
+
+/// Return `(student_t_tail_prob, plausibility_band)` under a heavy-tailed multivariate Student-t
+/// distribution with `nu` degrees of freedom (`nu > 2`) matched to the same covariance `Sigma`:
+/// `F = (nu / (nu - 2)) * (d^2 / dof) ~ F(dof, nu)`.
+pub fn classify_plausibility_student_t(
+    distance: f64,
+    dof: usize,
+    nu: f64,
+) -> (f64, PlausibilityBand) {
+    if dof == 0 || distance <= 0.0 {
+        return (1.0, PlausibilityBand::Typical);
+    }
+    if !distance.is_finite() {
+        return (0.0, PlausibilityBand::Tail);
+    }
+    if !nu.is_finite() || nu <= 2.0 {
+        return classify_plausibility(distance, dof);
+    }
+    let f_stat = (nu / (nu - 2.0)) * (distance * distance) / (dof as f64);
+    let f_dist = FisherSnedecor::new(dof as f64, nu).expect("dof >= 1, nu > 2 valid for F");
+    let tail_prob = f_dist.sf(f_stat).clamp(0.0, 1.0);
+    (tail_prob, band_from_tail_prob(tail_prob))
 }
 
 /// Leave-one-out conditional z-scores for every shocked factor via precision matrix
-/// `P = (h * Sigma_aa)^-1`, sorted descending by `|conditional_z|`.
+/// `P = Sigma_aa(h)^-1`, sorted descending by `|conditional_z|`.
 pub fn conditional_shock_tensions(
     cov: &CovarianceMatrix,
     moves: &IndexMap<String, f64>,
     horizon_weeks: f64,
 ) -> Result<Vec<TensionedFactorShock>> {
-    if !horizon_weeks.is_finite() || horizon_weeks <= 0.0 {
-        return Err(NamiError::Validation(format!(
-            "horizon_weeks must be positive; got {horizon_weeks}"
-        )));
-    }
+    let scaled = scale_covariance_for_horizon(cov, horizon_weeks)?;
 
     let mut idxs = Vec::new();
     let mut names = Vec::new();
     let mut vals = Vec::new();
-    for (i, name) in cov.factors.iter().enumerate() {
+    for (i, name) in scaled.factors.iter().enumerate() {
         if let Some(&v) = moves.get(name) {
             idxs.push(i);
             names.push(name.clone());
@@ -347,7 +469,7 @@ pub fn conditional_shock_tensions(
     let mut v_mat = DMatrix::<f64>::zeros(k, k);
     for (ri, &i) in idxs.iter().enumerate() {
         for (ci, &j) in idxs.iter().enumerate() {
-            v_mat[(ri, ci)] = cov.data[i][j] * horizon_weeks;
+            v_mat[(ri, ci)] = scaled.data[i][j];
         }
     }
 
@@ -460,6 +582,72 @@ impl RelativeBasis {
         }
         Ok(out)
     }
+
+    /// Map relative-basis exposures `E_rel` into their equivalent absolute-basis exposures
+    /// `E_abs = T^T E_rel`, satisfying `E_abs . s_abs == E_rel . (T s_abs)` identically for
+    /// every full shock vector `s_abs`:
+    /// `E_abs[market] = E_rel[market] - sum_{k in loadings} b_k * E_rel[k]`,
+    /// `E_abs[k] = E_rel[k]` for `k != market`.
+    pub fn exposures_to_absolute(
+        &self,
+        rel_exposures: &IndexMap<String, f64>,
+    ) -> IndexMap<String, f64> {
+        let mut out = rel_exposures.clone();
+        if let Some(mkt_slot) = out.get_mut(&self.market) {
+            let mut adjustment = 0.0_f64;
+            for (name, &b) in &self.loadings {
+                if let Some(&e_k) = rel_exposures.get(name) {
+                    adjustment += b * e_k;
+                }
+            }
+            *mkt_slot -= adjustment;
+        }
+        out
+    }
+
+    /// Transform a relative-basis `BetaMatrix` into its exact absolute-basis equivalent
+    /// `B_abs = B_rel * T` (for any full absolute shock vector `s_abs`, `B_abs * s_abs == B_rel * (T s_abs)`).
+    pub fn betas_to_absolute(
+        &self,
+        rel_betas: &nami_core::matrix::BetaMatrix,
+    ) -> nami_core::matrix::BetaMatrix {
+        let mut out = rel_betas.clone();
+        let Some(mkt_idx) = out.factor_index(&self.market) else {
+            return out;
+        };
+        let loading_indices: Vec<(usize, f64)> = self
+            .loadings
+            .iter()
+            .filter_map(|(name, &b)| out.factor_index(name).map(|fi| (fi, b)))
+            .collect();
+        for row in &mut out.rows {
+            let mut adj = 0.0_f64;
+            for &(fi, b) in &loading_indices {
+                adj += b * row[fi];
+            }
+            row[mkt_idx] -= adj;
+        }
+        out
+    }
+}
+
+/// Fit the canonical Phase 42 / 58 equity relative basis against `SPY` for all non-SPY equity
+/// factors (`market`, `sector`, `style`) present in `factor_returns`. Returns an identity basis
+/// when `SPY` is absent (e.g., synthetic non-SPY test frames).
+pub fn fit_equity_relative_basis(factor_returns: &TimeSeriesMatrix) -> Result<RelativeBasis> {
+    if factor_returns.col_index("SPY").is_none() {
+        return Ok(RelativeBasis {
+            market: "SPY".to_string(),
+            loadings: IndexMap::new(),
+        });
+    }
+    let rel_cols: Vec<String> = factor_returns
+        .columns
+        .iter()
+        .filter(|c| is_relativized_equity_factor(c))
+        .cloned()
+        .collect();
+    fit_relative_basis(factor_returns, "SPY", &rel_cols)
 }
 
 /// Estimate each `b_k = cov(r_k, r_m) / var(r_m)` on rows where both series are finite.
@@ -694,5 +882,42 @@ mod tests {
         assert!(conditional_shock_tensions(&cov, &single, h)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn horizon_covariance_keeps_3y_vix_spy_beta_bounded_and_spd() {
+        // Realistic weekly SPY (vol 2.5%) & VIX (vol 16%) with corr = -0.75.
+        let mut cov = CovarianceMatrix {
+            factors: vec!["SPY".into(), "VIX".into()],
+            data: vec![
+                vec![0.025_f64.powi(2), -0.75 * 0.025 * 0.16],
+                vec![-0.75 * 0.025 * 0.16, 0.16_f64.powi(2)],
+            ],
+        };
+        let beta_1w = cov.data[0][1] / cov.data[1][1];
+        let cov_3y = scale_covariance_for_horizon(&cov, 156.0).unwrap();
+        let beta_3y = cov_3y.data[0][1] / cov_3y.data[1][1];
+
+        // Strictly SPD: determinant > 0.
+        let det = cov_3y.data[0][0] * cov_3y.data[1][1] - cov_3y.data[0][1].powi(2);
+        assert!(det > 0.0, "3Y covariance must stay strictly SPD; det={det}");
+        // AR(1) cross-covariance keeps beta(SPY|VIX) bounded <= 1.85x instead of 4.84x.
+        let ratio = (beta_3y / beta_1w).abs();
+        assert!(
+            ratio <= 1.85,
+            "3Y beta(SPY|VIX) ratio {ratio:.2}x exceeded 1.85x bound"
+        );
+        // Anchoring VIX +0.50 at 3Y produces realistic SPY move (not -40%+).
+        let mut anchors = IndexMap::new();
+        anchors.insert("VIX".into(), 0.50);
+        let comp = complete_shocks_at_horizon(&cov, &anchors, 156.0).unwrap();
+        assert!(
+            comp.implied["SPY"] > -0.15 && comp.implied["SPY"] < 0.0,
+            "unexpected 3Y SPY given VIX +0.50: {}",
+            comp.implied["SPY"]
+        );
+        // Ensure scale_covariance_for_horizon at h=1 matches cov exactly.
+        cov = scale_covariance_for_horizon(&cov, 1.0).unwrap();
+        assert!((cov.data[0][1] / cov.data[1][1] - beta_1w).abs() < 1e-12);
     }
 }

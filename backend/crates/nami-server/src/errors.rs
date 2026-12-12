@@ -150,16 +150,22 @@ where
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(req, state).await {
             Ok(Json(value)) => Ok(AppJson(value)),
-            Err(rejection) => {
-                let message = match rejection {
-                    JsonRejection::JsonDataError(err) => err.body_text(),
-                    JsonRejection::JsonSyntaxError(err) => err.body_text(),
-                    JsonRejection::MissingJsonContentType(err) => err.body_text(),
-                    JsonRejection::BytesRejection(err) => err.body_text(),
-                    other => other.body_text(),
-                };
-                Err(ApiError::unprocessable(message))
-            }
+            Err(rejection) => match rejection {
+                JsonRejection::BytesRejection(err)
+                    if err.status() == StatusCode::PAYLOAD_TOO_LARGE =>
+                {
+                    Err(ApiError::too_large(err.body_text()))
+                }
+                JsonRejection::JsonDataError(err) => Err(ApiError::unprocessable(err.body_text())),
+                JsonRejection::JsonSyntaxError(err) => {
+                    Err(ApiError::unprocessable(err.body_text()))
+                }
+                JsonRejection::MissingJsonContentType(err) => {
+                    Err(ApiError::unprocessable(err.body_text()))
+                }
+                JsonRejection::BytesRejection(err) => Err(ApiError::unprocessable(err.body_text())),
+                other => Err(ApiError::unprocessable(other.body_text())),
+            },
         }
     }
 }

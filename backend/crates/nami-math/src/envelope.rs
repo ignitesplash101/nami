@@ -19,7 +19,7 @@ pub fn linear_quantile(sorted: &[f64], q: f64) -> Option<f64> {
 }
 
 /// Aggregate an `events x factors` return matrix into a per-factor empirical envelope
-/// (`mean`, `p10`, `p90`, `count`) using NaN-skipping mean and Hyndman-Fan Type-7 quantiles.
+/// (`mean`, `p10`, `p90`, `min`, `max`, `count`) using NaN-skipping mean and Hyndman-Fan Type-7 quantiles.
 pub fn compute_envelope_from_matrix(matrix: &EventReturnsMatrix) -> FactorEnvelope {
     let mut envelope = FactorEnvelope::with_capacity(matrix.factors.len());
 
@@ -38,6 +38,8 @@ pub fn compute_envelope_from_matrix(matrix: &EventReturnsMatrix) -> FactorEnvelo
                     mean: None,
                     p10: None,
                     p90: None,
+                    min: None,
+                    max: None,
                     count: 0,
                 },
             );
@@ -46,12 +48,16 @@ pub fn compute_envelope_from_matrix(matrix: &EventReturnsMatrix) -> FactorEnvelo
             vals.sort_by(|a, b| a.total_cmp(b));
             let p10 = linear_quantile(&vals, 0.10);
             let p90 = linear_quantile(&vals, 0.90);
+            let min = vals.first().copied();
+            let max = vals.last().copied();
             envelope.insert(
                 factor.clone(),
                 EnvelopeRow {
                     mean: Some(mean),
                     p10,
                     p90,
+                    min,
+                    max,
                     count,
                 },
             );
@@ -61,12 +67,45 @@ pub fn compute_envelope_from_matrix(matrix: &EventReturnsMatrix) -> FactorEnvelo
     envelope
 }
 
+/// Enforced empirical range `(low, high)` for an envelope row: prefers `[min, max]` so
+/// small-sample (`n = 3..5`) Type-7 interpolation never clips extreme matched analogs,
+/// falling back to `[p10, p90]` for legacy payloads without `min`/`max`.
+pub fn envelope_bounds(row: &EnvelopeRow) -> Option<(f64, f64)> {
+    if let (Some(lo), Some(hi)) = (row.min, row.max) {
+        if lo.is_finite() && hi.is_finite() {
+            return Some((lo.min(hi), lo.max(hi)));
+        }
+    }
+    if let (Some(lo), Some(hi)) = (row.p10, row.p90) {
+        if lo.is_finite() && hi.is_finite() {
+            return Some((lo.min(hi), lo.max(hi)));
+        }
+    }
+    None
+}
+
+/// Enforced empirical range `(low, high)` from a JSON map row in `ScenarioResult.factor_envelope`,
+/// preferring `[min, max]` with `[p10, p90]` fallback for legacy payloads.
+pub fn envelope_map_bounds(inner: &IndexMap<String, f64>) -> Option<(f64, f64, bool)> {
+    if let (Some(&lo), Some(&hi)) = (inner.get("min"), inner.get("max")) {
+        if lo.is_finite() && hi.is_finite() {
+            return Some((lo.min(hi), lo.max(hi), true));
+        }
+    }
+    if let (Some(&lo), Some(&hi)) = (inner.get("p10"), inner.get("p90")) {
+        if lo.is_finite() && hi.is_finite() {
+            return Some((lo.min(hi), lo.max(hi), false));
+        }
+    }
+    None
+}
+
 /// Convert a `FactorEnvelope` into the canonical JSON-safe map stored in `ScenarioResult.factor_envelope`
-/// (`0.0` for `mean`/`p10`/`p90` when `count == 0`, exact keys `mean`, `p10`, `p90`, `count`).
+/// (`0.0` for stats when `count == 0`, keys `mean`, `p10`, `p90`, `min`, `max`, `count`).
 pub fn envelope_to_map(envelope: &FactorEnvelope) -> IndexMap<String, IndexMap<String, f64>> {
     let mut out = IndexMap::with_capacity(envelope.len());
     for (name, row) in envelope {
-        let mut inner = IndexMap::with_capacity(4);
+        let mut inner = IndexMap::with_capacity(6);
         let has_data = row.count > 0;
         inner.insert(
             "mean".to_string(),
@@ -92,6 +131,22 @@ pub fn envelope_to_map(envelope: &FactorEnvelope) -> IndexMap<String, IndexMap<S
                 0.0
             },
         );
+        inner.insert(
+            "min".to_string(),
+            if has_data {
+                row.min.or(row.p10).filter(|v| v.is_finite()).unwrap_or(0.0)
+            } else {
+                0.0
+            },
+        );
+        inner.insert(
+            "max".to_string(),
+            if has_data {
+                row.max.or(row.p90).filter(|v| v.is_finite()).unwrap_or(0.0)
+            } else {
+                0.0
+            },
+        );
         inner.insert("count".to_string(), row.count as f64);
         out.insert(name.clone(), inner);
     }
@@ -108,14 +163,16 @@ pub fn envelope_from_map(map: &IndexMap<String, IndexMap<String, f64>>) -> Facto
             .filter(|v| v.is_finite() && *v >= 0.0)
             .map(|c| c.round() as usize)
             .unwrap_or(0);
-        let (mean, p10, p90) = if count > 0 {
+        let (mean, p10, p90, min, max) = if count > 0 {
             (
                 inner.get("mean").copied().filter(|v| v.is_finite()),
                 inner.get("p10").copied().filter(|v| v.is_finite()),
                 inner.get("p90").copied().filter(|v| v.is_finite()),
+                inner.get("min").copied().filter(|v| v.is_finite()),
+                inner.get("max").copied().filter(|v| v.is_finite()),
             )
         } else {
-            (None, None, None)
+            (None, None, None, None, None)
         };
         out.insert(
             name.clone(),
@@ -123,6 +180,8 @@ pub fn envelope_from_map(map: &IndexMap<String, IndexMap<String, f64>>) -> Facto
                 mean,
                 p10,
                 p90,
+                min,
+                max,
                 count,
             },
         );
@@ -156,25 +215,33 @@ mod tests {
         assert!((env["SPY"].mean.unwrap() - (-0.15)).abs() < 1e-12);
         assert!((env["SPY"].p10.unwrap() - (-0.27)).abs() < 1e-12);
         assert!((env["SPY"].p90.unwrap() - (-0.03)).abs() < 1e-12);
+        assert!((env["SPY"].min.unwrap() - (-0.30)).abs() < 1e-12);
+        assert!((env["SPY"].max.unwrap() - 0.00).abs() < 1e-12);
 
         assert_eq!(env["XLC"].count, 0);
         assert!(env["XLC"].mean.is_none());
         assert!(env["XLC"].p10.is_none());
         assert!(env["XLC"].p90.is_none());
+        assert!(env["XLC"].min.is_none());
+        assert!(env["XLC"].max.is_none());
 
-        // GLD has 2 values: [0.05, 0.15] -> p10 = 0.06, p90 = 0.14
+        // GLD has 2 values: [0.05, 0.15] -> p10 = 0.06, p90 = 0.14, min = 0.05, max = 0.15
         assert_eq!(env["GLD"].count, 2);
         assert!((env["GLD"].p10.unwrap() - 0.06).abs() < 1e-12);
         assert!((env["GLD"].p90.unwrap() - 0.14).abs() < 1e-12);
+        assert!((env["GLD"].min.unwrap() - 0.05).abs() < 1e-12);
+        assert!((env["GLD"].max.unwrap() - 0.15).abs() < 1e-12);
 
         let map = envelope_to_map(&env);
         assert_eq!(map["XLC"]["mean"], 0.0);
         assert_eq!(map["XLC"]["p10"], 0.0);
         assert_eq!(map["XLC"]["p90"], 0.0);
+        assert_eq!(map["XLC"]["min"], 0.0);
+        assert_eq!(map["XLC"]["max"], 0.0);
         assert_eq!(map["XLC"]["count"], 0.0);
         assert_eq!(
             map["SPY"].keys().map(String::as_str).collect::<Vec<_>>(),
-            vec!["mean", "p10", "p90", "count"]
+            vec!["mean", "p10", "p90", "min", "max", "count"]
         );
 
         let round_trip = envelope_from_map(&map);

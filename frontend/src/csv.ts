@@ -7,13 +7,11 @@ export interface CsvBundleFile {
   rows: CsvCell[][];
 }
 
-// Excel formula-injection guard (OWASP): TEXT cells starting with one of these
-// get a leading apostrophe so spreadsheet apps treat them as literals. Exports
-// carry LLM/user-influenced text (factor reasoning, analog rationale), so this
-// is load-bearing, not cosmetic. Number-typed cells stay raw — negative
-// decimals like -0.0612 must remain machine-parseable, which is why the guard
-// keys on the cell's JS type, not its first character alone.
-const FORMULA_PREFIXES = ["=", "+", "-", "@", "\t", "\r"];
+// Excel/Calc formula-injection guard (OWASP): TEXT cells starting with (or whose
+// trimmed start begins with) `=`, `+`, `-`, `@` or control whitespace (`\t`, `\r`, `\n`)
+// get a leading apostrophe so spreadsheet apps treat them as literals. Number-typed
+// cells stay raw — negative decimals like -0.0612 remain machine-parseable.
+const FORMULA_PREFIXES = ["=", "+", "-", "@", "\t", "\r", "\n"];
 
 export function csvEscape(field: string): string {
   if (/[",\r\n]/.test(field)) {
@@ -23,16 +21,20 @@ export function csvEscape(field: string): string {
 }
 
 function guardTextCell(value: string): string {
-  return FORMULA_PREFIXES.some((prefix) => value.startsWith(prefix)) ? `'${value}` : value;
+  const trimmed = value.trimStart();
+  const dangerous =
+    FORMULA_PREFIXES.some((prefix) => value.startsWith(prefix)) ||
+    (trimmed.length > 0 && FORMULA_PREFIXES.some((prefix) => trimmed.startsWith(prefix)));
+  return dangerous ? `'${value}` : value;
 }
 
 export function toCsv(headers: string[], rows: CsvCell[][]): string {
   const renderCell = (cell: CsvCell): string => {
     if (cell == null) return "";
-    if (typeof cell === "number") return String(cell);
+    if (typeof cell === "number") return Number.isFinite(cell) ? String(cell) : "";
     return csvEscape(guardTextCell(cell));
   };
-  const lines = [headers.map((header) => csvEscape(header)).join(",")];
+  const lines = [headers.map((header) => csvEscape(guardTextCell(header))).join(",")];
   for (const row of rows) {
     lines.push(row.map(renderCell).join(","));
   }

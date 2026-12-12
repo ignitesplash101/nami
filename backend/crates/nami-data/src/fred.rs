@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate, Utc};
 use futures_util::future::join_all;
 use tokio::sync::Semaphore;
 
@@ -14,11 +14,18 @@ use crate::percent_encode_component;
 pub const FRED_CSV_BASE_URL: &str = "https://fred.stlouisfed.org/graph/fredgraph.csv";
 /// Official FRED JSON API endpoint used automatically when `FRED_API_KEY` is configured.
 pub const FRED_API_OBSERVATIONS_URL: &str = "https://api.stlouisfed.org/fred/series/observations";
-/// Per-request timeout for FRED downloads (origin responses routinely take 8-12s).
-pub const FRED_REQUEST_TIMEOUT_SECONDS: u64 = 30;
-/// Maximum concurrent FRED series downloads.
-pub const FRED_MAX_CONCURRENCY: usize = 3;
-const FRED_RETRY_DELAYS_MS: &[u64] = &[250, 750];
+/// Official US Treasury daily yield curve CSV base URL (zero-API-key fallback for 2Y/10Y/2s10s/10Y TIPS breakeven).
+pub const TREASURY_CSV_BASE_URL: &str =
+    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv";
+/// Per-request timeout for FRED downloads (fast fail to official US Treasury CSV fallback).
+pub const FRED_REQUEST_TIMEOUT_SECONDS: u64 = 12;
+/// Per-request timeout for US Treasury CSV fallback downloads.
+pub const TREASURY_REQUEST_TIMEOUT_SECONDS: u64 = 15;
+/// Maximum calendar years backfilled by the US Treasury CSV fallback.
+const TREASURY_FALLBACK_MAX_YEARS: i32 = 5;
+/// Maximum concurrent FRED series downloads (all 6 series in a single wave).
+pub const FRED_MAX_CONCURRENCY: usize = 6;
+const FRED_RETRY_DELAYS_MS: &[u64] = &[500];
 
 /// Canonical 6 daily macro curves fetched from FRED `(fred_series_id, column_name)`.
 pub const FRED_MACRO_SERIES: &[(&str, &str)] = &[
@@ -165,7 +172,16 @@ async fn fetch_single_series(
             }
             u
         }
-        None => format!("{base_url}?id={}", percent_encode_component(series_id)),
+        None => {
+            let mut u = format!("{base_url}?id={}", percent_encode_component(series_id));
+            if let Some(s) = start {
+                u.push_str(&format!("&cosd={}", s.format("%Y-%m-%d")));
+            }
+            if let Some(e) = end {
+                u.push_str(&format!("&coed={}", e.format("%Y-%m-%d")));
+            }
+            u
+        }
     };
     let total_attempts = 1 + retry_delays_ms.len();
     let mut last_err: Option<String> = None;
@@ -186,7 +202,7 @@ async fn fetch_single_series(
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    match resp.text().await {
+                    match crate::read_text_limited(resp, crate::MAX_HTTP_BODY_BYTES).await {
                         Ok(body) => {
                             let parsed = if use_json_api {
                                 parse_fred_api_json(&body, start, end)
@@ -202,17 +218,15 @@ async fn fetch_single_series(
                             }
                             return Some(parsed);
                         }
-                        Err(err) => {
-                            if is_retryable_reqwest_err(&err) {
-                                if let Some(&delay_ms) = retry_delays_ms.get(attempt) {
-                                    last_err = Some(err.to_string());
-                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                    continue;
-                                }
+                        Err(err_msg) => {
+                            if let Some(&delay_ms) = retry_delays_ms.get(attempt) {
+                                last_err = Some(err_msg);
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                continue;
                             }
                             tracing::warn!(
                                 series_id,
-                                error = %err,
+                                error = %err_msg,
                                 "FRED series response body read failed — degrading without column"
                             );
                             return None;
@@ -236,16 +250,18 @@ async fn fetch_single_series(
                 return None;
             }
             Err(err) => {
-                if is_retryable_reqwest_err(&err) {
+                // Always strip query string (which may contain FRED_API_KEY) before logging.
+                let safe_err = err.without_url();
+                if is_retryable_reqwest_err(&safe_err) {
                     if let Some(&delay_ms) = retry_delays_ms.get(attempt) {
-                        last_err = Some(err.to_string());
+                        last_err = Some(safe_err.to_string());
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         continue;
                     }
                 }
                 tracing::warn!(
                     series_id,
-                    error = %err,
+                    error = %safe_err,
                     "FRED series request failed — degrading without column"
                 );
                 return None;
@@ -261,9 +277,278 @@ async fn fetch_single_series(
     None
 }
 
-async fn fetch_fred_macro_curves_with_retries(
+fn parse_treasury_date(raw: &str) -> Option<NaiveDate> {
+    let trimmed = raw.trim().trim_matches('"');
+    NaiveDate::parse_from_str(trimmed, "%m/%d/%Y")
+        .or_else(|_| NaiveDate::parse_from_str(trimmed, "%Y-%m-%d"))
+        .ok()
+}
+
+fn split_simple_csv_line(line: &str) -> Vec<&str> {
+    line.split(',')
+        .map(|cell| cell.trim().trim_matches('"').trim())
+        .collect()
+}
+
+/// Parse an official US Treasury daily par yield curve CSV (`Date,"1 Mo",...,"2 Yr",...,"10 Yr",...`)
+/// into `(us2y_yield_pct, us10y_yield_pct)` sorted maps filtered to inclusive `[start, end]`.
+pub fn parse_treasury_nominal_csv(
+    csv_text: &str,
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+) -> (BTreeMap<NaiveDate, f64>, BTreeMap<NaiveDate, f64>) {
+    let mut dgs2 = BTreeMap::new();
+    let mut dgs10 = BTreeMap::new();
+    let trimmed = csv_text.strip_prefix('\u{feff}').unwrap_or(csv_text);
+    let mut lines = trimmed.lines().filter(|l| !l.trim().is_empty());
+    let Some(header_line) = lines.next() else {
+        return (dgs2, dgs10);
+    };
+    let headers: Vec<String> = split_simple_csv_line(header_line)
+        .into_iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    let date_idx = headers.iter().position(|h| h == "date").unwrap_or(0);
+    let y2_idx = headers.iter().position(|h| h == "2 yr");
+    let y10_idx = headers.iter().position(|h| h == "10 yr");
+    if y2_idx.is_none() && y10_idx.is_none() {
+        return (dgs2, dgs10);
+    }
+
+    for line in lines {
+        let cells = split_simple_csv_line(line);
+        let Some(date) = cells.get(date_idx).and_then(|c| parse_treasury_date(c)) else {
+            continue;
+        };
+        if start.is_some_and(|s| date < s) || end.is_some_and(|e| date > e) {
+            continue;
+        }
+        if let Some(i) = y2_idx {
+            if let Some(v) = cells
+                .get(i)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+            {
+                dgs2.insert(date, v);
+            }
+        }
+        if let Some(i) = y10_idx {
+            if let Some(v) = cells
+                .get(i)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+            {
+                dgs10.insert(date, v);
+            }
+        }
+    }
+    (dgs2, dgs10)
+}
+
+/// Parse an official US Treasury daily real yield curve CSV (`Date,"5 YR","7 YR","10 YR",...`)
+/// into a sorted `10Y real yield (%)` map filtered to inclusive `[start, end]`.
+pub fn parse_treasury_real_csv(
+    csv_text: &str,
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+) -> BTreeMap<NaiveDate, f64> {
+    let mut real10 = BTreeMap::new();
+    let trimmed = csv_text.strip_prefix('\u{feff}').unwrap_or(csv_text);
+    let mut lines = trimmed.lines().filter(|l| !l.trim().is_empty());
+    let Some(header_line) = lines.next() else {
+        return real10;
+    };
+    let headers: Vec<String> = split_simple_csv_line(header_line)
+        .into_iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    let date_idx = headers.iter().position(|h| h == "date").unwrap_or(0);
+    let Some(y10_idx) = headers.iter().position(|h| h == "10 yr") else {
+        return real10;
+    };
+
+    for line in lines {
+        let cells = split_simple_csv_line(line);
+        let Some(date) = cells.get(date_idx).and_then(|c| parse_treasury_date(c)) else {
+            continue;
+        };
+        if start.is_some_and(|s| date < s) || end.is_some_and(|e| date > e) {
+            continue;
+        }
+        if let Some(v) = cells
+            .get(y10_idx)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+        {
+            real10.insert(date, v);
+        }
+    }
+    real10
+}
+
+async fn fetch_treasury_year_csv(
+    client: &reqwest::Client,
+    base_url: &str,
+    curve_type: &str,
+    year: i32,
+) -> Option<String> {
+    let url = format!(
+        "{}/{year}/all?type={curve_type}&field_tdr_date_value={year}&page&_format=csv",
+        base_url.trim_end_matches('/'),
+    );
+    match client
+        .get(&url)
+        .timeout(Duration::from_secs(TREASURY_REQUEST_TIMEOUT_SECONDS))
+        .header("User-Agent", "nami/0.2")
+        .header("Accept", "text/csv,text/plain,*/*")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            crate::read_text_limited(resp, crate::MAX_HTTP_BODY_BYTES)
+                .await
+                .ok()
+        }
+        Ok(resp) => {
+            tracing::warn!(
+                curve_type,
+                year,
+                status = %resp.status(),
+                "US Treasury CSV fallback returned non-success status"
+            );
+            None
+        }
+        Err(err) => {
+            let safe_err = err.without_url();
+            tracing::warn!(
+                curve_type,
+                year,
+                error = %safe_err,
+                "US Treasury CSV fallback request failed"
+            );
+            None
+        }
+    }
+}
+
+async fn fetch_treasury_fallback_curves(
+    client: &reqwest::Client,
+    treasury_base_url: &str,
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+    missing_cols: &[&str],
+) -> HashMap<&'static str, BTreeMap<NaiveDate, f64>> {
+    let need_dgs2 = missing_cols.contains(&"us2y_yield_pct");
+    let need_dgs10 = missing_cols.contains(&"us10y_yield_pct");
+    let need_slope = missing_cols.contains(&"us2s10s_slope_pct");
+    let need_breakeven = missing_cols.contains(&"us10y_breakeven_pct");
+    let need_nominal = need_dgs2 || need_dgs10 || need_slope || need_breakeven;
+
+    let mut out: HashMap<&'static str, BTreeMap<NaiveDate, f64>> = HashMap::new();
+    if !need_nominal {
+        return out;
+    }
+
+    let end_year = end
+        .map(|d| d.year())
+        .unwrap_or_else(|| Utc::now().date_naive().year());
+    let min_year = end_year - TREASURY_FALLBACK_MAX_YEARS + 1;
+    let start_year = start.map(|d| d.year()).unwrap_or(min_year).max(min_year);
+    if start_year > end_year {
+        return out;
+    }
+
+    let years: Vec<i32> = (start_year..=end_year).collect();
+    let sem = Arc::new(Semaphore::new(4));
+
+    let nom_futs = years.iter().map(|&yr| {
+        let sem = Arc::clone(&sem);
+        async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            fetch_treasury_year_csv(client, treasury_base_url, "daily_treasury_yield_curve", yr)
+                .await
+        }
+    });
+    let real_futs = years.iter().map(|&yr| {
+        let sem = Arc::clone(&sem);
+        async move {
+            if !need_breakeven {
+                return None;
+            }
+            let _permit = sem.acquire_owned().await.ok()?;
+            fetch_treasury_year_csv(
+                client,
+                treasury_base_url,
+                "daily_treasury_real_yield_curve",
+                yr,
+            )
+            .await
+        }
+    });
+
+    let (nom_csvs, real_csvs) = tokio::join!(join_all(nom_futs), join_all(real_futs));
+
+    let mut dgs2 = BTreeMap::new();
+    let mut dgs10 = BTreeMap::new();
+    for csv in nom_csvs.into_iter().flatten() {
+        let (y2, y10) = parse_treasury_nominal_csv(&csv, start, end);
+        dgs2.extend(y2);
+        dgs10.extend(y10);
+    }
+
+    let mut real10 = BTreeMap::new();
+    for csv in real_csvs.into_iter().flatten() {
+        real10.extend(parse_treasury_real_csv(&csv, start, end));
+    }
+
+    if need_dgs2 && !dgs2.is_empty() {
+        out.insert("us2y_yield_pct", dgs2.clone());
+    }
+    if need_dgs10 && !dgs10.is_empty() {
+        out.insert("us10y_yield_pct", dgs10.clone());
+    }
+    if need_slope {
+        let mut slope = BTreeMap::new();
+        for (&dt, &y10) in &dgs10 {
+            if let Some(&y2) = dgs2.get(&dt) {
+                let s = ((y10 - y2) * 10_000.0).round() / 10_000.0;
+                if s.is_finite() {
+                    slope.insert(dt, s);
+                }
+            }
+        }
+        if !slope.is_empty() {
+            out.insert("us2s10s_slope_pct", slope);
+        }
+    }
+    if need_breakeven {
+        let mut breakeven = BTreeMap::new();
+        for (&dt, &y10) in &dgs10 {
+            if let Some(&r10) = real10.get(&dt) {
+                let be = ((y10 - r10) * 10_000.0).round() / 10_000.0;
+                if be.is_finite() {
+                    breakeven.insert(dt, be);
+                }
+            }
+        }
+        if !breakeven.is_empty() {
+            out.insert("us10y_breakeven_pct", breakeven);
+        }
+    }
+
+    if !out.is_empty() {
+        tracing::warn!(
+            recovered_series = out.len(),
+            "Backfilled missing US yield/breakeven macro curves via official US Treasury CSV fallback"
+        );
+    }
+    out
+}
+
+async fn fetch_fred_macro_curves_with_options(
     client: &reqwest::Client,
     base_url: Option<&str>,
+    treasury_fallback_url: Option<&str>,
     start: Option<NaiveDate>,
     end: Option<NaiveDate>,
     retry_delays_ms: &[u64],
@@ -304,7 +589,29 @@ async fn fetch_fred_macro_curves_with_retries(
     });
 
     let results = join_all(futs).await;
-    let surviving: Vec<(&str, BTreeMap<NaiveDate, f64>)> = results.into_iter().flatten().collect();
+    let mut by_col: HashMap<&'static str, BTreeMap<NaiveDate, f64>> =
+        results.into_iter().flatten().collect();
+
+    if let Some(treasury_url) = treasury_fallback_url {
+        let missing_cols: Vec<&str> = FRED_MACRO_SERIES
+            .iter()
+            .map(|&(_, col)| col)
+            .filter(|col| !by_col.contains_key(col))
+            .collect();
+        if !missing_cols.is_empty() {
+            let recovered =
+                fetch_treasury_fallback_curves(client, treasury_url, start, end, &missing_cols)
+                    .await;
+            for (col, map) in recovered {
+                by_col.entry(col).or_insert(map);
+            }
+        }
+    }
+
+    let surviving: Vec<(&str, BTreeMap<NaiveDate, f64>)> = FRED_MACRO_SERIES
+        .iter()
+        .filter_map(|&(_, col)| by_col.remove(col).map(|m| (col, m)))
+        .collect();
 
     if surviving.is_empty() {
         return TimeSeriesMatrix::empty();
@@ -343,9 +650,24 @@ async fn fetch_fred_macro_curves_with_retries(
     }
 }
 
-/// Fetch the 6 canonical daily FRED macro curve CSVs concurrently (up to 6 in flight,
-/// 15s per-request timeout, up to 2 retries on transient errors/5xx/429) and merge them
+#[cfg(test)]
+async fn fetch_fred_macro_curves_with_retries(
+    client: &reqwest::Client,
+    base_url: Option<&str>,
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+    retry_delays_ms: &[u64],
+) -> TimeSeriesMatrix {
+    fetch_fred_macro_curves_with_options(client, base_url, None, start, end, retry_delays_ms).await
+}
+
+/// Fetch the 6 canonical daily FRED macro curve CSVs concurrently (up to 3 in flight,
+/// 30s per-request timeout, up to 2 retries on transient errors/5xx/429) and merge them
 /// into a date-sorted `TimeSeriesMatrix`.
+///
+/// When live (`base_url.is_none()`) and any of the 4 US Treasury curves (`DGS2`, `DGS10`,
+/// `T10Y2Y`, `T10YIE`) are unavailable from FRED, transparently backfills them from official
+/// US Treasury daily par & real yield curve CSVs (`home.treasury.gov`, zero API key required).
 ///
 /// Strictly fail-open per series: a single failing series is logged via `tracing::warn!`
 /// and omitted while surviving columns merge normally (`f64::NAN` on non-overlapping dates).
@@ -356,7 +678,20 @@ pub async fn fetch_fred_macro_curves(
     start: Option<NaiveDate>,
     end: Option<NaiveDate>,
 ) -> TimeSeriesMatrix {
-    fetch_fred_macro_curves_with_retries(client, base_url, start, end, FRED_RETRY_DELAYS_MS).await
+    let treasury_url = if base_url.is_none() {
+        Some(TREASURY_CSV_BASE_URL)
+    } else {
+        None
+    };
+    fetch_fred_macro_curves_with_options(
+        client,
+        base_url,
+        treasury_url,
+        start,
+        end,
+        FRED_RETRY_DELAYS_MS,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -370,7 +705,9 @@ mod tests {
     }
 
     fn extract_series_id(path: &str) -> &str {
-        path.split_once("?id=").map(|(_, id)| id).unwrap_or("")
+        path.split_once("?id=")
+            .map(|(_, rest)| rest.split('&').next().unwrap_or(""))
+            .unwrap_or("")
     }
 
     #[test]
@@ -583,5 +920,57 @@ mod tests {
         let parsed = parse_fred_api_json(payload, Some(d(2026, 5, 4)), Some(d(2026, 5, 6)));
         assert_eq!(parsed.len(), 1);
         assert!((parsed[&d(2026, 5, 5)] - 4.25).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn backfills_four_us_treasury_curves_when_fred_fails() {
+        let fred_down = MockServer::start(|_| MockResponse::text(503, "fred timeout")).await;
+        let treasury = MockServer::start(|req| {
+            if req.path.contains("daily_treasury_yield_curve") {
+                MockResponse::text(
+                    200,
+                    "Date,\"1 Mo\",\"2 Yr\",\"10 Yr\",\"30 Yr\"\n\
+                     12/11/2026,4.29,4.74,4.88,5.26\n\
+                     12/10/2026,4.29,4.78,4.93,5.30\n",
+                )
+            } else if req.path.contains("daily_treasury_real_yield_curve") {
+                MockResponse::text(
+                    200,
+                    "Date,\"5 YR\",\"7 YR\",\"10 YR\",\"20 YR\"\n\
+                     12/11/2026,2.64,2.71,2.79,3.03\n\
+                     12/10/2026,2.64,2.71,2.80,3.04\n",
+                )
+            } else {
+                MockResponse::text(404, "not found")
+            }
+        })
+        .await;
+
+        let client = reqwest::Client::new();
+        let mat = fetch_fred_macro_curves_with_options(
+            &client,
+            Some(&fred_down.base_url()),
+            Some(&treasury.base_url()),
+            Some(d(2026, 12, 10)),
+            Some(d(2026, 12, 11)),
+            &[0],
+        )
+        .await;
+
+        assert_eq!(mat.dates, vec![d(2026, 12, 10), d(2026, 12, 11)]);
+        assert_eq!(
+            mat.columns,
+            vec![
+                "us2y_yield_pct",
+                "us10y_yield_pct",
+                "us2s10s_slope_pct",
+                "us10y_breakeven_pct",
+            ]
+        );
+        // 2026-12-11: 2Y=4.74, 10Y=4.88, 2s10s=+0.14, 10Y breakeven=4.88-2.79=2.09
+        assert!((mat.rows[1][0] - 4.74).abs() < 1e-12);
+        assert!((mat.rows[1][1] - 4.88).abs() < 1e-12);
+        assert!((mat.rows[1][2] - 0.14).abs() < 1e-12);
+        assert!((mat.rows[1][3] - 2.09).abs() < 1e-12);
     }
 }

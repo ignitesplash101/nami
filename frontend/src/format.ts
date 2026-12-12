@@ -37,11 +37,41 @@ export function formatDateTime(iso: string): string {
   });
 }
 
+/** Return the URL only when its protocol is strictly `http:` or `https:`; otherwise `null`.
+ * Prevents stored `javascript:` / `data:` XSS from untrusted imported JSON citations. */
+export function safeHttpUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** Relative age ("just now" / "5m ago" / "3h ago" / "3d ago" / locale date >30d).
- * `now` injectable for deterministic tests. */
-export function relativeTime(iso: string, now: number = Date.now()): string {
+ * Supports EN and JA; `now` injectable for deterministic tests. */
+export function relativeTime(
+  iso: string,
+  now: number = Date.now(),
+  lang: "en" | "ja" = "en"
+): string {
   const ms = now - new Date(iso).getTime();
   const minutes = Math.floor(ms / 60000);
+  if (lang === "ja") {
+    if (minutes < 1) return "たった今";
+    if (minutes < 60) return `${minutes}分前`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}時間前`;
+    const days = Math.floor(hours / 24);
+    if (days < 30) return `${days}日前`;
+    return new Date(iso).toLocaleDateString("ja-JP");
+  }
   if (minutes < 1) return "just now";
   if (minutes < 60) return `${minutes}m ago`;
   const hours = Math.floor(minutes / 60);

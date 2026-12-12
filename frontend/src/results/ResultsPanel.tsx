@@ -1,36 +1,30 @@
 import { Suspense, lazy, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import {
-  BarChart3,
   Check,
   Copy,
   Download,
+  HardDrive,
   ImageDown,
   PencilLine,
   RefreshCw,
   Save,
-  Search,
   Share2,
-  SlidersHorizontal,
-  X
+  SlidersHorizontal
 } from "lucide-react";
 import {
-  buildPositionValuations,
   buildWaterfallData,
   buildWaterfallDataDollars,
   factorReasoningRows,
   formatCurrency,
   formatPercent,
-  formatSignedCurrency,
   parseNav,
   preferredAttributionMethod,
   selectMainAttribution,
-  summarizeFactorTable,
-  summarizeNameTable
+  summarizeFactorTable
 } from "../charts";
-import { buildHoldingImpactModel, buildTransmissionModel } from "../impact";
-import { factorDescription } from "../factors";
-import { formatFxRate, formatMarkPrice, formatShares } from "../format";
+import { buildTransmissionModel } from "../impact";
+import { factorDescription, formatFactorShock } from "../factors";
 import { CollapsibleCard } from "../CollapsibleCard";
 import { ChoiceGroup } from "../ChoiceGroup";
 import { EvidenceBlock } from "../EvidenceBlock";
@@ -51,7 +45,7 @@ import {
   resolveFxRate
 } from "../currency";
 import { RiskDiagnostics } from "./AttributionControl";
-import { SortableTh } from "./primitives";
+import { EmptyResults } from "./EmptyResults";
 import { ScenarioReadout } from "./ScenarioReadout";
 import { TransmissionChart } from "./TransmissionChart";
 import { WaterfallChart } from "./WaterfallChart";
@@ -69,17 +63,17 @@ import type {
 const AdjustmentPanel = lazy(() =>
   import("../AdjustmentPanel").then((m) => ({ default: m.AdjustmentPanel }))
 );
-const MethodologyDiagnostics = lazy(() =>
-  import("./MethodologyDiagnostics").then((m) => ({ default: m.MethodologyDiagnostics }))
+const ResultsPositionsTab = lazy(() =>
+  import("./ResultsPositionsTab").then((m) => ({ default: m.ResultsPositionsTab }))
+);
+const ResultsStoryTab = lazy(() =>
+  import("./ResultsStoryTab").then((m) => ({ default: m.ResultsStoryTab }))
+);
+const ResultsAdvancedTab = lazy(() =>
+  import("./ResultsAdvancedTab").then((m) => ({ default: m.ResultsAdvancedTab }))
 );
 const CoherencePanel = lazy(() =>
   import("./CoherencePanel").then((m) => ({ default: m.CoherencePanel }))
-);
-const ExposureBreakdown = lazy(() =>
-  import("./ExposureBreakdown").then((m) => ({ default: m.ExposureBreakdown }))
-);
-const HoldingImpactChart = lazy(() =>
-  import("./HoldingImpactChart").then((m) => ({ default: m.HoldingImpactChart }))
 );
 const WhatIfStrip = lazy(() =>
   import("./WhatIfStrip").then((m) => ({ default: m.WhatIfStrip }))
@@ -140,6 +134,7 @@ export const ResultsPanel = memo(function ResultsPanel({
   onOpenMethodology,
   canSave,
   onSave,
+  onSaveLocal,
   onShare,
   onEditRerun
 }: {
@@ -182,7 +177,8 @@ export const ResultsPanel = memo(function ResultsPanel({
   onOpenMethodology: (section?: string) => void;
   canSave: boolean;
   onSave: () => void;
-  onShare?: () => Promise<void>;
+  onSaveLocal?: () => Promise<boolean | void> | boolean | void;
+  onShare?: () => Promise<boolean | string | void> | boolean | void;
   // Rebuilds the composer from this result (the saved-scenario iteration path,
   // since saved results carry no cache_key and so have no Adjust tab).
   onEditRerun?: (result: ScenarioResult) => void;
@@ -202,19 +198,25 @@ export const ResultsPanel = memo(function ResultsPanel({
   const [tearsheetBusy, setTearsheetBusy] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
   const [shareCopied, setShareCopied] = useState(false);
+  const [manualLink, setManualLink] = useState<{ run: ScenarioRunResponse; url: string } | null>(null);
+  const [localSaveBusy, setLocalSaveBusy] = useState(false);
+  const [localSaved, setLocalSaved] = useState(false);
   const reproTimerRef = useRef<number | null>(null);
   const briefTimerRef = useRef<number | null>(null);
   const shareTimerRef = useRef<number | null>(null);
+  const localSaveTimerRef = useRef<number | null>(null);
   const [internalTab, setInternalTab] = useState<ResultsTabKey>("drivers");
   const activeTab = resultsTab ?? internalTab;
   const changeTab = onResultsTabChange ?? setInternalTab;
   // Latch-mount secondary sub-tabs on first visit so hidden tabs neither fetch
   // `/api/portfolios/ticker-metadata` nor download lazy chunks on landing.
   const [positionsMounted, setPositionsMounted] = useState(activeTab === "positions");
+  const [storyMounted, setStoryMounted] = useState(activeTab === "story");
   const [adjustMounted, setAdjustMounted] = useState(activeTab === "adjust");
   const [advancedMounted, setAdvancedMounted] = useState(activeTab === "advanced");
   useEffect(() => {
     if (activeTab === "positions") setPositionsMounted(true);
+    else if (activeTab === "story") setStoryMounted(true);
     else if (activeTab === "adjust") setAdjustMounted(true);
     else if (activeTab === "advanced") setAdvancedMounted(true);
   }, [activeTab]);
@@ -223,6 +225,7 @@ export const ResultsPanel = memo(function ResultsPanel({
       if (reproTimerRef.current != null) window.clearTimeout(reproTimerRef.current);
       if (briefTimerRef.current != null) window.clearTimeout(briefTimerRef.current);
       if (shareTimerRef.current != null) window.clearTimeout(shareTimerRef.current);
+      if (localSaveTimerRef.current != null) window.clearTimeout(localSaveTimerRef.current);
     },
     []
   );
@@ -231,8 +234,6 @@ export const ResultsPanel = memo(function ResultsPanel({
   // waterfall's "group" zoom rolls the SAME numbers up, so views reconcile by
   // construction.
   const [driversView, setDriversView] = useState<DriversView>("transmission");
-  const [holdingQuery, setHoldingQuery] = useState("");
-  const [holdingPolarity, setHoldingPolarity] = useState<"all" | "losses" | "gains">("all");
   const zoom = driversView === "group" ? "group" : "factor";
   const waterfallCardRef = useRef<HTMLDivElement>(null);
   const waterfallFullscreen = useFullscreen(waterfallCardRef, {
@@ -351,10 +352,6 @@ export const ResultsPanel = memo(function ResultsPanel({
         : null,
     [pending, attributionMethod, factorMeta, envelope]
   );
-  const holdingMemo = useMemo(
-    () => (pending ? buildHoldingImpactModel(pending) : null),
-    [pending]
-  );
   const factorRows = useMemo(
     () =>
       pending && attributionMethod
@@ -365,22 +362,6 @@ export const ResultsPanel = memo(function ResultsPanel({
   const readoutMethodMemo = useMemo(
     () => (pending ? preferredAttributionMethod(pending) : null),
     [pending]
-  );
-  const valuations = useMemo(
-    () => (pending && nav != null ? buildPositionValuations(pending, nav, fxScale) : []),
-    [pending, nav, fxScale]
-  );
-  const sortedValuations = useMemo(
-    () =>
-      [...valuations].sort((a, b) => {
-        const { key, dir } = valuationSort;
-        const sign = dir === "asc" ? 1 : -1;
-        if (key === "ticker") return sign * a.ticker.localeCompare(b.ticker);
-        const av = (a[key] as number | undefined) ?? 0;
-        const bv = (b[key] as number | undefined) ?? 0;
-        return sign * (av - bv);
-      }),
-    [valuations, valuationSort]
   );
   const peripheryTotal = useMemo(
     () =>
@@ -399,114 +380,11 @@ export const ResultsPanel = memo(function ResultsPanel({
     if (!active.length) return "ファクターショックなし";
     const top = [...active].sort((a, b) => Math.abs(b.shock) - Math.abs(a.shock))[0];
     const topLabel = ja?.factors[top.factor]?.short ?? top.factor;
-    return `${active.length} ファクター · 最大 ${topLabel} (${top.factor}) ${top.shock > 0 ? "+" : ""}${formatPercent(top.shock, 1)}`;
+    return `${active.length} ファクター · 最大 ${topLabel} (${top.factor}) ${formatFactorShock(top.factor, top.shock, factorMeta, 1)}`;
   }, [pending, factorMeta, lang, ja]);
-  const nameTableSummary = useMemo(() => {
-    if (!pending) return undefined;
-    if (lang !== "ja") return summarizeNameTable(pending);
-    const entries = Object.entries(pending.portfolio_pnl.by_ticker_total);
-    if (!entries.length) return undefined;
-    const worst = [...entries].sort((a, b) => a[1] - b[1])[0];
-    return `${entries.length} 銘柄 · 最大影響 ${worst[0]} ${worst[1] > 0 ? "+" : ""}${formatPercent(worst[1])}`;
-  }, [pending, lang]);
-  const sortedTickerTotals = useMemo(
-    () =>
-      pending
-        ? Object.entries(pending.portfolio_pnl.by_ticker_total).sort((a, b) => a[1] - b[1])
-        : [],
-    [pending]
-  );
-  useEffect(() => {
-    setHoldingQuery("");
-    setHoldingPolarity("all");
-  }, [pending]);
-  const holdingFilterCounts = useMemo(() => {
-    const rows = holdingMemo?.rows ?? [];
-    let losses = 0;
-    let gains = 0;
-    for (const row of rows) {
-      if (row.total < 0) losses += 1;
-      else if (row.total > 0) gains += 1;
-    }
-    return { total: rows.length, losses, gains };
-  }, [holdingMemo]);
-  const normalizedHoldingQuery = holdingQuery.trim().toUpperCase();
-  const holdingFilterActive = normalizedHoldingQuery.length > 0 || holdingPolarity !== "all";
-  const filteredHoldingMemo = useMemo(() => {
-    if (!holdingMemo) return null;
-    if (!holdingFilterActive) return holdingMemo;
-    return {
-      ...holdingMemo,
-      rows: holdingMemo.rows.filter((row) => {
-        if (normalizedHoldingQuery && !row.ticker.toUpperCase().includes(normalizedHoldingQuery)) {
-          return false;
-        }
-        if (holdingPolarity === "losses" && row.total >= 0) return false;
-        if (holdingPolarity === "gains" && row.total <= 0) return false;
-        return true;
-      })
-    };
-  }, [holdingMemo, holdingFilterActive, normalizedHoldingQuery, holdingPolarity]);
-  const filteredTickerTotals = useMemo(() => {
-    if (!holdingFilterActive) return sortedTickerTotals;
-    return sortedTickerTotals.filter(([ticker, total]) => {
-      if (normalizedHoldingQuery && !ticker.toUpperCase().includes(normalizedHoldingQuery)) {
-        return false;
-      }
-      if (holdingPolarity === "losses" && total >= 0) return false;
-      if (holdingPolarity === "gains" && total <= 0) return false;
-      return true;
-    });
-  }, [sortedTickerTotals, holdingFilterActive, normalizedHoldingQuery, holdingPolarity]);
-  const filteredValuations = useMemo(() => {
-    if (!holdingFilterActive) return sortedValuations;
-    return sortedValuations.filter((row) => {
-      if (normalizedHoldingQuery && !row.ticker.toUpperCase().includes(normalizedHoldingQuery)) {
-        return false;
-      }
-      if (holdingPolarity === "losses" && row.delta >= 0) return false;
-      if (holdingPolarity === "gains" && row.delta <= 0) return false;
-      return true;
-    });
-  }, [sortedValuations, holdingFilterActive, normalizedHoldingQuery, holdingPolarity]);
 
   if (!envelope) {
-    if (isRunning) {
-      // First-run shimmer skeleton (reduced motion freezes it to a two-tone block).
-      return (
-        <section
-          ref={scrollRef}
-          className="empty-results results-skeleton"
-          aria-label={t("Scenario results")}
-          aria-busy="true"
-        >
-          <span className="visually-hidden">{t("Running pipeline...")}</span>
-          <div className="skeleton-block" style={{ height: 96 }} />
-          <div className="skeleton-block" style={{ height: 48 }} />
-          <div className="skeleton-block" style={{ height: 320 }} />
-          <div className="skeleton-block" style={{ height: 180 }} />
-        </section>
-      );
-    }
-    return (
-      <section ref={scrollRef} className="empty-results onboarding-empty" aria-label={t("Scenario results")}>
-        <BarChart3 size={18} aria-hidden="true" />
-        <div>
-          <h3>{t("No scenario run yet")}</h3>
-          <p className="empty-invite">
-            {t(
-              "Describe a market shock in plain English above — or tap an example — and run it. nami models what it could do to this portfolio and shows the evidence behind every number."
-            )}
-          </p>
-          {onOpenBook ? (
-            <button type="button" className="ghost-button empty-book-cta" onClick={onOpenBook}>
-              {t("Or explore this book first — free factor profile & event replay →")}
-            </button>
-          ) : null}
-        </div>
-        <TransmissionPreview />
-      </section>
-    );
+    return <EmptyResults isRunning={isRunning} scrollRef={scrollRef} onOpenBook={onOpenBook} />;
   }
   const committedEnvelope = envelope;
   const { result, analog_events } = committedEnvelope;
@@ -518,22 +396,6 @@ export const ResultsPanel = memo(function ResultsPanel({
   const waterfall = waterfallMemo!;
   const readoutMethod = readoutMethodMemo!;
   const transmission = transmissionMemo;
-  const holding = holdingMemo;
-  const toggleSort = (key: ValuationSortKey) =>
-    setValuationSort(
-      valuationSort.key === key
-        ? { key, dir: valuationSort.dir === "asc" ? "desc" : "asc" }
-        : { key, dir: key === "ticker" ? "asc" : "desc" }
-    );
-  const sortHeader = (label: string, key: ValuationSortKey, numeric = true) => (
-    <SortableTh
-      label={label}
-      active={valuationSort.key === key}
-      dir={valuationSort.dir}
-      onToggle={() => toggleSort(key)}
-      numeric={numeric}
-    />
-  );
   const bandChartHeight = isPhone ? 320 : isShortViewport ? 360 : isTallViewport ? 480 : 420;
   const chartHeight = fullscreenChartHeight(
     waterfallFullscreen.isFullscreen,
@@ -553,6 +415,8 @@ export const ResultsPanel = memo(function ResultsPanel({
         resultsZipFilename(result),
         buildResultsCsvBundle({ envelope: committedEnvelope, factorMeta, nav })
       );
+    } catch {
+      // Download / dynamic-import failure — avoid unhandled rejection; button resets below.
     } finally {
       setExportBusy(false);
     }
@@ -593,19 +457,46 @@ export const ResultsPanel = memo(function ResultsPanel({
         ja,
         theme: readTheme()
       });
+    } catch {
+      // Tearsheet generation/download failure — avoid unhandled rejection.
     } finally {
       setTearsheetBusy(false);
+    }
+  }
+
+  async function handleSaveLocalClick() {
+    if (!onSaveLocal) return;
+    setLocalSaveBusy(true);
+    try {
+      const ok = await onSaveLocal();
+      if (ok !== false) {
+        setLocalSaved(true);
+        if (localSaveTimerRef.current != null) window.clearTimeout(localSaveTimerRef.current);
+        localSaveTimerRef.current = window.setTimeout(() => setLocalSaved(false), 2200);
+      }
+    } catch {
+      // Caller reports failure; do not show false-positive Saved checkmark.
+    } finally {
+      setLocalSaveBusy(false);
     }
   }
 
   async function handleShareClick() {
     if (!onShare) return;
     setShareBusy(true);
+    setManualLink(null);
+    setShareCopied(false);
     try {
-      await onShare();
-      setShareCopied(true);
-      if (shareTimerRef.current != null) window.clearTimeout(shareTimerRef.current);
-      shareTimerRef.current = window.setTimeout(() => setShareCopied(false), 2200);
+      const ok = await onShare();
+      if (typeof ok === "string") {
+        setManualLink({ run: committedEnvelope, url: ok });
+      } else if (ok !== false) {
+        setShareCopied(true);
+        if (shareTimerRef.current != null) window.clearTimeout(shareTimerRef.current);
+        shareTimerRef.current = window.setTimeout(() => setShareCopied(false), 2200);
+      }
+    } catch {
+      // Caller reports failure; do not show false-positive Copied checkmark.
     } finally {
       setShareBusy(false);
     }
@@ -651,7 +542,7 @@ export const ResultsPanel = memo(function ResultsPanel({
               </div>
               <div className="card-heading-actions">
                 <ChoiceGroup<DriversView>
-                  ariaLabel="Attribution view"
+                  ariaLabel={lang === "ja" ? "要因分解の表示形式" : "Attribution view"}
                   className="segmented drivers-view"
                   value={driversView}
                   onChange={setDriversView}
@@ -659,18 +550,26 @@ export const ResultsPanel = memo(function ResultsPanel({
                     {
                       key: "transmission",
                       label: t("Move → effect"),
-                      title: "Each driver's scenario move beside its effect on this portfolio"
+                      title:
+                        lang === "ja"
+                          ? "各ドライバーのショック幅とポートフォリオ損益への影響を並列表示"
+                          : "Each driver's scenario move beside its effect on this portfolio"
                     },
                     {
                       key: "waterfall",
                       label: t("Waterfall"),
-                      title: "One bar per shocked factor, stacked into the total"
+                      title:
+                        lang === "ja"
+                          ? "各ファクターの寄与を合計まで積み上げるウォーターフォール表示"
+                          : "One bar per shocked factor, stacked into the total"
                     },
                     {
                       key: "group",
                       label: t("By group"),
                       title:
-                        "The same numbers rolled up into market / sector / style / macro"
+                        lang === "ja"
+                          ? "市場・セクター・スタイル・マクロの4群に集約して表示"
+                          : "The same numbers rolled up into market / sector / style / macro"
                     }
                   ]}
                 />
@@ -694,6 +593,7 @@ export const ResultsPanel = memo(function ResultsPanel({
                 nav={nav}
                 currency={currency}
                 degraded={mainAttribution.degraded}
+                factorMeta={factorMeta}
                 initialRows={
                   waterfallFullscreen.isFullscreen ? transmission.rows.length : isPhone ? 6 : 8
                 }
@@ -759,7 +659,9 @@ export const ResultsPanel = memo(function ResultsPanel({
                           {label}
                         </button>
                       </td>
-                      <td className="num">{formatPercent(row.shockApplied)}</td>
+                      <td className="num">
+                        {formatFactorShock(row.factor, row.shockApplied, factorMeta, 2)}
+                      </td>
                       <td className="num">{formatPercent(row.contribution)}</td>
                       <td>
                         {row.reasoning === "Correlation credit; no explicit shock"
@@ -779,289 +681,34 @@ export const ResultsPanel = memo(function ResultsPanel({
     {
       key: "positions",
       label: t("Positions"),
-      content: (
-        <>
-          {holding ? (
-            <div className="result-card holding-card">
-              <div className="card-heading">
-                <div>
-                  <h3>{t("Which holdings take the hit")}</h3>
-                  <p className="muted card-subtitle">
-                    {t("Each holding's effect on the portfolio, largest first")}
-                  </p>
-                </div>
-              </div>
-              {holdingFilterCounts.total >= 5 ? (
-                <div
-                  className="holdings-filter-bar"
-                  role="search"
-                  aria-label={lang === "ja" ? "銘柄を絞り込む" : "Filter holdings"}
-                >
-                  <div className="holdings-search-box">
-                    <Search size={14} aria-hidden="true" />
-                    <input
-                      type="search"
-                      value={holdingQuery}
-                      onChange={(event) => setHoldingQuery(event.target.value)}
-                      placeholder={
-                        lang === "ja"
-                          ? "銘柄コードで絞り込み（例: NVDA, 7203.T）…"
-                          : "Filter by ticker (e.g. NVDA, AAPL)…"
-                      }
-                      aria-label={lang === "ja" ? "銘柄コードで絞り込み" : "Filter holdings by ticker"}
-                    />
-                    {holdingQuery ? (
-                      <button
-                        type="button"
-                        className="holdings-clear-btn"
-                        aria-label={lang === "ja" ? "検索をクリア" : "Clear ticker filter"}
-                        onClick={() => setHoldingQuery("")}
-                      >
-                        <X size={13} aria-hidden="true" />
-                      </button>
-                    ) : null}
-                  </div>
-                  <ChoiceGroup<"all" | "losses" | "gains">
-                    ariaLabel={lang === "ja" ? "損益方向フィルター" : "Holding direction filter"}
-                    className="segmented holdings-polarity"
-                    value={holdingPolarity}
-                    onChange={setHoldingPolarity}
-                    options={[
-                      {
-                        key: "all",
-                        label:
-                          lang === "ja"
-                            ? `すべて (${holdingFilterCounts.total})`
-                            : `All (${holdingFilterCounts.total})`
-                      },
-                      {
-                        key: "losses",
-                        label:
-                          lang === "ja"
-                            ? `下落 (${holdingFilterCounts.losses})`
-                            : `Losses (${holdingFilterCounts.losses})`,
-                        disabled: holdingFilterCounts.losses === 0
-                      },
-                      {
-                        key: "gains",
-                        label:
-                          lang === "ja"
-                            ? `上昇 (${holdingFilterCounts.gains})`
-                            : `Gains (${holdingFilterCounts.gains})`,
-                        disabled: holdingFilterCounts.gains === 0
-                      }
-                    ]}
-                  />
-                  {holdingFilterActive ? (
-                    <span className="holdings-filter-meta">
-                      {lang === "ja"
-                        ? `${holdingFilterCounts.total}銘柄中 ${filteredHoldingMemo?.rows.length ?? 0}件を表示`
-                        : `Showing ${filteredHoldingMemo?.rows.length ?? 0} of ${holdingFilterCounts.total}`}
-                      <button
-                        type="button"
-                        className="scenario-clear-btn"
-                        onClick={() => {
-                          setHoldingQuery("");
-                          setHoldingPolarity("all");
-                        }}
-                      >
-                        {lang === "ja" ? "リセット" : "Reset"}
-                      </button>
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
-              {filteredHoldingMemo && filteredHoldingMemo.rows.length > 0 ? (
-                <Suspense fallback={null}>
-                  <HoldingImpactChart
-                    model={filteredHoldingMemo}
-                    showDollars={showDollars}
-                    nav={nav}
-                    currency={currency}
-                    initialRows={
-                      holdingFilterActive ? filteredHoldingMemo.rows.length : isPhone ? 6 : 10
-                    }
-                  />
-                </Suspense>
-              ) : (
-                <p className="muted holdings-empty-match">
-                  {lang === "ja"
-                    ? `「${holdingQuery.trim() || holdingPolarity}」に一致する銘柄がありません。`
-                    : `No holdings match "${holdingQuery.trim() || holdingPolarity}".`}
-                </p>
-              )}
-            </div>
-          ) : null}
-          {positionsMounted ? (
-            <Suspense fallback={null}>
-              <ExposureBreakdown result={result} />
-            </Suspense>
-          ) : null}
-          <CollapsibleCard
-            className="table-card"
-            title={t("Name-level contribution")}
-            summary={nameTableSummary}
-            fullscreenable
-            surface="name-level contribution"
-          >
-            <TableScroll>
-            <table>
-              <thead>
-                <tr>
-                  <th>{t("Ticker")}</th>
-                  <th className="num">{t("Weight")}</th>
-                  <th className="num">{t("Factor")}</th>
-                  <th className="num">{t("Periphery")}</th>
-                  <th className="num">{t("Total")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredTickerTotals.map(([ticker, total]) => (
-                    <tr key={ticker}>
-                      <td>{ticker}</td>
-                      <td className="num">{formatPercent(result.portfolio_holdings[ticker] ?? 0)}</td>
-                      <td className="num">
-                        {formatPercent(result.portfolio_pnl.by_ticker_factor[ticker] ?? 0)}
-                      </td>
-                      <td className="num">
-                        {formatPercent(result.portfolio_pnl.by_ticker_periphery[ticker] ?? 0)}
-                      </td>
-                      <td className="num">{formatPercent(total)}</td>
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
-            </TableScroll>
-          </CollapsibleCard>
-          {hasNav ? (
-            <CollapsibleCard
-              title={t("Position valuation — original → stressed")}
-              summary={
-                stressedNav != null
-                  ? `NAV ${formatCurrency(nav ?? 0, currency)} → ${formatCurrency(
-                      stressedNav,
-                      currency
-                    )} ${t("stressed")}`
-                  : undefined
-              }
-              fullscreenable
-              surface="position valuation"
-            >
-              <TableScroll>
-                <table className="valuation-table">
-                  <thead>
-                    <tr>
-                      {sortHeader(t("Ticker"), "ticker", false)}
-                      {sortHeader(t("Weight"), "weight")}
-                      {isMarked ? sortHeader(t("Shares"), "shares") : null}
-                      {isMarked ? sortHeader(t("Mark"), "mark") : null}
-                      {sortHeader(t("Value"), "value")}
-                      {sortHeader(t("Stressed"), "stressed")}
-                      {sortHeader(`Δ${ccySymbol}`, "delta")}
-                      {sortHeader("Δ%", "deltaPct")}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredValuations.map((row) => (
-                      <tr key={row.ticker}>
-                        <td>{row.ticker}</td>
-                        <td className="num">{formatPercent(row.weight, 1)}</td>
-                        {isMarked ? <td className="num">{formatShares(row.shares)}</td> : null}
-                        {isMarked ? <td className="num">{formatMarkPrice(row.mark)}</td> : null}
-                        <td className="num">{formatCurrency(row.value, currency)}</td>
-                        <td className="num">{formatCurrency(row.stressed, currency)}</td>
-                        <td className="num">{formatSignedCurrency(row.delta, currency)}</td>
-                        <td className="num">{formatPercent(row.deltaPct)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </TableScroll>
-              {isMarked && result.fx_rates && Object.keys(result.fx_rates).length > 1 ? (
-                <p className="muted">
-                  FX → USD:{" "}
-                  {Object.entries(result.fx_rates)
-                    .filter(([ccy]) => ccy !== "USD")
-                    .map(
-                      ([ccy, rate]) =>
-                        `${formatFxRate(ccy, rate)} (${result.fx_date_by_currency?.[ccy] ?? "?"})`
-                    )
-                    .join(" · ")}
-                </p>
-              ) : (
-                <p className="muted">
-                  {activeCurrency !== "USD"
-                    ? lang === "ja"
-                      ? `名目${CURRENCY_META[activeCurrency].nameJa}換算表示 — サンプルウェイト × 運用額を T-1 為替レートで換算（時価評価ではありません）。`
-                      : `Notional ${activeCurrency} view — sample weights × portfolio value converted at T-1 FX (positions are not marked).`
-                    : lang === "ja"
-                      ? "名目ドル表示 — サンプルウェイト × 運用額（時価評価ではありません）。"
-                      : "Notional dollar view — sample weights × the portfolio value (positions are not marked)."}
-                </p>
-              )}
-            </CollapsibleCard>
-          ) : null}
-        </>
-      )
+      content: positionsMounted ? (
+        <Suspense fallback={null}>
+          <ResultsPositionsTab
+            result={result}
+            isPhone={isPhone}
+            isMarked={isMarked}
+            showDollars={showDollars}
+            hasNav={hasNav}
+            nav={nav}
+            stressedNav={stressedNav}
+            fxScale={fxScale}
+            currency={currency}
+            ccySymbol={ccySymbol}
+            activeCurrency={activeCurrency}
+            valuationSort={valuationSort}
+            setValuationSort={setValuationSort}
+          />
+        </Suspense>
+      ) : null
     },
     {
       key: "story",
       label: t("Story"),
-      content: (
-        <CollapsibleCard
-          className="narrative"
-          title={t("Narrative & analog evidence")}
-          summary={
-            result.narrative.length > 90 ? `${result.narrative.slice(0, 89)}…` : result.narrative
-          }
-          fullscreenable
-          surface="narrative and analogs"
-        >
-          <div className="two-column narrative-columns">
-            <div className="narrative-inner">
-              <h4>{t("Grounded narrative")}</h4>
-              <p>{result.narrative}</p>
-              <div className="citation-list">
-                {result.citations.map((citation) => (
-                  <a key={citation.url} href={citation.url} target="_blank" rel="noreferrer">
-                    {citation.title ?? citation.url}
-                  </a>
-                ))}
-              </div>
-            </div>
-            <div className="analogs-inner">
-              <h4>{t("Historical analogs")}</h4>
-              <TableScroll>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>{t("Event")}</th>
-                      <th>{t("Window")}</th>
-                      <th>{t("Why relevant")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {result.analogs_selected.map((analog) => {
-                      const event = analog_events[analog.event_id];
-                      const eventTitle =
-                        lang === "ja"
-                          ? ja?.events[analog.event_id] ?? event?.name ?? analog.event_id
-                          : event?.name ?? analog.event_id;
-                      return (
-                        <tr key={analog.event_id}>
-                          <td>{eventTitle}</td>
-                          <td>{event ? `${event.start_date} -> ${event.end_date}` : "n/a"}</td>
-                          <td>{analog.why_relevant}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </TableScroll>
-            </div>
-          </div>
-        </CollapsibleCard>
-      )
+      content: storyMounted ? (
+        <Suspense fallback={null}>
+          <ResultsStoryTab result={result} analogEvents={analog_events} />
+        </Suspense>
+      ) : null
     },
     ...(showAdjust
       ? [
@@ -1088,105 +735,24 @@ export const ResultsPanel = memo(function ResultsPanel({
           {
             key: "advanced" as const,
             label: t("Advanced"),
-            content: (
-              <>
-              {advancedMounted ? (
-                <Suspense fallback={null}>
-                  <MethodologyDiagnostics result={result} factorMeta={factorMeta} />
-                </Suspense>
-              ) : null}
-              <CollapsibleCard
-                eyebrow={lang === "ja" ? "実験的機能" : "Experimental"}
-                title={t("Which themes matter most")}
-                summary={
-                  result.narrative_shapley
-                    ? lang === "ja"
-                      ? `${result.narrative_shapley.contributions.length} テーマに分解済み`
-                      : `${result.narrative_shapley.contributions.length} themes decomposed`
-                    : lang === "ja"
-                      ? "管理者向け分解 — 類似イベント固定・約3〜15回パイプライン実行"
-                      : "admin decomposition — pinned analogs, ~3–15 pipeline runs"
-                }
-                defaultOpen={Boolean(result.narrative_shapley) || isDecomposing}
-                fullscreenable
-                surface="theme sensitivity"
-                action={
-                  <div className="button-row">
-                    <button
-                      className="ghost-button"
-                      onClick={onDecompose}
-                      disabled={!canDecompose || isDecomposing}
-                    >
-                      {isDecomposing
-                        ? decomposeProgress
-                          ? lang === "ja"
-                            ? `テーマ検証中… ${decomposeProgress.done}/${decomposeProgress.total}`
-                            : `Testing themes… ${decomposeProgress.done}/${decomposeProgress.total}`
-                          : lang === "ja"
-                            ? "テーマ検証中…"
-                            : "Testing themes…"
-                        : t("Run theme sensitivity")}
-                    </button>
-                    {isDecomposing && onCancelDecompose ? (
-                      <button className="ghost-button" onClick={onCancelDecompose}>
-                        {t("Cancel")}
-                      </button>
-                    ) : null}
-                  </div>
-                }
-              >
-                {result.narrative_shapley ? (
-                  <TableScroll>
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>#</th>
-                          <th>{t("Sub-narrative")}</th>
-                          <th className="num">{t("Shapley P&L")}</th>
-                          {hasNav ? <th className="num">{ccySymbol}</th> : null}
-                          <th className="num">{t("Relative")}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {result.narrative_shapley.contributions.map((contribution) => (
-                          <tr key={contribution.narrative_index}>
-                            <td>{contribution.narrative_index + 1}</td>
-                            <td>{contribution.narrative_text}</td>
-                            <td className="num">{formatPercent(contribution.shapley_value)}</td>
-                            {hasNav ? (
-                              <td className="num">
-                                {formatSignedCurrency(
-                                  contribution.shapley_value * (nav ?? 0),
-                                  currency
-                                )}
-                              </td>
-                            ) : null}
-                            <td className="num">{formatPercent(contribution.relative_contribution)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </TableScroll>
-                ) : (
-                  <p className="muted">
-                    {lang === "ja" ? (
-                      <>
-                        約3〜15回のパイプライン実行（約30〜90秒）。元の類似イベント文脈を固定したまま（再検索なし）各テーマの限界ショックを測る<em>テーマ感応度</em>の参考指標であり、因果分解ではありません。現在の個別ショック合計:{" "}
-                        {formatPercent(peripheryTotal)}。
-                      </>
-                    ) : (
-                      <>
-                        ~3–15 pipeline runs (~30–90s). The marginal shock each theme adds
-                        <em> within the original analog context</em> (analogs pinned, no
-                        re-grounding) — a theme-sensitivity view, illustrative, not causal. Current
-                        periphery total: {formatPercent(peripheryTotal)}.
-                      </>
-                    )}
-                  </p>
-                )}
-              </CollapsibleCard>
-              </>
-            )
+            content: advancedMounted ? (
+              <Suspense fallback={null}>
+                <ResultsAdvancedTab
+                  result={result}
+                  factorMeta={factorMeta}
+                  hasNav={hasNav}
+                  nav={nav}
+                  currency={currency}
+                  ccySymbol={ccySymbol}
+                  peripheryTotal={peripheryTotal}
+                  canDecompose={canDecompose}
+                  isDecomposing={isDecomposing}
+                  decomposeProgress={decomposeProgress}
+                  onDecompose={onDecompose}
+                  onCancelDecompose={onCancelDecompose}
+                />
+              </Suspense>
+            ) : null
           }
         ]
       : [])
@@ -1201,6 +767,19 @@ export const ResultsPanel = memo(function ResultsPanel({
       className={`results-stack${isStale ? " is-stale" : ""}`}
       aria-busy={isStale || undefined}
     >
+      <div className="run-receipt">
+        <strong>{lang === "ja" ? "計算対象" : "Results for"} {result.portfolio_name}</strong>
+        <time dateTime={result.market_date}>{result.market_date}</time>
+        <span>{result.scenario_text}</span>
+      </div>
+      {onShare && manualLink?.run === committedEnvelope && (
+        <div className="result-card" role="status">
+          <label>{lang === "ja" ? "共有リンクを作成しました。下のリンクをコピーしてください。" : "Link created. Clipboard unavailable. Select and copy this read-only link."}
+            <input readOnly value={manualLink.url} onFocus={e => e.target.select()} />
+          </label>
+          <button className="ghost-button" onClick={() => setManualLink(null)}>{lang === "ja" ? "閉じる" : "Dismiss"}</button>
+        </div>
+      )}
       {contextDriftNotice ? (
         <div className="context-drift-banner" role="status">
           <span>{contextDriftNotice}</span>
@@ -1235,6 +814,18 @@ export const ResultsPanel = memo(function ResultsPanel({
       </div>
       <div className="results-toolbar">
         <div className="results-toolbar-actions" role="group" aria-label={t("Result actions")}>
+          {onSaveLocal ? (
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => void handleSaveLocalClick()}
+              disabled={localSaveBusy}
+              aria-label={localSaved ? t("Saved in browser") : t("Save to browser")}
+            >
+              {localSaved ? <Check size={14} /> : <HardDrive size={14} />}{" "}
+              {localSaved ? t("Saved in browser") : t("Save to browser")}
+            </button>
+          ) : null}
           {canSave ? (
             <button className="ghost-button" onClick={onSave}>
               <Save size={14} /> {t("Save scenario")}
@@ -1296,24 +887,33 @@ export const ResultsPanel = memo(function ResultsPanel({
               type="button"
               className="ghost-button"
               onClick={() => onEditRerun(result)}
-              title="Rebuild the composer from this result — text, portfolio, benchmark, and as-of"
+              title={
+                lang === "ja"
+                  ? "この結果から入力欄を復元（テキスト・ポートフォリオ・ベンチマーク・基準日）"
+                  : "Rebuild the composer from this result — text, portfolio, benchmark, and as-of"
+              }
             >
               <PencilLine size={14} /> {t("Edit & re-run")}
             </button>
           ) : null}
         </div>
-        <div className="results-toolbar-display" role="group" aria-label="Value and display">
+        <div
+          className="results-toolbar-display"
+          role="group"
+          aria-label={lang === "ja" ? "評価額と表示単位" : "Value and display"}
+        >
           {isMarked ? (
-            <span className="muted nav-marked" title="Marked to the as-of close + FX">
+            <span
+              className="muted nav-marked"
+              title={lang === "ja" ? "基準日の終値・為替で時価評価済み" : "Marked to the as-of close + FX"}
+            >
               NAV <code>{formatCurrency(nav ?? 0, currency)}</code> · {t("marked")}
             </span>
           ) : (
             <label className="nav-knob">
               <span>
                 {activeCurrency !== "USD"
-                  ? lang === "ja"
-                    ? `${t("Portfolio value")} (USD)`
-                    : `${t("Portfolio value")} (USD)`
+                  ? `${t("Portfolio value")} (USD)`
                   : t("Portfolio value")}
               </span>
               <input
@@ -1326,9 +926,13 @@ export const ResultsPanel = memo(function ResultsPanel({
                   }
                 }}
                 onFocus={(event) => event.currentTarget.select()}
-                placeholder="e.g. $1,000,000"
+                placeholder={lang === "ja" ? "例: $1,000,000" : "e.g. $1,000,000"}
                 inputMode="decimal"
-                aria-label="Portfolio value (USD) for the dollar view"
+                aria-label={
+                  lang === "ja"
+                    ? "金額表示用のポートフォリオ評価額（USD）"
+                    : "Portfolio value (USD) for the dollar view"
+                }
               />
               <datalist id="nami-nav-presets">
                 <option value="100000" />
@@ -1350,7 +954,7 @@ export const ResultsPanel = memo(function ResultsPanel({
           ) : null}
           {hasNav ? (
             <ChoiceGroup<DisplayUnits>
-              ariaLabel="P&L units"
+              ariaLabel={lang === "ja" ? "損益の表示単位" : "P&L units"}
               className="segmented results-units"
               value={displayMode === "pct" ? "pct" : moneyModeKey}
               onChange={setDisplayMode}
@@ -1379,6 +983,17 @@ export const ResultsPanel = memo(function ResultsPanel({
               }
             >
               {fxNote}
+              {(() => {
+                if (activeCurrency !== "JPY") return null;
+                const fxShock = result.factor_shocks.find((s) => s.factor === "USDJPY")?.shock ?? 0;
+                if (Math.abs(fxShock) <= 1e-4) return null;
+                // Unhedged JPY numeraire return = (1 + r_USD) * exp(s_USDJPY) - 1
+                const jpyTotal = (1 + result.portfolio_pnl.total_pnl) * Math.exp(fxShock) - 1;
+                const sign = jpyTotal > 0 ? "+" : "";
+                return lang === "ja"
+                  ? ` · 円建て為替変動込み目安 ${sign}${formatPercent(jpyTotal, 1)}`
+                  : ` · incl. scenario USD/JPY ≈ ${sign}${formatPercent(jpyTotal, 1)} JPY`;
+              })()}
             </span>
           ) : null}
         {envelope.reproducibility ? (
@@ -1399,8 +1014,8 @@ export const ResultsPanel = memo(function ResultsPanel({
             <button
               type="button"
               className="chip-copy-btn"
-              aria-label="Copy reproducibility details"
-              title="Copy reproducibility details"
+              aria-label={lang === "ja" ? "再現性情報をコピー" : "Copy reproducibility details"}
+              title={lang === "ja" ? "再現性情報をコピー" : "Copy reproducibility details"}
               onClick={copyReproducibility}
             >
               {reproCopied ? <Check size={12} /> : <Copy size={12} />}
@@ -1416,6 +1031,7 @@ export const ResultsPanel = memo(function ResultsPanel({
           nav={nav}
           currency={currency}
           factorShocks={result.factor_shocks}
+          completedShocks={result.shock_completion?.completed_shocks}
           holdings={result.portfolio_holdings}
           byTickerTotal={result.portfolio_pnl.by_ticker_total}
         />
@@ -1423,7 +1039,7 @@ export const ResultsPanel = memo(function ResultsPanel({
       <Tabs
         className="results-tabs"
         idBase="results"
-        ariaLabel="Result detail views"
+        ariaLabel={lang === "ja" ? "結果の詳細タブ" : "Result detail views"}
         items={resultsTabItems}
         active={safeTab}
         onChange={changeTab}
@@ -1431,50 +1047,3 @@ export const ResultsPanel = memo(function ResultsPanel({
     </section>
   );
 });
-
-/** Number-free sketch of the Drivers chart for the empty state: teaches how a
- * result reads (scenario move against matched events → effect on the book)
- * before the first run. Decorative only — no values, so it can never be read
- * as a forecast; hidden on phones, where the empty state stays one sentence. */
-function TransmissionPreview() {
-  const { lang, t } = useLanguage();
-  const rows = [
-    { label: lang === "ja" ? "市場" : "Market", shock: 30, analogs: [18, 44, 62], range: [22, 58], effect: 78 },
-    { label: lang === "ja" ? "セクター" : "Sector", shock: 38, analogs: [26, 52, 70], range: [30, 64], effect: 52 },
-    { label: lang === "ja" ? "マクロ" : "Macro", shock: 72, analogs: [20, 48, 66], range: [36, 62], effect: 26 }
-  ];
-  return (
-    <figure className="tx-preview" aria-hidden="true">
-      <div className="tx-preview-rows">
-        {rows.map((row) => (
-          <div key={row.label} className="tx-preview-row">
-            <span className="tx-preview-label">{row.label}</span>
-            <span className="tx-strip">
-              <span className="tx-strip-axis" />
-              <span
-                className="tx-strip-range"
-                style={{ left: `${row.range[0]}%`, width: `${row.range[1] - row.range[0]}%` }}
-              />
-              {row.analogs.map((pct) => (
-                <span key={pct} className="tx-strip-analog" style={{ left: `${pct}%` }} />
-              ))}
-              <span className="tx-strip-shock" style={{ left: `${row.shock}%` }} />
-            </span>
-            <span className="tx-bar-track">
-              <span className="tx-bar-zero" style={{ left: "100%" }} />
-              <span
-                className="tx-bar down"
-                style={{ left: `${100 - row.effect}%`, width: `${row.effect}%` }}
-              />
-            </span>
-          </div>
-        ))}
-      </div>
-      <figcaption>
-        {t(
-          "Every run shows how the shock travels: the move on each market driver, what that driver did in matched historical events, and what it does to this portfolio."
-        )}
-      </figcaption>
-    </figure>
-  );
-}

@@ -57,9 +57,9 @@ pub fn compute_shapley_from_payoffs(
 
     let full_pnl = payoffs[total_subsets - 1];
     let n_fact = factorial_f64(n);
-    let mut contributions = Vec::with_capacity(n);
+    let mut phis = Vec::with_capacity(n);
 
-    for (i, text) in sub_narratives.iter().enumerate() {
+    for i in 0..n {
         let bit = 1usize << i;
         let mut phi = 0.0_f64;
         for s_mask in 0..total_subsets {
@@ -70,11 +70,17 @@ pub fn compute_shapley_from_payoffs(
             let w = factorial_f64(s) * factorial_f64(n - s - 1) / n_fact;
             phi += w * (payoffs[s_mask | bit] - payoffs[s_mask]);
         }
-        let relative = if full_pnl != 0.0 {
-            phi / full_pnl.abs()
-        } else {
-            0.0
-        };
+        phis.push(phi);
+    }
+
+    // Normalize relative contributions by `max(|full_pnl|, sum_i |phi_i|)` so offsetting
+    // themes whose net P&L is near zero never blow up to +/-4000% (identical to `phi / |full_pnl|`
+    // whenever all themes share the same sign).
+    let sum_abs_phi: f64 = phis.iter().map(|v| v.abs()).sum();
+    let denom = full_pnl.abs().max(sum_abs_phi);
+    let mut contributions = Vec::with_capacity(n);
+    for (i, (text, phi)) in sub_narratives.iter().zip(phis).enumerate() {
+        let relative = if denom > 0.0 { phi / denom } else { 0.0 };
         contributions.push(NarrativeContribution {
             narrative_index: i,
             narrative_text: text.clone(),
@@ -94,6 +100,7 @@ pub fn compute_shapley_from_payoffs(
         subset_pnls: ordered_pnls,
         total_pnl: full_pnl,
         n_subsets_evaluated: total_subsets,
+        headline_gap: None,
     })
 }
 
@@ -198,7 +205,8 @@ pub async fn compute_narrative_shapley(
         subset_pnls.insert(mask, pnl);
     }
 
-    let nsr = compute_shapley_from_payoffs(sub_narratives, &subset_pnls)?;
+    let mut nsr = compute_shapley_from_payoffs(sub_narratives, &subset_pnls)?;
+    nsr.headline_gap = Some(nsr.total_pnl - original_result.portfolio_pnl.total_pnl);
     let mut augmented = original_result.clone();
     augmented.narrative_shapley = Some(nsr);
     Ok(augmented)
@@ -307,6 +315,7 @@ mod tests {
             benchmark_pnl: None,
             active_return: None,
             language: SupportedLanguage::En,
+            shock_completion: None,
         }
     }
 
@@ -350,6 +359,21 @@ mod tests {
         assert!((sym.contributions[0].relative_contribution - (-0.5)).abs() < 1e-12);
         let sym_keys: Vec<&str> = sym.subset_pnls.keys().map(String::as_str).collect();
         assert_eq!(sym_keys, vec!["00", "01", "10", "11"]);
+
+        // Offsetting themes (net near zero): relative_contribution stays bounded in [-1, 1].
+        let off_subs = vec!["Tailwind.".to_string(), "Headwind.".to_string()];
+        let mut off_payoffs = HashMap::new();
+        off_payoffs.insert(1, 0.10);
+        off_payoffs.insert(2, -0.099);
+        off_payoffs.insert(3, 0.001);
+        let off = compute_shapley_from_payoffs(off_subs, &off_payoffs).unwrap();
+        for c in &off.contributions {
+            assert!(
+                c.relative_contribution.abs() <= 1.0 + 1e-12,
+                "unbounded relative_contribution: {}",
+                c.relative_contribution
+            );
+        }
     }
 
     #[tokio::test]

@@ -6,35 +6,41 @@ The deployed nami app is publicly invokable (`--allow-unauthenticated` on Cloud 
 
 ## Cost-surface audit (code-side)
 
-Every endpoint that calls Vertex AI / Gemini is gated as follows in [app/api/main.py](../app/api/main.py) and [app/api/security.py](../app/api/security.py):
+Every endpoint that calls Vertex AI / Gemini is gated as follows in [backend/crates/nami-server/src/routes/scenarios.rs](../backend/crates/nami-server/src/routes/scenarios.rs) and [backend/crates/nami-server/src/auth.rs](../backend/crates/nami-server/src/auth.rs):
 
 | endpoint | visitor mode | admin mode | LLM cost per request |
 |---|---|---|---|
-| `POST /api/scenarios/run` | sample portfolios only, with a sample scenario OR custom scenario text (`_resolve_scenario_text` / `_resolve_portfolio` in [main.py](../app/api/main.py)); custom holdings and backdating are 403 | free-text + custom portfolio + backdating allowed | ~$0.08 on cache miss; $0 on cache hit |
-| `POST /api/scenarios/run-stream` | same gates via `_resolve_*` helpers | same as above | same |
-| `POST /api/scenarios/adjust-shocks` | **403** ([main.py:348–349](../app/api/main.py)) | one Gemini call | ~$0.015 |
-| `POST /api/scenarios/decompose` | **403** ([main.py:384–386](../app/api/main.py)) | 1 + 2^N − 1 Gemini calls (N=2..4) | ~$0.15–$0.80 (estimate) |
-| `POST /api/saved-scenarios` and all Firestore endpoints | **403** ([main.py:408–410](../app/api/main.py)) | Firestore writes, no LLM | Firestore-only |
-| `GET /api/portfolios/samples`, `/api/scenarios/samples`, `/api/health`, `/api/access`, `/api/meta`, `/api/docs/methodology`, `/api/portfolio/validate` | open | open | $0 (no LLM) |
+| `POST /api/scenarios/run` & `/run-stream` | sample portfolios only, with a sample scenario OR custom scenario text; custom holdings and backdating are 403 | free-text + custom portfolio + backdating allowed | ~$0.14–$0.17 on cache miss (`gemini-4-hydrogen` default thinking); $0 on cache hit |
+| `POST /api/scenarios/horizon-path` & `/horizon-path-stream` | sample portfolios only (presets & `$0` completion open to custom books via `/api/factors/complete-horizon-path`) | free-text + custom portfolio + backdating allowed | ~$0.15–$0.22 on cache miss; $0 on cache hit |
+| `POST /api/scenarios/adjust-shocks` & `/adjust-shocks-stream` | **403** | one Gemini call | ~$0.02–$0.04 |
+| `POST /api/scenarios/decompose` & `/decompose-stream` | **403** | 1 + 2^N − 1 Gemini calls (N=2..4) | ~$0.25–$1.20 (estimate) |
+| `POST /api/saved-scenarios`, `/api/shared-snapshots`, and Firestore endpoints | **403** (read-only `GET /api/shared-snapshots/{id}` is public) | Firestore writes, no LLM | Firestore free tier |
+| `GET /api/portfolios/samples`, `/api/scenarios/samples`, `/api/health`, `/api/access`, `/api/fx/rates`, `/api/factors`, `/api/docs/methodology`, `POST /api/portfolios/{validate,profile,events-replay,stress-pack}`, `POST /api/factors/{complete-shocks,complete-horizon-path}` | open (rate-limited on compute endpoints) | open | $0 (no LLM) |
 
-The LLM figures above are conservative budget-breaker estimates using Gemini 4
-Hydrogen's standard global list prices ($1.50/$7.50 per 1M input/output tokens;
-output includes thinking tokens) and measured historical token usage.
+The LLM figures above use Gemini 4 Hydrogen's standard global list prices
+($1.50/$7.50 per 1M input/output tokens; output includes thinking tokens) and
+measured production token usage (`~25k` input + `~15k–20k` output/thinking
+tokens per cold scenario run).
 
-**Visitor cost ceiling — the sample matrix is NOT the bound.** It is tempting to say: 4 sample scenarios × 4 sample portfolios = 16 combinations × ~$0.08 = a few dollars a week, done. That was this document's claim until 2026-07-26, and **it was wrong**. `_resolve_scenario_text` ([main.py](../app/api/main.py)) accepts *arbitrary* visitor scenario text before it ever checks the sample key — deliberately, per the Phase 17 design, and the endpoint's own 403 says so ("a sample scenario **or custom scenario text**"). A visitor can mint an unbounded number of distinct cache keys.
-
-**The real ceiling is the money breakers**, not the sample matrix:
+**Visitor cost ceiling — the sample matrix is NOT the bound.** Visitors may submit
+custom scenario text on sample portfolios, so a visitor can mint distinct cache
+keys. **The real ceiling is the in-app daily money breaker** (configured in
+`cloudbuild.yaml`, enforced atomically in
+[backend/crates/nami-llm/src/metering.rs](../backend/crates/nami-llm/src/metering.rs)):
 
 ```
-cost cap   $25 / day  ÷ ~$0.08 per cache-miss run  ≈ 310 paid runs / day
-run cap    500 paid runs / day
+cost cap   $5 / day  ÷ ~$0.16 per cache-miss run  ≈ 30 paid runs / day
+run cap    60 paid runs / day
 ```
 
-so the **cost cap binds first**, at roughly $25/day (~$750/month worst case), plus a small overshoot equal to the number of simultaneously in-flight runs. Anything stronger than that has to come from the auth gates, not from arithmetic about samples.
+so the **cost cap binds first**, at roughly $5/day (~$150/month worst case if
+hit every single day), plus a small overshoot equal to simultaneously in-flight
+runs. (Default fallback in `nami-core/src/config.rs` remains $25/day and 500
+runs/day for local/custom overrides.)
 
-The cache (GCS, 7-day TTL, [`app/data/cache.py`](../app/data/cache.py)) still absorbs identical requests at $0, and the daily **run cap** counts **paid runs only** — a cache hit makes zero model calls and is not charged against it. (Until Phase 36 the counter incremented on every request, so cached traffic could exhaust the cap and 429 legitimate free visitors at no saving.) Concurrent identical requests are also collapsed by a per-key single-flight, so a burst on one scenario computes once rather than N times.
+The cache (GCS, 7-day TTL, [backend/crates/nami-data/src/cache.rs](../backend/crates/nami-data/src/cache.rs)) still absorbs identical requests at $0, and the daily **run cap** counts **paid runs only** — a cache hit makes zero model calls and is not charged against it. Concurrent identical requests are collapsed by per-key single-flight locks, so a burst on one scenario computes once rather than N times.
 
-**Standing cost: the daily pre-warm.** [`.github/workflows/prewarm.yml`](../.github/workflows/prewarm.yml) runs [`scripts/prewarm_samples.py`](../scripts/prewarm_samples.py) at 21:30 UTC on weekdays with a default `--limit 16` (top 4 scenarios × 4 portfolios out of the 9 curated sample scenarios), warming the primary combinations just after the 16:00 ET as-of rollover without doubling standing spend. Measured effect: a cold combination takes ~55s, a warm one ~0.4s. Cost is **~$1.30 per trading day (~$27/month)** and it is genuinely additional — manual `workflow_dispatch` can pass `limit: "0"` to warm all 36 combinations when desired.
+**Standing cost warning: the scheduled pre-warm.** [`.github/workflows/prewarm.yml`](../.github/workflows/prewarm.yml) runs [`scripts/prewarm_samples.py`](../scripts/prewarm_samples.py) at 21:30 UTC on weekdays with `--limit 16` whenever repository variable `NAMI_BASE_URL` is configured. At measured `gemini-4-hydrogen` token usage (~$0.15/run), 16 weekday warms add **~$2.40/trading day (~$50/month)** of genuinely additional spend even with zero visitors. Keep `NAMI_BASE_URL` unset (or reduce `--limit` / switch to manual `workflow_dispatch`) to keep baseline LLM spend at `$0` when idle.
 
 **Admin cost ceiling**: admin calls use the same paid-run and estimated-cost breakers.
 The passcode expands access to arbitrary books, adjustments, and multi-call theme
@@ -54,37 +60,33 @@ This sends an email when monthly project spend crosses thresholds. It does **not
 
 1. Open https://console.cloud.google.com/billing/budgets
 2. **CREATE BUDGET**
-3. Name: `nami-monthly-cap` · Time range: `Monthly` · Projects: `nami-497405`
-4. Services: All (or filter to Vertex AI + Cloud Run + Firestore + Cloud Storage)
-5. Budget amount: `Specified amount` · `$20` USD
+3. Name: `nami-monthly-cap` · Time range: `Monthly` · Projects: `<PROJECT_ID>`
+4. Services: All (or filter to Vertex AI + Cloud Run + Artifact Registry + Cloud Storage)
+5. Budget amount: `Specified amount` · `1,500 JPY` (~`$10 USD`)
 6. Thresholds: `50%`, `90%`, `100%` (actual) and `100%` (forecast)
 7. Email alerts: check "Email alerts to billing admins and users"
 8. **FINISH**
 
-Expected model spend with the full weekday pre-warm is roughly $14/month during the
-Gemini 3.8 Flash introductory period, or roughly $27/month at post-promotion rates,
-before additional admin use. A sharp increase beyond that baseline is a signal of
-abuse, a logic bug, or a broken cache write path; if alerts fire without matching
-admin activity, check cache health first.
+### 2. GCP Infrastructure Cost Controls (Phase 60)
 
-(The `gcloud billing budgets create` CLI requires JSON body parameters that the simple flag form doesn't accept; the Console form is faster and more reliable.)
+- **Artifact Registry cleanup policy (`asia-northeast1/nami`):** `keep-recent-3` + `delete-old-versions > 24h` keeps stored Docker images inside the `0.5 GB` monthly free tier instead of accumulating tens of gigabytes of historical builds.
+- **Cloud Run right-sizing (`cloudbuild.yaml`):** Both the pure-Rust `nami` service and `nami-curate-factors` job run at `1 vCPU / 512 MiB` with `min-instances=0` (measured P99 RAM ~20–40 MiB), keeping normal traffic well inside Cloud Run's monthly free tier (`180k` vCPU-sec + `360k` GiB-sec).
+- **Cloud Build free tier (`cloudbuild.yaml`):** Omits paid `machineType: E2_HIGHCPU_8` so builds run on the default `e2-standard-2` pool (2,500 free build-minutes/month). Submit manual builds with `--region=asia-northeast1` so source archives stay in Tokyo.
+- **GCS lifecycle rules:** Auto-expire stale cache objects (`market_data/` 7d, `scenario_cache/` & `decomposition_cache/` 14d, `event_returns/` 45d, legacy `curated_factors/v1|v2/` 7d, `curated_factors/v3/snapshots|failed/` 60d) and Cloud Build source archives (7d).
+- **Firestore / Cloud Logging / Cloud Scheduler / Secret Manager:** All sized within permanent GCP free tiers (`FREE_TIER` Firestore native, `<200 MB` vs `50 GiB` Logging free tier, 1 of 3 free Scheduler jobs, 2 of 6 free active secret versions).
 
-### 2. Vertex AI Dynamic Shared Quota (not a spend cap)
+### 3. Vertex AI Dynamic Shared Quota (not a spend cap)
 
-Gemini 3.8 Flash pay-as-you-go uses
+Gemini 4 Hydrogen pay-as-you-go uses
 [Dynamic Shared Quota](https://cloud.google.com/vertex-ai/generative-ai/docs/resources/throughput-quota),
-which has no predefined per-model request limit to lower in the Quotas console. The
-Service Usage API likewise exposes no `gemini-3.8-flash` quota bucket for this project
-(verified 2026-09-03). A `429 Resource Exhausted` response means shared capacity is
-temporarily busy; it is not evidence that a project-owned daily cap stopped spend.
+which has no predefined per-model request limit to lower in the Quotas console.
+A `429 Resource Exhausted` response means shared capacity is temporarily busy; it
+is not evidence that a project-owned daily cap stopped spend. The enforceable
+spend controls are the in-app daily breaker (`DAILY_LLM_COST_CAP_USD`),
+authentication gates, cache/single-flight behavior, and the billing budget alert
+above.
 
-Do not describe a legacy `Generate content requests per minute per project per base
-model` override as protection for 3.8. The enforceable spend controls for this deployment
-are the in-app daily breaker, authentication gates, cache/single-flight behavior, and the
-billing alert above. Workloads that require reserved capacity can evaluate Provisioned
-Throughput, but that is a capacity purchase rather than a hard billing ceiling.
-
-### 3. Admin-passcode hygiene
+### 4. Admin-passcode hygiene
 
 The passcode is in Secret Manager (`nami-passcode:latest`). To rotate:
 
@@ -94,15 +96,15 @@ gcloud run services update nami --region=asia-northeast1 \
     --update-secrets=PASSCODE=nami-passcode:latest
 ```
 
-Cloud Run will roll the revision and existing admin cookies will be invalidated automatically — `set_admin_cookie` in [app/api/security.py](../app/api/security.py) signs with the current passcode, so old cookies fail signature verification.
+Cloud Run rolls the revision and invalidates existing admin cookies automatically — `backend/crates/nami-server/src/auth.rs` signs with the current passcode, so old cookies fail signature verification.
 
 ---
 
 ## What is NOT mitigated
 
-- **Gemini unit-price changes**: Google can change Gemini 3.8 Flash pricing unilaterally. Dynamic Shared Quota does not bound units or dollars. The in-app estimator's prices live in `app/config.py` (`PRICE_INPUT_PER_MTOK` / `PRICE_OUTPUT_PER_MTOK` overridable via env). They intentionally use the $1.50/$7.50 rates that begin after the introductory period ends on 2026-12-31; thinking tokens are booked at the output rate. Re-check both defaults whenever Google reprices the model.
+- **Gemini unit-price changes**: Google can change Gemini pricing unilaterally. The in-app estimator's prices live in `backend/crates/nami-core/src/config.rs` (`PRICE_INPUT_PER_MTOK` / `PRICE_OUTPUT_PER_MTOK`, overridable via env, defaulting to `$1.50/$7.50` per 1M tokens with thinking tokens booked at the output rate). Re-check both defaults whenever Google reprices the model.
 - **Cache infrastructure failure**: if the GCS bucket becomes unwritable, every request becomes a cache miss. The billing alert catches this within 24 hrs.
-- **Side-channel cost**: yfinance is free but rate-limited; Firestore reads/writes are sub-cent at this scale; Cloud Run egress on free-tier-adjacent volumes. Negligible.
+- **Side-channel cost**: Yahoo Finance / MOF JGB / FRED are free; Firestore reads/writes and GCS cache storage stay inside free-tier limits.
 
 ---
 
@@ -110,7 +112,8 @@ Cloud Run will roll the revision and existing admin cookies will be invalidated 
 
 | risk | mitigation | mitigated by |
 |---|---|---|
-| Anonymous visitor spam Gemini → $1000 bill | Paid-run and estimated-cost breakers cap daily exposure | Code (budget gates + GCS cache) |
+| Anonymous visitor spam Gemini → runaway bill | Paid-run (`60/day`) and estimated-cost (`$5/day`) breakers + GCS cache | Code (`nami-llm/src/metering.rs`) |
+| Unbounded Docker / GCS storage growth | Artifact Registry `keep-recent-3` cleanup + GCS TTL lifecycles | GCP Artifact Registry + GCS |
+| Over-provisioned Cloud Run / paid Cloud Build VMs | Pure-Rust `1 vCPU / 512 MiB` sizing + free-tier `e2-standard-2` Cloud Build | `cloudbuild.yaml` |
 | Admin passcode leak | Rotate passcode in Secret Manager | Operator action |
-| Logic bug bypasses gate | Monthly budget alert at $20 | GCP billing budget (Console) |
-| Pricing change / cache outage | Conservative in-app cost breaker plus billing alerts | Code + GCP Billing |
+| Logic bug bypasses gate | Monthly budget alert (`1,500 JPY` / `~$10`) | GCP Billing Budget |

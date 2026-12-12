@@ -1,10 +1,13 @@
-import { memo } from "react";
+import { lazy, memo, Suspense, useRef, useState } from "react";
+import { scenarioLength } from "../scenarioInput";
 import type { RefObject } from "react";
 import { AsOfDatePicker } from "../AsOfDatePicker";
 import { ChoiceGroup } from "../ChoiceGroup";
 import type { ScenarioDraftMode } from "../holdings";
 import { useLanguage } from "../i18n";
 import type { AccessResponse, SampleScenario } from "../types";
+
+const PresetBrowser = lazy(() => import("./PresetBrowser"));
 
 export const ScenarioPanel = memo(function ScenarioPanel({
   access,
@@ -42,24 +45,47 @@ export const ScenarioPanel = memo(function ScenarioPanel({
   const { lang, ja, t } = useLanguage();
   const isAdmin = access?.access_mode === "admin";
   const canEditText = Boolean(access);
-  const chipScenarios = scenarios;
+  const [browse, setBrowse] = useState(false);
+  const browseButton = useRef<HTMLButtonElement>(null);
+  const chipScenarios = scenarios.slice(0, 3);
+  if (selectedScenario && !chipScenarios.some((s) => s.key === selectedScenario.key)) {
+    chipScenarios[2] = selectedScenario;
+  }
   const seededName =
     selectedScenario && lang === "ja"
       ? ja?.samples[selectedScenario.key]?.name ?? selectedScenario.name
       : selectedScenario?.name;
   const seededFrom = scenarioDraftMode === "custom" && seededName ? seededName : null;
-  const runDisabled = isRunning || !scenarioText.trim();
+  const { length, valid } = scenarioLength(scenarioText);
+  const invalid = scenarioDraftMode === "custom" && !valid;
+  const runDisabled = isRunning || invalid || !scenarioText.trim();
   const customChoice = "__custom__";
   const scenarioChoice = scenarioDraftMode === "custom" ? customChoice : scenarioKey;
   return (
     <section className="scenario-card">
+      <div className="composer-heading">
       <h2>
         {isAdmin ? t("Author or seed a stress narrative") : t("Explore a stress narrative")}
       </h2>
-      {chipScenarios.length ? (
+      <button className="ghost-button browse-presets" type="button" ref={browseButton}
+        aria-expanded={browse} onClick={() => setBrowse(!browse)}>
+        {browse ? (lang === "ja" ? "閉じる" : "Close") : lang === "ja"
+          ? "一覧・検索 (" + scenarios.length + ")" : "Browse all (" + scenarios.length + ")"}
+      </button>
+      </div>
+      {browse && <Suspense fallback={<progress />}>
+        <PresetBrowser scenarios={scenarios} selected={scenarioChoice}
+          onDismiss={() => { setBrowse(false); browseButton.current?.focus(); }}
+          onSelect={(key) => {
+            onSelectScenario(key);
+            setBrowse(false);
+            textareaRef?.current?.focus();
+          }} />
+      </Suspense>}
+      {chipScenarios.length && !browse ? (
         <div className="scenario-chips-wrap">
           <ChoiceGroup
-            ariaLabel="Example scenarios"
+            ariaLabel={lang === "ja" ? "サンプルシナリオ一覧" : "Example scenarios"}
             className="scenario-chips"
             optionClassName="chip"
             value={scenarioChoice}
@@ -105,12 +131,14 @@ export const ScenarioPanel = memo(function ScenarioPanel({
           </div>
           <textarea
             id="scenario-text-input"
+            aria-invalid={invalid}
+            aria-describedby={scenarioDraftMode === "custom" ? "draft-length" : undefined}
             ref={textareaRef}
             className="scenario-text-input"
             value={scenarioText}
             onChange={(event) => setScenarioText(event.target.value)}
             onKeyDown={(event) => {
-              if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !runDisabled) {
+              if (!event.nativeEvent.isComposing && (event.metaKey || event.ctrlKey) && event.key === "Enter" && !runDisabled) {
                 event.preventDefault();
                 onRun();
               }
@@ -119,6 +147,12 @@ export const ScenarioPanel = memo(function ScenarioPanel({
             disabled={!canEditText}
             placeholder={t("Describe a market shock in plain English.")}
           />
+          {scenarioDraftMode === "custom" && (
+            <small id="draft-length" className="field-note" role="status">
+              {invalid ? (lang === "ja" ? "10〜2,000文字で入力してください。" : "Use 10–2,000 characters. ") : ""}
+              {length.toLocaleString(lang)} / 2,000
+            </small>
+          )}
         </div>
       </div>
       <div className="scenario-controls">

@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use chrono::{Duration, NaiveDate, Utc};
+#[cfg(test)]
+use chrono::Duration;
+use chrono::{NaiveDate, Utc};
 use futures_util::future::join_all;
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -23,36 +25,46 @@ use nami_core::events::{
     events_version, filter_events_as_of, load_events, summarize_events, EventSummary,
     HistoricalEvent,
 };
-use nami_core::hashing::{default_regression_spec, scenario_cache_key, ScenarioCacheKeyInput};
+use nami_core::hashing::{
+    default_regression_spec, horizon_scenario_cache_key, scenario_cache_key, HorizonCacheKeyInput,
+    ScenarioCacheKeyInput,
+};
 use nami_core::matrix::{BetaMatrix, EventReturnsMatrix, TickerRegressionStats, TimeSeriesMatrix};
-use nami_core::portfolio::{sample_benchmark, sample_portfolios, Portfolio, CASH_TICKER};
+use nami_core::portfolio::{
+    sample_benchmark, sample_portfolios, Portfolio, CASH_TICKER, MAX_PORTFOLIO_POSITIONS,
+};
 use nami_core::samples::{scenario_fallback_events, scenario_fallback_tags, SAMPLE_SCENARIOS};
 use nami_core::schemas::{
     AnalogEventReturns, AnalogReplay, AnalogReplayEntry, AnalogSelection, BookProfileNameFit,
-    BookProfileResponse, EventsReplayResponse, EventsReplayRow, FactorShock, MarkResult,
-    NarrativeMode, PnLUncertainty, RegressionQuality, ScenarioResult, ShockAdjustment,
-    ShockAdjustmentKind, ShockCompletionResponse, ShockEditScope, StressPackResponse,
-    SupportedLanguage, TickerRegressionQuality,
+    BookProfileResponse, EventsReplayResponse, EventsReplayRow, FactorShock,
+    HorizonCheckpointInput, HorizonPathResponse, HorizonWeightMode, MarkResult, NarrativeMode,
+    OptimizationBookMode, OptimizationGoal, OptimizerBound, OptimizerView, PnLUncertainty,
+    PortfolioOptimizeResponse, RegressionQuality, RollingEnvelopeRow, ScenarioResult,
+    ShockAdjustment, ShockAdjustmentKind, ShockCompletionResponse, ShockEditScope,
+    StressPackResponse, SupportedLanguage, TickerRegressionQuality,
 };
 use nami_core::traits::{JsonCache, MarketDataProvider, ProgressSink};
 use nami_core::universe::{
-    factor_prompt_descriptions, factor_universe_version, FactorPromptDescription, FACTORS,
+    factor_by_name, factor_prompt_descriptions, factor_unit_for_column, factor_universe_version,
+    FactorPromptDescription, FactorReturnUnit, FACTORS,
 };
-use nami_core::{MIN_REGRESSION_WEEKS, REGRESSION_ESTIMATOR_ID};
-use nami_data::{
-    convert_weekly_returns_to_usd, fetch_factor_returns_with_history, fetch_regime_indicators,
-    mark_book, WarmCache,
-};
+use nami_core::{HORIZON_PROMPT_VERSION, MIN_REGRESSION_WEEKS, REGRESSION_ESTIMATOR_ID};
+use nami_data::{convert_weekly_returns_to_usd, fetch_regime_indicators, mark_book, WarmCache};
 use nami_math::{
-    analog_replay_pnl, build_market_regime_context, complete_and_score_shocks,
-    compute_envelope_from_matrix, compute_severity_ladder, empirical_shocks_for_tags,
-    envelope_from_map, envelope_to_map, estimate_betas_for_portfolio, generate_risk_diagnostics,
-    portfolio_idio_band, portfolio_pnl, score_stress_pack, select_vintage_factors,
-    shrunk_covariance, validate_factor_overrides, validate_shock_proposal,
-    warm_full_conditional_explainer, StressScenarioSpec, DEFAULT_MIN_BACKGROUND_ROWS,
+    analog_replay_pnl_in_basis, build_market_regime_context, build_universe_fitting_portfolio,
+    complete_and_score_shocks, compute_envelope_from_matrix, compute_horizon_path,
+    compute_rolling_horizon_envelope, compute_severity_ladder_coherent, empirical_shocks_for_tags,
+    envelope_from_map, envelope_to_map, estimate_betas_stats_and_residuals_tiered,
+    fit_equity_relative_basis, generate_risk_diagnostics_with_cov, localize_diagnostics_ja,
+    merge_jgb_macro_context, optimize_portfolio_math, portfolio_idio_band_empirical, portfolio_pnl,
+    portfolio_pnl_direct_relative, scenario_inputs_from_stress_pack, score_stress_pack_in_basis,
+    select_vintage_factors, shrunk_covariance, validate_factor_overrides,
+    validate_horizon_proposal, validate_shock_proposal, warm_full_conditional_explainer,
+    HorizonPathComputeInput, OptimizePortfolioInput, OptimizerScenarioInput, RelativeBasis,
+    StressScenarioSpec, DEFAULT_MIN_BACKGROUND_ROWS,
 };
 
-use crate::gemini_client::{GeminiService, ProposeShocksRequest};
+use crate::gemini_client::{GeminiService, ProposeHorizonShocksRequest, ProposeShocksRequest};
 use crate::prompts::PROMPT_VERSION;
 
 /// Minimum eligible historical analog events required for envelope construction.
@@ -325,8 +337,39 @@ pub fn compute_scenario_cache_key(
     )
 }
 
+/// Guard wrapping a background `tokio::task::JoinHandle` that aborts the task if dropped
+/// before being explicitly awaited (e.g., on early `?` error or client disconnect cancellation).
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn join(mut self) -> std::result::Result<T, tokio::task::JoinError> {
+        let handle = self
+            .0
+            .take()
+            .expect("AbortOnDrop handle taken at most once");
+        handle.await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn checked_next_day(date: NaiveDate) -> Result<NaiveDate> {
+    date.checked_add_days(chrono::Days::new(1))
+        .ok_or_else(|| NamiError::Validation(format!("Market date '{date}' is out of range.")))
+}
+
 /// Resolve the display benchmark ticker: explicit request wins, else portfolio's
-/// benchmark, else the sample portfolio's configured benchmark.
+/// benchmark, else the sample portfolio's configured benchmark. Invalid symbols are ignored.
 pub fn resolve_benchmark(
     portfolio: &Portfolio,
     resolved_key: &str,
@@ -335,7 +378,9 @@ pub fn resolve_benchmark(
     if let Some(b) = benchmark {
         if !b.is_empty() {
             let trimmed = b.trim().to_ascii_uppercase();
-            return if trimmed.is_empty() {
+            return if trimmed.is_empty()
+                || nami_core::portfolio::validate_ticker_symbol(&trimmed).is_err()
+            {
                 None
             } else {
                 Some(trimmed)
@@ -344,7 +389,7 @@ pub fn resolve_benchmark(
     }
     if let Some(ref b) = portfolio.benchmark {
         let trimmed = b.trim().to_ascii_uppercase();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && nami_core::portfolio::validate_ticker_symbol(&trimmed).is_ok() {
             return Some(trimmed);
         }
     }
@@ -428,54 +473,68 @@ async fn apply_mtm(
     Ok(result)
 }
 
+struct FittedBookModel {
+    basis: RelativeBasis,
+    betas_rel: BetaMatrix,
+    stats: IndexMap<String, TickerRegressionStats>,
+    residuals: TimeSeriesMatrix,
+}
+
 fn estimate_betas_cash_aware(
     portfolio: &Portfolio,
     config: &Config,
     factor_returns: &TimeSeriesMatrix,
     ticker_returns: &TimeSeriesMatrix,
-) -> Result<(BetaMatrix, IndexMap<String, TickerRegressionStats>)> {
-    if !portfolio.holdings.contains_key(CASH_TICKER) {
-        return estimate_betas_for_portfolio(
-            portfolio,
-            ticker_returns,
-            factor_returns,
-            config.ridge_alpha,
-            MIN_REGRESSION_WEEKS,
-        );
-    }
-
-    let market_holdings: IndexMap<String, f64> = portfolio
-        .holdings
-        .iter()
-        .filter(|(t, _)| t.as_str() != CASH_TICKER)
-        .map(|(t, &w)| (t.clone(), w))
-        .collect();
-    let raw_total: f64 = market_holdings.values().sum();
-    let total = if raw_total == 0.0 { 1.0 } else { raw_total };
-    let normalized: IndexMap<String, f64> = market_holdings
-        .into_iter()
-        .map(|(t, w)| (t, w / total))
-        .collect();
-    let beta_portfolio = Portfolio::new(
-        portfolio.name.clone(),
-        portfolio.description.clone(),
-        normalized,
-        portfolio.benchmark.clone(),
-    )?;
-
-    let (mut betas, stats) = estimate_betas_for_portfolio(
-        &beta_portfolio,
+) -> Result<(
+    BetaMatrix,
+    IndexMap<String, TickerRegressionStats>,
+    TimeSeriesMatrix,
+)> {
+    let (mut betas, stats, residuals) = estimate_betas_stats_and_residuals_tiered(
         ticker_returns,
         factor_returns,
         config.ridge_alpha,
         MIN_REGRESSION_WEEKS,
     )?;
 
-    // Inject all-zero CASH beta row; stats deliberately carries NO entry for CASH.
-    let n_factors = betas.factors.len();
-    betas.tickers.push(CASH_TICKER.to_string());
-    betas.rows.push(vec![0.0_f64; n_factors]);
-    Ok((betas, stats))
+    let mut missing: Vec<String> = portfolio
+        .market_tickers()
+        .into_iter()
+        .filter(|t| betas.ticker_index(t).is_none())
+        .collect();
+    if !missing.is_empty() {
+        missing.sort();
+        return Err(NamiError::Internal(format!(
+            "yfinance returned no data for these portfolio tickers: {missing:?}"
+        )));
+    }
+
+    if portfolio.holdings.contains_key(CASH_TICKER) && betas.ticker_index(CASH_TICKER).is_none() {
+        // Inject all-zero CASH beta row; stats and residuals deliberately carry NO entry for CASH.
+        let n_factors = betas.factors.len();
+        betas.tickers.push(CASH_TICKER.to_string());
+        betas.rows.push(vec![0.0_f64; n_factors]);
+    }
+
+    Ok((betas, stats, residuals))
+}
+
+fn fit_book_model_in_relative_basis(
+    portfolio: &Portfolio,
+    config: &Config,
+    factor_returns_abs: &TimeSeriesMatrix,
+    ticker_returns: &TimeSeriesMatrix,
+) -> Result<FittedBookModel> {
+    let basis = fit_equity_relative_basis(factor_returns_abs)?;
+    let factor_returns_rel = basis.transform_returns(factor_returns_abs);
+    let (betas_rel, stats, residuals) =
+        estimate_betas_cash_aware(portfolio, config, &factor_returns_rel, ticker_returns)?;
+    Ok(FittedBookModel {
+        basis,
+        betas_rel,
+        stats,
+        residuals,
+    })
 }
 
 fn apply_vintage_factor_filter(
@@ -593,13 +652,15 @@ fn build_per_event_records(
 
 fn build_analog_replay(
     portfolio: &Portfolio,
-    betas: &BetaMatrix,
+    betas_rel: &BetaMatrix,
+    basis: &RelativeBasis,
     returns_matrix: &EventReturnsMatrix,
 ) -> AnalogReplay {
     let mut entries = Vec::with_capacity(returns_matrix.event_ids.len());
     for (idx, event_id) in returns_matrix.event_ids.iter().enumerate() {
         let row_map = returns_matrix.row_map(idx);
-        let (replay_pnl, covered) = analog_replay_pnl(portfolio, betas, &row_map);
+        let (replay_pnl, covered) =
+            analog_replay_pnl_in_basis(portfolio, betas_rel, basis, &row_map);
         entries.push(AnalogReplayEntry {
             event_id: event_id.clone(),
             replay_pnl,
@@ -620,19 +681,33 @@ fn build_analog_replay(
 }
 
 fn build_pnl_uncertainty(
+    residuals: Option<&TimeSeriesMatrix>,
     stats: &IndexMap<String, TickerRegressionStats>,
     holdings: &IndexMap<String, f64>,
     window_calendar_days: &[i64],
+    horizon_weeks_override: Option<f64>,
 ) -> Option<PnLUncertainty> {
-    if window_calendar_days.is_empty() {
-        return None;
-    }
-    let horizon_weeks = median_i64(window_calendar_days) / 7.0;
-    let (weekly, band) = portfolio_idio_band(stats, holdings, horizon_weeks);
+    let horizon_weeks = horizon_weeks_override
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .or_else(|| {
+            if window_calendar_days.is_empty() {
+                None
+            } else {
+                Some(median_i64(window_calendar_days) / 7.0)
+            }
+        })?;
+    let (weekly, band, method) = portfolio_idio_band_empirical(
+        residuals,
+        stats,
+        holdings,
+        horizon_weeks,
+        MIN_REGRESSION_WEEKS,
+    );
     Some(PnLUncertainty {
         band_1sigma: band,
         portfolio_idio_vol_weekly: weekly,
         horizon_weeks,
+        idio_vol_method: Some(method.to_string()),
     })
 }
 
@@ -673,7 +748,7 @@ async fn try_benchmark_overlay(
 ) -> Result<ScenarioResult> {
     let is_backdated = result.market_date < latest_market_date();
     let yf_end = if is_backdated {
-        Some(result.market_date + Duration::days(1))
+        Some(checked_next_day(result.market_date)?)
     } else {
         None
     };
@@ -693,34 +768,35 @@ async fn try_benchmark_overlay(
         None
     };
 
+    let owned_factor_returns;
+    let factor_returns: &TimeSeriesMatrix = match prefetched_factor_returns {
+        Some(fr) => fr,
+        None => {
+            let (fr, _) = if let Some(cutoff) = yf_end {
+                deps.warm_cache
+                    .get_vintage_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        cutoff,
+                        deps.market.as_ref(),
+                    )
+                    .await?
+            } else {
+                deps.warm_cache
+                    .get_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        deps.market.as_ref(),
+                    )
+                    .await?
+            };
+            owned_factor_returns = fr;
+            &owned_factor_returns
+        }
+    };
+    let basis = fit_equity_relative_basis(factor_returns)?;
+
     let bench_betas = match cached_betas {
         Some(b) => b,
         None => {
-            let owned_factor_returns;
-            let factor_returns: &TimeSeriesMatrix = match prefetched_factor_returns {
-                Some(fr) => fr,
-                None => {
-                    let (fr, _) = if is_backdated {
-                        fetch_factor_returns_with_history(
-                            deps.market.as_ref(),
-                            deps.config.beta_lookback_weeks,
-                            yf_end,
-                            DEFAULT_MIN_BACKGROUND_ROWS,
-                        )
-                        .await?
-                    } else {
-                        deps.warm_cache
-                            .get_factor_returns_with_history(
-                                deps.config.beta_lookback_weeks,
-                                deps.market.as_ref(),
-                            )
-                            .await?
-                    };
-                    owned_factor_returns = fr;
-                    &owned_factor_returns
-                }
-            };
-
             let owned_bench_returns;
             let benchmark_returns: &TimeSeriesMatrix = match prefetched_benchmark_returns {
                 Some(br) => br,
@@ -734,17 +810,20 @@ async fn try_benchmark_overlay(
                             Some(deps.config.beta_lookback_weeks),
                         )
                         .await?;
-                    owned_bench_returns = bench_prices.pct_change_weekly();
+                    let local_bench = bench_prices.pct_change_weekly();
+                    owned_bench_returns =
+                        convert_weekly_returns_to_usd(&local_bench, deps.market.as_ref(), yf_end)
+                            .await?;
                     &owned_bench_returns
                 }
             };
 
-            let (betas, _) = estimate_betas_for_portfolio(
+            let factor_returns_rel = basis.transform_returns(factor_returns);
+            let (betas, _, _) = estimate_betas_cash_aware(
                 &bench_portfolio,
+                &deps.config,
+                &factor_returns_rel,
                 benchmark_returns,
-                factor_returns,
-                deps.config.ridge_alpha,
-                MIN_REGRESSION_WEEKS,
             )?;
 
             if !is_backdated {
@@ -760,15 +839,33 @@ async fn try_benchmark_overlay(
         }
     };
 
-    // Only apply shocks whose factor exists in the benchmark's vintage beta matrix.
-    let mut bench_shocks: IndexMap<String, f64> = IndexMap::new();
+    // Price benchmark on the exact same explicit relative-basis shocks as the portfolio
+    // so active_return = portfolio_pnl - benchmark_pnl is apples-to-apples.
+    let mut bench_shocks_abs: IndexMap<String, f64> = IndexMap::new();
     for fs in &result.factor_shocks {
-        if bench_betas.factor_index(&fs.factor).is_some() {
-            bench_shocks.insert(fs.factor.clone(), fs.shock);
+        if bench_betas.factor_index(&fs.factor).is_some()
+            && fs.shock.is_finite()
+            && fs.shock.abs() > 1e-12
+        {
+            bench_shocks_abs.insert(fs.factor.clone(), fs.shock);
         }
     }
+    let bench_shocks_priced =
+        if bench_shocks_abs.contains_key(&basis.market) || basis.loadings.is_empty() {
+            basis
+                .to_relative(&bench_shocks_abs)
+                .unwrap_or(bench_shocks_abs)
+        } else {
+            bench_shocks_abs
+        };
 
-    let bench_pnl = portfolio_pnl(&bench_portfolio, &bench_betas, &bench_shocks, None, None)?;
+    let bench_pnl = portfolio_pnl(
+        &bench_portfolio,
+        &bench_betas,
+        &bench_shocks_priced,
+        None,
+        None,
+    )?;
     let active_return = result.portfolio_pnl.total_pnl - bench_pnl.total_pnl;
     result.benchmark_ticker = Some(benchmark_ticker.to_string());
     result.benchmark_pnl = Some(bench_pnl);
@@ -821,6 +918,12 @@ pub async fn run_scenario(
     // 1. Single live-date anchor so runs crossing 16:00 ET stay self-consistent.
     let live_as_of = latest_market_date();
     let requested_as_of = req.market_date.unwrap_or(live_as_of);
+    if requested_as_of < nami_core::calendar::min_market_date() {
+        return Err(NamiError::Validation(format!(
+            "as_of_date ({requested_as_of}) is earlier than the minimum supported market date ({}).",
+            nami_core::calendar::min_market_date()
+        )));
+    }
     let effective_as_of = resolve_effective_market_date(requested_as_of, live_as_of);
     let is_backdated = effective_as_of < live_as_of;
     let use_analog_only = is_backdated || req.pinned_event_ids.is_some();
@@ -914,7 +1017,7 @@ pub async fn run_scenario(
 
     let mut factor_universe_desc = factor_prompt_descriptions(None);
     let yf_end = if is_backdated {
-        Some(effective_as_of + Duration::days(1))
+        Some(checked_next_day(effective_as_of)?)
     } else {
         None
     };
@@ -922,19 +1025,19 @@ pub async fn run_scenario(
     // 6. Concurrent market fetch (portfolio prices, benchmark background task,
     //    factor returns+history, and fail-open regime indicators).
     progress.stage("market", "start");
-    let benchmark_handle: Option<tokio::task::JoinHandle<Result<TimeSeriesMatrix>>> =
+    let benchmark_handle: Option<AbortOnDrop<Result<TimeSeriesMatrix>>> =
         benchmark_ticker.clone().map(|bt| {
             let market = Arc::clone(&deps.market);
             let lookback = deps.config.beta_lookback_weeks;
-            tokio::spawn(async move {
+            AbortOnDrop::new(tokio::spawn(async move {
                 market
                     .fetch_weekly_prices(&[bt], None, yf_end, Some(lookback))
                     .await
-            })
+            }))
         });
 
     let market_tickers = portfolio_obj.market_tickers();
-    let (prices_res, factors_res, regime_prices, fred_curves) = tokio::join!(
+    let (prices_res, factors_res, regime_prices, fred_curves, jgb_curves) = tokio::join!(
         deps.market.fetch_weekly_prices(
             &market_tickers,
             None,
@@ -942,14 +1045,14 @@ pub async fn run_scenario(
             Some(deps.config.beta_lookback_weeks),
         ),
         async {
-            if is_backdated {
-                fetch_factor_returns_with_history(
-                    deps.market.as_ref(),
-                    deps.config.beta_lookback_weeks,
-                    yf_end,
-                    DEFAULT_MIN_BACKGROUND_ROWS,
-                )
-                .await
+            if let Some(cutoff) = yf_end {
+                deps.warm_cache
+                    .get_vintage_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        cutoff,
+                        deps.market.as_ref(),
+                    )
+                    .await
             } else {
                 deps.warm_cache
                     .get_factor_returns_with_history(
@@ -969,6 +1072,7 @@ pub async fn run_scenario(
             }
         },
         deps.warm_cache.get_fred_macro_curves(),
+        deps.warm_cache.get_jgb_macro_curves(),
     );
 
     let ticker_prices = prices_res?;
@@ -985,14 +1089,18 @@ pub async fn run_scenario(
         Vec::new()
     };
 
-    // 8. Market regime context snapshot.
-    let market_context = build_market_regime_context(
+    // 8. Market regime context snapshot (including vintage-safe US FRED + Japan MOF JGB curves).
+    let market_context = merge_jgb_macro_context(
+        build_market_regime_context(
+            effective_as_of,
+            Some(&factor_returns),
+            Some(&ticker_prices),
+            Some(&portfolio_obj.holdings),
+            regime_prices.as_ref(),
+            fred_curves.as_ref(),
+        ),
+        jgb_curves.as_ref(),
         effective_as_of,
-        Some(&factor_returns),
-        Some(&ticker_prices),
-        Some(&portfolio_obj.holdings),
-        regime_prices.as_ref(),
-        fred_curves.as_ref(),
     );
     progress.stage("market", "done");
 
@@ -1003,34 +1111,34 @@ pub async fn run_scenario(
     let prep_factor_returns = factor_returns.clone();
     let prep_factor_history = factor_history.clone();
 
-    let betas_handle: tokio::task::JoinHandle<
-        Result<(BetaMatrix, IndexMap<String, TickerRegressionStats>)>,
-    > = tokio::spawn(async move {
-        let local_returns = ticker_prices.pct_change_weekly();
-        let t_returns =
-            convert_weekly_returns_to_usd(&local_returns, prep_market.as_ref(), yf_end).await?;
-        tokio::task::spawn_blocking(move || {
-            let (betas, stats) = estimate_betas_cash_aware(
-                &prep_portfolio,
-                &prep_config,
-                &prep_factor_returns,
-                &t_returns,
-            )?;
-            if let Some(ref hist) = prep_factor_history {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    warm_full_conditional_explainer(
-                        &betas,
-                        &prep_portfolio.holdings,
-                        hist,
-                        DEFAULT_MIN_BACKGROUND_ROWS,
-                    );
-                }));
-            }
-            Ok((betas, stats))
-        })
-        .await
-        .map_err(|e| NamiError::Internal(format!("Beta preparation task failed: {e}")))?
-    });
+    let betas_handle: AbortOnDrop<Result<FittedBookModel>> =
+        AbortOnDrop::new(tokio::spawn(async move {
+            let local_returns = ticker_prices.pct_change_weekly();
+            let t_returns =
+                convert_weekly_returns_to_usd(&local_returns, prep_market.as_ref(), yf_end).await?;
+            tokio::task::spawn_blocking(move || {
+                let model = fit_book_model_in_relative_basis(
+                    &prep_portfolio,
+                    &prep_config,
+                    &prep_factor_returns,
+                    &t_returns,
+                )?;
+                if let Some(ref hist) = prep_factor_history {
+                    let rel_hist = model.basis.transform_returns(hist);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        warm_full_conditional_explainer(
+                            &model.betas_rel,
+                            &prep_portfolio.holdings,
+                            &rel_hist,
+                            DEFAULT_MIN_BACKGROUND_ROWS,
+                        );
+                    }));
+                }
+                Ok(model)
+            })
+            .await
+            .map_err(|e| NamiError::Internal(format!("Beta preparation task failed: {e}")))?
+        }));
 
     // 10. Analog selection (pinned or LLM) + registry & cardinality validation.
     progress.stage("analogs", "start");
@@ -1141,22 +1249,28 @@ pub async fn run_scenario(
         .await?;
     progress.stage("narrative", "done");
 
-    // 13. Join background betas & compute analog replay.
+    // 13. Join background betas & compute analog replay in the relative basis.
     progress.stage("betas", "start");
-    let (betas, regression_stats) = betas_handle
+    let model = betas_handle
+        .join()
         .await
         .map_err(|e| NamiError::Internal(format!("Beta preparation task join failed: {e}")))??;
-    let analog_replay = build_analog_replay(&portfolio_obj, &betas, &returns_matrix);
+    let analog_replay = build_analog_replay(
+        &portfolio_obj,
+        &model.betas_rel,
+        &model.basis,
+        &returns_matrix,
+    );
     progress.stage("betas", "done");
 
-    // 14. Attribution (filter vintage-dropped factors, strip CASH periphery, run in spawn_blocking).
+    // 14. Attribution & completed pricing (filter vintage-dropped factors, strip CASH periphery).
     progress.stage("attribution", "start");
     let vintage_dropped_set: HashSet<&str> =
         vintage_dropped_factors.iter().map(String::as_str).collect();
     let mut applied_factor_shocks: IndexMap<String, f64> = IndexMap::new();
     for fs in &shock_out.factor_shocks {
         if !vintage_dropped_set.contains(fs.factor.as_str())
-            || betas.factor_index(&fs.factor).is_some()
+            || model.betas_rel.factor_index(&fs.factor).is_some()
         {
             applied_factor_shocks.insert(fs.factor.clone(), fs.shock);
         }
@@ -1168,17 +1282,45 @@ pub async fn run_scenario(
         }
     }
 
+    let window_days: Vec<i64> = per_event_returns
+        .iter()
+        .map(|r| r.window_calendar_days)
+        .collect();
+    let pnl_uncertainty = build_pnl_uncertainty(
+        Some(&model.residuals),
+        &model.stats,
+        &portfolio_obj.holdings,
+        &window_days,
+        shock_out.horizon_weeks,
+    );
+    let horizon_weeks = pnl_uncertainty
+        .as_ref()
+        .map(|u| u.horizon_weeks)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(4.0);
+
+    let full_cov_pair = shrunk_covariance(&factor_returns).ok();
+
     let pnl_portfolio = portfolio_obj.clone();
-    let pnl_betas = betas.clone();
+    let pnl_betas = model.betas_rel.clone();
+    let pnl_basis = model.basis.clone();
     let pnl_history = factor_history.clone();
-    let portfolio_pnl_model = tokio::task::spawn_blocking(move || {
-        portfolio_pnl(
+    let pnl_cov_pair = full_cov_pair.clone();
+    let (portfolio_pnl_model, shock_completion) = tokio::task::spawn_blocking(move || {
+        let cov_ref = pnl_cov_pair.as_ref().map(|(c, _)| c);
+        let delta = pnl_cov_pair.as_ref().map(|(_, d)| *d).unwrap_or(0.0);
+        let direct = portfolio_pnl_direct_relative(
             &pnl_portfolio,
             &pnl_betas,
+            &pnl_basis,
             &applied_factor_shocks,
             Some(&applied_periphery_shocks),
             pnl_history.as_ref(),
-        )
+            cov_ref,
+            delta,
+            horizon_weeks,
+        )?;
+        Ok::<_, NamiError>((direct.pnl, direct.completion))
     })
     .await
     .map_err(|e| NamiError::Internal(format!("Attribution task join failed: {e}")))??;
@@ -1186,25 +1328,19 @@ pub async fn run_scenario(
 
     // 15. Analytical summary blocks & diagnostics.
     let factor_envelope = envelope_to_map(&envelope);
-    let regression_quality = build_regression_quality(&regression_stats, &deps.config);
-    let window_days: Vec<i64> = per_event_returns
-        .iter()
-        .map(|r| r.window_calendar_days)
-        .collect();
-    let pnl_uncertainty =
-        build_pnl_uncertainty(&regression_stats, &portfolio_obj.holdings, &window_days);
-    let periphery_total: f64 = portfolio_pnl_model.by_ticker_periphery.values().sum();
-    let severity_ladder = compute_severity_ladder(
-        &portfolio_obj,
-        &betas,
+    let regression_quality = build_regression_quality(&model.stats, &deps.config);
+    let severity_ladder = compute_severity_ladder_coherent(
+        portfolio_pnl_model.total_pnl,
         &shock_out.factor_shocks,
         &factor_envelope,
-        periphery_total,
+        shock_out.mild_scale,
+        shock_out.severe_scale,
     );
-    let risk_diagnostics = generate_risk_diagnostics(
+    let mut risk_diagnostics = generate_risk_diagnostics_with_cov(
         &shock_out.factor_shocks,
         &envelope,
         factor_history.as_ref(),
+        full_cov_pair.as_ref().map(|(c, _)| c),
         &portfolio_pnl_model,
         Some(&portfolio_obj.holdings),
         Some(&shock_out.periphery_shocks),
@@ -1212,6 +1348,9 @@ pub async fn run_scenario(
         Some(&analog_replay),
         pnl_uncertainty.as_ref().map(|u| u.horizon_weeks),
     );
+    if req.language == SupportedLanguage::Ja {
+        localize_diagnostics_ja(&mut risk_diagnostics);
+    }
 
     // 16. Canonical return-space result (no MTM dollar outputs or benchmark overlay).
     let canonical = ScenarioResult {
@@ -1262,6 +1401,7 @@ pub async fn run_scenario(
         benchmark_pnl: None,
         active_return: None,
         language: req.language,
+        shock_completion,
     };
 
     put_json_best_effort(deps, &key, &canonical).await;
@@ -1280,9 +1420,21 @@ pub async fn run_scenario(
     let mut benchmark_returns: Option<TimeSeriesMatrix> = None;
     let mut benchmark_failed = false;
     if let Some(handle) = benchmark_handle {
-        match handle.await {
+        match handle.join().await {
             Ok(Ok(bench_prices)) => {
-                benchmark_returns = Some(bench_prices.pct_change_weekly());
+                let local_bench = bench_prices.pct_change_weekly();
+                match convert_weekly_returns_to_usd(&local_bench, deps.market.as_ref(), yf_end)
+                    .await
+                {
+                    Ok(usd_bench) => benchmark_returns = Some(usd_bench),
+                    Err(err) => {
+                        tracing::warn!(
+                            "Benchmark FX conversion unavailable for {:?}: {err}",
+                            benchmark_ticker
+                        );
+                        benchmark_failed = true;
+                    }
+                }
             }
             Ok(Err(err)) => {
                 tracing::warn!(
@@ -1334,6 +1486,10 @@ pub async fn adjust_scenario_shocks(
             "Exactly one of `overrides` or `adjustment_text` must be set.".to_string(),
         ));
     }
+
+    // Validate cache_key format before touching the hot LRU or GCS cache.
+    nami_data::validate_document_id(&req.cache_key)
+        .map_err(|_| NamiError::Validation("Invalid cache_key format.".to_string()))?;
 
     // Required canonical lookup: backend outages surface distinctly as
     // ScenarioCacheUnavailable rather than Expired.
@@ -1411,9 +1567,13 @@ pub async fn adjust_scenario_shocks(
         let mut reasonings = IndexMap::new();
         for (factor, &val) in overrides {
             if canonical_shocks.get(factor).copied() != Some(val) {
+                let formatted = match factor_unit_for_column(factor) {
+                    FactorReturnUnit::YieldChange => format!("{:+.0} bps", val * 10_000.0),
+                    _ => format!("{val:.4}"),
+                };
                 reasonings.insert(
                     factor.clone(),
-                    format!("Manual override: {factor} set to {val:.4}."),
+                    format!("Manual override: {factor} set to {formatted}."),
                 );
             }
         }
@@ -1472,7 +1632,7 @@ pub async fn adjust_scenario_shocks(
     // Vintage-controlled market refetch.
     let canonical_is_backdated = canonical.market_date < latest_market_date();
     let yf_end = if canonical_is_backdated {
-        Some(canonical.market_date + Duration::days(1))
+        Some(checked_next_day(canonical.market_date)?)
     } else {
         None
     };
@@ -1486,14 +1646,14 @@ pub async fn adjust_scenario_shocks(
             Some(deps.config.beta_lookback_weeks),
         ),
         async {
-            if canonical_is_backdated {
-                fetch_factor_returns_with_history(
-                    deps.market.as_ref(),
-                    deps.config.beta_lookback_weeks,
-                    yf_end,
-                    DEFAULT_MIN_BACKGROUND_ROWS,
-                )
-                .await
+            if let Some(cutoff) = yf_end {
+                deps.warm_cache
+                    .get_vintage_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        cutoff,
+                        deps.market.as_ref(),
+                    )
+                    .await
             } else {
                 deps.warm_cache
                     .get_factor_returns_with_history(
@@ -1536,7 +1696,19 @@ pub async fn adjust_scenario_shocks(
     if let Some(res) = bench_res {
         match res {
             Ok(bench_prices) => {
-                adj_benchmark_returns = Some(bench_prices.pct_change_weekly());
+                let local_bench = bench_prices.pct_change_weekly();
+                match convert_weekly_returns_to_usd(&local_bench, deps.market.as_ref(), yf_end)
+                    .await
+                {
+                    Ok(usd_bench) => adj_benchmark_returns = Some(usd_bench),
+                    Err(err) => {
+                        tracing::warn!(
+                            "Benchmark FX conversion unavailable for {:?} during adjust: {err}",
+                            benchmark_ticker
+                        );
+                        adj_benchmark_failed = true;
+                    }
+                }
             }
             Err(err) => {
                 tracing::warn!(
@@ -1559,14 +1731,37 @@ pub async fn adjust_scenario_shocks(
         .map(|ps| (ps.ticker.clone(), ps.shock))
         .collect();
 
+    let window_days: Vec<i64> = canonical
+        .analog_event_returns
+        .as_ref()
+        .map(|recs| recs.iter().map(|r| r.window_calendar_days).collect())
+        .unwrap_or_default();
+    let canonical_horizon_override = canonical
+        .pnl_uncertainty
+        .as_ref()
+        .map(|u| u.horizon_weeks)
+        .filter(|h| h.is_finite() && *h > 0.0);
+    let horizon_weeks = canonical_horizon_override
+        .or_else(|| {
+            if window_days.is_empty() {
+                None
+            } else {
+                Some(median_i64(&window_days) / 7.0)
+            }
+        })
+        .unwrap_or(4.0);
+
+    let full_cov_pair = shrunk_covariance(&factor_returns).ok();
+
     let pnl_portfolio = portfolio_obj.clone();
     let pnl_config = deps.config.clone();
     let pnl_factor_returns = factor_returns.clone();
     let pnl_factor_history = factor_history.clone();
     let pnl_new_shocks = new_shocks.clone();
+    let pnl_cov_pair = full_cov_pair.clone();
 
-    let (betas, regression_stats, portfolio_pnl_model) = tokio::task::spawn_blocking(move || {
-        let (betas, stats) = estimate_betas_cash_aware(
+    let (model, portfolio_pnl_model, shock_completion) = tokio::task::spawn_blocking(move || {
+        let model = fit_book_model_in_relative_basis(
             &pnl_portfolio,
             &pnl_config,
             &pnl_factor_returns,
@@ -1574,18 +1769,26 @@ pub async fn adjust_scenario_shocks(
         )?;
         let mut applied_shocks = IndexMap::new();
         for (factor, val) in &pnl_new_shocks {
-            if !adj_dropped_factors.contains(factor) || betas.factor_index(factor).is_some() {
+            if !adj_dropped_factors.contains(factor)
+                || model.betas_rel.factor_index(factor).is_some()
+            {
                 applied_shocks.insert(factor.clone(), *val);
             }
         }
-        let pnl = portfolio_pnl(
+        let cov_ref = pnl_cov_pair.as_ref().map(|(c, _)| c);
+        let delta = pnl_cov_pair.as_ref().map(|(_, d)| *d).unwrap_or(0.0);
+        let direct = portfolio_pnl_direct_relative(
             &pnl_portfolio,
-            &betas,
+            &model.betas_rel,
+            &model.basis,
             &applied_shocks,
             Some(&periph_map),
             pnl_factor_history.as_ref(),
+            cov_ref,
+            delta,
+            horizon_weeks,
         )?;
-        Ok::<_, NamiError>((betas, stats, pnl))
+        Ok::<_, NamiError>((model, direct.pnl, direct.completion))
     })
     .await
     .map_err(|e| NamiError::Internal(format!("Adjustment computation task failed: {e}")))??;
@@ -1622,29 +1825,32 @@ pub async fn adjust_scenario_shocks(
         changed_factors: changed,
     };
 
-    let regression_quality = build_regression_quality(&regression_stats, &deps.config);
-    let window_days: Vec<i64> = canonical
-        .analog_event_returns
-        .as_ref()
-        .map(|recs| recs.iter().map(|r| r.window_calendar_days).collect())
-        .unwrap_or_default();
+    let regression_quality = build_regression_quality(&model.stats, &deps.config);
     let pnl_uncertainty = build_pnl_uncertainty(
-        &regression_stats,
+        Some(&model.residuals),
+        &model.stats,
         &canonical.portfolio_holdings,
         &window_days,
+        canonical_horizon_override,
     );
-    let periphery_total: f64 = portfolio_pnl_model.by_ticker_periphery.values().sum();
-    let severity_ladder = compute_severity_ladder(
-        &portfolio_obj,
-        &betas,
+    let severity_ladder = compute_severity_ladder_coherent(
+        portfolio_pnl_model.total_pnl,
         &new_factor_shocks,
         &canonical.factor_envelope,
-        periphery_total,
+        canonical
+            .severity_ladder
+            .as_ref()
+            .and_then(|l| l.mild_scale),
+        canonical
+            .severity_ladder
+            .as_ref()
+            .and_then(|l| l.severe_scale),
     );
-    let risk_diagnostics = generate_risk_diagnostics(
+    let mut risk_diagnostics = generate_risk_diagnostics_with_cov(
         &new_factor_shocks,
         &canonical_envelope,
         factor_history.as_ref(),
+        full_cov_pair.as_ref().map(|(c, _)| c),
         &portfolio_pnl_model,
         Some(&canonical.portfolio_holdings),
         Some(&canonical.periphery_shocks),
@@ -1652,6 +1858,9 @@ pub async fn adjust_scenario_shocks(
         canonical.analog_replay.as_ref(),
         pnl_uncertainty.as_ref().map(|u| u.horizon_weeks),
     );
+    if canonical.language == SupportedLanguage::Ja {
+        localize_diagnostics_ja(&mut risk_diagnostics);
+    }
 
     // Clone canonical so narrative, citations, analogs, periphery, envelope,
     // analog_event_returns, analog_replay, selected_event_ids, narrative_mode,
@@ -1663,6 +1872,7 @@ pub async fn adjust_scenario_shocks(
     adjusted.regression_quality = Some(regression_quality);
     adjusted.pnl_uncertainty = pnl_uncertainty;
     adjusted.severity_ladder = Some(severity_ladder);
+    adjusted.shock_completion = shock_completion;
     adjusted.adjustment_history.push(new_entry);
 
     let qty_for_mtm = adjusted.position_quantities.clone();
@@ -1695,28 +1905,52 @@ pub async fn adjust_scenario_shocks(
 // LLM-free analytics surfaces
 // ---------------------------------------------------------------------------
 
-async fn book_betas(
+async fn book_betas_as_of(
     deps: &ScenarioEngineDeps,
     book: &Portfolio,
-) -> Result<(BetaMatrix, IndexMap<String, TickerRegressionStats>, String)> {
+    as_of_date: Option<NaiveDate>,
+) -> Result<(FittedBookModel, String)> {
+    let live_as_of = latest_market_date();
+    let yf_end = match as_of_date.filter(|&d| d < live_as_of) {
+        Some(d) => {
+            nami_core::calendar::validate_market_date(d, live_as_of)?;
+            Some(checked_next_day(d)?)
+        }
+        None => None,
+    };
+
     let market_tickers = book.market_tickers();
     let (prices_res, factors_res) = tokio::join!(
         deps.market.fetch_weekly_prices(
             &market_tickers,
             None,
-            None,
+            yf_end,
             Some(deps.config.beta_lookback_weeks),
         ),
-        deps.warm_cache.get_factor_returns_with_history(
-            deps.config.beta_lookback_weeks,
-            deps.market.as_ref(),
-        ),
+        async {
+            if let Some(cutoff) = yf_end {
+                deps.warm_cache
+                    .get_vintage_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        cutoff,
+                        deps.market.as_ref(),
+                    )
+                    .await
+            } else {
+                deps.warm_cache
+                    .get_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        deps.market.as_ref(),
+                    )
+                    .await
+            }
+        },
     );
     let prices = prices_res?;
     let (factor_returns, _history) = factors_res?;
     let local_returns = prices.pct_change_weekly();
     let ticker_returns =
-        convert_weekly_returns_to_usd(&local_returns, deps.market.as_ref(), None).await?;
+        convert_weekly_returns_to_usd(&local_returns, deps.market.as_ref(), yf_end).await?;
     let as_of = ticker_returns
         .dates
         .iter()
@@ -1731,40 +1965,46 @@ async fn book_betas(
 
     let book_owned = book.clone();
     let config_owned = deps.config.clone();
-    let (betas, stats) = tokio::task::spawn_blocking(move || {
-        estimate_betas_cash_aware(&book_owned, &config_owned, &factor_returns, &ticker_returns)
+    let model = tokio::task::spawn_blocking(move || {
+        fit_book_model_in_relative_basis(
+            &book_owned,
+            &config_owned,
+            &factor_returns,
+            &ticker_returns,
+        )
     })
     .await
     .map_err(|e| NamiError::Internal(format!("Book betas task failed: {e}")))??;
 
-    Ok((betas, stats, as_of))
+    Ok((model, as_of))
 }
 
-/// LLM-free pre-scenario book profile: portfolio factor exposures, per-name fit
-/// quality sorted descending by weight, and weekly ±1σ idio dispersion floor.
+/// LLM-free pre-scenario book profile: portfolio factor exposures (absolute-unit equivalent
+/// of the relative-basis ridge model, so `E . s_abs == E_rel . s_rel` identically), per-name
+/// fit quality sorted descending by `|weight|`, and weekly ±1σ empirical idio vol.
 pub async fn compute_book_profile(
     deps: &ScenarioEngineDeps,
     portfolio: &Portfolio,
 ) -> Result<BookProfileResponse> {
-    let (betas, stats, as_of) = book_betas(deps, portfolio).await?;
-    let factor_exposures = betas.portfolio_exposures(&portfolio.holdings);
-    let idio_band_weekly: f64 = stats
-        .iter()
-        .map(|(t, s)| {
-            let w = portfolio.holdings.get(t).copied().unwrap_or(0.0);
-            (w * s.idio_vol_weekly).powi(2)
-        })
-        .sum::<f64>()
-        .sqrt();
+    let (model, as_of) = book_betas_as_of(deps, portfolio, None).await?;
+    let rel_exposures = model.betas_rel.portfolio_exposures(&portfolio.holdings);
+    let factor_exposures = model.basis.exposures_to_absolute(&rel_exposures);
+    let (idio_band_weekly, _, _) = portfolio_idio_band_empirical(
+        Some(&model.residuals),
+        &model.stats,
+        &portfolio.holdings,
+        1.0,
+        MIN_REGRESSION_WEEKS,
+    );
 
     let mut sorted_holdings: Vec<(&String, f64)> =
         portfolio.holdings.iter().map(|(t, &w)| (t, w)).collect();
-    sorted_holdings.sort_by(|a, b| b.1.total_cmp(&a.1));
+    sorted_holdings.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
 
     let per_name: Vec<BookProfileNameFit> = sorted_holdings
         .into_iter()
         .map(|(ticker, weight)| {
-            let s = stats.get(ticker);
+            let s = model.stats.get(ticker);
             BookProfileNameFit {
                 ticker: ticker.clone(),
                 weight,
@@ -1782,22 +2022,22 @@ pub async fn compute_book_profile(
         factor_exposures,
         per_name,
         idio_band_weekly,
-        n_factors: betas.factors.len(),
+        n_factors: model.betas_rel.factors.len(),
     })
 }
 
 /// LLM-free all-events replay: pushes every registry event's realized factor
-/// returns through the portfolio's current betas, sorted worst-first.
+/// returns through the portfolio's relative-basis betas, sorted worst-first.
 pub async fn compute_events_replay(
     deps: &ScenarioEngineDeps,
     portfolio: &Portfolio,
 ) -> Result<EventsReplayResponse> {
-    let (betas_res, matrix_res) = tokio::join!(
-        book_betas(deps, portfolio),
+    let (model_res, matrix_res) = tokio::join!(
+        book_betas_as_of(deps, portfolio, None),
         deps.warm_cache
             .get_event_returns_matrix(deps.market.as_ref()),
     );
-    let (betas, _stats, as_of) = betas_res?;
+    let (model, as_of) = model_res?;
     let matrix = matrix_res?;
     let events = load_events()?;
 
@@ -1807,7 +2047,8 @@ pub async fn compute_events_replay(
             NamiError::Internal(format!("Event '{event_id}' missing from registry"))
         })?;
         let row_map = matrix.row_map(idx);
-        let (replay_pnl, covered) = analog_replay_pnl(portfolio, &betas, &row_map);
+        let (replay_pnl, covered) =
+            analog_replay_pnl_in_basis(portfolio, &model.betas_rel, &model.basis, &row_map);
         per_event.push(EventsReplayRow {
             event_id: event.id.clone(),
             name: event.name.clone(),
@@ -1824,34 +2065,64 @@ pub async fn compute_events_replay(
     Ok(EventsReplayResponse {
         portfolio_name: portfolio.name.clone(),
         as_of,
-        n_factors: betas.factors.len(),
+        n_factors: model.betas_rel.factors.len(),
         per_event,
     })
 }
 
-/// Zero-LLM coherent scenario completion + Mahalanobis plausibility score.
+/// Zero-LLM coherent scenario completion + Mahalanobis / Student-t(5) plausibility score.
+/// Supports optional point-in-time `as_of_date` so backdated coherence checks use vintage
+/// covariance and vintage betas with zero look-ahead leakage.
 pub async fn compute_shock_completion(
     deps: &ScenarioEngineDeps,
     anchors: &IndexMap<String, f64>,
     horizon_weeks: f64,
     exposures: Option<&IndexMap<String, f64>>,
     portfolio: Option<&Portfolio>,
+    as_of_date: Option<NaiveDate>,
 ) -> Result<ShockCompletionResponse> {
+    let live_as_of = latest_market_date();
+    let end_exclusive = match as_of_date.filter(|&d| d < live_as_of) {
+        Some(d) => {
+            nami_core::calendar::validate_market_date(d, live_as_of)?;
+            Some(checked_next_day(d)?)
+        }
+        None => None,
+    };
+
+    // On backdated vintages where pre-launch canonical factors (e.g. XLC before 2019)
+    // were excluded from the vintage covariance matrix, drop those valid-but-unlaunched
+    // keys while preserving unknown/typo keys so `complete_and_score_shocks` still fails closed.
+    let filter_vintage_anchors =
+        |cov: &nami_core::matrix::CovarianceMatrix| -> IndexMap<String, f64> {
+            if end_exclusive.is_none() {
+                return anchors.clone();
+            }
+            anchors
+                .iter()
+                .filter(|(k, _)| cov.index_of(k).is_some() || factor_by_name(k).is_none())
+                .map(|(k, &v)| (k.clone(), v))
+                .collect()
+        };
+
     if exposures.is_none() {
         if let Some(book) = portfolio {
-            let (cov_res, betas_res) = tokio::join!(
-                deps.warm_cache.get_factor_covariance(
+            let (cov_res, model_res) = tokio::join!(
+                deps.warm_cache.get_factor_covariance_for_vintage(
                     deps.config.beta_lookback_weeks,
+                    end_exclusive,
                     deps.market.as_ref(),
                     shrunk_covariance,
                 ),
-                book_betas(deps, book),
+                book_betas_as_of(deps, book, as_of_date),
             );
             let (cov, delta) = cov_res?;
-            let (betas, _stats, _as_of) = betas_res?;
-            let resolved_exposures = betas.portfolio_exposures(&book.holdings);
+            let (model, _as_of) = model_res?;
+            let rel_exp = model.betas_rel.portfolio_exposures(&book.holdings);
+            let resolved_exposures = model.basis.exposures_to_absolute(&rel_exp);
+            let vintage_anchors = filter_vintage_anchors(&cov);
             return complete_and_score_shocks(
-                anchors,
+                &vintage_anchors,
                 &cov,
                 delta,
                 horizon_weeks,
@@ -1862,13 +2133,15 @@ pub async fn compute_shock_completion(
 
     let (cov, delta) = deps
         .warm_cache
-        .get_factor_covariance(
+        .get_factor_covariance_for_vintage(
             deps.config.beta_lookback_weeks,
+            end_exclusive,
             deps.market.as_ref(),
             shrunk_covariance,
         )
         .await?;
-    complete_and_score_shocks(anchors, &cov, delta, horizon_weeks, exposures)
+    let vintage_anchors = filter_vintage_anchors(&cov);
+    complete_and_score_shocks(&vintage_anchors, &cov, delta, horizon_weeks, exposures)
 }
 
 struct MacroTemplate {
@@ -1878,23 +2151,25 @@ struct MacroTemplate {
 }
 
 fn extract_macro_template(cached_payload: &Value) -> Option<MacroTemplate> {
-    let raw_shocks = cached_payload.get("factor_shocks")?.as_array()?;
-    if raw_shocks.is_empty() {
-        return None;
-    }
     let mut shocks = IndexMap::new();
-    for item in raw_shocks {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(factor) = obj.get("factor").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(val) = obj.get("shock").and_then(Value::as_f64) else {
-            continue;
-        };
-        if val.is_finite() {
-            shocks.insert(factor.to_string(), val);
+
+    if let Some(raw_shocks) = cached_payload
+        .get("factor_shocks")
+        .and_then(Value::as_array)
+    {
+        for item in raw_shocks {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(factor) = obj.get("factor").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(val) = obj.get("shock").and_then(Value::as_f64) else {
+                continue;
+            };
+            if val.is_finite() && val.abs() > 1e-12 {
+                shocks.insert(factor.to_string(), val);
+            }
         }
     }
     if shocks.is_empty() {
@@ -1988,70 +2263,17 @@ async fn lookup_cached_sample_market_shocks(
     None
 }
 
-/// Zero-LLM 9-scenario Stress Pack for any portfolio (sample or custom).
-///
-/// Concurrently fetches portfolio betas, the full historical event matrix, and
-/// optional benchmark betas; reuses today's cached macro shocks across the 4
-/// sample books (stripping periphery shocks and truncating narratives to 240
-/// chars), falling back transparently to empirical historical-analog medians.
-pub async fn compute_stress_pack(
+async fn collect_stress_pack_specs(
     deps: &ScenarioEngineDeps,
-    portfolio: &Portfolio,
-    benchmark: Option<&str>,
-) -> Result<StressPackResponse> {
-    let benchmark_ticker = resolve_benchmark(portfolio, "custom", benchmark);
-    let live_as_of = latest_market_date();
-
-    let (betas_res, matrix_res, bench_betas) = tokio::join!(
-        book_betas(deps, portfolio),
-        deps.warm_cache
-            .get_event_returns_matrix(deps.market.as_ref()),
-        async {
-            let bt = benchmark_ticker.as_deref()?;
-            if let Some(cached) = deps.warm_cache.get_cached_benchmark_betas(
-                bt,
-                live_as_of,
-                deps.config.beta_lookback_weeks,
-                deps.config.ridge_alpha,
-            ) {
-                return Some(cached);
-            }
-            let mut h = IndexMap::new();
-            h.insert(bt.to_string(), 1.0);
-            let Ok(bench_portfolio) = Portfolio::new(bt, format!("Benchmark {bt}"), h, None) else {
-                return None;
-            };
-            match book_betas(deps, &bench_portfolio).await {
-                Ok((b_betas, _stats, _as_of)) => {
-                    deps.warm_cache.remember_benchmark_betas(
-                        bt,
-                        live_as_of,
-                        deps.config.beta_lookback_weeks,
-                        deps.config.ridge_alpha,
-                        b_betas.clone(),
-                    );
-                    Some(b_betas)
-                }
-                Err(err) => {
-                    tracing::warn!("Stress-pack benchmark betas unavailable for {bt}: {err}");
-                    None
-                }
-            }
-        },
-    );
-
-    let (betas, _stats, as_of) = betas_res?;
-    let matrix = matrix_res?;
-    let events = load_events()?;
-    let samples = sample_portfolios()?;
-
-    // Parallelize template lookups across the 9 curated scenarios while preserving
-    // canonical scenario order (natively Send via Semaphore + join_all).
+    matrix: &EventReturnsMatrix,
+    events: &IndexMap<String, HistoricalEvent>,
+    samples: &IndexMap<String, Portfolio>,
+    live_as_of: NaiveDate,
+) -> Vec<StressScenarioSpec> {
     let concurrency = STRESS_PACK_MAX_CONCURRENT_LOOKUPS
         .min(SAMPLE_SCENARIOS.len())
         .max(1);
     let sem = Arc::new(Semaphore::new(concurrency));
-    let matrix_ref = &matrix;
     let indexed_specs: Vec<(usize, StressScenarioSpec)> =
         join_all(SAMPLE_SCENARIOS.iter().enumerate().map(|(idx, sc)| {
             let sem = Arc::clone(&sem);
@@ -2079,7 +2301,7 @@ pub async fn compute_stress_pack(
                             };
                             let preferred_ids = scenario_fallback_events(sc.key);
                             let (emp_shocks, matched_ids) =
-                                empirical_shocks_for_tags(matrix_ref, events, tags, preferred_ids);
+                                empirical_shocks_for_tags(matrix, events, tags, preferred_ids);
                             StressScenarioSpec {
                                 key: sc.key.to_string(),
                                 name: sc.name.to_string(),
@@ -2098,16 +2320,952 @@ pub async fn compute_stress_pack(
 
     let mut ordered = indexed_specs;
     ordered.sort_by_key(|(idx, _)| *idx);
-    let specs: Vec<StressScenarioSpec> = ordered.into_iter().map(|(_, s)| s).collect();
+    ordered.into_iter().map(|(_, s)| s).collect()
+}
 
-    Ok(score_stress_pack(
+/// Zero-LLM 9-scenario Stress Pack for any portfolio (sample or custom).
+///
+/// Concurrently fetches portfolio betas, the full historical event matrix, and
+/// optional benchmark betas; reuses today's cached macro shocks across the 4
+/// sample books (stripping periphery shocks and truncating narratives to 240
+/// chars), falling back transparently to empirical historical-analog medians.
+pub async fn compute_stress_pack(
+    deps: &ScenarioEngineDeps,
+    portfolio: &Portfolio,
+    benchmark: Option<&str>,
+) -> Result<StressPackResponse> {
+    let benchmark_ticker = resolve_benchmark(portfolio, "custom", benchmark);
+    let live_as_of = latest_market_date();
+
+    let (model_res, matrix_res, bench_betas) = tokio::join!(
+        book_betas_as_of(deps, portfolio, None),
+        deps.warm_cache
+            .get_event_returns_matrix(deps.market.as_ref()),
+        async {
+            let bt = benchmark_ticker.as_deref()?;
+            if let Some(cached) = deps.warm_cache.get_cached_benchmark_betas(
+                bt,
+                live_as_of,
+                deps.config.beta_lookback_weeks,
+                deps.config.ridge_alpha,
+            ) {
+                return Some(cached);
+            }
+            let mut h = IndexMap::new();
+            h.insert(bt.to_string(), 1.0);
+            let Ok(bench_portfolio) = Portfolio::new(bt, format!("Benchmark {bt}"), h, None) else {
+                return None;
+            };
+            match book_betas_as_of(deps, &bench_portfolio, None).await {
+                Ok((b_model, _as_of)) => {
+                    deps.warm_cache.remember_benchmark_betas(
+                        bt,
+                        live_as_of,
+                        deps.config.beta_lookback_weeks,
+                        deps.config.ridge_alpha,
+                        b_model.betas_rel.clone(),
+                    );
+                    Some(b_model.betas_rel)
+                }
+                Err(err) => {
+                    tracing::warn!("Stress-pack benchmark betas unavailable for {bt}: {err}");
+                    None
+                }
+            }
+        },
+    );
+
+    let (model, as_of) = model_res?;
+    let matrix = matrix_res?;
+    let events = load_events()?;
+    let samples = sample_portfolios()?;
+    let specs = collect_stress_pack_specs(deps, &matrix, events, samples, live_as_of).await;
+
+    Ok(score_stress_pack_in_basis(
         portfolio,
-        &betas,
+        &model.betas_rel,
+        Some(&model.basis),
         &specs,
         &as_of,
         benchmark_ticker.as_deref(),
         bench_betas.as_ref(),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 63: Factor-Risk & Stress-Aware Portfolio Optimizer (Zero-LLM)
+// ---------------------------------------------------------------------------
+
+/// Input parameters for [`optimize_portfolio`].
+#[derive(Debug, Clone)]
+pub struct OptimizePortfolioEngineRequest {
+    pub portfolio: Portfolio,
+    pub portfolio_key: String,
+    pub benchmark: Option<String>,
+    pub portfolio_nav: Option<f64>,
+    pub as_of_date: Option<NaiveDate>,
+    pub goal: OptimizationGoal,
+    pub book_mode: OptimizationBookMode,
+    pub candidate_tickers: Vec<String>,
+    pub max_weight: Option<f64>,
+    pub min_weight: Option<f64>,
+    pub max_gross_exposure: Option<f64>,
+    pub max_turnover: Option<f64>,
+    pub min_position_weight: f64,
+    pub transaction_cost_bps: f64,
+    pub risk_aversion: Option<f64>,
+    pub factor_bounds: IndexMap<String, OptimizerBound>,
+    pub ticker_bounds: IndexMap<String, OptimizerBound>,
+    pub locked_tickers: Vec<String>,
+    pub excluded_tickers: Vec<String>,
+    pub max_stress_loss: Option<f64>,
+    pub stress_scenario_keys: Vec<String>,
+    pub custom_stress_shocks: Option<IndexMap<String, f64>>,
+    pub views: Vec<OptimizerView>,
+    pub include_frontier: bool,
+}
+
+/// Zero-LLM factor-risk & stress-aware portfolio optimizer orchestrator.
+///
+/// Concurrently fits `ridge-rel-v4` betas on the union of current holdings and
+/// candidate hedge sleeves, loads the Ledoit–Wolf factor covariance + 9 Stress Pack
+/// scenarios + optional benchmark betas, and runs [`optimize_portfolio_math`] off
+/// the async runtime via `spawn_blocking`.
+pub async fn optimize_portfolio(
+    deps: &ScenarioEngineDeps,
+    req: &OptimizePortfolioEngineRequest,
+    progress: &dyn ProgressSink,
+) -> Result<PortfolioOptimizeResponse> {
+    let live_as_of = latest_market_date();
+    let is_backdated = req.as_of_date.is_some_and(|d| d < live_as_of);
+    let yf_end = match req.as_of_date.filter(|&d| d < live_as_of) {
+        Some(d) => {
+            nami_core::calendar::validate_market_date(d, live_as_of)?;
+            Some(checked_next_day(d)?)
+        }
+        None => None,
+    };
+    let benchmark_ticker =
+        resolve_benchmark(&req.portfolio, &req.portfolio_key, req.benchmark.as_deref());
+
+    // Build deduplicated ordered universe: starting holdings + candidate hedges.
+    let mut universe_tickers: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut current_holdings: IndexMap<String, f64> = IndexMap::new();
+    for (ticker, &w) in &req.portfolio.holdings {
+        let up = ticker.trim().to_ascii_uppercase();
+        if seen.insert(up.clone()) {
+            universe_tickers.push(up.clone());
+        }
+        *current_holdings.entry(up).or_insert(0.0) += w;
+    }
+
+    let mut candidate_set: HashSet<String> = HashSet::new();
+    for raw in &req.candidate_tickers {
+        let up = raw.trim().to_ascii_uppercase();
+        if nami_core::portfolio::validate_ticker_symbol(&up).is_err() {
+            return Err(NamiError::Validation(format!(
+                "Invalid candidate ticker '{raw}'."
+            )));
+        }
+        if seen.insert(up.clone()) {
+            universe_tickers.push(up.clone());
+            candidate_set.insert(up);
+        }
+    }
+
+    if universe_tickers.len() > MAX_PORTFOLIO_POSITIONS {
+        return Err(NamiError::Validation(format!(
+            "Combined holdings + candidates ({}) exceeds maximum of {MAX_PORTFOLIO_POSITIONS} positions.",
+            universe_tickers.len()
+        )));
+    }
+
+    let fit_portfolio = build_universe_fitting_portfolio(
+        &req.portfolio.name,
+        &universe_tickers,
+        benchmark_ticker.clone(),
+    )?;
+
+    let bench_in_universe = benchmark_ticker
+        .as_deref()
+        .is_some_and(|bt| universe_tickers.iter().any(|t| t.eq_ignore_ascii_case(bt)));
+
+    progress.stage("market", "start");
+    let (model_res, cov_res, matrix_res, bench_res) = tokio::join!(
+        book_betas_as_of(deps, &fit_portfolio, req.as_of_date),
+        async {
+            if let Some(cutoff) = yf_end {
+                let (fr, hist_opt) = deps
+                    .warm_cache
+                    .get_vintage_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        cutoff,
+                        deps.market.as_ref(),
+                    )
+                    .await?;
+                let source = hist_opt.unwrap_or(fr);
+                let (cov, _delta) = shrunk_covariance(&source)?;
+                Ok::<_, NamiError>(cov)
+            } else {
+                let (cov, _delta) = deps
+                    .warm_cache
+                    .get_factor_covariance(
+                        deps.config.beta_lookback_weeks,
+                        deps.market.as_ref(),
+                        shrunk_covariance,
+                    )
+                    .await?;
+                Ok(cov)
+            }
+        },
+        deps.warm_cache
+            .get_event_returns_matrix(deps.market.as_ref()),
+        async {
+            if bench_in_universe {
+                return None;
+            }
+            let bt = benchmark_ticker.as_deref()?;
+            if !is_backdated {
+                if let Some(cached) = deps.warm_cache.get_cached_benchmark_betas(
+                    bt,
+                    live_as_of,
+                    deps.config.beta_lookback_weeks,
+                    deps.config.ridge_alpha,
+                ) {
+                    return Some((cached, None));
+                }
+            }
+            let mut h = IndexMap::new();
+            h.insert(bt.to_string(), 1.0);
+            let Ok(bench_portfolio) = Portfolio::new(bt, format!("Benchmark {bt}"), h, None) else {
+                return None;
+            };
+            match book_betas_as_of(deps, &bench_portfolio, req.as_of_date).await {
+                Ok((b_model, _)) => {
+                    if !is_backdated {
+                        deps.warm_cache.remember_benchmark_betas(
+                            bt,
+                            live_as_of,
+                            deps.config.beta_lookback_weeks,
+                            deps.config.ridge_alpha,
+                            b_model.betas_rel.clone(),
+                        );
+                    }
+                    let idio = b_model.stats.get(bt).map(|s| s.idio_vol_weekly);
+                    Some((b_model.betas_rel, idio))
+                }
+                Err(err) => {
+                    tracing::warn!("Optimizer benchmark betas unavailable for {bt}: {err}");
+                    None
+                }
+            }
+        },
+    );
+    progress.stage("market", "done");
+
+    let (model, as_of) = model_res?;
+    let cov_1w_abs = cov_res?;
+    let matrix = matrix_res?;
+
+    progress.stage("stress_pack", "start");
+    let events = load_events()?;
+    let samples = sample_portfolios()?;
+    let specs = collect_stress_pack_specs(deps, &matrix, events, samples, live_as_of).await;
+    let mut scenarios = scenario_inputs_from_stress_pack(&specs, &req.stress_scenario_keys);
+    if let Some(ref custom_shocks) = req.custom_stress_shocks {
+        if !custom_shocks.is_empty() {
+            let mut cleaned = IndexMap::new();
+            for (k, &v) in custom_shocks {
+                if v.is_finite() {
+                    cleaned.insert(k.trim().to_ascii_uppercase(), v);
+                }
+            }
+            if !cleaned.is_empty() {
+                scenarios.push(OptimizerScenarioInput {
+                    key: "custom_stress".to_string(),
+                    name: "Custom stress shock".to_string(),
+                    shocks_abs: cleaned,
+                    is_custom: true,
+                    include_in_objective: true,
+                    include_in_comparison: true,
+                });
+            }
+        }
+    }
+    progress.stage("stress_pack", "done");
+
+    progress.stage("optimize", "start");
+    let portfolio_name = req.portfolio.name.clone();
+    let goal = req.goal;
+    let book_mode = req.book_mode;
+    let max_weight = req.max_weight;
+    let min_weight = req.min_weight;
+    let max_gross_exposure = req.max_gross_exposure;
+    let max_turnover = req.max_turnover;
+    let min_position_weight = req.min_position_weight;
+    let transaction_cost_bps = req.transaction_cost_bps;
+    let risk_aversion = req.risk_aversion;
+    let factor_bounds = req.factor_bounds.clone();
+    let ticker_bounds = req.ticker_bounds.clone();
+    let locked_tickers = req.locked_tickers.clone();
+    let excluded_tickers = req.excluded_tickers.clone();
+    let max_stress_loss = req.max_stress_loss;
+    let views = req.views.clone();
+    let include_frontier = req.include_frontier;
+    let portfolio_nav = req.portfolio_nav;
+
+    let response = tokio::task::spawn_blocking(move || {
+        optimize_portfolio_math(&OptimizePortfolioInput {
+            portfolio_name: &portfolio_name,
+            as_of: &as_of,
+            current_holdings: &current_holdings,
+            universe_tickers: &universe_tickers,
+            candidate_tickers: &candidate_set,
+            betas_rel: &model.betas_rel,
+            basis: &model.basis,
+            cov_1w_abs: &cov_1w_abs,
+            stats: &model.stats,
+            benchmark_ticker: benchmark_ticker.as_deref(),
+            benchmark_betas_rel: bench_res.as_ref().map(|(b, _)| b),
+            benchmark_idio_weekly: bench_res.as_ref().and_then(|(_, idio)| *idio),
+            portfolio_nav,
+            scenarios: &scenarios,
+            goal,
+            book_mode,
+            max_weight,
+            min_weight,
+            max_gross_exposure,
+            max_turnover,
+            min_position_weight,
+            transaction_cost_bps,
+            risk_aversion,
+            factor_bounds: &factor_bounds,
+            ticker_bounds: &ticker_bounds,
+            locked_tickers: &locked_tickers,
+            excluded_tickers: &excluded_tickers,
+            max_stress_loss,
+            views: &views,
+            include_frontier,
+        })
+    })
+    .await
+    .map_err(|e| NamiError::Internal(format!("Portfolio optimization task failed: {e}")))??;
+
+    progress.stage("optimize", "done");
+    Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 59: Multi-Horizon Macro Stress & Trajectory Pipelines
+// ---------------------------------------------------------------------------
+
+/// Input parameters for [`run_horizon_scenario`].
+#[derive(Debug, Clone)]
+pub struct RunHorizonScenarioRequest {
+    pub scenario_text: String,
+    pub horizons: Vec<(String, f64)>,
+    pub weight_mode: HorizonWeightMode,
+    pub portfolio: Portfolio,
+    pub portfolio_key: String,
+    pub market_date: Option<NaiveDate>,
+    pub benchmark: Option<String>,
+    pub language: SupportedLanguage,
+    pub skip_cache: bool,
+}
+
+/// Default tactical horizon grid (`1W`, `1M`, `3M`, `6M`, `1Y` in exact integer weeks).
+pub fn default_tactical_horizons() -> Vec<(String, f64)> {
+    vec![
+        ("1W".to_string(), 1.0),
+        ("1M".to_string(), 4.0),
+        ("3M".to_string(), 13.0),
+        ("6M".to_string(), 26.0),
+        ("1Y".to_string(), 52.0),
+    ]
+}
+
+/// Deterministic cache key for LLM multi-horizon macro scenario runs.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_horizon_cache_key(
+    scenario_text: &str,
+    portfolio_key: &str,
+    portfolio_holdings: &IndexMap<String, f64>,
+    horizons: &[(String, f64)],
+    weight_mode: HorizonWeightMode,
+    config: &Config,
+    market_date: Option<NaiveDate>,
+    benchmark_ticker: Option<&str>,
+    language: SupportedLanguage,
+) -> String {
+    let today = latest_market_date();
+    let effective_as_of = resolve_effective_market_date(market_date.unwrap_or(today), today);
+    let holdings_bt: BTreeMap<String, f64> = portfolio_holdings
+        .iter()
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    let rspec = default_regression_spec(config.beta_lookback_weeks, config.ridge_alpha);
+    horizon_scenario_cache_key(&HorizonCacheKeyInput {
+        scenario_text,
+        portfolio_key,
+        portfolio_holdings: &holdings_bt,
+        horizons,
+        weight_mode: weight_mode.as_str(),
+        market_date: effective_as_of,
+        model_id: &config.vertex_model_id,
+        horizon_prompt_version: HORIZON_PROMPT_VERSION,
+        factor_universe_version: factor_universe_version(),
+        regression_spec: &rspec,
+        benchmark_ticker,
+        structured_thinking_level: config.structured_thinking_level.as_deref(),
+        language: language.as_str(),
+    })
+}
+
+async fn fit_benchmark_betas_for_horizon(
+    deps: &ScenarioEngineDeps,
+    benchmark_ticker: Option<&str>,
+    as_of: NaiveDate,
+    is_backdated: bool,
+    yf_end: Option<NaiveDate>,
+    factor_returns: &TimeSeriesMatrix,
+    basis: &RelativeBasis,
+) -> Option<BetaMatrix> {
+    let bt = benchmark_ticker?;
+    if !is_backdated {
+        if let Some(cached) = deps.warm_cache.get_cached_benchmark_betas(
+            bt,
+            as_of,
+            deps.config.beta_lookback_weeks,
+            deps.config.ridge_alpha,
+        ) {
+            return Some(cached);
+        }
+    }
+    let bench_prices = deps
+        .market
+        .fetch_weekly_prices(
+            &[bt.to_string()],
+            None,
+            yf_end,
+            Some(deps.config.beta_lookback_weeks),
+        )
+        .await
+        .ok()?;
+    let local_bench = bench_prices.pct_change_weekly();
+    let bench_returns = convert_weekly_returns_to_usd(&local_bench, deps.market.as_ref(), yf_end)
+        .await
+        .ok()?;
+    let mut h = IndexMap::new();
+    h.insert(bt.to_string(), 1.0);
+    let bench_portfolio = Portfolio::new(bt, "Benchmark", h, None).ok()?;
+    let factor_returns_rel = basis.transform_returns(factor_returns);
+    let (betas, _, _) = estimate_betas_cash_aware(
+        &bench_portfolio,
+        &deps.config,
+        &factor_returns_rel,
+        &bench_returns,
+    )
+    .ok()?;
+    if !is_backdated {
+        deps.warm_cache.remember_benchmark_betas(
+            bt,
+            as_of,
+            deps.config.beta_lookback_weeks,
+            deps.config.ridge_alpha,
+            betas.clone(),
+        );
+    }
+    Some(betas)
+}
+
+/// Zero-LLM multi-horizon macro completion, dual plausibility, compounded path pricing, and
+/// `1e-12`-reconciled Conditional Shapley attribution (used by Sandbox & Merged Scenarios).
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_horizon_path_free(
+    deps: &ScenarioEngineDeps,
+    portfolio: &Portfolio,
+    portfolio_key: &str,
+    checkpoints: &[HorizonCheckpointInput],
+    weight_mode: HorizonWeightMode,
+    benchmark: Option<&str>,
+    as_of_date: Option<NaiveDate>,
+    source_mode: &str,
+    narrative: &str,
+    macro_assumptions: &[String],
+) -> Result<HorizonPathResponse> {
+    let live_as_of = latest_market_date();
+    if let Some(req_d) = as_of_date {
+        nami_core::calendar::validate_market_date(req_d, live_as_of)?;
+    }
+    let effective_as_of =
+        resolve_effective_market_date(as_of_date.unwrap_or(live_as_of), live_as_of);
+    let is_backdated = effective_as_of < live_as_of;
+    let yf_end = if is_backdated {
+        Some(checked_next_day(effective_as_of)?)
+    } else {
+        None
+    };
+    let benchmark_ticker = resolve_benchmark(portfolio, portfolio_key, benchmark);
+    let market_tickers = portfolio.market_tickers();
+
+    let (prices_res, factors_res, cov_res, full_curated) = tokio::join!(
+        deps.market.fetch_weekly_prices(
+            &market_tickers,
+            None,
+            yf_end,
+            Some(deps.config.beta_lookback_weeks),
+        ),
+        async {
+            if let Some(cutoff) = yf_end {
+                deps.warm_cache
+                    .get_vintage_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        cutoff,
+                        deps.market.as_ref(),
+                    )
+                    .await
+            } else {
+                deps.warm_cache
+                    .get_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        deps.market.as_ref(),
+                    )
+                    .await
+            }
+        },
+        deps.warm_cache.get_factor_covariance_for_vintage(
+            deps.config.beta_lookback_weeks,
+            yf_end,
+            deps.market.as_ref(),
+            shrunk_covariance,
+        ),
+        deps.warm_cache.get_curated_full_factor_returns(),
+    );
+
+    let ticker_prices = prices_res?;
+    let (mut factor_returns, mut factor_history) = factors_res?;
+    if is_backdated {
+        apply_vintage_factor_filter(&mut factor_returns, &mut factor_history, None);
+    }
+    let (cov_1w, shrinkage_delta) = cov_res?;
+
+    let local_returns = ticker_prices.pct_change_weekly();
+    let ticker_returns =
+        convert_weekly_returns_to_usd(&local_returns, deps.market.as_ref(), yf_end).await?;
+
+    let book_owned = portfolio.clone();
+    let config_owned = deps.config.clone();
+    let fr_for_fit = factor_returns.clone();
+    let model = tokio::task::spawn_blocking(move || {
+        fit_book_model_in_relative_basis(&book_owned, &config_owned, &fr_for_fit, &ticker_returns)
+    })
+    .await
+    .map_err(|e| NamiError::Internal(format!("Horizon beta fit failed: {e}")))??;
+
+    let bench_betas = fit_benchmark_betas_for_horizon(
+        deps,
+        benchmark_ticker.as_deref(),
+        effective_as_of,
+        is_backdated,
+        yf_end,
+        &factor_returns,
+        &model.basis,
+    )
+    .await;
+
+    let rolling_source = full_curated.unwrap_or_else(|| factor_returns.clone());
+    let portfolio_owned = portfolio.clone();
+    let portfolio_key_owned = portfolio_key.to_string();
+    let checkpoints_owned = checkpoints.to_vec();
+    let source_mode_owned = source_mode.to_string();
+    let narrative_owned = narrative.to_string();
+    let macro_assumptions_owned = macro_assumptions.to_vec();
+
+    tokio::task::spawn_blocking(move || {
+        compute_horizon_path(&HorizonPathComputeInput {
+            portfolio: &portfolio_owned,
+            portfolio_key: &portfolio_key_owned,
+            as_of: effective_as_of,
+            checkpoints: &checkpoints_owned,
+            weight_mode,
+            betas_rel: &model.betas_rel,
+            basis: &model.basis,
+            cov_1w: &cov_1w,
+            shrinkage_delta,
+            factor_history_abs: factor_history.as_ref(),
+            residuals: Some(&model.residuals),
+            stats: &model.stats,
+            rolling_history_returns: Some(&rolling_source),
+            benchmark_ticker: benchmark_ticker.as_deref(),
+            benchmark_betas_rel: bench_betas.as_ref(),
+            scenario_text: "",
+            narrative: &narrative_owned,
+            macro_assumptions: &macro_assumptions_owned,
+            citations: &[],
+            source_mode: &source_mode_owned,
+            language: SupportedLanguage::En,
+            cache_key: None,
+        })
+    })
+    .await
+    .map_err(|e| NamiError::Internal(format!("Horizon path computation failed: {e}")))?
+}
+
+/// One-shot LLM Macro-First Multi-Horizon scenario orchestrator:
+/// cache check -> parallel market + FRED + MOF JGB + rolling-H envelopes + overlapped betas
+/// -> 2-call Gemini grounded narrative + structured multi-horizon macro proposal -> deterministic
+/// horizon completion, dual plausibility, compounded path pricing, and Conditional Shapley.
+pub async fn run_horizon_scenario(
+    deps: &ScenarioEngineDeps,
+    gemini: &GeminiService,
+    req: &RunHorizonScenarioRequest,
+    progress: &dyn ProgressSink,
+) -> Result<HorizonPathResponse> {
+    let horizons = if req.horizons.is_empty() {
+        default_tactical_horizons()
+    } else {
+        req.horizons.clone()
+    };
+    if horizons.is_empty() || horizons.len() > nami_math::MAX_HORIZON_CHECKPOINTS {
+        return Err(NamiError::Validation(format!(
+            "Horizons must contain 1 to {} checkpoints; got {}",
+            nami_math::MAX_HORIZON_CHECKPOINTS,
+            horizons.len()
+        )));
+    }
+    let mut prev_h = 0.0_f64;
+    for (label, w) in &horizons {
+        if label.trim().is_empty()
+            || !w.is_finite()
+            || *w <= prev_h
+            || *w > nami_math::MAX_HORIZON_WEEKS
+        {
+            return Err(NamiError::Validation(format!(
+                "Invalid horizon slot ('{label}', {w}): must be strictly increasing in (0, {}]",
+                nami_math::MAX_HORIZON_WEEKS
+            )));
+        }
+        prev_h = *w;
+    }
+
+    let today = latest_market_date();
+    if let Some(req_d) = req.market_date {
+        nami_core::calendar::validate_market_date(req_d, today)?;
+    }
+    let effective_as_of = resolve_effective_market_date(req.market_date.unwrap_or(today), today);
+    let is_backdated = effective_as_of < today;
+    let yf_end = if is_backdated {
+        Some(checked_next_day(effective_as_of)?)
+    } else {
+        None
+    };
+
+    let benchmark_ticker =
+        resolve_benchmark(&req.portfolio, &req.portfolio_key, req.benchmark.as_deref());
+    let cache_key = compute_horizon_cache_key(
+        &req.scenario_text,
+        &req.portfolio_key,
+        &req.portfolio.holdings,
+        &horizons,
+        req.weight_mode,
+        &deps.config,
+        req.market_date,
+        benchmark_ticker.as_deref(),
+        req.language,
+    );
+    let _flight = deps.single_flight.acquire(&cache_key).await;
+
+    let ttl_hours = 24 * deps.config.llm_cache_ttl_days;
+    progress.stage("cache_check", "start");
+    if !req.skip_cache {
+        if let Some(hit) = deps.warm_cache.get_hot_scenario(&cache_key) {
+            if let Ok(mut cached_resp) = serde_json::from_value::<HorizonPathResponse>(hit) {
+                cached_resp.cache_key = Some(cache_key.clone());
+                progress.cache_hit(true);
+                progress.stage("cache_hit", "done");
+                return Ok(cached_resp);
+            }
+        }
+        if let Some(hit) = cached_json_or_miss(deps, &cache_key, ttl_hours).await {
+            if let Ok(mut cached_resp) = serde_json::from_value::<HorizonPathResponse>(hit.clone())
+            {
+                deps.warm_cache.put_hot_scenario(cache_key.clone(), hit);
+                cached_resp.cache_key = Some(cache_key.clone());
+                progress.cache_hit(true);
+                progress.stage("cache_hit", "done");
+                return Ok(cached_resp);
+            }
+        }
+    }
+    progress.cache_hit(false);
+    progress.stage("cache_check", "done");
+
+    // 1. Concurrent market + macro curves + full history fetches.
+    progress.stage("market", "start");
+    let market_tickers = req.portfolio.market_tickers();
+    let (prices_res, factors_res, cov_res, regime_prices, fred_curves, jgb_curves, full_curated) = tokio::join!(
+        deps.market.fetch_weekly_prices(
+            &market_tickers,
+            None,
+            yf_end,
+            Some(deps.config.beta_lookback_weeks),
+        ),
+        async {
+            if let Some(cutoff) = yf_end {
+                deps.warm_cache
+                    .get_vintage_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        cutoff,
+                        deps.market.as_ref(),
+                    )
+                    .await
+            } else {
+                deps.warm_cache
+                    .get_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        deps.market.as_ref(),
+                    )
+                    .await
+            }
+        },
+        deps.warm_cache.get_factor_covariance_for_vintage(
+            deps.config.beta_lookback_weeks,
+            yf_end,
+            deps.market.as_ref(),
+            shrunk_covariance,
+        ),
+        async {
+            if is_backdated {
+                fetch_regime_indicators(yf_end, REGIME_LOOKBACK_WEEKS, deps.market.as_ref()).await
+            } else {
+                deps.warm_cache
+                    .get_regime_indicators(REGIME_LOOKBACK_WEEKS, deps.market.as_ref())
+                    .await
+            }
+        },
+        deps.warm_cache.get_fred_macro_curves(),
+        deps.warm_cache.get_jgb_macro_curves(),
+        deps.warm_cache.get_curated_full_factor_returns(),
+    );
+
+    let ticker_prices = prices_res?;
+    let (mut factor_returns, mut factor_history) = factors_res?;
+    let (cov_1w, shrinkage_delta) = cov_res?;
+
+    let mut factor_universe_desc = factor_prompt_descriptions(None);
+    if is_backdated {
+        apply_vintage_factor_filter(
+            &mut factor_returns,
+            &mut factor_history,
+            Some(&mut factor_universe_desc),
+        );
+    }
+
+    let market_context = merge_jgb_macro_context(
+        build_market_regime_context(
+            effective_as_of,
+            Some(&factor_returns),
+            Some(&ticker_prices),
+            Some(&req.portfolio.holdings),
+            regime_prices.as_ref(),
+            fred_curves.as_ref(),
+        ),
+        jgb_curves.as_ref(),
+        effective_as_of,
+    );
+    progress.stage("market", "done");
+
+    // 2. Vintage rolling-H empirical envelopes + overlapped portfolio/benchmark beta prep.
+    progress.stage("envelope", "start");
+    let rolling_source = full_curated.unwrap_or_else(|| factor_returns.clone());
+    let mut envelopes_by_label: IndexMap<String, Vec<RollingEnvelopeRow>> = IndexMap::new();
+    for (label, weeks) in &horizons {
+        let rows = compute_rolling_horizon_envelope(&rolling_source, *weeks, Some(effective_as_of));
+        if !rows.is_empty() {
+            envelopes_by_label.insert(label.clone(), rows);
+        }
+    }
+    progress.stage("envelope", "done");
+
+    let prep_portfolio = req.portfolio.clone();
+    let prep_config = deps.config.clone();
+    let prep_market = Arc::clone(&deps.market);
+    let prep_fr = factor_returns.clone();
+    let prep_hist = factor_history.clone();
+    let betas_handle: AbortOnDrop<Result<FittedBookModel>> =
+        AbortOnDrop::new(tokio::spawn(async move {
+            let local_returns = ticker_prices.pct_change_weekly();
+            let t_returns =
+                convert_weekly_returns_to_usd(&local_returns, prep_market.as_ref(), yf_end).await?;
+            tokio::task::spawn_blocking(move || {
+                let model = fit_book_model_in_relative_basis(
+                    &prep_portfolio,
+                    &prep_config,
+                    &prep_fr,
+                    &t_returns,
+                )?;
+                if let Some(ref hist) = prep_hist {
+                    let rel_hist = model.basis.transform_returns(hist);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        warm_full_conditional_explainer(
+                            &model.betas_rel,
+                            &prep_portfolio.holdings,
+                            &rel_hist,
+                            DEFAULT_MIN_BACKGROUND_ROWS,
+                        );
+                    }));
+                }
+                Ok(model)
+            })
+            .await
+            .map_err(|e| NamiError::Internal(format!("Horizon beta prep failed: {e}")))?
+        }));
+
+    // 3. Gemini 2-step grounded narrative + multi-horizon macro anchor proposal.
+    progress.stage("narrative", "start");
+    let allowed_factors: IndexMap<String, usize> = cov_1w
+        .factors
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.clone(), i))
+        .collect();
+    let propose_req = ProposeHorizonShocksRequest {
+        scenario_text: &req.scenario_text,
+        portfolio: &req.portfolio,
+        horizons: &horizons,
+        factor_universe_descriptions: &factor_universe_desc,
+        rolling_envelopes: &envelopes_by_label,
+        is_backdated,
+        as_of_date: effective_as_of,
+        market_context: market_context.as_ref(),
+        language: req.language.as_str(),
+    };
+    let (proposal, citations) = gemini
+        .propose_horizon_shocks_with_retry(
+            &propose_req,
+            |out| {
+                validate_horizon_proposal(
+                    out,
+                    &horizons,
+                    &envelopes_by_label,
+                    &req.portfolio,
+                    &allowed_factors,
+                )
+            },
+            1,
+        )
+        .await?;
+    progress.stage("narrative", "done");
+
+    // 4. Join betas + fit benchmark + compute full multi-horizon trajectory.
+    progress.stage("betas", "start");
+    let model = betas_handle
+        .join()
+        .await
+        .map_err(|e| NamiError::Internal(format!("Horizon beta join failed: {e}")))??;
+    let bench_betas = fit_benchmark_betas_for_horizon(
+        deps,
+        benchmark_ticker.as_deref(),
+        effective_as_of,
+        is_backdated,
+        yf_end,
+        &factor_returns,
+        &model.basis,
+    )
+    .await;
+    progress.stage("betas", "done");
+
+    progress.stage("attribution", "start");
+    let checkpoint_inputs: Vec<HorizonCheckpointInput> = proposal
+        .checkpoints
+        .iter()
+        .zip(horizons.iter())
+        .map(|(cp, (exp_label, exp_weeks))| {
+            let macro_anchors: IndexMap<String, f64> = cp
+                .macro_anchors
+                .iter()
+                .filter(|fs| allowed_factors.contains_key(&fs.factor))
+                .map(|fs| (fs.factor.clone(), fs.shock))
+                .collect();
+            let overrides: IndexMap<String, f64> = cp
+                .overrides
+                .iter()
+                .filter(|fs| allowed_factors.contains_key(&fs.factor))
+                .map(|fs| (fs.factor.clone(), fs.shock))
+                .collect();
+            let periphery_shocks: IndexMap<String, f64> = cp
+                .periphery_shocks
+                .iter()
+                .filter(|ps| {
+                    ps.ticker != CASH_TICKER && req.portfolio.holdings.contains_key(&ps.ticker)
+                })
+                .map(|ps| (ps.ticker.clone(), ps.shock))
+                .collect();
+            HorizonCheckpointInput {
+                label: exp_label.clone(),
+                horizon_weeks: *exp_weeks,
+                macro_anchors,
+                overrides,
+                periphery_shocks,
+                narrative_note: Some(cp.narrative_note.clone()),
+            }
+        })
+        .collect();
+
+    let portfolio_owned = req.portfolio.clone();
+    let portfolio_key_owned = req.portfolio_key.clone();
+    let scenario_text_owned = req.scenario_text.clone();
+    let narrative_owned = proposal.narrative.clone();
+    let macro_assumptions_owned = proposal.macro_assumptions.clone();
+    let citations_owned = citations.clone();
+    let language = req.language;
+    let weight_mode = req.weight_mode;
+    let cache_key_owned = cache_key.clone();
+
+    let response = tokio::task::spawn_blocking(move || {
+        compute_horizon_path(&HorizonPathComputeInput {
+            portfolio: &portfolio_owned,
+            portfolio_key: &portfolio_key_owned,
+            as_of: effective_as_of,
+            checkpoints: &checkpoint_inputs,
+            weight_mode,
+            betas_rel: &model.betas_rel,
+            basis: &model.basis,
+            cov_1w: &cov_1w,
+            shrinkage_delta,
+            factor_history_abs: factor_history.as_ref(),
+            residuals: Some(&model.residuals),
+            stats: &model.stats,
+            rolling_history_returns: Some(&rolling_source),
+            benchmark_ticker: benchmark_ticker.as_deref(),
+            benchmark_betas_rel: bench_betas.as_ref(),
+            scenario_text: &scenario_text_owned,
+            narrative: &narrative_owned,
+            macro_assumptions: &macro_assumptions_owned,
+            citations: &citations_owned,
+            source_mode: "llm",
+            language,
+            cache_key: Some(cache_key_owned),
+        })
+    })
+    .await
+    .map_err(|e| NamiError::Internal(format!("Horizon attribution failed: {e}")))??;
+    progress.stage("attribution", "done");
+
+    if let Ok(val) = serde_json::to_value(&response) {
+        deps.warm_cache
+            .put_hot_scenario(cache_key.clone(), val.clone());
+        if let Err(err) = deps.scenario_cache.put_json(&cache_key, &val).await {
+            tracing::warn!(
+                cache_key = %cache_key,
+                error = %err,
+                "Failed to persist horizon scenario cache entry"
+            );
+        }
+    }
+
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -2126,6 +3284,7 @@ pub(crate) mod test_support {
         GeminiTransport, GenerateContentRequest, GenerateContentResponse, GroundingWebChunk,
         UsageTokens,
     };
+    use nami_core::universe::{factor_unit_for_column, FactorReturnUnit};
     use nami_data::InMemoryCache;
 
     #[derive(Debug, Clone)]
@@ -2144,7 +3303,7 @@ pub(crate) mod test_support {
         pub auto_adjust: bool,
     }
 
-    /// Deterministic synthetic market provider supporting full 26-factor weekly
+    /// Deterministic synthetic market provider supporting full 28-factor weekly
     /// history, regime indicators, historical analog event windows, daily MTM
     /// marks, FX series, vintage thin-factor simulation, and targeted failure injection.
     pub struct MockMarketProvider {
@@ -2369,15 +3528,28 @@ pub(crate) mod test_support {
             for t in tickers {
                 let u = Self::splitmix(Self::ticker_seed(t) ^ window_hash);
                 let ret = match t.as_str() {
-                    "^VIX" => 0.25 + u * 0.60,  // [+0.25, +0.85]
-                    "SPY" => -0.25 + u * 0.20,  // [-0.25, -0.05]
-                    "XLK" => -0.28 + u * 0.22,  // [-0.28, -0.06]
-                    "ACWI" => -0.24 + u * 0.19, // [-0.24, -0.05]
-                    "SHY" => 0.002 + u * 0.008, // [+0.002, +0.010]
-                    _ => -0.20 + u * 0.25,      // [-0.20, +0.05]
+                    "^VIX" => 0.25 + u * 0.60,    // log move [+0.25, +0.85]
+                    "^TNX" => -0.012 + u * 0.024, // yield change [-120 bps, +120 bps]
+                    "SPY" => -0.25 + u * 0.20,    // [-0.25, -0.05]
+                    "XLK" => -0.28 + u * 0.22,    // [-0.28, -0.06]
+                    "ACWI" => -0.24 + u * 0.19,   // [-0.24, -0.05]
+                    "SHY" => 0.002 + u * 0.008,   // [+0.002, +0.010]
+                    _ => -0.20 + u * 0.25,        // [-0.20, +0.05]
                 };
-                row_start.push(100.0);
-                row_end.push(100.0 * (1.0 + ret));
+                match factor_unit_for_column(t) {
+                    FactorReturnUnit::YieldChange => {
+                        row_start.push(4.0);
+                        row_end.push(4.0 + ret * 100.0);
+                    }
+                    FactorReturnUnit::LogReturn => {
+                        row_start.push(100.0);
+                        row_end.push(100.0 * ret.exp());
+                    }
+                    FactorReturnUnit::SimpleReturn => {
+                        row_start.push(100.0);
+                        row_end.push(100.0 * (1.0 + ret));
+                    }
+                }
             }
             Ok(TimeSeriesMatrix {
                 dates: vec![s, e_inc],
@@ -3276,12 +4448,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adjust_enforces_keep_or_remove_for_low_evidence_factors() {
+    async fn adjust_allows_free_tuning_for_low_evidence_factors_and_enforces_physical_bounds() {
         let market = Arc::new(MockMarketProvider::new());
         let cache = Arc::new(InMemoryCache::new());
         let deps = make_deps(market, cache.clone());
 
-        // Only 2 analogs -> every factor has count == 2 < 3 -> keep-or-remove only!
+        // Only 2 analogs -> every factor has count == 2 < 3; Phase 61 unlocks free tuning
+        // within physical sanity bounds while keeping exact 0.0 removal.
         let transport = Arc::new(DispatchGeminiTransport::standard(
             vec![
                 "covid-crash-2020".to_string(),
@@ -3306,9 +4479,26 @@ mod tests {
         )
         .unwrap();
 
-        // Trying to re-tune a count<3 factor to a different non-zero value is rejected.
+        // Re-tuning a count<3 factor to a realistic non-zero value succeeds cleanly.
+        let mut tuned_ov = IndexMap::new();
+        tuned_ov.insert("SPY".to_string(), -0.15);
+        let tuned = adjust_scenario_shocks(
+            &deps,
+            &gemini,
+            &AdjustScenarioRequest {
+                cache_key: key.clone(),
+                overrides: Some(tuned_ov),
+                adjustment_text: None,
+                benchmark: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!((tuned.factor_shocks[0].shock - (-0.15)).abs() < 1e-12);
+
+        // Physically impossible equity move (<= -95%) is still rejected.
         let mut bad_ov = IndexMap::new();
-        bad_ov.insert("SPY".to_string(), -0.15);
+        bad_ov.insert("SPY".to_string(), -0.99);
         let err = adjust_scenario_shocks(
             &deps,
             &gemini,
@@ -3323,7 +4513,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, NamiError::Validation(_)));
 
-        // Setting it to 0.0 (remove) succeeds.
+        // Setting it to 0.0 (remove) succeeds and produces exact 0.0 factor P&L.
         let mut remove_ov = IndexMap::new();
         remove_ov.insert("SPY".to_string(), 0.0);
         let ok = adjust_scenario_shocks(
@@ -3356,9 +4546,9 @@ mod tests {
         // 1. Book profile
         let profile = compute_book_profile(&deps, &book).await.unwrap();
         assert_eq!(profile.portfolio_name, "Cash Mix");
-        assert_eq!(profile.n_factors, 26);
+        assert_eq!(profile.n_factors, 28);
         assert_eq!(profile.per_name.len(), 3);
-        // Sorted descending by weight: AAPL (0.5), MSFT (0.3), CASH (0.2)
+        // Sorted descending by |weight|: AAPL (0.5), MSFT (0.3), CASH (0.2)
         assert_eq!(profile.per_name[0].ticker, "AAPL");
         assert!(profile.per_name[0].r2.is_some());
         assert_eq!(profile.per_name[2].ticker, "CASH");
@@ -3372,17 +4562,18 @@ mod tests {
             assert!(w[0].replay_pnl <= w[1].replay_pnl + 1e-12);
         }
 
-        // 3. Shock completion (with portfolio -> populates anchored/completed P&L)
+        // 3. Shock completion (with portfolio -> populates anchored/completed P&L + Student-t)
         let mut anchors = IndexMap::new();
         anchors.insert("SPY".to_string(), -0.10);
-        let comp = compute_shock_completion(&deps, &anchors, 4.0, None, Some(&book))
+        let comp = compute_shock_completion(&deps, &anchors, 4.0, None, Some(&book), None)
             .await
             .unwrap();
         assert_eq!(comp.dof, 1);
         assert!(comp.anchored_pnl.is_some());
         assert!(comp.completed_pnl.is_some());
         assert!(comp.completion_delta.is_some());
-        assert_eq!(comp.completed_shocks.len(), 26);
+        assert!(comp.student_t_tail_prob.is_some());
+        assert_eq!(comp.completed_shocks.len(), 28);
 
         // 4. Stress pack: seed 1 cached sample scenario (with long >240-char narrative & periphery)
         let first_sc = &SAMPLE_SCENARIOS[0];
@@ -3564,7 +4755,7 @@ mod tests {
         let cache = Arc::new(InMemoryCache::new());
         let deps = make_deps(market.clone(), cache.clone());
 
-        // Attempt 1 proposes out-of-band VIX (0.10 < p10), attempt 2 fixes it inside [p10, p90].
+        // Attempt 1 proposes physically impossible VIX (4.5 > 3.5 log bound), attempt 2 fixes it.
         let extract_attempt = Arc::new(AtomicUsize::new(0));
         let ea = Arc::clone(&extract_attempt);
         let transport = Arc::new(DispatchGeminiTransport::new(move |req| {
@@ -3599,7 +4790,7 @@ mod tests {
             }
             if props.contains_key("factor_shocks") {
                 let n = ea.fetch_add(1, Ordering::SeqCst);
-                let vix_shock = if n == 0 { 0.05 } else { 0.55 };
+                let vix_shock = if n == 0 { 4.5 } else { 0.55 };
                 if n > 0 {
                     assert!(req
                         .user_message
@@ -3684,9 +4875,161 @@ mod tests {
         anchors.insert("SPY".to_string(), -0.10);
         let mut exp = IndexMap::new();
         exp.insert("SPY".to_string(), 1.2);
-        let comp = compute_shock_completion(&deps, &anchors, 4.0, Some(&exp), None)
+        let comp = compute_shock_completion(&deps, &anchors, 4.0, Some(&exp), None, None)
             .await
             .unwrap();
         assert!((comp.anchored_pnl.unwrap() - (-0.12)).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn second_pass_audit_vintage_anchors_macro_template_and_fallback_basis() {
+        // 1. Pre-launch canonical factor (XLC) is dropped cleanly on backdated completion,
+        //    while genuinely unknown factor keys still fail closed with Validation.
+        let market = Arc::new(MockMarketProvider::new());
+        let cache = Arc::new(InMemoryCache::new());
+        let deps = make_deps(market.clone(), cache);
+        market
+            .thin_factors
+            .lock()
+            .unwrap()
+            .insert("XLC".to_string());
+
+        let mut vintage_anchors = IndexMap::new();
+        vintage_anchors.insert("SPY".to_string(), -0.10);
+        vintage_anchors.insert("XLC".to_string(), -0.12);
+        let comp = compute_shock_completion(
+            &deps,
+            &vintage_anchors,
+            4.0,
+            None,
+            None,
+            Some(d(2018, 6, 1)),
+        )
+        .await
+        .unwrap();
+        assert!(comp.anchors.contains_key("SPY"));
+        assert!(!comp.anchors.contains_key("XLC"));
+
+        let mut bad_anchors = IndexMap::new();
+        bad_anchors.insert("SPY".to_string(), -0.10);
+        bad_anchors.insert("NOT_A_FACTOR".to_string(), -0.05);
+        let err =
+            compute_shock_completion(&deps, &bad_anchors, 4.0, None, None, Some(d(2018, 6, 1)))
+                .await
+                .unwrap_err();
+        assert!(matches!(err, NamiError::Validation(_)));
+
+        // 2. extract_macro_template uses explicit LLM factor_shocks directly (never
+        //    overwritten by advisory shock_completion).
+        let v15_payload = json!({
+            "factor_shocks": [
+                {"factor": "SPY", "shock": -0.10, "reasoning": "a"},
+                {"factor": "XLK", "shock": -0.14, "reasoning": "b"},
+                {"factor": "VIX", "shock": 0.0, "reasoning": "removed"}
+            ],
+            "shock_completion": {
+                "completed_shocks": {"SPY": -0.10, "XLK": -0.13, "TNX": -0.004}
+            },
+            "selected_event_ids": ["covid-crash-2020"],
+            "narrative": "Stress narrative"
+        });
+        let tpl = extract_macro_template(&v15_payload).unwrap();
+        assert_eq!(tpl.shocks.len(), 2);
+        assert!((tpl.shocks["XLK"] - (-0.14)).abs() < 1e-12);
+        assert!(!tpl.shocks.contains_key("TNX"));
+
+        // 3a. Direct relative-basis pricing eliminates SPY double-counting and
+        //     zero-holes while preserving exact directional exposure reconciliation.
+        market.thin_factors.lock().unwrap().clear();
+        let portfolio = two_stock_portfolio(None);
+        let (factor_returns, factor_history) = deps
+            .warm_cache
+            .get_factor_returns_with_history(deps.config.beta_lookback_weeks, deps.market.as_ref())
+            .await
+            .unwrap();
+        let ticker_prices = deps
+            .market
+            .fetch_weekly_prices(
+                &portfolio.market_tickers(),
+                None,
+                None,
+                Some(deps.config.beta_lookback_weeks),
+            )
+            .await
+            .unwrap();
+        let ticker_returns = ticker_prices.pct_change_weekly();
+        let model = fit_book_model_in_relative_basis(
+            &portfolio,
+            &deps.config,
+            &factor_returns,
+            &ticker_returns,
+        )
+        .unwrap();
+
+        let mut sparse_abs = IndexMap::new();
+        sparse_abs.insert("SPY".to_string(), -0.10);
+        sparse_abs.insert("XLK".to_string(), -0.14);
+        sparse_abs.insert("TNX".to_string(), 0.008);
+
+        let direct = portfolio_pnl_direct_relative(
+            &portfolio,
+            &model.betas_rel,
+            &model.basis,
+            &sparse_abs,
+            None,
+            factor_history.as_ref(),
+            None,
+            0.0,
+            4.0,
+        )
+        .unwrap();
+        let dot_direct: f64 = sparse_abs
+            .iter()
+            .map(|(f, &s)| {
+                direct
+                    .effective_anchor_exposures
+                    .get(f)
+                    .copied()
+                    .unwrap_or(0.0)
+                    * s
+            })
+            .sum();
+        assert!(
+            (direct.pnl.total_pnl - dot_direct).abs() < 1e-12,
+            "direct total ({}) must equal exact sparse anchor exposure dot product ({})",
+            direct.pnl.total_pnl,
+            dot_direct
+        );
+
+        // 3b. For a full 28-factor vector, relative-basis pricing and betas_to_absolute
+        //     pricing are algebraically identical to machine precision.
+        let mut full_abs = IndexMap::new();
+        for (idx, col) in factor_returns.columns.iter().enumerate() {
+            let shock = if col == "SPY" {
+                -0.10
+            } else if col == "TNX" {
+                0.008
+            } else {
+                -0.08 - 0.002 * (idx as f64)
+            };
+            full_abs.insert(col.clone(), shock);
+        }
+        let full_rel = model.basis.to_relative(&full_abs).unwrap();
+        let pnl_rel = portfolio_pnl(&portfolio, &model.betas_rel, &full_rel, None, None).unwrap();
+        let betas_abs = model.basis.betas_to_absolute(&model.betas_rel);
+        let pnl_abs = portfolio_pnl(
+            &portfolio,
+            &betas_abs,
+            &full_abs,
+            None,
+            factor_history.as_ref(),
+        )
+        .unwrap();
+        assert!(
+            (pnl_rel.total_pnl - pnl_abs.total_pnl).abs() < 1e-12,
+            "full-vector absolute pricing ({}) must match relative-basis pricing ({})",
+            pnl_abs.total_pnl,
+            pnl_rel.total_pnl
+        );
     }
 }

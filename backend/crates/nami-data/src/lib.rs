@@ -7,6 +7,7 @@ pub mod gcp_auth;
 pub mod gcs_cache;
 pub mod market;
 pub mod marking;
+pub mod mof_jgb;
 pub mod warm_cache;
 
 pub use analogs::{fetch_event_returns, fetch_event_returns_matrix};
@@ -15,7 +16,8 @@ pub use curated_store::{
     snapshot_object_path, GcsCuratedFactorStore, InMemoryCuratedFactorStore,
     ARTIFACT_DISPLAY_FX_RATES, ARTIFACT_EVENT_RETURNS_MATRIX, ARTIFACT_FACTOR_COV_156W,
     ARTIFACT_FACTOR_PRICES_WEEKLY, ARTIFACT_FACTOR_RETURNS_WEEKLY, ARTIFACT_MACRO_CURVES_FRED,
-    ARTIFACT_MANIFEST, ARTIFACT_ORTHOGONAL_DIAGNOSTICS, ARTIFACT_REGIME_INDICATORS,
+    ARTIFACT_MACRO_CURVES_JGB, ARTIFACT_MANIFEST, ARTIFACT_ORTHOGONAL_DIAGNOSTICS,
+    ARTIFACT_REGIME_INDICATORS,
 };
 pub use firestore::{
     firestore_fields_to_json, firestore_value_to_json, json_to_firestore_fields,
@@ -36,6 +38,10 @@ pub use market::{YahooMarketData, MARKET_CACHE_PREFIX, MARKET_CACHE_TTL_HOURS};
 pub use marking::{
     fetch_fx_to_usd, fetch_marks, mark_book, mark_positions, FX_LOOKBACK_DAYS, MARK_LOOKBACK_DAYS,
     MAX_STALENESS_DAYS,
+};
+pub use mof_jgb::{
+    fetch_mof_jgb_curves, parse_mof_jgb_csv, MOF_JGB_CURRENT_URL, MOF_JGB_HISTORICAL_URL,
+    MOF_JGB_SERIES,
 };
 pub use warm_cache::{
     cacheable_event_matrix, demean_factor_history, fetch_factor_returns,
@@ -60,6 +66,72 @@ pub(crate) fn percent_encode_component(input: &str) -> String {
         }
     }
     out
+}
+
+/// Default cap for standard REST / market-data / OAuth HTTP response bodies (8 MiB).
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Higher cap for curated multi-decade factor archive matrices in GCS (32 MiB).
+pub(crate) const MAX_CURATED_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Stream a `reqwest::Response` into memory up to `max_bytes`, aborting early if the
+/// server returns a larger payload (prevents OOM on 512 MiB Cloud Run containers).
+pub(crate) async fn read_bytes_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "Upstream response body ({len} bytes) exceeds limit of {max_bytes} bytes"
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("response stream error: {}", e.without_url()))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Upstream response body exceeded limit of {max_bytes} bytes"
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Stream a `reqwest::Response` as UTF-8 text up to `max_bytes`.
+pub(crate) async fn read_text_limited(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
+    let bytes = read_bytes_limited(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Validate a cache key or Firestore document ID segment against path traversal (`.`, `..`,
+/// `/`, `\`, `?`, `#`), Firestore-reserved `__.*__` names, whitespace/control chars, and
+/// excessive length.
+pub fn validate_document_id(id: &str) -> nami_core::errors::Result<()> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(nami_core::errors::NamiError::Validation(
+            "Invalid document identifier.".to_string(),
+        ));
+    }
+    if id == "."
+        || id == ".."
+        || (id.starts_with("__") && id.ends_with("__"))
+        || id.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'\'' | b'"')
+        })
+    {
+        return Err(nami_core::errors::NamiError::Validation(
+            "Invalid document identifier.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

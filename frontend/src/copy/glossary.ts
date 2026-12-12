@@ -16,7 +16,7 @@ export const GLOSSARY = {
     plain:
       "How much individual stocks' own moves could swing this result beyond the market-wide factors.",
     detail:
-      "±1σ idiosyncratic dispersion around the factor-driven point estimate, scaled to the median selected-analog horizon. A dispersion floor under independence assumptions — not a confidence interval on the scenario."
+      "±1σ idiosyncratic dispersion around the factor-driven point estimate, estimated from the portfolio's empirical weekly residual series (diagonal fallback when holding histories do not overlap) and scaled to the median selected-analog horizon. A dispersion floor under time-independence assumptions — not a confidence interval on the scenario."
   },
   historicalEvents: {
     term: "Historical events",
@@ -43,7 +43,7 @@ export const GLOSSARY = {
     plain:
       "How far the scenario pushes each market driver — the same move for every portfolio. The dots show what that driver actually did in each matched historical event.",
     detail:
-      "The shock applied to the factor's return series (decimal change over the scenario horizon; yields and volatility move as a percent of their level). The shaded band is the analogs' p10–p90 envelope, shown only when at least 3 events cover the factor. Each row is scaled to its own factor's history."
+      "The shock applied in each factor's native unit over the scenario horizon (simple return for ETFs, additive yield change in bps for TNX, log change for VIX/OIL/DXY/USDJPY). The shaded band is the analogs' p10–p90 typical range (hard bounds use min–max), shown only when at least 3 events cover the factor. Each row is scaled to its own factor's history."
   },
   pnlEffect: {
     term: "Effect on your P&L",

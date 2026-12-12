@@ -126,7 +126,7 @@ function renderResults(
 }
 
 describe("first-screen UI cleanup", () => {
-  it("uses chips as the only sample-scenario selector in visitor mode", () => {
+  it("shows common scenario shortcuts and a search option in visitor mode", () => {
     render(
       <ScenarioPanel
         access={visitorAccess()}
@@ -161,7 +161,7 @@ describe("first-screen UI cleanup", () => {
     expect(
       screen.getByRole("heading", { level: 2, name: "Explore a stress narrative" })
     ).toBeInTheDocument();
-    expect(screen.queryByLabelText("Sample scenario")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Browse all/ })).toBeInTheDocument();
     expect(screen.getByLabelText(/Scenario text/)).toBeEnabled();
     expect(screen.getByRole("radio", { name: "Custom" })).toBeInTheDocument();
     expect(document.querySelector(".scenario-controls")).toContainElement(
@@ -174,13 +174,13 @@ describe("first-screen UI cleanup", () => {
     renderResults(null, { onOpenBook });
 
     expect(screen.getByLabelText("Scenario results")).toHaveClass("onboarding-empty");
-    expect(screen.getByText("No scenario run yet")).toBeInTheDocument();
-    expect(screen.getByText(/Describe a market shock in plain English/)).toBeInTheDocument();
+    expect(screen.getByText("What will move this portfolio?")).toBeInTheDocument();
+    expect(screen.getByText(/Run a scenario to see modeled/)).toBeInTheDocument();
     // the duplicated seed chips are gone — the scenario card above is the selector
     expect(screen.queryByRole("group", { name: "Try a sample scenario" })).toBeNull();
 
     // the free analytics moved to the "Your book" area — the empty state links there
-    fireEvent.click(screen.getByRole("button", { name: /explore this book first/i }));
+    fireEvent.click(screen.getByRole("button", { name: /explore holdings and past crises/i }));
     expect(onOpenBook).toHaveBeenCalledTimes(1);
   });
 
@@ -362,7 +362,7 @@ describe("first-screen UI cleanup", () => {
 
     // And back the other direction (result → onboarding empty → result again).
     expect(() => rerender(panel(null))).not.toThrow();
-    expect(screen.getByText("No scenario run yet")).toBeInTheDocument();
+    expect(screen.getByText("What will move this portfolio?")).toBeInTheDocument();
     expect(() => rerender(panel(envelopeFixture()))).not.toThrow();
     expect(screen.getByLabelText("Impact summary")).toBeInTheDocument();
   });

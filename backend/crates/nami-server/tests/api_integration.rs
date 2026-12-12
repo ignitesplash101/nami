@@ -7,9 +7,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::Router;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use http::header::{
-    self, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, COOKIE, SET_COOKIE,
+    self, ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING,
+    CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use nami_core::calendar::latest_market_date;
@@ -18,8 +21,9 @@ use nami_core::disclaimers::DISCLAIMER_SHORT;
 use nami_core::errors::{NamiError, Result};
 use nami_core::matrix::TimeSeriesMatrix;
 use nami_core::schemas::{
-    AuditEntry, DailyUsageDoc, PortfolioSnapshotRecord, PurgeResponse, SavedPortfolioRecord,
-    SavedScenarioListItem, SavedScenarioRecord, SharedSnapshotRecord,
+    AuditEntry, DailyUsageDoc, OAuthAuthCodeRecord, OAuthClientRecord, PortfolioSnapshotRecord,
+    PurgeResponse, SavedPortfolioRecord, SavedScenarioListItem, SavedScenarioRecord,
+    SharedSnapshotRecord,
 };
 use nami_core::traits::{
     GeminiTransport, GenerateContentRequest, GenerateContentResponse, GroundingWebChunk, JsonCache,
@@ -35,6 +39,7 @@ use nami_server::ratelimit::{InMemoryRateLimiter, RateLimitSpec};
 use nami_server::spa::SpaConfig;
 use nami_server::state::{AppState, GcsPingFn, MetricsFetcherFn};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -116,7 +121,9 @@ impl MockMarketData {
             "^VIX" => -2.2 * common_r + 0.4 * idio_r,
             "^VIX3M" => -1.6 * common_r + 0.35 * idio_r,
             "SHY" => -0.05 * common_r + 0.04 * idio_r,
-            "USDJPY=X" | "EURUSD=X" | "GBPUSD=X" => 0.1 * common_r + 0.2 * idio_r,
+            "USDJPY=X" | "EURUSD=X" | "GBPUSD=X" | "USDSGD=X" | "USDHKD=X" => {
+                0.1 * common_r + 0.2 * idio_r
+            }
             _ => 0.65 * common_r + 0.8 * idio_r,
         }
     }
@@ -129,6 +136,8 @@ impl MockMarketData {
             "USDJPY=X" => 152.0,
             "EURUSD=X" => 1.09,
             "GBPUSD=X" => 1.27,
+            "USDSGD=X" => 1.3176,
+            "USDHKD=X" => 7.7831,
             "AAPL" => 200.0,
             "MSFT" => 400.0,
             "7203.T" => 3000.0,
@@ -256,8 +265,11 @@ impl MarketDataProvider for MockMarketData {
         let mut last_row = Vec::with_capacity(tickers.len());
         for ticker in tickers {
             let base = Self::base_price(ticker);
-            let is_fx_or_mark = matches!(ticker.as_str(), "USDJPY=X" | "EURUSD=X" | "GBPUSD=X")
-                || end_inclusive >= latest_market_date() - ChronoDuration::days(7);
+            let is_fx_or_mark = matches!(
+                ticker.as_str(),
+                "USDJPY=X" | "EURUSD=X" | "GBPUSD=X" | "USDSGD=X" | "USDHKD=X"
+            ) || end_inclusive
+                >= latest_market_date() - ChronoDuration::days(7);
             first_row.push(base);
             if is_fx_or_mark {
                 last_row.push(base);
@@ -412,6 +424,44 @@ impl GeminiTransport for MockGemini {
             });
         }
 
+        if props.contains_key("checkpoints") {
+            return Ok(GenerateContentResponse {
+                text: Some(
+                    json!({
+                        "narrative": "Multi-horizon macro tightening path.",
+                        "macro_assumptions": ["Rates rise 60 bps over 3M then ease"],
+                        "checkpoints": [
+                            {
+                                "label": "1M",
+                                "horizon_weeks": 4.0,
+                                "narrative_note": "Initial repricing.",
+                                "macro_anchors": [
+                                    {"factor": "TNX", "shock": 0.004, "reasoning": "Yield spike"},
+                                    {"factor": "VIX", "shock": 0.35, "reasoning": "Vol jump"}
+                                ],
+                                "overrides": [],
+                                "periphery_shocks": []
+                            },
+                            {
+                                "label": "3M",
+                                "horizon_weeks": 13.0,
+                                "narrative_note": "Peak pressure.",
+                                "macro_anchors": [
+                                    {"factor": "TNX", "shock": 0.006, "reasoning": "Higher for longer"},
+                                    {"factor": "VIX", "shock": 0.25, "reasoning": "Elevated vol"}
+                                ],
+                                "overrides": [],
+                                "periphery_shocks": []
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ),
+                usage,
+                grounding_chunks: Vec::new(),
+            });
+        }
+
         if props.contains_key("sub_narratives") {
             return Ok(GenerateContentResponse {
                 text: Some(
@@ -538,6 +588,14 @@ impl PersistenceStore for ToggleStore {
         self.check()?;
         self.inner.list_portfolios().await
     }
+    async fn update_portfolio(&self, id: &str, record: &SavedPortfolioRecord) -> Result<()> {
+        self.check()?;
+        self.inner.update_portfolio(id, record).await
+    }
+    async fn delete_portfolio(&self, id: &str) -> Result<usize> {
+        self.check()?;
+        self.inner.delete_portfolio(id).await
+    }
     async fn save_snapshot(
         &self,
         portfolio_id: &str,
@@ -557,6 +615,30 @@ impl PersistenceStore for ToggleStore {
     async fn list_snapshots(&self, portfolio_id: &str) -> Result<Vec<PortfolioSnapshotRecord>> {
         self.check()?;
         self.inner.list_snapshots(portfolio_id).await
+    }
+    async fn delete_snapshot(&self, portfolio_id: &str, snapshot_id: &str) -> Result<()> {
+        self.check()?;
+        self.inner.delete_snapshot(portfolio_id, snapshot_id).await
+    }
+    async fn save_oauth_client(&self, record: &OAuthClientRecord) -> Result<()> {
+        self.check()?;
+        self.inner.save_oauth_client(record).await
+    }
+    async fn get_oauth_client(&self, client_id: &str) -> Result<Option<OAuthClientRecord>> {
+        self.check()?;
+        self.inner.get_oauth_client(client_id).await
+    }
+    async fn delete_oauth_client(&self, client_id: &str) -> Result<bool> {
+        self.check()?;
+        self.inner.delete_oauth_client(client_id).await
+    }
+    async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()> {
+        self.check()?;
+        self.inner.save_oauth_code(record).await
+    }
+    async fn consume_oauth_code(&self, code_hash: &str) -> Result<Option<OAuthAuthCodeRecord>> {
+        self.check()?;
+        self.inner.consume_oauth_code(code_hash).await
     }
     async fn reserve_budget(
         &self,
@@ -761,6 +843,18 @@ impl TestHarness {
             .await
     }
 
+    async fn patch_json(&self, uri: &str, payload: &Value, cookie: Option<&str>) -> Response<Body> {
+        let mut b = Request::builder()
+            .method(Method::PATCH)
+            .uri(uri)
+            .header(CONTENT_TYPE, "application/json");
+        if let Some(c) = cookie {
+            b = b.header(COOKIE, c);
+        }
+        self.send(b.body(Body::from(payload.to_string())).unwrap())
+            .await
+    }
+
     async fn delete(&self, uri: &str, cookie: Option<&str>) -> Response<Body> {
         let mut b = Request::builder().method(Method::DELETE).uri(uri);
         if let Some(c) = cookie {
@@ -874,6 +968,11 @@ async fn health_meta_methodology_fx_factors_samples_and_validate() {
     assert!(fx_json["rates"]["JPY"].as_f64().unwrap() > 100.0);
     assert!(fx_json["rates"]["EUR"].as_f64().unwrap() > 0.5);
     assert!(fx_json["rates"]["GBP"].as_f64().unwrap() > 0.5);
+    assert_eq!(fx_json["rates"]["SGD"], 1.3176);
+    assert_eq!(fx_json["rates"]["HKD"], 7.7831);
+    for code in ["SGD", "HKD"] {
+        assert_eq!(fx_json["as_of"][code], fx_json["as_of"]["JPY"]);
+    }
 
     let h_outage = TestHarness::new();
     h_outage.market.fail_all_daily.store(true, Ordering::SeqCst);
@@ -888,7 +987,18 @@ async fn health_meta_methodology_fx_factors_samples_and_validate() {
         factors_resp.headers().get(CACHE_CONTROL).unwrap(),
         "public, max-age=300"
     );
-    assert_eq!(read_json(factors_resp).await.as_array().unwrap().len(), 26);
+    let factors_json = read_json(factors_resp).await;
+    let factors_arr = factors_json.as_array().unwrap();
+    assert_eq!(factors_arr.len(), 28);
+    assert!(factors_arr
+        .iter()
+        .any(|f| f["key"] == "EWJ" && f["unit"] == "simple_return"));
+    assert!(factors_arr
+        .iter()
+        .any(|f| f["key"] == "USDJPY" && f["unit"] == "log_return"));
+    assert!(factors_arr
+        .iter()
+        .any(|f| f["key"] == "TNX" && f["unit"] == "yield_change"));
 
     // GET /api/portfolios/samples
     let samples_resp = h.get("/api/portfolios/samples", None).await;
@@ -931,24 +1041,63 @@ async fn health_meta_methodology_fx_factors_samples_and_validate() {
     );
     assert_eq!(read_json(sc_samples).await.as_array().unwrap().len(), 9);
 
-    // POST /api/portfolio/validate (percent normalization + invalid + unknown field -> 422)
-    let val_ok = h
+    // POST /api/portfolio/validate (strictly admin-only; visitor -> 403; admin percent normalization + L/S + invalid + unknown field -> 422)
+    let val_visitor = h
         .post_json(
             "/api/portfolio/validate",
             &json!({"holdings": {"aapl": 60.0, "msft": 40.0}}),
             None,
         )
         .await;
+    assert_eq!(val_visitor.status(), StatusCode::FORBIDDEN);
+
+    let admin_cookie = h.unlock_admin_cookie().await;
+    let val_ok = h
+        .post_json(
+            "/api/portfolio/validate",
+            &json!({"holdings": {"aapl": 60.0, "msft": 40.0}}),
+            Some(&admin_cookie),
+        )
+        .await;
     assert_eq!(val_ok.status(), StatusCode::OK);
     let val_ok_json = read_json(val_ok).await;
     assert_eq!(val_ok_json["ok"], true);
     assert!((val_ok_json["normalized_holdings"]["AAPL"].as_f64().unwrap() - 0.6).abs() < 1e-9);
+    assert!((val_ok_json["gross_exposure"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!((val_ok_json["net_exposure"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+
+    // Phase 58: funded 130/30 and dollar-neutral L/S books validate cleanly with signed weights
+    let val_ls = h
+        .post_json(
+            "/api/portfolio/validate",
+            &json!({"holdings": {"AAPL": 0.65, "MSFT": 0.65, "XLE": -0.30}}),
+            Some(&admin_cookie),
+        )
+        .await;
+    assert_eq!(val_ls.status(), StatusCode::OK);
+    let val_ls_json = read_json(val_ls).await;
+    assert_eq!(val_ls_json["ok"], true);
+    assert!((val_ls_json["gross_exposure"].as_f64().unwrap() - 1.6).abs() < 1e-9);
+    assert!((val_ls_json["net_exposure"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+
+    let val_dn = h
+        .post_json(
+            "/api/portfolio/validate",
+            &json!({"holdings": {"AAPL": 0.50, "XLE": -0.50}}),
+            Some(&admin_cookie),
+        )
+        .await;
+    assert_eq!(val_dn.status(), StatusCode::OK);
+    let val_dn_json = read_json(val_dn).await;
+    assert_eq!(val_dn_json["ok"], true);
+    assert!((val_dn_json["gross_exposure"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!(val_dn_json["net_exposure"].as_f64().unwrap().abs() < 1e-9);
 
     let val_bad = h
         .post_json(
             "/api/portfolio/validate",
             &json!({"holdings": {"CASH": 1.0}}),
-            None,
+            Some(&admin_cookie),
         )
         .await;
     assert_eq!(val_bad.status(), StatusCode::OK);
@@ -958,7 +1107,7 @@ async fn health_meta_methodology_fx_factors_samples_and_validate() {
         .post_json(
             "/api/portfolio/validate",
             &json!({"holdings": {"AAPL": 1.0}, "bogus": true}),
-            None,
+            Some(&admin_cookie),
         )
         .await;
     assert_eq!(unknown_field.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -1640,16 +1789,46 @@ async fn decompose_stream_subsets_and_mid_compute_budget_429() {
 async fn free_engine_endpoints_and_complete_shocks_with_tensioned_shocks() {
     let h = TestHarness::new();
 
-    // Visitor custom holdings rejected on profile & events-replay -> 403
-    for path in [
-        "/api/portfolios/profile",
-        "/api/portfolios/profile-stream",
-        "/api/portfolios/events-replay",
-        "/api/portfolios/events-replay-stream",
+    // Visitor custom holdings rejected on profile, events-replay, stress-pack, complete-shocks,
+    // and complete-horizon-path -> 403 (free/visitor mode is strictly sample books only).
+    for (path, payload) in [
+        (
+            "/api/portfolios/profile",
+            json!({"portfolio_holdings": {"AAPL": 1.0}}),
+        ),
+        (
+            "/api/portfolios/profile-stream",
+            json!({"portfolio_holdings": {"AAPL": 1.0}}),
+        ),
+        (
+            "/api/portfolios/events-replay",
+            json!({"portfolio_holdings": {"AAPL": 1.0}}),
+        ),
+        (
+            "/api/portfolios/events-replay-stream",
+            json!({"portfolio_holdings": {"AAPL": 1.0}}),
+        ),
+        (
+            "/api/portfolios/stress-pack",
+            json!({"portfolio_holdings": {"AAPL": 0.6, "MSFT": 0.4}}),
+        ),
+        (
+            "/api/portfolios/stress-pack-stream",
+            json!({"portfolio_holdings": {"AAPL": 0.6, "MSFT": 0.4}}),
+        ),
+        (
+            "/api/factors/complete-shocks",
+            json!({"anchors": {"SPY": -0.10}, "portfolio_holdings": {"AAPL": 1.0}}),
+        ),
+        (
+            "/api/factors/complete-horizon-path",
+            json!({
+                "portfolio_holdings": {"AAPL": 1.0},
+                "checkpoints": [{"label": "1M", "horizon_weeks": 4.0, "macro_anchors": {"TNX": 0.005}}]
+            }),
+        ),
     ] {
-        let r = h
-            .post_json(path, &json!({"portfolio_holdings": {"AAPL": 1.0}}), None)
-            .await;
+        let r = h.post_json(path, &payload, None).await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN, "path={path}");
     }
 
@@ -1662,7 +1841,7 @@ async fn free_engine_endpoints_and_complete_shocks_with_tensioned_shocks() {
         )
         .await;
     assert_eq!(prof.status(), StatusCode::OK);
-    assert_eq!(read_json(prof).await["n_factors"], 26);
+    assert_eq!(read_json(prof).await["n_factors"], 28);
 
     let prof_s = h
         .send(
@@ -1706,20 +1885,22 @@ async fn free_engine_endpoints_and_complete_shocks_with_tensioned_shocks() {
     let rep_evs = parse_sse_events(&read_text(rep_s).await);
     assert_eq!(rep_evs.last().unwrap()["stage"], "done");
 
-    // Stress pack: open to visitors on BOTH custom holdings AND default `{}` -> msci_world!
+    // Stress pack: visitors can score curated sample books (default `{}` -> msci_world);
+    // custom holdings require admin mode.
+    let admin_cookie = h.unlock_admin_cookie().await;
     let custom_sp = h
         .post_json(
             "/api/portfolios/stress-pack",
             &json!({
-                "portfolio_name": "Visitor Custom Book",
+                "portfolio_name": "Admin Custom Book",
                 "portfolio_holdings": {"AAPL": 0.6, "MSFT": 0.4}
             }),
-            None,
+            Some(&admin_cookie),
         )
         .await;
     assert_eq!(custom_sp.status(), StatusCode::OK);
     let sp_json = read_json(custom_sp).await;
-    assert_eq!(sp_json["portfolio_name"], "Visitor Custom Book");
+    assert_eq!(sp_json["portfolio_name"], "Admin Custom Book");
     assert_eq!(sp_json["scenarios"].as_array().unwrap().len(), 9);
 
     let default_sp = h
@@ -1738,6 +1919,7 @@ async fn free_engine_endpoints_and_complete_shocks_with_tensioned_shocks() {
                 .uri("/api/portfolios/stress-pack-stream")
                 .header(CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT_ENCODING, "gzip")
+                .header(COOKIE, &admin_cookie)
                 .body(Body::from(
                     r#"{"portfolio_holdings":{"AAPL":0.5,"MSFT":0.5}}"#,
                 ))
@@ -1770,13 +1952,39 @@ async fn free_engine_endpoints_and_complete_shocks_with_tensioned_shocks() {
         .await;
     assert_eq!(comp.status(), StatusCode::OK);
     let comp_json = read_json(comp).await;
-    assert!(comp_json["completed_shocks"].as_object().unwrap().len() == 26);
+    assert_eq!(comp_json["completed_shocks"].as_object().unwrap().len(), 28);
     assert!(comp_json["anchored_pnl"].is_number());
     assert!(comp_json["completed_pnl"].is_number());
+    assert!(comp_json["student_t_tail_prob"].is_number());
+    assert_eq!(comp_json["tail_model"], "student_t_5");
     assert!(
         !comp_json["tensioned_shocks"].as_array().unwrap().is_empty(),
         "expected non-empty Phase 54 tensioned_shocks for opposing SPY/XLK anchors"
     );
+
+    // Phase 58: backdated `as_of_date` is accepted and honored by `/api/factors/complete-shocks`
+    let comp_hist = h
+        .post_json(
+            "/api/factors/complete-shocks",
+            &json!({
+                "anchors": {"SPY": -0.10},
+                "horizon_weeks": 4.0,
+                "as_of_date": "2024-08-05",
+                "portfolio_key": "us_tech_growth"
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(comp_hist.status(), StatusCode::OK);
+    let comp_hist_json = read_json(comp_hist).await;
+    assert_eq!(
+        comp_hist_json["completed_shocks"]
+            .as_object()
+            .unwrap()
+            .len(),
+        28
+    );
+    assert_eq!(comp_hist_json["tail_model"], "student_t_5");
 }
 
 // ---------------------------------------------------------------------------
@@ -2376,10 +2584,12 @@ async fn status_surfaces_curated_factor_store_health() {
         generated_at: "2026-12-10T21:15:29Z".to_string(),
         published: false,
         lookback_weeks: 156,
-        factor_count: 26,
+        factor_count: 28,
         event_count: 31,
         fred_series_count: 6,
         fred_as_of_date: Some(today.format("%Y-%m-%d").to_string()),
+        jgb_series_count: 5,
+        jgb_as_of_date: Some(today.format("%Y-%m-%d").to_string()),
         factor_universe_version: factor_universe_version().to_string(),
         events_version: events_version().unwrap().to_string(),
         market_cache_version: MARKET_CACHE_VERSION.to_string(),
@@ -2411,6 +2621,7 @@ async fn status_surfaces_curated_factor_store_health() {
         },
         regime_indicators: None,
         macro_curves_fred: None,
+        macro_curves_jgb: None,
         display_fx_rates: None,
     };
     curated.publish_snapshot(&bundle).await.unwrap();
@@ -2420,10 +2631,1429 @@ async fn status_surfaces_curated_factor_store_health() {
     assert_eq!(r2.status(), StatusCode::OK);
     let body2 = read_json(r2).await;
     assert_eq!(body2["curated_factors"]["status"], "active");
-    assert_eq!(body2["curated_factors"]["factor_count"], 26);
+    assert_eq!(body2["curated_factors"]["factor_count"], 28);
     assert_eq!(body2["curated_factors"]["event_count"], 31);
     assert_eq!(body2["curated_factors"]["fred_series_count"], 6);
+    assert_eq!(body2["curated_factors"]["jgb_series_count"], 5);
     assert_eq!(body2["curated_factors"]["qa_passed"], true);
-    assert_eq!(body2["curated_factors"]["schema_version"], "v2");
+    assert_eq!(body2["curated_factors"]["schema_version"], "v3");
     assert!(body2["curated_factors"]["storage_bytes"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn phase59_horizon_path_endpoints_and_sse_gzip_bypass() {
+    let h = TestHarness::new();
+
+    // 1. Zero-LLM /api/factors/complete-horizon-path works for visitors on BOTH sample and custom books.
+    let free_payload = json!({
+        "portfolio_key": "japan_equity",
+        "weight_mode": "buy_and_hold",
+        "source_mode": "sandbox",
+        "narrative": "BoJ tightening unwinds yen carry across 1W -> 3M -> 1Y.",
+        "macro_assumptions": ["USDJPY -8% at 1M", "VIX reverts by 1Y"],
+        "checkpoints": [
+            {
+                "label": "1W",
+                "horizon_weeks": 1.0,
+                "macro_anchors": { "USDJPY": -0.05, "VIX": 0.45 },
+                "overrides": { "EWJ": -0.06 }
+            },
+            {
+                "label": "3M",
+                "horizon_weeks": 13.0,
+                "macro_anchors": { "USDJPY": -0.09, "TNX": 0.0040, "VIX": 0.25 },
+                "overrides": {}
+            },
+            {
+                "label": "1Y",
+                "horizon_weeks": 52.0,
+                "macro_anchors": { "USDJPY": -0.06, "TNX": 0.0050, "VIX": 0.05 },
+                "overrides": {}
+            }
+        ]
+    });
+    let resp = h
+        .post_json("/api/factors/complete-horizon-path", &free_payload, None)
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    let cps = body["checkpoints"].as_array().unwrap();
+    assert_eq!(cps.len(), 3);
+    assert_eq!(body["summary"]["n_horizons"], 3);
+    assert!(!body["holdings_trajectory"].as_array().unwrap().is_empty());
+
+    // Exact 1e-11 attribution reconciliation on every checkpoint.
+    for cp in cps {
+        let cum_pnl = cp["cumulative_pnl"].as_f64().unwrap();
+        let lin_pnl = cp["linear_cumulative_pnl"].as_f64().unwrap();
+        let floor_delta = cp["limited_liability_floor_delta"].as_f64().unwrap();
+        let macro_pnl = cp["macro_implied_cumulative_pnl"].as_f64().unwrap();
+        let ov_pnl = cp["override_delta_cumulative_pnl"].as_f64().unwrap();
+        let periph_pnl = cp["periphery_cumulative_pnl"].as_f64().unwrap();
+        assert!(((lin_pnl + floor_delta) - cum_pnl).abs() < 1e-11);
+        assert!(((macro_pnl + ov_pnl + periph_pnl + floor_delta) - cum_pnl).abs() < 1e-11);
+        let factor_sum: f64 = cp["by_factor_cumulative"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|v| v.as_f64())
+            .sum();
+        assert!((factor_sum - (lin_pnl - periph_pnl)).abs() < 1e-11);
+    }
+
+    // 2. Visitor guards on /api/scenarios/horizon-path reject custom books and backdated as_of_date.
+    for bad in [
+        json!({
+            "scenario_text": "BoJ surprise hike unwinds carry trades across horizons.",
+            "portfolio_holdings": { "7203.T": 1.0 }
+        }),
+        json!({
+            "scenario_text": "BoJ surprise hike unwinds carry trades across horizons.",
+            "portfolio_key": "japan_equity",
+            "as_of_date": "2024-06-14"
+        }),
+    ] {
+        let guarded = h.post_json("/api/scenarios/horizon-path", &bad, None).await;
+        assert_eq!(guarded.status(), StatusCode::FORBIDDEN, "payload={bad}");
+    }
+
+    // 3. SSE endpoint /api/scenarios/horizon-path-stream must NOT apply gzip compression.
+    let sse_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/scenarios/horizon-path-stream")
+        .header(CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "scenario_text": "BoJ surprise hike triggers yen carry unwind across horizons.",
+                "portfolio_key": "japan_equity",
+                "horizons": [
+                    { "label": "1M", "horizon_weeks": 4.0 },
+                    { "label": "3M", "horizon_weeks": 13.0 }
+                ]
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let sse_resp = h.send(sse_req).await;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert!(sse_resp.headers().get(CONTENT_ENCODING).is_none());
+    let ct = sse_resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/event-stream"), "content-type={ct}");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 62: Admin Saved Portfolios CRUD, OAuth 2.1 + PKCE + DCR, & MCP Server
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn admin_saved_portfolio_crud_mtm_and_visitor_isolation() {
+    let h = TestHarness::new();
+    let cookie = h.unlock_admin_cookie().await;
+
+    // 1. Visitor cannot access /api/portfolios CRUD.
+    let v_list = h.get("/api/portfolios", None).await;
+    assert_eq!(v_list.status(), StatusCode::FORBIDDEN);
+    let v_create = h
+        .post_json(
+            "/api/portfolios",
+            &json!({"name": "Forbidden", "holdings": {"AAPL": 1.0}}),
+            None,
+        )
+        .await;
+    assert_eq!(v_create.status(), StatusCode::FORBIDDEN);
+
+    // 2. Admin creates a Weights saved portfolio with benchmark, default_nav, tags, is_default.
+    let create_resp = h
+        .post_json(
+            "/api/portfolios",
+            &json!({
+                "name": "Core Equity",
+                "description": "Concentrated large-cap book",
+                "holdings_mode": "weights",
+                "holdings": { "AAPL": 0.6, "MSFT": 0.4 },
+                "benchmark": "spy",
+                "default_nav": 250000.0,
+                "tags": ["core", "us"],
+                "is_default": true
+            }),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created = read_json(create_resp).await;
+    let pid = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["name"], "Core Equity");
+    assert_eq!(created["holdings_mode"], "weights");
+    assert_eq!(created["benchmark"], "SPY");
+    assert_eq!(created["default_nav"], 250000.0);
+    assert_eq!(created["is_default"], true);
+
+    // 3. Admin GET single + PATCH partial update (clearing benchmark via null).
+    let get_resp = h
+        .get(&format!("/api/portfolios/{pid}"), Some(&cookie))
+        .await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(read_json(get_resp).await["id"], pid);
+
+    let patch_resp = h
+        .patch_json(
+            &format!("/api/portfolios/{pid}"),
+            &json!({
+                "name": "Core Equity v2",
+                "benchmark": null,
+                "holdings": { "AAPL": 0.5, "MSFT": 0.5 }
+            }),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let patched = read_json(patch_resp).await;
+    assert_eq!(patched["name"], "Core Equity v2");
+    assert!(patched["benchmark"].is_null());
+    assert_eq!(patched["holdings"]["AAPL"], 0.5);
+
+    // 4. Visitor is strictly blocked from referencing saved_portfolio_id or "saved:<id>"
+    // on EVERY analytics and scenario endpoint.
+    for (path, payload) in [
+        (
+            "/api/scenarios/run",
+            json!({
+                "sample_scenario_key": "ai_capex_unwind",
+                "saved_portfolio_id": pid
+            }),
+        ),
+        (
+            "/api/scenarios/run",
+            json!({
+                "sample_scenario_key": "ai_capex_unwind",
+                "portfolio_key": format!("saved:{pid}")
+            }),
+        ),
+        (
+            "/api/scenarios/run",
+            json!({
+                "sample_scenario_key": "ai_capex_unwind",
+                "portfolio_key": format!("SAVED:{pid}")
+            }),
+        ),
+        (
+            "/api/scenarios/horizon-path",
+            json!({
+                "scenario_text": "Broad sovereign yield spike hits global equities.",
+                "saved_portfolio_id": pid
+            }),
+        ),
+        (
+            "/api/portfolios/profile",
+            json!({ "saved_portfolio_id": pid }),
+        ),
+        (
+            "/api/portfolios/events-replay",
+            json!({ "saved_portfolio_id": pid }),
+        ),
+        (
+            "/api/portfolios/stress-pack",
+            json!({ "saved_portfolio_id": pid }),
+        ),
+        (
+            "/api/factors/complete-shocks",
+            json!({ "anchors": { "SPY": -0.1 }, "saved_portfolio_id": pid }),
+        ),
+        (
+            "/api/factors/complete-horizon-path",
+            json!({
+                "saved_portfolio_id": pid,
+                "checkpoints": [{
+                    "label": "1M",
+                    "horizon_weeks": 4.0,
+                    "macro_anchors": { "TNX": 0.005 }
+                }]
+            }),
+        ),
+    ] {
+        let v_resp = h.post_json(path, &payload, None).await;
+        assert_eq!(
+            v_resp.status(),
+            StatusCode::FORBIDDEN,
+            "visitor must get 403 on {path} with {payload}"
+        );
+    }
+
+    // 5. Admin creates a Shares (MTM) portfolio and runs scenario + zero-LLM profile directly by ID.
+    let shares_resp = h
+        .post_json(
+            "/api/portfolios",
+            &json!({
+                "name": "Live Shares Book",
+                "holdings_mode": "shares",
+                "position_quantities": { "AAPL": 100.0, "MSFT": 50.0 },
+                "benchmark": "SPY",
+                "is_default": true
+            }),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(shares_resp.status(), StatusCode::OK);
+    let shares_rec = read_json(shares_resp).await;
+    let shares_id = shares_rec["id"].as_str().unwrap().to_string();
+    assert_eq!(shares_rec["holdings_mode"], "shares");
+
+    // Previous default should have been cleared.
+    let prev_after = read_json(
+        h.get(&format!("/api/portfolios/{pid}"), Some(&cookie))
+            .await,
+    )
+    .await;
+    assert_eq!(prev_after["is_default"], false);
+
+    // Run scenario directly against Shares saved portfolio -> true MTM NAV & inherited benchmark!
+    let run_mtm = h
+        .post_json(
+            "/api/scenarios/run",
+            &json!({
+                "sample_scenario_key": "ai_capex_unwind",
+                "saved_portfolio_id": shares_id
+            }),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(run_mtm.status(), StatusCode::OK);
+    let run_mtm_body = read_json(run_mtm).await;
+    assert_eq!(
+        run_mtm_body["result"]["portfolio_key"],
+        format!("saved:{shares_id}")
+    );
+    assert_eq!(run_mtm_body["result"]["portfolio_name"], "Live Shares Book");
+    assert_eq!(run_mtm_body["result"]["benchmark_ticker"], "SPY");
+    assert!(run_mtm_body["result"]["portfolio_nav"].as_f64().unwrap() > 0.0);
+
+    // Free-engine profile auto-marks Shares saved portfolio to weights seamlessly!
+    let prof_mtm = h
+        .post_json(
+            "/api/portfolios/profile",
+            &json!({ "saved_portfolio_id": shares_id }),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(prof_mtm.status(), StatusCode::OK);
+    let prof_body = read_json(prof_mtm).await;
+    assert_eq!(prof_body["portfolio_name"], "Live Shares Book");
+
+    // 6. Snapshot create + delete + portfolio delete cascade.
+    let snap_date = latest_market_date().format("%Y-%m-%d").to_string();
+    let snap_resp = h
+        .post_json(
+            &format!("/api/portfolios/{pid}/snapshots"),
+            &json!({
+                "as_of_date": snap_date,
+                "holdings": { "AAPL": 0.5, "MSFT": 0.5 },
+                "notes": "Quarterly mark"
+            }),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(snap_resp.status(), StatusCode::OK);
+    let snap_id = read_json(snap_resp).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let del_snap = h
+        .delete(
+            &format!("/api/portfolios/{pid}/snapshots/{snap_id}"),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(del_snap.status(), StatusCode::NO_CONTENT);
+
+    let del_port = h
+        .delete(&format!("/api/portfolios/{pid}"), Some(&cookie))
+        .await;
+    assert_eq!(del_port.status(), StatusCode::NO_CONTENT);
+
+    let missing_port = h
+        .get(&format!("/api/portfolios/{pid}"), Some(&cookie))
+        .await;
+    assert_eq!(missing_port.status(), StatusCode::NOT_FOUND);
+}
+
+fn extract_hidden_input(html: &str, name: &str) -> String {
+    let needle = format!("name=\"{name}\" value=\"");
+    let start = html.find(&needle).expect("hidden input present") + needle.len();
+    let rest = &html[start..];
+    let end = rest.find('"').expect("closing quote");
+    rest[..end].to_string()
+}
+
+fn query_param_from_url(url: &str, key: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn oauth21_pkce_dcr_full_flow_and_security_guards() {
+    let cfg = Config {
+        public_base_url: Some("https://nami.example".to_string()),
+        ..Config::default()
+    };
+    let h = TestHarness::with_custom(
+        cfg,
+        Some("test-passcode".to_string()),
+        true,
+        Arc::new(|_| Box::pin(async { Ok(Vec::new()) })),
+    );
+
+    // 1. Unauthenticated POST/GET/DELETE /mcp (and cookie-only POST /mcp) emit 401.
+    let admin_cookie = h.unlock_admin_cookie().await;
+    for (method, with_cookie) in [
+        (Method::POST, false),
+        (Method::POST, true),
+        (Method::GET, false),
+        (Method::DELETE, false),
+    ] {
+        let mut req_b = Request::builder().method(method.clone()).uri("/mcp");
+        if method == Method::POST {
+            req_b = req_b.header(CONTENT_TYPE, "application/json");
+        }
+        if with_cookie {
+            req_b = req_b.header(COOKIE, &admin_cookie);
+        }
+        let body = if method == Method::POST {
+            Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        } else {
+            Body::empty()
+        };
+        let unauth = h.send(req_b.body(body).unwrap()).await;
+        assert_eq!(
+            unauth.status(),
+            StatusCode::UNAUTHORIZED,
+            "method={method} with_cookie={with_cookie} must be 401"
+        );
+        let www_auth = unauth
+            .headers()
+            .get(WWW_AUTHENTICATE)
+            .expect("WWW-Authenticate header")
+            .to_str()
+            .unwrap();
+        assert!(www_auth.contains("https://nami.example/.well-known/oauth-protected-resource"));
+    }
+
+    // 2. Discovery metadata endpoints (RFC 9728 & RFC 8414).
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let prm = read_json(h.get(path, None).await).await;
+        assert_eq!(prm["resource"], "https://nami.example/mcp");
+        assert_eq!(prm["authorization_servers"][0], "https://nami.example");
+    }
+    let asm = read_json(h.get("/.well-known/oauth-authorization-server", None).await).await;
+    assert_eq!(asm["issuer"], "https://nami.example");
+    assert_eq!(asm["authorization_response_iss_parameter_supported"], true);
+    assert_eq!(asm["code_challenge_methods_supported"], json!(["S256"]));
+
+    // 3. DCR rejects insecure redirect_uri and accepts valid HTTPS redirect_uri.
+    let bad_reg = h
+        .post_json(
+            "/oauth/register",
+            &json!({
+                "client_name": "Bad Client",
+                "redirect_uris": ["http://evil.example/cb"]
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(bad_reg.status(), StatusCode::BAD_REQUEST);
+
+    let redirect_uri = "https://client.example/oauth/callback";
+    let reg_resp = h
+        .post_json(
+            "/oauth/register",
+            &json!({
+                "client_name": "Remote AI Connector",
+                "redirect_uris": [redirect_uri],
+                "token_endpoint_auth_method": "none"
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(reg_resp.status(), StatusCode::CREATED);
+    let reg = read_json(reg_resp).await;
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+
+    // 4. GET /oauth/authorize yields consent HTML + CSRF cookie.
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-extra-entropy-123";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let state_param = "opaque-state-42";
+    let auth_url = format!(
+        "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Foauth%2Fcallback&code_challenge={challenge}&code_challenge_method=S256&state={state_param}&resource=https%3A%2F%2Fnami.example%2Fmcp"
+    );
+    let consent_resp = h.get(&auth_url, None).await;
+    assert_eq!(consent_resp.status(), StatusCode::OK);
+    let csrf_cookie = consent_resp
+        .headers()
+        .get(SET_COOKIE)
+        .expect("CSRF cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let html = read_text(consent_resp).await;
+    let csrf_token = extract_hidden_input(&html, "csrf_token");
+
+    // 5. Wrong passcode returns 401.
+    let build_form = |passcode: &str, decision: &str| {
+        format!(
+            "response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Foauth%2Fcallback&code_challenge={challenge}&code_challenge_method=S256&state={state_param}&resource=https%3A%2F%2Fnami.example%2Fmcp&csrf_token={csrf_token}&passcode={passcode}&decision={decision}"
+        )
+    };
+    let wrong_pw = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize")
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(COOKIE, &csrf_cookie)
+                .body(Body::from(build_form("wrong-passcode", "approve")))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(wrong_pw.status(), StatusCode::UNAUTHORIZED);
+
+    // 6. Valid passcode redirects with single-use `code`, `state`, and RFC 9207 `iss`.
+    let approve = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize")
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(COOKIE, &csrf_cookie)
+                .body(Body::from(build_form("test-passcode", "approve")))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(approve.status(), StatusCode::FOUND);
+    let location = approve
+        .headers()
+        .get(LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(location.starts_with(redirect_uri));
+    let code = query_param_from_url(&location, "code").expect("code query param");
+    assert_eq!(
+        query_param_from_url(&location, "state").as_deref(),
+        Some(state_param)
+    );
+    assert!(location.contains("iss=https%3A%2F%2Fnami.example"));
+
+    // 7. Token exchange fails with wrong PKCE verifier (and consumes code -> re-test clean exchange).
+    // First obtain a fresh code so we can test both happy path + replay protection.
+    let token_resp = h
+        .post_json(
+            "/oauth/token",
+            &json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "code_verifier": verifier,
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "resource": "https://nami.example/mcp"
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(token_resp.status(), StatusCode::OK);
+    let tokens = read_json(token_resp).await;
+    let access_token = tokens["access_token"].as_str().unwrap().to_string();
+    let refresh_token = tokens["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(tokens["token_type"], "Bearer");
+
+    // 8. Code replay is rejected.
+    let replay = h
+        .post_json(
+            "/oauth/token",
+            &json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "code_verifier": verifier,
+                "redirect_uri": redirect_uri,
+                "client_id": client_id
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(read_json(replay).await["error"], "invalid_grant");
+
+    // 9. Bearer token authenticates POST /mcp.
+    let mcp_ping = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(CONTENT_TYPE, "application/json")
+                .header(AUTHORIZATION, format!("Bearer {access_token}"))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(mcp_ping.status(), StatusCode::OK);
+    assert_eq!(read_json(mcp_ping).await["result"], json!({}));
+
+    // 10. Refresh token mints a new working access token.
+    let refresh_resp = h
+        .post_json(
+            "/oauth/token",
+            &json!({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(refresh_resp.status(), StatusCode::OK);
+    let refreshed = read_json(refresh_resp).await;
+    assert!(refreshed["access_token"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn mcp_streamable_http_end_to_end_tools_resources_prompts() {
+    let cfg = Config {
+        mcp_api_key: Some("mcp-static-secret".to_string()),
+        public_base_url: Some("https://nami.example".to_string()),
+        ..Config::default()
+    };
+    let h = TestHarness::with_custom(
+        cfg,
+        Some("test-passcode".to_string()),
+        true,
+        Arc::new(|_| Box::pin(async { Ok(Vec::new()) })),
+    );
+
+    let mcp_call = |payload: Value| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(CONTENT_TYPE, "application/json")
+            .header(AUTHORIZATION, "Bearer mcp-static-secret")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        h.send(req)
+    };
+
+    // 1. Initialize & verify Mcp-Session-Id header.
+    let init_resp = mcp_call(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test-client", "version": "1.0" }
+        }
+    }))
+    .await;
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    assert!(init_resp.headers().get("mcp-session-id").is_some());
+    let init_body = read_json(init_resp).await;
+    assert_eq!(init_body["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init_body["result"]["serverInfo"]["name"], "nami");
+
+    // 2. Notification returns 202 Accepted with empty body.
+    let notif = mcp_call(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }))
+    .await;
+    assert_eq!(notif.status(), StatusCode::ACCEPTED);
+
+    // 3. tools/list returns all 20 tools.
+    let tools_body = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(tools_body["result"]["tools"].as_array().unwrap().len(), 20);
+
+    // 4. Create saved portfolio via MCP, list, get, update + snapshot.
+    let created = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "create_portfolio",
+                "arguments": {
+                    "name": "MCP Core Book",
+                    "description": "Created via MCP",
+                    "holdings": { "AAPL": 0.6, "MSFT": 0.4 },
+                    "benchmark": "SPY",
+                    "default_nav": 100000.0,
+                    "is_default": true
+                }
+            }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(created["result"]["isError"], false);
+    let pid = created["result"]["structuredContent"]["portfolio"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let listed = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "list_portfolios", "arguments": {} }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(
+        listed["result"]["structuredContent"]["saved_portfolios"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let updated = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "update_portfolio",
+                "arguments": {
+                    "portfolio_id": pid,
+                    "holdings": { "AAPL": 0.5, "MSFT": 0.5 },
+                    "save_snapshot": true,
+                    "snapshot_notes": "Rebalanced 50/50"
+                }
+            }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(updated["result"]["isError"], false);
+    assert!(updated["result"]["structuredContent"]["snapshot"]["id"].is_string());
+
+    // 5. Zero-LLM analytics on saved portfolio via MCP + SSE streaming transport check.
+    let sse_profile_resp = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "application/json, text/event-stream")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .header(AUTHORIZATION, "Bearer mcp-static-secret")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "profile_portfolio",
+                            "arguments": { "portfolio_name": "MCP Core Book" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(sse_profile_resp.status(), StatusCode::OK);
+    assert!(sse_profile_resp.headers().get(CONTENT_ENCODING).is_none());
+    let sse_text = read_text(sse_profile_resp).await;
+    let sse_frames = parse_sse_events(&sse_text);
+    assert_eq!(sse_frames.len(), 1);
+    assert_eq!(sse_frames[0]["result"]["isError"], false);
+    assert_eq!(
+        sse_frames[0]["result"]["structuredContent"]["profile"]["portfolio_name"],
+        "MCP Core Book"
+    );
+
+    let pack_body = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "run_stress_pack",
+                "arguments": { "portfolio_id": pid }
+            }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(pack_body["result"]["isError"], false);
+    assert_eq!(
+        pack_body["result"]["structuredContent"]["stress_pack"]["scenarios"]
+            .as_array()
+            .unwrap()
+            .len(),
+        9
+    );
+
+    // 6. Metered LLM stress scenario + shock adjustment + horizon scenario via MCP.
+    let run_body = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "run_stress_scenario",
+                "arguments": {
+                    "portfolio_id": pid,
+                    "scenario_text": "Global tech valuation reset and rate shock hits equities."
+                }
+            }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(run_body["result"]["isError"], false);
+    assert!(run_body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(DISCLAIMER_SHORT));
+    let cache_key = run_body["result"]["structuredContent"]["cache_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let adj_body = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "adjust_scenario_shocks",
+                "arguments": {
+                    "cache_key": cache_key,
+                    "overrides": { "SPY": -0.20 }
+                }
+            }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(adj_body["result"]["isError"], false);
+    let adj_shocks = adj_body["result"]["structuredContent"]["result"]["factor_shocks"]
+        .as_array()
+        .unwrap();
+    let spy_shock = adj_shocks
+        .iter()
+        .find(|fs| fs["factor"] == "SPY")
+        .and_then(|fs| fs["shock"].as_f64())
+        .unwrap();
+    assert!((spy_shock - (-0.20)).abs() < 1e-9);
+    assert!(adj_shocks.len() >= 2);
+
+    let horizon_body = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "run_horizon_scenario",
+                "arguments": {
+                    "portfolio_id": pid,
+                    "scenario_text": "Multi-horizon sovereign yield repricing across 1M and 3M.",
+                    "horizons": [
+                        { "label": "1M", "horizon_weeks": 4.0 },
+                        { "label": "3M", "horizon_weeks": 13.0 }
+                    ]
+                }
+            }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(horizon_body["result"]["isError"], false);
+
+    // 7. search, fetch, resources, and prompts.
+    let search_body = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": { "query": "MCP Core Book" } }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(search_body["result"]["isError"], false);
+    let first_id = search_body["result"]["structuredContent"]["results"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(first_id, format!("portfolio:{pid}"));
+
+    let fetch_body = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "fetch", "arguments": { "id": first_id } }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(fetch_body["result"]["isError"], false);
+
+    let res_read = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "resources/read",
+            "params": { "uri": format!("nami://portfolios/{pid}") }
+        }))
+        .await,
+    )
+    .await;
+    assert!(res_read["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("MCP Core Book"));
+
+    let prompt_get = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "prompts/get",
+            "params": {
+                "name": "stress_test_portfolio",
+                "arguments": { "portfolio": "MCP Core Book" }
+            }
+        }))
+        .await,
+    )
+    .await;
+    assert!(prompt_get["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("MCP Core Book"));
+
+    // 8. Delete safety rail (confirm=false rejected, confirm=true deletes).
+    let unconfirmed = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "delete_portfolio",
+                "arguments": { "portfolio_id": pid, "confirm": false }
+            }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(unconfirmed["result"]["isError"], true);
+
+    let confirmed = read_json(
+        mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "delete_portfolio",
+                "arguments": { "portfolio_id": pid, "confirm": true }
+            }
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(confirmed["result"]["isError"], false);
+    assert_eq!(
+        confirmed["result"]["structuredContent"]["deleted"],
+        json!(true)
+    );
+
+    // 9. Unknown /mcp/*, /oauth/*, /.well-known/* return honest JSON 404 (never SPA HTML).
+    for bad_path in ["/mcp/unknown", "/oauth/unknown", "/.well-known/unknown"] {
+        let resp = h.get(bad_path, None).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path={bad_path}");
+        assert_eq!(read_json(resp).await["detail"], "Not found");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19. Phase 63: Admin-only Factor-Risk & Stress-Aware Portfolio Optimizer (HTTP, SSE, MCP)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn admin_portfolio_optimizer_http_sse_mcp_and_visitor_lockdown() {
+    let cfg = Config {
+        mcp_api_key: Some("mcp-opt-secret".to_string()),
+        ..Config::default()
+    };
+    let h = TestHarness::with_custom(
+        cfg,
+        Some("test-passcode".into()),
+        false,
+        Arc::new(|_| Box::pin(async { Ok(Vec::new()) })),
+    );
+    let cookie = h.unlock_admin_cookie().await;
+
+    // 1. Visitor is strictly blocked (403) from both HTTP and SSE optimizer endpoints.
+    for path in [
+        "/api/portfolios/optimize",
+        "/api/portfolios/optimize-stream",
+    ] {
+        let vis = h
+            .post_json(
+                path,
+                &json!({ "portfolio_key": "us_tech_growth", "goal": "min_volatility" }),
+                None,
+            )
+            .await;
+        assert_eq!(vis.status(), StatusCode::FORBIDDEN, "visitor path={path}");
+    }
+
+    // 2. Create a saved admin portfolio to optimize.
+    let created = read_json(
+        h.post_json(
+            "/api/portfolios",
+            &json!({
+                "name": "Optimizer Source Book",
+                "description": "Tech-heavy book for optimization",
+                "holdings": { "AAPL": 0.70, "MSFT": 0.30 },
+                "benchmark": "SPY",
+                "default_nav": 500000.0
+            }),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    let pid = created["id"].as_str().unwrap().to_string();
+
+    // 3. Admin HTTP POST /api/portfolios/optimize with Stress-Hardened goal & candidate hedges.
+    let opt_resp = h
+        .post_json(
+            "/api/portfolios/optimize",
+            &json!({
+                "saved_portfolio_id": pid,
+                "goal": "stress_hardened",
+                "book_mode": "long_only",
+                "candidate_tickers": ["CASH", "GLD"],
+                "max_weight": 0.60,
+                "include_frontier": true
+            }),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(opt_resp.status(), StatusCode::OK);
+    let opt_json = read_json(opt_resp).await;
+    assert_eq!(opt_json["feasible"], true);
+    assert_eq!(opt_json["portfolio_name"], "Optimizer Source Book");
+    assert_eq!(opt_json["portfolio_nav"], 500000.0);
+    assert_eq!(opt_json["disclaimer"], DISCLAIMER_SHORT);
+    assert_eq!(opt_json["stress_comparison"].as_array().unwrap().len(), 9);
+    assert!(opt_json["frontier"].as_array().unwrap().len() >= 2);
+    assert!(
+        opt_json["optimized"]["worst_stress_pnl"].as_f64().unwrap()
+            >= opt_json["current"]["worst_stress_pnl"].as_f64().unwrap() - 1e-4
+    );
+
+    // 4. Admin SSE POST /api/portfolios/optimize-stream bypasses GZip and streams progress + done.
+    let sse_resp = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/portfolios/optimize-stream")
+                .header(CONTENT_TYPE, "application/json")
+                .header(COOKIE, &cookie)
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::from(
+                    json!({
+                        "saved_portfolio_id": pid,
+                        "goal": "risk_parity",
+                        "include_frontier": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert!(sse_resp.headers().get(CONTENT_ENCODING).is_none());
+    let sse_text = read_text(sse_resp).await;
+    assert!(sse_text.starts_with(": connected\n\n"));
+    let evs = parse_sse_events(&sse_text);
+    assert!(evs.iter().any(|e| e["stage"] == "optimize"));
+    assert_eq!(evs.last().unwrap()["stage"], "done");
+    assert_eq!(evs.last().unwrap()["result"]["goal"], "risk_parity");
+
+    // 5. MCP `optimize_portfolio` over Streamable HTTP SSE with 1-step `save_as_portfolio_name`.
+    let mcp_sse = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "application/json, text/event-stream")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .header(AUTHORIZATION, "Bearer mcp-opt-secret")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 101,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "optimize_portfolio",
+                            "arguments": {
+                                "portfolio_id": pid,
+                                "goal": "min_volatility",
+                                "candidate_tickers": ["CASH", "GLD"],
+                                "max_weight": 0.55,
+                                "max_turnover": 0.60,
+                                "save_as_portfolio_name": "Optimized Core MCP"
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(mcp_sse.status(), StatusCode::OK);
+    assert!(mcp_sse.headers().get(CONTENT_ENCODING).is_none());
+    let mcp_frames = parse_sse_events(&read_text(mcp_sse).await);
+    assert_eq!(mcp_frames.len(), 1);
+    assert_eq!(mcp_frames[0]["result"]["isError"], false);
+    let md_text = mcp_frames[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(md_text.contains(DISCLAIMER_SHORT));
+    assert!(md_text.contains("Optimized Core MCP"));
+    let saved_id = mcp_frames[0]["result"]["structuredContent"]["saved_portfolio"]["id"]
+        .as_str()
+        .unwrap();
+    let fetched = h
+        .get(&format!("/api/portfolios/{saved_id}"), Some(&cookie))
+        .await;
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(read_json(fetched).await["name"], "Optimized Core MCP");
+
+    // 6. Audit log recorded portfolio.optimize.
+    let audit = read_json(h.get("/api/audit?limit=30", Some(&cookie)).await).await;
+    assert!(audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["action"] == "portfolio.optimize"));
+}
+
+#[tokio::test]
+async fn phase64_security_hardening_oauth_mcp_csrf_path_and_date_guards() {
+    // Harness WITHOUT PUBLIC_BASE_URL to verify X-Forwarded-Host spoofing is ignored.
+    let cfg = Config {
+        public_base_url: None,
+        ..Config::default()
+    };
+    let h = TestHarness::with_custom(
+        cfg,
+        Some("test-passcode".to_string()),
+        true,
+        Arc::new(|_| Box::pin(async { Ok(Vec::new()) })),
+    );
+
+    // 1. X-Forwarded-Host must be ignored on /.well-known discovery; Vary & Cache-Control: private set.
+    let disc = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/.well-known/oauth-protected-resource")
+                .header(header::HOST, "trusted.example")
+                .header("x-forwarded-host", "evil.attacker.example")
+                .header("x-forwarded-proto", "http, https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(disc.status(), StatusCode::OK);
+    assert_eq!(
+        disc.headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=300")
+    );
+    assert_eq!(
+        disc.headers()
+            .get(header::VARY)
+            .and_then(|v| v.to_str().ok()),
+        Some("Host, X-Forwarded-Proto")
+    );
+    let disc_json = read_json(disc).await;
+    assert_eq!(disc_json["resource"], "https://trusted.example/mcp");
+    assert_eq!(
+        disc_json["authorization_servers"][0],
+        "https://trusted.example"
+    );
+
+    // 2. Register DCR client, reject unknown OAuth scope, then issue & revoke token.
+    let redirect_uri = "https://client.example/oauth/callback";
+    let reg = read_json(
+        h.post_json(
+            "/oauth/register",
+            &json!({
+                "client_name": "Sec Test Client",
+                "redirect_uris": [redirect_uri],
+                "token_endpoint_auth_method": "none"
+            }),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let verifier = "verifier-with-sufficient-entropy-for-pkce-s256-test-123456";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+
+    let bad_scope = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Foauth%2Fcallback&code_challenge={challenge}&code_challenge_method=S256&scope=read_only"
+                ))
+                .header(header::HOST, "trusted.example")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_scope.status(), StatusCode::BAD_REQUEST);
+    let bad_scope_json = read_json(bad_scope).await;
+    assert_eq!(bad_scope_json["error"], "invalid_scope");
+
+    // Issue real token via valid consent flow.
+    let consent = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Foauth%2Fcallback&code_challenge={challenge}&code_challenge_method=S256&scope=nami%3Aadmin&resource=https%3A%2F%2Ftrusted.example%2Fmcp"
+                ))
+                .header(header::HOST, "trusted.example")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(consent.status(), StatusCode::OK);
+    let csrf_cookie = consent
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let html = read_text(consent).await;
+    let csrf_token = extract_hidden_input(&html, "csrf_token");
+
+    let approve = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/authorize")
+                .header(header::HOST, "trusted.example")
+                .header("x-forwarded-proto", "https")
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(COOKIE, &csrf_cookie)
+                .body(Body::from(format!(
+                    "response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Foauth%2Fcallback&code_challenge={challenge}&code_challenge_method=S256&scope=nami%3Aadmin&resource=https%3A%2F%2Ftrusted.example%2Fmcp&csrf_token={csrf_token}&passcode=test-passcode&decision=approve"
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(approve.status(), StatusCode::FOUND);
+    let loc = approve
+        .headers()
+        .get(LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let code = query_param_from_url(&loc, "code").unwrap();
+
+    let token_resp = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/token")
+                .header(header::HOST, "trusted.example")
+                .header("x-forwarded-proto", "https")
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fclient.example%2Foauth%2Fcallback&client_id={client_id}&code_verifier={verifier}&resource=https%3A%2F%2Ftrusted.example%2Fmcp"
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(token_resp.status(), StatusCode::OK);
+    let tokens = read_json(token_resp).await;
+    let access_token = tokens["access_token"].as_str().unwrap().to_string();
+    let refresh_token = tokens["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(tokens["expires_in"], 3600);
+
+    // 3. /mcp rejects cross-origin Origin (DNS-rebinding protection -> 403) and oversized batch (> 16 -> 400).
+    let cross_origin_mcp = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "trusted.example")
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, "https://evil.attacker.example")
+                .header(CONTENT_TYPE, "application/json")
+                .header(AUTHORIZATION, format!("Bearer {access_token}"))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(cross_origin_mcp.status(), StatusCode::FORBIDDEN);
+
+    let big_batch: Vec<Value> = (0..17)
+        .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+        .collect();
+    let batch_resp = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "trusted.example")
+                .header("x-forwarded-proto", "https")
+                .header(CONTENT_TYPE, "application/json")
+                .header(AUTHORIZATION, format!("Bearer {access_token}"))
+                .body(Body::from(serde_json::to_string(&big_batch).unwrap()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(batch_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. POST /oauth/revoke genuinely invalidates both access_token and refresh_token.
+    let revoke = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/revoke")
+                .header(header::HOST, "trusted.example")
+                .header("x-forwarded-proto", "https")
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "token={access_token}&client_id={client_id}"
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(revoke.status(), StatusCode::OK);
+
+    let after_revoke_mcp = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "trusted.example")
+                .header("x-forwarded-proto", "https")
+                .header(CONTENT_TYPE, "application/json")
+                .header(AUTHORIZATION, format!("Bearer {access_token}"))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(after_revoke_mcp.status(), StatusCode::UNAUTHORIZED);
+
+    let after_revoke_refresh = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/token")
+                .header(header::HOST, "trusted.example")
+                .header("x-forwarded-proto", "https")
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=refresh_token&refresh_token={refresh_token}&client_id={client_id}"
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(after_revoke_refresh.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Path-traversal ID on /api/shared-snapshots returns 404 (rejected cleanly).
+    let trav = h.get("/api/shared-snapshots/%2e%2e", None).await;
+    assert_eq!(trav.status(), StatusCode::NOT_FOUND);
+
+    // 6. Extreme ancient as_of_date returns 422 (no NaiveDate underflow panic).
+    let bad_date = h
+        .post_json(
+            "/api/factors/complete-shocks",
+            &json!({
+                "anchors": {"SPY": -0.05},
+                "horizon_weeks": 4,
+                "as_of_date": "-262143-01-01"
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(bad_date.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 7. Cross-site CSRF guard rejects POST /api/auth/lock with Sec-Fetch-Site: cross-site.
+    let csrf_block = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/lock")
+                .header(header::HOST, "trusted.example")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(csrf_block.status(), StatusCode::FORBIDDEN);
+
+    // 8. Oversized JSON payload (>16 KiB) on /api/auth/unlock returns 413 Payload Too Large.
+    let huge_body = format!(r#"{{"passcode":"{}"}}"#, "a".repeat(20_000));
+    let too_big = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/unlock")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(huge_body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }

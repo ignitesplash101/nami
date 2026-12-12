@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { MouseEvent, ReactNode, RefObject } from "react";
 import { X } from "lucide-react";
+import { useLanguage } from "./i18n";
 import { useFocusTrap } from "./useFocusTrap";
 
 interface OverlayShellProps {
@@ -23,11 +24,13 @@ export function OverlayShell({
   ariaLabel,
   children,
   title,
-  closeLabel = "Close",
+  closeLabel,
   backdropClassName = "drawer-backdrop",
   initialFocusRef,
   panelElement = "aside"
 }: OverlayShellProps) {
+  const { lang } = useLanguage();
+  const resolvedCloseLabel = closeLabel ?? (lang === "ja" ? "閉じる" : "Close");
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const openerRef = useRef<Element | null>(null);
   const panelRef = useRef<HTMLElement>(null);
@@ -69,7 +72,7 @@ export function OverlayShell({
             ref={closeButtonRef}
             className="drawer-close"
             onClick={onClose}
-            aria-label={closeLabel}
+            aria-label={resolvedCloseLabel}
           >
             <X size={18} />
           </button>

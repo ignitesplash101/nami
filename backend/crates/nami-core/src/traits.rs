@@ -8,8 +8,9 @@ use crate::curated::{CuratedManifest, CuratedSnapshotBundle};
 use crate::errors::Result;
 use crate::matrix::{CovarianceMatrix, EventReturnsMatrix, TimeSeriesMatrix};
 use crate::schemas::{
-    AuditEntry, DailyUsageDoc, DisplayFxRatesResponse, PortfolioSnapshotRecord, PurgeResponse,
-    SavedPortfolioRecord, SavedScenarioListItem, SavedScenarioRecord, SharedSnapshotRecord,
+    AuditEntry, DailyUsageDoc, DisplayFxRatesResponse, OAuthAuthCodeRecord, OAuthClientRecord,
+    PortfolioSnapshotRecord, PurgeResponse, SavedPortfolioRecord, SavedScenarioListItem,
+    SavedScenarioRecord, SharedSnapshotRecord,
 };
 
 /// OAuth2 Bearer access token provider for GCP REST APIs (GCS, Firestore, Vertex AI, Cloud Logging).
@@ -116,6 +117,8 @@ pub trait PersistenceStore: Send + Sync {
     async fn create_portfolio(&self, record: &SavedPortfolioRecord) -> Result<String>;
     async fn get_portfolio(&self, id: &str) -> Result<Option<SavedPortfolioRecord>>;
     async fn list_portfolios(&self) -> Result<Vec<SavedPortfolioRecord>>;
+    async fn update_portfolio(&self, id: &str, record: &SavedPortfolioRecord) -> Result<()>;
+    async fn delete_portfolio(&self, id: &str) -> Result<usize>;
     async fn save_snapshot(
         &self,
         portfolio_id: &str,
@@ -127,6 +130,14 @@ pub trait PersistenceStore: Send + Sync {
         snapshot_id: &str,
     ) -> Result<Option<PortfolioSnapshotRecord>>;
     async fn list_snapshots(&self, portfolio_id: &str) -> Result<Vec<PortfolioSnapshotRecord>>;
+    async fn delete_snapshot(&self, portfolio_id: &str, snapshot_id: &str) -> Result<()>;
+
+    // OAuth 2.1 Dynamic Client Registration & single-use authorization codes
+    async fn save_oauth_client(&self, record: &OAuthClientRecord) -> Result<()>;
+    async fn get_oauth_client(&self, client_id: &str) -> Result<Option<OAuthClientRecord>>;
+    async fn delete_oauth_client(&self, client_id: &str) -> Result<bool>;
+    async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()>;
+    async fn consume_oauth_code(&self, code_hash: &str) -> Result<Option<OAuthAuthCodeRecord>>;
 
     // Transactional daily LLM budget & run cap
     async fn reserve_budget(
@@ -179,7 +190,7 @@ impl ProgressSink for NoopProgress {
 /// Helper alias for cached event-matrix lookup across crates.
 pub type CachedEventsResult = Result<Option<EventReturnsMatrix>>;
 
-/// Versioned curated nightly factor store abstraction (`curated_factors/v2/` in GCS,
+/// Versioned curated nightly factor store abstraction (`curated_factors/v3/` in GCS,
 /// or `InMemoryCuratedFactorStore` in tests).
 #[async_trait]
 pub trait CuratedFactorStore: Send + Sync {
@@ -190,6 +201,9 @@ pub trait CuratedFactorStore: Send + Sync {
     async fn load_event_returns_matrix(&self, as_of: &str) -> Result<Option<EventReturnsMatrix>>;
     async fn load_regime_indicators(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>>;
     async fn load_macro_curves_fred(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>>;
+    async fn load_macro_curves_jgb(&self, _as_of: &str) -> Result<Option<TimeSeriesMatrix>> {
+        Ok(None)
+    }
     async fn load_display_fx_rates(&self, as_of: &str) -> Result<Option<DisplayFxRatesResponse>>;
     async fn publish_snapshot(&self, bundle: &CuratedSnapshotBundle) -> Result<CuratedManifest>;
     async fn record_failed_run(

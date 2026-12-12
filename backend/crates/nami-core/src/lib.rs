@@ -13,8 +13,9 @@ pub mod traits;
 pub mod universe;
 
 pub const NAMI_ENGINE_VERSION: &str = "0.2.0";
-pub const PROMPT_VERSION: &str = "v13";
-pub const REGRESSION_ESTIMATOR_ID: &str = "ridge-std-v2";
+pub const PROMPT_VERSION: &str = "v15";
+pub const HORIZON_PROMPT_VERSION: &str = "h2";
+pub const REGRESSION_ESTIMATOR_ID: &str = "ridge-rel-v4";
 pub const MIN_REGRESSION_WEEKS: usize = 40;
 pub const MARKET_CACHE_VERSION: &str = "v1";
-pub const EVENT_MATRIX_CACHE_VERSION: &str = "v1";
+pub const EVENT_MATRIX_CACHE_VERSION: &str = "v2";

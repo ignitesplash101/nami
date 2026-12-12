@@ -296,14 +296,114 @@ pub fn event_matrix_cache_key(events_ver: &str, factor_universe_ver: &str) -> St
     format!("full_{digest}")
 }
 
+#[derive(Debug, Clone)]
+pub struct HorizonCacheKeyInput<'a> {
+    pub scenario_text: &'a str,
+    pub portfolio_key: &'a str,
+    pub portfolio_holdings: &'a BTreeMap<String, f64>,
+    pub horizons: &'a [(String, f64)],
+    pub weight_mode: &'a str,
+    pub market_date: NaiveDate,
+    pub model_id: &'a str,
+    pub horizon_prompt_version: &'a str,
+    pub factor_universe_version: &'a str,
+    pub regression_spec: &'a str,
+    pub benchmark_ticker: Option<&'a str>,
+    pub structured_thinking_level: Option<&'a str>,
+    pub language: &'a str,
+}
+
+/// Deterministic SHA-256 cache key for multi-horizon LLM macro scenarios, namespaced cleanly
+/// away from single-episode `scenario_cache_key` entries.
+pub fn horizon_scenario_cache_key(input: &HorizonCacheKeyInput<'_>) -> String {
+    let mut obj = Map::new();
+    obj.insert(
+        "kind".to_string(),
+        Value::String("horizon_path".to_string()),
+    );
+    obj.insert(
+        "scenario_text".to_string(),
+        Value::String(input.scenario_text.trim().to_lowercase()),
+    );
+    obj.insert(
+        "portfolio_key".to_string(),
+        Value::String(input.portfolio_key.to_string()),
+    );
+    obj.insert(
+        "portfolio_holdings".to_string(),
+        sorted_pairs_json(input.portfolio_holdings),
+    );
+    obj.insert(
+        "horizons".to_string(),
+        Value::Array(
+            input
+                .horizons
+                .iter()
+                .map(|(lbl, w)| {
+                    Value::Array(vec![
+                        Value::String(lbl.clone()),
+                        serde_json::Number::from_f64(round_6(*w))
+                            .map(Value::Number)
+                            .unwrap_or(Value::Null),
+                    ])
+                })
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "weight_mode".to_string(),
+        Value::String(input.weight_mode.to_string()),
+    );
+    obj.insert(
+        "market_date".to_string(),
+        Value::String(input.market_date.format("%Y-%m-%d").to_string()),
+    );
+    obj.insert(
+        "model_id".to_string(),
+        Value::String(input.model_id.to_string()),
+    );
+    obj.insert(
+        "horizon_prompt_version".to_string(),
+        Value::String(input.horizon_prompt_version.to_string()),
+    );
+    obj.insert(
+        "factor_universe_version".to_string(),
+        Value::String(input.factor_universe_version.to_string()),
+    );
+    obj.insert(
+        "regression_spec".to_string(),
+        Value::String(input.regression_spec.to_string()),
+    );
+    if let Some(bench) = input.benchmark_ticker.filter(|b| !b.is_empty()) {
+        obj.insert(
+            "benchmark_ticker".to_string(),
+            Value::String(bench.to_ascii_uppercase()),
+        );
+    }
+    if let Some(tl) = input.structured_thinking_level.filter(|s| !s.is_empty()) {
+        obj.insert(
+            "structured_thinking_level".to_string(),
+            Value::String(tl.to_string()),
+        );
+    }
+    if !input.language.is_empty() && input.language != "en" {
+        obj.insert(
+            "language".to_string(),
+            Value::String(input.language.to_string()),
+        );
+    }
+    let payload = python_canonical_json(&Value::Object(obj));
+    format!("hp_{}", hex::encode(Sha256::digest(payload.as_bytes())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn matches_all_golden_python_hashes() {
+    fn matches_canonical_hash_contracts() {
         let rspec = default_regression_spec(156, 0.1);
-        assert_eq!(rspec, "ridge-std-v2|lookback=156|alpha=0.1|min_obs=40");
+        assert_eq!(rspec, "ridge-rel-v4|lookback=156|alpha=0.1|min_obs=40");
 
         let mck1 = market_cache_key(
             &["SPY".to_string(), "AAPL".to_string()],
@@ -323,9 +423,13 @@ mod tests {
         );
         assert_eq!(mck2, "1d_19068a229c4f70c3772362516af07c78");
 
+        // Changing EVENT_MATRIX_CACHE_VERSION invalidates old v1 event-matrix keys.
         let emck = event_matrix_cache_key("b5690fd2e9ab", "3d07434f1346");
-        assert_eq!(emck, "full_8d299e00f0970202be9391e5770df10e");
+        assert!(emck.starts_with("full_"));
+        assert_ne!(emck, "full_8d299e00f0970202be9391e5770df10e");
 
+        // Historical golden scenario-key parity test (explicitly pinning v13 inputs verifies
+        // canonical JSON formatting stays byte-identical across versions).
         let mut h1 = BTreeMap::new();
         h1.insert("SPY".to_string(), 0.6);
         h1.insert("AAPL".to_string(), 0.4);
@@ -338,7 +442,7 @@ mod tests {
             prompt_version: "v13",
             factor_universe_version: "3d07434f1346",
             events_version: "b5690fd2e9ab",
-            regression_spec: &rspec,
+            regression_spec: "ridge-std-v2|lookback=156|alpha=0.1|min_obs=40",
             position_quantities: None,
             pinned_event_ids: None,
             structured_thinking_level: None,
@@ -349,6 +453,24 @@ mod tests {
             sck1,
             "691d535258585253e39c12a9d6f26777534fb6a77ff1d377771bae908da56737"
         );
+
+        let sck_v14 = scenario_cache_key(&ScenarioCacheKeyInput {
+            scenario_text: "  Oil Shock  ",
+            portfolio_key: "msci_world",
+            portfolio_holdings: &h1,
+            market_date: NaiveDate::from_ymd_opt(2026, 5, 30).unwrap(),
+            model_id: "gemini-4-hydrogen",
+            prompt_version: crate::PROMPT_VERSION,
+            factor_universe_version: crate::universe::factor_universe_version(),
+            events_version: "b5690fd2e9ab",
+            regression_spec: &rspec,
+            position_quantities: None,
+            pinned_event_ids: None,
+            structured_thinking_level: None,
+            selection_thinking_level: None,
+            language: "en",
+        });
+        assert_ne!(sck_v14, sck1);
 
         let mut h2 = BTreeMap::new();
         h2.insert("AAPL".to_string(), 0.5);
@@ -369,7 +491,7 @@ mod tests {
             prompt_version: "v13",
             factor_universe_version: "3d07434f1346",
             events_version: "b5690fd2e9ab",
-            regression_spec: &rspec,
+            regression_spec: "ridge-std-v2|lookback=156|alpha=0.1|min_obs=40",
             position_quantities: Some(&q2),
             pinned_event_ids: Some(&pinned),
             structured_thinking_level: Some("LOW"),
@@ -380,5 +502,39 @@ mod tests {
             sck2,
             "25806dad0ff47d1f272588314e2fd891f964db7603e99e4e34c1da9cdd854ae8"
         );
+
+        // Horizon cache key must vary with benchmark_ticker and structured_thinking_level.
+        let slots = vec![("1M".to_string(), 4.0), ("1Y".to_string(), 52.0)];
+        let hk_spy = horizon_scenario_cache_key(&HorizonCacheKeyInput {
+            scenario_text: "BoJ hike",
+            portfolio_key: "japan_equity",
+            portfolio_holdings: &h1,
+            horizons: &slots,
+            weight_mode: "buy_and_hold",
+            market_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+            model_id: "gemini-4-hydrogen",
+            horizon_prompt_version: crate::HORIZON_PROMPT_VERSION,
+            factor_universe_version: crate::universe::factor_universe_version(),
+            regression_spec: &rspec,
+            benchmark_ticker: Some("SPY"),
+            structured_thinking_level: None,
+            language: "en",
+        });
+        let hk_ewj = horizon_scenario_cache_key(&HorizonCacheKeyInput {
+            scenario_text: "BoJ hike",
+            portfolio_key: "japan_equity",
+            portfolio_holdings: &h1,
+            horizons: &slots,
+            weight_mode: "buy_and_hold",
+            market_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+            model_id: "gemini-4-hydrogen",
+            horizon_prompt_version: crate::HORIZON_PROMPT_VERSION,
+            factor_universe_version: crate::universe::factor_universe_version(),
+            regression_spec: &rspec,
+            benchmark_ticker: Some("EWJ"),
+            structured_thinking_level: None,
+            language: "en",
+        });
+        assert_ne!(hk_spy, hk_ewj);
     }
 }

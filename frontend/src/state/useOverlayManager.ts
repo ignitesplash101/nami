@@ -10,7 +10,7 @@ import { closeExpandedCard } from "../useFullscreen";
 function dismissFullscreenSurfaces() {
   closeExpandedCard();
   if (typeof document !== "undefined" && document.fullscreenElement) {
-    void document.exitFullscreen();
+    void Promise.resolve(document.exitFullscreen()).catch(() => {});
   }
 }
 

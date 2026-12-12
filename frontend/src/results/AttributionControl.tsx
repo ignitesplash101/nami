@@ -106,29 +106,36 @@ export function RiskDiagnostics({
         <span className="risk-diagnostics-count">{summary}</span>
       </summary>
       <ul>
-        {diagnostics.map((diagnostic, index) => (
-          <li key={`${diagnostic.kind}-${index}`} className={diagnostic.severity}>
-            <strong>
-              {diagnostic.factors.length
-                ? diagnostic.factors
-                    .map((factor) => localizedFactorName(factor, factorMeta, lang, ja))
-                    .join(factorSep)
-                : t("Scenario")}
-            </strong>
-            <span>
-              {lang === "ja"
-                ? formatDiagnosticMessageJa(diagnostic, factorMeta, ja)
-                : diagnostic.message}
-            </span>
-            {Object.keys(diagnostic.evidence).length ? (
-              <code>
-                {Object.entries(diagnostic.evidence)
-                  .map(([key, value]) => formatEvidenceEntry(key, value, lang, ja))
-                  .join(" | ")}
-              </code>
-            ) : null}
-          </li>
-        ))}
+        {diagnostics.map((diagnostic, index) => {
+          const factorNames = diagnostic.factors.map((factor) =>
+            localizedFactorName(factor, factorMeta, lang, ja)
+          );
+          const headingText =
+            factorNames.length === 0
+              ? t("Scenario")
+              : factorNames.length <= 4
+                ? factorNames.join(factorSep)
+                : lang === "ja"
+                  ? `${factorNames.slice(0, 3).join(factorSep)} ほか${factorNames.length - 3}件`
+                  : `${factorNames.slice(0, 3).join(factorSep)} + ${factorNames.length - 3} more`;
+          return (
+            <li key={`${diagnostic.kind}-${index}`} className={diagnostic.severity}>
+              <strong>{headingText}</strong>
+              <span>
+                {lang === "ja"
+                  ? formatDiagnosticMessageJa(diagnostic, factorMeta, ja)
+                  : diagnostic.message}
+              </span>
+              {Object.keys(diagnostic.evidence).length ? (
+                <code>
+                  {Object.entries(diagnostic.evidence)
+                    .map(([key, value]) => formatEvidenceEntry(key, value, lang, ja))
+                    .join(" | ")}
+                </code>
+              ) : null}
+            </li>
+          );
+        })}
       </ul>
     </details>
   );

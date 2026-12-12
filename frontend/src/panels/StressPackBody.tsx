@@ -50,8 +50,8 @@ export function parseQuickHoldings(raw: string): {
     }
     if (tokens.length >= 2) {
       const parsed = Number(tokens[1].replace(/%$/, ""));
-      if (!Number.isFinite(parsed) || parsed <= 0) {
-        return { holdings: {}, error: `Weight for ${rawTicker} must be a positive number.` };
+      if (!Number.isFinite(parsed) || parsed === 0) {
+        return { holdings: {}, error: `Weight for ${rawTicker} must be a non-zero number.` };
       }
       pairs.push([rawTicker, parsed]);
     } else {
@@ -68,18 +68,45 @@ export function parseQuickHoldings(raw: string): {
   const acc: Record<string, number> = {};
   for (const [ticker, weight] of pairs) {
     const w = hasExplicit ? weight ?? 0 : 1;
-    if (w <= 0) {
+    if (w === 0) {
       return { holdings: {}, error: `Provide a weight for ${ticker} or omit all weights for equal weight.` };
     }
     acc[ticker] = (acc[ticker] ?? 0) + w;
   }
-  const total = Object.values(acc).reduce((sum, v) => sum + v, 0);
-  if (total <= 0) return { holdings: {}, error: "Total weight must be positive." };
-  const normalized: Record<string, number> = {};
-  for (const [ticker, w] of Object.entries(acc)) {
-    normalized[ticker] = w / total;
+  const values = Object.values(acc);
+  const hasShort = values.some((v) => v < 0);
+  if (!hasShort) {
+    const total = values.reduce((sum, v) => sum + v, 0);
+    if (total <= 0) return { holdings: {}, error: "Total weight must be positive." };
+    const normalized: Record<string, number> = {};
+    for (const [ticker, w] of Object.entries(acc)) {
+      normalized[ticker] = w / total;
+    }
+    return { holdings: normalized, error: null };
   }
-  return { holdings: normalized, error: null };
+  const rawGross = values.reduce((sum, v) => sum + Math.abs(v), 0);
+  const scale = rawGross > 5 ? 100 : 1;
+  const scaled: Record<string, number> = {};
+  let net = 0;
+  let gross = 0;
+  for (const [ticker, w] of Object.entries(acc)) {
+    const sw = w / scale;
+    scaled[ticker] = sw;
+    net += sw;
+    gross += Math.abs(sw);
+  }
+  if (gross > 5.0 + 1e-6) {
+    return { holdings: {}, error: "Gross exposure cannot exceed 500% (5.0x)." };
+  }
+  const funded = Math.abs(net - 1) <= 0.005;
+  const dollarNeutral = Math.abs(net) <= 0.005 && gross >= 0.1;
+  if (!funded && !dollarNeutral) {
+    return {
+      holdings: {},
+      error: "Long/short books must have net weight near 100% (e.g. 130/30) or 0% (dollar-neutral)."
+    };
+  }
+  return { holdings: scaled, error: null };
 }
 
 function signedPercent(value: number): string {
@@ -96,6 +123,7 @@ export function StressPackBody({
   factorMeta,
   nav,
   currency = "USD",
+  canCustomPortfolio = false,
   onRunActiveBook,
   onRunCustomHoldings,
   onSeedScenario
@@ -107,6 +135,7 @@ export function StressPackBody({
   factorMeta: FactorMetadataMap;
   nav: number | null;
   currency?: string;
+  canCustomPortfolio?: boolean;
   onRunActiveBook: () => void;
   onRunCustomHoldings: (spec: CustomStressPackSpec) => void;
   onSeedScenario?: (row: StressPackScenarioRow) => void;
@@ -188,25 +217,31 @@ export function StressPackBody({
                 ? t("Refresh active book")
                 : t("Score all 9 scenarios")}
           </button>
-          <button
-            type="button"
-            className={`ghost-button${showCustomPaste ? " is-active" : ""}`}
-            onClick={() => setShowCustomPaste((v) => !v)}
-            disabled={busy}
-          >
-            <Sparkles size={14} aria-hidden="true" />{" "}
-            {showCustomPaste ? t("Hide custom tickers") : t("Score any custom tickers ($0 LLM)")}
-          </button>
+          {canCustomPortfolio ? (
+            <button
+              type="button"
+              className={`ghost-button${showCustomPaste ? " is-active" : ""}`}
+              onClick={() => setShowCustomPaste((v) => !v)}
+              disabled={busy}
+            >
+              <Sparkles size={14} aria-hidden="true" />{" "}
+              {showCustomPaste ? t("Hide custom tickers") : t("Score any custom tickers ($0 LLM)")}
+            </button>
+          ) : null}
         </div>
         {unavailableReason ? <span className="field-note">{unavailableReason}</span> : null}
         <p className="muted stress-pack-lead">
-          {lang === "ja"
-            ? "9つの代表マクロシナリオをファクターエンジンで一括試算（LLM呼び出しゼロ・ビジターでも任意のティッカー構成を試算可能）。"
-            : `Scores ${bookName ?? "this book"} — or any custom holdings you paste — across all 9 curated macro shocks in one vectorized pass. Zero LLM calls.`}
+          {canCustomPortfolio
+            ? lang === "ja"
+              ? "9つの代表マクロシナリオをファクターエンジンで一括試算（LLM呼び出しゼロ・任意のティッカー構成も試算可能）。"
+              : `Scores ${bookName ?? "this book"} — or any custom holdings you paste — across all 9 curated macro shocks in one vectorized pass. Zero LLM calls.`
+            : lang === "ja"
+              ? "選択中のサンプルポートフォリオに対して、9つの代表マクロシナリオをファクターエンジンで一括試算します（LLM呼び出しゼロ）。"
+              : `Scores ${bookName ?? "this sample book"} across all 9 curated macro shocks in one vectorized pass. Zero LLM calls.`}
         </p>
       </div>
 
-      {showCustomPaste ? (
+      {canCustomPortfolio && showCustomPaste ? (
         <div className="stress-pack-custom-box">
           <div className="stress-pack-custom-row">
             <label className="stress-pack-custom-name">
@@ -317,15 +352,15 @@ export function StressPackBody({
           <div className="know-book-subhead">
             <p className="muted book-profile-asof">
               {lang === "ja"
-                ? `${pack.portfolio_name} · 基準日 ${pack.as_of} · ${pack.n_factors} ファクター · マクロ試算 ${pack.summary.n_cached_macro} 件 / 類似中央値 ${pack.summary.n_historical_median} 件`
-                : `${pack.portfolio_name} · as of ${pack.as_of} · ${pack.n_factors} factors · ${pack.summary.n_cached_macro} cached macro / ${pack.summary.n_historical_median} analog median`}
+                ? `${pack.portfolio_name || bookName} · 基準日 ${pack.as_of} · ${pack.n_factors} ファクター · マクロ試算 ${pack.summary.n_cached_macro} 件 / 類似中央値 ${pack.summary.n_historical_median} 件`
+                : `${pack.portfolio_name || bookName} · as of ${pack.as_of} · ${pack.n_factors} factors · ${pack.summary.n_cached_macro} cached macro / ${pack.summary.n_historical_median} analog median`}
             </p>
             <button
               type="button"
               className="ghost-button table-export-btn"
               onClick={exportCsv}
-              aria-label="Export stress pack as CSV"
-              title="Export stress pack as CSV"
+              aria-label={lang === "ja" ? "ストレステスト一覧をCSV書き出し" : "Export stress pack as CSV"}
+              title={lang === "ja" ? "ストレステスト一覧をCSV書き出し" : "Export stress pack as CSV"}
             >
               <Download size={13} /> CSV
             </button>
@@ -406,8 +441,12 @@ export function StressPackBody({
                           className={`stress-pack-source-pill is-${row.source === "cached_macro_shocks" ? "cached" : "median"}`}
                           title={
                             row.source === "cached_macro_shocks"
-                              ? "Reuses today's cached grounded macro shocks (factor-model only)"
-                              : "Median realized factor moves across matching historical stress analogs"
+                              ? lang === "ja"
+                                ? "本日のキャッシュ済みマクロショックを再利用（ファクターモデル試算）"
+                                : "Reuses today's cached grounded macro shocks (factor-model only)"
+                              : lang === "ja"
+                                ? "関連する歴史イベント群の実現ファクター変動の中央値を使用"
+                                : "Median realized factor moves across matching historical stress analogs"
                           }
                         >
                           {row.source === "cached_macro_shocks"

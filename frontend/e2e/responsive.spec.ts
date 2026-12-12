@@ -148,6 +148,27 @@ test("phone evidence and driver rows keep every value inside its card", async ({
       const box = textBox(value);
       if (box.right > chart.right + 1) problems.push(`driver value escapes: ${value.textContent}`);
     }
+    // Regression (Phase 60): long chips in CoherencePanel used to widen
+    // `.drivers-foot` past `.waterfall-card`, clipping both RiskDiagnostics
+    // and CoherencePanel off the right edge of narrow Android viewports.
+    const card = document.querySelector(".waterfall-card")?.getBoundingClientRect();
+    if (card) {
+      for (const selector of [
+        ".risk-diagnostics",
+        ".risk-diagnostics code",
+        ".coherence-panel",
+        ".coherence-title-group",
+        ".plausibility-pill",
+        ".stress-pack-driver-chip"
+      ]) {
+        for (const el of document.querySelectorAll(selector)) {
+          const box = el.getBoundingClientRect();
+          if (box.width > 0 && box.right > card.right + 1) {
+            problems.push(`${selector} escapes card (${box.right.toFixed(1)} > ${card.right.toFixed(1)})`);
+          }
+        }
+      }
+    }
     return problems;
   });
   expect(escapes).toEqual([]);
@@ -159,9 +180,9 @@ test("phone exposure rows wrap labels above a dedicated bar row", async ({ page 
   const api = await installApiMocks(page);
   await page.goto("/");
   await page.getByRole("tab", { name: "Your book" }).click();
-  await page.getByRole("button", { name: "Profile this book" }).click();
-
+  // Phase 60: Your book auto-loads the free factor profile on first visit.
   const row = page.getByRole("list", { name: "Portfolio factor exposures" }).getByRole("listitem").first();
+  await expect(row).toBeVisible();
   const label = row.locator(".exposure-bar-label");
   const track = row.locator(".exposure-bar-track");
   await expect(label).toHaveCSS("white-space", "normal");
@@ -402,7 +423,8 @@ test("a transient transport failure retries once and leaves no startup banner", 
   // The development server runs React StrictMode, so its discarded first
   // effect may finish one bounded retry after the active effect succeeds.
   // The third request is that retry; production has only the first two.
-  await expect.poll(api.accessAttempts).toBe(3);
+  const devBuild = (await page.locator('script[src="/src/main.tsx"]').count()) > 0;
+  await expect.poll(api.accessAttempts).toBe(devBuild ? 3 : 2);
   const settledAttempts = api.accessAttempts();
   await page.waitForTimeout(1_000);
   expect(api.accessAttempts()).toBe(settledAttempts);
@@ -459,3 +481,106 @@ test("bilingual EN/JA switch, What-If overlay, and Compare studio stay accessibl
   await expect(page.getByRole("heading", { name: "Side-by-side comparison" })).toBeVisible();
   expectCleanNetworkPolicy(api);
 });
+
+for (const theme of ["dark", "light"] as const) {
+  test(`admin saved portfolio controls and strict visitor lockdown work in ${theme} theme`, async ({
+    page
+  }) => {
+    test.setTimeout(90_000);
+    await setPersistedTheme(page, theme);
+
+    // 1. Visitor mode: sample books only — no Portfolio source switch, no Optimize or Library tab, no Stress Pack custom ticker paste.
+    const visitorApi = await installApiMocks(page, { admin: false, savedPortfolios: true });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/?view=optimize");
+    await expect(page.getByText("Demo mode")).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Scenario" })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("radiogroup", { name: "Portfolio source" })).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "Optimize" })).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "Library" })).toHaveCount(0);
+    await page.getByRole("tab", { name: "Your book" }).click();
+    await expect(page.getByRole("button", { name: /Optimize this book/i })).toHaveCount(0);
+    await page.getByRole("radio", { name: "Stress pack" }).click();
+    await expect(page.getByText(/Score any custom tickers/i)).toHaveCount(0);
+    expectCleanNetworkPolicy(visitorApi);
+
+    // 2. Admin mode: My portfolios selector, Custom save bar, top-level Optimize Studio, and Library portfolio manager stay accessible & overflow-free.
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    const adminApi = await installApiMocks(page, { admin: true, savedPortfolios: true });
+    await page.goto("/");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(page.getByRole("radiogroup", { name: "Portfolio source" })).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Optimize" })).toBeVisible();
+    await page.getByRole("radio", { name: "My portfolios" }).click();
+    await expect(page.getByRole("combobox", { name: "My portfolios" })).toHaveValue("pf-1");
+    await expect(page.getByText("Admin core equity holdings")).toBeVisible();
+    await expectNoSeriousAccessibilityViolations(page);
+
+    await page
+      .getByRole("radiogroup", { name: "Portfolio source" })
+      .getByRole("radio", { name: "Custom" })
+      .click();
+    await expect(page.getByRole("button", { name: /Paste CSV/i })).toBeVisible();
+    await expectNoSeriousAccessibilityViolations(page);
+
+    // Bridge from Your book -> top-level Optimize studio, run optimization, click frontier point, and verify a11y + zero overflow.
+    await page.getByRole("tab", { name: "Your book" }).click();
+    await page.getByRole("button", { name: /Optimize this book/i }).click();
+    await expect(page.getByRole("tab", { name: "Optimize" })).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+    await page.getByRole("button", { name: /Optimize portfolio/i }).click();
+    await expect(page.getByText(/Optimal solution found for Personal Core/i)).toBeVisible();
+    await expect(page.getByRole("group", { name: /Risk versus turnover frontier curve/i })).toBeVisible();
+    await expect(page.getByText(/Key factor exposure shifts/i)).toBeVisible();
+
+    // Clicking an intermediate frontier point live-syncs the preview badge and Trade Sheet.
+    await page.getByRole("button", { name: /20% TO:/i }).click();
+    await expect(page.getByText(/Previewing: 20% TO/i)).toBeVisible();
+    await page.getByRole("button", { name: "Optimal", exact: true }).click();
+    await expect(page.getByText(/Previewing:/i)).toHaveCount(0);
+    await expectNoSeriousAccessibilityViolations(page);
+
+    for (const viewport of [
+      { width: 320, height: 740 },
+      { width: 390, height: 844 },
+      { width: 1440, height: 900 }
+    ]) {
+      await page.setViewportSize(viewport);
+      const overflow = await expectNoDocumentOverflow(page);
+      expect(
+        overflow.scrollWidth,
+        `${theme} admin portfolio optimizer at ${viewport.width}px: ${JSON.stringify(overflow.offenders)}`
+      ).toBeLessThanOrEqual(overflow.clientWidth + 1);
+    }
+
+    // Open Library -> Saved portfolios & snapshots manager (open by default on desktop) and check desktop + phone layout
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole("tab", { name: "Library" }).click();
+    await expect(page.getByRole("textbox", { name: "New portfolio name" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Use Personal Core" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Edit Personal Core" })).toBeVisible();
+    await expectNoSeriousAccessibilityViolations(page);
+
+    for (const viewport of [
+      { width: 390, height: 844 },
+      { width: 1440, height: 900 }
+    ]) {
+      await page.setViewportSize(viewport);
+      const overflow = await expectNoDocumentOverflow(page);
+      expect(
+        overflow.scrollWidth,
+        `${theme} admin portfolio library at ${viewport.width}px: ${JSON.stringify(overflow.offenders)}`
+      ).toBeLessThanOrEqual(overflow.clientWidth + 1);
+    }
+
+    // Admin Lock wipes private state and removes admin-only tabs cleanly.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole("button", { name: "Return to visitor mode" }).click();
+    await expect(page.getByText("Demo mode")).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Optimize" })).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "Library" })).toHaveCount(0);
+    expectCleanNetworkPolicy(adminApi);
+  });
+}

@@ -8,29 +8,37 @@ use chrono::NaiveDate;
 use http::header::CACHE_CONTROL;
 use http::{HeaderMap, HeaderValue};
 use indexmap::IndexMap;
-use nami_core::calendar::latest_market_date;
+use nami_core::calendar::{latest_market_date, validate_market_date};
 use nami_core::config::Config;
 use nami_core::events::events_version;
 use nami_core::hashing::default_regression_spec;
 use nami_core::portfolio::{validate_nav, validate_quantities, Portfolio};
 use nami_core::samples::{sample_scenario_by_key, SAMPLE_SCENARIOS};
 use nami_core::schemas::{
-    NarrativeDecompositionRequest, SampleScenarioResponse, ScenarioAdjustRequest,
-    ScenarioReproducibility, ScenarioResult, ScenarioRunRequest, ScenarioRunResponse,
+    HorizonPathResponse, HorizonScenarioRunRequest, NarrativeDecompositionRequest,
+    SampleScenarioResponse, ScenarioAdjustRequest, ScenarioReproducibility, ScenarioResult,
+    ScenarioRunRequest, ScenarioRunResponse,
 };
 use nami_core::traits::{NoopProgress, ProgressSink};
 use nami_core::universe::factor_universe_version;
 use nami_core::{NAMI_ENGINE_VERSION, PROMPT_VERSION};
 use nami_llm::{
-    adjust_scenario_shocks, compute_narrative_shapley, compute_scenario_cache_key, run_scenario,
-    AdjustScenarioRequest, RunScenarioRequest,
+    adjust_scenario_shocks, compute_narrative_shapley, compute_scenario_cache_key,
+    default_tactical_horizons, run_horizon_scenario, run_scenario, AdjustScenarioRequest,
+    RunHorizonScenarioRequest, RunScenarioRequest,
 };
 
 use crate::context::RequestContext;
 use crate::errors::{map_adjust_error, map_run_error, ApiError, AppJson};
-use crate::routes::{cached_analog_events, extract_context, resolve_portfolio};
+use crate::routes::{
+    cached_analog_events, extract_context, extract_saved_portfolio_id, resolve_portfolio,
+    resolve_saved_portfolio, resolve_saved_portfolio_as_weights,
+};
 use crate::security;
-use crate::sse::{sse_channel, sse_response_from_rx, ChannelProgressSink, SseEvent};
+use crate::sse::{
+    sse_channel, sse_response_from_rx, sse_response_from_rx_abort_on_drop, ChannelProgressSink,
+    SseEvent,
+};
 use crate::state::AppState;
 
 const PUBLIC_CACHE_300: &str = "public, max-age=300";
@@ -49,6 +57,11 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/scenarios/decompose", post(decompose))
         .route("/api/scenarios/decompose-stream", post(decompose_stream))
+        .route("/api/scenarios/horizon-path", post(horizon_path_handler))
+        .route(
+            "/api/scenarios/horizon-path-stream",
+            post(horizon_path_stream),
+        )
 }
 
 fn cached_sample_scenarios() -> &'static Vec<SampleScenarioResponse> {
@@ -95,6 +108,14 @@ fn reject_visitor_admin_fields(body: &ScenarioRunRequest, mode: &str) -> Result<
         return Ok(());
     }
     let mut forbidden: Vec<&'static str> = Vec::new();
+    if extract_saved_portfolio_id(
+        body.saved_portfolio_id.as_deref(),
+        body.portfolio_key.as_deref(),
+    )
+    .is_some()
+    {
+        forbidden.push("saved_portfolio_id");
+    }
     if body.portfolio_holdings.is_some() {
         forbidden.push("portfolio_holdings");
     }
@@ -161,11 +182,8 @@ fn resolve_as_of(body: &ScenarioRunRequest, mode: &str) -> Result<Option<NaiveDa
             "Visitor mode does not support backdated scenarios.",
         ));
     }
-    if as_of > latest_market_date() {
-        return Err(ApiError::unprocessable(
-            "As-of date cannot be after the latest market close.",
-        ));
-    }
+    validate_market_date(as_of, latest_market_date())
+        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     Ok(Some(as_of))
 }
 
@@ -175,6 +193,7 @@ struct ResolvedRunInputs {
     quantities: Option<IndexMap<String, f64>>,
     nav: Option<f64>,
     currency: Option<String>,
+    benchmark: Option<String>,
     portfolio: Portfolio,
     portfolio_key: String,
 }
@@ -183,11 +202,13 @@ struct ResolvedMtmPortfolio {
     quantities: Option<IndexMap<String, f64>>,
     nav: Option<f64>,
     currency: Option<String>,
+    benchmark: Option<String>,
     portfolio: Portfolio,
     portfolio_key: String,
 }
 
-fn resolve_mtm_and_portfolio(
+async fn resolve_mtm_and_portfolio(
+    state: &AppState,
     body: &ScenarioRunRequest,
     mode: &str,
 ) -> Result<ResolvedMtmPortfolio, ApiError> {
@@ -202,6 +223,53 @@ fn resolve_mtm_and_portfolio(
                 "Only USD reporting is supported in v1.",
             ));
         }
+    }
+
+    if let Some(saved_id) = extract_saved_portfolio_id(
+        body.saved_portfolio_id.as_deref(),
+        body.portfolio_key.as_deref(),
+    ) {
+        if mode == "visitor" {
+            return Err(ApiError::forbidden("Saved portfolios require admin mode."));
+        }
+        let saved = resolve_saved_portfolio(state, saved_id).await?;
+        let benchmark = body
+            .benchmark
+            .clone()
+            .or_else(|| saved.portfolio.benchmark.clone());
+        if let Some(qtys) = saved.position_quantities {
+            return Ok(ResolvedMtmPortfolio {
+                quantities: Some(qtys),
+                nav: None,
+                currency: Some("USD".to_string()),
+                benchmark,
+                portfolio: saved.portfolio,
+                portfolio_key: saved.portfolio_key,
+            });
+        }
+        let nav = match body.portfolio_nav.or(saved.default_nav) {
+            Some(raw_nav) => {
+                let (valid_nav, nav_errors) = validate_nav(raw_nav);
+                if !nav_errors.is_empty() {
+                    return Err(ApiError::unprocessable_errors(nav_errors));
+                }
+                Some(valid_nav)
+            }
+            None => None,
+        };
+        let currency = if nav.is_some() {
+            Some("USD".to_string())
+        } else {
+            None
+        };
+        return Ok(ResolvedMtmPortfolio {
+            quantities: None,
+            nav,
+            currency,
+            benchmark,
+            portfolio: saved.portfolio,
+            portfolio_key: saved.portfolio_key,
+        });
     }
 
     let currency = if has_mtm {
@@ -248,6 +316,7 @@ fn resolve_mtm_and_portfolio(
             quantities: Some(quantities),
             nav: None,
             currency,
+            benchmark: body.benchmark.clone(),
             portfolio: mtm_portfolio,
             portfolio_key: "custom".to_string(),
         });
@@ -269,6 +338,7 @@ fn resolve_mtm_and_portfolio(
             quantities: None,
             nav: Some(nav),
             currency,
+            benchmark: body.benchmark.clone(),
             portfolio,
             portfolio_key,
         });
@@ -278,12 +348,13 @@ fn resolve_mtm_and_portfolio(
         quantities: None,
         nav: None,
         currency: None,
+        benchmark: body.benchmark.clone(),
         portfolio,
         portfolio_key,
     })
 }
 
-fn validate_and_resolve_run(
+async fn validate_and_resolve_run(
     state: &AppState,
     headers: &HeaderMap,
     ctx: &RequestContext,
@@ -293,7 +364,7 @@ fn validate_and_resolve_run(
     reject_visitor_admin_fields(body, mode)?;
     let scenario_text = resolve_scenario_text(body, mode)?;
     let requested_as_of = resolve_as_of(body, mode)?;
-    let mtm = resolve_mtm_and_portfolio(body, mode)?;
+    let mtm = resolve_mtm_and_portfolio(state, body, mode).await?;
 
     let scenario_key = body
         .sample_scenario_key
@@ -313,6 +384,7 @@ fn validate_and_resolve_run(
         quantities: mtm.quantities,
         nav: mtm.nav,
         currency: mtm.currency,
+        benchmark: mtm.benchmark,
         portfolio: mtm.portfolio,
         portfolio_key: mtm.portfolio_key,
     })
@@ -379,7 +451,7 @@ pub async fn run_scenario_handler(
 ) -> Result<Json<ScenarioRunResponse>, ApiError> {
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
-    let resolved = validate_and_resolve_run(&state, &headers, &ctx, &body)?;
+    let resolved = validate_and_resolve_run(&state, &headers, &ctx, &body).await?;
 
     let (gemini, _telemetry) = state.metered_gemini().await?;
 
@@ -403,7 +475,7 @@ pub async fn run_scenario_handler(
         position_quantities: resolved.quantities.clone(),
         portfolio_nav: resolved.nav,
         reporting_currency: resolved.currency.clone(),
-        benchmark: body.benchmark.clone(),
+        benchmark: resolved.benchmark.clone(),
         pinned_event_ids: None,
         language: body.language,
         skip_cache: false,
@@ -456,14 +528,14 @@ pub async fn run_scenario_stream(
 ) -> Result<Response, ApiError> {
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
-    let resolved = validate_and_resolve_run(&state, &headers, &ctx, &body)?;
+    let resolved = validate_and_resolve_run(&state, &headers, &ctx, &body).await?;
     let (gemini, _telemetry) = state.metered_gemini().await?;
 
     let (tx, rx) = sse_channel();
     let deps = state.deps.clone();
     let config = state.config.clone();
     let language = body.language;
-    let benchmark = body.benchmark.clone();
+    let benchmark = resolved.benchmark.clone();
 
     tokio::spawn(async move {
         let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
@@ -631,7 +703,7 @@ pub async fn adjust_shocks_stream(
         benchmark: body.benchmark,
     };
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _ = tx
             .send(SseEvent::Stage {
                 stage: "adjust".to_string(),
@@ -683,7 +755,7 @@ pub async fn adjust_shocks_stream(
         }
     });
 
-    Ok(sse_response_from_rx(rx))
+    Ok(sse_response_from_rx_abort_on_drop(rx, handle))
 }
 
 fn require_decompose_admin(
@@ -713,7 +785,8 @@ pub async fn decompose(
 
     let (gemini, _telemetry) = state.metered_gemini().await?;
     let source_result = body.result;
-    let market_date = source_result.market_date;
+    let market_date = validate_market_date(source_result.market_date, latest_market_date())
+        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let result = compute_narrative_shapley(
         &state.deps,
         &gemini,
@@ -749,10 +822,11 @@ pub async fn decompose_stream(
     let (tx, rx) = sse_channel();
     let deps = state.deps.clone();
     let source_result = body.result;
+    let market_date = validate_market_date(source_result.market_date, latest_market_date())
+        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
-        let market_date = source_result.market_date;
         match compute_narrative_shapley(&deps, &gemini, &source_result, market_date, &sink, None)
             .await
         {
@@ -783,6 +857,176 @@ pub async fn decompose_stream(
                         .send(SseEvent::Error {
                             message: err.to_string(),
                             code: err.sse_error_code(),
+                        })
+                        .await;
+                }
+            },
+            Err(err) => {
+                let _ = tx
+                    .send(SseEvent::Error {
+                        message: err.to_string(),
+                        code: err.sse_error_code(),
+                    })
+                    .await;
+            }
+        }
+    });
+
+    Ok(sse_response_from_rx_abort_on_drop(rx, handle))
+}
+
+async fn resolve_horizon_run_inputs(
+    state: &AppState,
+    headers: &HeaderMap,
+    ctx: &RequestContext,
+    body: &HorizonScenarioRunRequest,
+) -> Result<(RunHorizonScenarioRequest, Option<String>), ApiError> {
+    let mode = state.access_mode(headers, Some(ctx));
+    let saved_id = extract_saved_portfolio_id(
+        body.saved_portfolio_id.as_deref(),
+        body.portfolio_key.as_deref(),
+    );
+    if mode == "visitor" {
+        let mut forbidden: Vec<&'static str> = Vec::new();
+        if saved_id.is_some() {
+            forbidden.push("saved_portfolio_id");
+        }
+        if body.portfolio_holdings.is_some() {
+            forbidden.push("portfolio_holdings");
+        }
+        if body.portfolio_name.is_some() {
+            forbidden.push("portfolio_name");
+        }
+        if body.benchmark.is_some() {
+            forbidden.push("benchmark");
+        }
+        if body.as_of_date.is_some() {
+            forbidden.push("as_of_date");
+        }
+        if !forbidden.is_empty() {
+            return Err(ApiError::forbidden(format!(
+                "Visitor mode does not support: {}.",
+                forbidden.join(", ")
+            )));
+        }
+    }
+
+    if let Some(as_of) = body.as_of_date {
+        validate_market_date(as_of, latest_market_date())
+            .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    }
+
+    let raw_text = body.scenario_text.as_deref().unwrap_or("").trim();
+    let scenario_text = if !raw_text.is_empty() {
+        validate_scenario_text(raw_text)?
+    } else if let Some(key) = body.sample_scenario_key.as_deref() {
+        let Some(sample) = sample_scenario_by_key(key) else {
+            return Err(ApiError::bad_request(format!(
+                "Unknown sample scenario: {key}"
+            )));
+        };
+        validate_scenario_text(sample.text)?
+    } else {
+        return Err(ApiError::bad_request("Scenario text is required."));
+    };
+
+    let (portfolio, portfolio_key) = if let Some(id) = saved_id {
+        resolve_saved_portfolio_as_weights(state, id, body.as_of_date).await?
+    } else {
+        resolve_portfolio(
+            body.portfolio_key.as_deref(),
+            body.portfolio_name.as_deref(),
+            body.portfolio_holdings.as_ref(),
+            mode,
+        )?
+    };
+    let effective_benchmark = body
+        .benchmark
+        .clone()
+        .or_else(|| portfolio.benchmark.clone());
+
+    let horizons: Vec<(String, f64)> = if body.horizons.is_empty() {
+        default_tactical_horizons()
+    } else {
+        body.horizons
+            .iter()
+            .map(|h| (h.label.trim().to_string(), h.horizon_weeks))
+            .collect()
+    };
+
+    let sample_tag = body
+        .sample_scenario_key
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let req = RunHorizonScenarioRequest {
+        scenario_text,
+        horizons,
+        weight_mode: body.weight_mode,
+        portfolio,
+        portfolio_key,
+        market_date: body.as_of_date,
+        benchmark: effective_benchmark,
+        language: body.language,
+        skip_cache: false,
+    };
+    Ok((req, sample_tag))
+}
+
+/// `POST /api/scenarios/horizon-path` — one-shot LLM Macro-First Multi-Horizon scenario run.
+pub async fn horizon_path_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppJson(body): AppJson<HorizonScenarioRunRequest>,
+) -> Result<Json<HorizonPathResponse>, ApiError> {
+    let ctx = extract_context(ext);
+    state.check_llm_limit(&ctx)?;
+    let (run_req, sample_tag) = resolve_horizon_run_inputs(&state, &headers, &ctx, &body).await?;
+    ctx.tag_run_dimensions(
+        Some(sample_tag.as_deref().unwrap_or("horizon_custom")),
+        Some(run_req.portfolio_key.as_str()),
+    );
+    let (gemini, _telemetry) = state.metered_gemini().await?;
+    let progress = CacheHitContextSink { ctx };
+
+    let resp = run_horizon_scenario(&state.deps, &gemini, &run_req, &progress)
+        .await
+        .map_err(map_run_error)?;
+    Ok(Json(resp))
+}
+
+/// `POST /api/scenarios/horizon-path-stream` — SSE streaming Macro-First Multi-Horizon scenario run.
+pub async fn horizon_path_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppJson(body): AppJson<HorizonScenarioRunRequest>,
+) -> Result<Response, ApiError> {
+    let ctx = extract_context(ext);
+    state.check_llm_limit(&ctx)?;
+    let (run_req, sample_tag) = resolve_horizon_run_inputs(&state, &headers, &ctx, &body).await?;
+    ctx.tag_run_dimensions(
+        Some(sample_tag.as_deref().unwrap_or("horizon_custom")),
+        Some(run_req.portfolio_key.as_str()),
+    );
+    let (gemini, _telemetry) = state.metered_gemini().await?;
+
+    let (tx, rx) = sse_channel();
+    let deps = state.deps.clone();
+    let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
+    tokio::spawn(async move {
+        match run_horizon_scenario(&deps, &gemini, &run_req, &sink).await {
+            Ok(resp) => match serde_json::to_value(resp) {
+                Ok(result) => {
+                    let _ = tx.send(SseEvent::Done { result }).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(SseEvent::Error {
+                            message: format!("Failed to serialize horizon path response: {err}"),
+                            code: None,
                         })
                         .await;
                 }

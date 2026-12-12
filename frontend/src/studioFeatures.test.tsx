@@ -442,7 +442,7 @@ describe("LanguageProvider & Japanese MethodologyDrawer", () => {
     expect(screen.getByRole("radio", { name: "¥" })).toHaveAttribute("aria-checked", "true");
   });
 
-  it("renders stress results in EUR with EUR/USD market quote provenance and currency-aware copy", () => {
+  it("renders stress results in EUR with EUR/USD market quote provenance and currency-aware copy", async () => {
     const env = makeEnvelope(); // total_pnl = -0.10
     render(
       <ResultsPanel
@@ -477,11 +477,11 @@ describe("LanguageProvider & Japanese MethodologyDrawer", () => {
     expect(screen.getByRole("radio", { name: "€" })).toHaveAttribute("aria-checked", "true");
     // Open Positions tab to verify currency-aware Δ€ header & valuation footnote
     fireEvent.click(screen.getByRole("tab", { name: "Positions" }));
-    expect(screen.getByText("Δ€")).toBeInTheDocument();
+    expect(await screen.findByText("Δ€")).toBeInTheDocument();
     expect(screen.getByText(/Notional EUR view/)).toBeInTheDocument();
   });
 
-  it("renders context-drift banner with 1-click re-run and filters Positions by ticker and polarity", () => {
+  it("renders context-drift banner with 1-click re-run and filters Positions by ticker and polarity", async () => {
     const onRerun = vi.fn();
     const env = makeEnvelope({
       portfolio_holdings: { AAPL: 0.25, MSFT: 0.25, NVDA: 0.2, GLD: 0.15, XLE: 0.15 },
@@ -526,7 +526,7 @@ describe("LanguageProvider & Japanese MethodologyDrawer", () => {
 
     // Positions filter bar activates for >= 5 holdings
     fireEvent.click(screen.getByRole("tab", { name: "Positions" }));
-    fireEvent.click(screen.getByRole("radio", { name: "Gains (2)" }));
+    fireEvent.click(await screen.findByRole("radio", { name: "Gains (2)" }));
     expect(screen.getByText("Showing 2 of 5")).toBeInTheDocument();
 
     const search = screen.getByLabelText("Filter holdings by ticker");

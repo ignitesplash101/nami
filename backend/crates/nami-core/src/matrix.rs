@@ -4,6 +4,8 @@ use chrono::NaiveDate;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::universe::factor_unit_for_column;
+
 /// Dense 2D time-series table (`dates` x `columns`), storing `f64::NAN` for missing observations.
 /// Serializes cleanly to JSON using `Option<f64>` (`null` for `NaN`) for GCS caching.
 #[derive(Debug, Clone)]
@@ -179,6 +181,48 @@ impl TimeSeriesMatrix {
                 } else {
                     f64::NAN
                 };
+                row.push(r);
+            }
+            if any_valid {
+                dates.push(self.dates[i]);
+                rows.push(row);
+            }
+        }
+        Self {
+            dates,
+            columns: self.columns.clone(),
+            rows,
+        }
+    }
+
+    /// Compute weekly factor changes using each column's configured [`crate::universe::FactorReturnUnit`]
+    /// (`SimpleReturn` for equity/bond ETFs, `YieldChange` for `TNX`/`^TNX`, `LogReturn` for
+    /// `VIX`/`OIL`/`DXY`/`USDJPY`). Drops rows where all columns are `NaN`.
+    pub fn compute_factor_returns_weekly(&self) -> Self {
+        if self.n_rows() < 2 || self.n_cols() == 0 {
+            return Self {
+                dates: Vec::new(),
+                columns: self.columns.clone(),
+                rows: Vec::new(),
+            };
+        }
+        let units: Vec<_> = self
+            .columns
+            .iter()
+            .map(|c| factor_unit_for_column(c))
+            .collect();
+        let mut dates = Vec::with_capacity(self.n_rows() - 1);
+        let mut rows = Vec::with_capacity(self.n_rows() - 1);
+        for i in 1..self.n_rows() {
+            let mut row = Vec::with_capacity(self.n_cols());
+            let mut any_valid = false;
+            for (c, &unit) in units.iter().enumerate() {
+                let prev = self.rows[i - 1][c];
+                let curr = self.rows[i][c];
+                let r = unit.period_change(prev, curr);
+                if r.is_finite() {
+                    any_valid = true;
+                }
                 row.push(r);
             }
             if any_valid {
@@ -378,6 +422,10 @@ pub struct EnvelopeRow {
     pub mean: Option<f64>,
     pub p10: Option<f64>,
     pub p90: Option<f64>,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
     pub count: usize,
 }
 

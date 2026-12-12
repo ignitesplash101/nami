@@ -88,9 +88,9 @@ describe("App bootstrap recovery", () => {
     apiMocks.getFactors.mockResolvedValue([]);
     apiMocks.getDisplayFxRates.mockResolvedValue({
       base: "USD",
-      rates: { JPY: 154.25, EUR: 0.9259, GBP: 0.7874 },
-      as_of: { JPY: "2026-07-13", EUR: "2026-07-13", GBP: "2026-07-13" },
-      source: "yfinance (USDJPY=X, EURUSD=X, GBPUSD=X)"
+      rates: { JPY: 154.25, EUR: 0.9259, GBP: 0.7874, SGD: 1.3176, HKD: 7.7831 },
+      as_of: { JPY: "2026-07-13", EUR: "2026-07-13", GBP: "2026-07-13", SGD: "2026-07-13", HKD: "2026-07-13" },
+      source: "FX closes (USDJPY=X, EURUSD=X, GBPUSD=X, USDSGD=X, USDHKD=X)"
     });
     apiMocks.getMethodology.mockResolvedValue("# Methodology");
     apiMocks.getTickerMetadata.mockResolvedValue({});
@@ -207,6 +207,12 @@ describe("App bootstrap recovery", () => {
     act(() => screen.getByRole("radio", { name: "EUR" }).click());
     expect(localStorage.getItem("nami-currency")).toBe("EUR");
     expect(screen.getByText("EUR/USD 1.080")).toBeInTheDocument();
+
+    for (const [code, quote] of [["SGD", "USD/SGD 1.3176"], ["HKD", "USD/HKD 7.7831"]] as const) {
+      act(() => screen.getByRole("radio", { name: code }).click());
+      expect(screen.getByText(quote)).toBeInTheDocument();
+      expect(localStorage.getItem("nami-currency")).toBe(code);
+    }
 
     localStorage.removeItem("nami-currency");
     view.unmount();

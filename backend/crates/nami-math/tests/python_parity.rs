@@ -12,10 +12,13 @@ use nami_core::schemas::{
 };
 use nami_core::universe::FACTORS;
 use nami_math::{
-    apply_shocks, build_market_regime_context, classify_plausibility, complete_shocks,
-    conditional_shapley_attribution, conditional_shock_tensions, demean_factor_history,
-    estimate_betas_and_stats, fit_relative_basis, generate_risk_diagnostics,
-    grouped_attribution_from_full, mahalanobis_distance, portfolio_pnl, shrunk_covariance,
+    apply_shocks, build_market_regime_context, classify_plausibility,
+    classify_plausibility_student_t, complete_shocks, conditional_shapley_attribution,
+    conditional_shock_tensions, demean_factor_history, empirical_portfolio_idio_vol_weekly,
+    estimate_betas_and_stats, estimate_betas_stats_and_residuals, factor_horizon_variance_scale,
+    fit_equity_relative_basis, fit_relative_basis, generate_risk_diagnostics,
+    grouped_attribution_from_full, mahalanobis_distance, portfolio_pnl, portfolio_pnl_completed,
+    shrunk_covariance, DEFAULT_STUDENT_T_NU,
 };
 
 fn deterministic_sin_cos_frames() -> (TimeSeriesMatrix, TimeSeriesMatrix) {
@@ -66,7 +69,10 @@ fn golden_python_parity_regression_completion_and_shapley() {
     let s0 = &stats["T0"];
     assert!((s0.r2 - 0.9857625641805745).abs() < 1e-12);
     assert!((s0.r2_adj.unwrap() - 0.9850032643182288).abs() < 1e-12);
-    assert!((s0.idio_vol_weekly - 0.0028244988079227525).abs() < 1e-12);
+    // Phase 58: idio_vol_weekly uses resid_dof = n_obs - p_eff - 1 = 56.01277 instead of n_obs - 1 = 59.
+    let expected_idio0 =
+        0.0028244988079227525 * (59.0_f64 / (60.0 - s0.p_eff.unwrap() - 1.0)).sqrt();
+    assert!((s0.idio_vol_weekly - expected_idio0).abs() < 1e-12);
     assert!((s0.p_eff.unwrap() - 2.9872295430829903).abs() < 1e-12);
     let se0 = s0.beta_se.as_ref().unwrap();
     let expected_se0 = [
@@ -81,7 +87,9 @@ fn golden_python_parity_regression_completion_and_shapley() {
     let s1 = &stats["T1"];
     assert!((s1.r2 - 0.8992656143031453).abs() < 1e-12);
     assert!((s1.r2_adj.unwrap() - 0.8938933263319689).abs() < 1e-12);
-    assert!((s1.idio_vol_weekly - 0.005004033902814156).abs() < 1e-12);
+    let expected_idio1 =
+        0.005004033902814156 * (59.0_f64 / (60.0 - s1.p_eff.unwrap() - 1.0)).sqrt();
+    assert!((s1.idio_vol_weekly - expected_idio1).abs() < 1e-12);
     let se1 = s1.beta_se.as_ref().unwrap();
     let expected_se1 = [
         0.08380790248288879,
@@ -148,8 +156,8 @@ fn golden_python_parity_regression_completion_and_shapley() {
     assert_eq!(tensions[2].factor, "F2");
     assert!((tensions[2].conditional_z - (-0.3411140337365244)).abs() < 1e-12);
 
-    // 3. Conditional Shapley parity against Python shap.LinearExplainer (within Monte Carlo SE)
-    // and exact efficiency to 1e-12.
+    // 3. Conditional Shapley (with Ledoit-Wolf shrunk covariance + antithetic permutations):
+    // exact efficiency to 1e-12 and close agreement with sample-cov reference.
     let bg = demean_factor_history(&factors, 52).unwrap();
     let holdings = IndexMap::from([("T0".into(), 0.6), ("T1".into(), 0.4)]);
     let shocks = IndexMap::from([
@@ -166,7 +174,7 @@ fn golden_python_parity_regression_completion_and_shapley() {
     ];
     for (f, &exp) in ["F0", "F1", "F2"].iter().zip(py_phi.iter()) {
         assert!(
-            (phi[*f] - exp).abs() < 2e-3,
+            (phi[*f] - exp).abs() < 5e-3,
             "{f}: rust={} vs python={}",
             phi[*f],
             exp
@@ -319,11 +327,11 @@ fn diagnostics_boundary_non_fires_and_rally_index_leak() {
     let holdings = IndexMap::from([("A".into(), 0.50)]);
     let periph = vec![PeripheryShock {
         ticker: "A".into(),
-        shock: -0.35, // exactly at threshold -> non-fire
+        shock: -0.35, // exactly at PeripheryMagnitude threshold -> non-fire (idio vol set high enough that z < 4)
         reasoning: "x".into(),
     }];
     let rq = RegressionQuality {
-        estimator: "ridge-std-v2".into(),
+        estimator: "ridge-rel-v3".into(),
         lookback_weeks: 156,
         alpha: 0.1,
         min_obs: 40,
@@ -332,7 +340,7 @@ fn diagnostics_boundary_non_fires_and_rally_index_leak() {
             TickerRegressionQuality {
                 r2: 0.30, // exactly at threshold -> non-fire
                 n_obs: 100,
-                idio_vol_weekly: 0.02,
+                idio_vol_weekly: 0.05, // 4w 1-sigma = 10%, so |-35%| / 10% = 3.5 < 4.0 -> non-fire
                 r2_adj: Some(0.25),
                 p_eff: None, // legacy payload -> low_regression_dof silent
             },
@@ -376,6 +384,8 @@ fn diagnostics_boundary_non_fires_and_rally_index_leak() {
                 mean: Some(0.05),
                 p10: Some(0.01),
                 p90: Some(0.15),
+                min: Some(0.0),
+                max: Some(0.18),
                 count: 4,
             },
         );
@@ -435,4 +445,141 @@ fn regime_preserves_tnx_over_fred_and_aligns_vix_term_timestamps() {
     assert_eq!(ctx["volatility"]["vix3m_level"], 25.0);
     assert_eq!(ctx["volatility"]["vix_term_ratio"], 0.8);
     assert_eq!(ctx["volatility"]["vix_term_structure"], "contango");
+}
+
+#[test]
+fn phase58_relative_basis_completion_reconciliation_student_t_and_empirical_resid() {
+    let n = 100usize;
+    let start = NaiveDate::from_ymd_opt(2023, 1, 2).unwrap();
+    let dates: Vec<NaiveDate> = (0..n).map(|i| start + Duration::weeks(i as i64)).collect();
+    let factor_names: Vec<String> = FACTORS.iter().map(|f| f.name.to_string()).collect();
+
+    let mut f_rows = Vec::with_capacity(n);
+    let mut t_rows = Vec::with_capacity(n);
+    for i in 0..n {
+        let idx = i as f64;
+        let spy = 0.02 * (0.29 * idx + 0.3).sin() + 0.008 * (0.71 * idx).cos();
+        let row: Vec<f64> = factor_names
+            .iter()
+            .enumerate()
+            .map(|(c, name)| {
+                let cf = (c + 1) as f64;
+                if name == "SPY" {
+                    spy
+                } else if name == "TNX" {
+                    0.0012 * (0.43 * idx + 0.2).sin()
+                } else if name == "VIX" {
+                    -3.5 * spy + 0.05 * (0.61 * idx).cos()
+                } else {
+                    0.85 * spy + 0.012 * ((0.37 * cf) * idx + 0.17 * cf).cos()
+                }
+            })
+            .collect();
+        // Correlated idiosyncratic residual shared across T0 & T1 to verify empirical > diagonal.
+        let shared_idio = 0.02 * (1.13 * idx).sin();
+        let y0 = 1.1 * spy + 0.4 * (row[4] - 0.85 * spy) + shared_idio + 0.003 * (1.7 * idx).cos();
+        let y1 = 0.9 * spy - 0.2 * (row[4] - 0.85 * spy) + shared_idio - 0.003 * (1.9 * idx).sin();
+        f_rows.push(row);
+        t_rows.push(vec![y0, y1]);
+    }
+    let raw_factors = TimeSeriesMatrix {
+        dates: dates.clone(),
+        columns: factor_names,
+        rows: f_rows,
+    };
+    let tickers = TimeSeriesMatrix {
+        dates,
+        columns: vec!["T0".into(), "T1".into()],
+        rows: t_rows,
+    };
+
+    let basis = fit_equity_relative_basis(&raw_factors).unwrap();
+    assert!(basis.loadings.contains_key("XLK"));
+    assert!(basis.loadings.contains_key("EWJ"));
+    assert!(!basis.loadings.contains_key("SPY"));
+    assert!(!basis.loadings.contains_key("TNX"));
+    assert!(!basis.loadings.contains_key("USDJPY"));
+
+    let rel_factors = basis.transform_returns(&raw_factors);
+    let (betas_rel, stats, residuals) =
+        estimate_betas_stats_and_residuals(&tickers, &rel_factors, 0.1, 40).unwrap();
+    let (cov_weekly, delta) = shrunk_covariance(&raw_factors).unwrap();
+
+    let holdings = IndexMap::from([("T0".into(), 0.5), ("T1".into(), 0.5)]);
+    let portfolio = Portfolio::new("Correlated", "test", holdings.clone(), None).unwrap();
+
+    // Empirical residual vol must exceed diagonal because T0 and T1 share a common residual.
+    let emp_vol =
+        empirical_portfolio_idio_vol_weekly(&residuals, &holdings, Some(&stats), 40).unwrap();
+    let diag_vol = ((0.5 * stats["T0"].idio_vol_weekly).powi(2)
+        + (0.5 * stats["T1"].idio_vol_weekly).powi(2))
+    .sqrt();
+    assert!(emp_vol > diag_vol * 1.25);
+
+    // Partial anchor shocks (only SPY and TNX) completed across all 28 factors.
+    let anchors = IndexMap::from([("SPY".into(), -0.10), ("TNX".into(), 0.0075)]);
+    let history_abs = demean_factor_history(&raw_factors, 52).unwrap();
+    let completed = portfolio_pnl_completed(
+        &portfolio,
+        &betas_rel,
+        &basis,
+        &anchors,
+        None,
+        Some(&history_abs),
+        &cov_weekly,
+        delta,
+        4.0,
+    )
+    .unwrap();
+
+    // Exact 1e-12 reconciliation across all four attribution surfaces + completion payload.
+    let total = completed.pnl.total_pnl;
+    let naive_sum: f64 = completed.pnl.by_factor_naive.values().sum();
+    let full_sum: f64 = completed
+        .pnl
+        .by_factor_conditional_shapley
+        .as_ref()
+        .unwrap()
+        .values()
+        .sum();
+    let explicit_sum: f64 = completed
+        .pnl
+        .by_factor_conditional_shapley_explicit
+        .as_ref()
+        .unwrap()
+        .values()
+        .sum();
+    let grouped_sum: f64 = completed
+        .pnl
+        .by_factor_conditional_shapley_grouped
+        .as_ref()
+        .unwrap()
+        .values()
+        .sum();
+    assert!((naive_sum - total).abs() < 1e-12);
+    assert!((full_sum - total).abs() < 1e-10);
+    assert!((explicit_sum - total).abs() < 1e-10);
+    assert!((grouped_sum - total).abs() < 1e-10);
+    // Unanchored factors stay exact 0.0 in explicit attribution.
+    assert_eq!(
+        completed
+            .pnl
+            .by_factor_conditional_shapley_explicit
+            .as_ref()
+            .unwrap()["XLK"],
+        0.0
+    );
+    let comp_meta = completed.completion.as_ref().unwrap();
+    assert!((comp_meta.completed_pnl.unwrap() - total).abs() < 1e-12);
+    assert!(comp_meta.student_t_tail_prob.unwrap() >= comp_meta.chi2_tail_prob);
+
+    // AR(1) VIX horizon variance scaling is strictly sublinear for h > 1 and equals 1 at h = 1.
+    assert!((factor_horizon_variance_scale("VIX", 1.0) - 1.0).abs() < 1e-12);
+    assert!(factor_horizon_variance_scale("VIX", 13.0) < 7.0);
+    assert!((factor_horizon_variance_scale("SPY", 13.0) - 13.0).abs() < 1e-12);
+
+    // Heavy-tailed Student-t(5) gives strictly larger tail probability than chi2 at extreme d.
+    let (p_chi2, _) = classify_plausibility(5.0, 8);
+    let (p_t5, _) = classify_plausibility_student_t(5.0, 8, DEFAULT_STUDENT_T_NU);
+    assert!(p_t5 > p_chi2 * 5.0);
 }
