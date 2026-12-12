@@ -904,7 +904,7 @@ pub fn format_horizon_grounded_narrative_user_message(
     let instruction = if is_backdated {
         "Ground this multi-horizon macro scenario strictly in the point-in-time market context above (do NOT use or assume any information after the AS-OF DATE). Write a 3-5 sentence plain-text narrative covering how the shock unfolds across these horizons."
     } else {
-        "Use Google Search to ground this multi-horizon macro scenario in current market, central-bank (Fed/BoJ/ECB), rate, FX, and volatility conditions. Write a 3-5 sentence plain-text narrative covering how the shock unfolds across these horizons."
+        "Use web search to ground this multi-horizon macro scenario in current market, central-bank (Fed/BoJ/ECB), rate, FX, and volatility conditions. Write a 3-5 sentence plain-text narrative covering how the shock unfolds across these horizons."
     };
     sections.extend([
         String::new(),
@@ -1369,7 +1369,7 @@ mod tests {
             "ja",
         );
         assert!(narr.contains("REQUESTED HORIZON CHECKPOINTS"));
-        assert!(narr.contains("Use Google Search"));
+        assert!(narr.contains("Use web search"));
         assert!(narr.contains("OUTPUT LANGUAGE"));
 
         let backdated_narr = format_horizon_grounded_narrative_user_message(
@@ -1383,7 +1383,7 @@ mod tests {
             "en",
         );
         assert!(backdated_narr.contains("AS-OF DATE (strict no-look-ahead): 2024-07-26"));
-        assert!(!backdated_narr.contains("Use Google Search"));
+        assert!(!backdated_narr.contains("Use web search"));
 
         let extract = format_horizon_macro_user_message(
             "BoJ surprise hike",

@@ -120,7 +120,7 @@ impl GcsJsonCache {
                         let body = crate::read_text_limited(resp, 64 * 1024)
                             .await
                             .unwrap_or_default();
-                        tracing::warn!(op = op_name, status = %status, body = %body, "Retryable GCS status");
+                        tracing::warn!(op = op_name, status = %status, body = %body, "Retryable object storage status");
                         last_err = Some(format!("HTTP {status}"));
                         tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt]))
                             .await;
@@ -137,7 +137,7 @@ impl GcsJsonCache {
                         continue;
                     }
                     return Err(NamiError::Unavailable(format!(
-                        "GCS {op_name} request failed: {safe_err}"
+                        "Object storage {op_name} request failed: {safe_err}"
                     )));
                 }
             }
@@ -168,9 +168,9 @@ impl GcsJsonCache {
             let body = crate::read_text_limited(resp, 64 * 1024)
                 .await
                 .unwrap_or_default();
-            tracing::warn!(status = %status, body = %body, "GCS object list ping failed");
+            tracing::warn!(status = %status, body = %body, "Object list ping failed");
             Err(NamiError::Unavailable(format!(
-                "GCS object list ping failed with HTTP {status}"
+                "Object list ping failed with HTTP {status}"
             )))
         }
     }
@@ -201,15 +201,17 @@ impl JsonCache for GcsJsonCache {
             let body = crate::read_text_limited(meta_resp, 64 * 1024)
                 .await
                 .unwrap_or_default();
-            tracing::warn!(status = %status, body = %body, "GCS metadata read failed");
+            tracing::warn!(status = %status, body = %body, "Object metadata read failed");
             return Err(NamiError::Unavailable(format!(
-                "GCS metadata read returned HTTP {status}"
+                "Object metadata read returned HTTP {status}"
             )));
         }
 
         let meta_bytes = crate::read_bytes_limited(meta_resp, 1024 * 1024)
             .await
-            .map_err(|e| NamiError::Unavailable(format!("GCS metadata body read failed: {e}")))?;
+            .map_err(|e| {
+                NamiError::Unavailable(format!("Object metadata body read failed: {e}"))
+            })?;
         let meta: GcsObjectMetadata = serde_json::from_slice(&meta_bytes).map_err(|e| {
             NamiError::Unavailable(format!("GCS metadata response JSON parse failed: {e}"))
         })?;
@@ -241,15 +243,15 @@ impl JsonCache for GcsJsonCache {
             let body = crate::read_text_limited(media_resp, 64 * 1024)
                 .await
                 .unwrap_or_default();
-            tracing::warn!(status = %status, body = %body, "GCS media download failed");
+            tracing::warn!(status = %status, body = %body, "Object download failed");
             return Err(NamiError::Unavailable(format!(
-                "GCS media download returned HTTP {status}"
+                "Object download returned HTTP {status}"
             )));
         }
 
         let media_bytes = crate::read_bytes_limited(media_resp, crate::MAX_HTTP_BODY_BYTES)
             .await
-            .map_err(|e| NamiError::Unavailable(format!("GCS media read failed: {e}")))?;
+            .map_err(|e| NamiError::Unavailable(format!("Object read failed: {e}")))?;
         let value: Value = serde_json::from_slice(&media_bytes)
             .map_err(|e| NamiError::Unavailable(format!("GCS JSON payload decode failed: {e}")))?;
         Ok(Some(value))
@@ -282,9 +284,9 @@ impl JsonCache for GcsJsonCache {
             let body = crate::read_text_limited(resp, 64 * 1024)
                 .await
                 .unwrap_or_default();
-            tracing::warn!(status = %status, body = %body, "GCS upload failed");
+            tracing::warn!(status = %status, body = %body, "Object storage upload failed");
             Err(NamiError::Unavailable(format!(
-                "GCS upload returned HTTP {status}"
+                "Object storage upload returned HTTP {status}"
             )))
         }
     }
@@ -309,9 +311,9 @@ impl JsonCache for GcsJsonCache {
             let body = crate::read_text_limited(resp, 64 * 1024)
                 .await
                 .unwrap_or_default();
-            tracing::warn!(status = %status, body = %body, "GCS delete failed");
+            tracing::warn!(status = %status, body = %body, "Object storage delete failed");
             Err(NamiError::Unavailable(format!(
-                "GCS delete returned HTTP {status}"
+                "Object storage delete returned HTTP {status}"
             )))
         }
     }

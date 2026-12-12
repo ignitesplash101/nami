@@ -7,7 +7,7 @@ export const FALLBACK_FACTORS: FactorMetadataMap = {
     group: "market",
     short_label: "US large-cap",
     display_name: "US large-cap equities",
-    description: "S&P 500 ETF; weekly % return.",
+    description: "US large-cap equity ETF; weekly % return.",
     unit: "simple_return"
   },
   ACWI: {
@@ -16,7 +16,7 @@ export const FALLBACK_FACTORS: FactorMetadataMap = {
     group: "market",
     short_label: "Global equities",
     display_name: "Global equities",
-    description: "MSCI All Country World ETF; weekly % return.",
+    description: "Global developed and emerging market equity ETF; weekly % return.",
     unit: "simple_return"
   },
   EFA: label("EFA", "market", "DM ex-US equities", "Developed ex-US equities"),

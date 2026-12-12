@@ -346,7 +346,7 @@ export interface OptimizePortfolioBodyProps {
   isCustomBook: boolean;
   unavailableReason: string | null;
   factorMeta: FactorMetadataMap;
-  /** Unscaled USD portfolio notional sent to backend and persisted to Firestore. */
+  /** Unscaled USD portfolio notional sent to backend and persisted to the document store. */
   navUsd?: number | null;
   /** Display currency multiplier applied only to rendered currency amounts. */
   fxScale?: number;

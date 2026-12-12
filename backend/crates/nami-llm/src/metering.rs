@@ -172,7 +172,7 @@ impl MeteredGeminiTransport {
     }
 }
 
-/// Drop guard that reconciles a Firestore budget reservation if the owning
+/// Drop guard that reconciles a persistent budget reservation if the owning
 /// `generate_content` future is cancelled mid-flight (e.g., client TCP disconnect).
 struct BudgetReservationGuard {
     store: Arc<dyn PersistenceStore>,

@@ -16,22 +16,22 @@
   - `GET /.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` (RFC 9728)
   - `GET /.well-known/oauth-authorization-server` and `/.well-known/openid-configuration` (RFC 8414, `authorization_response_iss_parameter_supported: true` per RFC 9207)
   - `POST /oauth/register` (RFC 7591 Dynamic Client Registration; rate-limited; HTTPS-only or loopback redirect URIs; optional `MCP_ALLOWED_REDIRECT_HOSTS` allowlist)
-  - `GET / POST /oauth/authorize` (admin passcode consent screen with signed double-submit CSRF cookie + `unlock_limiter` + Firestore `auth_throttle` brute-force lockout)
-  - `POST /oauth/token` (`authorization_code` with mandatory `S256` PKCE + single-use transactional Firestore code consumption + RFC 8707 `resource` binding, and `refresh_token`)
-  - `POST /oauth/revoke` (RFC 7009 — deletes the client registration in Firestore so access and refresh tokens are immediately revoked)
+  - `GET / POST /oauth/authorize` (admin passcode consent screen with signed double-submit CSRF cookie + `unlock_limiter` + document store `auth_throttle` brute-force lockout)
+  - `POST /oauth/token` (`authorization_code` with mandatory `S256` PKCE + single-use transactional code consumption + RFC 8707 `resource` binding, and `refresh_token`)
+  - `POST /oauth/revoke` (RFC 7009 — deletes the client registration in the document store so access and refresh tokens are immediately revoked)
 
 ---
 
 ## Security & Token Revocation
 
-- **Passcode-derived HMAC signing & real revocation:** OAuth access tokens (1h TTL) and refresh tokens (30d absolute session lifetime anchored at `auth_time`) are signed with domain-separated HMAC-SHA256 keys derived from `PASSCODE`. `POST /oauth/revoke` deletes the client registration in Firestore and `/mcp` verifies client existence on every OAuth request, so revocation takes effect immediately. **Rotating `PASSCODE` immediately revokes every issued OAuth access token, refresh token, and browser admin cookie.**
+- **Passcode-derived HMAC signing & real revocation:** OAuth access tokens (1h TTL) and refresh tokens (30d absolute session lifetime anchored at `auth_time`) are signed with domain-separated HMAC-SHA256 keys derived from `PASSCODE`. `POST /oauth/revoke` deletes the client registration in the document store and `/mcp` verifies client existence on every OAuth request, so revocation takes effect immediately. **Rotating `PASSCODE` immediately revokes every issued OAuth access token, refresh token, and browser admin cookie.**
 - **Strict origin & host binding:** Discovery endpoints ignore untrusted `X-Forwarded-Host` headers (using `PUBLIC_BASE_URL` when configured, or strictly validated `Host` + rightmost `X-Forwarded-Proto` with `Cache-Control: private` and `Vary: Host, X-Forwarded-Proto`), and `/mcp` rejects cross-origin browser `Origin` headers with `403` to prevent DNS-rebinding attacks.
 - **Strict scope enforcement:** Only the `nami:admin` scope (or empty default) is accepted; unknown scopes fail closed with `400 invalid_scope`.
 - **Fail closed:** If `PASSCODE` is unset or empty, `/oauth/*` returns `503` and `/mcp` rejects all OAuth requests with `401`.
 - **No cookie auth on `/mcp`:** `/mcp` strictly requires `Authorization: Bearer <token>` (never browser cookies), preventing cross-site request forgery.
 - **Optional static API key:** Set `MCP_API_KEY` to allow headless/CLI MCP clients to authenticate with `Authorization: Bearer <MCP_API_KEY>` (constant-time verified).
 - **Optional redirect host lock:** Set `MCP_ALLOWED_REDIRECT_HOSTS` (comma-separated hostnames) to restrict which HTTPS hosts may register OAuth redirect URIs via DCR.
-- **Audit logging:** Every OAuth registration, authorization, token issuance/refresh, and MCP tool invocation is recorded in Firestore `audit_log`.
+- **Audit logging:** Every OAuth registration, authorization, token issuance/refresh, and MCP tool invocation is recorded in the document store `audit_log`.
 
 ---
 
@@ -77,7 +77,7 @@
 | Tool | Purpose |
 | --- | --- |
 | `list_factors_and_samples` | 28-factor universe metadata, 9 sample scenarios, and 31 historical analog events |
-| `list_saved_scenarios` | List admin-saved scenarios from Firestore (with optional `tag` filter) |
+| `list_saved_scenarios` | List admin-saved scenarios from the document store (with optional `tag` filter) |
 | `get_saved_scenario` | Fetch full persisted scenario record and reproducibility metadata |
 | `search` | Keyword search across saved portfolios, sample books, saved/sample scenarios, and historical events |
 | `fetch` | Retrieve full JSON document by canonical `search` ID (`portfolio:<id>`, `saved_scenario:<id>`, `event:<id>`, etc.) |

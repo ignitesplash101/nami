@@ -25,14 +25,14 @@ User prompt + book (+ optional as-of date, language en|ja)
    │
    ├─► [2] Vintage-controlled market fetch & point-in-time regime snapshot
    │       • Universe data served first from the nightly curated factor store (`curated_factors/v3`,
-   │         QA-gated GCS JSON snapshots with curated-first vintage slicing & transparent live fallback)
+   │         Validated JSON snapshots in object storage with curated-first vintage slicing & transparent live fallback)
    │       • 156w holding adjusted closes (non-USD listings and benchmarks converted to USD first)
    │       • 28-factor native-unit weekly changes + demeaned SHAP background (≥52 complete rows)
    │       • Regime snapshot (≤ effective_as_of): VIX level/1y-percentile/VIX-VIX3M term structure,
    │         FRED US 2Y/10Y yields, 2s10s slope, 10Y breakeven, HY/IG corporate credit OAS
    │         (strictly index ≤ as_of), macro trends, and top-10 holding 4w/12w returns & 52w drawdowns
    │
-   ├─► [3] Three-call grounded LLM chain (Gemini 4 Hydrogen, Vertex AI global, PROMPT_VERSION v15)
+   ├─► [3] Three-call grounded LLM chain (global inference endpoint, PROMPT_VERSION v15)
    │       • Call 1  select_analogs       → 2–5 registry events (mechanism + directional regime match)
    │       • Engine  empirical envelope   → advisory per-factor mean/p10/p90/min/max/count + per-event rows
    │       • Call 2a grounded narrative   → 3–5 sentences citing news, VIX, put-call ratios & sentiment
@@ -184,7 +184,7 @@ market-data provider. Once loaded, the same profiled betas also power the client
 
 ## Factor universe (28 factors)
 
-All factors are liquid ETF or market-index tickers fetched via Yahoo Finance Chart v8; each
+All factors are liquid ETF or market-index tickers fetched via the v8 market chart API; each
 factor series is transformed in its **native economic unit** (`FactorReturnUnit` in
 [`backend/crates/nami-core/src/universe.rs`](../backend/crates/nami-core/src/universe.rs)) so
 shocks remain level-invariant across interest-rate and volatility regimes. These are
@@ -855,9 +855,9 @@ news-drift variance the theme-sensitivity sum previously carried.
 To decouple universe-level data acquisition and quality assurance from live user requests,
 nami maintains a **versioned, nightly curated factor store** in Google Cloud Storage
 (`backend/crates/nami-data/src/curated_store.rs` + `backend/crates/nami-curator/src/lib.rs`).
-A Cloud Run Job (`nami-curate-factors`, shipped in the exact same Rust container image as
+A container job (`nami-curate-factors`, shipped in the exact same Rust container image as
 `nami-server` so factor definitions, event windows, and QA gates never drift) is triggered by
-Cloud Scheduler at `15 21 * * 1-5` UTC (15 minutes ahead of the weekday sample pre-warm) and
+job scheduler at `15 21 * * 1-5` UTC (15 minutes ahead of the weekday sample pre-warm) and
 publishes immutable dated snapshots only after passing deterministic circuit breakers.
 
 ### Snapshot layout and artifacts
@@ -922,7 +922,7 @@ writes the failure audit JSON, and exits with status `1`:
   covariance basis (where the 2016–2023 Yield Curve Control near-zero variance regime distorts
   standardized ridge and covariance on backdated runs), `nami-math::regime::merge_jgb_macro_context`
   injects strictly vintage-safe (`date <= as_of_date`) `japan_rates` — including `jgb2y/5y/10y/20y/30y`,
-  `jgb2s10s_slope_bps`, 4-week bps deltas, and `us_jp_10y_spread_bps` — directly into Gemini's
+  `jgb2s10s_slope_bps`, 4-week bps deltas, and `us_jp_10y_spread_bps` — directly into the model's
   point-in-time market context.
 
 ---
@@ -936,9 +936,9 @@ or strategic `3M → 1Y → 2Y → 3Y` — exact integer weeks `{1, 4, 13, 26, 5
 pure-Rust multi-horizon engine (`backend/crates/nami-math/src/horizon.rs`) unifies three
 workflows into one deterministic trajectory view:
 
-1. **One-shot LLM Macro Path (`POST /api/scenarios/horizon-path-stream`):** Gemini runs a
+1. **One-shot LLM Macro Path (`POST /api/scenarios/horizon-path-stream`):** The model runs a
    2-step pipeline (`HORIZON_PROMPT_VERSION = "h2"`, separate `hp_<sha256>` cache namespace
-   including `benchmark_ticker` and `structured_thinking_level`) grounded in live Google Search
+   including `benchmark_ticker` and `structured_thinking_level`) grounded in live web search
    (or a strict `AS-OF DATE` no-look-ahead prompt when backdated) plus vintage FRED/US Treasury &
    MOF JGB curves, proposing cumulative macro anchors AND broad/regional/sector equity overrides
    (`SPY` required) plus optional periphery shocks at every checkpoint (priced directly in
@@ -1250,9 +1250,9 @@ that bracket it.
 
 - Core contracts, 28-factor universe, NYSE calendar, hashing, schemas: `backend/crates/nami-core/src/`
 - Quantitative engine (relative-basis ridge, antithetic Shapley, completion, multi-horizon trajectory, diagnostics): `backend/crates/nami-math/src/`
-- Market & macro data (Yahoo v8, FRED CSV, MOF JGB CSV, GCS/Firestore REST, FX/MTM, warm caches): `backend/crates/nami-data/src/`
-- Nightly curator Cloud Run Job & QA circuit breakers: `backend/crates/nami-curator/src/`
-- LLM pipeline (`v15` & `h2` prompts, Vertex AI SSE client, metering, narrative Shapley, orchestrator): `backend/crates/nami-llm/src/`
+- Market & macro data (v8 market charts, FRED CSV, MOF JGB CSV, object and document APIs, FX/MTM, warm caches): `backend/crates/nami-data/src/`
+- Nightly curator container job & QA circuit breakers: `backend/crates/nami-curator/src/`
+- LLM pipeline (`v15` & `h2` prompts, streaming inference client, metering, narrative Shapley, orchestrator): `backend/crates/nami-llm/src/`
 - Axum HTTP/SSE server, auth, rate limits, metrics, SPA serving: `backend/crates/nami-server/src/`
 - UI & browser local library: `frontend/src/` (React + TypeScript + React-owned SVG/D3 scales + IndexedDB + bilingual EN/JA)
 

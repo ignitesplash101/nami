@@ -17,7 +17,7 @@ export interface OptimizeAreaProps {
   customHoldings?: Record<string, number> | null;
   unavailableReason: string | null;
   factorMeta: FactorMetadataMap;
-  /** Unscaled USD portfolio notional passed to backend & Firestore (never FX-multiplied). */
+  /** Unscaled USD portfolio notional passed to backend and storage (never FX-multiplied). */
   navUsd?: number | null;
   /** Display currency multiplier (1.0 for USD, T-1 FX rate for non-USD). */
   fxScale?: number;

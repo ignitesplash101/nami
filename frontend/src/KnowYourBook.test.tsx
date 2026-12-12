@@ -337,7 +337,7 @@ describe("KnowYourBook", () => {
   it("hides custom ticker paste in Stress Pack for visitors and shows it for admins", () => {
     const { rerender } = render(
       <KnowYourBook
-        bookName="MSCI World"
+        bookName="World equities"
         profile={null}
         replay={null}
         profileBusy={false}
@@ -355,7 +355,7 @@ describe("KnowYourBook", () => {
 
     rerender(
       <KnowYourBook
-        bookName="MSCI World"
+        bookName="World equities"
         profile={null}
         replay={null}
         profileBusy={false}

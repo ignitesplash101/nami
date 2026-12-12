@@ -1,20 +1,23 @@
 """Check the serving revision and public discovery contract after both deployments."""
 
+import argparse
 import json
 import re
 import subprocess
-import sys
 import time
 from http.client import HTTPSConnection
 from pathlib import Path
 from urllib.parse import urlsplit
 
 
-def serving_origin(service, region):
-    description = subprocess.check_output([
-        "gcloud", "run", "services", "describe", service, "--region", region,
-        "--format=json(status.url,status.latestCreatedRevisionName,status.latestReadyRevisionName,status.traffic)",
-    ])
+def serving_origin(service, region, status_file=None):
+    if status_file is None:
+        description = subprocess.check_output([
+            "gcloud", "run", "services", "describe", service, "--region", region,
+            "--format=json(status.url,status.latestCreatedRevisionName,status.latestReadyRevisionName,status.traffic)",
+        ])
+    else:
+        description = status_file.read_bytes()
     status = json.loads(description)["status"]
     revision = status["latestReadyRevisionName"]
     percent = sum(
@@ -53,14 +56,16 @@ def probe(origin, path, fields, expected=200, payload=None):
         conn.close()
 
 
-def verify(service, region, version):
-    origin = serving_origin(service, region)
+def verify(service, region, version, status_file=None, public_origin=None):
+    service_url = serving_origin(service, region, status_file)
+    origin = (public_origin or service_url).rstrip("/")
+    print(json.dumps({"service_url": service_url, "probe_origin": origin}), flush=True)
     status, _ = probe(origin, "/api/status", ["ready", "prompt_version"])
     metadata = "/.well-known/oauth-protected-resource"
     resource, _ = probe(origin, metadata, ["resource", "authorization_servers"])
     issuer, _ = probe(origin, "/.well-known/oauth-authorization-server",
                       ["issuer", "registration_endpoint", "code_challenge_methods_supported"])
-    error, challenge = probe(origin, "/mcp", ["error", "resource_metadata"], 401,
+    error, challenge = probe(origin, "/mcp", ["error", "detail", "resource_metadata"], 401,
                              {"jsonrpc": "2.0", "id": 1, "method": "ping"})
     if status.get("ready") is not True or status.get("prompt_version") != version:
         raise RuntimeError("Service readiness or prompt version mismatch")
@@ -75,11 +80,19 @@ def verify(service, region, version):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("service", nargs="?")
+    parser.add_argument("region", nargs="?")
+    parser.add_argument("--status-file", type=Path)
+    parser.add_argument("--origin")
+    args = parser.parse_args()
+    if args.status_file is None and not (args.service and args.region):
+        parser.error("Provide the service and region or --status-file")
     source = Path("backend/crates/nami-core/src/lib.rs").read_text(encoding="utf-8")
     prompt = re.search(r'pub const PROMPT_VERSION: &str = "([^"]+)"', source).group(1)
     for attempt in range(3):
         try:
-            verify(sys.argv[1], sys.argv[2], prompt)
+            verify(args.service, args.region, prompt, args.status_file, args.origin)
             break
         except (OSError, RuntimeError, ValueError, KeyError, subprocess.CalledProcessError):
             if attempt == 2:

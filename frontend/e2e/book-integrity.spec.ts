@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { installApiMocks } from "./fixtures";
+import { installApiMocks, setPersistedTheme } from "./fixtures";
 
 test.beforeEach(async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 940 });
@@ -120,16 +120,22 @@ test("optional market data cannot block the composer", async ({ page }) => {
   }
 });
 
-test("SGD and HKD quotes persist across mobile reloads", async ({ page }) => {
-  await page.setViewportSize({ width: 360, height: 780 });
-  for (const [code, quote] of [["SGD", "USD/SGD 1.3176"], ["HKD", "USD/HKD 7.7831"]] as const) {
-    const option = page.getByRole("radio", { name: code, exact: true });
-    await option.click();
+for (const theme of ["dark", "light"] as const) {
+  test(`SGD and HKD quotes persist across mobile reloads in ${theme} theme`, async ({ page }) => {
+    await setPersistedTheme(page, theme);
+    await page.setViewportSize({ width: 360, height: 780 });
     await page.reload();
-    await expect(option).toHaveAttribute("aria-checked", "true");
-    await expect(page.locator(".currency-fx-pill")).toHaveText(quote);
-    await expect.poll(() => page.evaluate(() =>
-      document.documentElement.scrollWidth - document.documentElement.clientWidth
-    )).toBeLessThanOrEqual(1);
-  }
-});
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    for (const [code, quote] of [["SGD", "USD/SGD 1.3176"], ["HKD", "USD/HKD 7.7831"]] as const) {
+      const option = page.getByRole("radio", { name: code, exact: true });
+      await option.click();
+      await expect(page.locator(".currency-fx-pill")).toHaveText(quote);
+      await page.reload();
+      await expect(option).toHaveAttribute("aria-checked", "true");
+      await expect(page.locator(".currency-fx-pill")).toHaveText(quote);
+      await expect.poll(() => page.evaluate(() =>
+        document.documentElement.scrollWidth - document.documentElement.clientWidth
+      )).toBeLessThanOrEqual(1);
+    }
+  });
+}

@@ -10,7 +10,7 @@ use nami_data::{
 };
 
 /// Minimal JSON stderr subscriber for `tracing` WARN/ERROR events so upstream fetch
-/// degradations (FRED, MOF JGB, Yahoo, GCS) appear in Cloud Logging with zero extra crates.
+/// degradations (FRED, MOF JGB, market feeds, object storage) appear in centralized logs with zero extra crates.
 struct JsonStderrSubscriber {
     next_span_id: AtomicU64,
 }

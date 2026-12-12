@@ -190,7 +190,7 @@ impl ProgressSink for NoopProgress {
 /// Helper alias for cached event-matrix lookup across crates.
 pub type CachedEventsResult = Result<Option<EventReturnsMatrix>>;
 
-/// Versioned curated nightly factor store abstraction (`curated_factors/v3/` in GCS,
+/// Versioned curated nightly factor store abstraction (`curated_factors/v3/` in object storage,
 /// or `InMemoryCuratedFactorStore` in tests).
 #[async_trait]
 pub trait CuratedFactorStore: Send + Sync {

@@ -171,7 +171,7 @@ export default function App() {
   const [customUnits, setCustomUnits] = useState<"weights" | "shares">("weights");
   // Optional benchmark ticker for a custom book (sample books carry their own).
   const [customBenchmark, setCustomBenchmark] = useState("");
-  // Admin-only saved portfolios persisted in Firestore (strictly empty for visitors).
+  // Admin-only saved portfolios persisted in the document store (strictly empty for visitors).
   const [savedPortfolios, setSavedPortfolios] = useState<SavedPortfolioRecord[]>([]);
   const [savedPortfolioId, setSavedPortfolioId] = useState<string | null>(null);
   const [editingSavedPortfolioId, setEditingSavedPortfolioId] = useState<string | null>(null);

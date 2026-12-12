@@ -2,8 +2,8 @@
 //! Authorization Server for the embedded remote MCP endpoint (`/mcp`).
 //!
 //! Backed directly by nami's configured admin `PASSCODE` (zero external identity
-//! provider required) and Firestore (`oauth_clients`, `oauth_codes`) so
-//! registrations and single-use authorization codes survive Cloud Run
+//! provider required) and the document store (`oauth_clients`, `oauth_codes`) so
+//! registrations and single-use authorization codes survive service
 //! multi-instance scaling. Rotating `PASSCODE` immediately invalidates all
 //! issued OAuth access and refresh tokens.
 
@@ -203,7 +203,7 @@ fn is_valid_host_authority(host: &str) -> bool {
 
 /// Derive canonical public origin (`https://host`) from `PUBLIC_BASE_URL` or the validated
 /// `Host` header + rightmost `X-Forwarded-Proto`. Untrusted `X-Forwarded-Host` is ignored
-/// because Google Front End validates `Host` for routing while forwarding `X-Forwarded-Host`
+/// because the ingress proxy validates `Host` for routing while forwarding `X-Forwarded-Host`
 /// untouched from arbitrary callers.
 pub fn public_origin(config: &Config, headers: &HeaderMap) -> String {
     if let Some(ref configured) = config.public_base_url {
@@ -926,7 +926,7 @@ fn render_consent_page(
 <style>
 :root {{ color-scheme: dark; }}
 * {{ box-sizing: border-box; }}
-body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; background: #080b10; color: #f1f5f9; font-family: system-ui, -apple-system, Segoe UI, sans-serif; }}
+body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; background: #080b10; color: #f1f5f9; font-family: system-ui, sans-serif; }}
 .card {{ width: 100%; max-width: 440px; padding: 28px; border-radius: 14px; border: 1px solid rgba(226,232,240,.14); background: #101620; box-shadow: 0 20px 56px rgba(0,0,0,.5); }}
 .brand {{ display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }}
 .seal {{ width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; background: #2454b5; color: #fff; font-weight: 700; font-size: 18px; }}
@@ -1342,7 +1342,7 @@ async fn authorize_post(
         return resp;
     }
 
-    // Enforce the same sliding-window rate limit + durable Firestore brute-force lockout as `/api/auth/unlock`.
+    // Enforce the same sliding-window rate limit + persistent brute-force lockout as `/api/auth/unlock`.
     if state.check_unlock_limit(&ctx).is_err() {
         let html = render_consent_page(
             &client.client_name,

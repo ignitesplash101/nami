@@ -229,7 +229,7 @@ fn check_doc_size(payload: &Value, label: &str) -> Result<()> {
     let raw_size = payload_size_bytes(payload)?;
     if raw_size > MAX_FIRESTORE_DOC_BYTES {
         return Err(NamiError::TooLarge(format!(
-            "{label} payload is {raw_size} bytes; exceeds Firestore document safety margin of {MAX_FIRESTORE_DOC_BYTES}."
+            "{label} payload is {raw_size} bytes; exceeds document size limit of {MAX_FIRESTORE_DOC_BYTES}."
         )));
     }
     if let Some(obj) = payload.as_object() {
@@ -237,7 +237,7 @@ fn check_doc_size(payload: &Value, label: &str) -> Result<()> {
         let encoded_size = payload_size_bytes(&encoded)?;
         if encoded_size > MAX_FIRESTORE_DOC_BYTES {
             return Err(NamiError::TooLarge(format!(
-                "{label} encoded payload is {encoded_size} bytes; exceeds Firestore document safety margin of {MAX_FIRESTORE_DOC_BYTES}."
+                "{label} encoded payload is {encoded_size} bytes; exceeds document size limit of {MAX_FIRESTORE_DOC_BYTES}."
             )));
         }
     }
@@ -409,8 +409,8 @@ impl FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Firestore GET request failed");
-                NamiError::StoreUnavailable("Firestore GET request failed.".to_string())
+                tracing::warn!(error = %e.without_url(), "Document store GET request failed");
+                NamiError::StoreUnavailable("Document store GET request failed.".to_string())
             })?;
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -419,16 +419,16 @@ impl FirestoreRestStore {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
-            tracing::warn!(status = %status, body = %body, "Firestore GET returned error status");
+            tracing::warn!(status = %status, body = %body, "Document store GET returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore GET returned HTTP {status}"
+                "Document store GET returned HTTP {status}"
             )));
         }
 
         let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
             .await
             .map_err(|e| {
-                NamiError::StoreUnavailable(format!("Firestore GET body read failed: {e}"))
+                NamiError::StoreUnavailable(format!("Document store GET body read failed: {e}"))
             })?;
         let doc: FirestoreDocument = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::StoreUnavailable(format!("Firestore GET JSON decode failed: {e}"))
@@ -453,22 +453,24 @@ impl FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Firestore POST request failed");
-                NamiError::StoreUnavailable("Firestore POST request failed.".to_string())
+                tracing::warn!(error = %e.without_url(), "Document store POST request failed");
+                NamiError::StoreUnavailable("Document store POST request failed.".to_string())
             })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
-            tracing::warn!(status = %status, body = %text, "Firestore POST returned error status");
+            tracing::warn!(status = %status, body = %text, "Document store POST returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore POST returned HTTP {status}"
+                "Document store POST returned HTTP {status}"
             )));
         }
 
         let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
             .await
-            .map_err(|e| NamiError::StoreUnavailable(format!("Firestore POST read failed: {e}")))?;
+            .map_err(|e| {
+                NamiError::StoreUnavailable(format!("Document store POST read failed: {e}"))
+            })?;
         let doc: FirestoreDocument = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::StoreUnavailable(format!("Firestore POST response decode failed: {e}"))
         })?;
@@ -488,16 +490,16 @@ impl FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Firestore PATCH request failed");
-                NamiError::StoreUnavailable("Firestore PATCH request failed.".to_string())
+                tracing::warn!(error = %e.without_url(), "Document store PATCH request failed");
+                NamiError::StoreUnavailable("Document store PATCH request failed.".to_string())
             })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
-            tracing::warn!(status = %status, body = %text, "Firestore PATCH returned error status");
+            tracing::warn!(status = %status, body = %text, "Document store PATCH returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore PATCH returned HTTP {status}"
+                "Document store PATCH returned HTTP {status}"
             )));
         }
         Ok(())
@@ -521,8 +523,8 @@ impl FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Firestore PATCH (exists) failed");
-                NamiError::StoreUnavailable("Firestore PATCH request failed.".to_string())
+                tracing::warn!(error = %e.without_url(), "Document store PATCH (exists) failed");
+                NamiError::StoreUnavailable("Document store PATCH request failed.".to_string())
             })?;
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -536,9 +538,9 @@ impl FirestoreRestStore {
             {
                 return Err(NamiError::NotFound(not_found_label.to_string()));
             }
-            tracing::warn!(status = %status, body = %text, "Firestore PATCH (exists) returned error status");
+            tracing::warn!(status = %status, body = %text, "Document store PATCH (exists) returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore PATCH returned HTTP {status}"
+                "Document store PATCH returned HTTP {status}"
             )));
         }
         Ok(())
@@ -554,8 +556,8 @@ impl FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Firestore DELETE request failed");
-                NamiError::StoreUnavailable("Firestore DELETE request failed.".to_string())
+                tracing::warn!(error = %e.without_url(), "Document store DELETE request failed");
+                NamiError::StoreUnavailable("Document store DELETE request failed.".to_string())
             })?;
 
         if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -563,9 +565,9 @@ impl FirestoreRestStore {
         } else {
             let status = resp.status();
             let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
-            tracing::warn!(status = %status, body = %text, "Firestore DELETE returned error status");
+            tracing::warn!(status = %status, body = %text, "Document store DELETE returned error status");
             Err(NamiError::StoreUnavailable(format!(
-                "Firestore DELETE returned HTTP {status}"
+                "Document store DELETE returned HTTP {status}"
             )))
         }
     }
@@ -591,8 +593,8 @@ impl FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Firestore runQuery request failed");
-                NamiError::StoreUnavailable("Firestore runQuery request failed.".to_string())
+                tracing::warn!(error = %e.without_url(), "Document store runQuery request failed");
+                NamiError::StoreUnavailable("Document store runQuery request failed.".to_string())
             })?;
 
         if !resp.status().is_success() {
@@ -611,16 +613,16 @@ impl FirestoreRestStore {
                     ));
                 }
             }
-            tracing::warn!(status = %status, body = %text, "Firestore runQuery returned error status");
+            tracing::warn!(status = %status, body = %text, "Document store runQuery returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore runQuery returned HTTP {status}"
+                "Document store runQuery returned HTTP {status}"
             )));
         }
 
         let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
             .await
             .map_err(|e| {
-                NamiError::StoreUnavailable(format!("Firestore runQuery read failed: {e}"))
+                NamiError::StoreUnavailable(format!("Document store runQuery read failed: {e}"))
             })?;
         let rows: Vec<RunQueryRow> = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::StoreUnavailable(format!("Firestore runQuery JSON decode failed: {e}"))
@@ -646,8 +648,8 @@ impl FirestoreRestStore {
                 .send()
                 .await
                 .map_err(|e| {
-                    tracing::warn!(error = %e.without_url(), "Firestore list request failed");
-                    NamiError::StoreUnavailable("Firestore list request failed.".to_string())
+                    tracing::warn!(error = %e.without_url(), "Document store list request failed");
+                    NamiError::StoreUnavailable("Document store list request failed.".to_string())
                 })?;
 
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -656,16 +658,16 @@ impl FirestoreRestStore {
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
-                tracing::warn!(status = %status, body = %text, "Firestore list returned error status");
+                tracing::warn!(status = %status, body = %text, "Document store list returned error status");
                 return Err(NamiError::StoreUnavailable(format!(
-                    "Firestore list returned HTTP {status}"
+                    "Document store list returned HTTP {status}"
                 )));
             }
 
             let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
                 .await
                 .map_err(|e| {
-                    NamiError::StoreUnavailable(format!("Firestore list read failed: {e}"))
+                    NamiError::StoreUnavailable(format!("Document store list read failed: {e}"))
                 })?;
             let page: ListDocumentsResponse = serde_json::from_slice(&bytes).map_err(|e| {
                 NamiError::StoreUnavailable(format!("Firestore list decode failed: {e}"))
@@ -691,20 +693,20 @@ impl FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Firestore beginTransaction failed");
-                NamiError::StoreUnavailable("Firestore beginTransaction failed.".to_string())
+                tracing::warn!(error = %e.without_url(), "Document store beginTransaction failed");
+                NamiError::StoreUnavailable("Document store beginTransaction failed.".to_string())
             })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
-            tracing::warn!(status = %status, body = %text, "Firestore beginTransaction returned error status");
+            tracing::warn!(status = %status, body = %text, "Document store beginTransaction returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore beginTransaction returned HTTP {status}"
+                "Document store beginTransaction returned HTTP {status}"
             )));
         }
         let bytes = read_bytes_limited(resp, 1024 * 1024).await.map_err(|e| {
-            NamiError::StoreUnavailable(format!("Firestore beginTransaction read failed: {e}"))
+            NamiError::StoreUnavailable(format!("Document store beginTransaction read failed: {e}"))
         })?;
         let parsed: BeginTransactionResponse = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::StoreUnavailable(format!("Firestore beginTransaction decode failed: {e}"))
@@ -744,8 +746,8 @@ impl FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Firestore commit request failed");
-                NamiError::StoreUnavailable("Firestore commit request failed.".to_string())
+                tracing::warn!(error = %e.without_url(), "Document store commit request failed");
+                NamiError::StoreUnavailable("Document store commit request failed.".to_string())
             })?;
 
         let status = resp.status();
@@ -757,9 +759,9 @@ impl FirestoreRestStore {
         {
             return Ok(false);
         }
-        tracing::warn!(status = %status, body = %text, "Firestore commit returned error status");
+        tracing::warn!(status = %status, body = %text, "Document store commit returned error status");
         Err(NamiError::StoreUnavailable(format!(
-            "Firestore commit returned HTTP {status}"
+            "Document store commit returned HTTP {status}"
         )))
     }
 
@@ -977,7 +979,7 @@ impl PersistenceStore for FirestoreRestStore {
                 let ok = self.commit_writes(None, ops).await?;
                 if !ok {
                     return Err(NamiError::StoreUnavailable(
-                        "Firestore delete_portfolio batch commit conflicted".to_string(),
+                        "Document store delete_portfolio batch commit conflicted".to_string(),
                     ));
                 }
             }
@@ -987,7 +989,7 @@ impl PersistenceStore for FirestoreRestStore {
         let ok = self.commit_writes(None, batch).await?;
         if !ok {
             return Err(NamiError::StoreUnavailable(
-                "Firestore delete_portfolio commit conflicted".to_string(),
+                "Document store delete_portfolio commit conflicted".to_string(),
             ));
         }
         Ok(deleted_snaps)
@@ -1196,7 +1198,7 @@ impl PersistenceStore for FirestoreRestStore {
             }
         }
         Err(NamiError::StoreUnavailable(
-            "Firestore consume_oauth_code transaction aborted after retries".to_string(),
+            "Document store consume_oauth_code transaction aborted after retries".to_string(),
         ))
     }
 
@@ -1388,23 +1390,23 @@ impl PersistenceStore for FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Firestore batchGet request failed");
-                NamiError::StoreUnavailable("Firestore batchGet request failed.".to_string())
+                tracing::warn!(error = %e.without_url(), "Document store batchGet request failed");
+                NamiError::StoreUnavailable("Document store batchGet request failed.".to_string())
             })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
-            tracing::warn!(status = %status, body = %text, "Firestore batchGet returned error status");
+            tracing::warn!(status = %status, body = %text, "Document store batchGet returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore batchGet returned HTTP {status}"
+                "Document store batchGet returned HTTP {status}"
             )));
         }
 
         let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
             .await
             .map_err(|e| {
-                NamiError::StoreUnavailable(format!("Firestore batchGet read failed: {e}"))
+                NamiError::StoreUnavailable(format!("Document store batchGet read failed: {e}"))
             })?;
         let rows: Vec<BatchGetRow> = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::StoreUnavailable(format!("Firestore batchGet decode failed: {e}"))
@@ -1648,8 +1650,8 @@ impl PersistenceStore for FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Firestore ping failed");
-                NamiError::StoreUnavailable("Firestore ping failed.".to_string())
+                tracing::warn!(error = %e.without_url(), "Document store ping failed");
+                NamiError::StoreUnavailable("Document store ping failed.".to_string())
             })?;
 
         if resp.status().is_success() {
@@ -1657,9 +1659,9 @@ impl PersistenceStore for FirestoreRestStore {
         } else {
             let status = resp.status();
             let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
-            tracing::warn!(status = %status, body = %text, "Firestore ping returned error status");
+            tracing::warn!(status = %status, body = %text, "Document store ping returned error status");
             Err(NamiError::StoreUnavailable(format!(
-                "Firestore ping returned HTTP {status}"
+                "Document store ping returned HTTP {status}"
             )))
         }
     }

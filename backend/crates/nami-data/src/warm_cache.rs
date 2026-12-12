@@ -43,7 +43,7 @@ pub const DISPLAY_FX_SOURCE: &str = "FX closes (USDJPY=X, EURUSD=X, GBPUSD=X, US
 
 /// Fetch weekly factor changes for all factors in their configured units
 /// (`SimpleReturn` for ETFs, `YieldChange` for `TNX`, `LogReturn` for `VIX`/`OIL`/`DXY`/`USDJPY`),
-/// renaming columns from Yahoo tickers to canonical factor names.
+/// renaming columns from market tickers to canonical factor names.
 pub async fn fetch_factor_returns(
     market: &dyn MarketDataProvider,
     start: Option<NaiveDate>,
@@ -762,7 +762,7 @@ impl WarmCache {
     /// Curated-first vintage factor returns + demeaned history for backdated runs (`end_exclusive`).
     /// When a published curated snapshot covering `end_exclusive` exists on the live schema and
     /// factor universe, slices the curated multi-decade weekly archive cleanly without hitting
-    /// Yahoo Finance; otherwise falls back transparently to live [`fetch_factor_returns_with_history`].
+    /// the market data feed; otherwise falls back transparently to live [`fetch_factor_returns_with_history`].
     pub async fn get_vintage_factor_returns_with_history(
         &self,
         lookback_weeks: usize,

@@ -505,7 +505,7 @@ fn estimate_betas_cash_aware(
     if !missing.is_empty() {
         missing.sort();
         return Err(NamiError::Internal(format!(
-            "yfinance returned no data for these portfolio tickers: {missing:?}"
+            "The market feed returned no data for these portfolio tickers: {missing:?}"
         )));
     }
 
@@ -1487,7 +1487,7 @@ pub async fn adjust_scenario_shocks(
         ));
     }
 
-    // Validate cache_key format before touching the hot LRU or GCS cache.
+    // Validate cache_key format before touching the hot LRU or persistent cache.
     nami_data::validate_document_id(&req.cache_key)
         .map_err(|_| NamiError::Validation("Invalid cache_key format.".to_string()))?;
 
@@ -2914,11 +2914,11 @@ pub async fn compute_horizon_path_free(
 
 /// One-shot LLM Macro-First Multi-Horizon scenario orchestrator:
 /// cache check -> parallel market + FRED + MOF JGB + rolling-H envelopes + overlapped betas
-/// -> 2-call Gemini grounded narrative + structured multi-horizon macro proposal -> deterministic
+/// -> two-call grounded narrative + structured multi-horizon macro proposal -> deterministic
 /// horizon completion, dual plausibility, compounded path pricing, and Conditional Shapley.
 pub async fn run_horizon_scenario(
     deps: &ScenarioEngineDeps,
-    gemini: &GeminiService,
+    model: &GeminiService,
     req: &RunHorizonScenarioRequest,
     progress: &dyn ProgressSink,
 ) -> Result<HorizonPathResponse> {
@@ -3122,7 +3122,7 @@ pub async fn run_horizon_scenario(
             .map_err(|e| NamiError::Internal(format!("Horizon beta prep failed: {e}")))?
         }));
 
-    // 3. Gemini 2-step grounded narrative + multi-horizon macro anchor proposal.
+    // 3. Two-step grounded narrative + multi-horizon macro anchor proposal.
     progress.stage("narrative", "start");
     let allowed_factors: IndexMap<String, usize> = cov_1w
         .factors
@@ -3141,7 +3141,7 @@ pub async fn run_horizon_scenario(
         market_context: market_context.as_ref(),
         language: req.language.as_str(),
     };
-    let (proposal, citations) = gemini
+    let (proposal, citations) = model
         .propose_horizon_shocks_with_retry(
             &propose_req,
             |out| {
@@ -4462,9 +4462,9 @@ mod tests {
             ],
             vec![("SPY", -0.10)],
         ));
-        let gemini = GeminiService::new(transport, &deps.config);
+        let model = GeminiService::new(transport, &deps.config);
         let req = base_req(two_stock_portfolio(None), "custom");
-        let _ = run_scenario(&deps, &gemini, &req, &NoopProgress)
+        let _ = run_scenario(&deps, &model, &req, &NoopProgress)
             .await
             .unwrap();
         let key = compute_scenario_cache_key(
@@ -4484,7 +4484,7 @@ mod tests {
         tuned_ov.insert("SPY".to_string(), -0.15);
         let tuned = adjust_scenario_shocks(
             &deps,
-            &gemini,
+            &model,
             &AdjustScenarioRequest {
                 cache_key: key.clone(),
                 overrides: Some(tuned_ov),
@@ -4501,7 +4501,7 @@ mod tests {
         bad_ov.insert("SPY".to_string(), -0.99);
         let err = adjust_scenario_shocks(
             &deps,
-            &gemini,
+            &model,
             &AdjustScenarioRequest {
                 cache_key: key.clone(),
                 overrides: Some(bad_ov),
@@ -4518,7 +4518,7 @@ mod tests {
         remove_ov.insert("SPY".to_string(), 0.0);
         let ok = adjust_scenario_shocks(
             &deps,
-            &gemini,
+            &model,
             &AdjustScenarioRequest {
                 cache_key: key,
                 overrides: Some(remove_ov),

@@ -319,7 +319,7 @@ pub fn slice_curated_factor_returns_with_history(
     (raw, history)
 }
 
-/// GCS-backed versioned curated factor store (`curated_factors/v3/`).
+/// Object storage-backed versioned curated factor store (`curated_factors/v3/`).
 pub struct GcsCuratedFactorStore {
     client: reqwest::Client,
     bucket: String,
@@ -397,7 +397,7 @@ impl GcsCuratedFactorStore {
                         let body = crate::read_text_limited(resp, 64 * 1024)
                             .await
                             .unwrap_or_default();
-                        tracing::warn!(op = op_name, status = %status, body = %body, "Retryable GCS curated store status");
+                        tracing::warn!(op = op_name, status = %status, body = %body, "Retryable curated store status");
                         last_err = Some(format!("HTTP {status}"));
                         tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt]))
                             .await;
@@ -414,7 +414,7 @@ impl GcsCuratedFactorStore {
                         continue;
                     }
                     return Err(NamiError::Unavailable(format!(
-                        "GCS curated store {op_name} request failed: {safe_err}"
+                        "curated store {op_name} request failed: {safe_err}"
                     )));
                 }
             }
@@ -447,15 +447,15 @@ impl GcsCuratedFactorStore {
             let body = crate::read_text_limited(resp, 64 * 1024)
                 .await
                 .unwrap_or_default();
-            tracing::warn!(object_path, status = %status, body = %body, "GCS curated download failed");
+            tracing::warn!(object_path, status = %status, body = %body, "Curated download failed");
             return Err(NamiError::Unavailable(format!(
-                "GCS curated download returned HTTP {status}"
+                "Curated download returned HTTP {status}"
             )));
         }
 
         let bytes = crate::read_bytes_limited(resp, crate::MAX_CURATED_ARTIFACT_BYTES)
             .await
-            .map_err(|e| NamiError::Unavailable(format!("GCS curated read failed: {e}")))?;
+            .map_err(|e| NamiError::Unavailable(format!("Curated read failed: {e}")))?;
         let parsed: T = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::Unavailable(format!(
                 "GCS curated JSON decode failed for {object_path}: {e}"
@@ -488,9 +488,9 @@ impl GcsCuratedFactorStore {
             let body = crate::read_text_limited(resp, 64 * 1024)
                 .await
                 .unwrap_or_default();
-            tracing::warn!(object_path, status = %status, body = %body, "GCS curated upload failed");
+            tracing::warn!(object_path, status = %status, body = %body, "Curated upload failed");
             Err(NamiError::Unavailable(format!(
-                "GCS curated upload returned HTTP {status}"
+                "Curated upload returned HTTP {status}"
             )))
         }
     }

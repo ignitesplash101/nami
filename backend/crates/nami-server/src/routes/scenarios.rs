@@ -988,10 +988,10 @@ pub async fn horizon_path_handler(
         Some(sample_tag.as_deref().unwrap_or("horizon_custom")),
         Some(run_req.portfolio_key.as_str()),
     );
-    let (gemini, _telemetry) = state.metered_gemini().await?;
+    let (model, _telemetry) = state.metered_gemini().await?;
     let progress = CacheHitContextSink { ctx };
 
-    let resp = run_horizon_scenario(&state.deps, &gemini, &run_req, &progress)
+    let resp = run_horizon_scenario(&state.deps, &model, &run_req, &progress)
         .await
         .map_err(map_run_error)?;
     Ok(Json(resp))
@@ -1011,13 +1011,13 @@ pub async fn horizon_path_stream(
         Some(sample_tag.as_deref().unwrap_or("horizon_custom")),
         Some(run_req.portfolio_key.as_str()),
     );
-    let (gemini, _telemetry) = state.metered_gemini().await?;
+    let (model, _telemetry) = state.metered_gemini().await?;
 
     let (tx, rx) = sse_channel();
     let deps = state.deps.clone();
     let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
     tokio::spawn(async move {
-        match run_horizon_scenario(&deps, &gemini, &run_req, &sink).await {
+        match run_horizon_scenario(&deps, &model, &run_req, &sink).await {
             Ok(resp) => match serde_json::to_value(resp) {
                 Ok(result) => {
                     let _ = tx.send(SseEvent::Done { result }).await;

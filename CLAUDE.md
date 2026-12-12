@@ -88,7 +88,7 @@ all 4 REQUIRED keys populated. Template: `.env.example`.
 1. `cd backend && cargo test --workspace --locked` — all green
 2. `cd backend && cargo clippy --workspace --all-targets -- -D warnings` — clean
 3. `cd backend && cargo fmt --all -- --check` — clean
-4. `cd frontend && npm run lint && npm run typecheck && npm test && npm run build && npm run bundle:check` — frontend green
+4. `cd frontend && npm run lint && npm run typecheck && npm test && npm run test:budget && npm run build && npm run bundle:check` — frontend green
 5. For UI changes: run `nami-server` + frontend locally and verify in the
    browser. Both themes. Type-checking passing ≠ feature working.
 
@@ -114,7 +114,7 @@ all 4 REQUIRED keys populated. Template: `.env.example`.
 ## Phase status
 
 Phases 0–68 implemented. Phase 68 adds SGD and HKD display rates and Singapore listing conversion.
-Releases also check traffic, readiness and public OAuth discovery after deployment.
+After both deployments, releases check traffic and verify readiness and OAuth discovery at the public connector origin.
 Phases 65–67 cover portfolio consistency, point-specific
 risk and exports, scenario discovery, comparison and startup performance. See the
 owning documents and phase log for details.
@@ -125,7 +125,7 @@ L/S books; Phase 59: Browser Local Library via IndexedDB, Unified Multi-Horizon
 Macro Stress & Trajectory Studio `1W–3Y`, official MOF Japan JGB `2Y–30Y` daily
 curves, full EN/JA localization, and MIT relicensing; Phase 60: mobile SSE resilience,
 zero-shell Book/Compare/Horizons UX polish, mobile overflow elimination, XSS/IDB
-hardening, lazy results-tab split, security headers, and GCP cost minimization;
+hardening, lazy results-tab split, security headers, and lower hosting costs;
 Phase 61: full quant-audit remediation & LLM-first econometric reset — `ridge-rel-v4`
 tiered market-orthogonal ridge, `PROMPT_VERSION = "v15"`, `HORIZON_PROMPT_VERSION = "h2"`,
 direct relative-basis pricing with advisory 3Y covariance & bounded AR(1) VIX scaling,
@@ -138,8 +138,8 @@ admin-only OAuth 2.1 + PKCE + DCR Streamable HTTP MCP server at `/mcp`; Phase 63
 admin-only zero-LLM factor-risk & stress-aware portfolio optimizer across 6 goal-first
 presets, candidate hedge sleeves, Risk-vs-Turnover frontier, HTTP/SSE routes, 20th MCP
 tool `optimize_portfolio` + 3rd prompt, and lazy bilingual UI; Phase 64: end-to-end
-security & software engineering hardening across auth/OAuth/MCP/HTTP/Firestore/math/
-frontend/Docker/CI — expiring cookies, API CSRF guard, real OAuth revocation, `/mcp`
+security & software engineering hardening across auth/OAuth/MCP/HTTP/document store/math/
+frontend/container/CI — expiring cookies, API CSRF guard, real OAuth revocation, `/mcp`
 Origin & batch guards, IPv6 `/64` rate limiting, strict `script-src 'self'` CSP via
 `/boot.js`, bounded HTTP/SSE reads, budget cancellation cleanup, non-root container,
 full admin→visitor state isolation — plus first-class top-level admin **Optimize**

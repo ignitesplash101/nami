@@ -186,9 +186,9 @@ impl AttemptError {
                 self.kind
             ))
         } else {
-            tracing::error!(kind = %self.kind, detail = %self.message, "Vertex AI non-retryable request failure");
+            tracing::error!(kind = %self.kind, detail = %self.message, "Model inference non-retryable request failure");
             NamiError::Internal(format!(
-                "Vertex AI request failed ({}); check server logs for details.",
+                "Model inference request failed ({}); check server logs for details.",
                 self.kind
             ))
         }
@@ -467,7 +467,7 @@ where
                 {
                     return Err(AttemptError::transport(
                         "StreamOversized",
-                        format!("Vertex SSE stream exceeded {MAX_VERTEX_SSE_BYTES} byte limit"),
+                        format!("Model SSE stream exceeded {MAX_VERTEX_SSE_BYTES} byte limit"),
                     ));
                 }
                 raw_buf.extend_from_slice(&chunk);
@@ -1153,7 +1153,7 @@ Google Search, so current-market stress context cannot be returned."
             let c = extract_citations(&narr_resp);
             if c.is_empty() {
                 return Err(NamiError::Unavailable(
-                    "Grounded multi-horizon narrative call returned no citations. Gemini did not invoke Google Search."
+                    "Grounded multi-horizon narrative call returned no citations. The model did not invoke web search."
                         .to_string(),
                 ));
             }
@@ -1188,7 +1188,7 @@ Google Search, so current-market stress context cannot be returned."
             let mut proposal: HorizonMacroProposalOutput =
                 serde_json::from_str(text).map_err(|e| {
                     NamiError::Unavailable(format!(
-                        "Failed to parse Gemini JSON during multi-horizon macro extraction: {e}"
+                        "Failed to parse model JSON during multi-horizon macro extraction: {e}"
                     ))
                 })?;
             proposal.narrative = narrative.clone();

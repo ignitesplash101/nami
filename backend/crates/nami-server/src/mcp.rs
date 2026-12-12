@@ -81,7 +81,7 @@ const MAX_MCP_BODY_BYTES: usize = 1_048_576; // 1 MiB
 const MAX_MCP_BATCH_LEN: usize = 16;
 const SSE_HEARTBEAT_SECS: u64 = 5;
 const GET_SSE_KEEPALIVE_SECS: u64 = 15;
-const GET_SSE_MAX_TICKS: usize = 8; // 120s finite lifetime so idle GET /mcp streams never pin Cloud Run slots
+const GET_SSE_MAX_TICKS: usize = 8; // 120s finite lifetime so idle GET /mcp streams never pin server slots
 const MAX_CONCURRENT_MCP_GET_SSE: usize = 4;
 
 fn mcp_get_sse_semaphore() -> &'static Arc<Semaphore> {
@@ -3344,7 +3344,7 @@ async fn tool_run_stress_scenario(
         Some(resolved.portfolio_key.as_str()),
     );
 
-    let (gemini, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
+    let (model, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
 
     let flight_key = compute_scenario_cache_key(
         &scenario_text,
@@ -3374,7 +3374,7 @@ async fn tool_run_stress_scenario(
 
     let result = {
         let _guard = state.deps.single_flight.acquire(&flight_key).await;
-        run_scenario(&state.deps, &gemini, &run_req, &NoopProgress)
+        run_scenario(&state.deps, &model, &run_req, &NoopProgress)
             .await
             .map_err(|e| api_error_text(map_run_error(e)))?
     };
@@ -3503,14 +3503,14 @@ async fn tool_adjust_scenario_shocks(
         None => None,
     };
 
-    let (gemini, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
+    let (model, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
     let adj_req = AdjustScenarioRequest {
         cache_key: cache_key.clone(),
         overrides,
         adjustment_text,
         benchmark,
     };
-    let result = adjust_scenario_shocks(&state.deps, &gemini, &adj_req)
+    let result = adjust_scenario_shocks(&state.deps, &model, &adj_req)
         .await
         .map_err(|e| api_error_text(map_adjust_error(e)))?;
 
@@ -3586,7 +3586,7 @@ async fn tool_run_horizon_scenario(
         Some(portfolio_key.as_str()),
     );
 
-    let (gemini, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
+    let (model, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
     let req = RunHorizonScenarioRequest {
         scenario_text,
         horizons,
@@ -3599,7 +3599,7 @@ async fn tool_run_horizon_scenario(
         skip_cache: false,
     };
 
-    let resp = run_horizon_scenario(&state.deps, &gemini, &req, &NoopProgress)
+    let resp = run_horizon_scenario(&state.deps, &model, &req, &NoopProgress)
         .await
         .map_err(|e| api_error_text(map_run_error(e)))?;
 

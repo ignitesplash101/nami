@@ -17,7 +17,7 @@ describe("toCsv", () => {
     expect(csv).toBe('h1,h2\r\n"x,y","q""r"\r\n1,');
   });
 
-  it("guards text cells and headers against Excel formula injection including leading whitespace", () => {
+  it("guards text cells and headers against spreadsheet formula injection including leading whitespace", () => {
     const csv = toCsv(
       ["=HEADER", "reasoning"],
       [

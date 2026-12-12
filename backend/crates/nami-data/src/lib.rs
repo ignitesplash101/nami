@@ -70,11 +70,11 @@ pub(crate) fn percent_encode_component(input: &str) -> String {
 
 /// Default cap for standard REST / market-data / OAuth HTTP response bodies (8 MiB).
 pub(crate) const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
-/// Higher cap for curated multi-decade factor archive matrices in GCS (32 MiB).
+/// Higher cap for curated multi-decade factor archive matrices in object storage (32 MiB).
 pub(crate) const MAX_CURATED_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Stream a `reqwest::Response` into memory up to `max_bytes`, aborting early if the
-/// server returns a larger payload (prevents OOM on 512 MiB Cloud Run containers).
+/// server returns a larger payload (prevents OOM on 512 MiB service containers).
 pub(crate) async fn read_bytes_limited(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -111,8 +111,8 @@ pub(crate) async fn read_text_limited(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Validate a cache key or Firestore document ID segment against path traversal (`.`, `..`,
-/// `/`, `\`, `?`, `#`), Firestore-reserved `__.*__` names, whitespace/control chars, and
+/// Validate a cache key or document ID segment against path traversal (`.`, `..`,
+/// `/`, `\`, `?`, `#`), reserved `__.*__` names, whitespace/control chars, and
 /// excessive length.
 pub fn validate_document_id(id: &str) -> nami_core::errors::Result<()> {
     if id.is_empty() || id.len() > 128 {

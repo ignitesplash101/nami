@@ -7,7 +7,7 @@ export interface CsvBundleFile {
   rows: CsvCell[][];
 }
 
-// Excel/Calc formula-injection guard (OWASP): TEXT cells starting with (or whose
+// Spreadsheet formula-injection guard (OWASP): TEXT cells starting with (or whose
 // trimmed start begins with) `=`, `+`, `-`, `@` or control whitespace (`\t`, `\r`, `\n`)
 // get a leading apostrophe so spreadsheet apps treat them as literals. Number-typed
 // cells stay raw — negative decimals like -0.0612 remain machine-parseable.

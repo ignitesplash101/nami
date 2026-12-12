@@ -125,7 +125,7 @@ pub const FACTORS: &[FactorDef] = &[
         unit: FactorReturnUnit::SimpleReturn,
         short_label: "Japan equities",
         display_name: "Japan equities (USD)",
-        description: "iShares MSCI Japan ETF (USD-denominated); decimal price return. Primary equity lever for Japan-specific shocks, BoJ policy surprises, and Tokyo equity divergence from US/Europe.",
+        description: "Broad Japan equity ETF (USD-denominated); decimal price return. Primary equity lever for Japan-specific shocks, BoJ policy surprises, and Tokyo equity divergence from US/Europe.",
     },
     // Sectors
     FactorDef {
@@ -299,7 +299,7 @@ pub const FACTORS: &[FactorDef] = &[
         unit: FactorReturnUnit::LogReturn,
         short_label: "Equity volatility",
         display_name: "Equity volatility",
-        description: "CBOE Volatility Index (S&P 500 implied vol); natural-log change ln(VIX_end / VIX_start) (e.g., 15 -> 30 == +0.693, 30 -> 15 == -0.693; symmetric and level-invariant).",
+        description: "US large-cap equity volatility index (30-day implied volatility); natural-log change ln(VIX_end / VIX_start) (e.g., 15 -> 30 == +0.693, 30 -> 15 == -0.693; symmetric and level-invariant).",
     },
     FactorDef {
         name: "OIL",
@@ -353,7 +353,7 @@ pub fn factor_by_name(name: &str) -> Option<&'static FactorDef> {
 }
 
 /// Resolve the return unit for either a canonical factor name (`"TNX"`, `"VIX"`, `"USDJPY"`)
-/// or its Yahoo ticker (`"^TNX"`, `"^VIX"`, `"USDJPY=X"`). Unknown symbols default to `SimpleReturn`.
+/// or its market ticker (`"^TNX"`, `"^VIX"`, `"USDJPY=X"`). Unknown symbols default to `SimpleReturn`.
 pub fn factor_unit_for_column(col: &str) -> FactorReturnUnit {
     FACTORS
         .iter()

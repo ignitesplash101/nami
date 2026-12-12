@@ -353,8 +353,8 @@ impl GcpAuthProvider {
     /// Load credentials directly from a JSON file path (`service_account` or `authorized_user`).
     pub fn from_credentials_path(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).map_err(|e| {
-            tracing::error!(path = %path.display(), error = %e, "Failed to read GCP credentials file");
-            NamiError::Config("Failed to read configured GCP credentials file.".to_string())
+            tracing::error!(path = %path.display(), error = %e, "Failed to read cloud credentials file");
+            NamiError::Config("Failed to read configured cloud credentials file.".to_string())
         })?;
         let origin = path.display().to_string();
         Self::from_credentials_json(&raw, &origin)
@@ -401,15 +401,15 @@ impl GcpAuthProvider {
                     let body = crate::read_text_limited(resp, 64 * 1024)
                         .await
                         .unwrap_or_default();
-                    tracing::warn!(status = %status, body = %body, "GCP service account token exchange failed");
+                    tracing::warn!(status = %status, body = %body, "Service account token exchange failed");
                     return Err(NamiError::Unavailable(format!(
-                        "GCP service account token exchange returned HTTP {status}"
+                        "Service account token exchange returned HTTP {status}"
                     )));
                 }
                 let bytes = crate::read_bytes_limited(resp, 1024 * 1024)
                     .await
                     .map_err(|e| {
-                        NamiError::Unavailable(format!("GCP token response read failed: {e}"))
+                        NamiError::Unavailable(format!("Access token response read failed: {e}"))
                     })?;
                 let parsed: TokenResponse = serde_json::from_slice(&bytes).map_err(|e| {
                     NamiError::Unavailable(format!("Invalid GCP token response JSON: {e}"))
@@ -448,15 +448,15 @@ impl GcpAuthProvider {
                     let body = crate::read_text_limited(resp, 64 * 1024)
                         .await
                         .unwrap_or_default();
-                    tracing::warn!(status = %status, body = %body, "GCP authorized_user token refresh failed");
+                    tracing::warn!(status = %status, body = %body, "User credential token refresh failed");
                     return Err(NamiError::Unavailable(format!(
-                        "GCP authorized_user token refresh returned HTTP {status}"
+                        "User credential token refresh returned HTTP {status}"
                     )));
                 }
                 let bytes = crate::read_bytes_limited(resp, 1024 * 1024)
                     .await
                     .map_err(|e| {
-                        NamiError::Unavailable(format!("GCP refresh response read failed: {e}"))
+                        NamiError::Unavailable(format!("Token refresh response read failed: {e}"))
                     })?;
                 let parsed: TokenResponse = serde_json::from_slice(&bytes).map_err(|e| {
                     NamiError::Unavailable(format!("Invalid GCP refresh response JSON: {e}"))
@@ -485,9 +485,9 @@ impl GcpAuthProvider {
                     let body = crate::read_text_limited(resp, 64 * 1024)
                         .await
                         .unwrap_or_default();
-                    tracing::warn!(status = %status, body = %body, "GCP metadata server token request failed");
+                    tracing::warn!(status = %status, body = %body, "Metadata server token request failed");
                     return Err(NamiError::Unavailable(format!(
-                        "GCP metadata server returned HTTP {status}"
+                        "Metadata server returned HTTP {status}"
                     )));
                 }
                 let bytes = crate::read_bytes_limited(resp, 1024 * 1024)
