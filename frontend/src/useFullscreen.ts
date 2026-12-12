@@ -173,7 +173,7 @@ export function useFullscreen(
     }
 
     if (document.fullscreenElement === node) {
-      void document.exitFullscreen();
+      void Promise.resolve(document.exitFullscreen()).catch(() => {});
     } else {
       void node.requestFullscreen().catch(() => {
         // Native rejected at runtime (permission/policy): fall back to the

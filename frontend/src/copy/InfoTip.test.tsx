@@ -50,7 +50,7 @@ describe("glossary", () => {
 
   it("carries the idio-band honesty caveat VERBATIM in the detail layer", () => {
     expect(GLOSSARY.singleNameNoise.detail).toContain(
-      "A dispersion floor under independence assumptions — not a confidence interval on the scenario."
+      "A dispersion floor under time-independence assumptions — not a confidence interval on the scenario."
     );
   });
 });

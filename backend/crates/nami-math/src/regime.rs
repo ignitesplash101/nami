@@ -8,7 +8,8 @@ use nami_core::curated::OrthogonalFactorRow;
 use nami_core::matrix::TimeSeriesMatrix;
 
 pub const REGIME_INDICATOR_TICKERS: &[&str] = &["^VIX", "^VIX3M", "^TNX"];
-pub const MACRO_BELLWETHER_FACTORS: &[&str] = &["SPY", "XLK", "HYG", "GLD", "OIL", "DXY"];
+pub const MACRO_BELLWETHER_FACTORS: &[&str] =
+    &["SPY", "XLK", "EWJ", "HYG", "GLD", "OIL", "DXY", "USDJPY"];
 pub const MAX_PORTFOLIO_HOLDINGS_IN_CONTEXT: usize = 10;
 
 fn round_decimals(v: f64, places: i32) -> f64 {
@@ -131,17 +132,24 @@ fn price_series_stats(ts: &TimeSeriesMatrix, col: &str) -> Option<Map<String, Va
 }
 
 fn return_series_stats(ts: &TimeSeriesMatrix, col: &str) -> Option<Map<String, Value>> {
+    use nami_core::universe::{factor_by_name, FactorReturnUnit};
+
     let clean = clean_series_values(ts, col);
     if clean.len() < 4 {
         return None;
     }
     let start = clean.len().saturating_sub(52);
     let window = &clean[start..];
+    let is_log = factor_by_name(col).is_some_and(|f| f.unit == FactorReturnUnit::LogReturn);
 
     let mut equity = Vec::with_capacity(window.len());
     let mut acc = 1.0_f64;
     for &r in window {
-        acc *= 1.0 + r;
+        if is_log {
+            acc *= r.exp();
+        } else {
+            acc *= 1.0 + r;
+        }
         equity.push(acc);
     }
     let latest_eq = *equity.last()?;
@@ -150,18 +158,20 @@ fn return_series_stats(ts: &TimeSeriesMatrix, col: &str) -> Option<Map<String, V
     }
     let peak = equity.iter().copied().fold(1.0_f64, f64::max);
 
-    let ret_4w = window[window.len() - 4..]
-        .iter()
-        .fold(1.0_f64, |p, &r| p * (1.0 + r))
-        - 1.0;
+    let compound_slice = |slice: &[f64]| -> f64 {
+        if is_log {
+            slice.iter().sum::<f64>().exp() - 1.0
+        } else {
+            slice.iter().fold(1.0_f64, |p, &r| p * (1.0 + r)) - 1.0
+        }
+    };
+
+    let ret_4w = compound_slice(&window[window.len() - 4..]);
 
     let mut stats = Map::new();
     stats.insert("ret_4w".to_string(), json_f64(round_decimals(ret_4w, 4)));
     if window.len() >= 12 {
-        let ret_12w = window[window.len() - 12..]
-            .iter()
-            .fold(1.0_f64, |p, &r| p * (1.0 + r))
-            - 1.0;
+        let ret_12w = compound_slice(&window[window.len() - 12..]);
         stats.insert("ret_12w".to_string(), json_f64(round_decimals(ret_12w, 4)));
     }
     stats.insert(
@@ -299,6 +309,125 @@ pub fn summarize_fred_macro_context(
         );
     }
     Some(Value::Object(summary))
+}
+
+/// Summarize official Ministry of Finance Japan daily JGB yields strictly `<= as_of`
+/// (`jgb2y_yield_pct`, `jgb5y_yield_pct`, `jgb10y_yield_pct`, `jgb20y_yield_pct`,
+/// `jgb30y_yield_pct`, `jgb2s10s_slope_bps`, and 4-week bps changes).
+pub fn summarize_jgb_macro_context(
+    curves: &TimeSeriesMatrix,
+    as_of: Option<NaiveDate>,
+) -> Option<Value> {
+    if curves.is_empty() {
+        return None;
+    }
+
+    let mut japan_rates = Map::new();
+    let mut latest_obs_date: Option<NaiveDate> = None;
+    let mut track_date = |d: NaiveDate| {
+        latest_obs_date = Some(match latest_obs_date {
+            Some(prev) => prev.max(d),
+            None => d,
+        });
+    };
+
+    let mut jgb2_latest: Option<f64> = None;
+    let mut jgb10_latest: Option<f64> = None;
+
+    for (col, key, delta_key) in [
+        (
+            "jgb2y_yield_pct",
+            "jgb2y_yield_pct",
+            Some("jgb2y_4w_change_bps"),
+        ),
+        ("jgb5y_yield_pct", "jgb5y_yield_pct", None),
+        (
+            "jgb10y_yield_pct",
+            "jgb10y_yield_pct",
+            Some("jgb10y_4w_change_bps"),
+        ),
+        ("jgb20y_yield_pct", "jgb20y_yield_pct", None),
+        (
+            "jgb30y_yield_pct",
+            "jgb30y_yield_pct",
+            Some("jgb30y_4w_change_bps"),
+        ),
+    ] {
+        if let Some((latest, delta_bps, d)) = latest_and_4w_change_bps(curves, col, as_of) {
+            japan_rates.insert(key.to_string(), json_f64(round_decimals(latest, 3)));
+            if let (Some(dk), Some(db)) = (delta_key, delta_bps) {
+                japan_rates.insert(dk.to_string(), json_f64(db));
+            }
+            if col == "jgb2y_yield_pct" {
+                jgb2_latest = Some(latest);
+            } else if col == "jgb10y_yield_pct" {
+                jgb10_latest = Some(latest);
+            }
+            track_date(d);
+        }
+    }
+
+    if let (Some(y2), Some(y10)) = (jgb2_latest, jgb10_latest) {
+        japan_rates.insert(
+            "jgb2s10s_slope_bps".to_string(),
+            json_f64(round_decimals((y10 - y2) * 100.0, 1)),
+        );
+    }
+
+    if japan_rates.is_empty() {
+        return None;
+    }
+
+    if let Some(d) = latest_obs_date {
+        japan_rates.insert(
+            "jgb_as_of_date".to_string(),
+            Value::String(d.format("%Y-%m-%d").to_string()),
+        );
+    }
+    Some(Value::Object(japan_rates))
+}
+
+/// Merge vintage-safe MOF Japan JGB yield curve metrics (plus US-JP 10Y yield spread when US 10Y
+/// is present) into an existing market regime context snapshot.
+pub fn merge_jgb_macro_context(
+    context: Option<Value>,
+    jgb_curves: Option<&TimeSeriesMatrix>,
+    as_of_date: NaiveDate,
+) -> Option<Value> {
+    let Some(jc) = jgb_curves.filter(|m| !m.is_empty()) else {
+        return context;
+    };
+    let Some(Value::Object(mut jgb_map)) = summarize_jgb_macro_context(jc, Some(as_of_date)) else {
+        return context;
+    };
+
+    let mut root = match context {
+        Some(Value::Object(map)) => map,
+        _ => {
+            let mut m = Map::new();
+            m.insert(
+                "as_of_date".to_string(),
+                Value::String(as_of_date.format("%Y-%m-%d").to_string()),
+            );
+            m
+        }
+    };
+
+    // Compute US-JP 10Y yield spread (bps) if US 10Y yield is present in `rates`.
+    if let (Some(us10), Some(jp10)) = (
+        root.get("rates")
+            .and_then(|r| r.get("us10y_yield_pct"))
+            .and_then(Value::as_f64),
+        jgb_map.get("jgb10y_yield_pct").and_then(Value::as_f64),
+    ) {
+        jgb_map.insert(
+            "us_jp_10y_spread_bps".to_string(),
+            json_f64(round_decimals((us10 - jp10) * 100.0, 1)),
+        );
+    }
+
+    root.insert("japan_rates".to_string(), Value::Object(jgb_map));
+    Some(Value::Object(root))
 }
 
 /// Assemble a JSON-serializable, point-in-time market regime snapshot mirroring
@@ -948,5 +1077,43 @@ mod tests {
             rows: vec![vec![0.01]],
         };
         assert!(compute_orthogonal_diagnostics(&no_spy).is_empty());
+    }
+
+    #[test]
+    fn merges_vintage_safe_jgb_curves_and_computes_us_jp_spread_bps() {
+        let jgb = TimeSeriesMatrix {
+            dates: vec![
+                NaiveDate::from_ymd_opt(2026, 10, 15).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 11, 18).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), // future relative to as_of!
+            ],
+            columns: vec![
+                "jgb2y_yield_pct".into(),
+                "jgb5y_yield_pct".into(),
+                "jgb10y_yield_pct".into(),
+                "jgb20y_yield_pct".into(),
+                "jgb30y_yield_pct".into(),
+            ],
+            rows: vec![
+                vec![1.50, 1.85, 2.30, 3.00, 3.55],
+                vec![1.82, 2.15, 2.68, 3.40, 3.95],
+                vec![4.00, 4.20, 4.50, 4.80, 5.00], // must be excluded
+            ],
+        };
+        let as_of = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let ctx = serde_json::json!({
+            "as_of_date": "2026-11-20",
+            "rates": { "us10y_yield_pct": 4.48 }
+        });
+        let merged = merge_jgb_macro_context(Some(ctx), Some(&jgb), as_of).unwrap();
+        let jp = &merged["japan_rates"];
+        assert_eq!(jp["jgb_as_of_date"], "2026-11-18");
+        assert_eq!(jp["jgb2y_yield_pct"], 1.82);
+        assert_eq!(jp["jgb10y_yield_pct"], 2.68);
+        assert_eq!(jp["jgb30y_yield_pct"], 3.95);
+        assert_eq!(jp["jgb2y_4w_change_bps"], 32.0);
+        assert_eq!(jp["jgb10y_4w_change_bps"], 38.0);
+        assert_eq!(jp["jgb2s10s_slope_bps"], 86.0);
+        assert_eq!(jp["us_jp_10y_spread_bps"], 180.0);
     }
 }

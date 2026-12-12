@@ -19,29 +19,30 @@
    │       └─ ヒット ──► キャッシュ後オーバーレイを付与（NAV/MTM評価、ベンチマーク対比アクティブリターン） ──► 応答
    │
    ├─► [2] 基準日制御済みマーケットデータ取得 & 時点レジーム・スナップショット
-   │       • ユニバース共通データは夜間キュレーション・ファクターストアから優先読込
-   │         （QAゲート通過済み GCS Parquet/JSON。陳腐化・不在時はライブ取得へ透過フォールバック）
-   │       • 保有銘柄156週分の調整済み終値（非USD上場銘柄は事前にUSD換算）
-   │       • 26ファクターの週次リターン + 平均ゼロ化済みSHAP背景データ（欠損なし52週以上）
+   │       • ユニバース共通データは夜間キュレーション・ファクターストア（`curated_factors/v3`）から優先読込
+   │         （QAゲート通過済み GCS JSON。過去日付も時点スライス、陳腐化・不在時はライブ取得へ透過フォールバック）
+   │       • 保有銘柄・ベンチマーク156週分の調整済み終値（非USD上場銘柄は事前にUSD換算）
+   │       • 28ファクターの固有単位週次変化（ETF単純リターン、TNX利回り変化bps、VIX/OIL/DXY/USDJPY対数変化）
    │       • 時点レジーム（≤ 実効基準日）：VIX水準/1年パーセンタイル/VIX-VIX3M期間構造、
    │         FRED 米2年/10年債利回り・2s10s傾き・10年ブレークイーブン・HY/IG 社債OAS（厳密に ≤ 基準日）、
    │         マクロ動向、上位10銘柄の直近4週/12週騰落率・52週高値比ドローダウン
    │
-   ├─► [3] 3段階のグラウンディングLLMパイプライン（Gemini 4 Hydrogen / Vertex AI global / v13）
+   ├─► [3] 3段階のグラウンディングLLMパイプライン（Gemini 4 Hydrogen / Vertex AI global / v15）
    │       • Call 1  類似イベント選定     → メカニズムと方向性（下落ストレス/回復・反発）が一致する2〜5件
-   │       • Engine  実証エンベロープ算出 → ファクター別の mean / p10 / p90 / count およびイベント別リターン
+   │       • Engine  実証エンベロープ算出 → ファクター別の mean / p10 / p90 / min / max / count およびイベント別推移
    │       • Call 2a 根拠付きナラティブ   → ニュース・VIX・プット/コール比率・センチメントを確認した3〜5文
    │                                        （過去日付モード時は類似イベントと時点レジームのみ）
-   │       • Call 2b 構造化ショック抽出   → FactorShock + PeripheryShock（現在水準と符号に整合・最大1回修正）
+   │       • Call 2b 構造化ショック抽出   → FactorShock + PeripheryShock（固有単位・`[min, max]` 境界検証）
    │
-   ├─► [4] 決定論的クオンツ・エンジン
-   │       • 標準化リッジ回帰（α=0.1、各銘柄40週以上）→ ベータ、R²、自由度調整済みR²、p_eff、固有ボラティリティ
-   │       • 線形P&L + 明示ショック条件付きShapley寄与度（+ 監査用診断マップ）
-   │       • 類似イベント・リプレイレンジ、±1σ固有分散フロア、深刻度ラダー、リスク診断
+   ├─► [4] 決定論的クオンツ・エンジン（`ridge-rel-v4`、純Rust）
+   │       • SPY市場直交化相対基底（RelativeBasis）標準化リッジ回帰（α=0.1、各銘柄40週以上、残差自由度 n−p_eff−1）
+   │       • 共分散条件付き補完（VIX AR(1) 平均回帰 ρ=0.85）+ 多変量Student-t₅尤度評価
+   │       • 相対基底P&L + 対称標本 Ledoit–Wolf 条件付きShapley寄与度（+ 監査用診断マップ）
+   │       • 類似イベント・リプレイレンジ、実証残差±1σ固有分散フロア、`[min, max]` 深刻度ラダー、13種リスク診断
    │       • リターン空間の正規結果をGCSキャッシュへ保存（TTL 7日）
    │
    └─► [5] キャッシュ後オーバーレイ & クライアント側インタラクティブ分析（非キャッシュ）
-           • 想定NAVまたは時価評価（MTM）の多通貨表示換算（USD / JPY / EUR / GBP：無料 T-1 為替終値、field × NAV × FX）
+           • 想定NAVまたは時価評価（MTM）の多通貨表示換算（USD / JPY / EUR / GBP / SGD / HKD：無料 T-1 為替終値、field × NAV × FX）
            • ベンチマーク対比アクティブリターン
            • クライアント側 What-If 倍率/ヘッジ振替（CASH/SHY/GLD/USMV/XLP/XLE/最大下落銘柄圧縮）、並列比較、
              9シナリオ一括ストレス評価（Stress Pack）、Ledoit–Wolf 共分散補完・マハラノビス距離チェック、
@@ -63,7 +64,7 @@
 | 同時発生マハラノビス距離 | `d = √(aᵀ (h · Σ_{aa})⁻¹ a)`、`p = P(χ²_k ≥ d²)` | エンジン（LLM不使用） |
 | クライアント What-If & ヘッジ | `R_whatif = (1 − c) · (k · R_p) + c · (k · s_hedge)` | クライアント側オーバーレイ |
 | ファクター・サンドボックス / 9シナリオ一括 | `R = Σ_f E_f · s_f`（プロファイル済み `E_f = Σᵢ wᵢ β_{i,f}` を使用） | エンジン / クライアント（LLM不使用） |
-| 多通貨（JPY/EUR/GBP）表示換算 | `V_ccy = V_USD × FX_{ccy/USD, T-1}`（無料 `USDJPY=X`/`EURUSD=X`/`GBPUSD=X` 直近終値） | クライアント側表示オーバーレイ |
+| 多通貨（JPY/EUR/GBP/SGD/HKD）表示換算 | `V_ccy = V_USD × FX_{ccy/USD, T-1}`（無料 `USDJPY=X`/`EURUSD=X`/`GBPUSD=X`、`USDSGD=X`、`USDHKD=X` 直近終値） | クライアント側表示オーバーレイ |
 
 ### ガードレールと診断しきい値
 
@@ -71,7 +72,7 @@
 |---|---|---|
 | 選定類似イベント数 | `2 ≤ ユニーク件数 ≤ 5`、すべて基準日フィルタ済みレジストリ内に存在 | ブロッキング（HTTP 422） |
 | ライブモードの引用要件 | 検索グラウンディング由来の引用を1件以上必須 | ブロッキング（フォールバック不可） |
-| ファクターショック許容幅 | 観測件数 `count ≥ 3` のとき `s_f ∈ [p10_f, p90_f]` | ブロッキング（1回修正再試行→失敗） |
+| ファクターショック許容幅 | 観測件数 `count ≥ 3` のとき `s_f ∈ [min_f, max_f]`（旧ペイロード `[p10_f, p90_f]`） | ブロッキング（1回修正再試行→失敗） |
 | 低根拠ファクターの調整 | `count < 3` の場合、元ショックの維持または `0.0`（除外）のみ許可 | ブロッキング（HTTP 400 / スライダー無効） |
 | 個別（ペリフェリー）ショック上限 | `|pᵢ| ≤ 0.75`、保有銘柄のみ許可（`CASH`不可） | ブロッキング（1回修正再試行→失敗） |
 | 銘柄別の回帰履歴下限 | 各銘柄に欠損なし `40` 週以上の週次リターンが必要 | ブロッキング（HTTP 422） |
@@ -348,19 +349,20 @@ total_pnl              = Σᵢ by_ticker_total[i] = Σ_f by_factor[f] + Σᵢ by
 
 ### スナップショット構造と9つの成果物
 
-検証に合格した夜間ジョブは `curated_factors/v1/snapshots/<YYYY-MM-DD>/` 配下へ9つの不変成果物と `manifest.json` を書き込んだ後、`curated_factors/v1/latest.json` ポインタをアトミックに更新します。ブロッキング検証に失敗した場合は直前の `latest.json` を一切上書きせず、`curated_factors/v1/failed/<YYYY-MM-DD>_<UTC>.json` に診断監査ログを記録して非ゼロ終了します。
+検証に合格した夜間ジョブは `curated_factors/v3/snapshots/<YYYY-MM-DD>/` 配下へ8つの JSON 不変成果物と `manifest.json` を書き込んだ後、`curated_factors/v3/latest.json` ポインタをアトミックに更新します。ブロッキング検証に失敗した場合は直前の `latest.json` を一切上書きせず、`curated_factors/v3/failed/<YYYY-MM-DD>_<UTC>.json` に診断監査ログを記録して非ゼロ終了します。
 
 | 成果物 | 内容と契約 |
 |---|---|
-| `factor_prices_weekly.parquet` | `1999-01-04`（月曜基準）〜 `as_of` の全26ファクター週次価格パネル（設定時期の異なる ETF 間で月曜タイムスタンプを厳密に一致）。 |
-| `factor_returns_weekly.parquet` | 上記月曜基準の週次価格から算出した週次単純リターン。 |
-| `factor_cov_156w.parquet` | 直近156週の `26 × 26` Ledoit–Wolf 縮小週次ファクター共分散行列（相関行列縮小）。 |
-| `orthogonal_diagnostics.parquet` | `SPY` に対する市場相対（`RelativeBasis`）分解診断：`market_beta`、`raw_vol_ann`、`residual_vol_ann`、`market_r2`。 |
-| `event_returns_matrix.parquet` | 全 `31 × 26` 歴史的類似イベントのリターン行列。`(events_version, factor_universe_version, market_cache_version)` が一致する検証済みスナップショットが存在する場合は `--refresh-events` 未指定時に再利用。 |
-| `regime_indicators.parquet` | 直近104週の `^VIX`、`^VIX3M`、`^TNX` レジーム指標。 |
-| `macro_curves_fred.parquet` | 公開 FRED 日次マクロカーブ6系列（`2000-01-01` 以降、`app/data/fred.py`）：米2年債利回り（`DGS2`）、米10年債利回り（`DGS10`）、10年−2年利回りスプレッド（`T10Y2Y`）、米国ハイイールド社債クレジット OAS（`BAMLH0A0HYM2`）、米国投資適格社債クレジット OAS（`BAMLC0A0CM`）、米10年期待インフレ率（`T10YIE`）。 |
-| `display_fx_rates.json` | 多通貨表示オーバーレイ用の T-1 終値為替レート（`USD/JPY`、`EUR/USD`、`GBP/USD`）。 |
-| `manifest.json` | 各種バージョン、QA レポート全文、成果物ごとの SHA-256 ハッシュとバイト数、共分散スペクトル統計（最小固有値・条件数・縮小係数 `δ`）、および `storage_bytes_total`。 |
+| `factor_prices_weekly.json` | `1999-01-04`（月曜基準）〜 `as_of` の全28ファクター週次価格パネル（設定時期の異なる ETF 間で月曜タイムスタンプを厳密に一致）。 |
+| `factor_returns_weekly.json` | 固有単位の週次変化（ETF 単純リターン、`TNX` 利回り変化幅、`VIX`/`OIL`/`DXY`/`USDJPY` 対数変化）。 |
+| `factor_cov_156w.json` | 直近156週の `28 × 28` Ledoit–Wolf 縮小週次ファクター共分散行列（相関行列縮小）。 |
+| `orthogonal_diagnostics.json` | `SPY` に対する市場相対（`RelativeBasis`）分解診断：`market_beta`、`raw_vol_ann`、`residual_vol_ann`、`market_r2`。 |
+| `event_returns_matrix.json` | 全 `31 × 28` 歴史的類似イベントの固有単位変化行列（`EVENT_MATRIX_CACHE_VERSION = "v2"`）。バージョン一致時は再利用。 |
+| `regime_indicators.json` | 直近104週の `^VIX`、`^VIX3M`、`^TNX` レジーム指標。 |
+| `macro_curves_fred.json` | 公開 FRED 日次マクロカーブ6系列（`2000-01-01` 以降、`nami-data::fred`）：米2年債利回り（`DGS2`）、米10年債利回り（`DGS10`）、10年−2年利回りスプレッド（`T10Y2Y`）、米国ハイイールド社債クレジット OAS（`BAMLH0A0HYM2`）、米国投資適格社債クレジット OAS（`BAMLC0A0CM`）、米10年期待インフレ率（`T10YIE`）。 |
+| `macro_curves_jgb.json` | 財務省（MOF）公表の日次日本国債金利カーブ5年限（`2Y`・`5Y`・`10Y`・`20Y`・`30Y`、`nami-data::mof_jgb`、`jgbcme_all.csv` + `jgbcme.csv`、マイナス金利対応）。2016–2023年のイールドカーブ・コントロール（YCC）期の極小分散が標準化リッジ・共分散を歪めるのを防ぐため28ファクター共分散基底へは直接投入せず、時点厳密な `japan_rates` 文脈（`jgb2s10s_slope_bps`・日米10年金利差 `us_jp_10y_spread_bps`・4週変化幅bps）として LLM へ供給。 |
+| `display_fx_rates.json` | 多通貨表示オーバーレイ用の T-1 終値為替レート（`USD/JPY`、`EUR/USD`、`GBP/USD`、`USD/SGD`、`USD/HKD`）。 |
+| `manifest.json` | スキーマ（`v3`）・各種バージョン、QA レポート全文、成果物ごとの SHA-256 ハッシュとバイト数、共分散スペクトル統計（最小固有値・条件数・縮小係数 `δ`）、および `storage_bytes_total`。 |
 
 ### フェイルクローズ QA サーキットブレーカー
 
@@ -368,20 +370,51 @@ total_pnl              = Σᵢ by_ticker_total[i] = Σ_f by_factor[f] + Σᵢ by
 
 | ゲート | 種別 | 検証ルール |
 |---|---|---|
-| `factor_columns_complete` | ブロッキング | 価格・リターン双方に26ファクター列が重複なく完全に揃っていること。 |
+| `factor_columns_complete` | ブロッキング | 価格・リターン双方に28ファクター列が重複なく完全に揃っていること。 |
 | `factor_history_depth` | ブロッキング | 直近156週ウィンドウに欠損なし完全行が140週以上、最新足ラグが `as_of` から10暦日以内、厳密に単調増加する一意な日付インデックスであること。 |
-| `factor_return_plausibility` | ブロッキング | 直近52週に NaN/inf がゼロ、全期間有限値、かつ週次絶対リターン上限が ETF `≤ 0.60`・高ボラティリティ・マクロ指数（`VIX`/`OIL`/`TNX`/`DXY`）`≤ 2.50` であること。 |
-| `covariance_health` | ブロッキング | `26 × 26` の有限対称行列（最大非対称性 `≤ 1e-10`）、厳密な正定値（`min_eig > 0`）、条件数 `< 1e7`、Ledoit–Wolf 縮小係数 `δ ∈ [0, 1]`。 |
-| `event_matrix_integrity` | ブロッキング | `31 × 26` の厳密な軸一致、全欠損行なし、`±inf` なし、かつ設定後の一時的欠損穴（`_transient_hole_events`）がゼロであること。 |
+| `factor_return_plausibility` | ブロッキング | 直近52週に NaN/inf がゼロ、全期間有限値、かつ固有単位ごとの週次絶対上限（ETF `≤ 0.60`、利回り `≤ 0.05`（500 bps）、対数マクロ `≤ 1.50`）以内であること。 |
+| `covariance_health` | ブロッキング | `28 × 28` の有限対称行列（最大非対称性 `≤ 1e-10`）、厳密な正定値（`min_eig > 0`）、条件数 `< 1e7`、Ledoit–Wolf 縮小係数 `δ ∈ [0, 1]`。 |
+| `event_matrix_integrity` | ブロッキング | `31 × 28` の厳密な軸一致、全欠損行なし、`±inf` なし、かつ設定後の一時的欠損穴がゼロであること。 |
 | `regime_indicators_fresh` | アドバイザリー | `^VIX`、`^VIX3M`、`^TNX` が揃い、ラグが10暦日以内であること。 |
 | `fred_curves_fresh` | アドバイザリー | FRED 6系列のうち4系列以上が取得済みで、最新観測ラグが14暦日以内であること。 |
-| `display_fx_fresh` | アドバイザリー | `JPY`、`EUR`、`GBP` の表示為替レートが正の有限値であること。 |
+| `jgb_curves_fresh` | アドバイザリー | 財務省 JGB 5年限のうち3年限以上が取得済みで、最新観測ラグが14暦日以内であること（フェイルオープン）。 |
+| `display_fx_fresh` | アドバイザリー | `JPY`、`EUR`、`GBP`、`SGD`、`HKD` の表示為替レートが正の有限値であること。 |
 
 ### ランタイム統合と時点厳密性
 
-- **ストア優先・透過フォールバック**：`app/factors/warm_cache.py` は最新マニフェストをプロセス内で5分間キャッシュし、週次ファクターリターン・SHAP背景・Ledoit–Wolf 共分散・イベント行列・レジーム指標・FRED マクロカーブ（ストア専用・フェイルオープン）・表示為替を優先読み込みします。スナップショットが陳腐化または未取得の場合でも、日次系列はライブ取得へ透過フォールバックし、バージョン一致の不変イベント行列は引き続き再利用します。
-- **先読み防止（時点厳密）な FRED グラウンディング**：`app/factors/regime.py::build_market_regime_context` は `summarize_fred_macro_context(curves, as_of=as_of_date)` で `index ≤ as_of` の行のみを厳密に切り出し、2年債利回り・2s10s傾き（bps）・10年ブレークイーブン・HY/IG 社債 OAS および4週間変化（bps）を市場文脈へ統合するため、過去日付バックデートでも将来情報の混入を防ぎます。
-- **運用可観測性**：`GET /api/status` が `curated_factors` フィールド（稼働状態・基準日・QA 合格/ブロック表示・ファクター/イベント/FRED 系列数・共分散 `δ`/`κ`・スナップショット容量）を返し、管理者向けオペレーション・コンソールに表示します（マニフェストキャッシュ有効時は追加の GCS 読込ゼロ）。
+- **ストア優先・透過フォールバック**：`backend/crates/nami-data/src/warm_cache.rs` は最新マニフェストをプロセス内で5分間キャッシュし、週次ファクターリターン・SHAP背景・Ledoit–Wolf 共分散・イベント行列・レジーム指標・FRED/MOF JGB マクロカーブ（ストア専用・フェイルオープン）・表示為替を優先読み込みします。スナップショットが陳腐化または未取得の場合でも、日次系列はライブ取得へ透過フォールバックし、バージョン一致の不変イベント行列は引き続き再利用します。
+- **先読み防止（時点厳密）な FRED・JGB グラウンディング**：`backend/crates/nami-math/src/regime.rs` は `index ≤ as_of` の行のみを厳密に切り出し、米国債・社債 OAS および財務省 JGB 5年限カーブ・2s10s 傾き（bps）・日米10年金利差（bps）を市場文脈へ統合するため、過去日付バックデートでも将来情報の混入を防ぎます。
+- **運用可観測性**：`GET /api/status` が `curated_factors` フィールド（稼働状態・基準日・QA 合格/ブロック表示・ファクター/イベント/FRED/JGB 系列数・共分散 `δ`/`κ`・スナップショット容量）を返し、管理者向けオペレーション・コンソールに表示します。
+
+---
+
+<!-- slug: multi-horizon-trajectory -->
+## マルチホライズン・マクロストレスと統合推移パス（Phase 59）
+
+日本の機関投資家・運用実務で要望の多い「複数将来ホライズン（戦術的 `1W → 1M → 3M → 6M → 1Y` または中長期 `3M → 1Y → 2Y → 3Y`、厳密な整数週 `{1, 4, 13, 26, 52, 104, 156}`、最大 `K ≤ 5` チェックポイント）を1つの統合ビューで評価する」ため、Rust 純粋計算エンジン（`backend/crates/nami-math/src/horizon.rs`）は3つの入力導線を同一の数理モデルへ統合します：
+
+1. **一括 LLM マクロ推移（`POST /api/scenarios/horizon-path-stream`）**：2段階パイプライン（`HORIZON_PROMPT_VERSION = "h2"`、独立キャッシュ名前空間 `hp_<sha256>`、`benchmark_ticker`・`structured_thinking_level` をキーに含む）により、最新ニュース検索（過去日付時は厳格な `AS-OF DATE` 先読み遮断プロンプト）および FRED/米国財務省・日本財務省 JGB カーブを根拠として、各ホライズンの累積マクロアンカーおよび主要株式・地域・セクターショック（`SPY` 必須）と任意個別ショックを直接提案します。
+2. **マクロ・プリセット＆編集可能な期間構造行列（`POST /api/factors/complete-horizon-path`・`$0` LLM）**：日銀利上げ・円キャリー巻き戻し等の日本・グローバルプリセットの即時実行や、任意の累積セル編集（`TNX` は bps、その他は `%`）による全28ファクター相関補完・妥当性・複利パスの即時再計算を LLM 課金ゼロで提供します。
+3. **保存済み・セッションシナリオの統合（`$0` LLM）**：ブラウザ保存ライブラリや実行履歴から 2〜5 件のシナリオを選び、異なる将来ホライズンへ割り当てて1本の連続した複利推移へ統合します。
+
+### 数理仕様と厳密整合契約
+
+- **ホライズン共分散のスケーリング（合同変換）**：28ファクターで長期重複週次共分散を直接推定すると `156週` で有効標本数が `n_eff ≈ 2.8` まで低下するため、各累積時点 $t_k$ で Phase 58 の正定値保存合同変換 $\Sigma(t_k) = D(t_k)\,\Sigma_1\,D(t_k)$（`VIX` は AR(1) 平均回帰 $\rho = 0.85$、他ファクターは $t_k$ 線形）を適用します。
+- **固有単位の累積→期間増分変換**：各時点 $t_k$ で条件付きガウス補完により全28ファクター累積ベクトル $s(t_k)$ を算出し（`K ≥ 2` では明示的 `0.0` リカバリーアンカーを保持し、V字回復を共分散補完で上書きしない）、ETF・個別銘柄は幾何比 $(1 + s_k)/(1 + s_{k-1}) - 1$、`TNX`（利回り変化幅）および対数マクロ（`VIX`/`OIL`/`DXY`/`USDJPY`）は厳密差分 $s_k - s_{k-1}$ として期間増分 $\Delta s_k$ へ変換します。
+- **二重妥当性（累積状態＋条件付き AR(1) 遷移）**：全チェックポイントで累積状態 $t_k$ と区間遷移 $t_{k-1} \to t_k$ の双方に多変量 Student-$t_5$（`p(t₅)` / `χ²`）マハラノビス距離を算出します。第1区間（`k = 1`）は累積妥当性と一致（`K = 1` で Phase 58 とビット単位一致）、第2区間以降（`k ≥ 2`）は `VIX` に条件付き AR(1) イノベーション $\varepsilon_{\text{VIX},k} = S_{\text{VIX}}(t_k) - \rho^{\Delta t_k} S_{\text{VIX}}(t_{k-1})$ と分散スケール $(1 - \rho^{2\Delta t_k}) / (2(1 - \rho))$ を適用し、ボラティリティの自然な平均回帰を適正評価します。
+- **ローリング `m` 週履歴バンド（NaN 跨ぎ禁止・`n_eff ≥ 3`）**：基準日以前（`date ≤ as_of`）のキュレーション履歴から欠損を含まないローリング `m` 週窓のみを集計し、有効独立ブロック数 `n_effective_blocks = n_valid_weeks / m ≥ 3.0` を満たす場合のみ `[min, max]` 強制検証バンドを有効化します。
+- **複利パス評価・有限責任フロア・`1e-12` 厳密一致**：
+  - `K = 1` は Phase 58 の `portfolio_pnl_completed` を直接呼び出して完全互換を保証します。
+  - `K ≥ 2` は **バイ＆ホールド（Buy & Hold）** または **リバランス（Rebalanced）** 想定元本で `RelativeBasis` 評価を行い、株式価格下限（`−100%`、ゼロ価格フロア）によりロング・ショートの符号反転を防止しつつ、ショートスクイーズ（`+100%` 超の上昇損失）は上限クランプせず `PositionLossExceeds100Pct` を発出します。有限責任フロア調整額 `limited_liability_floor_delta` を明示記録し、`cumulative_pnl == linear_cumulative_pnl + limited_liability_floor_delta` および `macro_implied + override_delta + periphery + limited_liability_floor_delta == cumulative_pnl` が全チェックポイントで `1e-12` 精度で一致します。
+  - 各区間の Conditional Shapley はドリフト後の想定元本感応度 $E_{\text{rel},k} = \sum_i N_{i,k-1}\beta_{\text{rel},i}$ 上で算出し、区間合算が `linear_cumulative_pnl − periphery` と `1e-12` で一致します。銘柄別最大ドローダウンはロングは資産推移ベース、ショートはショート想定元本リターン推移 `(1 + p/|w0|) / (1 + peak_short_ret) - 1` で符号整合性を保ちます。
+  - 累積固有リスク帯域は区間ごとの実証残差分散をドリフト元本で累積した $\sigma_{\text{cum},k} = \sqrt{\sum_{j=1}^k \Delta t_j\,\sigma_{\text{idio},j}^2}$ として表示します（区間独立仮定下の分散フロアであり信頼区間ではありません）。
+
+---
+
+<!-- slug: browser-local-library -->
+## ブラウザローカル保存ライブラリ（Phase 59）
+
+ビジター・管理者いずれのモードでも、単一シナリオ結果やマルチホライズン推移を端末のブラウザキャッシュ（IndexedDB `nami_browser_library_v1`、`localStorage` およびメモリへの自動フォールバック付き）へ保存・検索・再開・削除できます。サーバー側の短期 `cache_key` は保存時に自動除去され、直近のセッション実行履歴もリロードを跨いで永続化されます。また JSON 形式での一括バックアップ／インポート（クラウド保存 `SavedScenarioRecord` JSON 互換）および複数シナリオの選択から **ホライズン → 保存済みを統合** へのワンクリック遷移に対応します。
 
 ### クロスセクショナル・ファンダメンタル・リスクモデルをスコープ外とする理由
 
@@ -400,10 +433,10 @@ scenario_text.strip().lower()
 + portfolio_key
 + market_date.isoformat()
 + vertex_model_id                # gemini-4-hydrogen
-+ PROMPT_VERSION                 # v13
++ PROMPT_VERSION                 # v15
 + factor_universe_version()
 + events_version()
-+ regression_spec                # 推定器ID|lookback|alpha|min_obs
++ regression_spec                # ridge-rel-v4|lookback|alpha|min_obs
 + position_quantities            # 株数MTM指定時のみ
 + pinned_event_ids               # テーマ感応度サブセット時のみ
 + structured_thinking_level      # 設定時のみ
@@ -411,7 +444,7 @@ scenario_text.strip().lower()
 + language                       # デフォルト以外（"ja"）指定時のみ
 ```
 
-`PROMPT_VERSION`（現在 `v13`）はプロンプト意味またはスキーマ変更、`regression_spec` はエンジン数式変更のキャッシュ無効化レバーとして独立運用しています。NAVやベンチマークなどのキャッシュ後オーバーレイは保存されないため、古いドル額が返ることはありません。
+`PROMPT_VERSION`（現在 `v15`、マルチホライズン `h2`）はプロンプト意味またはスキーマ変更、`regression_spec`（現在 `ridge-rel-v4`）はエンジン数式変更のキャッシュ無効化レバーとして独立運用しています。NAVやベンチマークなどのキャッシュ後オーバーレイは保存されないため、古いドル額が返ることはありません。
 
 ---
 
@@ -419,7 +452,7 @@ scenario_text.strip().lower()
 ## 時価評価（マーク・トゥ・マーケット）・想定ドル/円（JPY）表示
 
 - **想定ドル表示（全ユーザー）**：結果ツールバーにポートフォリオ金額（NAV）を入力すると、線形モデルにより `項目 × NAV` をブラウザ上で即時ドル換算します（再計算・再課金なし）。
-- **無料 T-1 為替レートによる多通貨（USD / JPY / EUR / GBP）・円建て（JPY）ストレス表示**：ナビゲーションバー常設の通貨切替タブ（`$ USD` / `¥ JPY` / `€ EUR` / `£ GBP`）で通貨を選ぶと、直近営業日終値（T-1）の無料為替レート（`USDJPY=X` / `EURUSD=X` / `GBPUSD=X`、yfinance 取得・GCS 24時間キャッシュ・フェイルクローズ設計）を用いて、見出しP&L・ストレス後NAV・ドライバー図・銘柄別評価表・ポートフォリオ分析・比較・What-If・ティアシートまで一貫して換算表示します。使用レートと基準日はツールバーに明示され、取得不能な通貨は自動的に無効化され推測値で補完することはありません。
+- **無料 T-1 為替レートによる多通貨（USD / JPY / EUR / GBP / SGD / HKD）・円建て（JPY）ストレス表示**：ナビゲーションバー常設の通貨切替タブ（`$ USD` / `¥ JPY` / `€ EUR` / `£ GBP` / `S$ SGD` / `HK$ HKD`）で通貨を選ぶと、直近営業日終値（T-1）の無料為替レート（`USDJPY=X` / `EURUSD=X` / `GBPUSD=X`、`USDSGD=X`、`USDHKD=X`、yfinance 取得・GCS 24時間キャッシュ・フェイルクローズ設計）を用いて、見出しP&L・ストレス後NAV・ドライバー図・銘柄別評価表・ポートフォリオ分析・比較・What-If・ティアシートまで一貫して換算表示します。使用レートと基準日はツールバーに明示され、取得不能な通貨は自動的に無効化され推測値で補完することはありません。
 - **株数ベース時価評価（管理者・MTM）**：各銘柄の株数を入力すると、基準日以前の直近生終値（未調整終値）および対応する為替レート（7暦日以内の鮮度チェック付き）で USD 時価を算出し、時価加重ウェイトを導出します。価格または為替が欠損・陳腐化している場合はフェイルクローズ（HTTP 503）で停止します。
 
 ---

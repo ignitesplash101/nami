@@ -1,8 +1,8 @@
 import { Activity, Sparkles } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { completeShocks } from "../api";
 import { formatPercent } from "../charts";
-import { factorDisplayName } from "../factors";
+import { factorDisplayName, formatFactorShock } from "../factors";
 import { useLanguage } from "../i18n";
 import type {
   AnalogEvent,
@@ -33,6 +33,10 @@ function medianHorizonWeeks(
   result: ScenarioResult,
   analogEvents: Record<string, AnalogEvent>
 ): number {
+  const engineHorizon = result.pnl_uncertainty?.horizon_weeks;
+  if (typeof engineHorizon === "number" && Number.isFinite(engineHorizon) && engineHorizon > 0) {
+    return Math.max(1, Math.min(26, Math.round(engineHorizon * 10) / 10));
+  }
   const days = result.analogs_selected
     .map((a) => {
       const ev = analogEvents[a.event_id];
@@ -45,14 +49,16 @@ function medianHorizonWeeks(
     .filter((d): d is number => d !== null)
     .sort((a, b) => a - b);
   if (!days.length) return 4;
-  const mid = days[Math.floor(days.length / 2)];
-  return Math.max(1, Math.min(26, Math.round((mid / 7) * 10) / 10));
+  const midIdx = Math.floor(days.length / 2);
+  const medianDays =
+    days.length % 2 === 1 ? days[midIdx] : (days[midIdx - 1] + days[midIdx]) / 2;
+  return Math.max(1, Math.min(26, Math.round((medianDays / 7) * 10) / 10));
 }
 
 /** Lazy-loaded zero-LLM coherence audit panel on the Results Drivers tab.
- * Evaluates the scenario's explicit factor shocks against the Ledoit-Wolf
- * shrunk weekly covariance matrix: joint Mahalanobis plausibility + conditional
- * Gaussian completion of unshocked correlated factors. */
+ * Hydrates directly from `result.shock_completion` on Phase 58+ payloads, or
+ * evaluates on demand against the as-of Ledoit-Wolf shrunk covariance matrix
+ * (with AR(1) VIX horizon scaling & Student-t5 plausibility) for legacy payloads. */
 export function CoherencePanel({
   result,
   analogEvents,
@@ -63,9 +69,16 @@ export function CoherencePanel({
   factorMeta: FactorMetadataMap;
 }) {
   const { lang, ja, t } = useLanguage();
-  const [data, setData] = useState<ShockCompletionResponse | null>(null);
+  const [data, setData] = useState<ShockCompletionResponse | null>(
+    () => result.shock_completion ?? null
+  );
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    setData(result.shock_completion ?? null);
+    setErr(null);
+  }, [result]);
 
   const anchors = useMemo(() => {
     const map: Record<string, number> = {};
@@ -89,6 +102,7 @@ export function CoherencePanel({
       const resp = await completeShocks({
         anchors,
         horizon_weeks: horizonWeeks,
+        as_of_date: result.market_date,
         ...(result.portfolio_key && result.portfolio_key !== "custom"
           ? { portfolio_key: result.portfolio_key }
           : {
@@ -108,6 +122,11 @@ export function CoherencePanel({
     const jaFactor = lang === "ja" ? ja?.factors[key] : undefined;
     return jaFactor ? `${jaFactor.short} (${key})` : factorDisplayName(factorMeta, key, "short");
   };
+
+  const isInlineCompleted = result.shock_completion != null;
+  const tailProb = data ? (data.student_t_tail_prob ?? data.chi2_tail_prob) : null;
+  const tailLabel = data?.student_t_tail_prob != null ? "p(t₅)" : "p";
+  const horizonLabel = data ? Number(data.horizon_weeks.toFixed(1)) : null;
 
   return (
     <div className="coherence-panel" aria-label={t("Shock coherence & correlated completion")}>
@@ -129,8 +148,11 @@ export function CoherencePanel({
           </button>
         ) : (
           <span className={`plausibility-pill is-${data.plausibility_band}`}>
-            {bandLabel(data.plausibility_band, lang)} · d = {data.mahalanobis_distance.toFixed(1)} ·
-            p = {data.chi2_tail_prob < 0.001 ? "<0.1%" : formatPercent(data.chi2_tail_prob, 1)}
+            {bandLabel(data.plausibility_band, lang)} · d = {data.mahalanobis_distance.toFixed(1)} ·{" "}
+            {tailLabel} ={" "}
+            {tailProb != null && tailProb < 0.001
+              ? "<0.1%"
+              : formatPercent(tailProb ?? data.chi2_tail_prob, 1)}
           </span>
         )}
       </div>
@@ -142,7 +164,7 @@ export function CoherencePanel({
           <div className="coherence-metrics">
             {data.anchored_pnl != null ? (
               <div>
-                <span className="coherence-metric-label">{t("Direct shocked factors P&L")}</span>
+                <span className="coherence-metric-label">{t("Modeled LLM factor P&L")}</span>
                 <strong className={data.anchored_pnl < 0 ? "down" : "up"}>
                   {signedPercent(data.anchored_pnl)}
                 </strong>
@@ -150,7 +172,13 @@ export function CoherencePanel({
             ) : null}
             {data.completed_pnl != null ? (
               <div>
-                <span className="coherence-metric-label">{t("With correlated completion")}</span>
+                <span className="coherence-metric-label">
+                  {t(
+                    isInlineCompleted
+                      ? "3y-covariance completed reference"
+                      : "With correlated completion"
+                  )}
+                </span>
                 <strong className={data.completed_pnl < 0 ? "down" : "up"}>
                   {signedPercent(data.completed_pnl)}
                 </strong>
@@ -167,7 +195,8 @@ export function CoherencePanel({
             <div>
               <span className="coherence-metric-label">{t("Horizon / Ledoit–Wolf δ")}</span>
               <strong>
-                {data.horizon_weeks}w · δ={data.shrinkage_delta.toFixed(2)}
+                {horizonLabel}
+                {lang === "ja" ? "週" : "w"} · δ={data.shrinkage_delta.toFixed(2)}
               </strong>
             </div>
           </div>
@@ -180,7 +209,8 @@ export function CoherencePanel({
               <div className="coherence-implied-chips">
                 {data.top_implied_impacts.slice(0, 5).map((item) => (
                   <span key={item.factor} className="stress-pack-driver-chip">
-                    {factorLabel(item.factor)} {signedPercent(item.implied_shock)} →{" "}
+                    {factorLabel(item.factor)}{" "}
+                    {formatFactorShock(item.factor, item.implied_shock, factorMeta, 1)} →{" "}
                     <strong className={item.pnl_impact < 0 ? "down" : "up"}>
                       {signedPercent(item.pnl_impact)}
                     </strong>
@@ -198,14 +228,14 @@ export function CoherencePanel({
               <div className="coherence-implied-chips">
                 {data.tensioned_shocks.slice(0, 5).map((item) => (
                   <span key={item.factor} className="stress-pack-driver-chip">
-                    {factorLabel(item.factor)} {signedPercent(item.proposed_shock)}{" "}
-                    {lang === "ja" ? "vs 推計" : "vs"}{" "}
-                    {signedPercent(item.conditional_expected)} (
+                    {factorLabel(item.factor)}{" "}
+                    {formatFactorShock(item.factor, item.proposed_shock, factorMeta, 1)}{" "}
+                    {lang === "ja" ? "対 推計" : "vs"}{" "}
+                    {formatFactorShock(item.factor, item.conditional_expected, factorMeta, 1)}{" "}
                     <strong className="coherence-tension-z">
-                      {item.conditional_z > 0 ? "+" : ""}
-                      {item.conditional_z.toFixed(1)}σ
+                      ({item.conditional_z > 0 ? "+" : ""}
+                      {item.conditional_z.toFixed(1)}σ)
                     </strong>
-                    )
                   </span>
                 ))}
               </div>
@@ -215,11 +245,11 @@ export function CoherencePanel({
           <p className="hint coherence-note">
             {lang === "ja"
               ? Object.keys(data.implied_shocks).length === 0
-                ? `全 ${data.dof} ファクターに明示ショックが設定されているため未指定波及は 0% です。同時発生尤度と各ファクターの条件付き乖離（z値）を過去3年のLedoit–Wolf縮小共分散（${data.horizon_weeks}週換算）で評価しています。`
-                : `明示ショック（${data.dof} ファクター）の同時発生尤度を過去3年のLedoit–Wolf縮小共分散（${data.horizon_weeks}週換算）で評価し、未指定ファクターの条件付き期待変動を補完した参考指標です。`
+                ? `全 ${data.dof} ファクターに明示ショックが設定されています。同時発生尤度（Student-t₅）と各ファクターの条件付き乖離（z値）を過去3年のLedoit–Wolf縮小共分散（${horizonLabel}週換算・AR(1) VIXスケーリング）で参考監査しています。`
+                : `明示ショック（${data.dof} ファクター）の同時発生尤度（Student-t₅）を過去3年のLedoit–Wolf縮小共分散（${horizonLabel}週換算・AR(1) VIXスケーリング）で評価した参考値です。ヘッドラインP&LはLLMの直接ショックで計算され、3年共分散補完で上書きされません。`
               : Object.keys(data.implied_shocks).length === 0
-                ? `All ${data.dof} factors were explicitly shocked (zero unshocked spillover). Scores joint Mahalanobis plausibility and leave-one-out conditional tensions under the 3y Ledoit–Wolf shrunk covariance (${data.horizon_weeks}w horizon).`
-                : `Scores the joint Mahalanobis distance of the ${data.dof} explicit shocks under the 3y Ledoit–Wolf shrunk covariance (scaled to ${data.horizon_weeks}w) and projects conditional moves onto unshocked factors.`}
+                ? `All ${data.dof} factors were explicitly shocked. Scores joint Mahalanobis plausibility (Student-t₅) and leave-one-out conditional tensions under the 3y Ledoit–Wolf shrunk covariance (${horizonLabel}w horizon, AR(1) VIX scaling).`
+                : `Advisory 3y Ledoit–Wolf covariance audit (${horizonLabel}w horizon, AR(1) VIX scaling) scoring joint Student-t₅ plausibility and reference implied moves on unshocked factors. Headline P&L is priced directly from the LLM shock vector and is not overwritten by 3y covariance completion.`}
           </p>
         </div>
       ) : null}

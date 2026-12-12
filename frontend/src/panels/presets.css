@@ -1,0 +1,5 @@
+.preset-browser { grid-column: 1 / -1; padding-block: .6rem; }
+.preset-groups { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); margin-top: 1rem; }
+.preset-groups strong { font-size: .86rem; color: var(--muted); }
+.preset-groups button { display: block; width: 100%; text-align: start; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); min-height: 44px; }
+.preset-groups button:is(:hover, [aria-pressed=true]) { background: var(--accent-soft); color: var(--accent-ink); }

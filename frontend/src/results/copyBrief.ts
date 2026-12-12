@@ -5,6 +5,7 @@ import {
   formatSignedCurrency,
   selectMainAttribution
 } from "../charts";
+import { formatFactorShock } from "../factors";
 import type { JaBundle } from "../i18n";
 import type { FactorMetadataMap, ScenarioRunResponse, SupportedLanguage } from "../types";
 
@@ -98,7 +99,9 @@ export function buildExecutiveBrief({
       const fLabel = ja?.factors[row.factor]
         ? `${ja.factors[row.factor].full} (${row.factor})`
         : row.factorLabel;
-      lines.push(`| ${fLabel} | ${signedPct(row.shockApplied)} | ${signedPct(row.contribution)} |`);
+      lines.push(
+        `| ${fLabel} | ${formatFactorShock(row.factor, row.shockApplied, factorMeta, 2)} | ${signedPct(row.contribution)} |`
+      );
     }
     lines.push("");
     lines.push("## 影響の大きい保有銘柄（上位5銘柄）");
@@ -163,7 +166,9 @@ export function buildExecutiveBrief({
       const fLabel = ja?.factors[row.factor]
         ? `${ja.factors[row.factor].full} (${row.factor})`
         : row.factorLabel;
-      lines.push(`| ${fLabel} | ${signedPct(row.shockApplied)} | ${signedPct(row.contribution)} |`);
+      lines.push(
+        `| ${fLabel} | ${formatFactorShock(row.factor, row.shockApplied, factorMeta, 2)} | ${signedPct(row.contribution)} |`
+      );
     }
     lines.push("");
     lines.push("## Largest Holding Impacts");

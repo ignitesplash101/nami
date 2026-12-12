@@ -7,8 +7,8 @@ use crate::matrix::{CovarianceMatrix, EventReturnsMatrix, TimeSeriesMatrix};
 use crate::schemas::{CuratedFactorStatus, DisplayFxRatesResponse};
 use crate::universe::factor_universe_version;
 
-pub const CURATED_SCHEMA_VERSION: &str = "v2";
-pub const CURATED_PREFIX: &str = "curated_factors/v2";
+pub const CURATED_SCHEMA_VERSION: &str = "v3";
+pub const CURATED_PREFIX: &str = "curated_factors/v3";
 /// Maximum calendar-day lag before a curated snapshot falls back to live fetches.
 /// 5 calendar days cleanly covers 3-day holiday weekends plus Monday morning pre-close.
 pub const CURATED_MAX_STALE_CALENDAR_DAYS: i64 = 5;
@@ -68,6 +68,10 @@ pub struct CuratedManifest {
     pub fred_series_count: usize,
     #[serde(default)]
     pub fred_as_of_date: Option<String>,
+    #[serde(default)]
+    pub jgb_series_count: usize,
+    #[serde(default)]
+    pub jgb_as_of_date: Option<String>,
     pub factor_universe_version: String,
     pub events_version: String,
     pub market_cache_version: String,
@@ -142,6 +146,8 @@ impl CuratedManifest {
             cov_condition_number: self.cov_condition_number,
             storage_bytes: Some(self.storage_bytes_total),
             fred_as_of_date: self.fred_as_of_date.clone(),
+            jgb_series_count: self.jgb_series_count,
+            jgb_as_of_date: self.jgb_as_of_date.clone(),
         }
     }
 }
@@ -157,6 +163,7 @@ pub struct CuratedSnapshotBundle {
     pub event_returns_matrix: EventReturnsMatrix,
     pub regime_indicators: Option<TimeSeriesMatrix>,
     pub macro_curves_fred: Option<TimeSeriesMatrix>,
+    pub macro_curves_jgb: Option<TimeSeriesMatrix>,
     pub display_fx_rates: Option<DisplayFxRatesResponse>,
 }
 
@@ -173,10 +180,12 @@ mod tests {
             generated_at: "2026-12-10T21:15:29Z".to_string(),
             published: true,
             lookback_weeks: 156,
-            factor_count: 26,
+            factor_count: 28,
             event_count: 31,
             fred_series_count: 6,
             fred_as_of_date: Some("2026-12-09".to_string()),
+            jgb_series_count: 5,
+            jgb_as_of_date: Some("2026-12-10".to_string()),
             factor_universe_version: factor_universe_version().to_string(),
             events_version: events_version().unwrap_or("b5690fd2e9ab").to_string(),
             market_cache_version: MARKET_CACHE_VERSION.to_string(),
@@ -205,7 +214,7 @@ mod tests {
         assert!(fresh.is_fresh_for(today));
         let st = fresh.to_status(today);
         assert_eq!(st.status, "active");
-        assert_eq!(st.factor_count, 26);
+        assert_eq!(st.factor_count, 28);
         assert_eq!(st.fred_series_count, 6);
         assert_eq!(st.qa_passed, Some(true));
 

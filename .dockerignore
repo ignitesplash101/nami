@@ -8,7 +8,8 @@
 CLAUDE.md
 AGENTS.md
 
-# Docs — keep top-level markdown for runtime; drop screenshots
+# Docs — keep public methodology markdown for runtime; drop internal agent notes and screenshots
+docs/agents/
 docs/screenshots/
 
 # Rust build artefacts

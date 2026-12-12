@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::NaiveDate;
 use futures_util::{Stream, StreamExt};
+use indexmap::IndexMap;
 use rand::Rng;
 use serde_json::{json, Map, Value};
 
@@ -27,7 +28,7 @@ use nami_core::matrix::FactorEnvelope;
 use nami_core::portfolio::Portfolio;
 use nami_core::schemas::{
     AnalogEventReturns, AnalogSelectionOutput, Citation, DecompositionOutput, FactorShock,
-    ShockEditPatch, ShockProposalOutput,
+    HorizonMacroProposalOutput, RollingEnvelopeRow, ShockEditPatch, ShockProposalOutput,
 };
 use nami_core::traits::{
     AccessTokenProvider, GeminiTransport, GenerateContentRequest, GenerateContentResponse,
@@ -39,9 +40,11 @@ use crate::prompts::{
     analog_grounded_narrative_prompt, analog_selection_prompt_for_events, analog_selection_schema,
     decomposition_prompt, decomposition_schema, format_analog_grounded_narrative_user_message,
     format_analog_selection_user_message, format_decomposition_user_message,
-    format_grounded_narrative_user_message, format_shock_edit_user_message,
-    format_shock_extraction_user_message, grounded_narrative_prompt, shock_edit_prompt,
-    shock_edit_schema, shock_extraction_prompt, shock_proposal_schema,
+    format_grounded_narrative_user_message, format_horizon_grounded_narrative_user_message,
+    format_horizon_macro_user_message, format_shock_edit_user_message,
+    format_shock_extraction_user_message, grounded_narrative_prompt, horizon_macro_proposal_prompt,
+    horizon_macro_proposal_schema, shock_edit_prompt, shock_edit_schema, shock_extraction_prompt,
+    shock_proposal_schema,
 };
 
 /// Per-chunk / header liveness timeout on Vertex AI streaming calls (seconds).
@@ -183,9 +186,10 @@ impl AttemptError {
                 self.kind
             ))
         } else {
+            tracing::error!(kind = %self.kind, detail = %self.message, "Vertex AI non-retryable request failure");
             NamiError::Internal(format!(
-                "Vertex AI request failed ({}): {}",
-                self.kind, self.message
+                "Vertex AI request failed ({}); check server logs for details.",
+                self.kind
             ))
         }
     }
@@ -418,6 +422,9 @@ fn process_sse_line(
     Ok(())
 }
 
+const MAX_VERTEX_SSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_VERTEX_STREAM_WALL_SECS: u64 = 300;
+
 async fn parse_vertex_sse_stream_attempt<S, E, F>(
     stream: S,
     chunk_timeout: Duration,
@@ -429,12 +436,23 @@ where
 {
     tokio::pin!(stream);
     let timeout_secs = chunk_timeout.as_secs();
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(MAX_VERTEX_STREAM_WALL_SECS).max(chunk_timeout);
+    let mut total_bytes = 0usize;
     let mut raw_buf: Vec<u8> = Vec::new();
     let mut data_buf = String::new();
     let mut agg = StreamAggregator::default();
 
     loop {
-        let next_item = tokio::time::timeout(chunk_timeout, stream.next())
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AttemptError::timeout(
+                MAX_VERTEX_STREAM_WALL_SECS,
+                "overall stream wall-clock deadline exceeded",
+            ));
+        }
+        let step_timeout = chunk_timeout.min(remaining);
+        let next_item = tokio::time::timeout(step_timeout, stream.next())
             .await
             .map_err(|_| AttemptError::timeout(timeout_secs, "stream chunk liveness timeout"))?;
 
@@ -442,6 +460,16 @@ where
             None => break,
             Some(Err(err)) => return Err(map_stream_err(err)),
             Some(Ok(chunk)) => {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes > MAX_VERTEX_SSE_BYTES
+                    || raw_buf.len().saturating_add(chunk.len()) > MAX_VERTEX_SSE_BYTES
+                    || data_buf.len() > MAX_VERTEX_SSE_BYTES
+                {
+                    return Err(AttemptError::transport(
+                        "StreamOversized",
+                        format!("Vertex SSE stream exceeded {MAX_VERTEX_SSE_BYTES} byte limit"),
+                    ));
+                }
                 raw_buf.extend_from_slice(&chunk);
                 let mut start = 0usize;
                 while let Some(rel_nl) = raw_buf[start..].iter().position(|&b| b == b'\n') {
@@ -580,10 +608,19 @@ impl VertexGeminiTransport {
         let status = resp.status();
         if !status.is_success() {
             let code = status.as_u16();
-            let raw_body = tokio::time::timeout(self.chunk_timeout, resp.text())
+            let mut raw_bytes = Vec::new();
+            let mut resp = resp;
+            while let Ok(Some(chunk)) = tokio::time::timeout(self.chunk_timeout, resp.chunk())
                 .await
                 .map_err(|_| AttemptError::timeout(timeout_secs, "reading error body"))?
-                .unwrap_or_default();
+            {
+                let remaining = (64 * 1024usize).saturating_sub(raw_bytes.len());
+                if remaining == 0 {
+                    break;
+                }
+                raw_bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+            let raw_body = String::from_utf8_lossy(&raw_bytes).into_owned();
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw_body) {
                 if let Some((err_code, grpc_status, msg)) = extract_vertex_error_fields(&parsed) {
                     return Err(classify_vertex_error(
@@ -750,6 +787,19 @@ pub struct ProposeShocksRequest<'a> {
     pub as_of_date: Option<NaiveDate>,
     pub selected_analog_events: Option<&'a [EventSummary]>,
     pub per_event_returns: Option<&'a [AnalogEventReturns]>,
+    pub market_context: Option<&'a Value>,
+    pub language: &'a str,
+}
+
+/// Parameters for [`GeminiService::propose_horizon_shocks_with_retry`].
+pub struct ProposeHorizonShocksRequest<'a> {
+    pub scenario_text: &'a str,
+    pub portfolio: &'a Portfolio,
+    pub horizons: &'a [(String, f64)],
+    pub factor_universe_descriptions: &'a [FactorPromptDescription],
+    pub rolling_envelopes: &'a IndexMap<String, Vec<RollingEnvelopeRow>>,
+    pub is_backdated: bool,
+    pub as_of_date: NaiveDate,
     pub market_context: Option<&'a Value>,
     pub language: &'a str,
 }
@@ -1063,6 +1113,99 @@ Google Search, so current-market stress context cannot be returned."
             prior_errors
         )))
     }
+
+    /// Two-step Macro-First Multi-Horizon shock proposal (Call 1 grounded narrative +
+    /// Call 2 structured multi-horizon macro proposal with rolling-H validation retry).
+    pub async fn propose_horizon_shocks_with_retry<V>(
+        &self,
+        req: &ProposeHorizonShocksRequest<'_>,
+        validate_fn: V,
+        max_retries: usize,
+    ) -> Result<(HorizonMacroProposalOutput, Vec<Citation>)>
+    where
+        V: Fn(&HorizonMacroProposalOutput) -> Vec<String>,
+    {
+        let narrative_req = GenerateContentRequest {
+            system_instruction: if req.is_backdated {
+                crate::prompts::horizon_backdated_narrative_prompt()
+            } else {
+                grounded_narrative_prompt()
+            },
+            user_message: format_horizon_grounded_narrative_user_message(
+                req.scenario_text,
+                req.horizons,
+                req.factor_universe_descriptions,
+                &req.portfolio.holdings,
+                req.market_context,
+                req.is_backdated,
+                Some(req.as_of_date),
+                req.language,
+            ),
+            use_google_search: !req.is_backdated,
+            response_schema: None,
+            thinking_level: None,
+        };
+        let narr_resp = self.transport.generate_content(&narrative_req).await?;
+        let narrative = narr_resp.text.clone().unwrap_or_default();
+        let citations = if req.is_backdated {
+            Vec::new()
+        } else {
+            let c = extract_citations(&narr_resp);
+            if c.is_empty() {
+                return Err(NamiError::Unavailable(
+                    "Grounded multi-horizon narrative call returned no citations. Gemini did not invoke Google Search."
+                        .to_string(),
+                ));
+            }
+            c
+        };
+
+        let mut prior_errors: Vec<String> = Vec::new();
+        for attempt in 0..=max_retries {
+            let struct_req = GenerateContentRequest {
+                system_instruction: horizon_macro_proposal_prompt(),
+                user_message: format_horizon_macro_user_message(
+                    req.scenario_text,
+                    &narrative,
+                    req.horizons,
+                    req.rolling_envelopes,
+                    req.factor_universe_descriptions,
+                    &req.portfolio.holdings,
+                    if attempt > 0 {
+                        Some(prior_errors.as_slice())
+                    } else {
+                        None
+                    },
+                    req.market_context,
+                    req.language,
+                ),
+                use_google_search: false,
+                response_schema: Some(horizon_macro_proposal_schema()),
+                thinking_level: self.structured_thinking_level.clone(),
+            };
+            let resp = self.transport.generate_content(&struct_req).await?;
+            let text = require_json_text(&resp, "multi-horizon macro extraction")?;
+            let mut proposal: HorizonMacroProposalOutput =
+                serde_json::from_str(text).map_err(|e| {
+                    NamiError::Unavailable(format!(
+                        "Failed to parse Gemini JSON during multi-horizon macro extraction: {e}"
+                    ))
+                })?;
+            proposal.narrative = narrative.clone();
+
+            let errors = validate_fn(&proposal);
+            if errors.is_empty() {
+                return Ok((proposal, citations));
+            }
+            prior_errors = errors;
+        }
+
+        Err(NamiError::Unavailable(format!(
+            "Multi-horizon shock proposal failed validation after {} attempts: {:?}",
+            max_retries + 1,
+            prior_errors
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -1146,8 +1289,10 @@ mod tests {
             "SPY".to_string(),
             EnvelopeRow {
                 mean: Some(-0.1),
+                min: Some(-0.2),
                 p10: Some(-0.2),
                 p90: Some(0.0),
+                max: Some(0.0),
                 count: 3,
             },
         );

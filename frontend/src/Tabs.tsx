@@ -5,6 +5,7 @@ import { useScrollFade } from "./useScrollFade";
 export interface TabItem<K extends string> {
   key: K;
   label: ReactNode;
+  description?: string;
   content: ReactNode;
   /** Shows a small pulsing dot after the label (e.g. a run streaming while
    * the user is parked on another area). Purely decorative — the dot is
@@ -91,6 +92,8 @@ export function Tabs<K extends string>({
             }}
             type="button"
             role="tab"
+            title={item.description}
+            aria-description={item.description}
             id={`${idBase}-tab-${item.key}`}
             aria-selected={active === item.key}
             aria-controls={`${idBase}-panel-${item.key}`}

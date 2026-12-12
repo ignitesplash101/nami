@@ -10,18 +10,24 @@ use serde_json::{Map, Number, Value};
 
 use nami_core::errors::{NamiError, Result};
 use nami_core::schemas::{
-    AuditEntry, DailyUsageDoc, PortfolioSnapshotRecord, PurgeResponse, SavedPortfolioRecord,
-    SavedScenarioListItem, SavedScenarioRecord, SharedSnapshotRecord,
+    AuditEntry, DailyUsageDoc, OAuthAuthCodeRecord, OAuthClientRecord, PortfolioSnapshotRecord,
+    PurgeResponse, SavedPortfolioRecord, SavedScenarioListItem, SavedScenarioRecord,
+    SharedSnapshotRecord,
 };
 use nami_core::traits::{AccessTokenProvider, PersistenceStore};
 
-use crate::percent_encode_component;
+use crate::{
+    percent_encode_component, read_bytes_limited, read_text_limited, validate_document_id,
+    MAX_HTTP_BODY_BYTES,
+};
 
 pub const DEFAULT_FIRESTORE_API_BASE: &str = "https://firestore.googleapis.com";
 /// Safety margin under Firestore's 1 MB document limit.
 pub const MAX_FIRESTORE_DOC_BYTES: usize = 900_000;
 /// Under Firestore's 500-op commit batch ceiling.
 pub const BATCH_LIMIT: usize = 450;
+/// Defensive ceiling on paginated collection scans in `list_all_documents` (200 * 300 = 60k docs).
+const MAX_LIST_PAGES: usize = 200;
 
 const FIRESTORE_HTTP_TIMEOUT_SECS: u64 = 15;
 const TX_MAX_ATTEMPTS: usize = 3;
@@ -33,8 +39,16 @@ const COL_SHARES: &str = "shared_snapshots";
 const COL_USAGE: &str = "usage_daily";
 const COL_THROTTLE: &str = "auth_throttle";
 const COL_AUDIT: &str = "audit_log";
+const COL_OAUTH_CLIENTS: &str = "oauth_clients";
+const COL_OAUTH_CODES: &str = "oauth_codes";
 
-const TIMESTAMP_FIELD_NAMES: &[&str] = &["created_at", "expires_at", "at", "window_start"];
+const TIMESTAMP_FIELD_NAMES: &[&str] = &[
+    "created_at",
+    "updated_at",
+    "expires_at",
+    "at",
+    "window_start",
+];
 
 const MISSING_INDEX_MESSAGE: &str = "\
 Firestore composite index missing for saved_scenarios (tags array_contains + created_at DESC). Create via:\n\
@@ -212,11 +226,20 @@ fn payload_size_bytes(payload: &Value) -> Result<usize> {
 }
 
 fn check_doc_size(payload: &Value, label: &str) -> Result<()> {
-    let size = payload_size_bytes(payload)?;
-    if size > MAX_FIRESTORE_DOC_BYTES {
+    let raw_size = payload_size_bytes(payload)?;
+    if raw_size > MAX_FIRESTORE_DOC_BYTES {
         return Err(NamiError::TooLarge(format!(
-            "{label} payload is {size} bytes; exceeds Firestore document safety margin of {MAX_FIRESTORE_DOC_BYTES}."
+            "{label} payload is {raw_size} bytes; exceeds Firestore document safety margin of {MAX_FIRESTORE_DOC_BYTES}."
         )));
+    }
+    if let Some(obj) = payload.as_object() {
+        let encoded = serde_json::json!({ "fields": json_to_firestore_fields(obj) });
+        let encoded_size = payload_size_bytes(&encoded)?;
+        if encoded_size > MAX_FIRESTORE_DOC_BYTES {
+            return Err(NamiError::TooLarge(format!(
+                "{label} encoded payload is {encoded_size} bytes; exceeds Firestore document safety margin of {MAX_FIRESTORE_DOC_BYTES}."
+            )));
+        }
     }
     Ok(())
 }
@@ -385,20 +408,29 @@ impl FirestoreRestStore {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| NamiError::StoreUnavailable(format!("Firestore GET failed: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Firestore GET request failed");
+                NamiError::StoreUnavailable("Firestore GET request failed.".to_string())
+            })?;
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
+            tracing::warn!(status = %status, body = %body, "Firestore GET returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore GET returned HTTP {status}: {body}"
+                "Firestore GET returned HTTP {status}"
             )));
         }
 
-        let doc: FirestoreDocument = resp.json().await.map_err(|e| {
+        let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                NamiError::StoreUnavailable(format!("Firestore GET body read failed: {e}"))
+            })?;
+        let doc: FirestoreDocument = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::StoreUnavailable(format!("Firestore GET JSON decode failed: {e}"))
         })?;
         Ok(Some(doc))
@@ -420,17 +452,24 @@ impl FirestoreRestStore {
             .json(&body)
             .send()
             .await
-            .map_err(|e| NamiError::StoreUnavailable(format!("Firestore POST failed: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Firestore POST request failed");
+                NamiError::StoreUnavailable("Firestore POST request failed.".to_string())
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
+            tracing::warn!(status = %status, body = %text, "Firestore POST returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore POST returned HTTP {status}: {text}"
+                "Firestore POST returned HTTP {status}"
             )));
         }
 
-        let doc: FirestoreDocument = resp.json().await.map_err(|e| {
+        let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
+            .await
+            .map_err(|e| NamiError::StoreUnavailable(format!("Firestore POST read failed: {e}")))?;
+        let doc: FirestoreDocument = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::StoreUnavailable(format!("Firestore POST response decode failed: {e}"))
         })?;
         Ok(doc_id_from_name(&doc.name))
@@ -448,13 +487,58 @@ impl FirestoreRestStore {
             .json(&body)
             .send()
             .await
-            .map_err(|e| NamiError::StoreUnavailable(format!("Firestore PATCH failed: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Firestore PATCH request failed");
+                NamiError::StoreUnavailable("Firestore PATCH request failed.".to_string())
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
+            tracing::warn!(status = %status, body = %text, "Firestore PATCH returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore PATCH returned HTTP {status}: {text}"
+                "Firestore PATCH returned HTTP {status}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn update_existing_document(
+        &self,
+        rel_path: &str,
+        obj: &Map<String, Value>,
+        not_found_label: &str,
+    ) -> Result<()> {
+        let token = self.bearer().await?;
+        let url = format!("{}?currentDocument.exists=true", self.doc_url(rel_path));
+        let body = serde_json::json!({ "fields": json_to_firestore_fields(obj) });
+
+        let resp = self
+            .client
+            .patch(&url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Firestore PATCH (exists) failed");
+                NamiError::StoreUnavailable("Firestore PATCH request failed.".to_string())
+            })?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(NamiError::NotFound(not_found_label.to_string()));
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && text.to_ascii_uppercase().contains("NOT_FOUND")
+            {
+                return Err(NamiError::NotFound(not_found_label.to_string()));
+            }
+            tracing::warn!(status = %status, body = %text, "Firestore PATCH (exists) returned error status");
+            return Err(NamiError::StoreUnavailable(format!(
+                "Firestore PATCH returned HTTP {status}"
             )));
         }
         Ok(())
@@ -469,15 +553,19 @@ impl FirestoreRestStore {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| NamiError::StoreUnavailable(format!("Firestore DELETE failed: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Firestore DELETE request failed");
+                NamiError::StoreUnavailable("Firestore DELETE request failed.".to_string())
+            })?;
 
         if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
             Ok(())
         } else {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
+            tracing::warn!(status = %status, body = %text, "Firestore DELETE returned error status");
             Err(NamiError::StoreUnavailable(format!(
-                "Firestore DELETE returned HTTP {status}: {text}"
+                "Firestore DELETE returned HTTP {status}"
             )))
         }
     }
@@ -502,11 +590,14 @@ impl FirestoreRestStore {
             .json(&body)
             .send()
             .await
-            .map_err(|e| NamiError::StoreUnavailable(format!("Firestore runQuery failed: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Firestore runQuery request failed");
+                NamiError::StoreUnavailable("Firestore runQuery request failed.".to_string())
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
             if check_missing_index {
                 let lower = text.to_ascii_lowercase();
                 if status == reqwest::StatusCode::BAD_REQUEST
@@ -514,28 +605,35 @@ impl FirestoreRestStore {
                     || lower.contains("requires an index")
                     || lower.contains("no matching index")
                 {
+                    tracing::error!("{MISSING_INDEX_MESSAGE}");
                     return Err(NamiError::StoreUnavailable(
                         MISSING_INDEX_MESSAGE.to_string(),
                     ));
                 }
             }
+            tracing::warn!(status = %status, body = %text, "Firestore runQuery returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore runQuery returned HTTP {status}: {text}"
+                "Firestore runQuery returned HTTP {status}"
             )));
         }
 
-        let rows: Vec<RunQueryRow> = resp.json().await.map_err(|e| {
+        let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                NamiError::StoreUnavailable(format!("Firestore runQuery read failed: {e}"))
+            })?;
+        let rows: Vec<RunQueryRow> = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::StoreUnavailable(format!("Firestore runQuery JSON decode failed: {e}"))
         })?;
         Ok(rows.into_iter().filter_map(|r| r.document).collect())
     }
 
     async fn list_all_documents(&self, collection_path: &str) -> Result<Vec<FirestoreDocument>> {
-        let token = self.bearer().await?;
         let mut all = Vec::new();
         let mut page_token: Option<String> = None;
 
-        loop {
+        for _page in 0..MAX_LIST_PAGES {
+            let token = self.bearer().await?;
             let mut url = format!("{}?pageSize=300", self.doc_url(collection_path));
             if let Some(ref pt) = page_token {
                 url.push_str("&pageToken=");
@@ -547,20 +645,29 @@ impl FirestoreRestStore {
                 .bearer_auth(&token)
                 .send()
                 .await
-                .map_err(|e| NamiError::StoreUnavailable(format!("Firestore list failed: {e}")))?;
+                .map_err(|e| {
+                    tracing::warn!(error = %e.without_url(), "Firestore list request failed");
+                    NamiError::StoreUnavailable("Firestore list request failed.".to_string())
+                })?;
 
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 break;
             }
             if !resp.status().is_success() {
                 let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
+                let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
+                tracing::warn!(status = %status, body = %text, "Firestore list returned error status");
                 return Err(NamiError::StoreUnavailable(format!(
-                    "Firestore list returned HTTP {status}: {text}"
+                    "Firestore list returned HTTP {status}"
                 )));
             }
 
-            let page: ListDocumentsResponse = resp.json().await.map_err(|e| {
+            let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
+                .await
+                .map_err(|e| {
+                    NamiError::StoreUnavailable(format!("Firestore list read failed: {e}"))
+                })?;
+            let page: ListDocumentsResponse = serde_json::from_slice(&bytes).map_err(|e| {
                 NamiError::StoreUnavailable(format!("Firestore list decode failed: {e}"))
             })?;
             all.extend(page.documents);
@@ -584,17 +691,22 @@ impl FirestoreRestStore {
             .send()
             .await
             .map_err(|e| {
-                NamiError::StoreUnavailable(format!("Firestore beginTransaction failed: {e}"))
+                tracing::warn!(error = %e.without_url(), "Firestore beginTransaction failed");
+                NamiError::StoreUnavailable("Firestore beginTransaction failed.".to_string())
             })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
+            tracing::warn!(status = %status, body = %text, "Firestore beginTransaction returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore beginTransaction returned HTTP {status}: {text}"
+                "Firestore beginTransaction returned HTTP {status}"
             )));
         }
-        let parsed: BeginTransactionResponse = resp.json().await.map_err(|e| {
+        let bytes = read_bytes_limited(resp, 1024 * 1024).await.map_err(|e| {
+            NamiError::StoreUnavailable(format!("Firestore beginTransaction read failed: {e}"))
+        })?;
+        let parsed: BeginTransactionResponse = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::StoreUnavailable(format!("Firestore beginTransaction decode failed: {e}"))
         })?;
         Ok(parsed.transaction)
@@ -631,19 +743,23 @@ impl FirestoreRestStore {
             .json(&Value::Object(body))
             .send()
             .await
-            .map_err(|e| NamiError::StoreUnavailable(format!("Firestore commit failed: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Firestore commit request failed");
+                NamiError::StoreUnavailable("Firestore commit request failed.".to_string())
+            })?;
 
         let status = resp.status();
         if status.is_success() {
             return Ok(true);
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
         if status == reqwest::StatusCode::CONFLICT || text.to_ascii_uppercase().contains("ABORTED")
         {
             return Ok(false);
         }
+        tracing::warn!(status = %status, body = %text, "Firestore commit returned error status");
         Err(NamiError::StoreUnavailable(format!(
-            "Firestore commit returned HTTP {status}: {text}"
+            "Firestore commit returned HTTP {status}"
         )))
     }
 
@@ -692,6 +808,9 @@ impl PersistenceStore for FirestoreRestStore {
     }
 
     async fn get_scenario(&self, id: &str) -> Result<Option<SavedScenarioRecord>> {
+        if validate_document_id(id).is_err() {
+            return Ok(None);
+        }
         let rel = format!("{COL_SCENARIOS}/{}", percent_encode_component(id));
         let Some(doc) = self.get_document_raw(&rel, None).await? else {
             return Ok(None);
@@ -736,11 +855,13 @@ impl PersistenceStore for FirestoreRestStore {
     }
 
     async fn delete_scenario(&self, id: &str) -> Result<()> {
+        validate_document_id(id)?;
         let rel = format!("{COL_SCENARIOS}/{}", percent_encode_component(id));
         self.delete_document(&rel).await
     }
 
     async fn save_shared_snapshot(&self, record: &SharedSnapshotRecord) -> Result<String> {
+        validate_document_id(&record.share_id)?;
         let val = serde_json::to_value(record).map_err(|e| {
             NamiError::Internal(format!("Failed to serialize shared snapshot: {e}"))
         })?;
@@ -757,6 +878,9 @@ impl PersistenceStore for FirestoreRestStore {
     }
 
     async fn get_shared_snapshot(&self, share_id: &str) -> Result<Option<SharedSnapshotRecord>> {
+        if validate_document_id(share_id).is_err() {
+            return Ok(None);
+        }
         let rel = format!("{COL_SHARES}/{}", percent_encode_component(share_id));
         let Some(doc) = self.get_document_raw(&rel, None).await? else {
             return Ok(None);
@@ -781,10 +905,14 @@ impl PersistenceStore for FirestoreRestStore {
             .as_object_mut()
             .ok_or_else(|| NamiError::Internal("Expected portfolio JSON object".to_string()))?;
         obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Saved portfolio")?;
         self.create_document(COL_PORTFOLIOS, obj).await
     }
 
     async fn get_portfolio(&self, id: &str) -> Result<Option<SavedPortfolioRecord>> {
+        if validate_document_id(id).is_err() {
+            return Ok(None);
+        }
         let rel = format!("{COL_PORTFOLIOS}/{}", percent_encode_component(id));
         let Some(doc) = self.get_document_raw(&rel, None).await? else {
             return Ok(None);
@@ -818,17 +946,66 @@ impl PersistenceStore for FirestoreRestStore {
         Ok(out)
     }
 
+    async fn update_portfolio(&self, id: &str, record: &SavedPortfolioRecord) -> Result<()> {
+        validate_document_id(id)?;
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize portfolio: {e}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected portfolio JSON object".to_string()))?;
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Saved portfolio")?;
+        let rel = format!("{COL_PORTFOLIOS}/{}", percent_encode_component(id));
+        self.update_existing_document(&rel, obj, &format!("Unknown portfolio '{id}'"))
+            .await
+    }
+
+    async fn delete_portfolio(&self, id: &str) -> Result<usize> {
+        validate_document_id(id)?;
+        let snap_col = format!(
+            "{COL_PORTFOLIOS}/{}/{COL_SNAPSHOTS}",
+            percent_encode_component(id)
+        );
+        let snap_docs = self.list_all_documents(&snap_col).await?;
+        let mut deleted_snaps = 0_usize;
+        let mut batch: Vec<Value> = Vec::new();
+        for sdoc in snap_docs {
+            batch.push(serde_json::json!({ "delete": sdoc.name }));
+            deleted_snaps += 1;
+            if batch.len() >= BATCH_LIMIT {
+                let ops = std::mem::take(&mut batch);
+                let ok = self.commit_writes(None, ops).await?;
+                if !ok {
+                    return Err(NamiError::StoreUnavailable(
+                        "Firestore delete_portfolio batch commit conflicted".to_string(),
+                    ));
+                }
+            }
+        }
+        let rel_raw = format!("{COL_PORTFOLIOS}/{id}");
+        batch.push(serde_json::json!({ "delete": self.doc_resource_name(&rel_raw) }));
+        let ok = self.commit_writes(None, batch).await?;
+        if !ok {
+            return Err(NamiError::StoreUnavailable(
+                "Firestore delete_portfolio commit conflicted".to_string(),
+            ));
+        }
+        Ok(deleted_snaps)
+    }
+
     async fn save_snapshot(
         &self,
         portfolio_id: &str,
         record: &PortfolioSnapshotRecord,
     ) -> Result<String> {
+        validate_document_id(portfolio_id)?;
         let mut val = serde_json::to_value(record)
             .map_err(|e| NamiError::Internal(format!("Failed to serialize snapshot: {e}")))?;
         let obj = val
             .as_object_mut()
             .ok_or_else(|| NamiError::Internal("Expected snapshot JSON object".to_string()))?;
         obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Portfolio snapshot")?;
         let col = format!(
             "{COL_PORTFOLIOS}/{}/{COL_SNAPSHOTS}",
             percent_encode_component(portfolio_id)
@@ -841,6 +1018,10 @@ impl PersistenceStore for FirestoreRestStore {
         portfolio_id: &str,
         snapshot_id: &str,
     ) -> Result<Option<PortfolioSnapshotRecord>> {
+        if validate_document_id(portfolio_id).is_err() || validate_document_id(snapshot_id).is_err()
+        {
+            return Ok(None);
+        }
         let rel = format!(
             "{COL_PORTFOLIOS}/{}/{COL_SNAPSHOTS}/{}",
             percent_encode_component(portfolio_id),
@@ -865,6 +1046,9 @@ impl PersistenceStore for FirestoreRestStore {
     }
 
     async fn list_snapshots(&self, portfolio_id: &str) -> Result<Vec<PortfolioSnapshotRecord>> {
+        if validate_document_id(portfolio_id).is_err() {
+            return Ok(Vec::new());
+        }
         let parent = format!(
             "{COL_PORTFOLIOS}/{}",
             percent_encode_component(portfolio_id)
@@ -892,6 +1076,130 @@ impl PersistenceStore for FirestoreRestStore {
         Ok(out)
     }
 
+    async fn delete_snapshot(&self, portfolio_id: &str, snapshot_id: &str) -> Result<()> {
+        validate_document_id(portfolio_id)?;
+        validate_document_id(snapshot_id)?;
+        let rel = format!(
+            "{COL_PORTFOLIOS}/{}/{COL_SNAPSHOTS}/{}",
+            percent_encode_component(portfolio_id),
+            percent_encode_component(snapshot_id)
+        );
+        self.delete_document(&rel).await
+    }
+
+    async fn save_oauth_client(&self, record: &OAuthClientRecord) -> Result<()> {
+        validate_document_id(&record.client_id)?;
+        let val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize OAuth client: {e}")))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| NamiError::Internal("Expected OAuth client JSON object".to_string()))?;
+        let rel = format!(
+            "{COL_OAUTH_CLIENTS}/{}",
+            percent_encode_component(&record.client_id)
+        );
+        self.upsert_document(&rel, obj).await
+    }
+
+    async fn get_oauth_client(&self, client_id: &str) -> Result<Option<OAuthClientRecord>> {
+        if validate_document_id(client_id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!(
+            "{COL_OAUTH_CLIENTS}/{}",
+            percent_encode_component(client_id)
+        );
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let map = firestore_fields_to_json(&doc.fields);
+        let rec: OAuthClientRecord = serde_json::from_value(Value::Object(map)).map_err(|e| {
+            NamiError::StoreUnavailable(format!("Failed to decode OAuth client '{client_id}': {e}"))
+        })?;
+        Ok(Some(rec))
+    }
+
+    async fn delete_oauth_client(&self, client_id: &str) -> Result<bool> {
+        if validate_document_id(client_id).is_err() {
+            return Ok(false);
+        }
+        let rel = format!(
+            "{COL_OAUTH_CLIENTS}/{}",
+            percent_encode_component(client_id)
+        );
+        let existed = self.get_document_raw(&rel, None).await?.is_some();
+        if existed {
+            self.delete_document(&rel).await?;
+        }
+        Ok(existed)
+    }
+
+    async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()> {
+        validate_document_id(&record.code_hash)?;
+        let val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize OAuth code: {e}")))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| NamiError::Internal("Expected OAuth code JSON object".to_string()))?;
+        let rel = format!(
+            "{COL_OAUTH_CODES}/{}",
+            percent_encode_component(&record.code_hash)
+        );
+        self.upsert_document(&rel, obj).await
+    }
+
+    async fn consume_oauth_code(&self, code_hash: &str) -> Result<Option<OAuthAuthCodeRecord>> {
+        if validate_document_id(code_hash).is_err() {
+            return Ok(None);
+        }
+        let rel_url = format!("{COL_OAUTH_CODES}/{}", percent_encode_component(code_hash));
+        let rel_raw = format!("{COL_OAUTH_CODES}/{code_hash}");
+        for attempt in 0..TX_MAX_ATTEMPTS {
+            let tx = self.begin_transaction().await?;
+            let doc = match self.get_document_raw(&rel_url, Some(&tx)).await {
+                Ok(Some(doc)) => doc,
+                Ok(None) => {
+                    self.rollback_transaction(&tx).await;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
+            };
+            let map = firestore_fields_to_json(&doc.fields);
+            let rec: OAuthAuthCodeRecord = match serde_json::from_value(Value::Object(map)) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(NamiError::StoreUnavailable(format!(
+                        "Failed to decode OAuth code: {e}"
+                    )));
+                }
+            };
+            let delete_write = serde_json::json!({ "delete": self.doc_resource_name(&rel_raw) });
+            match self.commit_writes(Some(&tx), vec![delete_write]).await {
+                Ok(true) => {
+                    if Utc::now() > rec.expires_at {
+                        return Ok(None);
+                    }
+                    return Ok(Some(rec));
+                }
+                Ok(false) => {
+                    self.rollback_transaction(&tx).await;
+                    self.tx_backoff(attempt).await;
+                }
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
+            }
+        }
+        Err(NamiError::StoreUnavailable(
+            "Firestore consume_oauth_code transaction aborted after retries".to_string(),
+        ))
+    }
+
     async fn reserve_budget(
         &self,
         day: &str,
@@ -899,10 +1207,18 @@ impl PersistenceStore for FirestoreRestStore {
         cap: f64,
         count_run: bool,
     ) -> Result<bool> {
-        let rel = format!("{COL_USAGE}/{}", percent_encode_component(day));
+        validate_document_id(day)?;
+        let rel_url = format!("{COL_USAGE}/{}", percent_encode_component(day));
+        let rel_raw = format!("{COL_USAGE}/{day}");
         for attempt in 0..TX_MAX_ATTEMPTS {
             let tx = self.begin_transaction().await?;
-            let existing = self.get_document_raw(&rel, Some(&tx)).await?;
+            let existing = match self.get_document_raw(&rel_url, Some(&tx)).await {
+                Ok(v) => v,
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
+            };
             let usage = existing
                 .map(|d| parse_usage_doc(&firestore_fields_to_json(&d.fields)))
                 .unwrap_or_default();
@@ -924,11 +1240,18 @@ impl PersistenceStore for FirestoreRestStore {
                 vec!["reserved"]
             };
 
-            let write = self.build_merge_write(&rel, &update, Some(&mask));
-            if self.commit_writes(Some(&tx), vec![write]).await? {
-                return Ok(true);
+            let write = self.build_merge_write(&rel_raw, &update, Some(&mask));
+            match self.commit_writes(Some(&tx), vec![write]).await {
+                Ok(true) => return Ok(true),
+                Ok(false) => {
+                    self.rollback_transaction(&tx).await;
+                    self.tx_backoff(attempt).await;
+                }
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
             }
-            self.tx_backoff(attempt).await;
         }
         Err(NamiError::StoreUnavailable(
             "Firestore reserve_budget transaction aborted after retries".to_string(),
@@ -943,10 +1266,18 @@ impl PersistenceStore for FirestoreRestStore {
         tokens_in: u64,
         tokens_out: u64,
     ) -> Result<()> {
-        let rel = format!("{COL_USAGE}/{}", percent_encode_component(day));
+        validate_document_id(day)?;
+        let rel_url = format!("{COL_USAGE}/{}", percent_encode_component(day));
+        let rel_raw = format!("{COL_USAGE}/{day}");
         for attempt in 0..TX_MAX_ATTEMPTS {
             let tx = self.begin_transaction().await?;
-            let existing = self.get_document_raw(&rel, Some(&tx)).await?;
+            let existing = match self.get_document_raw(&rel_url, Some(&tx)).await {
+                Ok(v) => v,
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
+            };
             let usage = existing
                 .map(|d| parse_usage_doc(&firestore_fields_to_json(&d.fields)))
                 .unwrap_or_default();
@@ -968,14 +1299,21 @@ impl PersistenceStore for FirestoreRestStore {
             update.insert("calls".to_string(), serde_json::json!(usage.calls + 1));
 
             let write = self.build_merge_write(
-                &rel,
+                &rel_raw,
                 &update,
                 Some(&["reserved", "spent", "tokens_in", "tokens_out", "calls"]),
             );
-            if self.commit_writes(Some(&tx), vec![write]).await? {
-                return Ok(());
+            match self.commit_writes(Some(&tx), vec![write]).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    self.rollback_transaction(&tx).await;
+                    self.tx_backoff(attempt).await;
+                }
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
             }
-            self.tx_backoff(attempt).await;
         }
         Err(NamiError::StoreUnavailable(
             "Firestore settle_budget transaction aborted after retries".to_string(),
@@ -983,10 +1321,18 @@ impl PersistenceStore for FirestoreRestStore {
     }
 
     async fn increment_daily_run(&self, day: &str) -> Result<u64> {
-        let rel = format!("{COL_USAGE}/{}", percent_encode_component(day));
+        validate_document_id(day)?;
+        let rel_url = format!("{COL_USAGE}/{}", percent_encode_component(day));
+        let rel_raw = format!("{COL_USAGE}/{day}");
         for attempt in 0..TX_MAX_ATTEMPTS {
             let tx = self.begin_transaction().await?;
-            let existing = self.get_document_raw(&rel, Some(&tx)).await?;
+            let existing = match self.get_document_raw(&rel_url, Some(&tx)).await {
+                Ok(v) => v,
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
+            };
             let usage = existing
                 .map(|d| parse_usage_doc(&firestore_fields_to_json(&d.fields)))
                 .unwrap_or_default();
@@ -994,11 +1340,18 @@ impl PersistenceStore for FirestoreRestStore {
 
             let mut update = Map::new();
             update.insert("runs".to_string(), serde_json::json!(next_runs));
-            let write = self.build_merge_write(&rel, &update, Some(&["runs"]));
-            if self.commit_writes(Some(&tx), vec![write]).await? {
-                return Ok(next_runs);
+            let write = self.build_merge_write(&rel_raw, &update, Some(&["runs"]));
+            match self.commit_writes(Some(&tx), vec![write]).await {
+                Ok(true) => return Ok(next_runs),
+                Ok(false) => {
+                    self.rollback_transaction(&tx).await;
+                    self.tx_backoff(attempt).await;
+                }
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
             }
-            self.tx_backoff(attempt).await;
         }
         Err(NamiError::StoreUnavailable(
             "Firestore increment_daily_run transaction aborted after retries".to_string(),
@@ -1006,6 +1359,7 @@ impl PersistenceStore for FirestoreRestStore {
     }
 
     async fn usage_daily(&self, day: &str) -> Result<DailyUsageDoc> {
+        validate_document_id(day)?;
         let rel = format!("{COL_USAGE}/{}", percent_encode_component(day));
         let Some(doc) = self.get_document_raw(&rel, None).await? else {
             return Ok(DailyUsageDoc::default());
@@ -1016,6 +1370,9 @@ impl PersistenceStore for FirestoreRestStore {
     async fn usage_daily_batch(&self, days: &[String]) -> Result<HashMap<String, DailyUsageDoc>> {
         if days.is_empty() {
             return Ok(HashMap::new());
+        }
+        for d in days {
+            validate_document_id(d)?;
         }
         let token = self.bearer().await?;
         let url = format!("{}:batchGet", self.docs_base_url());
@@ -1030,17 +1387,26 @@ impl PersistenceStore for FirestoreRestStore {
             .json(&serde_json::json!({ "documents": doc_names }))
             .send()
             .await
-            .map_err(|e| NamiError::StoreUnavailable(format!("Firestore batchGet failed: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Firestore batchGet request failed");
+                NamiError::StoreUnavailable("Firestore batchGet request failed.".to_string())
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
+            tracing::warn!(status = %status, body = %text, "Firestore batchGet returned error status");
             return Err(NamiError::StoreUnavailable(format!(
-                "Firestore batchGet returned HTTP {status}: {text}"
+                "Firestore batchGet returned HTTP {status}"
             )));
         }
 
-        let rows: Vec<BatchGetRow> = resp.json().await.map_err(|e| {
+        let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                NamiError::StoreUnavailable(format!("Firestore batchGet read failed: {e}"))
+            })?;
+        let rows: Vec<BatchGetRow> = serde_json::from_slice(&bytes).map_err(|e| {
             NamiError::StoreUnavailable(format!("Firestore batchGet decode failed: {e}"))
         })?;
         let mut out = HashMap::with_capacity(days.len());
@@ -1057,6 +1423,7 @@ impl PersistenceStore for FirestoreRestStore {
     }
 
     async fn unlock_failure_count(&self, key: &str, window_seconds: u64) -> Result<u32> {
+        validate_document_id(key)?;
         let rel = format!("{COL_THROTTLE}/{}", percent_encode_component(key));
         let Some(doc) = self.get_document_raw(&rel, None).await? else {
             return Ok(0);
@@ -1069,10 +1436,18 @@ impl PersistenceStore for FirestoreRestStore {
     }
 
     async fn record_failed_unlock(&self, key: &str, window_seconds: u64) -> Result<u32> {
-        let rel = format!("{COL_THROTTLE}/{}", percent_encode_component(key));
+        validate_document_id(key)?;
+        let rel_url = format!("{COL_THROTTLE}/{}", percent_encode_component(key));
+        let rel_raw = format!("{COL_THROTTLE}/{key}");
         for attempt in 0..TX_MAX_ATTEMPTS {
             let tx = self.begin_transaction().await?;
-            let existing = self.get_document_raw(&rel, Some(&tx)).await?;
+            let existing = match self.get_document_raw(&rel_url, Some(&tx)).await {
+                Ok(v) => v,
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
+            };
             let (cur_count, window_start) = existing
                 .map(|d| parse_throttle_doc(&firestore_fields_to_json(&d.fields)))
                 .unwrap_or((0, None));
@@ -1085,21 +1460,28 @@ impl PersistenceStore for FirestoreRestStore {
                         "window_start".to_string(),
                         Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)),
                     );
-                    (1_u32, self.build_merge_write(&rel, &fields, None))
+                    (1_u32, self.build_merge_write(&rel_raw, &fields, None))
                 } else {
                     let next = cur_count + 1;
                     let mut fields = Map::new();
                     fields.insert("count".to_string(), serde_json::json!(next));
                     (
                         next,
-                        self.build_merge_write(&rel, &fields, Some(&["count"])),
+                        self.build_merge_write(&rel_raw, &fields, Some(&["count"])),
                     )
                 };
 
-            if self.commit_writes(Some(&tx), vec![write]).await? {
-                return Ok(new_count);
+            match self.commit_writes(Some(&tx), vec![write]).await {
+                Ok(true) => return Ok(new_count),
+                Ok(false) => {
+                    self.rollback_transaction(&tx).await;
+                    self.tx_backoff(attempt).await;
+                }
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
             }
-            self.tx_backoff(attempt).await;
         }
         Err(NamiError::StoreUnavailable(
             "Firestore record_failed_unlock transaction aborted after retries".to_string(),
@@ -1107,6 +1489,7 @@ impl PersistenceStore for FirestoreRestStore {
     }
 
     async fn clear_unlock_failures(&self, key: &str) -> Result<()> {
+        validate_document_id(key)?;
         let rel = format!("{COL_THROTTLE}/{}", percent_encode_component(key));
         self.delete_document(&rel).await
     }
@@ -1232,6 +1615,20 @@ impl PersistenceStore for FirestoreRestStore {
             }
         }
 
+        for odoc in self.list_all_documents(COL_OAUTH_CLIENTS).await? {
+            batch.push(serde_json::json!({ "delete": odoc.name }));
+            if batch.len() >= BATCH_LIMIT {
+                flush(self, &mut batch).await?;
+            }
+        }
+
+        for cdoc in self.list_all_documents(COL_OAUTH_CODES).await? {
+            batch.push(serde_json::json!({ "delete": cdoc.name }));
+            if batch.len() >= BATCH_LIMIT {
+                flush(self, &mut batch).await?;
+            }
+        }
+
         flush(self, &mut batch).await?;
 
         Ok(PurgeResponse {
@@ -1250,15 +1647,19 @@ impl PersistenceStore for FirestoreRestStore {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| NamiError::StoreUnavailable(format!("Firestore ping failed: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Firestore ping failed");
+                NamiError::StoreUnavailable("Firestore ping failed.".to_string())
+            })?;
 
         if resp.status().is_success() {
             Ok(())
         } else {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
+            tracing::warn!(status = %status, body = %text, "Firestore ping returned error status");
             Err(NamiError::StoreUnavailable(format!(
-                "Firestore ping returned HTTP {status}: {text}"
+                "Firestore ping returned HTTP {status}"
             )))
         }
     }
@@ -1281,6 +1682,8 @@ struct InMemoryState {
     portfolios: IndexMap<String, SavedPortfolioRecord>,
     snapshots: HashMap<String, IndexMap<String, PortfolioSnapshotRecord>>,
     shared_snapshots: HashMap<String, SharedSnapshotRecord>,
+    oauth_clients: HashMap<String, OAuthClientRecord>,
+    oauth_codes: HashMap<String, OAuthAuthCodeRecord>,
     usage: HashMap<String, DailyUsageDoc>,
     throttle: HashMap<String, ThrottleEntry>,
     audit: Vec<AuditEntry>,
@@ -1375,7 +1778,13 @@ impl PersistenceStore for InMemoryFirestoreStore {
     }
 
     async fn create_portfolio(&self, record: &SavedPortfolioRecord) -> Result<String> {
-        let mut st = self.state.lock().expect("in-memory store lock");
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize portfolio: {e}")))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("id");
+        }
+        check_doc_size(&val, "Saved portfolio")?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let pid = st.new_id("pf");
         let mut copy = record.clone();
         copy.id = pid.clone();
@@ -1396,12 +1805,43 @@ impl PersistenceStore for InMemoryFirestoreStore {
         Ok(items)
     }
 
+    async fn update_portfolio(&self, id: &str, record: &SavedPortfolioRecord) -> Result<()> {
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize portfolio: {e}")))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("id");
+        }
+        check_doc_size(&val, "Saved portfolio")?;
+        let mut st = self.state.lock().expect("in-memory store lock");
+        if !st.portfolios.contains_key(id) {
+            return Err(NamiError::NotFound(format!("Unknown portfolio '{id}'")));
+        }
+        let mut copy = record.clone();
+        copy.id = id.to_string();
+        st.portfolios.insert(id.to_string(), copy);
+        Ok(())
+    }
+
+    async fn delete_portfolio(&self, id: &str) -> Result<usize> {
+        let mut st = self.state.lock().expect("in-memory store lock");
+        st.portfolios.shift_remove(id);
+        let removed_snaps = st.snapshots.remove(id).map(|m| m.len()).unwrap_or(0);
+        Ok(removed_snaps)
+    }
+
     async fn save_snapshot(
         &self,
         portfolio_id: &str,
         record: &PortfolioSnapshotRecord,
     ) -> Result<String> {
-        let mut st = self.state.lock().expect("in-memory store lock");
+        validate_document_id(portfolio_id)?;
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize snapshot: {e}")))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("id");
+        }
+        check_doc_size(&val, "Portfolio snapshot")?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.portfolios.contains_key(portfolio_id) {
             return Err(NamiError::NotFound(format!(
                 "Unknown portfolio '{portfolio_id}'"
@@ -1440,6 +1880,56 @@ impl PersistenceStore for InMemoryFirestoreStore {
             .unwrap_or_default();
         items.sort_by_key(|a| std::cmp::Reverse(a.as_of_date));
         Ok(items)
+    }
+
+    async fn delete_snapshot(&self, portfolio_id: &str, snapshot_id: &str) -> Result<()> {
+        let mut st = self.state.lock().expect("in-memory store lock");
+        if let Some(snaps) = st.snapshots.get_mut(portfolio_id) {
+            snaps.shift_remove(snapshot_id);
+        }
+        Ok(())
+    }
+
+    async fn save_oauth_client(&self, record: &OAuthClientRecord) -> Result<()> {
+        validate_document_id(&record.client_id)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.oauth_clients
+            .insert(record.client_id.clone(), record.clone());
+        Ok(())
+    }
+
+    async fn get_oauth_client(&self, client_id: &str) -> Result<Option<OAuthClientRecord>> {
+        if validate_document_id(client_id).is_err() {
+            return Ok(None);
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st.oauth_clients.get(client_id).cloned())
+    }
+
+    async fn delete_oauth_client(&self, client_id: &str) -> Result<bool> {
+        if validate_document_id(client_id).is_err() {
+            return Ok(false);
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st.oauth_clients.remove(client_id).is_some())
+    }
+
+    async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()> {
+        let mut st = self.state.lock().expect("in-memory store lock");
+        st.oauth_codes
+            .insert(record.code_hash.clone(), record.clone());
+        Ok(())
+    }
+
+    async fn consume_oauth_code(&self, code_hash: &str) -> Result<Option<OAuthAuthCodeRecord>> {
+        let mut st = self.state.lock().expect("in-memory store lock");
+        let Some(rec) = st.oauth_codes.remove(code_hash) else {
+            return Ok(None);
+        };
+        if Utc::now() > rec.expires_at {
+            return Ok(None);
+        }
+        Ok(Some(rec))
     }
 
     async fn reserve_budget(
@@ -1590,6 +2080,8 @@ impl PersistenceStore for InMemoryFirestoreStore {
         st.portfolios.clear();
         st.snapshots.clear();
         st.shared_snapshots.clear();
+        st.oauth_clients.clear();
+        st.oauth_codes.clear();
         // Deliberately preserve `audit` log across purges!
         Ok(resp)
     }
@@ -1688,6 +2180,7 @@ mod tests {
             analog_replay: None,
             pnl_uncertainty: None,
             severity_ladder: None,
+            shock_completion: None,
             requested_as_of_date: Some(d(2026, 5, 29)),
             narrative_mode: NarrativeMode::AnalogOnly,
             selected_event_ids: vec!["evt".to_string()],
@@ -1831,8 +2324,17 @@ mod tests {
                 name: "Book".to_string(),
                 description: "desc".to_string(),
                 created_at: Utc::now(),
+                updated_at: None,
                 created_by: "admin".to_string(),
                 owner_label: None,
+                holdings_mode: nami_core::schemas::PortfolioHoldingsMode::Weights,
+                holdings: IndexMap::new(),
+                position_quantities: None,
+                benchmark: None,
+                default_nav: None,
+                reporting_currency: None,
+                tags: Vec::new(),
+                is_default: false,
             })
             .await
             .unwrap();

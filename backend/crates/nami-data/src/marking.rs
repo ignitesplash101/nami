@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::{Duration, NaiveDate};
+use chrono::NaiveDate;
 use indexmap::IndexMap;
 
 use nami_core::errors::{NamiError, Result};
@@ -31,8 +31,12 @@ pub async fn fetch_marks(
         return Ok(IndexMap::new());
     }
 
-    let start = as_of - Duration::days(MARK_LOOKBACK_DAYS);
-    let end = as_of + Duration::days(1); // exclusive end
+    let start = as_of
+        .checked_sub_days(chrono::Days::new(MARK_LOOKBACK_DAYS as u64))
+        .ok_or_else(|| NamiError::Validation(format!("Invalid as_of_date '{as_of}'.")))?;
+    let end = as_of
+        .checked_add_days(chrono::Days::new(1))
+        .ok_or_else(|| NamiError::Validation(format!("Invalid as_of_date '{as_of}'.")))?; // exclusive end
     let prices = market
         .fetch_daily_prices(&unique, Some(start), Some(end), None, false)
         .await
@@ -123,8 +127,12 @@ pub async fn fetch_fx_to_usd(
     }
 
     let symbols: Vec<String> = pairs.iter().map(|(_, sym, _)| (*sym).to_string()).collect();
-    let start = as_of - Duration::days(FX_LOOKBACK_DAYS);
-    let end = as_of + Duration::days(1);
+    let start = as_of
+        .checked_sub_days(chrono::Days::new(FX_LOOKBACK_DAYS as u64))
+        .ok_or_else(|| NamiError::Validation(format!("Invalid as_of_date '{as_of}'.")))?;
+    let end = as_of
+        .checked_add_days(chrono::Days::new(1))
+        .ok_or_else(|| NamiError::Validation(format!("Invalid as_of_date '{as_of}'.")))?;
     let prices = market
         .fetch_daily_prices(&symbols, Some(start), Some(end), None, false)
         .await

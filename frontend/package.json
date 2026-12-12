@@ -2,10 +2,11 @@
   "name": "nami-frontend",
   "private": true,
   "version": "0.1.0",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0",
+    "dev": "vite --host 127.0.0.1",
+    "dev:lan": "vite --host 0.0.0.0",
     "build": "tsc -b && vite build",
     "bundle:check": "node scripts/check-bundle-budget.mjs",
     "e2e": "playwright test",

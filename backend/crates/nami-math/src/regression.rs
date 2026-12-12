@@ -5,8 +5,8 @@ use indexmap::IndexMap;
 use nalgebra::{DMatrix, SymmetricEigen};
 
 use nami_core::errors::{NamiError, Result};
-use nami_core::matrix::{BetaMatrix, TimeSeriesMatrix};
-use nami_core::portfolio::Portfolio;
+use nami_core::matrix::{BetaMatrix, TickerRegressionStats, TimeSeriesMatrix};
+use nami_core::portfolio::{Portfolio, CASH_TICKER};
 
 /// Result of one standardized ridge regression solve over a group of tickers sharing
 /// the same non-NaN observation mask.
@@ -17,19 +17,31 @@ struct SolveResult {
     r2: Vec<f64>,
     /// Per-ticker dof-adjusted R^2 (`None` when `n_obs - p_eff - 1 < 1`).
     r2_adj: Vec<Option<f64>>,
-    /// Per-ticker weekly residual volatility (`ddof = 1`, not annualized).
+    /// Per-ticker weekly residual volatility (`resid_dof = n_obs - p_eff - 1`, not annualized).
     idio: Vec<f64>,
     /// Ridge effective degrees of freedom `sum(s / (s + alpha))`.
     p_eff: f64,
     /// `n_factors x n_tickers` raw-unit ridge sandwich standard errors.
     beta_se: DMatrix<f64>,
+    /// `n_obs x n_tickers` centered regression residuals `y_c - X_c B`.
+    resid: DMatrix<f64>,
 }
 
-fn solve_standardized_ridge(x: &DMatrix<f64>, y: &DMatrix<f64>, alpha: f64) -> Result<SolveResult> {
+fn solve_standardized_ridge_weighted(
+    x: &DMatrix<f64>,
+    y: &DMatrix<f64>,
+    alphas: &[f64],
+) -> Result<SolveResult> {
     let n_obs = x.nrows();
     let n_factors = x.ncols();
     let n_tickers = y.ncols();
     let n_obs_f = n_obs as f64;
+    if alphas.len() != n_factors {
+        return Err(NamiError::Validation(format!(
+            "alphas length {} must match factor count {n_factors}",
+            alphas.len()
+        )));
+    }
 
     // Mean-center X and Y (equivalent to an unpenalized intercept absorbed and discarded).
     // Constant columns are zeroed explicitly so 1-ULP mean-rounding drift can never be
@@ -109,14 +121,24 @@ fn solve_standardized_ridge(x: &DMatrix<f64>, y: &DMatrix<f64>, alpha: f64) -> R
         }
 
         let gram = x_std.transpose() * &x_std;
-        let a_mat = &gram + DMatrix::<f64>::identity(k, k) * alpha;
+        let mut a_mat = gram.clone();
+        let mut uniform_alpha: Option<f64> = Some(alphas[live_indices[0]]);
+        for (li, &f) in live_indices.iter().enumerate() {
+            let af = alphas[f];
+            a_mat[(li, li)] += af;
+            if let Some(u) = uniform_alpha {
+                if (af - u).abs() > 1e-12 {
+                    uniform_alpha = None;
+                }
+            }
+        }
         let rhs = x_std.transpose() * &y_centered;
 
         let b_std = a_mat
             .clone()
             .cholesky()
             .map(|chol| chol.solve(&rhs))
-            .or_else(|| a_mat.lu().solve(&rhs))
+            .or_else(|| a_mat.clone().lu().solve(&rhs))
             .ok_or_else(|| {
                 NamiError::Internal(
                     "Singular normal matrix in standardized ridge regression".to_string(),
@@ -130,30 +152,60 @@ fn solve_standardized_ridge(x: &DMatrix<f64>, y: &DMatrix<f64>, alpha: f64) -> R
             }
         }
 
-        let eig = SymmetricEigen::new(gram);
-        let mut eff = 0.0_f64;
-        let mut eig_weights = vec![0.0_f64; k];
-        for m in 0..k {
-            let s = eig.eigenvalues[m].max(0.0);
-            let denom = s + alpha;
-            if denom > 0.0 {
-                eff += s / denom;
-                eig_weights[m] = s / (denom * denom);
+        if let Some(alpha) = uniform_alpha {
+            let eig = SymmetricEigen::new(gram);
+            let mut eff = 0.0_f64;
+            let mut eig_weights = vec![0.0_f64; k];
+            for m in 0..k {
+                let s = eig.eigenvalues[m].max(0.0);
+                let denom = s + alpha;
+                if denom > 0.0 {
+                    eff += s / denom;
+                    eig_weights[m] = s / (denom * denom);
+                }
             }
-        }
-        p_eff = eff;
+            p_eff = eff;
 
-        // diag(A^-1 G A^-1) = sum_m V_{li, m}^2 * s_m / (s_m + alpha)^2
-        let mut sdiag = vec![0.0_f64; k];
-        for (li, slot) in sdiag.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (m, &w) in eig_weights.iter().enumerate() {
-                let v = eig.eigenvectors[(li, m)];
-                acc += v * v * w;
+            // diag(A^-1 G A^-1) = sum_m V_{li, m}^2 * s_m / (s_m + alpha)^2
+            let mut sdiag = vec![0.0_f64; k];
+            for (li, slot) in sdiag.iter_mut().enumerate() {
+                let mut acc = 0.0_f64;
+                for (m, &w) in eig_weights.iter().enumerate() {
+                    let v = eig.eigenvectors[(li, m)];
+                    acc += v * v * w;
+                }
+                *slot = acc.max(0.0);
             }
-            *slot = acc.max(0.0);
+            sandwich_diag = Some(sdiag);
+        } else {
+            // Exact generalized ridge degrees of freedom `tr(A^-1 G)` and sandwich diagonal
+            // `diag(A^-1 G A^-1)` for differential per-factor penalties `A = G + D_alpha`.
+            let a_inv_g = a_mat
+                .clone()
+                .cholesky()
+                .map(|chol| chol.solve(&gram))
+                .or_else(|| a_mat.clone().lu().solve(&gram))
+                .ok_or_else(|| {
+                    NamiError::Internal(
+                        "Singular normal matrix computing tiered ridge diagnostics".to_string(),
+                    )
+                })?;
+            p_eff = (0..k)
+                .map(|i| a_inv_g[(i, i)])
+                .sum::<f64>()
+                .clamp(0.0, k as f64);
+
+            // Solve A * S = (A^-1 G)^T so S^T = A^-1 G A^-1.
+            let a_inv_g_t = a_inv_g.transpose();
+            let s_mat = a_mat
+                .clone()
+                .cholesky()
+                .map(|chol| chol.solve(&a_inv_g_t))
+                .or_else(|| a_mat.lu().solve(&a_inv_g_t));
+            if let Some(sm) = s_mat {
+                sandwich_diag = Some((0..k).map(|i| sm[(i, i)].max(0.0)).collect());
+            }
         }
-        sandwich_diag = Some(sdiag);
     }
 
     let resid = &y_centered - &x_centered * &betas;
@@ -184,13 +236,20 @@ fn solve_standardized_ridge(x: &DMatrix<f64>, y: &DMatrix<f64>, alpha: f64) -> R
         r2[t] = r2_val;
 
         if n_obs > 1 {
+            // Unbiased ridge residual variance uses `resid_dof = n_obs - p_eff - 1` when >= 1,
+            // matching `sigma2_hat` in the ridge sandwich SE calculation (fixing the `n_obs - 1` bias).
+            let var_denom = if resid_dof >= 1.0 {
+                resid_dof
+            } else {
+                (n_obs - 1) as f64
+            };
             let var_res: f64 = (0..n_obs)
                 .map(|r| {
                     let d = resid[(r, t)] - resid_mean;
                     d * d
                 })
                 .sum::<f64>()
-                / (n_obs - 1) as f64;
+                / var_denom;
             idio[t] = var_res.max(0.0).sqrt();
         }
 
@@ -213,23 +272,58 @@ fn solve_standardized_ridge(x: &DMatrix<f64>, y: &DMatrix<f64>, alpha: f64) -> R
         idio,
         p_eff,
         beta_se,
+        resid,
     })
 }
 
-/// Standardized ridge OLS betas with per-ticker NaN masks and fit statistics.
-///
-/// Aligns dates to the intersection of `factor_returns` and `ticker_returns` preserving
-/// `factor_returns` row order, drops rows where ANY factor is NaN, groups tickers by
-/// identical non-NaN observation masks, and enforces `n_obs >= min_obs` per ticker.
-pub fn estimate_betas_and_stats(
+/// Tiered differential ridge multipliers relative to `base_alpha` (`ridge-rel-v4`).
+/// Keeps `SPY` essentially unpenalized (`1x` = 0.1 at default) to avoid market-beta attenuation,
+/// while strongly regularizing collinear regional spreads (`100x` = 10.0), sector/style spreads
+/// (`400x` = 40.0), and unorthogonalized macro factors (`800x` = 80.0) on the 156-week Gram matrix.
+pub const TIERED_ALPHA_MULT_REGIONAL: f64 = 100.0;
+pub const TIERED_ALPHA_MULT_SECTOR_STYLE: f64 = 400.0;
+pub const TIERED_ALPHA_MULT_MACRO: f64 = 800.0;
+
+pub fn tiered_relative_alphas(factors: &[String], base_alpha: f64) -> Vec<f64> {
+    use nami_core::universe::is_relativized_equity_factor;
+    factors
+        .iter()
+        .map(|f| {
+            if f == "SPY" {
+                base_alpha
+            } else if matches!(f.as_str(), "ACWI" | "EFA" | "EWJ") {
+                base_alpha * TIERED_ALPHA_MULT_REGIONAL
+            } else if is_relativized_equity_factor(f) {
+                base_alpha * TIERED_ALPHA_MULT_SECTOR_STYLE
+            } else {
+                base_alpha * TIERED_ALPHA_MULT_MACRO
+            }
+        })
+        .collect()
+}
+
+/// Standardized ridge OLS betas with per-factor penalties, per-ticker fit statistics, and
+/// aligned weekly regression residuals (`ridge-rel-v4`).
+pub fn estimate_betas_stats_and_residuals_weighted(
     ticker_returns: &TimeSeriesMatrix,
     factor_returns: &TimeSeriesMatrix,
-    alpha: f64,
+    alphas: &[f64],
     min_obs: usize,
-) -> Result<(BetaMatrix, IndexMap<String, TickerRegressionStats>)> {
-    if !alpha.is_finite() || alpha < 0.0 {
+) -> Result<(
+    BetaMatrix,
+    IndexMap<String, TickerRegressionStats>,
+    TimeSeriesMatrix,
+)> {
+    if alphas.len() != factor_returns.n_cols() {
         return Err(NamiError::Validation(format!(
-            "alpha must be non-negative; got {alpha}"
+            "alphas length {} must match factor count {}",
+            alphas.len(),
+            factor_returns.n_cols()
+        )));
+    }
+    if let Some(&bad) = alphas.iter().find(|a| !a.is_finite() || **a < 0.0) {
+        return Err(NamiError::Validation(format!(
+            "alpha must be non-negative and finite; got {bad}"
         )));
     }
 
@@ -309,6 +403,11 @@ pub fn estimate_betas_and_stats(
     let mut idio_all = vec![0.0_f64; n_tickers];
     let mut p_eff_all = vec![0.0_f64; n_tickers];
     let mut beta_se_all = vec![vec![0.0_f64; n_factors]; n_tickers];
+    let mut resid_rows = vec![vec![f64::NAN; n_tickers]; n_valid_rows];
+    let resid_dates: Vec<NaiveDate> = valid_pairs
+        .iter()
+        .map(|&(fi, _)| factor_returns.dates[fi])
+        .collect();
 
     // Group tickers sharing the exact same non-NaN mask pattern.
     let mut pattern_groups: IndexMap<Vec<u8>, Vec<usize>> = IndexMap::new();
@@ -342,11 +441,14 @@ pub fn estimate_betas_and_stats(
             }
         }
 
-        let solved = solve_standardized_ridge(&x_mat, &y_mat, alpha)?;
+        let solved = solve_standardized_ridge_weighted(&x_mat, &y_mat, alphas)?;
         for (ci, &col_idx) in cols.iter().enumerate() {
             for f in 0..n_factors {
                 betas_rows[col_idx][f] = solved.betas[(f, ci)];
                 beta_se_all[col_idx][f] = solved.beta_se[(f, ci)];
+            }
+            for (ri, &r) in row_indices.iter().enumerate() {
+                resid_rows[r][col_idx] = solved.resid[(ri, ci)];
             }
             r2_all[col_idx] = solved.r2[ci];
             r2_adj_all[col_idx] = solved.r2_adj[ci];
@@ -379,8 +481,147 @@ pub fn estimate_betas_and_stats(
         factors: factor_returns.columns.clone(),
         rows: betas_rows,
     };
+    let residual_matrix = TimeSeriesMatrix {
+        dates: resid_dates,
+        columns: ticker_returns.columns.clone(),
+        rows: resid_rows,
+    };
 
-    Ok((beta_matrix, stats))
+    Ok((beta_matrix, stats, residual_matrix))
+}
+
+/// Standardized ridge OLS betas, per-ticker fit statistics, and aligned weekly regression
+/// residuals (`valid_dates x tickers`, `NaN` where a ticker lacked an observation that week).
+pub fn estimate_betas_stats_and_residuals(
+    ticker_returns: &TimeSeriesMatrix,
+    factor_returns: &TimeSeriesMatrix,
+    alpha: f64,
+    min_obs: usize,
+) -> Result<(
+    BetaMatrix,
+    IndexMap<String, TickerRegressionStats>,
+    TimeSeriesMatrix,
+)> {
+    if !alpha.is_finite() || alpha < 0.0 {
+        return Err(NamiError::Validation(format!(
+            "alpha must be non-negative; got {alpha}"
+        )));
+    }
+    let alphas = vec![alpha; factor_returns.n_cols()];
+    estimate_betas_stats_and_residuals_weighted(ticker_returns, factor_returns, &alphas, min_obs)
+}
+
+/// Market-orthogonal tiered standardized ridge (`ridge-rel-v4`): unpenalized `SPY` anchor +
+/// stronger shrinkage on collinear regional/sector/style spreads and macro factors.
+pub fn estimate_betas_stats_and_residuals_tiered(
+    ticker_returns: &TimeSeriesMatrix,
+    factor_returns_rel: &TimeSeriesMatrix,
+    base_alpha: f64,
+    min_obs: usize,
+) -> Result<(
+    BetaMatrix,
+    IndexMap<String, TickerRegressionStats>,
+    TimeSeriesMatrix,
+)> {
+    if !base_alpha.is_finite() || base_alpha < 0.0 {
+        return Err(NamiError::Validation(format!(
+            "alpha must be non-negative; got {base_alpha}"
+        )));
+    }
+    let alphas = tiered_relative_alphas(&factor_returns_rel.columns, base_alpha);
+    estimate_betas_stats_and_residuals_weighted(
+        ticker_returns,
+        factor_returns_rel,
+        &alphas,
+        min_obs,
+    )
+}
+
+/// Standardized ridge OLS betas with per-ticker NaN masks and fit statistics.
+pub fn estimate_betas_and_stats(
+    ticker_returns: &TimeSeriesMatrix,
+    factor_returns: &TimeSeriesMatrix,
+    alpha: f64,
+    min_obs: usize,
+) -> Result<(BetaMatrix, IndexMap<String, TickerRegressionStats>)> {
+    estimate_betas_stats_and_residuals(ticker_returns, factor_returns, alpha, min_obs)
+        .map(|(b, s, _)| (b, s))
+}
+
+/// Empirical weekly portfolio idiosyncratic volatility computed directly from the weighted
+/// residual time series `e_t = sum_i w_i * resid_{t,i}` on weeks where every active non-cash
+/// holding has a finite residual. Captures cross-name residual correlation omitted by the
+/// diagonal `sqrt(sum_i w_i^2 sigma_i^2)` approximation.
+pub fn empirical_portfolio_idio_vol_weekly(
+    residuals: &TimeSeriesMatrix,
+    holdings: &IndexMap<String, f64>,
+    stats: Option<&IndexMap<String, TickerRegressionStats>>,
+    min_obs: usize,
+) -> Option<f64> {
+    let mut active: Vec<(usize, f64)> = Vec::new();
+    let mut p_eff_weighted_sum = 0.0_f64;
+    let mut p_eff_abs_weight = 0.0_f64;
+
+    for (ticker, &w) in holdings {
+        if ticker == CASH_TICKER || !w.is_finite() || w.abs() <= 1e-12 {
+            continue;
+        }
+        let col_idx = residuals.col_index(ticker)?;
+        active.push((col_idx, w));
+        if let Some(st) = stats.and_then(|m| m.get(ticker)) {
+            if let Some(p) = st.p_eff.filter(|v| v.is_finite() && *v >= 0.0) {
+                p_eff_weighted_sum += w.abs() * p;
+                p_eff_abs_weight += w.abs();
+            }
+        }
+    }
+
+    if active.is_empty() {
+        return Some(0.0);
+    }
+
+    let mut port_resids = Vec::with_capacity(residuals.n_rows());
+    for row in &residuals.rows {
+        let mut all_ok = true;
+        let mut sum = 0.0_f64;
+        for &(ci, w) in &active {
+            let v = row[ci];
+            if !v.is_finite() {
+                all_ok = false;
+                break;
+            }
+            sum += w * v;
+        }
+        if all_ok {
+            port_resids.push(sum);
+        }
+    }
+
+    let n = port_resids.len();
+    if n < min_obs || n < 2 {
+        return None;
+    }
+
+    let n_f = n as f64;
+    let mean = port_resids.iter().sum::<f64>() / n_f;
+    let ss: f64 = port_resids.iter().map(|&v| (v - mean).powi(2)).sum();
+    let avg_p_eff = if p_eff_abs_weight > 0.0 {
+        p_eff_weighted_sum / p_eff_abs_weight
+    } else {
+        0.0
+    };
+    let resid_dof = n_f - avg_p_eff - 1.0;
+    let denom = if resid_dof >= 1.0 {
+        resid_dof
+    } else {
+        n_f - 1.0
+    };
+    let vol = (ss / denom).max(0.0).sqrt();
+    if vol.is_finite() {
+        Some(vol)
+    } else {
+        None
+    }
 }
 
 /// Thin wrapper over `estimate_betas_and_stats` returning betas only.
@@ -486,8 +727,6 @@ pub fn demean_factor_history(
         rows,
     })
 }
-
-use nami_core::matrix::TickerRegressionStats;
 
 #[cfg(test)]
 mod tests {
@@ -722,5 +961,38 @@ mod tests {
         let err =
             estimate_betas_for_portfolio(&portfolio, &tickers, &factors, 0.1, 40).unwrap_err();
         assert!(err.to_string().contains("GHOST"));
+    }
+
+    #[test]
+    fn tiered_relative_ridge_shrinks_spurious_macro_betas_and_lowers_p_eff() {
+        let mut factors = make_factor_matrix(120, 5, 0.0, 21);
+        factors.columns = vec![
+            "SPY".into(),
+            "EWJ".into(),
+            "XLK".into(),
+            "TNX".into(),
+            "VIX".into(),
+        ];
+        let alphas = tiered_relative_alphas(&factors.columns, 0.1);
+        assert!((alphas[0] - 0.1).abs() < 1e-12);
+        assert!((alphas[1] - 10.0).abs() < 1e-12);
+        assert!((alphas[2] - 40.0).abs() < 1e-12);
+        assert!((alphas[3] - 80.0).abs() < 1e-12);
+        assert!((alphas[4] - 80.0).abs() < 1e-12);
+
+        // True DGP loads on SPY (0.9) and EWJ (0.6), zero on noisy XLK/TNX/VIX.
+        let tickers = synth_tickers(&factors, &[vec![0.9, 0.6, 0.0, 0.0, 0.0]], 0.025, 33);
+        let (b_flat, s_flat, _) =
+            estimate_betas_stats_and_residuals(&tickers, &factors, 0.1, 40).unwrap();
+        let (b_tier, s_tier, _) =
+            estimate_betas_stats_and_residuals_tiered(&tickers, &factors, 0.1, 40).unwrap();
+
+        // Effective degrees of freedom drops sharply while preserving SPY signal.
+        assert!(s_tier["T0"].p_eff.unwrap() < s_flat["T0"].p_eff.unwrap() - 1.0);
+        assert!((b_tier.rows[0][0] - 0.9).abs() < 0.18);
+        // Spurious macro loadings (TNX, VIX) are strongly shrunk vs flat ridge.
+        let flat_macro_norm = b_flat.rows[0][3].abs() + b_flat.rows[0][4].abs();
+        let tier_macro_norm = b_tier.rows[0][3].abs() + b_tier.rows[0][4].abs();
+        assert!(tier_macro_norm < flat_macro_norm);
     }
 }

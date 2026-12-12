@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import type { ReactNode } from "react";
 import { ArrowLeftRight, ExternalLink } from "lucide-react";
 import {
   formatCurrency,
@@ -7,9 +8,11 @@ import {
   selectedFactorAttribution,
   selectMainAttribution
 } from "../charts";
-import { factorDisplayName } from "../factors";
+import { factorDisplayName, formatFactorShock } from "../factors";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
+import { comparisonEntries } from "../state/compareHistory";
+import type { LocalSavedScenario } from "../localLibrary";
 import type { FactorMetadataMap, ScenarioResult, ScenarioRunResponse } from "../types";
 
 export interface SessionRunEntry {
@@ -28,32 +31,47 @@ function signedPct(value: number): string {
  * from App.tsx so it adds zero bytes to the initial JS bundle. */
 export function CompareArea({
   history,
+  localScenarios,
+  onNewRun,
   factorMeta,
   nav,
   currency: displayCurrency,
-  onOpenEnvelope
+  onOpenEnvelope,
+  localLibraryNode
 }: {
   history: SessionRunEntry[];
+  localScenarios?: LocalSavedScenario[];
+  onNewRun?: () => void;
   factorMeta: FactorMetadataMap;
   nav: number | null;
   currency?: string;
   onOpenEnvelope: (envelope: ScenarioRunResponse, canonical?: ScenarioResult | null) => void;
+  localLibraryNode?: ReactNode;
 }) {
   const { lang, ja, t } = useLanguage();
   const [selectedA, setSelectedA] = useState<string>("");
   const [selectedB, setSelectedB] = useState<string>("");
 
+  // Unify active session runs + browser-saved scenarios so side-by-side comparison
+  // works seamlessly across page reloads without forcing re-runs.
+  const combinedHistory = useMemo(
+    () => localScenarios ? comparisonEntries(history, localScenarios) : history, [history, localScenarios]
+  );
+
   const entryA = useMemo(() => {
-    if (!history.length) return null;
-    return history.find((item) => item.id === selectedA) ?? history[history.length - 1];
-  }, [history, selectedA]);
+    if (!combinedHistory.length) return null;
+    return (
+      combinedHistory.find((item) => item.id === selectedA) ??
+      combinedHistory[combinedHistory.length - 1]
+    );
+  }, [combinedHistory, selectedA]);
 
   const entryB = useMemo(() => {
-    if (history.length < 2) return null;
-    const found = history.find((item) => item.id === selectedB);
+    if (combinedHistory.length < 2) return null;
+    const found = combinedHistory.find((item) => item.id === selectedB);
     if (found && found.id !== entryA?.id) return found;
-    return history.find((item) => item.id !== entryA?.id) ?? history[0];
-  }, [history, selectedB, entryA]);
+    return combinedHistory.find((item) => item.id !== entryA?.id) ?? combinedHistory[0];
+  }, [combinedHistory, selectedB, entryA]);
 
   const factorDiffs = useMemo(() => {
     if (!entryA || !entryB) return [];
@@ -68,15 +86,15 @@ export function CompareArea({
     );
     return keys
       .map((key) => {
-        const sA = shockA[key] ?? 0;
-        const sB = shockB[key] ?? 0;
+        const sA = shockA[key];
+        const sB = shockB[key];
         const cA = attrA[key] ?? 0;
         const cB = attrB[key] ?? 0;
         const jaFactor = lang === "ja" ? ja?.factors[key] : undefined;
         const label = jaFactor ? `${jaFactor.full} (${key})` : factorDisplayName(factorMeta, key);
         return { key, label, sA, sB, cA, cB, delta: cB - cA };
       })
-      .filter((row) => Math.abs(row.cA) > 1e-6 || Math.abs(row.cB) > 1e-6 || Math.abs(row.sA) > 1e-6 || Math.abs(row.sB) > 1e-6)
+      .filter((row) => Math.abs(row.cA) > 1e-6 || Math.abs(row.cB) > 1e-6 || row.sA != null || row.sB != null)
       .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
   }, [entryA, entryB, factorMeta, lang, ja]);
 
@@ -94,23 +112,33 @@ export function CompareArea({
       .sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta));
   }, [entryA, entryB]);
 
-  if (history.length < 2 || !entryA || !entryB) {
+  if (combinedHistory.length < 2 || !entryA || !entryB) {
     return (
       <section className="compare-area" aria-label={t("Compare")}>
         <div className="result-card compare-empty">
           <h2>{t("Side-by-side comparison")}</h2>
           <p className="muted">
-            {t(
-              "Compare any two scenarios from this session across headline P&L, drivers, and holdings — zero extra LLM calls."
-            )}
+            {lang === "ja" ? "今回の実行結果とブラウザに保存したシナリオから選んでください。" : "Choose two runs from this session or scenarios saved in this browser."}
           </p>
           <p className="compare-empty-note">
             {t("Run or open at least two scenarios to compare them side by side.")}
           </p>
-          {history.length === 1 ? (
-            <p className="muted">{t("Recent session runs ({n})", { n: history.length })}: {history[0].label}</p>
+          {onNewRun && (
+            <button className="primary-button" type="button" onClick={onNewRun}>
+              {lang === "ja" ? "シナリオを作成" : "Create a scenario"}
+            </button>
+          )}
+          {combinedHistory.length === 1 ? (
+            <p className="muted">
+              {t("Recent session runs ({n})", { n: combinedHistory.length })}:{" "}
+              <button className="ghost-button" type="button"
+                onClick={() => onOpenEnvelope(combinedHistory[0].envelope, combinedHistory[0].canonical)}>
+                {combinedHistory[0].label}
+              </button>
+            </p>
           ) : null}
         </div>
+        {localLibraryNode}
       </section>
     );
   }
@@ -129,9 +157,7 @@ export function CompareArea({
           <div>
             <h2>{t("Side-by-side comparison")}</h2>
             <p className="muted card-subtitle">
-              {t(
-                "Compare any two scenarios from this session across headline P&L, drivers, and holdings — zero extra LLM calls."
-              )}
+              {lang === "ja" ? "今回の実行結果とブラウザに保存したシナリオから選んでください。" : "Choose two runs from this session or scenarios saved in this browser."}
             </p>
           </div>
           <button
@@ -153,7 +179,7 @@ export function CompareArea({
             <label>
               <span>{t("Scenario A")}</span>
               <select value={entryA.id} onChange={(e) => setSelectedA(e.target.value)}>
-                {history.map((item) => (
+                {combinedHistory.map((item) => (
                   <option key={item.id} value={item.id}>
                     {item.label} ({signedPct(item.envelope.result.portfolio_pnl.total_pnl)})
                   </option>
@@ -173,7 +199,7 @@ export function CompareArea({
             <label>
               <span>{t("Scenario B")}</span>
               <select value={entryB.id} onChange={(e) => setSelectedB(e.target.value)}>
-                {history.map((item) => (
+                {combinedHistory.map((item) => (
                   <option key={item.id} value={item.id}>
                     {item.label} ({signedPct(item.envelope.result.portfolio_pnl.total_pnl)})
                   </option>
@@ -251,8 +277,12 @@ export function CompareArea({
                 {factorDiffs.map((row) => (
                   <tr key={row.key}>
                     <td>{row.label}</td>
-                    <td className="num">{row.sA ? signedPct(row.sA) : "—"}</td>
-                    <td className="num">{row.sB ? signedPct(row.sB) : "—"}</td>
+                    <td className="num">
+                      {row.sA != null ? formatFactorShock(row.key, row.sA, factorMeta, 1) : "—"}
+                    </td>
+                    <td className="num">
+                      {row.sB != null ? formatFactorShock(row.key, row.sB, factorMeta, 1) : "—"}
+                    </td>
                     <td className="num">{signedPct(row.cA)}</td>
                     <td className="num">{signedPct(row.cB)}</td>
                     <td className={`num ${row.delta < 0 ? "loss" : row.delta > 0 ? "gain" : ""}`}>
@@ -293,6 +323,7 @@ export function CompareArea({
           </TableScroll>
         </div>
       </div>
+      {localLibraryNode}
     </section>
   );
 }

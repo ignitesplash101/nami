@@ -9,6 +9,9 @@ use crate::errors::{NamiError, Result};
 use crate::events::locate_data_file;
 
 pub const CASH_TICKER: &str = "CASH";
+pub const MAX_PORTFOLIO_POSITIONS: usize = 100;
+pub const MAX_GROSS_EXPOSURE: f64 = 5.0;
+pub const MIN_NEUTRAL_GROSS_EXPOSURE: f64 = 0.10;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Portfolio {
@@ -18,6 +21,38 @@ pub struct Portfolio {
     pub benchmark: Option<String>,
 }
 
+fn is_valid_exposure_profile(holdings: &IndexMap<String, f64>) -> std::result::Result<(), String> {
+    if holdings.is_empty() {
+        return Err("Portfolio is empty; add at least one holding.".to_string());
+    }
+    for (ticker, &w) in holdings {
+        if !w.is_finite() {
+            return Err(format!("{ticker} weight must be finite."));
+        }
+    }
+    let net: f64 = holdings.values().sum();
+    let gross: f64 = holdings.values().map(|w| w.abs()).sum();
+    if gross <= 0.0 {
+        return Err("Portfolio gross exposure must be positive.".to_string());
+    }
+    if gross > MAX_GROSS_EXPOSURE + 1e-6 {
+        return Err(format!(
+            "Portfolio gross exposure ({gross:.2}x) exceeds maximum {MAX_GROSS_EXPOSURE:.1}x."
+        ));
+    }
+    let has_long = holdings.values().any(|&w| w > 1e-9);
+    let has_short = holdings.values().any(|&w| w < -1e-9);
+    let is_funded = (0.999..=1.001).contains(&net);
+    let is_dollar_neutral =
+        net.abs() <= 0.001 && has_long && has_short && gross >= MIN_NEUTRAL_GROSS_EXPOSURE - 1e-6;
+    if !is_funded && !is_dollar_neutral {
+        return Err(format!(
+            "Portfolio weights must sum to 1.00 (funded) or 0.00 (dollar-neutral long/short); got net {net:.4}, gross {gross:.4}."
+        ));
+    }
+    Ok(())
+}
+
 impl Portfolio {
     pub fn new(
         name: impl Into<String>,
@@ -25,18 +60,25 @@ impl Portfolio {
         holdings: IndexMap<String, f64>,
         benchmark: Option<String>,
     ) -> Result<Self> {
-        let total: f64 = holdings.values().sum();
-        if !(0.999..=1.001).contains(&total) {
-            return Err(NamiError::Validation(format!(
-                "Portfolio weights must sum to 1.0 (got {total:.4})"
-            )));
-        }
+        is_valid_exposure_profile(&holdings).map_err(NamiError::Validation)?;
         Ok(Self {
             name: name.into(),
             description: description.into(),
             holdings,
             benchmark,
         })
+    }
+
+    pub fn net_exposure(&self) -> f64 {
+        self.holdings.values().sum()
+    }
+
+    pub fn gross_exposure(&self) -> f64 {
+        self.holdings.values().map(|w| w.abs()).sum()
+    }
+
+    pub fn has_short_positions(&self) -> bool {
+        self.holdings.values().any(|&w| w < -1e-9)
     }
 
     pub fn tickers(&self) -> Vec<String> {
@@ -56,6 +98,8 @@ impl Portfolio {
     }
 }
 
+pub const MAX_TICKER_LEN: usize = 24;
+
 pub fn normalize_ticker(raw: &str) -> String {
     let s = raw.trim();
     if let Some((head, tail)) = s.rsplit_once('.') {
@@ -63,6 +107,33 @@ pub fn normalize_ticker(raw: &str) -> String {
     } else {
         s.to_uppercase()
     }
+}
+
+/// Validate a normalized ticker/symbol against a strict URL-safe market-symbol allowlist.
+/// Prevents path-segment traversal (`.`, `..`, `/`, `\`, `?`, `#`) in outbound market-data URLs.
+pub fn validate_ticker_symbol(ticker: &str) -> std::result::Result<(), String> {
+    if ticker.is_empty() {
+        return Err("Every row needs a non-blank ticker.".to_string());
+    }
+    if ticker.len() > MAX_TICKER_LEN {
+        return Err(format!(
+            "Ticker '{ticker}' exceeds maximum length of {MAX_TICKER_LEN} characters."
+        ));
+    }
+    if ticker == "." || ticker == ".." || ticker.contains("..") {
+        return Err(format!("Invalid ticker symbol '{ticker}'."));
+    }
+    let bytes = ticker.as_bytes();
+    let first_ok = bytes[0].is_ascii_alphanumeric() || bytes[0] == b'^';
+    let all_ok = bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'^' | b'=' | b'_'));
+    if !first_ok || !all_ok || ticker.ends_with('.') {
+        return Err(format!(
+            "Invalid ticker symbol '{ticker}': allowed characters are A-Z, 0-9, '.', '-', '^', '=', '_'."
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_holdings(raw: &IndexMap<String, f64>) -> (IndexMap<String, f64>, Vec<String>) {
@@ -75,11 +146,20 @@ pub fn validate_holdings(raw: &IndexMap<String, f64>) -> (IndexMap<String, f64>,
             vec!["Portfolio is empty; add at least one holding.".to_string()],
         );
     }
+    if raw.len() > MAX_PORTFOLIO_POSITIONS {
+        return (
+            normalized,
+            vec![format!(
+                "Portfolio exceeds the maximum of {MAX_PORTFOLIO_POSITIONS} holdings (got {}).",
+                raw.len()
+            )],
+        );
+    }
 
     for (ticker, &weight) in raw {
         let norm = normalize_ticker(ticker);
-        if norm.is_empty() {
-            errors.push("Every row needs a non-blank ticker.".to_string());
+        if let Err(msg) = validate_ticker_symbol(&norm) {
+            errors.push(msg);
             continue;
         }
         if normalized.contains_key(&norm) {
@@ -88,8 +168,6 @@ pub fn validate_holdings(raw: &IndexMap<String, f64>) -> (IndexMap<String, f64>,
         }
         if !weight.is_finite() {
             errors.push(format!("{norm} weight must be finite."));
-        } else if weight < 0.0 {
-            errors.push(format!("{norm} weight cannot be negative."));
         } else {
             normalized.insert(norm, weight);
         }
@@ -99,24 +177,26 @@ pub fn validate_holdings(raw: &IndexMap<String, f64>) -> (IndexMap<String, f64>,
         return (normalized, errors);
     }
 
-    let mut total: f64 = normalized.values().sum();
-    if (95.0..=105.0).contains(&total) {
+    let net_raw: f64 = normalized.values().sum();
+    let gross_raw: f64 = normalized.values().map(|w| w.abs()).sum();
+    if (95.0..=105.0).contains(&net_raw)
+        || (net_raw.abs() <= 0.1 && (10.0..=500.0).contains(&gross_raw))
+    {
         for w in normalized.values_mut() {
             *w /= 100.0;
         }
-        total = normalized.values().sum();
     }
 
-    if !(0.999..=1.001).contains(&total) {
-        errors.push(format!("Weights must sum to 1.00 (currently {total:.4})."));
+    if let Err(msg) = is_valid_exposure_profile(&normalized) {
+        errors.push(msg);
     }
 
-    let market_weight: f64 = normalized
+    let market_gross: f64 = normalized
         .iter()
         .filter(|(t, _)| t.as_str() != CASH_TICKER)
-        .map(|(_, &w)| w)
+        .map(|(_, &w)| w.abs())
         .sum();
-    if market_weight <= 0.0 {
+    if market_gross <= 0.0 {
         errors.push("Portfolio needs at least one non-cash holding.".to_string());
     }
 
@@ -133,11 +213,20 @@ pub fn validate_quantities(raw: &IndexMap<String, f64>) -> (IndexMap<String, f64
             vec!["No positions; add at least one holding with a share quantity.".to_string()],
         );
     }
+    if raw.len() > MAX_PORTFOLIO_POSITIONS {
+        return (
+            normalized,
+            vec![format!(
+                "Portfolio exceeds the maximum of {MAX_PORTFOLIO_POSITIONS} positions (got {}).",
+                raw.len()
+            )],
+        );
+    }
 
     for (ticker, &qty) in raw {
         let norm = normalize_ticker(ticker);
-        if norm.is_empty() {
-            errors.push("Every row needs a non-blank ticker.".to_string());
+        if let Err(msg) = validate_ticker_symbol(&norm) {
+            errors.push(msg);
             continue;
         }
         if normalized.contains_key(&norm) {
@@ -356,5 +445,35 @@ mod tests {
         cash_only.insert("CASH".to_string(), 1.0);
         let (_, errs) = validate_holdings(&cash_only);
         assert_eq!(errs, vec!["Portfolio needs at least one non-cash holding."]);
+
+        // Funded 130/30 long/short book (both decimal and percent forms)
+        let mut ls_funded = IndexMap::new();
+        ls_funded.insert("AAPL".to_string(), 1.3);
+        ls_funded.insert("XOM".to_string(), -0.3);
+        let (norm_ls, errs_ls) = validate_holdings(&ls_funded);
+        assert!(errs_ls.is_empty());
+        let p_ls = Portfolio::new("130/30", "funded L/S", norm_ls, None).unwrap();
+        assert!((p_ls.net_exposure() - 1.0).abs() < 1e-12);
+        assert!((p_ls.gross_exposure() - 1.6).abs() < 1e-12);
+        assert!(p_ls.has_short_positions());
+
+        // Dollar-neutral long/short book (percent form auto-scaled)
+        let mut ls_neutral = IndexMap::new();
+        ls_neutral.insert("NVDA".to_string(), 100.0);
+        ls_neutral.insert("SPY".to_string(), -100.0);
+        let (norm_mn, errs_mn) = validate_holdings(&ls_neutral);
+        assert!(errs_mn.is_empty());
+        assert!((norm_mn["NVDA"] - 1.0).abs() < 1e-12);
+        assert!((norm_mn["SPY"] - (-1.0)).abs() < 1e-12);
+        let p_mn = Portfolio::new("Neutral", "market neutral", norm_mn, None).unwrap();
+        assert!(p_mn.net_exposure().abs() < 1e-12);
+        assert!((p_mn.gross_exposure() - 2.0).abs() < 1e-12);
+
+        // Excess gross leverage (> 5.0x) rejected
+        let mut over_lev = IndexMap::new();
+        over_lev.insert("AAPL".to_string(), 3.5);
+        over_lev.insert("SPY".to_string(), -2.5);
+        let (_, errs_lev) = validate_holdings(&over_lev);
+        assert!(!errs_lev.is_empty());
     }
 }

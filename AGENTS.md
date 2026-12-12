@@ -113,13 +113,37 @@ all 4 REQUIRED keys populated. Template: `.env.example`.
 
 ## Phase status
 
-Phases 0–57 shipped (most recently Phase 55: curated nightly factor store & QA
-circuit breakers on Cloud Run Job `nami-curate-factors`; Phase 56: complete
-backend conversion from Python/FastAPI to a Rust workspace on Axum + Tokio +
-pure-Rust math/GCP/Yahoo clients with exact `1e-12` numerical parity and
-byte-identical cache keys & v13 prompts; Phase 57: unified pure-Rust
-`nami-curate-factors` Cloud Run Job, FRED macro CSV client, `curated_factors/v2`
-GCS store + `/api/status` telemetry, native `Send` async pipelines, backdating
-prompt & finiteness hardening, and zero-warning React + Stress Sandbox polish).
+Phases 0–68 implemented. Phase 68 adds SGD and HKD display rates and Singapore listing conversion.
+Releases also check traffic, readiness and public OAuth discovery after deployment.
+Phases 65–67 cover portfolio consistency, point-specific
+risk and exports, scenario discovery, comparison and startup performance. See the
+owning documents and phase log for details.
+
+Earlier milestones (Phase 58: `curated_factors/v3`, 28 native-unit
+factors, Student-t₅ plausibility, antithetic Ledoit–Wolf Conditional Shapley, signed
+L/S books; Phase 59: Browser Local Library via IndexedDB, Unified Multi-Horizon
+Macro Stress & Trajectory Studio `1W–3Y`, official MOF Japan JGB `2Y–30Y` daily
+curves, full EN/JA localization, and MIT relicensing; Phase 60: mobile SSE resilience,
+zero-shell Book/Compare/Horizons UX polish, mobile overflow elimination, XSS/IDB
+hardening, lazy results-tab split, security headers, and GCP cost minimization;
+Phase 61: full quant-audit remediation & LLM-first econometric reset — `ridge-rel-v4`
+tiered market-orthogonal ridge, `PROMPT_VERSION = "v15"`, `HORIZON_PROMPT_VERSION = "h2"`,
+direct relative-basis pricing with advisory 3Y covariance & bounded AR(1) VIX scaling,
+pole-free grouped attribution, on-manifold severity ladders, coherent multi-factor
+adjustments, US Treasury CSV fallback, fixed peak-to-trough event windows
+`events_version = "5be8155aae73"`, and frontend unit/L&S/FX/merge precision fixes,
+initial JS `98.00 / 100 KiB`; Phase 62: admin-only saved portfolio CRUD for weights
+and MTM shares with sidebar/Library UI and strict visitor isolation, plus an embedded
+admin-only OAuth 2.1 + PKCE + DCR Streamable HTTP MCP server at `/mcp`; Phase 63:
+admin-only zero-LLM factor-risk & stress-aware portfolio optimizer across 6 goal-first
+presets, candidate hedge sleeves, Risk-vs-Turnover frontier, HTTP/SSE routes, 20th MCP
+tool `optimize_portfolio` + 3rd prompt, and lazy bilingual UI; Phase 64: end-to-end
+security & software engineering hardening across auth/OAuth/MCP/HTTP/Firestore/math/
+frontend/Docker/CI — expiring cookies, API CSRF guard, real OAuth revocation, `/mcp`
+Origin & batch guards, IPv6 `/64` rate limiting, strict `script-src 'self'` CSP via
+`/boot.js`, bounded HTTP/SSE reads, budget cancellation cleanup, non-root container,
+full admin→visitor state isolation — plus first-class top-level admin **Optimize**
+studio tab with live frontier-synced trade sheet & factor shifts, initial JS
+`99.54 / 100 KiB`).
 The full append-only log — one dated entry per phase with scope and rationale —
 lives in [docs/agents/phase-log.md](docs/agents/phase-log.md).

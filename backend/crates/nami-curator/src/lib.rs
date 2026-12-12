@@ -1,11 +1,11 @@
 //! Nightly curated factor-store builder & fail-closed QA circuit breakers.
 //!
 //! Fetches universe-level weekly factor history (from Monday-snapped `1999-01-04`),
-//! 31×26 historical event returns (reusing verified prior snapshots on matching
+//! 31×28 historical event returns (reusing verified prior snapshots on matching
 //! versions), trailing 156w Ledoit-Wolf shrunk covariance + orthogonal diagnostics,
 //! regime indicators (`^VIX`, `^VIX3M`, `^TNX`), 6 public FRED daily macro series,
-//! and T-1 display FX rates (`JPY`, `EUR`, `GBP`), enforces 5 blocking + 3 advisory
-//! QA gates, and publishes immutable versioned snapshots under `curated_factors/v2/`.
+//! and T-1 display FX rates (`JPY`, `EUR`, `GBP`, `SGD`, `HKD`), enforces 5 blocking + 3 advisory
+//! QA gates, and publishes immutable versioned snapshots under `curated_factors/v3/`.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,13 +24,14 @@ use nami_core::matrix::{CovarianceMatrix, EventReturnsMatrix, TimeSeriesMatrix};
 use nami_core::schemas::DisplayFxRatesResponse;
 use nami_core::traits::{CuratedFactorStore, MarketDataProvider};
 use nami_core::universe::{
-    factor_name_by_ticker, factor_names, factor_tickers, factor_universe_version, FACTORS,
+    factor_name_by_ticker, factor_names, factor_tickers, factor_unit_for_column,
+    factor_universe_version, FactorReturnUnit, FACTORS,
 };
 use nami_core::MARKET_CACHE_VERSION;
 use nami_data::{
     cacheable_event_matrix, fetch_event_returns_matrix, fetch_fred_macro_curves,
-    fetch_regime_indicators, healthy_event_matrix, transient_hole_events, WarmCache,
-    DISPLAY_FX_CURRENCIES, FRED_MACRO_SERIES, REGIME_INDICATOR_TICKERS,
+    fetch_mof_jgb_curves, fetch_regime_indicators, healthy_event_matrix, transient_hole_events,
+    WarmCache, DISPLAY_FX_CURRENCIES, FRED_MACRO_SERIES, MOF_JGB_SERIES, REGIME_INDICATOR_TICKERS,
 };
 use nami_math::regime::compute_orthogonal_diagnostics;
 use nami_math::shrunk_covariance;
@@ -44,10 +45,10 @@ pub const DEFAULT_HISTORY_START: NaiveDate = match NaiveDate::from_ymd_opt(1999,
 pub const DEFAULT_LOOKBACK_WEEKS: usize = 156;
 pub const REGIME_CURATED_LOOKBACK_WEEKS: usize = 104;
 pub const MAX_ETF_ABS_WEEKLY_RETURN: f64 = 0.60;
-pub const MAX_MACRO_ABS_WEEKLY_RETURN: f64 = 2.50;
+pub const MAX_LOG_MACRO_ABS_WEEKLY_CHANGE: f64 = 1.50;
+pub const MAX_YIELD_ABS_WEEKLY_CHANGE: f64 = 0.05;
 pub const MAX_COV_CONDITION_NUMBER: f64 = 1e7;
 pub const MAX_BAR_STALENESS_CALENDAR_DAYS: i64 = 10;
-pub const MACRO_LEVEL_FACTORS: &[&str] = &["VIX", "TNX", "OIL", "DXY"];
 
 /// Snap any date back to the Monday of its ISO week (`Mon -> Mon`, `Fri -> prior Mon`).
 pub fn snap_to_monday(date: NaiveDate) -> NaiveDate {
@@ -62,8 +63,11 @@ pub struct CurateOptions {
     pub lookback_weeks: usize,
     pub dry_run: bool,
     pub skip_fred: bool,
+    pub skip_jgb: bool,
     pub refresh_events: bool,
     pub fred_base_url: Option<String>,
+    pub jgb_historical_url: Option<String>,
+    pub jgb_current_url: Option<String>,
 }
 
 impl Default for CurateOptions {
@@ -74,8 +78,11 @@ impl Default for CurateOptions {
             lookback_weeks: DEFAULT_LOOKBACK_WEEKS,
             dry_run: false,
             skip_fred: false,
+            skip_jgb: false,
             refresh_events: false,
             fred_base_url: None,
+            jgb_historical_url: None,
+            jgb_current_url: None,
         }
     }
 }
@@ -226,11 +233,11 @@ fn check_factor_return_plausibility(
         .filter(|v| v.is_infinite())
         .count();
 
-    let macro_set: HashSet<&str> = MACRO_LEVEL_FACTORS.iter().copied().collect();
     let trailing_52 = trailing_rows(trailing_complete, 52);
     let mut trailing_52w_non_finite = 0usize;
     let mut max_abs_etf = 0.0_f64;
     let mut max_abs_macro = 0.0_f64;
+    let mut max_abs_yield = 0.0_f64;
     let mut outliers: Vec<Value> = Vec::new();
 
     for (ri, row) in trailing_52.rows.iter().enumerate() {
@@ -242,25 +249,39 @@ fn check_factor_return_plausibility(
             }
             let col = &trailing_52.columns[ci];
             let abs_v = val.abs();
-            if macro_set.contains(col.as_str()) {
-                max_abs_macro = max_abs_macro.max(abs_v);
-                if abs_v > MAX_MACRO_ABS_WEEKLY_RETURN {
-                    outliers.push(json!({
-                        "date": dt.format("%Y-%m-%d").to_string(),
-                        "factor": col,
-                        "value": val,
-                        "limit": MAX_MACRO_ABS_WEEKLY_RETURN,
-                    }));
+            match factor_unit_for_column(col) {
+                FactorReturnUnit::YieldChange => {
+                    max_abs_yield = max_abs_yield.max(abs_v);
+                    if abs_v > MAX_YIELD_ABS_WEEKLY_CHANGE {
+                        outliers.push(json!({
+                            "date": dt.format("%Y-%m-%d").to_string(),
+                            "factor": col,
+                            "value": val,
+                            "limit": MAX_YIELD_ABS_WEEKLY_CHANGE,
+                        }));
+                    }
                 }
-            } else {
-                max_abs_etf = max_abs_etf.max(abs_v);
-                if abs_v > MAX_ETF_ABS_WEEKLY_RETURN {
-                    outliers.push(json!({
-                        "date": dt.format("%Y-%m-%d").to_string(),
-                        "factor": col,
-                        "value": val,
-                        "limit": MAX_ETF_ABS_WEEKLY_RETURN,
-                    }));
+                FactorReturnUnit::LogReturn => {
+                    max_abs_macro = max_abs_macro.max(abs_v);
+                    if abs_v > MAX_LOG_MACRO_ABS_WEEKLY_CHANGE {
+                        outliers.push(json!({
+                            "date": dt.format("%Y-%m-%d").to_string(),
+                            "factor": col,
+                            "value": val,
+                            "limit": MAX_LOG_MACRO_ABS_WEEKLY_CHANGE,
+                        }));
+                    }
+                }
+                FactorReturnUnit::SimpleReturn => {
+                    max_abs_etf = max_abs_etf.max(abs_v);
+                    if abs_v > MAX_ETF_ABS_WEEKLY_RETURN {
+                        outliers.push(json!({
+                            "date": dt.format("%Y-%m-%d").to_string(),
+                            "factor": col,
+                            "value": val,
+                            "limit": MAX_ETF_ABS_WEEKLY_RETURN,
+                        }));
+                    }
                 }
             }
         }
@@ -272,7 +293,7 @@ fn check_factor_return_plausibility(
         && outliers.is_empty();
     let detail = if passed {
         format!(
-            "Trailing {}w clean; max |r| ETF={max_abs_etf:.3} (<= {MAX_ETF_ABS_WEEKLY_RETURN:.2}), macro={max_abs_macro:.3} (<= {MAX_MACRO_ABS_WEEKLY_RETURN:.2})",
+            "Trailing {}w clean; max |r| ETF={max_abs_etf:.3} (<= {MAX_ETF_ABS_WEEKLY_RETURN:.2}), log-macro={max_abs_macro:.3} (<= {MAX_LOG_MACRO_ABS_WEEKLY_CHANGE:.2}), yield={max_abs_yield:.4} (<= {MAX_YIELD_ABS_WEEKLY_CHANGE:.2})",
             trailing_52.n_rows()
         )
     } else {
@@ -294,6 +315,7 @@ fn check_factor_return_plausibility(
             "total_inf_cells": total_inf_cells,
             "max_abs_etf_return": (max_abs_etf * 1e6).round() / 1e6,
             "max_abs_macro_return": (max_abs_macro * 1e6).round() / 1e6,
+            "max_abs_yield_change": (max_abs_yield * 1e6).round() / 1e6,
             "outliers": outliers,
         }),
     }
@@ -584,6 +606,90 @@ fn check_fred_curves_fresh(
     )
 }
 
+fn check_jgb_curves_fresh(
+    jgb: Option<&TimeSeriesMatrix>,
+    as_of: NaiveDate,
+    skip_jgb: bool,
+) -> (CuratedQaCheck, usize, Option<String>) {
+    let expected = MOF_JGB_SERIES.len();
+    if skip_jgb {
+        return (
+            CuratedQaCheck {
+                name: "jgb_curves_fresh".to_string(),
+                blocking: false,
+                passed: true,
+                detail: "MOF JGB fetch skipped via --skip-jgb".to_string(),
+                metrics: json!({
+                    "expected_series_count": expected,
+                    "present_series_count": 0,
+                    "skipped": true,
+                }),
+            },
+            0,
+            None,
+        );
+    }
+
+    let Some(mat) = jgb.filter(|m| !m.is_empty()) else {
+        return (
+            CuratedQaCheck {
+                name: "jgb_curves_fresh".to_string(),
+                blocking: false,
+                passed: false,
+                detail: "MOF JGB curves unavailable".to_string(),
+                metrics: json!({
+                    "expected_series_count": expected,
+                    "present_series_count": 0,
+                }),
+            },
+            0,
+            None,
+        );
+    };
+
+    let present: Vec<&str> = MOF_JGB_SERIES
+        .iter()
+        .map(|(_, col)| *col)
+        .filter(|col| {
+            mat.col_index(col)
+                .is_some_and(|ci| mat.rows.iter().any(|r| r[ci].is_finite()))
+        })
+        .collect();
+    let latest_obs = mat.dates.iter().copied().max();
+    let lag = latest_obs.map(|d| (as_of - d).num_days());
+    let latest_str = latest_obs.map(|d| d.format("%Y-%m-%d").to_string());
+    let passed = present.len() >= 3 && lag.is_some_and(|l| l <= 14);
+    let detail = match (passed, lag, latest_str.as_deref()) {
+        (true, Some(l), Some(ls)) => format!(
+            "{}/{expected} MOF JGB tenors present; latest {ls} ({l}d lag)",
+            present.len()
+        ),
+        (false, Some(l), Some(ls)) => format!(
+            "{}/{expected} MOF JGB tenors present; latest {ls} ({l}d lag)",
+            present.len()
+        ),
+        _ => format!("{}/{expected} MOF JGB tenors available", present.len()),
+    };
+
+    (
+        CuratedQaCheck {
+            name: "jgb_curves_fresh".to_string(),
+            blocking: false,
+            passed,
+            detail,
+            metrics: json!({
+                "expected_series_count": expected,
+                "present_series_count": present.len(),
+                "present_series": present,
+                "latest_obs_date": latest_str,
+                "staleness_days": lag,
+            }),
+        },
+        present.len(),
+        latest_str,
+    )
+}
+
 fn check_display_fx_fresh(fx: Option<&DisplayFxRatesResponse>) -> CuratedQaCheck {
     let Some(resp) = fx else {
         return CuratedQaCheck {
@@ -665,7 +771,7 @@ pub async fn curate_factors(
     let universe_ver = factor_universe_version().to_string();
     let registry = load_events()?;
 
-    // 1. Weekly factor history (26 factors, Monday-snapped from 1999-01-04).
+    // 1. Weekly factor history (28 factors, Monday-snapped from 1999-01-04).
     let raw_prices = market
         .fetch_weekly_prices(&factor_tickers(), Some(snapped_start), Some(yf_end), None)
         .await?;
@@ -676,7 +782,7 @@ pub async fn curate_factors(
         .filter(|name| renamed_prices.col_index(name).is_some())
         .collect();
     let factor_prices_weekly = renamed_prices.select_columns(&ordered_cols, false);
-    let factor_returns_weekly = factor_prices_weekly.pct_change_weekly();
+    let factor_returns_weekly = factor_prices_weekly.compute_factor_returns_weekly();
 
     let complete_all = factor_returns_weekly.dropna_any_rows();
     let trailing_complete = trailing_rows(&complete_all, opts.lookback_weeks);
@@ -705,7 +811,7 @@ pub async fn curate_factors(
         };
     let orthogonal_diagnostics = compute_orthogonal_diagnostics(&trailing_complete);
 
-    // 3. 31x26 historical event matrix (reuse prior verified snapshot when versions match).
+    // 3. 31x28 historical event matrix (reuse prior verified snapshot when versions match).
     let mut event_matrix_reused = false;
     let mut reused_matrix: Option<EventReturnsMatrix> = None;
     if !opts.refresh_events {
@@ -729,8 +835,8 @@ pub async fn curate_factors(
         }
     };
 
-    // 4. Advisory datasets in parallel: regime indicators, FRED macro curves, display FX.
-    let (regime_indicators, macro_curves_fred, display_fx_rates) = tokio::join!(
+    // 4. Advisory datasets in parallel: regime indicators, FRED curves, MOF JGB curves, display FX.
+    let (regime_indicators, macro_curves_fred, macro_curves_jgb, display_fx_rates) = tokio::join!(
         fetch_regime_indicators(Some(yf_end), REGIME_CURATED_LOOKBACK_WEEKS, market),
         async {
             if opts.skip_fred {
@@ -750,10 +856,29 @@ pub async fn curate_factors(
                 }
             }
         },
+        async {
+            if opts.skip_jgb {
+                None
+            } else {
+                let mat = fetch_mof_jgb_curves(
+                    http_client,
+                    opts.jgb_historical_url.as_deref(),
+                    opts.jgb_current_url.as_deref(),
+                    Some(snapped_start),
+                    Some(as_of),
+                )
+                .await;
+                if mat.is_empty() {
+                    None
+                } else {
+                    Some(mat)
+                }
+            }
+        },
         fetch_display_fx_bundle(market, as_of),
     );
 
-    // 5. Evaluate 5 blocking + 3 advisory QA gates.
+    // 5. Evaluate 5 blocking + 4 advisory QA gates.
     let c1 = check_factor_columns_complete(&factor_prices_weekly, &factor_returns_weekly);
     let c2 = check_factor_history_depth(
         &factor_prices_weekly,
@@ -772,9 +897,11 @@ pub async fn curate_factors(
     let c6 = check_regime_indicators_fresh(regime_indicators.as_ref(), as_of);
     let (c7, fred_series_count, fred_as_of_date) =
         check_fred_curves_fresh(macro_curves_fred.as_ref(), as_of, opts.skip_fred);
+    let (c8_jgb, jgb_series_count, jgb_as_of_date) =
+        check_jgb_curves_fresh(macro_curves_jgb.as_ref(), as_of, opts.skip_jgb);
     let c8 = check_display_fx_fresh(display_fx_rates.as_ref());
 
-    let checks = vec![c1, c2, c3, cov_stats.check, c5, c6, c7, c8];
+    let checks = vec![c1, c2, c3, cov_stats.check, c5, c6, c7, c8_jgb, c8];
     let blocking_failures: Vec<String> = checks
         .iter()
         .filter(|c| c.blocking && !c.passed)
@@ -797,6 +924,8 @@ pub async fn curate_factors(
         event_count: event_returns_matrix.event_ids.len(),
         fred_series_count,
         fred_as_of_date,
+        jgb_series_count,
+        jgb_as_of_date,
         factor_universe_version: universe_ver,
         events_version: ev_ver,
         market_cache_version: MARKET_CACHE_VERSION.to_string(),
@@ -853,6 +982,7 @@ pub async fn curate_factors(
         event_returns_matrix,
         regime_indicators,
         macro_curves_fred,
+        macro_curves_jgb,
         display_fx_rates,
     };
     let published_manifest = store.publish_snapshot(&bundle).await?;
@@ -881,6 +1011,7 @@ where
         match items[i].as_str() {
             "--dry-run" => opts.dry_run = true,
             "--skip-fred" => opts.skip_fred = true,
+            "--skip-jgb" => opts.skip_jgb = true,
             "--refresh-events" => opts.refresh_events = true,
             "--as-of" => {
                 i += 1;
@@ -1076,6 +1207,10 @@ mod tests {
                         155.0
                     } else if t == "EURUSD=X" {
                         1.08
+                    } else if t == "USDSGD=X" {
+                        1.32
+                    } else if t == "USDHKD=X" {
+                        7.78
                     } else if t == "GBPUSD=X" {
                         1.28
                     } else {
@@ -1122,8 +1257,11 @@ mod tests {
             lookback_weeks: 156,
             dry_run: false,
             skip_fred: true,
+            skip_jgb: true,
             refresh_events: false,
             fred_base_url: None,
+            jgb_historical_url: None,
+            jgb_current_url: None,
         };
 
         let first = curate_factors(&opts, &market, &store, &client)
@@ -1136,7 +1274,7 @@ mod tests {
         );
         assert!(first.published_to_store);
         assert!(!first.event_matrix_reused);
-        assert_eq!(first.manifest.factor_count, 26);
+        assert_eq!(first.manifest.factor_count, 28);
         assert_eq!(first.manifest.event_count, 31);
         assert!(first.manifest.storage_bytes_total > 0);
         // Verify Friday start was snapped back to Monday 1998-12-28 on factor fetch.
@@ -1172,6 +1310,7 @@ mod tests {
         let opts = CurateOptions {
             as_of: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
             skip_fred: true,
+            skip_jgb: true,
             ..CurateOptions::default()
         };
         let good = curate_factors(&opts, &good_market, &store, &client)
@@ -1187,6 +1326,7 @@ mod tests {
         let bad_opts = CurateOptions {
             as_of: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
             skip_fred: true,
+            skip_jgb: true,
             ..CurateOptions::default()
         };
         let bad = curate_factors(&bad_opts, &bad_market, &store, &client)

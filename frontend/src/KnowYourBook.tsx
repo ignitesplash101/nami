@@ -1,12 +1,18 @@
-import { ArrowUpRight, Download, RotateCcw, Search, Sparkles } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { ArrowUpRight, Download, RotateCcw, Search, Sparkles, Wand2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { completeShocks } from "./api";
-import { buildBookProfileRows, formatCurrency, formatPercent, formatSignedCurrency } from "./charts";
+import {
+  bookExposureSortMagnitude,
+  buildBookProfileRows,
+  formatCurrency,
+  formatPercent,
+  formatSignedCurrency
+} from "./charts";
 import { ChoiceGroup } from "./ChoiceGroup";
 import { GLOSSARY } from "./copy/glossary";
 import { InfoTip } from "./copy/InfoTip";
 import { csvFilename, downloadCsv } from "./csv";
-import { factorDisplayName } from "./factors";
+import { factorDisplayName, factorUnit, formatFactorShock } from "./factors";
 import { FullscreenButton } from "./FullscreenButton";
 import { useLanguage } from "./i18n";
 import { StressPackBody } from "./panels/StressPackBody";
@@ -26,9 +32,9 @@ import { useFullscreen } from "./useFullscreen";
 type BookTab = "profile" | "stressPack" | "events" | "sandbox";
 
 const SANDBOX_PRESETS: Array<{ key: string; label: string; shocks: Record<string, number> }> = [
-  { key: "crash", label: "Equity Crash", shocks: { SPY: -0.15, XLK: -0.2, VIX: 0.6, HYG: -0.08 } },
-  { key: "rates", label: "Rates Surge", shocks: { TNX: 0.25, XLK: -0.12, XLRE: -0.14, HYG: -0.06 } },
-  { key: "oil", label: "Oil & Inflation", shocks: { OIL: 0.35, TNX: 0.15, SPY: -0.08, XLE: 0.14 } },
+  { key: "crash", label: "Equity Crash", shocks: { SPY: -0.15, XLK: -0.2, VIX: 0.5, HYG: -0.08 } },
+  { key: "rates", label: "Rates Surge", shocks: { TNX: 0.01, XLK: -0.12, XLRE: -0.14, HYG: -0.06 } },
+  { key: "oil", label: "Oil & Inflation", shocks: { OIL: 0.3, TNX: 0.006, SPY: -0.08, XLE: 0.14 } },
   { key: "flight", label: "Flight to Quality", shocks: { SPY: -0.12, GLD: 0.1, SHY: 0.02, HYG: -0.1 } }
 ];
 
@@ -58,8 +64,10 @@ export function KnowYourBook({
   factorMeta,
   nav = null,
   currency = "USD",
+  canCustomPortfolio = false,
   onSeedFromEvent,
-  onSeedFromStressPack
+  onSeedFromStressPack,
+  onOpenOptimize
 }: {
   bookName?: string;
   bookDescription?: string;
@@ -77,8 +85,10 @@ export function KnowYourBook({
   factorMeta: FactorMetadataMap;
   nav?: number | null;
   currency?: string;
+  canCustomPortfolio?: boolean;
   onSeedFromEvent?: (event: EventReplayRow) => void;
   onSeedFromStressPack?: (row: StressPackScenarioRow) => void;
+  onOpenOptimize?: () => void;
 }) {
   const { lang, t } = useLanguage();
   const [tab, setTab] = useState<BookTab>("profile");
@@ -95,7 +105,7 @@ export function KnowYourBook({
     <section
       className="result-card know-book fullscreen-surface"
       ref={ref}
-      aria-label="Understand this book"
+      aria-label={lang === "ja" ? "このポートフォリオを分析" : "Understand this book"}
     >
       {bookName ? (
         <div className="book-context">
@@ -111,6 +121,16 @@ export function KnowYourBook({
               {t("Benchmark:")} <code>{benchmark}</code>
             </p>
           ) : null}
+          {canCustomPortfolio && onOpenOptimize ? (
+            <button
+              type="button"
+              className="ghost-button book-optimize-bridge"
+              onClick={onOpenOptimize}
+            >
+              <Wand2 size={14} aria-hidden="true" />
+              <span>{lang === "ja" ? "このブックを最適化 →" : "Optimize this book →"}</span>
+            </button>
+          ) : null}
         </div>
       ) : null}
       <div className="card-heading">
@@ -121,7 +141,7 @@ export function KnowYourBook({
         </div>
         <div className="card-heading-actions">
           <ChoiceGroup<BookTab>
-            ariaLabel="Pre-run analytic"
+            ariaLabel={lang === "ja" ? "事前分析メニュー" : "Pre-run analytic"}
             className="segmented"
             value={tab}
             onChange={setTab}
@@ -169,7 +189,7 @@ export function KnowYourBook({
       ) : null}
 
       {tab === "profile" && profile ? (
-        <ProfileBody profile={profile} factorMeta={factorMeta} />
+        <ProfileBody profile={profile} bookName={bookName} factorMeta={factorMeta} />
       ) : null}
       {tab === "stressPack" ? (
         <StressPackBody
@@ -180,13 +200,14 @@ export function KnowYourBook({
           factorMeta={factorMeta}
           nav={nav}
           currency={currency}
+          canCustomPortfolio={canCustomPortfolio}
           onRunActiveBook={() => onStressPack?.()}
           onRunCustomHoldings={(spec) => onStressPack?.(spec)}
           onSeedScenario={onSeedFromStressPack}
         />
       ) : null}
       {tab === "events" && replay ? (
-        <EventsBody replay={replay} onSeedFromEvent={onSeedFromEvent} />
+        <EventsBody replay={replay} bookName={bookName} onSeedFromEvent={onSeedFromEvent} />
       ) : null}
       {tab === "sandbox" && profile ? (
         <SandboxBody profile={profile} factorMeta={factorMeta} nav={nav} currency={currency} />
@@ -197,9 +218,11 @@ export function KnowYourBook({
 
 function ProfileBody({
   profile,
+  bookName,
   factorMeta
 }: {
   profile: BookProfile;
+  bookName?: string;
   factorMeta: FactorMetadataMap;
 }) {
   const { lang, ja, t } = useLanguage();
@@ -216,38 +239,52 @@ function ProfileBody({
     [profile.factor_exposures, lang, ja, factorMeta]
   );
   const maxAbs = useMemo(
-    () => Math.max(...rows.map((row) => Math.abs(row.exposure)), 1e-9),
+    () => Math.max(...rows.map((row) => bookExposureSortMagnitude(row.key, row.exposure)), 1e-9),
     [rows]
   );
   const betaGlossary = (lang === "ja" && ja?.glossary.portfolioBeta) || GLOSSARY.portfolioBeta;
   const r2Glossary = (lang === "ja" && ja?.glossary.rSquaredAdj) || GLOSSARY.rSquaredAdj;
   const idioGlossary = (lang === "ja" && ja?.glossary.idioVolWeekly) || GLOSSARY.idioVolWeekly;
+  const displayBookName = bookName || profile.portfolio_name;
   return (
-    <div className="know-book-body book-profile-layout" aria-label="Book profile">
+    <div
+      className="know-book-body book-profile-layout"
+      aria-label={lang === "ja" ? "ブック分析" : "Book profile"}
+    >
       <div className="book-profile-summary">
         <p className="muted book-profile-asof">
           {lang === "ja"
-            ? `${profile.portfolio_name} · 基準日 ${profile.as_of} · ${profile.n_factors} ファクター`
-            : `${profile.portfolio_name} · as of ${profile.as_of} · ${profile.n_factors} factors`}
+            ? `${displayBookName} · 基準日 ${profile.as_of} · ${profile.n_factors} ファクター`
+            : `${displayBookName} · as of ${profile.as_of} · ${profile.n_factors} factors`}
         </p>
-        <div className="exposure-bars" role="list" aria-label="Portfolio factor exposures">
-          {rows.map((row) => (
-            <div key={row.key} className="exposure-bar-row" role="listitem">
-              <span className="exposure-bar-label">{row.label}</span>
-              <span className="exposure-bar-track" aria-hidden="true">
-                <span
-                  className={`exposure-bar-fill ${row.exposure < 0 ? "neg" : "pos"}`}
-                  style={{ width: `${(Math.abs(row.exposure) / maxAbs) * 100}%` }}
-                />
-              </span>
-              <span className="exposure-bar-value">{row.exposure.toFixed(2)}</span>
-            </div>
-          ))}
+        <div
+          className="exposure-bars"
+          role="list"
+          aria-label={lang === "ja" ? "ポートフォリオのファクター感応度" : "Portfolio factor exposures"}
+        >
+          {rows.map((row) => {
+            const isYield = factorUnit(factorMeta, row.key) === "yield_change";
+            const mag = bookExposureSortMagnitude(row.key, row.exposure);
+            return (
+              <div key={row.key} className="exposure-bar-row" role="listitem">
+                <span className="exposure-bar-label">{row.label}</span>
+                <span className="exposure-bar-track" aria-hidden="true">
+                  <span
+                    className={`exposure-bar-fill ${row.exposure < 0 ? "neg" : "pos"}`}
+                    style={{ width: `${(mag / maxAbs) * 100}%` }}
+                  />
+                </span>
+                <span className="exposure-bar-value">
+                  {isYield ? `${row.exposure.toFixed(2)}% / +100bp` : row.exposure.toFixed(2)}
+                </span>
+              </div>
+            );
+          })}
         </div>
         <p className="hint">
           {lang === "ja"
-            ? `各ファクターが1%動いたときのポートフォリオ感応度（上位 ${rows.length} / ${profile.n_factors}）`
-            : `How hard a 1% move in each factor would hit this book (top ${rows.length} of ${profile.n_factors} by size)`}
+            ? `各ファクター感応度（株式・マクロは+1%あたり、金利TNXは+100bpsあたり・同等変動幅で上位 ${rows.length} / ${profile.n_factors} を表示）`
+            : `Sensitivity per +1% factor move (yields per +100 bps; top ${rows.length} of ${profile.n_factors} ranked on comparable move scale)`}
           <InfoTip label="About portfolio beta">
             {betaGlossary.detail} ±{formatPercent(profile.idio_band_weekly)}{" "}
             {lang === "ja"
@@ -322,6 +359,19 @@ function SandboxBody({
   const [completion, setCompletion] = useState<ShockCompletionResponse | null>(null);
   const [completing, setCompleting] = useState(false);
   const [completeError, setCompleteError] = useState<string | null>(null);
+  const completeGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      completeGenRef.current += 1;
+    };
+  }, []);
+  useEffect(() => {
+    completeGenRef.current += 1;
+    setCompleting(false);
+  }, [profile]);
 
   const totalPnl = useMemo(() => {
     let sum = 0;
@@ -364,27 +414,37 @@ function SandboxBody({
       if (Math.abs(v) > 1e-6) anchors[k] = v;
     }
     if (!Object.keys(anchors).length) return;
+    const gen = ++completeGenRef.current;
     setCompleting(true);
     setCompleteError(null);
     try {
       const resp = await completeShocks({
         anchors,
         horizon_weeks: 4,
+        as_of_date: profile.as_of,
         exposures: profile.factor_exposures
       });
+      if (!mountedRef.current || completeGenRef.current !== gen) return;
       setCompletion(resp);
-      // Merge completed shocks (rounded to nearest 0.1% for readable sliders)
+      // Retain low-vol factor moves (SHY, TNX in bps) rather than dropping <0.5%.
       const next: Record<string, number> = {};
       for (const [k, v] of Object.entries(resp.completed_shocks)) {
-        if (k in profile.factor_exposures && Math.abs(v) >= 0.005) {
-          next[k] = Math.round(v * 100) / 100;
+        if (!(k in profile.factor_exposures) || Math.abs(v) < 1e-4) continue;
+        const unit = factorUnit(factorMeta, k);
+        if (unit === "yield_change") {
+          const roundedBps = Math.round((v * 10_000) / 5) * 5;
+          if (roundedBps !== 0) next[k] = roundedBps / 10_000;
+        } else {
+          const rounded = Math.round(v * 1000) / 1000;
+          if (Math.abs(rounded) >= 1e-4) next[k] = rounded;
         }
       }
       setShocks(next);
     } catch (exc) {
+      if (!mountedRef.current || completeGenRef.current !== gen) return;
       setCompleteError(exc instanceof Error ? exc.message : String(exc));
     } finally {
-      setCompleting(false);
+      if (mountedRef.current && completeGenRef.current === gen) setCompleting(false);
     }
   }
 
@@ -444,10 +504,14 @@ function SandboxBody({
                       ? "極端イベント"
                       : "テール領域"
                 : completion.plausibility_band}{" "}
-              · d = {completion.mahalanobis_distance.toFixed(1)} · p{" "}
-              {completion.chi2_tail_prob < 0.001
+              · d = {completion.mahalanobis_distance.toFixed(1)} ·{" "}
+              {completion.student_t_tail_prob != null ? "p(t₅)" : "p"}{" "}
+              {(completion.student_t_tail_prob ?? completion.chi2_tail_prob) < 0.001
                 ? "<0.1%"
-                : formatPercent(completion.chi2_tail_prob, 1)}
+                : formatPercent(
+                    completion.student_t_tail_prob ?? completion.chi2_tail_prob,
+                    1
+                  )}
             </span>
           ) : null}
         </div>
@@ -494,6 +558,33 @@ function SandboxBody({
         ) : null}
       </div>
       {completeError ? <p className="field-note stress-pack-error">{completeError}</p> : null}
+      {completion?.tensioned_shocks && completion.tensioned_shocks.length > 0 ? (
+        <div className="coherence-implied">
+          <span className="coherence-implied-label">
+            {t("Largest conditional tensions (proposed vs. covariance-implied):")}
+          </span>
+          <div className="coherence-implied-chips">
+            {completion.tensioned_shocks.slice(0, 5).map((item) => {
+              const jaF = lang === "ja" ? ja?.factors[item.factor] : undefined;
+              const fLabel = jaF
+                ? `${jaF.short} (${item.factor})`
+                : factorDisplayName(factorMeta, item.factor, "short");
+              return (
+                <span key={item.factor} className="stress-pack-driver-chip">
+                  {fLabel} {formatFactorShock(item.factor, item.proposed_shock, factorMeta, 1)}{" "}
+                  {lang === "ja" ? "vs 推計" : "vs"}{" "}
+                  {formatFactorShock(item.factor, item.conditional_expected, factorMeta, 1)} (
+                  <strong className="coherence-tension-z">
+                    {item.conditional_z > 0 ? "+" : ""}
+                    {item.conditional_z.toFixed(1)}σ
+                  </strong>
+                  )
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
 
       <div className="sandbox-grid">
         {activeKeys.map((key) => {
@@ -504,9 +595,14 @@ function SandboxBody({
           const label = jaFactor
             ? `${jaFactor.short} (${key})`
             : factorDisplayName(factorMeta, key, "short");
-          const isMacroLevel = key === "VIX" || key === "TNX" || key === "OIL";
-          const minPct = isMacroLevel ? -50 : -40;
-          const maxPct = isMacroLevel ? 100 : 40;
+          const unit = factorUnit(factorMeta, key);
+          const isBps = unit === "yield_change";
+          const isHighVolMacro = key === "VIX" || key === "OIL";
+          const isShy = key === "SHY";
+          const sliderMin = isBps ? -200 : isShy ? -5 : isHighVolMacro ? -50 : -40;
+          const sliderMax = isBps ? 200 : isShy ? 5 : isHighVolMacro ? 100 : 40;
+          const sliderStep = isBps ? 5 : 0.1;
+          const sliderValue = isBps ? Math.round(shock * 10_000) : Number((shock * 100).toFixed(1));
           const isActive = Math.abs(shock) > 1e-6;
           const origin: "anchor" | "implied" | null =
             completion && isActive
@@ -534,21 +630,24 @@ function SandboxBody({
               </div>
               <input
                 type="range"
-                min={minPct}
-                max={maxPct}
-                step={1}
-                value={Math.round(shock * 100)}
-                aria-label={`${label} shock percent`}
+                min={sliderMin}
+                max={sliderMax}
+                step={sliderStep}
+                value={sliderValue}
+                aria-label={`${label} shock ${isBps ? "bps" : "percent"}`}
                 onChange={(event) => {
-                  const pct = Number(event.target.value);
-                  setShocks((prev) => ({ ...prev, [key]: pct / 100 }));
+                  const raw = Number(event.target.value);
+                  setShocks((prev) => ({
+                    ...prev,
+                    [key]: isBps ? raw / 10_000 : raw / 100
+                  }));
                   setCompletion(null);
                   setCompleteError(null);
                 }}
               />
               <div className="sandbox-row-bottom">
                 <span>
-                  {t("Shock")}: <strong>{signedPercent(shock)}</strong>
+                  {t("Shock")}: <strong>{formatFactorShock(key, shock, factorMeta, 2)}</strong>
                 </span>
                 <span className={contrib < 0 ? "loss" : contrib > 0 ? "gain" : "muted"}>
                   {signedPercent(contrib)}
@@ -564,9 +663,11 @@ function SandboxBody({
 
 function EventsBody({
   replay,
+  bookName,
   onSeedFromEvent
 }: {
   replay: EventsReplay;
+  bookName?: string;
   onSeedFromEvent?: (event: EventReplayRow) => void;
 }) {
   const { lang, ja, t } = useLanguage();
@@ -618,21 +719,25 @@ function EventsBody({
   const pctOf = (value: number) => ((value - lo) / span) * 100;
   const zeroPct = pctOf(0);
 
+  const displayBookName = bookName || replay.portfolio_name;
   return (
-    <div className="know-book-body events-replay" aria-label="Historical event replay">
+    <div
+      className="know-book-body events-replay"
+      aria-label={lang === "ja" ? "歴史イベント再現" : "Historical event replay"}
+    >
       <div className="know-book-subhead">
         <p className="muted book-profile-asof">
           {filtered.length}/{replay.per_event.length}{" "}
           {lang === "ja"
-            ? `件の歴史イベント × ${replay.portfolio_name} · ${replay.as_of} 時点（損失が大きい順）`
-            : `historical events × ${replay.portfolio_name} · as of ${replay.as_of}, worst first`}
+            ? `件の歴史イベント × ${displayBookName} · ${replay.as_of} 時点（損失が大きい順）`
+            : `historical events × ${displayBookName} · as of ${replay.as_of}, worst first`}
         </p>
         <button
           type="button"
           className="ghost-button table-export-btn"
           onClick={exportCsv}
-          aria-label="Export event replay as CSV"
-          title="Export event replay as CSV"
+          aria-label={lang === "ja" ? "イベント再現結果をCSVで書き出し" : "Export event replay as CSV"}
+          title={lang === "ja" ? "イベント再現結果をCSVで書き出し" : "Export event replay as CSV"}
         >
           <Download size={13} /> CSV
         </button>

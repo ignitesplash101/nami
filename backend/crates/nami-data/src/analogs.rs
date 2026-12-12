@@ -13,10 +13,16 @@ use nami_core::traits::MarketDataProvider;
 use nami_core::universe::{factor_names, factor_tickers, FACTORS};
 
 pub const EVENT_FETCH_MAX_CONCURRENCY: usize = 8;
+/// Maximum calendar-day gap allowed between an event boundary and a factor's first/last
+/// finite bar inside the window (absorbs futures/FX/equity holiday offsets while still
+/// rejecting ETFs that launched mid-event).
+pub const EVENT_BOUNDARY_MAX_GAP_DAYS: i64 = 7;
 
-/// Fetch realized total factor returns over a historical event's exact-day window.
-/// Returns a length-26 vector ordered identically to `nami_core::universe::FACTORS`,
-/// with `f64::NAN` for factors whose ETF did not exist or had missing start/end bars.
+/// Fetch realized factor moves over a historical event's exact-day window.
+/// Returns a vector ordered identically to `nami_core::universe::FACTORS`, computing each
+/// column's period change from its own first and last finite trading bar inside the window
+/// (preventing futures/FX/holiday outer-join rows from zeroing out equity ETFs) and using
+/// each factor's configured [`nami_core::universe::FactorReturnUnit`].
 pub async fn fetch_event_returns(
     event: &HistoricalEvent,
     market: &dyn MarketDataProvider,
@@ -31,19 +37,34 @@ pub async fn fetch_event_returns(
         return Ok(vec![f64::NAN; FACTORS.len()]);
     }
 
-    let first_row = &prices.rows[0];
-    let last_row = &prices.rows[prices.rows.len() - 1];
-
     let mut out = Vec::with_capacity(FACTORS.len());
     for factor in FACTORS {
         let ret = match prices.col_index(factor.ticker) {
             Some(ci) => {
-                let first = first_row[ci];
-                let last = last_row[ci];
-                if first.is_finite() && last.is_finite() && first != 0.0 {
-                    last / first - 1.0
-                } else {
-                    f64::NAN
+                let first_obs = prices
+                    .dates
+                    .iter()
+                    .zip(prices.rows.iter())
+                    .find(|(_, row)| row[ci].is_finite())
+                    .map(|(&dt, row)| (dt, row[ci]));
+                let last_obs = prices
+                    .dates
+                    .iter()
+                    .zip(prices.rows.iter())
+                    .rev()
+                    .find(|(_, row)| row[ci].is_finite())
+                    .map(|(&dt, row)| (dt, row[ci]));
+
+                match (first_obs, last_obs) {
+                    (Some((d0, p0)), Some((d1, p1)))
+                        if d0 < d1
+                            && (d0 - event.start_date).num_days()
+                                <= EVENT_BOUNDARY_MAX_GAP_DAYS
+                            && (event.end_date - d1).num_days() <= EVENT_BOUNDARY_MAX_GAP_DAYS =>
+                    {
+                        factor.unit.period_change(p0, p1)
+                    }
+                    _ => f64::NAN,
                 }
             }
             None => f64::NAN,
@@ -183,13 +204,20 @@ mod tests {
             let s = start.unwrap();
             let e = end.unwrap();
             assert!(e > s);
-            // Return SPY and ^VIX only (all others missing -> NaN)
+            // Return SPY, ^VIX, and ^TNX (with a holiday boundary row where SPY is NaN on row 0
+            // to verify per-column boundary alignment + native unit transforms).
             let spy_end = if s == d(2020, 2, 19) { 70.0 } else { 90.0 };
             let vix_end = if s == d(2020, 2, 19) { 60.0 } else { 30.0 };
+            let tnx_end = if s == d(2020, 2, 19) { 0.80 } else { 2.80 };
+            let end_inclusive = e - Duration::days(1);
             Ok(TimeSeriesMatrix {
-                dates: vec![s, e - Duration::days(1)],
-                columns: vec!["SPY".to_string(), "^VIX".to_string()],
-                rows: vec![vec![100.0, 20.0], vec![spy_end, vix_end]],
+                dates: vec![s, s + Duration::days(1), end_inclusive],
+                columns: vec!["SPY".to_string(), "^VIX".to_string(), "^TNX".to_string()],
+                rows: vec![
+                    vec![f64::NAN, 20.0, 1.80],
+                    vec![100.0, 20.0, 1.80],
+                    vec![spy_end, vix_end, tnx_end],
+                ],
             })
         }
     }
@@ -217,20 +245,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mat.event_ids, ids);
-        assert_eq!(mat.factors.len(), 26);
+        assert_eq!(mat.factors.len(), 28);
 
         let spy_idx = mat.factors.iter().position(|f| f == "SPY").unwrap();
         let vix_idx = mat.factors.iter().position(|f| f == "VIX").unwrap();
+        let tnx_idx = mat.factors.iter().position(|f| f == "TNX").unwrap();
         let xlc_idx = mat.factors.iter().position(|f| f == "XLC").unwrap();
 
-        // e2 (index 0): SPY 100->90 (-0.10), VIX 20->30 (+0.50), XLC missing (NaN)
+        // e2 (index 0): SPY 100->90 (-0.10, surviving row-0 holiday NaN),
+        // VIX ln(30/20), TNX (2.80-1.80)/100 (+0.0100 = +100 bps), XLC missing (NaN)
         assert!((mat.rows[0][spy_idx] - (-0.10)).abs() < 1e-12);
-        assert!((mat.rows[0][vix_idx] - 0.50).abs() < 1e-12);
+        assert!((mat.rows[0][vix_idx] - (30.0_f64 / 20.0).ln()).abs() < 1e-12);
+        assert!((mat.rows[0][tnx_idx] - 0.01).abs() < 1e-12);
         assert!(mat.rows[0][xlc_idx].is_nan());
 
-        // e1 (index 1): SPY 100->70 (-0.30), VIX 20->60 (+2.00)
+        // e1 (index 1): SPY 100->70 (-0.30), VIX ln(60/20), TNX (0.80-1.80)/100 (-0.0100)
         assert!((mat.rows[1][spy_idx] - (-0.30)).abs() < 1e-12);
-        assert!((mat.rows[1][vix_idx] - 2.00).abs() < 1e-12);
+        assert!((mat.rows[1][vix_idx] - (60.0_f64 / 20.0).ln()).abs() < 1e-12);
+        assert!((mat.rows[1][tnx_idx] - (-0.01)).abs() < 1e-12);
     }
 
     #[tokio::test]

@@ -1,5 +1,29 @@
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveTime, Timelike, Utc, Weekday};
 use chrono_tz::America::New_York;
+
+use crate::errors::{NamiError, Result};
+
+/// Earliest historical market date supported by nami analytics and market-data windows.
+/// Rejects extreme ISO-8601 extended dates (e.g. `-262143-01-01`) before any date arithmetic runs.
+pub fn min_market_date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(1990, 1, 1).expect("valid constant 1990-01-01")
+}
+
+/// Validate a caller-supplied `as_of_date` / `market_date` against `[1990-01-01, latest_close]`.
+pub fn validate_market_date(date: NaiveDate, latest_close: NaiveDate) -> Result<NaiveDate> {
+    let min_date = min_market_date();
+    if date < min_date {
+        return Err(NamiError::Validation(format!(
+            "as_of_date ({date}) is earlier than the minimum supported market date ({min_date})."
+        )));
+    }
+    if date > latest_close {
+        return Err(NamiError::Validation(format!(
+            "as_of_date ({date}) cannot be later than the latest closed market date ({latest_close})."
+        )));
+    }
+    Ok(date)
+}
 
 /// Hand-curated NYSE full-day closures (2020-2030).
 /// Half-days (1pm close) are NOT included because daily closes still occur.
@@ -143,7 +167,10 @@ pub fn resolve_effective_market_date(requested: NaiveDate, today: NaiveDate) -> 
     }
     let mut candidate = requested;
     while !is_trading_day(candidate) {
-        candidate -= Duration::days(1);
+        let Some(prev) = candidate.checked_sub_days(Days::new(1)) else {
+            return candidate;
+        };
+        candidate = prev;
     }
     candidate
 }
@@ -159,10 +186,13 @@ pub fn latest_market_date_at(now_utc: DateTime<Utc>) -> NaiveDate {
     let mut candidate = if closed_today {
         today
     } else {
-        today - Duration::days(1)
+        today.checked_sub_days(Days::new(1)).unwrap_or(today)
     };
     while !is_trading_day(candidate) {
-        candidate -= Duration::days(1);
+        let Some(prev) = candidate.checked_sub_days(Days::new(1)) else {
+            break;
+        };
+        candidate = prev;
     }
     candidate
 }

@@ -28,10 +28,19 @@ const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const METADATA_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const JWT_LIFETIME_SECS: i64 = 3600;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CachedToken {
     access_token: String,
     expires_at: Instant,
+}
+
+impl std::fmt::Debug for CachedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedToken")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl CachedToken {
@@ -40,7 +49,7 @@ impl CachedToken {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum CredentialSource {
     ServiceAccount {
         client_email: String,
@@ -58,7 +67,38 @@ enum CredentialSource {
     },
 }
 
-#[derive(Debug, Deserialize)]
+impl std::fmt::Debug for CredentialSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ServiceAccount {
+                client_email,
+                token_uri,
+                ..
+            } => f
+                .debug_struct("ServiceAccount")
+                .field("client_email", client_email)
+                .field("private_key", &"[REDACTED]")
+                .field("token_uri", token_uri)
+                .finish(),
+            Self::AuthorizedUser {
+                client_id,
+                token_uri,
+                ..
+            } => f
+                .debug_struct("AuthorizedUser")
+                .field("client_id", client_id)
+                .field("client_secret", &"[REDACTED]")
+                .field("refresh_token", &"[REDACTED]")
+                .field("token_uri", token_uri)
+                .finish(),
+            Self::MetadataServer { url } => {
+                f.debug_struct("MetadataServer").field("url", url).finish()
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct RawCredentialsFile {
     #[serde(rename = "type")]
     cred_type: String,
@@ -85,7 +125,7 @@ struct JwtClaims<'a> {
     exp: i64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     #[serde(default = "default_expires_in")]
@@ -313,10 +353,8 @@ impl GcpAuthProvider {
     /// Load credentials directly from a JSON file path (`service_account` or `authorized_user`).
     pub fn from_credentials_path(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).map_err(|e| {
-            NamiError::Config(format!(
-                "Failed to read credentials file '{}': {e}",
-                path.display()
-            ))
+            tracing::error!(path = %path.display(), error = %e, "Failed to read GCP credentials file");
+            NamiError::Config("Failed to read configured GCP credentials file.".to_string())
         })?;
         let origin = path.display().to_string();
         Self::from_credentials_json(&raw, &origin)
@@ -360,12 +398,20 @@ impl GcpAuthProvider {
 
                 let status = resp.status();
                 if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = crate::read_text_limited(resp, 64 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    tracing::warn!(status = %status, body = %body, "GCP service account token exchange failed");
                     return Err(NamiError::Unavailable(format!(
-                        "GCP service account token exchange returned HTTP {status}: {body}"
+                        "GCP service account token exchange returned HTTP {status}"
                     )));
                 }
-                let parsed: TokenResponse = resp.json().await.map_err(|e| {
+                let bytes = crate::read_bytes_limited(resp, 1024 * 1024)
+                    .await
+                    .map_err(|e| {
+                        NamiError::Unavailable(format!("GCP token response read failed: {e}"))
+                    })?;
+                let parsed: TokenResponse = serde_json::from_slice(&bytes).map_err(|e| {
                     NamiError::Unavailable(format!("Invalid GCP token response JSON: {e}"))
                 })?;
                 let ttl_secs = parsed.expires_in.max(1) as u64;
@@ -399,12 +445,20 @@ impl GcpAuthProvider {
 
                 let status = resp.status();
                 if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = crate::read_text_limited(resp, 64 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    tracing::warn!(status = %status, body = %body, "GCP authorized_user token refresh failed");
                     return Err(NamiError::Unavailable(format!(
-                        "GCP authorized_user token refresh returned HTTP {status}: {body}"
+                        "GCP authorized_user token refresh returned HTTP {status}"
                     )));
                 }
-                let parsed: TokenResponse = resp.json().await.map_err(|e| {
+                let bytes = crate::read_bytes_limited(resp, 1024 * 1024)
+                    .await
+                    .map_err(|e| {
+                        NamiError::Unavailable(format!("GCP refresh response read failed: {e}"))
+                    })?;
+                let parsed: TokenResponse = serde_json::from_slice(&bytes).map_err(|e| {
                     NamiError::Unavailable(format!("Invalid GCP refresh response JSON: {e}"))
                 })?;
                 let ttl_secs = parsed.expires_in.max(1) as u64;
@@ -428,12 +482,20 @@ impl GcpAuthProvider {
 
                 let status = resp.status();
                 if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = crate::read_text_limited(resp, 64 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    tracing::warn!(status = %status, body = %body, "GCP metadata server token request failed");
                     return Err(NamiError::Unavailable(format!(
-                        "GCP metadata server returned HTTP {status}: {body}"
+                        "GCP metadata server returned HTTP {status}"
                     )));
                 }
-                let parsed: TokenResponse = resp.json().await.map_err(|e| {
+                let bytes = crate::read_bytes_limited(resp, 1024 * 1024)
+                    .await
+                    .map_err(|e| {
+                        NamiError::Unavailable(format!("Metadata token response read failed: {e}"))
+                    })?;
+                let parsed: TokenResponse = serde_json::from_slice(&bytes).map_err(|e| {
                     NamiError::Unavailable(format!("Invalid metadata token response JSON: {e}"))
                 })?;
                 let ttl_secs = parsed.expires_in.max(1) as u64;
@@ -484,9 +546,17 @@ impl AccessTokenProvider for GcpAuthProvider {
 }
 
 /// Static bearer token provider for offline unit tests.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StaticTokenProvider {
     token: String,
+}
+
+impl std::fmt::Debug for StaticTokenProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticTokenProvider")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl StaticTokenProvider {

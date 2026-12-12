@@ -172,6 +172,55 @@ impl MeteredGeminiTransport {
     }
 }
 
+/// Drop guard that reconciles a Firestore budget reservation if the owning
+/// `generate_content` future is cancelled mid-flight (e.g., client TCP disconnect).
+struct BudgetReservationGuard {
+    store: Arc<dyn PersistenceStore>,
+    day: String,
+    reserved_amt: f64,
+    armed: bool,
+}
+
+impl BudgetReservationGuard {
+    fn new(store: Arc<dyn PersistenceStore>, day: String, reserved_amt: f64) -> Self {
+        Self {
+            store,
+            day,
+            reserved_amt,
+            armed: reserved_amt > 0.0,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BudgetReservationGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.reserved_amt <= 0.0 {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let day = std::mem::take(&mut self.day);
+        let reserved = self.reserved_amt;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                // Release reserved headroom on cancelled call (book conservative 0 actual
+                // so a cancelled disconnect cannot permanently exhaust daily reserved cap).
+                if let Err(err) = store.settle_budget(&day, reserved, 0.0, 0, 0).await {
+                    tracing::warn!(
+                        day = %day,
+                        reserved,
+                        error = %err,
+                        "Failed to release reserved LLM budget after request cancellation"
+                    );
+                }
+            });
+        }
+    }
+}
+
 #[async_trait]
 impl GeminiTransport for MeteredGeminiTransport {
     async fn generate_content(
@@ -213,9 +262,13 @@ impl GeminiTransport for MeteredGeminiTransport {
         };
 
         let reserved_amt = if did_reserve { self.estimate } else { 0.0 };
+        let mut cancel_guard =
+            BudgetReservationGuard::new(Arc::clone(&self.store), self.day.clone(), reserved_amt);
+
         let response = match self.inner.generate_content(req).await {
             Ok(resp) => resp,
             Err(err) => {
+                cancel_guard.disarm();
                 // Conservative reconcile: book the estimate so failed calls still count.
                 let _ = self
                     .store
@@ -226,6 +279,7 @@ impl GeminiTransport for MeteredGeminiTransport {
             }
         };
 
+        cancel_guard.disarm();
         let tokens_in = response.usage.tokens_in;
         let tokens_out = response.usage.tokens_out;
         let actual = cost_usd(tokens_in, tokens_out, &self.config);
@@ -250,8 +304,9 @@ mod tests {
     use serde_json::Value;
 
     use nami_core::schemas::{
-        AuditEntry, DailyUsageDoc, PortfolioSnapshotRecord, PurgeResponse, SavedPortfolioRecord,
-        SavedScenarioListItem, SavedScenarioRecord, SharedSnapshotRecord,
+        AuditEntry, DailyUsageDoc, OAuthAuthCodeRecord, OAuthClientRecord, PortfolioSnapshotRecord,
+        PurgeResponse, SavedPortfolioRecord, SavedScenarioListItem, SavedScenarioRecord,
+        SharedSnapshotRecord,
     };
     use nami_core::traits::UsageTokens;
 
@@ -314,6 +369,12 @@ mod tests {
         async fn list_portfolios(&self) -> Result<Vec<SavedPortfolioRecord>> {
             unimplemented!()
         }
+        async fn update_portfolio(&self, _id: &str, _record: &SavedPortfolioRecord) -> Result<()> {
+            unimplemented!()
+        }
+        async fn delete_portfolio(&self, _id: &str) -> Result<usize> {
+            unimplemented!()
+        }
         async fn save_snapshot(
             &self,
             _portfolio_id: &str,
@@ -332,6 +393,27 @@ mod tests {
             &self,
             _portfolio_id: &str,
         ) -> Result<Vec<PortfolioSnapshotRecord>> {
+            unimplemented!()
+        }
+        async fn delete_snapshot(&self, _portfolio_id: &str, _snapshot_id: &str) -> Result<()> {
+            unimplemented!()
+        }
+        async fn save_oauth_client(&self, _record: &OAuthClientRecord) -> Result<()> {
+            unimplemented!()
+        }
+        async fn get_oauth_client(&self, _client_id: &str) -> Result<Option<OAuthClientRecord>> {
+            unimplemented!()
+        }
+        async fn delete_oauth_client(&self, _client_id: &str) -> Result<bool> {
+            unimplemented!()
+        }
+        async fn save_oauth_code(&self, _record: &OAuthAuthCodeRecord) -> Result<()> {
+            unimplemented!()
+        }
+        async fn consume_oauth_code(
+            &self,
+            _code_hash: &str,
+        ) -> Result<Option<OAuthAuthCodeRecord>> {
             unimplemented!()
         }
         async fn reserve_budget(
@@ -638,5 +720,55 @@ mod tests {
         assert_eq!(st.settle_calls.len(), 1);
         // reserved_amt must be 0.0 since reserve_budget failed open.
         assert_eq!(st.settle_calls[0].1, 0.0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_generation_releases_reserved_budget() {
+        struct HangingTransport;
+        #[async_trait]
+        impl GeminiTransport for HangingTransport {
+            async fn generate_content(
+                &self,
+                _req: &GenerateContentRequest,
+            ) -> Result<GenerateContentResponse> {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            async fn verify_ready(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(StubStore::new());
+        let telemetry = Arc::new(RunTelemetry::new());
+        let metered = Arc::new(MeteredGeminiTransport::new(
+            Arc::new(HangingTransport),
+            store.clone(),
+            Config::default(),
+            telemetry,
+            Some(DAY.to_string()),
+        ));
+
+        let m2 = metered.clone();
+        let handle = tokio::spawn(async move {
+            let _ = m2.generate_content(&dummy_req()).await;
+        });
+        // Give the spawned task a moment to reserve budget and suspend in HangingTransport.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            store.usage_daily(DAY).await.unwrap().reserved > 0.0,
+            "budget should be reserved while call is in flight"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+        // Drop guard spawns async settlement to release the reservation.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let doc = store.usage_daily(DAY).await.unwrap();
+        assert!(
+            doc.reserved.abs() < 1e-12,
+            "cancelled call must release reserved budget, got {}",
+            doc.reserved
+        );
     }
 }

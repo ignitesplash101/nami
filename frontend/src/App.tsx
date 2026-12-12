@@ -6,13 +6,12 @@ import {
   ApiError,
   createSharedSnapshot,
   getAccess,
-  getDisplayFxRates,
-  getFactors,
   getMethodology,
   getSamplePortfolios,
   getSampleScenarios,
   getSavedScenario,
   getSharedSnapshot,
+  listSavedPortfolios,
   lock,
   purgeAllData,
   toApiError
@@ -37,13 +36,14 @@ import { scrollBehavior } from "./motion";
 import { isCompletedUnlock, wrapWithDrawerClose } from "./railDrawerClose";
 import { useToasts } from "./toast";
 import { formatPercent, parseNav } from "./charts";
-import { factorMap } from "./factors";
+import { useMarketMetadata } from "./state/useMarketMetadata";
 import { defaultCustomRows, holdingsFromRows } from "./holdings";
 import type { HoldingRow, PortfolioMode, ScenarioDraftMode } from "./holdings";
 import { RailContent } from "./panels/RailContent";
+import { scenarioLength } from "./scenarioInput";
 import { ScenarioPanel } from "./panels/ScenarioPanel";
 import { ScenarioWorkspace } from "./panels/ScenarioWorkspace";
-import { ResultsPanel } from "./results/ResultsPanel";
+import { EmptyResults } from "./results/EmptyResults";
 import type { ResultsTabKey, ValuationSort } from "./results/ResultsPanel";
 import { canEditAndRerun } from "./resultOrigin";
 import type { ResultOrigin } from "./resultOrigin";
@@ -71,17 +71,19 @@ import { useBootRecovery } from "./useBootRecovery";
 import type {
   AccessResponse,
   DisplayCurrency,
-  DisplayFxRatesResponse,
   DisplayUnits,
   EventReplayRow,
-  FactorMetadataMap,
+  HorizonPathResponse,
   SamplePortfolio,
   SampleScenario,
+  SavedPortfolioRecord,
   ScenarioResult,
   ScenarioRunResponse,
   StressPackScenarioRow,
   SupportedLanguage
 } from "./types";
+import type { LocalSavedHorizonPath, LocalSavedScenario } from "./localLibrary";
+import { comparisonEntries } from "./state/compareHistory";
 import type { SessionRunEntry } from "./panels/CompareArea";
 
 // Lazy so react-markdown + the methodology renderer stay out of the first-load
@@ -92,8 +94,20 @@ const MethodologyDrawer = lazy(() =>
 
 // Secondary workbench areas & accelerator overlays stay out of the initial JS
 // bundle until the user visits them (latch-mounted so state survives switches).
+const ResultsPanel = lazy(() =>
+  import("./results/ResultsPanel").then((m) => ({ default: m.ResultsPanel }))
+);
 const BookArea = lazy(() =>
   import("./panels/BookArea").then((m) => ({ default: m.BookArea }))
+);
+const HorizonsArea = lazy(() =>
+  import("./panels/HorizonsArea").then((m) => ({ default: m.HorizonsArea }))
+);
+const OptimizeArea = lazy(() =>
+  import("./panels/OptimizeArea").then((m) => ({ default: m.OptimizeArea }))
+);
+const LocalLibraryPanel = lazy(() =>
+  import("./panels/LocalLibraryPanel").then((m) => ({ default: m.LocalLibraryPanel }))
 );
 const CompareArea = lazy(() =>
   import("./panels/CompareArea").then((m) => ({ default: m.CompareArea }))
@@ -116,18 +130,28 @@ const SaveScenarioDialog = lazy(() =>
 
 /** Top-level workbench areas. Persistent chrome (topbar, disclaimer, banners,
  * rail, footer) stays OUTSIDE the tabs; each area owns one job. */
-type AreaKey = "scenario" | "book" | "compare" | "library";
+type AreaKey = "scenario" | "book" | "horizons" | "optimize" | "compare" | "library";
 
 function initialArea(): AreaKey {
   if (typeof window === "undefined") return "scenario";
   const view = new URLSearchParams(window.location.search).get("view");
   return view === "book"
     ? "book"
-    : view === "compare"
-      ? "compare"
-      : view === "library"
-        ? "library"
-        : "scenario";
+    : view === "horizons"
+      ? "horizons"
+      : view === "optimize"
+        ? "optimize"
+        : view === "compare"
+          ? "compare"
+          : view === "library"
+            ? "library"
+            : "scenario";
+}
+
+function isPrivatePortfolioKey(key: string | null | undefined): boolean {
+  if (!key) return false;
+  const lower = key.trim().toLowerCase();
+  return lower === "custom" || lower.startsWith("saved:");
 }
 
 export default function App() {
@@ -136,8 +160,6 @@ export default function App() {
   const { access, isAdmin, sessionExpired, applyAccess, refreshAccess } = useAccessSession();
   const [portfolios, setPortfolios] = useState<SamplePortfolio[]>([]);
   const [scenarios, setScenarios] = useState<SampleScenario[]>([]);
-  const [factorMeta, setFactorMeta] = useState<FactorMetadataMap>({});
-  const [fxRates, setFxRates] = useState<DisplayFxRatesResponse | null>(null);
   const [portfolioKey, setPortfolioKey] = useState("us_tech_growth");
   const [scenarioKey, setScenarioKey] = useState("ai_capex_unwind");
   const [scenarioDraftMode, setScenarioDraftMode] = useState<ScenarioDraftMode>("sample");
@@ -149,6 +171,11 @@ export default function App() {
   const [customUnits, setCustomUnits] = useState<"weights" | "shares">("weights");
   // Optional benchmark ticker for a custom book (sample books carry their own).
   const [customBenchmark, setCustomBenchmark] = useState("");
+  // Admin-only saved portfolios persisted in Firestore (strictly empty for visitors).
+  const [savedPortfolios, setSavedPortfolios] = useState<SavedPortfolioRecord[]>([]);
+  const [savedPortfolioId, setSavedPortfolioId] = useState<string | null>(null);
+  const [editingSavedPortfolioId, setEditingSavedPortfolioId] = useState<string | null>(null);
+  const [savedPortfoliosEpoch, setSavedPortfoliosEpoch] = useState(0);
   // Default every book to a $100k notional value so the dollar view (P&L,
   // stressed values, position table) is populated out-of-the-box for everyone,
   // incl. visitors. Pure client-side notional scaling — NOT mark-to-market.
@@ -167,12 +194,18 @@ export default function App() {
   const [asOfDate, setAsOfDate] = useState<string>("");
   const [resultEnvelope, setResultEnvelope] = useState<ScenarioRunResponse | null>(null);
   const [resultOrigin, setResultOrigin] = useState<ResultOrigin>(null);
+  // Keep the submitted inputs attached to the original result through adjustments and history.
+  const [submittedBooks] = useState(() => new WeakMap<ScenarioResult, string>());
   const [canonicalSnapshot, setCanonicalSnapshot] = useState<ScenarioResult | null>(null);
   const [sharedSnapshotNotice, setSharedSnapshotNotice] = useState<{
     name: string;
     expiresAt: string;
   } | null>(null);
   const [runHistory, setRunHistory] = useState<SessionRunEntry[]>([]);
+  const [localScenarios, setLocalScenarios] = useState<LocalSavedScenario[]>([]);
+  const [localHorizonPaths, setLocalHorizonPaths] = useState<LocalSavedHorizonPath[]>([]);
+  const [activeHorizonPath, setActiveHorizonPath] = useState<HorizonPathResponse | null>(null);
+  const [pendingMergeIds, setPendingMergeIds] = useState<string[] | null>(null);
   const [savedReloadKey, setSavedReloadKey] = useState(0);
   const [methodologyByLang, setMethodologyByLang] = useState<
     Partial<Record<SupportedLanguage, string>>
@@ -180,13 +213,18 @@ export default function App() {
   const methodology = methodologyByLang[lang] ?? "";
   const [error, setError] = useState<ApiError | string | null>(null);
   const [bootSerial, setBootSerial] = useState(0);
+  const { factorMeta, fxRates } = useMarketMetadata(bootSerial);
   const [bootFailed, setBootFailed] = useState(false);
   // Top-level area + results sub-tab; both persist across runs. The area
   // round-trips through ?view= so Book/Library views are linkable.
   const [activeArea, setActiveArea] = useState<AreaKey>(initialArea);
   const [bookMounted, setBookMounted] = useState(() => initialArea() === "book");
+  const [horizonsMounted, setHorizonsMounted] = useState(() => initialArea() === "horizons");
+  const [optimizeMounted, setOptimizeMounted] = useState(() => initialArea() === "optimize");
   const [compareMounted, setCompareMounted] = useState(() => initialArea() === "compare");
   const [libraryMounted, setLibraryMounted] = useState(() => initialArea() === "library");
+  const [sessionIsolationEpoch, setSessionIsolationEpoch] = useState(0);
+  const wasAdminRef = useRef(false);
   const [paletteMounted, setPaletteMounted] = useState(false);
   const [resultsTab, setResultsTab] = useState<ResultsTabKey>("drivers");
   const lastFailedActionRef = useRef<
@@ -256,6 +294,20 @@ export default function App() {
     clearError: () => setError(null)
   });
 
+  const selectedSavedPortfolio = useMemo(
+    () =>
+      savedPortfolios.find((portfolio) => portfolio.id === savedPortfolioId) ??
+      savedPortfolios[0] ??
+      null,
+    [savedPortfolioId, savedPortfolios]
+  );
+  const activeSavedPortfolio =
+    isAdmin && portfolioMode === "saved" ? selectedSavedPortfolio : null;
+  const editingSavedPortfolio = useMemo(
+    () => savedPortfolios.find((portfolio) => portfolio.id === editingSavedPortfolioId) ?? null,
+    [editingSavedPortfolioId, savedPortfolios]
+  );
+
   // Free pre-scenario surfaces (zero LLM); cleared on any book change.
   const {
     bookProfile,
@@ -263,13 +315,16 @@ export default function App() {
     eventsReplay,
     replayBusy,
     stressPack,
+    scoredBook,
     stressPackBusy,
     handleProfileBook,
     handleEventsReplay,
-    handleStressPack
+    handleStressPack,
+    cancelAllFreeAnalytics
   } = useFreeAnalytics({
     portfolioKey,
     portfolioMode,
+    savedPortfolioId: activeSavedPortfolio?.id ?? null,
     customRows,
     customUnits,
     customName,
@@ -367,19 +422,11 @@ export default function App() {
     let active = true;
 
     async function boot() {
-      // getMethodology is deliberately NOT here. The document is ~58 KB (~24 KiB
-      // gzipped) and is only ever rendered inside the lazy methodology drawer, but
-      // being inside this Promise.all meant NO boot state applied until it landed
-      // — access, portfolios, scenarios and the as-of seed all waited behind a
-      // document most visitors never open. It now loads with the drawer instead.
-      const [accessResponse, portfolioResponse, scenarioResponse, factorResponse, fxResponse] =
-        await Promise.all([
-          retryBootGet(getAccess),
-          retryBootGet(getSamplePortfolios),
-          retryBootGet(getSampleScenarios),
-          retryBootGet(getFactors).catch(() => []),
-          getDisplayFxRates().catch(() => null)
-        ]);
+      const [accessResponse, portfolioResponse, scenarioResponse] = await Promise.all([
+        retryBootGet(getAccess),
+        retryBootGet(getSamplePortfolios),
+        retryBootGet(getSampleScenarios)
+      ]);
       if (!active) return;
       applyAccess(accessResponse);
       // Seed the as-of picker with the latest NYSE close (the live anchor), so
@@ -387,8 +434,6 @@ export default function App() {
       setAsOfDate(accessResponse.latest_market_date);
       setPortfolios(portfolioResponse);
       setScenarios(scenarioResponse);
-      setFactorMeta(factorMap(factorResponse));
-      setFxRates(fxResponse);
       // Seed the DEFAULT selection exactly once per app life. Boot's async work
       // can complete in more than one wave (StrictMode double-invoke in dev,
       // connection-queued fetches), and a late wave re-running these setters
@@ -496,11 +541,50 @@ export default function App() {
     }
   }, [scenarioDraftMode, scenarioKey, scenarios, lang, ja]);
 
+  const refreshLocalLibrary = useCallback(() => {
+    void import("./localLibrary")
+      .then(async (m) => {
+        const [saved, paths] = await Promise.all([
+          m.listLocalScenarios(),
+          m.listLocalHorizonPaths()
+        ]);
+        setLocalScenarios(saved);
+        setLocalHorizonPaths(paths);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  // Hydrate browser-cached run history and local library asynchronously via
+  // dynamic import so localLibrary.ts stays outside the initial JS chunk.
+  useEffect(() => {
+    let active = true;
+    void import("./localLibrary")
+      .then(async (m) => {
+        const [hist, saved, paths] = await Promise.all([
+          m.loadPersistedRunHistory(),
+          m.listLocalScenarios(),
+          m.listLocalHorizonPaths()
+        ]);
+        if (!active) return;
+        if (hist.length > 0) {
+          setRunHistory((prev) => (prev.length > 0 ? prev : hist));
+        }
+        setLocalScenarios(saved);
+        setLocalHorizonPaths(paths);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Keep ?view= linkable without a router: scenario is the clean default URL.
   // Also latch-mount secondary areas on first visit so hidden tabs neither
   // download lazy chunks nor fire admin library queries at boot.
   useEffect(() => {
     if (activeArea === "book") setBookMounted(true);
+    else if (activeArea === "horizons") setHorizonsMounted(true);
+    else if (activeArea === "optimize") setOptimizeMounted(true);
     else if (activeArea === "compare") setCompareMounted(true);
     else if (activeArea === "library") setLibraryMounted(true);
     const url = new URL(window.location.href);
@@ -513,14 +597,100 @@ export default function App() {
     if (commandPalette.isOpen) setPaletteMounted(true);
   }, [commandPalette.isOpen]);
 
-  // Admin-only overlays must release their global Esc/scroll ownership before
-  // their hosts unmount on a session downgrade. A visitor deep-link to Library
-  // also snaps back once access resolves.
+  // Admin-only overlays and private state must be cleanly released when an admin
+  // locks or their session expires, preventing private portfolios, custom rows,
+  // backdated dates, or in-flight admin runs from leaking into visitor mode.
   useEffect(() => {
-    if (!access || isAdmin) return;
+    if (!access) return;
+    if (isAdmin) {
+      wasAdminRef.current = true;
+      return;
+    }
     closeAdminOverlays();
-    if (activeArea === "library") setActiveArea("scenario");
-  }, [access, isAdmin, activeArea, closeAdminOverlays]);
+    if (activeArea === "library" || activeArea === "optimize") {
+      setActiveArea("scenario");
+    }
+    if (wasAdminRef.current) {
+      wasAdminRef.current = false;
+      handleCancelRun();
+      handleCancelDecompose();
+      cancelAllFreeAnalytics();
+      setOptimizeMounted(false);
+      setLibraryMounted(false);
+      setSessionIsolationEpoch((e) => e + 1);
+      setCustomName("Custom Book");
+      setCustomRows(defaultCustomRows);
+      setCustomUnits("weights");
+      setCustomBenchmark("");
+      setAsOfDate(access.latest_market_date ?? "");
+      setActiveHorizonPath(null);
+      setPendingMergeIds(null);
+      setError(null);
+      setResultEnvelope((prev) =>
+        prev && (isPrivatePortfolioKey(prev.result.portfolio_key) || resultOrigin === "saved")
+          ? null
+          : prev
+      );
+      setCanonicalSnapshot((prev) =>
+        prev && (isPrivatePortfolioKey(prev.portfolio_key) || resultOrigin === "saved")
+          ? null
+          : prev
+      );
+      setRunHistory((prev) =>
+        prev.filter((entry) => !isPrivatePortfolioKey(entry.envelope.result.portfolio_key))
+      );
+      try {
+        localStorage.removeItem("nami_owner_label");
+      } catch {
+        // Ignore storage errors in private browsing.
+      }
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has("saved")) {
+          url.searchParams.delete("saved");
+          window.history.replaceState(null, "", url);
+        }
+      }
+    }
+  }, [
+    access,
+    isAdmin,
+    activeArea,
+    resultOrigin,
+    closeAdminOverlays,
+    handleCancelRun,
+    handleCancelDecompose,
+    cancelAllFreeAnalytics
+  ]);
+
+  // Fetch admin's saved portfolios strictly when authenticated as admin; clear
+  // immediately and snap back to curated sample mode on lock or session expiry.
+  useEffect(() => {
+    if (!isAdmin) {
+      setSavedPortfolios([]);
+      setSavedPortfolioId(null);
+      setEditingSavedPortfolioId(null);
+      setPortfolioMode((mode) => (mode === "sample" ? mode : "sample"));
+      return;
+    }
+    let active = true;
+    listSavedPortfolios()
+      .then((list) => {
+        if (!active) return;
+        setSavedPortfolios(list);
+        setSavedPortfolioId((prev) => {
+          if (prev && list.some((p) => p.id === prev)) return prev;
+          const def = list.find((p) => p.is_default) ?? list[0];
+          return def?.id ?? null;
+        });
+      })
+      .catch(() => {
+        // Non-fatal: Sample & Custom editors remain usable.
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAdmin, adminDataEpoch, savedPortfoliosEpoch]);
 
   const selectedPortfolio = useMemo(
     () => portfolios.find((portfolio) => portfolio.key === portfolioKey) ?? portfolios[0],
@@ -550,12 +720,18 @@ export default function App() {
   }
 
   function focusUnlock() {
+    const focusPasscode = () => {
+      const field = passcodeInputRef.current;
+      const disclosure = field?.closest("details");
+      if (disclosure) disclosure.open = true;
+      field?.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+      field?.focus();
+    };
     if (isMobileOrTablet) {
       openRailDrawer();
-      requestAnimationFrame(() => passcodeInputRef.current?.focus());
+      requestAnimationFrame(focusPasscode);
     } else {
-      passcodeInputRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
-      passcodeInputRef.current?.focus();
+      focusPasscode();
     }
   }
 
@@ -598,9 +774,59 @@ export default function App() {
       ) {
         return prev;
       }
-      return [...prev.slice(-9), entry];
+      const next = [...prev.slice(-9), entry];
+      // Never persist private admin portfolio runs into unauthenticated browser run history.
+      const persistable = next.filter(
+        (item) => !isPrivatePortfolioKey(item.envelope.result.portfolio_key)
+      );
+      void import("./localLibrary")
+        .then((m) => m.persistRunHistory(persistable))
+        .catch(() => undefined);
+      return next;
     });
   }
+
+  const handleSaveLocalScenario = useCallback(async (): Promise<boolean> => {
+    if (!resultEnvelope) return false;
+    try {
+      const m = await import("./localLibrary");
+      const raw = resultEnvelope.result.scenario_text.trim();
+      const shortPrompt = raw.length > 56 ? `${raw.slice(0, 55).trimEnd()}…` : raw;
+      const name = `${resultEnvelope.result.portfolio_name} — ${shortPrompt}`;
+      await m.saveLocalScenario({
+        name,
+        envelope: resultEnvelope,
+        canonical: canonicalSnapshot
+      });
+      refreshLocalLibrary();
+      pushToast({
+        variant: "success",
+        message:
+          lang === "ja"
+            ? "シナリオをこのブラウザに保存しました。"
+            : "Saved to browser library.",
+        actionLabel: lang === "ja" ? "保存一覧を見る" : "View saved",
+        onAction: () => {
+          setCompareMounted(true);
+          closeAllOverlays();
+          closeExpandedCard();
+          setActiveArea("compare");
+        }
+      });
+      return true;
+    } catch (exc) {
+      reportError(exc);
+      return false;
+    }
+  }, [
+    resultEnvelope,
+    canonicalSnapshot,
+    refreshLocalLibrary,
+    pushToast,
+    lang,
+    reportError,
+    closeAllOverlays
+  ]);
 
   function handleScenarioSeed(key: string) {
     const scenario = scenarios.find((item) => item.key === key);
@@ -640,6 +866,9 @@ export default function App() {
   }
 
   function handleSeedFromStressPack(row: StressPackScenarioRow) {
+    if (scoredBook && isAdmin) {
+      loadWeightBook(scoredBook.holdings, scoredBook.name, null);
+    }
     handleScenarioSeed(row.key);
     prepareProgrammaticNavigation("scenario");
     setActiveArea("scenario");
@@ -649,8 +878,8 @@ export default function App() {
     });
   }
 
-  async function handleShareSnapshot() {
-    if (!resultEnvelope?.reproducibility) return;
+  async function handleShareSnapshot(): Promise<boolean | string> {
+    if (!resultEnvelope?.reproducibility) return false;
     try {
       const title = `${resultEnvelope.result.portfolio_name} — ${resultEnvelope.result.scenario_text.slice(0, 72)}`;
       const created = await createSharedSnapshot({
@@ -663,7 +892,7 @@ export default function App() {
       try {
         await navigator.clipboard.writeText(url);
       } catch {
-        // Clipboard unavailable — toast still surfaces the link cleanly.
+        return url;
       }
       pushToast({
         variant: "success",
@@ -672,15 +901,33 @@ export default function App() {
             ? `閲覧専用の共有リンクをコピーしました（有効期限: ${created.expires_at.slice(0, 10)}）。`
             : `Read-only share link copied (valid until ${created.expires_at.slice(0, 10)}).`
       });
+      return true;
     } catch (exc) {
       reportError(exc);
+      return false;
     }
   }
 
   // The run payload the controller streams: admins send the full form;
   // visitors send free text on a sample book or a sample-scenario key.
+  const bookSignature = useMemo(() => JSON.stringify([
+    asOfDate,
+    portfolioMode,
+    activeSavedPortfolio ?? (portfolioMode === "sample" ? portfolioKey : [
+      customName.trim(), customBenchmark.trim(), customUnits,
+      Object.entries(holdingsFromRows(customRows)).sort(([a], [b]) => a.localeCompare(b))
+    ])
+  ]), [asOfDate, portfolioMode, activeSavedPortfolio, portfolioKey, customName, customBenchmark, customUnits, customRows]);
+
   function buildRunPayload() {
-    if (!access) return null;
+    if (!access || (scenarioDraftMode === "custom" && !scenarioLength(scenarioText).valid)) {
+      scenarioTextareaRef.current?.focus();
+      return null;
+    }
+    if (portfolioMode === "saved" && !activeSavedPortfolio) {
+      setError(lang === "ja" ? "保存済みポートフォリオを選択してください。" : "Select a saved portfolio before running.");
+      return null;
+    }
     const sharesMode = portfolioMode === "custom" && customUnits === "shares";
     const langField = lang === "ja" ? { language: "ja" as const } : {};
     // When running an unmodified sample scenario (including in Japanese), send
@@ -689,30 +936,38 @@ export default function App() {
     const adminScenarioFields =
       scenarioDraftMode === "sample" && selectedScenario
         ? { sample_scenario_key: scenarioKey }
-        : { scenario_text: scenarioText || selectedScenario?.text };
-    const baseAdmin = {
-      ...adminScenarioFields,
-      portfolio_key: portfolioMode === "sample" ? portfolioKey : undefined,
-      portfolio_name: portfolioMode === "custom" ? customName : undefined,
-      portfolio_holdings:
-        portfolioMode === "custom" && !sharesMode ? holdingsFromRows(customRows) : undefined,
-      // Mark-to-market: admin share quantities marked to the as-of close + FX.
-      // (Notional dollar scaling is a client-side post-run control, not a run input.)
-      position_quantities: sharesMode ? holdingsFromRows(customRows) : undefined,
-      reporting_currency: sharesMode ? "USD" : undefined,
-      // Custom books pass an explicit benchmark; sample books fall back to their
-      // own assigned benchmark server-side (so leave it undefined there).
-      benchmark:
-        portfolioMode === "custom" && customBenchmark.trim()
-          ? customBenchmark.trim()
-          : undefined,
-      // Only thread as_of_date when admin chose a date EARLIER than the latest
-      // close. The latest close (the default) means "live" — send undefined so
-      // the backend takes the search-grounded path.
-      as_of_date:
-        asOfDate && asOfDate !== access.latest_market_date ? asOfDate : undefined,
-      ...langField
-    };
+        : { scenario_text: scenarioText.trim() };
+    const baseAdmin = activeSavedPortfolio
+      ? {
+          ...adminScenarioFields,
+          saved_portfolio_id: activeSavedPortfolio.id,
+          as_of_date:
+            asOfDate && asOfDate !== access.latest_market_date ? asOfDate : undefined,
+          ...langField
+        }
+      : {
+          ...adminScenarioFields,
+          portfolio_key: portfolioMode === "sample" ? portfolioKey : undefined,
+          portfolio_name: portfolioMode === "custom" ? customName : undefined,
+          portfolio_holdings:
+            portfolioMode === "custom" && !sharesMode ? holdingsFromRows(customRows) : undefined,
+          // Mark-to-market: admin share quantities marked to the as-of close + FX.
+          // (Notional dollar scaling is a client-side post-run control, not a run input.)
+          position_quantities: sharesMode ? holdingsFromRows(customRows) : undefined,
+          reporting_currency: sharesMode ? "USD" : undefined,
+          // Custom books pass an explicit benchmark; sample books fall back to their
+          // own assigned benchmark server-side (so leave it undefined there).
+          benchmark:
+            portfolioMode === "custom" && customBenchmark.trim()
+              ? customBenchmark.trim()
+              : undefined,
+          // Only thread as_of_date when admin chose a date EARLIER than the latest
+          // close. The latest close (the default) means "live" — send undefined so
+          // the backend takes the search-grounded path.
+          as_of_date:
+            asOfDate && asOfDate !== access.latest_market_date ? asOfDate : undefined,
+          ...langField
+        };
     return isAdmin
       ? baseAdmin
       : scenarioDraftMode === "custom"
@@ -732,6 +987,7 @@ export default function App() {
   // default when the run is marked (shares) OR a notional portfolio value is
   // already entered (sticky knob); otherwise stays in percent.
   function handleRunResult(response: ScenarioRunResponse) {
+    submittedBooks.set(response.result, bookSignature);
     setResultEnvelope(response);
     setResultOrigin("live");
     setCanonicalSnapshot(response.result);
@@ -754,33 +1010,33 @@ export default function App() {
     });
   }
 
-  function prepareProgrammaticNavigation(
-    nextArea?: AreaKey,
-    nextResultsTab?: ResultsTabKey
-  ): void {
-    // Release every overlay before a navigation can hide its host. The fallback
-    // expanded card likewise owns body scroll-lock even while hidden, so
-    // collapse it eagerly. Native fullscreen can stay when its owner remains
-    // inside every affected next-visible panel (notably the Drivers waterfall
-    // during a completed run).
-    closeAllOverlays();
-    closeExpandedCard();
-    if (typeof document === "undefined") return;
-    const transitions: VisibilityTransition[] = [];
-    if (nextArea) {
-      transitions.push({
-        scope: document.querySelector(".area-tabs"),
-        nextVisible: document.getElementById(`area-panel-${nextArea}`)
-      });
-    }
-    if (nextResultsTab) {
-      transitions.push({
-        scope: document.querySelector(".results-tabs"),
-        nextVisible: document.getElementById(`results-panel-${nextResultsTab}`)
-      });
-    }
-    exitNativeFullscreenIfOwnerWillHide(transitions);
-  }
+  const prepareProgrammaticNavigation = useCallback(
+    (nextArea?: AreaKey, nextResultsTab?: ResultsTabKey): void => {
+      // Release every overlay before a navigation can hide its host. The fallback
+      // expanded card likewise owns body scroll-lock even while hidden, so
+      // collapse it eagerly. Native fullscreen can stay when its owner remains
+      // inside every affected next-visible panel (notably the Drivers waterfall
+      // during a completed run).
+      closeAllOverlays();
+      closeExpandedCard();
+      if (typeof document === "undefined") return;
+      const transitions: VisibilityTransition[] = [];
+      if (nextArea) {
+        transitions.push({
+          scope: document.querySelector(".area-tabs"),
+          nextVisible: document.getElementById(`area-panel-${nextArea}`)
+        });
+      }
+      if (nextResultsTab) {
+        transitions.push({
+          scope: document.querySelector(".results-tabs"),
+          nextVisible: document.getElementById(`results-panel-${nextResultsTab}`)
+        });
+      }
+      exitNativeFullscreenIfOwnerWillHide(transitions);
+    },
+    [closeAllOverlays]
+  );
 
   function handleAdjustmentResult(response: ScenarioRunResponse) {
     setResultEnvelope(response);
@@ -903,6 +1159,7 @@ export default function App() {
       },
       { id: "area-scenario", label: t("Go to Scenario"), run: () => setActiveArea("scenario") },
       { id: "area-book", label: t("Go to Your book"), run: () => setActiveArea("book") },
+      { id: "area-horizons", label: t("Go to Horizons"), run: () => setActiveArea("horizons") },
       { id: "area-compare", label: t("Go to Compare"), run: () => setActiveArea("compare") },
       { id: "setup", label: t("Open portfolio & access setup"), run: focusSetup },
       { id: "methodology", label: t("Open methodology"), run: () => openMethodology() },
@@ -938,6 +1195,11 @@ export default function App() {
             mode === "pct" ? displayModeForCurrency(effectiveCurrency) : "pct"
           )
       });
+      list.push({
+        id: "save-local",
+        label: t("Save to browser"),
+        run: () => void handleSaveLocalScenario()
+      });
     }
     if (isAdmin && hasReproducibility) {
       list.push({ id: "save", label: t("Save scenario"), run: openSaveDialog });
@@ -950,6 +1212,11 @@ export default function App() {
       });
     }
     if (isAdmin) {
+      list.push({
+        id: "area-optimize",
+        label: t("Go to Optimize"),
+        run: () => setActiveArea("optimize")
+      });
       list.push({
         id: "area-library",
         label: t("Go to Library"),
@@ -964,7 +1231,9 @@ export default function App() {
         id: "lock",
         label: t("Lock (return to visitor mode)"),
         run: () => {
-          void lock().then((response) => applyAccess(response, { intentional: true }));
+          void lock()
+            .then((response) => applyAccess(response, { intentional: true }))
+            .catch((exc) => reportError(exc));
         }
       });
     }
@@ -988,7 +1257,9 @@ export default function App() {
     focusSetup,
     applyAccess,
     handleRun,
-    handleDecompose
+    handleDecompose,
+    handleSaveLocalScenario,
+    reportError
   ]);
 
   // Compact-only self-close: a COMPLETED rail choice (sample-book pick,
@@ -1002,6 +1273,88 @@ export default function App() {
     () => railDrawer.isOpen,
     railDrawer.close
   );
+
+  const handleSelectSavedPortfolio = useCallback(
+    (id: string) => {
+      setSavedPortfolioId(id);
+      setPortfolioMode("saved");
+      const matched = savedPortfolios.find((p) => p.id === id);
+      if (matched && matched.holdings_mode !== "shares" && matched.default_nav != null) {
+        setNavInput(String(matched.default_nav));
+      }
+      if (railDrawer.isOpen) railDrawer.close();
+    },
+    [savedPortfolios, railDrawer]
+  );
+
+  const handleEditSavedPortfolio = useCallback(
+    (rec: SavedPortfolioRecord) => {
+      const isShares = rec.holdings_mode === "shares";
+      const sourceMap = isShares ? rec.position_quantities ?? {} : rec.holdings ?? {};
+      const rows: HoldingRow[] = Object.entries(sourceMap).map(([ticker, val], index) => ({
+        id: `saved-${rec.id}-${index}`,
+        ticker,
+        weight: String(val)
+      }));
+      setEditingSavedPortfolioId(rec.id);
+      setCustomName(rec.name);
+      setCustomBenchmark(rec.benchmark ?? "");
+      setCustomUnits(isShares ? "shares" : "weights");
+      setCustomRows(rows.length ? rows : defaultCustomRows);
+      if (!isShares && rec.default_nav != null) {
+        setNavInput(String(rec.default_nav));
+      }
+      setPortfolioMode("custom");
+      if (activeArea === "library") {
+        prepareProgrammaticNavigation("scenario");
+        setActiveArea("scenario");
+      }
+      if (isMobileOrTablet && !railDrawer.isOpen) {
+        openRailDrawer();
+      }
+    },
+    [activeArea, isMobileOrTablet, openRailDrawer, prepareProgrammaticNavigation, railDrawer.isOpen]
+  );
+
+  const handleCreateNewPortfolio = useCallback(() => {
+    setEditingSavedPortfolioId(null);
+    setCustomName(lang === "ja" ? "マイポートフォリオ" : "My Portfolio");
+    setCustomBenchmark("");
+    setCustomUnits("weights");
+    setCustomRows(defaultCustomRows);
+    setPortfolioMode("custom");
+  }, [lang]);
+
+  const handleSavedPortfolioSaved = useCallback((rec: SavedPortfolioRecord) => {
+    setSavedPortfolios((prev) => {
+      const base = rec.is_default ? prev.map((p) => ({ ...p, is_default: false })) : prev;
+      const idx = base.findIndex((p) => p.id === rec.id);
+      if (idx >= 0) {
+        const next = [...base];
+        next[idx] = rec;
+        return next;
+      }
+      return [rec, ...base];
+    });
+    setSavedPortfolioId(rec.id);
+    setEditingSavedPortfolioId(null);
+    setPortfolioMode("saved");
+    if (rec.holdings_mode !== "shares" && rec.default_nav != null) {
+      setNavInput(String(rec.default_nav));
+    }
+    setSavedPortfoliosEpoch((e) => e + 1);
+  }, []);
+
+  const handleUnlinkEditingPortfolio = useCallback(() => {
+    setEditingSavedPortfolioId(null);
+  }, []);
+
+  const handleManageLibrary = useCallback(() => {
+    setLibraryMounted(true);
+    prepareProgrammaticNavigation("library");
+    setActiveArea("library");
+    if (railDrawer.isOpen) railDrawer.close();
+  }, [prepareProgrammaticNavigation, railDrawer]);
 
   function handleRailAccessChange(next: AccessResponse, opts?: { intentional?: boolean }) {
     applyAccess(next, opts);
@@ -1027,6 +1380,17 @@ export default function App() {
       setCustomUnits={setCustomUnits}
       customBenchmark={customBenchmark}
       setCustomBenchmark={setCustomBenchmark}
+      savedPortfolios={savedPortfolios}
+      savedPortfolioId={savedPortfolioId}
+      onSelectSavedPortfolio={handleSelectSavedPortfolio}
+      onEditSavedPortfolio={handleEditSavedPortfolio}
+      onCreateNewPortfolio={handleCreateNewPortfolio}
+      onManageLibrary={handleManageLibrary}
+      editingSavedPortfolio={editingSavedPortfolio}
+      onSavedPortfolioSaved={handleSavedPortfolioSaved}
+      onUnlinkEditingPortfolio={handleUnlinkEditingPortfolio}
+      navInput={navInput}
+      onForbidden={handleForbidden}
       onOpenOperations={openOpsDrawer}
     />
   );
@@ -1035,6 +1399,11 @@ export default function App() {
     selectedPortfolio && lang === "ja"
       ? ja?.portfolios[selectedPortfolio.key]?.name ?? selectedPortfolio.name
       : selectedPortfolio?.name;
+  const activePortfolioDisplayName = activeSavedPortfolio
+    ? activeSavedPortfolio.name
+    : portfolioMode === "custom"
+      ? customName.trim() || (lang === "ja" ? "カスタムブック" : "Custom Book")
+      : localizedPortfolioName ?? t("No portfolio");
 
   const recentRuns = useMemo(() => {
     if (runHistory.length < 2) return [];
@@ -1074,15 +1443,22 @@ export default function App() {
       return null;
     }
     const res = resultEnvelope.result;
-    const activeBookKey = portfolioMode === "sample" ? portfolioKey : "custom";
-    const activeBookLabel =
-      portfolioMode === "sample"
+    const activeBookKey = activeSavedPortfolio
+      ? `saved:${activeSavedPortfolio.id}`
+      : portfolioMode === "sample"
+        ? portfolioKey
+        : "custom";
+    const activeBookLabel = activeSavedPortfolio
+      ? activeSavedPortfolio.name
+      : portfolioMode === "sample"
         ? localizedPortfolioName ?? portfolioKey
         : customName.trim() || "Custom Book";
     const resultBookLabel =
       lang === "ja"
         ? ja?.portfolios[res.portfolio_key]?.name ?? res.portfolio_name
         : res.portfolio_name;
+    const submitted = submittedBooks.get(canonicalSnapshot ?? res);
+    const inputsChanged = submitted != null && submitted !== bookSignature;
     const portfolioChanged =
       activeBookKey !== res.portfolio_key ||
       (activeBookKey === "custom" && activeBookLabel !== res.portfolio_name);
@@ -1091,7 +1467,12 @@ export default function App() {
         ? selectedScenario.text.trim()
         : scenarioText.trim();
     const scenarioChanged =
-      Boolean(composerCanonical) && composerCanonical !== res.scenario_text.trim();
+      composerCanonical !== res.scenario_text.trim();
+    if (inputsChanged && !portfolioChanged) {
+      return lang === "ja"
+        ? "入力内容が変わりました。前回の結果を表示しています。再実行してください。"
+        : "Inputs changed. These results use the previous portfolio or valuation date. Run again to update.";
+    }
     if (!portfolioChanged && !scenarioChanged) return null;
     if (portfolioChanged && scenarioChanged) {
       return lang === "ja"
@@ -1111,8 +1492,12 @@ export default function App() {
     isRunning,
     resultOrigin,
     sharedSnapshotNotice,
+    submittedBooks,
+    canonicalSnapshot,
+    bookSignature,
     portfolioMode,
     portfolioKey,
+    activeSavedPortfolio,
     localizedPortfolioName,
     customName,
     lang,
@@ -1196,7 +1581,8 @@ export default function App() {
             resultEnvelope.result.requested_as_of_date ?? resultEnvelope.result.market_date
           }
           weightsAsOf={
-            resultEnvelope.result.portfolio_key !== "custom"
+            resultEnvelope.result.portfolio_key !== "custom" &&
+            !resultEnvelope.result.portfolio_key.startsWith("saved:")
               ? access?.sample_weights_as_of ?? null
               : null
           }
@@ -1217,13 +1603,16 @@ export default function App() {
   );
 
   const activeCurrency = effectiveCurrency;
+  const activeNavUsd = useMemo(() => parseNav(navInput), [navInput]);
   const activeNotionalNav = useMemo(() => {
-    const base = parseNav(navInput);
-    if (base == null) return null;
-    return base * activeFxScale;
-  }, [navInput, activeFxScale]);
+    if (activeNavUsd == null) return null;
+    return activeNavUsd * activeFxScale;
+  }, [activeNavUsd, activeFxScale]);
 
-  const scenarioOutput = (
+  const scenarioOutput = !resultEnvelope && !isRunning ? (
+    <EmptyResults isRunning={false} scrollRef={resultsRef} onOpenBook={openBookArea} />
+  ) : (
+    <Suspense fallback={<EmptyResults isRunning scrollRef={resultsRef} />}>
     <ResultsPanel
       envelope={resultEnvelope}
       factorMeta={factorMeta}
@@ -1238,7 +1627,7 @@ export default function App() {
       isRunning={isRunning}
       isStale={isRunning && resultEnvelope != null}
       contextDriftNotice={contextDriftNotice}
-      onRerunCurrent={handleRun}
+      onRerunCurrent={scenarioDraftMode === "custom" && !scenarioLength(scenarioText).valid ? undefined : handleRun}
       scrollRef={resultsRef}
       onOpenBook={openBookArea}
       resultsTab={resultsTab}
@@ -1256,9 +1645,11 @@ export default function App() {
       onOpenMethodology={openMethodology}
       canSave={Boolean(isAdmin && resultEnvelope?.reproducibility)}
       onSave={openSaveDialog}
+      onSaveLocal={resultEnvelope ? handleSaveLocalScenario : undefined}
       onShare={isAdmin && resultEnvelope?.reproducibility ? handleShareSnapshot : undefined}
       onEditRerun={canEditAndRerun(resultOrigin) ? (res) => void handleEditRerun(res) : undefined}
     />
+    </Suspense>
   );
 
   const scenarioArea = (
@@ -1269,10 +1660,45 @@ export default function App() {
     />
   );
 
+  const customHoldingsMemo = useMemo(
+    () => (portfolioMode === "custom" ? holdingsFromRows(customRows) : {}),
+    [portfolioMode, customRows]
+  );
+
+  const loadWeightBook = useCallback(
+    (holdings: Record<string, number>, name: string, bench?: string | null) => {
+      setEditingSavedPortfolioId(null);
+      setPortfolioMode("custom");
+      setCustomUnits("weights");
+      setCustomName(name);
+      if (bench !== undefined) setCustomBenchmark(bench ?? "");
+      setCustomRows(
+        Object.entries(holdings).map(([ticker, weight], i) => ({
+          id: `book-${i}-${ticker}`,
+          ticker,
+          weight: String(weight)
+        }))
+      );
+      prepareProgrammaticNavigation("scenario");
+      setActiveArea("scenario");
+    },
+    [prepareProgrammaticNavigation]
+  );
+
+  const openOptimizeArea = useCallback(() => {
+    setOptimizeMounted(true);
+    prepareProgrammaticNavigation("optimize");
+    setActiveArea("optimize");
+  }, [prepareProgrammaticNavigation]);
+
+  const missingBook = (portfolioMode === "saved" && !activeSavedPortfolio) ||
+    (portfolioMode === "custom" && !Object.keys(customHoldingsMemo).length);
   const bookArea = bookMounted ? (
     <Suspense fallback={null}>
       <BookArea
+        key={`book-${sessionIsolationEpoch}`}
         selectedPortfolio={selectedPortfolio}
+        savedPortfolio={activeSavedPortfolio}
         isCustomBook={portfolioMode === "custom"}
         customName={customName}
         customBenchmark={customBenchmark}
@@ -1286,6 +1712,7 @@ export default function App() {
         onReplay={handleEventsReplay}
         onStressPack={handleStressPack}
         unavailableReason={
+          missingBook ? (lang === "ja" ? "銘柄を入力するか、ポートフォリオを選んでください。" : "Enter holdings or select a portfolio.") :
           portfolioMode === "custom" && customUnits === "shares"
             ? lang === "ja"
               ? "無料ポートフォリオ分析はウェイト指定が必要です。カスタム設定を「ウェイト」に切り替えてください。"
@@ -1295,16 +1722,92 @@ export default function App() {
         factorMeta={factorMeta}
         nav={activeNotionalNav}
         currency={activeCurrency}
+        canCustomPortfolio={isAdmin}
+        customHoldings={customHoldingsMemo}
         onSeedFromEvent={handleSeedFromEvent}
         onSeedFromStressPack={handleSeedFromStressPack}
+        onOpenOptimize={isAdmin ? openOptimizeArea : undefined}
       />
     </Suspense>
   ) : null;
 
+  const optimizeArea = isAdmin && optimizeMounted ? (
+    <Suspense fallback={null}>
+      <OptimizeArea
+        key={`optimize-${sessionIsolationEpoch}`}
+        selectedPortfolio={selectedPortfolio}
+        savedPortfolio={activeSavedPortfolio}
+        isCustomBook={portfolioMode === "custom"}
+        customName={customName}
+        customBenchmark={customBenchmark}
+        customHoldings={customHoldingsMemo}
+        unavailableReason={
+          missingBook ? (lang === "ja" ? "銘柄を入力するか、ポートフォリオを選んでください。" : "Enter holdings or select a portfolio.") :
+          portfolioMode === "custom" && customUnits === "shares"
+            ? lang === "ja"
+              ? "カスタム編集の最適化はウェイト指定が必要です（保存済みMTMポートフォリオはそのまま最適化できます）。"
+              : "Custom-editor optimization uses weights — switch to Weights or select a saved MTM portfolio."
+            : null
+        }
+        factorMeta={factorMeta}
+        navUsd={activeNavUsd}
+        fxScale={activeFxScale}
+        currency={activeCurrency}
+        onApplyOptimizedHoldings={loadWeightBook}
+        onPortfoliosChanged={() => setSavedPortfoliosEpoch((e) => e + 1)}
+        onForbidden={handleForbidden}
+        onOpenBook={openBookArea}
+      />
+    </Suspense>
+  ) : null;
+
+  const clearPendingMerge = useCallback(() => setPendingMergeIds(null), []);
+
+  const horizonsBlocked = missingBook || (portfolioMode === "custom" && customUnits === "shares");
+  const horizonsArea = horizonsMounted && horizonsBlocked ? (
+    <section className="card" role="status">
+      {lang === "ja"
+        ? "ウェイトを入力するか、保存済みのポートフォリオを選んでください。株数の場合は保存後に選択すると時価で計算します。"
+        : "Enter portfolio weights or select a saved portfolio. For share quantities, save the portfolio and select it to use market values."}
+    </section>
+  ) : horizonsMounted ? (
+    <Suspense fallback={null}>
+      <HorizonsArea
+        key={`horizons-${sessionIsolationEpoch}`}
+        portfolioKey={portfolioKey}
+        savedPortfolioId={activeSavedPortfolio?.id ?? null}
+        portfolioName={activePortfolioDisplayName}
+        isCustomBook={portfolioMode === "custom"}
+        customHoldings={customHoldingsMemo}
+        benchmark={
+          activeSavedPortfolio
+            ? activeSavedPortfolio.benchmark
+            : portfolioMode === "custom"
+              ? customBenchmark
+              : selectedPortfolio?.benchmark
+        }
+        asOfDate={asOfDate && asOfDate !== access?.latest_market_date ? asOfDate : undefined}
+        isAdmin={isAdmin}
+        scenarios={scenarios}
+        factorMeta={factorMeta}
+        nav={activeNotionalNav}
+        currency={activeCurrency}
+        localScenarios={localScenarios}
+        runHistory={runHistory}
+        initialPath={activeHorizonPath}
+        initialMergeIds={pendingMergeIds}
+        onClearInitialMerge={clearPendingMerge}
+        onSavedPath={refreshLocalLibrary}
+      />
+    </Suspense>
+  ) : null;
+
+  const comparisonHistory = useMemo(() => comparisonEntries(runHistory, localScenarios), [runHistory, localScenarios]);
   const compareArea = compareMounted ? (
     <Suspense fallback={null}>
       <CompareArea
-        history={runHistory}
+        history={comparisonHistory}
+        onNewRun={() => setActiveArea("scenario")}
         factorMeta={factorMeta}
         nav={activeNotionalNav}
         currency={activeCurrency}
@@ -1316,6 +1819,36 @@ export default function App() {
           setActiveArea("scenario");
           setResultsTab("drivers");
         }}
+        localLibraryNode={
+          <Suspense fallback={null}>
+            <LocalLibraryPanel
+              scenarios={localScenarios}
+              horizonPaths={localHorizonPaths}
+              onChanged={refreshLocalLibrary}
+              onOpenScenario={(env, canonical) => {
+                setResultEnvelope(env);
+                setResultOrigin("saved");
+                setCanonicalSnapshot(canonical !== undefined ? canonical : env.result);
+                pushSessionHistory(env, env.result);
+                prepareProgrammaticNavigation("scenario", "drivers");
+                setActiveArea("scenario");
+                setResultsTab("drivers");
+              }}
+              onOpenHorizonPath={(path) => {
+                setActiveHorizonPath(path);
+                setHorizonsMounted(true);
+                prepareProgrammaticNavigation("horizons");
+                setActiveArea("horizons");
+              }}
+              onMergeIntoHorizons={(selected) => {
+                setPendingMergeIds(selected.map((s) => s.id));
+                setHorizonsMounted(true);
+                prepareProgrammaticNavigation("horizons");
+                setActiveArea("horizons");
+              }}
+            />
+          </Suspense>
+        }
       />
     </Suspense>
   ) : null;
@@ -1360,16 +1893,40 @@ export default function App() {
       >
         <Suspense fallback={null}>
           <PortfolioHistoryPanel
-            key={`portfolio-history-${adminDataEpoch}`}
+            key={`portfolio-history-${adminDataEpoch}-${savedPortfoliosEpoch}`}
             onForbidden={handleForbidden}
-            currentHoldings={portfolioMode === "custom" ? holdingsFromRows(customRows) : {}}
+            currentHoldings={
+              portfolioMode === "custom" && customUnits === "weights"
+                ? holdingsFromRows(customRows)
+                : activeSavedPortfolio && activeSavedPortfolio.holdings_mode !== "shares"
+                  ? activeSavedPortfolio.holdings ?? {}
+                  : {}
+            }
+            currentQuantities={
+              portfolioMode === "custom" && customUnits === "shares"
+                ? holdingsFromRows(customRows)
+                : null
+            }
+            currentMode={customUnits}
+            currentBenchmark={customBenchmark}
             snapshotDisabledReason={
               portfolioMode === "custom" && customUnits === "shares"
                 ? "Snapshots store weights — switch the editor to Weights mode to snapshot this book."
-                : undefined
+                : activeSavedPortfolio?.holdings_mode === "shares"
+                  ? "Snapshots store weights — switch to a weights book to save a dated snapshot."
+                  : undefined
             }
+            onLoadPortfolio={(rec) => {
+              handleSelectSavedPortfolio(rec.id);
+              prepareProgrammaticNavigation("scenario");
+              setActiveArea("scenario");
+            }}
+            onEditPortfolio={handleEditSavedPortfolio}
+            onPortfoliosChanged={() => setSavedPortfoliosEpoch((e) => e + 1)}
             onLoadSnapshot={(snap) => {
+              setEditingSavedPortfolioId(null);
               setPortfolioMode("custom");
+              setCustomUnits("weights");
               setCustomName(`Snapshot ${snap.as_of_date}`);
               setCustomRows(
                 Object.entries(snap.holdings).map(([ticker, weight], i) => ({
@@ -1378,6 +1935,8 @@ export default function App() {
                   weight: String(weight)
                 }))
               );
+              prepareProgrammaticNavigation("scenario");
+              setActiveArea("scenario");
             }}
           />
         </Suspense>
@@ -1386,11 +1945,17 @@ export default function App() {
   ) : null;
 
   const areaItems: TabItem<AreaKey>[] = [
-    { key: "scenario", label: t("Scenario"), content: scenarioArea, busy: isRunning || isDecomposing },
-    { key: "book", label: t("Your book"), content: bookArea },
+    { key: "scenario", description: lang === "ja" ? "市場イベントを試算" : "Model a market event", label: t("Scenario"), content: scenarioArea, busy: isRunning || isDecomposing },
+    { key: "book", description: lang === "ja" ? "保有銘柄と過去の危機を分析" : "Inspect holdings and replay past crises", label: t("Your book"), content: bookArea },
+    { key: "horizons", description: lang === "ja" ? "時間軸でシナリオを追う" : "Follow a scenario over time", label: t("Horizons"), content: horizonsArea },
+    ...(isAdmin ? [{ key: "optimize" as const, label: t("Optimize"), content: optimizeArea }] : []),
     {
       key: "compare",
-      label: runHistory.length >= 2 ? `${t("Compare")} (${runHistory.length})` : t("Compare"),
+      description: lang === "ja" ? "2つの結果を比較" : "Compare two runs side by side",
+      label:
+        comparisonHistory.length > 0
+          ? t("Compare") + " (" + comparisonHistory.length + ")"
+          : t("Compare"),
       content: compareArea
     },
     ...(isAdmin ? [{ key: "library" as const, label: t("Library"), content: libraryArea }] : [])
@@ -1494,8 +2059,8 @@ export default function App() {
             <span className="status-chip access-mode-chip">
               {access ? (isAdmin ? t("admin") : t("Demo mode")) : t("loading")}
             </span>
-            <span className="status-chip portfolio-name" title={localizedPortfolioName}>
-              {localizedPortfolioName ?? t("No portfolio")}
+            <span className="status-chip portfolio-name" title={activePortfolioDisplayName}>
+              {activePortfolioDisplayName}
             </span>
             <button
               className="methodology-btn lang-btn"
@@ -1557,32 +2122,28 @@ export default function App() {
             onClick={openRailDrawer}
             aria-label={
               lang === "ja"
-                ? `ポートフォリオを変更（${
-                    portfolioMode === "custom"
-                      ? customName.trim() || "カスタム"
-                      : localizedPortfolioName ?? ""
-                  }）`
-                : `Change portfolio (${
-                    portfolioMode === "custom"
-                      ? customName.trim() || "Custom Book"
-                      : localizedPortfolioName ?? "Portfolio"
-                  })`
+                ? `ポートフォリオを変更（${activePortfolioDisplayName}）`
+                : `Change portfolio (${activePortfolioDisplayName})`
             }
           >
             <Table2 size={15} aria-hidden="true" />
-            <span className="mobile-book-name">
-              {portfolioMode === "custom"
-                ? customName.trim() || (lang === "ja" ? "カスタムブック" : "Custom Book")
-                : localizedPortfolioName ?? t("No portfolio")}
-            </span>
+            <span className="mobile-book-name">{activePortfolioDisplayName}</span>
             <span className="mobile-book-meta">
-              {portfolioMode === "sample" && selectedPortfolio
-                ? lang === "ja"
-                  ? `${Object.keys(selectedPortfolio.holdings).length}銘柄`
-                  : `${Object.keys(selectedPortfolio.holdings).length} names`
-                : lang === "ja"
-                  ? "カスタム"
-                  : "Custom"}
+              {activeSavedPortfolio
+                ? (() => {
+                    const count =
+                      activeSavedPortfolio.holdings_mode === "shares"
+                        ? Object.keys(activeSavedPortfolio.position_quantities ?? {}).length
+                        : Object.keys(activeSavedPortfolio.holdings ?? {}).length;
+                    return lang === "ja" ? `${count}銘柄` : `${count} names`;
+                  })()
+                : portfolioMode === "sample" && selectedPortfolio
+                  ? lang === "ja"
+                    ? `${Object.keys(selectedPortfolio.holdings).length}銘柄`
+                    : `${Object.keys(selectedPortfolio.holdings).length} names`
+                  : lang === "ja"
+                    ? "カスタム"
+                    : "Custom"}
               <ChevronDown size={14} aria-hidden="true" />
             </span>
           </button>

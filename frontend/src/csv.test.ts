@@ -17,17 +17,29 @@ describe("toCsv", () => {
     expect(csv).toBe('h1,h2\r\n"x,y","q""r"\r\n1,');
   });
 
-  it("guards text cells against Excel formula injection", () => {
-    const csv = toCsv(["reasoning"], [["=SUM(A1)"], ["@cmd"], ["+positive spin"], ["-led selloff"]]);
+  it("guards text cells and headers against Excel formula injection including leading whitespace", () => {
+    const csv = toCsv(
+      ["=HEADER", "reasoning"],
+      [
+        ["=SUM(A1)", "  =HYPERLINK(\"https://evil\")"],
+        ["@cmd", "\n+1+1"],
+        ["+positive spin", "-led selloff"],
+        ["\t=1+1", "safe"]
+      ]
+    );
+    expect(csv.startsWith("'=HEADER,reasoning\r\n")).toBe(true);
     expect(csv).toContain("'=SUM(A1)");
+    expect(csv).toContain("'  =HYPERLINK");
     expect(csv).toContain("'@cmd");
+    expect(csv).toContain("'\n+1+1");
     expect(csv).toContain("'+positive spin");
     expect(csv).toContain("'-led selloff");
+    expect(csv).toContain("'\t=1+1");
   });
 
-  it("keeps number-typed cells raw so decimals stay machine-parseable", () => {
-    const csv = toCsv(["shock"], [[-0.0612]]);
-    expect(csv).toBe("shock\r\n-0.0612");
+  it("keeps number-typed cells raw and renders non-finite numbers as empty", () => {
+    const csv = toCsv(["shock", "bad"], [[-0.0612, Number.NaN], [1.25, Number.POSITIVE_INFINITY]]);
+    expect(csv).toBe("shock,bad\r\n-0.0612,\r\n1.25,");
   });
 });
 

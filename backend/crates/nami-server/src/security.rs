@@ -1,8 +1,9 @@
 use std::env;
 
+use chrono::Utc;
 use hmac::{Hmac, Mac};
 use http::{header, HeaderMap, HeaderValue};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::context::RequestContext;
@@ -12,6 +13,14 @@ pub const COOKIE_MAX_AGE_SECONDS: u64 = 604_800;
 pub const ADMIN_PAYLOAD: &str = "admin";
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Strictly length-independent constant-time equality check over secrets: hashes both
+/// inputs with SHA-256 so `subtle::ConstantTimeEq` always compares fixed 32-byte digests.
+pub fn constant_time_secret_eq(candidate: &str, expected: &str) -> bool {
+    let a = Sha256::digest(candidate.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    bool::from(a.as_slice().ct_eq(b.as_slice()))
+}
 
 /// Return the trimmed `PASSCODE` env var if set and non-empty.
 pub fn configured_passcode() -> Option<String> {
@@ -35,7 +44,8 @@ fn resolve_secret(secret: Option<&str>) -> Option<String> {
     }
 }
 
-/// Constant-time verification of a candidate passcode against `expected` (or `PASSCODE` env).
+/// Constant-time, length-independent verification of a candidate passcode against
+/// `expected` (or `PASSCODE` env).
 pub fn verify_passcode(candidate: &str, expected: Option<&str>) -> bool {
     let Some(expected_passcode) = resolve_secret(expected) else {
         return false;
@@ -44,11 +54,7 @@ pub fn verify_passcode(candidate: &str, expected: Option<&str>) -> bool {
     if candidate_passcode.is_empty() {
         return false;
     }
-    bool::from(
-        candidate_passcode
-            .as_bytes()
-            .ct_eq(expected_passcode.as_bytes()),
-    )
+    constant_time_secret_eq(candidate_passcode, &expected_passcode)
 }
 
 fn signature(payload: &str, secret: &str) -> String {
@@ -58,31 +64,102 @@ fn signature(payload: &str, secret: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// Create a signed admin cookie token `"admin.<hex-hmac-sha256>"`.
+/// Create a signed, server-expiring admin cookie token `"admin.<exp_unix>.<hex-hmac-sha256>"`.
 pub fn create_admin_token(secret: Option<&str>) -> Option<String> {
+    let exp = Utc::now().timestamp() + COOKIE_MAX_AGE_SECONDS as i64;
+    create_admin_token_with_exp(secret, exp)
+}
+
+/// Deterministic helper for creating a signed admin cookie token with an explicit Unix expiry.
+pub fn create_admin_token_with_exp(secret: Option<&str>, exp_unix: i64) -> Option<String> {
     let secret_value = resolve_secret(secret)?;
+    let signing_input = format!("{ADMIN_PAYLOAD}.{exp_unix}");
     Some(format!(
-        "{ADMIN_PAYLOAD}.{}",
-        signature(ADMIN_PAYLOAD, &secret_value)
+        "{signing_input}.{}",
+        signature(&signing_input, &secret_value)
     ))
 }
 
-/// Constant-time verification of an admin cookie token against `secret` (or `PASSCODE` env).
+/// Constant-time verification of a signed, non-expired admin cookie token against `secret`
+/// (or `PASSCODE` env). Enforces server-side expiration so captured cookies cannot replay
+/// indefinitely past `COOKIE_MAX_AGE_SECONDS`.
 pub fn verify_admin_token(token: Option<&str>, secret: Option<&str>) -> bool {
+    verify_admin_token_at(token, secret, Utc::now().timestamp())
+}
+
+pub fn verify_admin_token_at(token: Option<&str>, secret: Option<&str>, now_unix: i64) -> bool {
     let Some(secret_value) = resolve_secret(secret) else {
         return false;
     };
     let Some(raw_token) = token.filter(|t| !t.is_empty()) else {
         return false;
     };
-    let Some((payload, supplied_sig)) = raw_token.split_once('.') else {
+    let mut parts = raw_token.splitn(3, '.');
+    let Some(payload) = parts.next() else {
         return false;
     };
-    if payload != ADMIN_PAYLOAD {
+    let Some(exp_str) = parts.next() else {
+        return false;
+    };
+    let Some(supplied_sig) = parts.next() else {
+        return false;
+    };
+    if payload != ADMIN_PAYLOAD || supplied_sig.is_empty() {
         return false;
     }
-    let expected_sig = signature(payload, &secret_value);
-    bool::from(supplied_sig.as_bytes().ct_eq(expected_sig.as_bytes()))
+    let Ok(exp_unix) = exp_str.parse::<i64>() else {
+        return false;
+    };
+    if now_unix > exp_unix {
+        return false;
+    }
+    let signing_input = format!("{payload}.{exp_unix}");
+    let expected_sig = signature(&signing_input, &secret_value);
+    constant_time_secret_eq(supplied_sig, &expected_sig)
+}
+
+/// Defense-in-depth CSRF check for cookie-authenticated state-changing `/api/*` requests.
+/// Rejects browser requests with `Sec-Fetch-Site: cross-site` / `same-site` or a mismatched
+/// `Origin` header, while allowing same-origin browser calls and non-browser API clients.
+pub fn verify_same_origin_csrf(
+    headers: &HeaderMap,
+    expected_origin: &str,
+    allowed_origins: &[String],
+) -> std::result::Result<(), &'static str> {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let val = sfs.trim().to_ascii_lowercase();
+        if !val.is_empty() && val != "same-origin" && val != "none" {
+            // Allow explicitly configured CORS origins if Origin matches one.
+            let origin_allowed = headers
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .is_some_and(|orig| {
+                    allowed_origins
+                        .iter()
+                        .any(|a| a.trim().eq_ignore_ascii_case(orig))
+                });
+            if !origin_allowed {
+                return Err("Cross-site state-changing request rejected.");
+            }
+        }
+    }
+
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let orig = origin.trim().trim_end_matches('/');
+        if orig.is_empty() || orig.eq_ignore_ascii_case("null") {
+            return Err("Invalid request Origin header.");
+        }
+        let expected = expected_origin.trim().trim_end_matches('/');
+        let matches_expected = orig.eq_ignore_ascii_case(expected);
+        let matches_allowed = allowed_origins
+            .iter()
+            .any(|a| a.trim().trim_end_matches('/').eq_ignore_ascii_case(orig));
+        if !matches_expected && !matches_allowed {
+            return Err("Cross-origin state-changing request rejected.");
+        }
+    }
+    Ok(())
 }
 
 /// Extract a named cookie from one or more `Cookie` request headers.
@@ -185,14 +262,37 @@ mod tests {
     #[test]
     fn admin_token_create_verify_and_tamper_rejection() {
         let token = create_admin_token(Some("secret-a")).expect("token generated");
-        assert!(token.starts_with("admin."));
-        assert_eq!(token.len(), "admin.".len() + 64);
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "admin");
+        let exp: i64 = parts[1].parse().expect("numeric expiry");
+        assert!(exp > 0);
+        assert_eq!(parts[2].len(), 64);
 
         assert!(verify_admin_token(Some(&token), Some("secret-a")));
         assert!(!verify_admin_token(Some(&token), Some("secret-b")));
         assert!(!verify_admin_token(Some(&token), Some("")));
         assert!(!verify_admin_token(None, Some("secret-a")));
         assert!(!verify_admin_token(Some("admin"), Some("secret-a")));
+        // Legacy non-expiring 2-part format must be rejected.
+        assert!(!verify_admin_token(
+            Some(&format!("admin.{}", parts[2])),
+            Some("secret-a")
+        ));
+
+        // Server-side expiry enforcement: expired tokens must fail even with valid HMAC.
+        let past_token =
+            create_admin_token_with_exp(Some("secret-a"), 1_700_000_000).expect("token");
+        assert!(verify_admin_token_at(
+            Some(&past_token),
+            Some("secret-a"),
+            1_700_000_000
+        ));
+        assert!(!verify_admin_token_at(
+            Some(&past_token),
+            Some("secret-a"),
+            1_700_000_001
+        ));
 
         // Flip the final hex character to simulate tampering.
         let mut tampered = token.clone();
@@ -200,13 +300,62 @@ mod tests {
         tampered.push(if last == '0' { '1' } else { '0' });
         assert!(!verify_admin_token(Some(&tampered), Some("secret-a")));
 
+        // Tampering with expiry invalidates the signature.
+        let extended_exp = format!("admin.{}.{}", exp + 60, parts[2]);
+        assert!(!verify_admin_token(Some(&extended_exp), Some("secret-a")));
+
         // Wrong payload prefix with matching signature must also fail.
-        let wrong_payload = format!("visitor.{}", token.split_once('.').unwrap().1);
+        let wrong_payload = format!("visitor.{}.{}", parts[1], parts[2]);
         assert!(!verify_admin_token(Some(&wrong_payload), Some("secret-a")));
 
         // Empty secret refuses to issue a token.
         assert!(create_admin_token(Some("")).is_none());
         assert!(create_admin_token(Some("   ")).is_none());
+    }
+
+    #[test]
+    fn constant_time_secret_eq_and_same_origin_csrf_guards() {
+        assert!(constant_time_secret_eq("abc", "abc"));
+        assert!(!constant_time_secret_eq("abc", "abcd"));
+        assert!(!constant_time_secret_eq("", "a"));
+
+        let expected = "https://nami.example.com";
+        let allowed: Vec<String> = vec!["https://allowed.example.com".to_string()];
+
+        let mut headers = HeaderMap::new();
+        // Non-browser client without Fetch/Origin headers is allowed.
+        assert!(verify_same_origin_csrf(&headers, expected, &allowed).is_ok());
+
+        // Same-origin browser fetch is allowed.
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(verify_same_origin_csrf(&headers, expected, &allowed).is_ok());
+
+        // Cross-site fetch without allowed origin is rejected.
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(verify_same_origin_csrf(&headers, expected, &allowed).is_err());
+
+        // Foreign Origin is rejected even if Sec-Fetch-Site is absent.
+        headers.remove("sec-fetch-site");
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example.com"),
+        );
+        assert!(verify_same_origin_csrf(&headers, expected, &allowed).is_err());
+
+        // Matching expected Origin is allowed.
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://nami.example.com"),
+        );
+        assert!(verify_same_origin_csrf(&headers, expected, &allowed).is_ok());
+
+        // Explicitly allowlisted CORS Origin is allowed even on cross-site fetch.
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://allowed.example.com"),
+        );
+        assert!(verify_same_origin_csrf(&headers, expected, &allowed).is_ok());
     }
 
     #[test]

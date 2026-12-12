@@ -38,10 +38,12 @@ pub const CURATED_MANIFEST_TTL_STALE_SECONDS: u64 = 30;
 pub const CURATED_MANIFEST_TTL_ERROR_SECONDS: u64 = 15;
 
 pub const REGIME_INDICATOR_TICKERS: &[&str] = &["^VIX", "^VIX3M", "^TNX"];
-pub const DISPLAY_FX_CURRENCIES: &[&str] = &["JPY", "EUR", "GBP"];
-pub const DISPLAY_FX_SOURCE: &str = "yfinance (USDJPY=X, EURUSD=X, GBPUSD=X)";
+pub const DISPLAY_FX_CURRENCIES: &[&str] = &["JPY", "EUR", "GBP", "SGD", "HKD"];
+pub const DISPLAY_FX_SOURCE: &str = "FX closes (USDJPY=X, EURUSD=X, GBPUSD=X, USDSGD=X, USDHKD=X)";
 
-/// Fetch weekly returns for all 26 factors, renaming columns from Yahoo tickers to friendly names.
+/// Fetch weekly factor changes for all factors in their configured units
+/// (`SimpleReturn` for ETFs, `YieldChange` for `TNX`, `LogReturn` for `VIX`/`OIL`/`DXY`/`USDJPY`),
+/// renaming columns from Yahoo tickers to canonical factor names.
 pub async fn fetch_factor_returns(
     market: &dyn MarketDataProvider,
     start: Option<NaiveDate>,
@@ -51,7 +53,7 @@ pub async fn fetch_factor_returns(
     let prices = market
         .fetch_weekly_prices(&factor_tickers(), start, end, lookback_weeks)
         .await?;
-    let returns = prices.pct_change_weekly();
+    let returns = prices.compute_factor_returns_weekly();
     Ok(returns.rename_columns(&factor_name_by_ticker()))
 }
 
@@ -296,7 +298,7 @@ pub struct WarmCache {
     regime_cache: StdRwLock<HashMap<FactorCacheKey, TimeSeriesMatrix>>,
     regime_fetch_lock: AsyncMutex<()>,
 
-    // 5. Single-flight display FX rates cache (JPY, EUR, GBP)
+    // 5. Single-flight display FX rates cache (JPY, EUR, GBP, SGD, HKD)
     fx_display_cache: StdRwLock<HashMap<NaiveDate, DisplayFxRatesResponse>>,
     fx_display_fetch_lock: AsyncMutex<()>,
 
@@ -312,6 +314,10 @@ pub struct WarmCache {
     manifest_fetch_lock: AsyncMutex<()>,
     fred_cache: StdRwLock<Option<(String, TimeSeriesMatrix)>>,
     fred_fetch_lock: AsyncMutex<()>,
+    jgb_cache: StdRwLock<Option<(String, TimeSeriesMatrix)>>,
+    jgb_fetch_lock: AsyncMutex<()>,
+    full_returns_cache: StdRwLock<Option<(String, TimeSeriesMatrix)>>,
+    full_returns_fetch_lock: AsyncMutex<()>,
 }
 
 impl Default for WarmCache {
@@ -352,6 +358,10 @@ impl WarmCache {
             manifest_fetch_lock: AsyncMutex::new(()),
             fred_cache: StdRwLock::new(None),
             fred_fetch_lock: AsyncMutex::new(()),
+            jgb_cache: StdRwLock::new(None),
+            jgb_fetch_lock: AsyncMutex::new(()),
+            full_returns_cache: StdRwLock::new(None),
+            full_returns_fetch_lock: AsyncMutex::new(()),
         }
     }
 
@@ -372,7 +382,10 @@ impl WarmCache {
         let store = self.curated_store.as_ref()?;
         let now = Instant::now();
         {
-            let guard = self.manifest_cache.read().expect("manifest cache read");
+            let guard = self
+                .manifest_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some((expires_at, manifest)) = guard.as_ref() {
                 if now < *expires_at {
                     return manifest.clone();
@@ -383,7 +396,10 @@ impl WarmCache {
         let _flight = self.manifest_fetch_lock.lock().await;
         let now = Instant::now();
         {
-            let guard = self.manifest_cache.read().expect("manifest cache read");
+            let guard = self
+                .manifest_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some((expires_at, manifest)) = guard.as_ref() {
                 if now < *expires_at {
                     return manifest.clone();
@@ -410,9 +426,45 @@ impl WarmCache {
         };
 
         let expires_at = Instant::now() + Duration::from_secs(ttl_secs);
-        {
-            let mut guard = self.manifest_cache.write().expect("manifest cache write");
+        let prev_as_of = {
+            let mut guard = self
+                .manifest_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = guard
+                .as_ref()
+                .and_then(|(_, m)| m.as_ref().map(|mm| mm.as_of_date.clone()));
             *guard = Some((expires_at, result.clone()));
+            prev
+        };
+        // If a newly curated fresh manifest arrived after an earlier live-fallback warm
+        // for `today`, evict the live-pinned in-memory entries so subsequent calls read
+        // from the freshly published curated snapshot without waiting for a container restart.
+        if let Some(ref manifest) = result {
+            if manifest.is_fresh_for(today)
+                && prev_as_of.as_deref() != Some(manifest.as_of_date.as_str())
+            {
+                self.factor_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                self.cov_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                self.regime_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                self.fx_display_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                self.bench_betas_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
         }
         result
     }
@@ -447,7 +499,7 @@ impl WarmCache {
         }
         let as_of = manifest.as_of_date.as_str();
         {
-            let guard = self.fred_cache.read().expect("fred cache read");
+            let guard = self.fred_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_as_of, mat)) = guard.as_ref() {
                 if cached_as_of == as_of {
                     return Some(mat.clone());
@@ -457,7 +509,7 @@ impl WarmCache {
 
         let _flight = self.fred_fetch_lock.lock().await;
         {
-            let guard = self.fred_cache.read().expect("fred cache read");
+            let guard = self.fred_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_as_of, mat)) = guard.as_ref() {
                 if cached_as_of == as_of {
                     return Some(mat.clone());
@@ -467,7 +519,7 @@ impl WarmCache {
 
         match store.load_macro_curves_fred(as_of).await {
             Ok(Some(mat)) if !mat.is_empty() => {
-                let mut guard = self.fred_cache.write().expect("fred cache write");
+                let mut guard = self.fred_cache.write().unwrap_or_else(|e| e.into_inner());
                 *guard = Some((as_of.to_string(), mat.clone()));
                 Some(mat)
             }
@@ -481,6 +533,109 @@ impl WarmCache {
         }
     }
 
+    /// Read daily MOF Japan JGB benchmark curves from the curated store when a published
+    /// manifest is available (cached in memory keyed by `manifest.as_of_date`). Returns `None`
+    /// fail-open otherwise.
+    pub async fn get_jgb_macro_curves(&self) -> Option<TimeSeriesMatrix> {
+        let store = self.curated_store.as_ref()?;
+        let manifest = self
+            .get_curated_manifest_for_date(latest_market_date())
+            .await?;
+        if !manifest.published || manifest.schema_version != CURATED_SCHEMA_VERSION {
+            return None;
+        }
+        let as_of = manifest.as_of_date.as_str();
+        {
+            let guard = self.jgb_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_as_of, mat)) = guard.as_ref() {
+                if cached_as_of == as_of {
+                    return Some(mat.clone());
+                }
+            }
+        }
+
+        let _flight = self.jgb_fetch_lock.lock().await;
+        {
+            let guard = self.jgb_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_as_of, mat)) = guard.as_ref() {
+                if cached_as_of == as_of {
+                    return Some(mat.clone());
+                }
+            }
+        }
+
+        match store.load_macro_curves_jgb(as_of).await {
+            Ok(Some(mat)) if !mat.is_empty() => {
+                let mut guard = self.jgb_cache.write().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((as_of.to_string(), mat.clone()));
+                Some(mat)
+            }
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(
+                    "Curated MOF JGB macro curves load failed ({err}) — continuing without"
+                );
+                None
+            }
+        }
+    }
+
+    /// Read the complete 1999-present curated weekly factor returns matrix (used for rolling
+    /// multi-horizon empirical envelopes). Falls back cleanly to `None` when no curated store
+    /// is attached or snapshot is absent.
+    pub async fn get_curated_full_factor_returns(&self) -> Option<TimeSeriesMatrix> {
+        let store = self.curated_store.as_ref()?;
+        let manifest = self
+            .get_curated_manifest_for_date(latest_market_date())
+            .await?;
+        if !manifest.published || manifest.schema_version != CURATED_SCHEMA_VERSION {
+            return None;
+        }
+        let as_of = manifest.as_of_date.as_str();
+        {
+            let guard = self
+                .full_returns_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_as_of, mat)) = guard.as_ref() {
+                if cached_as_of == as_of {
+                    return Some(mat.clone());
+                }
+            }
+        }
+
+        let _flight = self.full_returns_fetch_lock.lock().await;
+        {
+            let guard = self
+                .full_returns_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_as_of, mat)) = guard.as_ref() {
+                if cached_as_of == as_of {
+                    return Some(mat.clone());
+                }
+            }
+        }
+
+        match store.load_factor_returns_weekly(as_of).await {
+            Ok(Some(mat)) if !mat.is_empty() => {
+                let mut guard = self
+                    .full_returns_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard = Some((as_of.to_string(), mat.clone()));
+                Some(mat)
+            }
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(
+                    "Curated full factor returns load failed ({err}) — continuing without"
+                );
+                None
+            }
+        }
+    }
+
     fn insert_factor_cache(
         &self,
         key: FactorCacheKey,
@@ -488,7 +643,7 @@ impl WarmCache {
         hist: TimeSeriesMatrix,
     ) {
         let lookback_weeks = key.0;
-        let mut guard = self.factor_cache.write().expect("factor cache write");
+        let mut guard = self.factor_cache.write().unwrap_or_else(|e| e.into_inner());
         let stale_keys: Vec<FactorCacheKey> = guard
             .keys()
             .copied()
@@ -504,7 +659,7 @@ impl WarmCache {
     }
 
     fn insert_cov_cache(&self, key: FactorCacheKey, cov: CovarianceMatrix, delta: f64) {
-        let mut guard = self.cov_cache.write().expect("cov cache write");
+        let mut guard = self.cov_cache.write().unwrap_or_else(|e| e.into_inner());
         if !guard.contains_key(&key) && guard.len() >= MAX_FACTOR_ENTRIES {
             guard.shift_remove_index(0);
         }
@@ -532,7 +687,7 @@ impl WarmCache {
     ) -> Result<(TimeSeriesMatrix, Option<TimeSeriesMatrix>)> {
         let key = (lookback_weeks, market_date);
         {
-            let guard = self.factor_cache.read().expect("factor cache read");
+            let guard = self.factor_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some((raw, hist)) = guard.get(&key) {
                 return Ok((raw.clone(), Some(hist.clone())));
             }
@@ -540,7 +695,7 @@ impl WarmCache {
 
         let _flight = self.factor_fetch_lock.lock().await;
         {
-            let guard = self.factor_cache.read().expect("factor cache read");
+            let guard = self.factor_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some((raw, hist)) = guard.get(&key) {
                 return Ok((raw.clone(), Some(hist.clone())));
             }
@@ -594,7 +749,7 @@ impl WarmCache {
         )
         .await?;
 
-        // NEVER cache degraded `(raw, None)` OR incomplete (< 26 factor columns) live fetches!
+        // NEVER cache degraded `(raw, None)` OR incomplete factor-universe live fetches!
         if raw.n_cols() >= FACTORS.len() {
             if let Some(ref hist) = history_opt {
                 self.insert_factor_cache(key, raw.clone(), hist.clone());
@@ -604,9 +759,94 @@ impl WarmCache {
         Ok((raw, history_opt))
     }
 
+    /// Curated-first vintage factor returns + demeaned history for backdated runs (`end_exclusive`).
+    /// When a published curated snapshot covering `end_exclusive` exists on the live schema and
+    /// factor universe, slices the curated multi-decade weekly archive cleanly without hitting
+    /// Yahoo Finance; otherwise falls back transparently to live [`fetch_factor_returns_with_history`].
+    pub async fn get_vintage_factor_returns_with_history(
+        &self,
+        lookback_weeks: usize,
+        end_exclusive: NaiveDate,
+        market: &dyn MarketDataProvider,
+    ) -> Result<(TimeSeriesMatrix, Option<TimeSeriesMatrix>)> {
+        if let Some(store) = self.curated_store.as_ref() {
+            if let Some(manifest) = self
+                .get_curated_manifest_for_date(latest_market_date())
+                .await
+            {
+                let schema_ok = manifest.published
+                    && manifest.qa.passed
+                    && manifest.schema_version == CURATED_SCHEMA_VERSION
+                    && manifest.factor_universe_version == factor_universe_version();
+                let covers_cutoff = NaiveDate::parse_from_str(&manifest.as_of_date, "%Y-%m-%d")
+                    .is_ok_and(|as_of| as_of + chrono::Duration::days(1) >= end_exclusive);
+                if schema_ok && covers_cutoff {
+                    match store.load_factor_returns_weekly(&manifest.as_of_date).await {
+                        Ok(Some(full_returns)) => {
+                            let (raw, hist_opt) = slice_curated_factor_returns_with_history(
+                                &full_returns,
+                                Some(end_exclusive),
+                                lookback_weeks,
+                            );
+                            if !raw.is_empty() && raw.n_rows() >= MIN_REGRESSION_WEEKS {
+                                return Ok((raw, hist_opt));
+                            }
+                            tracing::warn!(
+                                as_of = %manifest.as_of_date,
+                                end_exclusive = %end_exclusive,
+                                rows = raw.n_rows(),
+                                "Curated vintage slice had insufficient depth — falling back to live fetch"
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                "Curated vintage factor load failed ({err}) — falling back to live fetch"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        fetch_factor_returns_with_history(
+            market,
+            lookback_weeks,
+            Some(end_exclusive),
+            DEFAULT_MIN_COMPLETE_HISTORY_ROWS,
+        )
+        .await
+    }
+
     // -----------------------------------------------------------------------
     // 2. Shrunk covariance cache
     // -----------------------------------------------------------------------
+
+    /// Compute vintage-matched Ledoit-Wolf factor covariance when `end_exclusive` is `Some`,
+    /// or reuse the cached live covariance when `None`.
+    pub async fn get_factor_covariance_for_vintage<F>(
+        &self,
+        lookback_weeks: usize,
+        end_exclusive: Option<NaiveDate>,
+        market: &dyn MarketDataProvider,
+        compute_cov: F,
+    ) -> Result<(CovarianceMatrix, f64)>
+    where
+        F: FnOnce(&TimeSeriesMatrix) -> Result<(CovarianceMatrix, f64)>,
+    {
+        match end_exclusive {
+            None => {
+                self.get_factor_covariance(lookback_weeks, market, compute_cov)
+                    .await
+            }
+            Some(cutoff) => {
+                let (factor_returns, _history) = self
+                    .get_vintage_factor_returns_with_history(lookback_weeks, cutoff, market)
+                    .await?;
+                compute_cov(&factor_returns)
+            }
+        }
+    }
 
     pub async fn get_factor_covariance<F>(
         &self,
@@ -638,7 +878,7 @@ impl WarmCache {
     {
         let key = (lookback_weeks, market_date);
         {
-            let guard = self.cov_cache.read().expect("cov cache read");
+            let guard = self.cov_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&key) {
                 return Ok(hit.clone());
             }
@@ -646,7 +886,7 @@ impl WarmCache {
 
         let _flight = self.cov_fetch_lock.lock().await;
         {
-            let guard = self.cov_cache.read().expect("cov cache read");
+            let guard = self.cov_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&key) {
                 return Ok(hit.clone());
             }
@@ -700,7 +940,7 @@ impl WarmCache {
     // -----------------------------------------------------------------------
 
     fn remember_event_matrix(&self, key: String, matrix: EventReturnsMatrix) {
-        let mut guard = self.event_cache.write().expect("event cache write");
+        let mut guard = self.event_cache.write().unwrap_or_else(|e| e.into_inner());
         guard.clear();
         guard.insert(key, matrix);
     }
@@ -780,7 +1020,7 @@ impl WarmCache {
     ) -> Option<EventReturnsMatrix> {
         let key = event_matrix_cache_key(events_ver, factor_universe_version());
         {
-            let guard = self.event_cache.read().expect("event cache read");
+            let guard = self.event_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&key) {
                 return Some(hit.clone());
             }
@@ -818,7 +1058,7 @@ impl WarmCache {
         let event_ids: Vec<String> = registry.keys().cloned().collect();
 
         {
-            let guard = self.event_cache.read().expect("event cache read");
+            let guard = self.event_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&key) {
                 return Ok(hit.clone());
             }
@@ -826,7 +1066,7 @@ impl WarmCache {
 
         let _flight = self.event_fetch_lock.lock().await;
         {
-            let guard = self.event_cache.read().expect("event cache read");
+            let guard = self.event_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&key) {
                 return Ok(hit.clone());
             }
@@ -938,7 +1178,7 @@ impl WarmCache {
     ) -> Option<TimeSeriesMatrix> {
         let key = (lookback_weeks, market_date);
         {
-            let guard = self.regime_cache.read().expect("regime cache read");
+            let guard = self.regime_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&key) {
                 return Some(hit.clone());
             }
@@ -946,7 +1186,7 @@ impl WarmCache {
 
         let _flight = self.regime_fetch_lock.lock().await;
         {
-            let guard = self.regime_cache.read().expect("regime cache read");
+            let guard = self.regime_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&key) {
                 return Some(hit.clone());
             }
@@ -968,7 +1208,8 @@ impl WarmCache {
                             } else {
                                 mat
                             };
-                            let mut guard = self.regime_cache.write().expect("regime cache write");
+                            let mut guard =
+                                self.regime_cache.write().unwrap_or_else(|e| e.into_inner());
                             guard.clear();
                             guard.insert(key, sliced.clone());
                             return Some(sliced);
@@ -987,7 +1228,7 @@ impl WarmCache {
         let prices = fetch_regime_indicators(None, lookback_weeks, market).await;
         if let Some(ref mat) = prices {
             if !mat.is_empty() {
-                let mut guard = self.regime_cache.write().expect("regime cache write");
+                let mut guard = self.regime_cache.write().unwrap_or_else(|e| e.into_inner());
                 guard.clear();
                 guard.insert(key, mat.clone());
             }
@@ -996,7 +1237,7 @@ impl WarmCache {
     }
 
     // -----------------------------------------------------------------------
-    // 5. Single-flight display FX rates cache (JPY, EUR, GBP)
+    // 5. Single-flight display FX rates cache (JPY, EUR, GBP, SGD, HKD)
     // -----------------------------------------------------------------------
 
     pub async fn get_display_fx_rates(
@@ -1017,7 +1258,10 @@ impl WarmCache {
         let is_live = as_of.is_none();
         let target_day = as_of.unwrap_or(today);
         {
-            let guard = self.fx_display_cache.read().expect("fx display read");
+            let guard = self
+                .fx_display_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&target_day) {
                 return hit.clone();
             }
@@ -1025,7 +1269,10 @@ impl WarmCache {
 
         let _flight = self.fx_display_fetch_lock.lock().await;
         {
-            let guard = self.fx_display_cache.read().expect("fx display read");
+            let guard = self
+                .fx_display_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&target_day) {
                 return hit.clone();
             }
@@ -1038,8 +1285,10 @@ impl WarmCache {
                     if manifest.is_fresh_for(today) {
                         match store.load_display_fx_rates(&manifest.as_of_date).await {
                             Ok(Some(fx)) if has_valid_display_fx_rates(&fx) => {
-                                let mut guard =
-                                    self.fx_display_cache.write().expect("fx display write");
+                                let mut guard = self
+                                    .fx_display_cache
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner());
                                 guard.clear();
                                 guard.insert(target_day, fx.clone());
                                 return fx;
@@ -1047,7 +1296,7 @@ impl WarmCache {
                             Ok(Some(_)) => {
                                 tracing::warn!(
                                     as_of = %manifest.as_of_date,
-                                    "Curated display_fx_rates missing valid JPY/EUR/GBP rates — falling back to live fetch"
+                                    "Curated display_fx_rates missing valid display rates — falling back to live fetch"
                                 );
                             }
                             Ok(None) => {}
@@ -1065,7 +1314,10 @@ impl WarmCache {
         let payload = build_display_fx_payload(target_day, market).await;
         // Never cache empty `rates` on full outage!
         if !payload.rates.is_empty() {
-            let mut guard = self.fx_display_cache.write().expect("fx display write");
+            let mut guard = self
+                .fx_display_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             guard.clear();
             guard.insert(target_day, payload.clone());
         }
@@ -1089,7 +1341,10 @@ impl WarmCache {
             lookback_weeks,
             canonical_alpha_bits(alpha),
         );
-        let mut guard = self.bench_betas_cache.lock().expect("bench cache lock");
+        let mut guard = self
+            .bench_betas_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let val = guard.shift_remove(&key)?;
         guard.insert(key, val.clone());
         Some(val)
@@ -1109,7 +1364,10 @@ impl WarmCache {
             lookback_weeks,
             canonical_alpha_bits(alpha),
         );
-        let mut guard = self.bench_betas_cache.lock().expect("bench cache lock");
+        let mut guard = self
+            .bench_betas_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         guard.shift_remove(&key);
         guard.insert(key, betas);
         while guard.len() > MAX_BENCH_ENTRIES {
@@ -1123,7 +1381,10 @@ impl WarmCache {
 
     pub fn get_hot_scenario(&self, key: &str) -> Option<Value> {
         let now = Instant::now();
-        let mut guard = self.hot_scenario_cache.lock().expect("hot scenario lock");
+        let mut guard = self
+            .hot_scenario_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (expires_at, payload) = guard.shift_remove(key)?;
         if now >= expires_at {
             return None;
@@ -1139,7 +1400,10 @@ impl WarmCache {
     pub fn put_hot_scenario_with_ttl(&self, key: impl Into<String>, payload: Value, ttl: Duration) {
         let key = key.into();
         let expires_at = Instant::now() + ttl;
-        let mut guard = self.hot_scenario_cache.lock().expect("hot scenario lock");
+        let mut guard = self
+            .hot_scenario_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         guard.shift_remove(&key);
         guard.insert(key, (expires_at, payload));
         while guard.len() > HOT_SCENARIO_MAX {
@@ -1156,15 +1420,44 @@ impl WarmCache {
 
     /// Drop all in-process caches (including cached curated manifest and FRED curves).
     pub fn clear(&self) {
-        self.factor_cache.write().expect("factor cache").clear();
-        self.cov_cache.write().expect("cov cache").clear();
-        self.event_cache.write().expect("event cache").clear();
-        self.regime_cache.write().expect("regime cache").clear();
-        self.fx_display_cache.write().expect("fx cache").clear();
-        self.bench_betas_cache.lock().expect("bench cache").clear();
-        self.hot_scenario_cache.lock().expect("hot cache").clear();
-        *self.manifest_cache.write().expect("manifest cache") = None;
-        *self.fred_cache.write().expect("fred cache") = None;
+        self.factor_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.cov_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.event_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.regime_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.fx_display_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.bench_betas_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.hot_scenario_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self
+            .manifest_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.fred_cache.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.jgb_cache.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .full_returns_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1868,6 +2161,8 @@ mod tests {
         fx_rates.insert("EUR".to_string(), 0.925);
         if complete_fx {
             fx_rates.insert("GBP".to_string(), 0.785);
+            fx_rates.insert("SGD".to_string(), 1.315);
+            fx_rates.insert("HKD".to_string(), 7.791);
         }
         let mut fx_as_of = IndexMap::new();
         for ccy in fx_rates.keys() {
@@ -1890,6 +2185,8 @@ mod tests {
             event_count: event_ids.len(),
             fred_series_count: 3,
             fred_as_of_date: Some("2026-12-10".to_string()),
+            jgb_series_count: 0,
+            jgb_as_of_date: None,
             factor_universe_version: factor_universe_version().to_string(),
             events_version: events_ver.to_string(),
             market_cache_version: MARKET_CACHE_VERSION.to_string(),
@@ -1915,6 +2212,7 @@ mod tests {
             event_returns_matrix,
             regime_indicators: Some(regime_indicators),
             macro_curves_fred: Some(macro_curves_fred),
+            macro_curves_jgb: None,
             display_fx_rates: Some(display_fx_rates),
         }
     }
@@ -2025,6 +2323,8 @@ mod tests {
                     "USDJPY=X" => 150.0,
                     "EURUSD=X" => 1.10,
                     "GBPUSD=X" => 1.25,
+                    "USDSGD=X" => 1.3106,
+                    "USDHKD=X" => 7.7878,
                     _ => 100.0,
                 });
             }
@@ -2064,7 +2364,7 @@ mod tests {
         let status = wc.curated_factor_status_for_date(today).await.unwrap();
         assert_eq!(status.status, "active");
         assert_eq!(status.as_of_date.as_deref(), Some("2026-12-10"));
-        assert_eq!(status.factor_count, 26);
+        assert_eq!(status.factor_count, 28);
 
         // 1. Factor returns + history (sliced to 156w)
         let (raw, hist) = wc
@@ -2072,7 +2372,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(raw.n_rows(), 156);
-        assert_eq!(raw.n_cols(), 26);
+        assert_eq!(raw.n_cols(), 28);
         assert_eq!(hist.unwrap().n_rows(), 156);
 
         // 2. Covariance hits curated directly (closure NOT invoked!)
@@ -2082,7 +2382,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(cov.dim(), 26);
+        assert_eq!(cov.dim(), 28);
         assert!((delta - 0.0715).abs() < 1e-12);
 
         // 3. Event returns matrix hits curated
@@ -2107,6 +2407,8 @@ mod tests {
         assert_eq!(fx.source, "curated-nightly");
         assert!((fx.rates["JPY"] - 153.25).abs() < 1e-9);
         assert!((fx.rates["GBP"] - 0.785).abs() < 1e-9);
+        assert!((fx.rates["SGD"] - 1.315).abs() < 1e-9);
+        assert!((fx.rates["HKD"] - 7.791).abs() < 1e-9);
 
         // 6. FRED macro curves loaded once and cached by as_of_date
         let fred1 = wc.get_fred_macro_curves().await.unwrap();
@@ -2125,6 +2427,8 @@ mod tests {
             .get_display_fx_rates_for_today(Some(d(2026, 10, 15)), today, &market)
             .await;
         assert_eq!(hist_fx.source, DISPLAY_FX_SOURCE);
+        assert!((hist_fx.rates["SGD"] - 1.3106).abs() < 1e-9);
+        assert!((hist_fx.rates["HKD"] - 7.7878).abs() < 1e-9);
         assert_eq!(daily_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -2242,7 +2546,7 @@ mod tests {
             .unwrap();
         assert_eq!(empty_status.status, "unavailable");
 
-        // Incomplete live factor fetch (< 26 columns) must NOT be memoized!
+        // Incomplete live factor fetch (< 28 columns) must NOT be memoized!
         struct PartialColumnMarket {
             calls: Arc<AtomicUsize>,
         }
@@ -2258,7 +2562,7 @@ mod tests {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut full = make_weekly_factor_prices(70, d(2024, 1, 1));
                 if n == 1 {
-                    // Drop last column -> 25 cols (< 26), still >= 52 complete rows!
+                    // Drop last column -> 27 cols (< 28), still >= 52 complete rows!
                     full.columns.pop();
                     for row in &mut full.rows {
                         row.pop();
@@ -2287,25 +2591,25 @@ mod tests {
             .get_factor_returns_with_history_for_date(156, md, &partial_market)
             .await
             .unwrap();
-        assert_eq!(r1.n_cols(), 25);
+        assert_eq!(r1.n_cols(), 27);
         assert!(h1.is_some());
         assert_eq!(live_calls.load(Ordering::SeqCst), 1);
 
-        // Second call retries because 25-column live fetch was NOT cached!
+        // Second call retries because 27-column live fetch was NOT cached!
         let (r2, h2) = wc_none
             .get_factor_returns_with_history_for_date(156, md, &partial_market)
             .await
             .unwrap();
-        assert_eq!(r2.n_cols(), 26);
+        assert_eq!(r2.n_cols(), 28);
         assert!(h2.is_some());
         assert_eq!(live_calls.load(Ordering::SeqCst), 2);
 
-        // Third call hits cache (26-column healthy fetch WAS cached)!
+        // Third call hits cache (28-column healthy fetch WAS cached)!
         let (r3, _) = wc_none
             .get_factor_returns_with_history_for_date(156, md, &partial_market)
             .await
             .unwrap();
-        assert_eq!(r3.n_cols(), 26);
+        assert_eq!(r3.n_cols(), 28);
         assert_eq!(live_calls.load(Ordering::SeqCst), 2);
     }
 }

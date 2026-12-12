@@ -24,25 +24,27 @@ User prompt + book (+ optional as-of date, language en|ja)
    │       └─ HIT ──► attach post-cache overlays (NAV/MTM, benchmark active return) ──► Response
    │
    ├─► [2] Vintage-controlled market fetch & point-in-time regime snapshot
-   │       • Universe data served first from the nightly curated factor store (QA-gated GCS
-   │         Parquet/JSON snapshots with transparent live fallback when stale or unavailable)
-   │       • 156w holding adjusted closes (non-USD listings converted to USD first)
-   │       • 26-factor weekly returns + demeaned SHAP background (≥52 complete rows)
+   │       • Universe data served first from the nightly curated factor store (`curated_factors/v3`,
+   │         QA-gated GCS JSON snapshots with curated-first vintage slicing & transparent live fallback)
+   │       • 156w holding adjusted closes (non-USD listings and benchmarks converted to USD first)
+   │       • 28-factor native-unit weekly changes + demeaned SHAP background (≥52 complete rows)
    │       • Regime snapshot (≤ effective_as_of): VIX level/1y-percentile/VIX-VIX3M term structure,
    │         FRED US 2Y/10Y yields, 2s10s slope, 10Y breakeven, HY/IG corporate credit OAS
    │         (strictly index ≤ as_of), macro trends, and top-10 holding 4w/12w returns & 52w drawdowns
    │
-   ├─► [3] Three-call grounded LLM chain (Gemini 4 Hydrogen, Vertex AI global, PROMPT_VERSION v13)
+   ├─► [3] Three-call grounded LLM chain (Gemini 4 Hydrogen, Vertex AI global, PROMPT_VERSION v15)
    │       • Call 1  select_analogs       → 2–5 registry events (mechanism + directional regime match)
-   │       • Engine  empirical envelope   → per-factor mean / p10 / p90 / count + per-event rows
+   │       • Engine  empirical envelope   → advisory per-factor mean/p10/p90/min/max/count + per-event rows
    │       • Call 2a grounded narrative   → 3–5 sentences citing news, VIX, put-call ratios & sentiment
    │                                        (or analog-only + as-of regime snapshot if backdated)
-   │       • Call 2b shock extraction     → FactorShock + PeripheryShock (level/sign-aware; 1 retry)
+   │       • Call 2b shock extraction     → complete coherent FactorShock + PeripheryShock + horizon_weeks + ray scales
    │
-   ├─► [4] Deterministic quantitative engine
-   │       • Standardized ridge OLS (α=0.1, ≥40w/ticker) → betas, R², R²_adj, p_eff, σ_idio
-   │       • Linear P&L + Explicit Conditional Shapley (+ audit variants)
-   │       • Analog replay range, ±1σ idio floor, severity ladder, deterministic risk diagnostics
+   ├─► [4] Deterministic quantitative engine (`ridge-rel-v4`, pure Rust)
+   │       • Tiered RelativeBasis (`SPY` 1×, regional 100×, equity spreads 400×, macro 800× base α=0.1)
+   │         standardized ridge OLS (≥40w/ticker, dof = n − p_eff − 1) → betas_rel, R², R²_adj, p_eff, σ_idio
+   │       • Direct relative-basis LLM pricing + advisory 3y Ledoit–Wolf completion (bounded AR(1) VIX) & Student-t₅
+   │       • Antithetic Ledoit–Wolf Conditional Shapley (scale-invariant reg, pole-free grouped)
+   │       • Analog replay range, empirical residual ±1σ idio floor, coherent ray severity ladder, 14 diagnostics (EN/JA)
    │       • Write return-space canonical to GCS cache (7-day TTL)
    │
    └─► [5] Post-cache overlays & client-side exploration (never cached)
@@ -54,15 +56,17 @@ User prompt + book (+ optional as-of date, language en|ja)
 
 | Quantity | Formula | Scope |
 |---|---|---|
-| Standardized ridge beta | `β̂_std = ((X̃/σ̂)ᵀ(X̃/σ̂) + αI)⁻¹ (X̃/σ̂)ᵀỸ`, `β̂ = β̂_std / σ̂` | Engine (`α = 0.1`, 156w) |
-| Ticker modeled return | `rᵢ = Σ_f β_{i,f} · s_f + pᵢ` | Engine (no −100% clamp) |
-| Portfolio total P&L | `R_p = Σᵢ wᵢ rᵢ = Σ_f (Σᵢ wᵢ β_{i,f}) s_f + Σᵢ wᵢ pᵢ` | Engine (exact linear) |
-| Active return | `R_active = R_p − R_benchmark` (same factor shocks, no periphery) | Post-cache overlay |
-| Analog replay P&L | `replay(e) = Σᵢ wᵢ Σ_f β_{i,f} · r_{e,f}` | Engine (factor-only) |
-| ±1σ idio dispersion floor | `±1σ = √(Σᵢ (wᵢ σ_{i,idio})²) · √h_med` | Engine (dispersion floor) |
-| Severity ladder vertex | `min/max over s_f ∈ [p10_f, p90_f]` by sign of `E_f = Σᵢ wᵢ β_{i,f}` | Engine (`count ≥ 3`) |
-| Client What-If scaling | `R_whatif = (1 − c_cash) · (k_scale · R_p)` | Client-side overlay |
-| Book Factor Sandbox | `R_sandbox = Σ_f E_f · s_f` using profiled `E_f = Σᵢ wᵢ β_{i,f}` | Client-side (zero LLM) |
+| Relative-basis ridge beta | `X_rel = X · Tᵀ`, `β̂_std = ((X̃_rel/σ̂)ᵀ(X̃_rel/σ̂) + diag(α))⁻¹ (X̃_rel/σ̂)ᵀỸ`, `β̂_rel = β̂_std / σ̂` | Engine (`ridge-rel-v4`, tiered `α`, 156w) |
+| Direct relative-basis pricing | `s_rel = T · s_explicit` (unmentioned equity tracks `γ_f·SPY`, macro stays `0`); 3y completion advisory only | Engine (LLM-first) |
+| Ticker modeled return | `rᵢ = Σ_f β_{i,f}^{rel} · s_f^{rel} + pᵢ` | Engine (no −100% clamp; supports L/S) |
+| Portfolio total P&L | `R_p = Σᵢ wᵢ rᵢ = E_relᵀ (T · s_explicit) + Σᵢ wᵢ pᵢ` | Engine (exact linear, `E_abs = Tᵀ E_rel`) |
+| Active return | `R_active = R_p − R_benchmark` (USD-converted benchmark, same explicit relative shocks, no periphery) | Post-cache overlay |
+| Analog replay P&L | `replay(e) = E_relᵀ (T · r_e)` (evaluated in relative basis) | Engine (factor-only) |
+| ±1σ idio dispersion floor | `±1σ = sd_dof(Σᵢ wᵢ e_{t,i}) · √h_med` (empirical portfolio residual series; diagonal fallback) | Engine (dispersion floor) |
+| Severity ladder vertex | `min/max over s_f ∈ [min_f, max_f]` (legacy `[p10_f, p90_f]`) by sign of effective exposure | Engine (`count ≥ 3`) |
+| Joint plausibility | `d² = aᵀ Σ_{aa}(h)⁻¹ a`, `F = (d² / p) ~ F(p, ν)` with `ν = 5` (multivariate Student-t₅) | Engine (zero LLM) |
+| Client What-If scaling | `R_whatif = (1 − c) · (k · R_p) + c · (k · s_hedge)` (`s_hedge` explicit or covariance-implied) | Client-side overlay |
+| Book Factor Sandbox | `R_sandbox = Σ_f E_f^{abs} · s_f` using `E_abs = Tᵀ E_rel` (zero SPY double-counting) | Client-side (zero LLM) |
 
 ### Guardrails and diagnostic thresholds
 
@@ -70,13 +74,14 @@ User prompt + book (+ optional as-of date, language en|ja)
 |---|---|---|
 | Selected historical analogs | `2 ≤ unique_events ≤ 5`, all IDs in vintage-filtered registry | Blocking (HTTP 422) |
 | Live-mode citations | At least 1 grounded citation from search metadata | Blocking (error, no fallback) |
-| Factor shock band | `s_f ∈ [p10_f, p90_f]` whenever analog `count ≥ 3` | Blocking (1 repair retry → error) |
+| Factor shock band | `s_f ∈ [min_f, max_f]` (legacy `[p10_f, p90_f]`) whenever analog `count ≥ 3` | Blocking (1 repair retry → error) |
 | Low-evidence adjustments | For `count < 3`: keep canonical shock or set `0.0` (remove) | Blocking (HTTP 400 / disabled slider) |
 | Periphery shock hard band | `|pᵢ| ≤ 0.75`, ticker must exist in portfolio (never `CASH`) | Blocking (1 repair retry → error) |
+| Portfolio weights (L/O & L/S) | Funded (`net ∈ [0.999, 1.001]`) or dollar-neutral (`|net| ≤ 0.001`), `gross ≤ 5.0` | Blocking (HTTP 422) |
 | Ticker regression history | `≥ 40` valid non-NaN weekly observations per holding | Blocking (HTTP 422) |
 | Mark-to-market staleness | Last valid raw close and FX within `7` calendar days | Blocking (HTTP 503 fail-closed) |
 | Weak regression fit | In-sample `R² < 0.30` or `(n − 1) / (p_eff + 1) < 3` | Advisory warning diagnostic |
-| Large periphery / >100% loss | `|pᵢ| > 0.35`, periphery dominates name, or `rᵢ < −1.0` | Advisory warning diagnostic |
+| Large periphery / vol outlier / >100% loss | `|pᵢ| > 0.35`, `|z_idio| ≥ 4.0`, periphery dominates name, or `rᵢ < −1.0` (long) / `rᵢ > +1.0` (short) | Advisory warning diagnostic |
 
 ---
 
@@ -177,35 +182,40 @@ market-data provider. Once loaded, the same profiled betas also power the client
 
 ---
 
-## Factor universe (26 factors)
+## Factor universe (28 factors)
 
-All factors are tickers fetched via yfinance; each weekly "return" is the percent change in
-the factor's adjusted-close price. These are **tradeable-ETF proxies** for systematic risk
-factors, chosen for liquidity and observability rather than the canonical Fama-French
-portfolio-sort construction ([Fama & French, 1993](https://www.sciencedirect.com/science/article/abs/pii/0304405X93900235);
+All factors are liquid ETF or market-index tickers fetched via Yahoo Finance Chart v8; each
+factor series is transformed in its **native economic unit** (`FactorReturnUnit` in
+[`backend/crates/nami-core/src/universe.rs`](../backend/crates/nami-core/src/universe.rs)) so
+shocks remain level-invariant across interest-rate and volatility regimes. These are
+**tradeable-ETF and macro-index proxies** for systematic risk factors, chosen for liquidity
+and observability rather than the canonical Fama-French portfolio-sort construction
+([Fama & French, 1993](https://www.sciencedirect.com/science/article/abs/pii/0304405X93900235);
 [Fama & French, 2015](https://www.sciencedirect.com/science/article/abs/pii/S0304405X14002323);
 the momentum style factor MTUM follows the [Carhart, 1997](https://onlinelibrary.wiley.com/doi/10.1111/j.1540-6261.1997.tb03808.x)
 construction at the ETF level).
 
 | group | factors |
 |---|---|
-| **Market** (3) | US large-cap equities (`SPY`), Global equities (`ACWI`), Developed ex-US equities (`EFA`) |
+| **Market** (4) | US large-cap equities (`SPY`), Global equities (`ACWI`), Developed ex-US equities (`EFA`), Japan equities (`EWJ`) |
 | **Sectors** (11 GICS) | US technology (`XLK`), US financials (`XLF`), US energy (`XLE`), US health care (`XLV`), US industrials (`XLI`), US consumer discretionary (`XLY`), US consumer staples (`XLP`), US utilities (`XLU`), US materials (`XLB`), US real estate (`XLRE`), US communication services (`XLC`) |
 | **Styles** (5 MSCI) | Momentum stocks (`MTUM`), Quality stocks (`QUAL`), Value stocks (`VLUE`), Small-cap tilt (`SIZE`), Low-volatility stocks (`USMV`) |
-| **Macro** (7) | US 10Y yield (`TNX`, yfinance `^TNX`), US dollar (`DXY`, yfinance `DX-Y.NYB`), Equity volatility (`VIX`, yfinance `^VIX`), Oil price (`OIL`, yfinance `CL=F`), High-yield credit (`HYG`), Gold (`GLD`), Short-duration Treasuries (`SHY`) |
+| **Macro** (8) | US 10Y yield (`TNX`, `^TNX`), US dollar (`DXY`, `DX-Y.NYB`), USD/JPY (`USDJPY`, `USDJPY=X`), Equity volatility (`VIX`, `^VIX`), Oil price (`OIL`, `CL=F`), High-yield credit (`HYG`), Gold (`GLD`), Short-duration Treasuries (`SHY`) |
 
 The app renders factors as `Human label (TICKER)` wherever space allows (localized in the UI
 when Japanese is selected), while the internal keys and model math stay strictly ticker-based.
-Unit convention: decimal price returns for equity factors and for the ETF-based macro factors
-(`HYG`/`GLD`/`SHY`); decimal change in the *level* for the index-based macro factors
-(`TNX`/`DXY`/`VIX`/`OIL` — so a VIX shock of `+0.50` = the VIX index spiking by 50%, e.g.
-15 → 22.5). Betas are estimated on weekly returns while shocks are episode total moves — see
-the "Shock horizon and units" section for the full contract. The full description per factor is
-in [`app/factors/universe.py`](../app/factors/universe.py). The Phase-22 additions close key
-coverage gaps: `HYG` is the credit-stress lever, `GLD` the flight-to-quality leg, `SHY` the
-front-end-rates lever, and `EFA` gives non-US developed equities their own dimension — on the
-replay harness, adding `EFA` cut the Japan book's bias from +2.2% to +0.7% and its MAE from
-5.9% to 5.1%.
+**Native unit conventions (Phase 58):**
+- **ETF factors (23 factors — Market, Sector, Style, plus `HYG`/`GLD`/`SHY`):** simple decimal
+  price return `(P_end / P_start) − 1` (`-0.10` = `-10%`).
+- **US 10Y yield (`TNX`, `^TNX`):** additive decimal yield change `(y_end − y_start) / 100`
+  (`+0.0100` = `+100 bps`; rendered in bps across the UI). Eliminates regime distortion from
+  percentage-of-yield scaling (e.g., 1.5% → 3.0% vs 4.5% → 9.0%).
+- **Macro indices & FX (`VIX`, `OIL`, `DXY`, `USDJPY`):** natural-log change
+  `ln(L_end / L_start)` (symmetric, time-additive across horizons; positive `USDJPY` = weaker
+  yen / higher USD/JPY, negative `USDJPY` = stronger yen / carry unwind).
+
+Adding `EWJ` and `USDJPY` in Phase 58 closes the Japan equity and yen-carry transmission gap
+directly alongside `EFA`, `HYG`, `GLD`, and `SHY`.
 
 **Pre-launch dates** matter for the analog matcher — events before a factor's ETF launch
 return NaN for that factor and are excluded from its envelope count:
@@ -225,59 +235,62 @@ return NaN for that factor and are excluded from its envelope count:
 
 ## Beta estimation
 
-`app/factors/regression.py::estimate_betas_and_stats` runs **standardized
-(unit-variance) ridge OLS** on weekly returns:
+`backend/crates/nami-math/src/regression.rs` (`estimate_betas_stats_and_residuals_tiered`,
+estimator ID **`ridge-rel-v4`**) runs **tiered standardized (unit-variance) ridge OLS** on
+weekly factor changes in the **market-orthogonalized relative basis (`RelativeBasis`)**:
 
 ```text
-X̃ = X − mean(X, axis=0)             # T × F factor returns, centered
-Ỹ = Y − mean(Y, axis=0)             # T × N ticker returns, centered
-σ̂ = std(X̃, axis=0, ddof=1)         # per-factor weekly vol
-β̂_std = solve((X̃/σ̂)ᵀ(X̃/σ̂) + αI, (X̃/σ̂)ᵀỸ)
-β̂ = β̂_std / σ̂                      # rescaled to RAW units — β̂ · raw_shock is unchanged in meaning
+X_rel = X · Tᵀ                          # SPY + market-neutral equity spreads (f_j − γ_j·SPY) + native macro
+X̃ = X_rel − mean(X_rel, axis=0)         # T × F relative factor changes, centered
+Ỹ = Y − mean(Y, axis=0)                 # T × N USD-converted ticker returns, centered
+σ̂ = std(X̃, axis=0, ddof=1)              # per-factor weekly vol
+β̂_std = solve((X̃/σ̂)ᵀ(X̃/σ̂) + diag(α), (X̃/σ̂)ᵀỸ)  # tiered α: SPY 1×, regional 100×, spreads 400×, macro 800×
+β̂_rel = β̂_std / σ̂                       # rescaled to native relative-basis units
+E_abs = Tᵀ · (Σᵢ wᵢ β̂_rel,i)            # exact absolute-shock sensitivity (E_absᵀ s = E_relᵀ (T s))
 ```
 
 - Default lookback: 156 weeks (3 years) per `Config.beta_lookback_weeks`.
-- Default ridge `α = 0.1` per `Config.ridge_alpha` — stabilizes against the collinearity
-  between SPY/ACWI/XLK and between sector ETFs ([Hoerl & Kennard, 1970](https://doi.org/10.1080/00401706.1970.10488634)).
+- Default base `α = 0.1` per `Config.ridge_alpha`, scaled hierarchically in `RelativeBasis`
+  (`SPY: 1×`, regional indices `ACWI`/`EFA`/`EWJ`: `100×`, sector/style spreads: `400×`,
+  macro series: `800×`) — preserving unbiased market and regional betas while preventing
+  28-factor overfitting on 156 weekly observations ([Hoerl & Kennard, 1970](https://doi.org/10.1080/00401706.1970.10488634)).
+- **Why tiered market-orthogonal ridge (`ridge-rel-v4`, Phase 61):** all 19 non-`SPY`
+  equity ETFs share a dominant market mode (`r ≈ 0.80–0.98` with `SPY`). Orthogonalizing them
+  against `SPY` via lower-triangular `T` isolates broad equity beta on `SPY` and active sector /
+  style / regional spreads on the remaining equity factors, while tiered penalties shrink noisy
+  spurious spread and macro loadings toward zero (validated by 5-fold OOS CV across 6 books:
+  lifting `japan_equity` OOS $R^2$ `0.427 → 0.519` and `130/30` L/S `0.581 → 0.663` and
+  eliminating phantom crisis gains). On Book Profile and the Stress Sandbox, `E_abs = Tᵀ E_rel`
+  maps relative-basis betas back to raw factor-shock units so `E_abs · s` matches relative-basis
+  pricing identically with zero double-counting of `SPY`.
 - **Why standardize:** in standardized units every factor column's Gram diagonal is
   `T − 1 ≈ 155`, so `α = 0.1` shrinks each eigendirection by `λ/(λ + 0.1)` — near-zero
   bias on well-identified directions and a meaningful floor only on near-degenerate
-  (collinear) ones. Without standardization the same `α` in raw weekly-return² units
-  shrank low-vol equity-factor directions ~50% while barely touching high-vol macro
-  factors like VIX — heterogeneous shrinkage that depended silently on each factor's
-  variance. Coefficients are rescaled back to raw units after the solve, so the output
-  betas apply to raw decimal shocks exactly as before.
-- Mean-centering removes the through-origin bias when returns have nonzero historical
-  means (equivalent to including an unpenalized intercept and discarding it). Mean-centering
-  keeps the ridge penalty away from the intercept; penalizing the intercept would shrink
-  portfolio alphas toward zero, which is a substantive modeling choice we avoid.
+  (collinear) ones. Coefficients are rescaled back to native units after the solve.
+- Mean-centering removes through-origin bias when returns have nonzero historical means
+  (equivalent to an unpenalized intercept) without shrinking portfolio alphas toward zero.
 - **Per-ticker masks + history floor:** rows where any *factor* is NaN drop globally,
   then each ticker is regressed on its own non-NaN weeks (grouped by identical mask
-  pattern, one vectorized solve per group) — one short-history holding no longer
-  truncates the estimation window for the whole book. Every ticker needs at least
-  **40 non-NaN weeks** (`MIN_REGRESSION_WEEKS`) or the run fails with a 422 naming the
-  offending ticker(s).
-- **Fit quality is reported, not hidden.** Each result carries per-ticker
-  `regression_quality`: in-sample `r2` (clipped to [0, 1]), `n_obs` (weeks surviving the
-  mask), and `idio_vol_weekly` (ddof=1 weekly residual vol, not annualized). Names with
-  `r2 < 0.30` get a warning diagnostic — the factor model explains little of their
-  variance, so factor-implied scenario P&L likely understates their true risk.
-- **Effective dof, adjusted R², and beta SEs (Phase 21).** With 26 regressors on as few
-  as 40 weeks, in-sample R² is flattered exactly where the fit is weakest. The solver
-  therefore also reports the ridge **effective degrees of freedom**
-  `p_eff = Σ s/(s+α)` over the standardized Gram's eigenvalues, a **dof-honest
-  adjusted R²** `1 − (1−R²)(n−1)/(n−p_eff−1)` (can be negative — worse than the mean),
-  and per-factor **standard errors** from the ridge sandwich
-  `σ̂²·A⁻¹GA⁻¹` on `n − p_eff − 1` residual dof (matching OLS-with-intercept SEs
-  exactly as α → 0; verified against statsmodels). `r2_adj` and `p_eff` are persisted
-  with the result; names with fewer than **3 observations per effective parameter**
-  get a `low_regression_dof` warning.
-- **Currency:** non-USD listings (e.g. the Japan book's `.T` tickers) have their weekly
-  returns converted to USD (`(1 + r_local)(1 + r_FX) − 1`, vintage-correct FX series)
-  *before* the regression, so betas absorb FX exposure and active return vs a USD-quoted
-  benchmark compares like with like.
-- Uses `np.linalg.solve` instead of `inv` — more numerically stable, and vectorizes
-  cleanly across tickers within each mask group.
+  pattern) — one short-history holding never truncates the estimation window for the
+  whole book. Every ticker needs at least **40 non-NaN weeks** (`MIN_REGRESSION_WEEKS`)
+  or the run fails with HTTP 422 naming the offending ticker(s).
+- **Fit quality & empirical residual dispersion (Phase 21 & Phase 58):** each result
+  carries per-ticker `regression_quality`: in-sample `r2` (clipped to [0, 1]),
+  `r2_adj = 1 − (1 − R²)(n − 1)/(n − p_eff − 1)` (dof-honest; can be negative),
+  ridge effective dof `p_eff = Σ s/(s + α)`, `n_obs`, and `idio_vol_weekly` computed on
+  exact residual degrees of freedom `n − p_eff − 1` (not `n − 1`). Portfolio-level `±1σ`
+  idiosyncratic dispersion uses the **empirical portfolio residual series**
+  `e_{p,t} = Σᵢ wᵢ e_{t,i}` (`empirical_portfolio_idio_vol_weekly`) so cross-name
+  residual correlation (e.g., semiconductor or megacap co-movement) is captured directly
+  instead of assuming independent residuals; names with `r2 < 0.30` or
+  `(n − 1)/(p_eff + 1) < 3` emit warning diagnostics.
+- **Currency (holdings & benchmarks):** non-USD listings (e.g., `.T`, `.L`) and non-USD
+  benchmarks have their weekly returns converted to USD (`(1 + r_local)(1 + r_FX) − 1`,
+  vintage-correct FX series) *before* regression so betas absorb FX exposure and active
+  return compares like with like.
+- **Long/short portfolios (Phase 58):** both funded long/short books (`net ∈ [0.999, 1.001]`,
+  e.g. 130/30) and dollar-neutral books (`|net| ≤ 0.001`, long & short legs, `0.10 ≤ gross ≤ 5.0`)
+  are supported end-to-end without renormalizing weights around `CASH`.
 
 The unit tests recover known coefficients within 0.05 of truth using a near-zero test
 ridge (`α = 0.001`) so shrinkage bias does not dominate the tolerance; the production
@@ -415,15 +428,8 @@ disclosure).
 
 Three properties make the replay range the honest companion to the headline number:
 
-- **No zero-holes.** The LLM's scenario shocks cover only the factors it names —
-  unshocked factors enter the P&L at exactly zero. A realized event vector has no such
-  holes: every factor's actual co-move is included (NaN only where an ETF predates the
-  window; those contribute zero and the per-event coverage count, e.g. `20/26 factors`,
-  discloses it).
-- **No severity cap.** Proposed shocks are validated into the analog envelope's
-  `[p10, p90]` band; the replay range shows each analog's FULL realized severity. A
-  scenario whose banded shocks sit well inside its own replay range is visibly milder
-  than its own evidence base.
+- **No zero-holes.** Even before Phase 58 conditional completion, realized analog event vectors have no zero-holes: every factor's actual co-move is included (NaN only where an ETF predates the window; in the market-orthogonal relative basis those pre-launch equity factors contribute `0.0` relative spread rather than `0.0` total return, and the per-event coverage count, e.g. `22/28 factors`, discloses coverage).
+- **No severity cap.** Proposed shocks are validated into the analog envelope's `[min, max]` hard bounds (`[p10, p90]` serves as the typical-range guidance band); the replay range shows each analog's FULL realized severity. A scenario whose shocks sit well inside its own replay range is visibly milder than its own evidence base.
 - **Deterministic and LLM-free.** Replay is linear algebra over already-fetched data.
   It is cached with the canonical result (like `regression_quality`) and preserved
   byte-for-byte through shock adjustments; older cached/saved results simply omit it.
@@ -440,7 +446,7 @@ The per-result analog replay generalizes to the **full registry** as a free pre-
 screen: every historical event's realized factor returns pushed through the **current
 book's** betas — the identical `analog_replay_pnl` math — sorted worst-first, with each
 event's window length, tags, and factor coverage disclosed (a 2000 event covers fewer of
-the 26 factors than a 2020 one; NaN holes contribute zero and are excluded from the
+the 28 factors than a 2020 one; pre-launch equity factors contribute zero relative spread and are excluded from the
 coverage count). "Which historical episodes hurt this book most, through today's factor
 structure?" answered with zero LLM calls, before any paid run.
 
@@ -462,23 +468,12 @@ residual vol. Every result carries a **±1σ idiosyncratic dispersion band**
 (`ScenarioResult.pnl_uncertainty`, rendered beside the Portfolio P&L hero figure):
 
 ```text
-band = √( Σᵢ (wᵢ · σᵢ,idio)² ) · √h
+e_t = Σᵢ wᵢ · r̂_resid,t,i   ⇒   σ_port,idio = sd_dof(e_t)   ⇒   band = σ_port,idio · √h
 ```
 
-where `σᵢ,idio` is the per-name weekly residual vol and `h` is the episode horizon in
-weeks — the **median selected-analog window length**, so the dispersion is scaled to
-the same implied horizon as the shocks themselves.
+where `e_t` is the portfolio's empirical weekly regression-residual series across all weeks with complete holding coverage (`idio_vol_method = "empirical_portfolio_residual"`), capturing cross-name residual correlation omitted by a diagonal sum; when holdings do not overlap for at least `min_obs` weeks, the engine falls back explicitly to the diagonal formula `√(Σᵢ (wᵢ · σᵢ,idio)²)` (`idio_vol_method = "diagonal_fallback"`), and `h` is the **median selected-analog window length** in weeks.
 
-Two independence assumptions do real work here and both bias the band DOWN: residuals
-are treated as uncorrelated across names (sector co-movement the 26-factor model
-misses is ignored) and across weeks (stress autocorrelation is ignored). Read the band
-as a **floor on dispersion around the point estimate, not a confidence interval on the
-scenario** — the scenario itself (which analogs, which shocks) carries far more
-uncertainty than the residual term, which is why the analog replay range sits
-beside it. The band is shock-independent (residual vols + analog windows only), is
-cached with the canonical result, and is recomputed to the identical value on shock
-adjustments. Periphery shocks are deterministic inputs, not draws from this residual
-distribution; the band brackets the total either way.
+One remaining independence assumption still biases the band DOWN: residuals are treated as uncorrelated across weeks (stress volatility clustering and autocorrelation are ignored; and on the diagonal fallback, cross-name residual co-movement missed by the 28-factor model is ignored too). Read the band as a **floor on dispersion around the point estimate, not a confidence interval on the scenario** — the scenario itself (which analogs, which shocks) carries far more uncertainty than the residual term, which is why the analog replay range sits beside it. The band is shock-independent (residual series + analog windows only), is cached with the canonical result, and is recomputed to the identical value on shock adjustments. Periphery shocks are deterministic inputs, not draws from this residual distribution; the band brackets the total either way.
 
 ---
 
@@ -859,32 +854,31 @@ news-drift variance the theme-sensitivity sum previously carried.
 
 To decouple universe-level data acquisition and quality assurance from live user requests,
 nami maintains a **versioned, nightly curated factor store** in Google Cloud Storage
-(`app/factors/curated_store.py` + `app/factors/curator.py`). A Cloud Run Job
-(`nami-curate-factors`, built from the exact same container image as the serving API so
-factor definitions, event windows, and QA gates never drift) is triggered by Cloud
-Scheduler at `15 21 * * 1-5` UTC (15 minutes ahead of the weekday sample pre-warm) and
+(`backend/crates/nami-data/src/curated_store.rs` + `backend/crates/nami-curator/src/lib.rs`).
+A Cloud Run Job (`nami-curate-factors`, shipped in the exact same Rust container image as
+`nami-server` so factor definitions, event windows, and QA gates never drift) is triggered by
+Cloud Scheduler at `15 21 * * 1-5` UTC (15 minutes ahead of the weekday sample pre-warm) and
 publishes immutable dated snapshots only after passing deterministic circuit breakers.
 
 ### Snapshot layout and artifacts
 
 Each passing nightly run writes an immutable directory under
-`curated_factors/v1/snapshots/<YYYY-MM-DD>/` containing nine artifacts, writes the snapshot
-`manifest.json`, and then atomically flips `curated_factors/v1/latest.json` so readers
-never observe a partially written snapshot. Blocked runs leave the previous `latest.json`
-untouched and record a diagnostic audit trail under
-`curated_factors/v1/failed/<YYYY-MM-DD>_<UTC>.json`.
+`curated_factors/v3/snapshots/<YYYY-MM-DD>/` containing eight JSON data artifacts plus
+`manifest.json`, and then atomically flips `curated_factors/v3/latest.json` so readers never
+observe a partially written snapshot. Blocked runs leave the previous `latest.json` untouched
+and record a diagnostic audit trail under `curated_factors/v3/failed/<YYYY-MM-DD>_<UTC>.json`.
 
 | Artifact | Contents & contract |
 |---|---|
-| `factor_prices_weekly.parquet` | Monday-anchored weekly closes from `1999-01-04` through `as_of` across all 26 factors (ensuring pre-start and post-start ETFs share identical Monday timestamps). |
-| `factor_returns_weekly.parquet` | Weekly simple returns computed from the Monday-anchored factor price panel. |
-| `factor_cov_156w.parquet` | Trailing 156-week `26 × 26` Ledoit–Wolf shrunk weekly factor covariance matrix (correlation shrinkage). |
-| `orthogonal_diagnostics.parquet` | Market-relative (`RelativeBasis`) decomposition against `SPY` per factor: `market_beta`, `raw_vol_ann`, `residual_vol_ann`, and `market_r2`. |
-| `event_returns_matrix.parquet` | Complete `31 × 26` historical analog return matrix; reused from the prior verified snapshot whenever `(events_version, factor_universe_version, market_cache_version)` match unless `--refresh-events` is requested. |
-| `regime_indicators.parquet` | Trailing 104-week `^VIX`, `^VIX3M`, and `^TNX` regime indicators. |
-| `macro_curves_fred.parquet` | Six daily public FRED macro series since `2000-01-01` (`app/data/fred.py`): US 2Y yield (`DGS2`), US 10Y yield (`DGS10`), 10Y–2Y Treasury slope (`T10Y2Y`), US high-yield corporate credit OAS (`BAMLH0A0HYM2`), US investment-grade corporate credit OAS (`BAMLC0A0CM`), and 10Y breakeven inflation (`T10YIE`). |
-| `display_fx_rates.json` | T-1 close FX rates (`USD/JPY`, `EUR/USD`, `GBP/USD`) for multi-currency display overlays. |
-| `manifest.json` | Schema/universe/event/market-cache versions, full QA report, per-artifact SHA-256 checksums and byte sizes, covariance spectral telemetry (`min_eigenvalue`, `condition_number`, `shrinkage_delta`), and `storage_bytes_total`. |
+| `factor_prices_weekly.json` | Monday-anchored weekly closes from `1999-01-04` through `as_of` across all 28 factors (ensuring pre-start and post-start ETFs share identical Monday timestamps). |
+| `factor_returns_weekly.json` | Native-unit weekly changes computed from the Monday-anchored panel (`SimpleReturn` for ETFs, `YieldChange` for `TNX`, `LogReturn` for `VIX`/`OIL`/`DXY`/`USDJPY`). |
+| `factor_cov_156w.json` | Trailing 156-week `28 × 28` Ledoit–Wolf shrunk weekly factor covariance matrix (correlation shrinkage). |
+| `orthogonal_diagnostics.json` | Market-relative (`RelativeBasis`) decomposition against `SPY` per factor: `market_beta`, `raw_vol_ann`, `residual_vol_ann`, and `market_r2`. |
+| `event_returns_matrix.json` | Complete `31 × 28` historical analog native-unit return matrix (`EVENT_MATRIX_CACHE_VERSION = "v2"`); reused from the prior verified snapshot whenever versions match unless `--refresh-events` is requested. |
+| `regime_indicators.json` | Trailing 104-week `^VIX`, `^VIX3M`, and `^TNX` regime indicators. |
+| `macro_curves_fred.json` | Six daily public FRED macro series since `2000-01-01` (`backend/crates/nami-data/src/fred.rs`): US 2Y yield (`DGS2`), US 10Y yield (`DGS10`), 10Y–2Y Treasury slope (`T10Y2Y`), US high-yield corporate credit OAS (`BAMLH0A0HYM2`), US investment-grade corporate credit OAS (`BAMLC0A0CM`), and 10Y breakeven inflation (`T10YIE`). |
+| `display_fx_rates.json` | T-1 close FX rates (`USD/JPY`, `EUR/USD`, `GBP/USD`, `USD/SGD`, `USD/HKD`) for multi-currency display overlays. |
+| `manifest.json` | Schema (`v3`)/universe/event/market-cache versions, full QA report, per-artifact SHA-256 checksums and byte sizes, covariance spectral telemetry (`min_eigenvalue`, `condition_number`, `shrinkage_delta`), and `storage_bytes_total`. |
 
 ### Fail-closed QA circuit breakers
 
@@ -894,14 +888,14 @@ writes the failure audit JSON, and exits with status `1`:
 
 | Gate | Tier | Rule |
 |---|---|---|
-| `factor_columns_complete` | Blocking | Exact 26 factor columns with zero duplicates in both prices and returns. |
-| `factor_history_depth` | Blocking | ≥ 140 complete trailing rows (for 156w lookback), ≤ 10-day bar lag vs `as_of`, strictly monotonic unique datetime index. |
-| `factor_return_plausibility` | Blocking | Trailing 52w block completely finite (zero NaN/inf), full history finite, and `max |r| ≤ 0.60` for ETF factors / `≤ 2.50` for high-vol macro indices (`VIX`, `OIL`, `TNX`, `DXY`). |
-| `covariance_health` | Blocking | Exact `26 × 26` finite symmetric (`max_asym ≤ 1e-10`) strictly positive-definite (`min_eig > 0`), condition number `< 1e7`, and Ledoit–Wolf `δ ∈ [0, 1]`. |
-| `event_matrix_integrity` | Blocking | Exact `31 × 26` axes, zero all-NaN rows, zero `±inf`, and zero post-launch transient NaN holes (`_transient_hole_events`). |
+| `factor_columns_complete` | Blocking | Exact 28 factor columns with zero duplicates in both prices and returns. |
+| `factor_history_depth` | Blocking | ≥ 140 complete trailing rows (for 156w lookback), ≤ 10-day bar lag vs `as_of`, strictly monotonic unique date index. |
+| `factor_return_plausibility` | Blocking | Trailing 52w block completely finite (zero NaN/inf), full history finite, and unit-aware bounds: ETF `|r| ≤ 0.60`, yield `|Δy| ≤ 0.05` (500 bps), log macro `|Δln| ≤ 1.50`. |
+| `covariance_health` | Blocking | Exact `28 × 28` finite symmetric (`max_asym ≤ 1e-10`) strictly positive-definite (`min_eig > 0`), condition number `< 1e7`, and Ledoit–Wolf `δ ∈ [0, 1]`. |
+| `event_matrix_integrity` | Blocking | Exact `31 × 28` axes, zero all-NaN rows, zero `±inf`, and zero post-launch transient NaN holes. |
 | `regime_indicators_fresh` | Advisory | `^VIX`, `^VIX3M`, and `^TNX` present with ≤ 10-day lag. |
 | `fred_curves_fresh` | Advisory | ≥ 4 of 6 FRED macro series populated with ≤ 14-day lag. |
-| `display_fx_fresh` | Advisory | Positive, finite display FX rates for `JPY`, `EUR`, and `GBP`. |
+| `display_fx_fresh` | Advisory | Positive, finite display FX rates for `JPY`, `EUR`, `GBP`, `SGD`, and `HKD`. |
 
 ### Runtime integration & vintage discipline
 
@@ -917,9 +911,103 @@ writes the failure audit JSON, and exits with status `1`:
   `summarize_fred_macro_context(curves, as_of=as_of_date)`, filtering strictly `index ≤ as_of`
   so backdated runs never leak future yield curves or credit spreads.
 - **Operational observability:** `GET /api/status` exposes optional `curated_factors`
-  health telemetry (status, as-of date, QA pass/blocked badge, factor/event/FRED coverage,
+  health telemetry (status, as-of date, QA pass/blocked badge, factor/event/FRED/JGB coverage,
   covariance `δ` and condition number `κ`, and snapshot byte size) with zero extra GCS
   reads when the manifest cache is warm, surfaced in the admin Operations Console.
+- **Official Ministry of Finance Japan (MOF) JGB Curves (Phase 59):** `nami-data::mof_jgb`
+  ingests official daily MOF Japan Government Bond yield curves (`2Y`, `5Y`, `10Y`, `20Y`,
+  `30Y` from `jgbcme_all.csv` + `jgbcme.csv`, handling negative historical yields and single-digit
+  dates) into `curated_factors/v3/snapshots/<YYYY-MM-DD>/macro_curves_jgb.json` under an
+  advisory fail-open QA gate (`jgb_curves_fresh`). Rather than adding `JGB10Y` to the 28-factor
+  covariance basis (where the 2016–2023 Yield Curve Control near-zero variance regime distorts
+  standardized ridge and covariance on backdated runs), `nami-math::regime::merge_jgb_macro_context`
+  injects strictly vintage-safe (`date <= as_of_date`) `japan_rates` — including `jgb2y/5y/10y/20y/30y`,
+  `jgb2s10s_slope_bps`, 4-week bps deltas, and `us_jp_10y_spread_bps` — directly into Gemini's
+  point-in-time market context.
+
+---
+
+## Multi-horizon macro stress & merged trajectory paths (Phase 59)
+
+Institutional risk committees and Japanese asset managers frequently evaluate how a macro
+shock unfolds over **multiple future checkpoints** (e.g., tactical `1W → 1M → 3M → 6M → 1Y`
+or strategic `3M → 1Y → 2Y → 3Y` — exact integer weeks `{1, 4, 13, 26, 52, 104, 156}`, up to
+`K ≤ 5` checkpoints in `(0, 156]` weeks) rather than as a single undated episode. nami's
+pure-Rust multi-horizon engine (`backend/crates/nami-math/src/horizon.rs`) unifies three
+workflows into one deterministic trajectory view:
+
+1. **One-shot LLM Macro Path (`POST /api/scenarios/horizon-path-stream`):** Gemini runs a
+   2-step pipeline (`HORIZON_PROMPT_VERSION = "h2"`, separate `hp_<sha256>` cache namespace
+   including `benchmark_ticker` and `structured_thinking_level`) grounded in live Google Search
+   (or a strict `AS-OF DATE` no-look-ahead prompt when backdated) plus vintage FRED/US Treasury &
+   MOF JGB curves, proposing cumulative macro anchors AND broad/regional/sector equity overrides
+   (`SPY` required) plus optional periphery shocks at every checkpoint (priced directly in
+   `RelativeBasis` without 3y covariance distortion).
+2. **Macro Presets & Interactive Term-Structure Matrix (`POST /api/factors/complete-horizon-path`, `$0` LLM):**
+   Visitors and admins run curated Japan/Global macro term-structure presets or edit any
+   cumulative cell (`TNX` in bps; others in `%`) and recompute all 28 factors, plausibility,
+   attribution, and compounded paths instantaneously with zero LLM spend.
+3. **Merge Saved / Session Scenarios (`$0` LLM):** Assign 2–5 browser-saved or session
+   scenarios to distinct future horizons and compound them into a single coherent trajectory.
+
+### Multi-horizon mathematical contract
+
+- **Horizon covariance congruence:** Rather than fitting overlapping multi-week Ledoit–Wolf
+  covariances across 28 factors (where effective sample size drops to `n_eff ≈ 2.8` at 156w),
+  each cumulative horizon `t_k` uses Phase 58's congruence-scaled SPD covariance
+  $\Sigma(t_k) = D(t_k)\,\Sigma_1\,D(t_k)$, scaling `VIX` with AR(1) mean-reversion
+  ($\rho = 0.85$) and all other factors linearly in $t_k$.
+- **Unit-exact cumulative-to-leg transitions:** At every checkpoint $t_k$, conditional Gaussian
+  completion computes the full 28-factor cumulative vector $s(t_k)$ (preserving explicit `0.0`
+  recovery anchors on `K ≥ 2` paths so V-shaped recoveries back to baseline are never
+  overwritten by completion). Cumulative moves convert to leg increments $\Delta s_k$ in each
+  factor's native unit: geometric ratio $(1 + s_k)/(1 + s_{k-1}) - 1$ for simple-return ETFs
+  and periphery shocks, and exact difference $s_k - s_{k-1}$ for additive yield (`TNX`) and
+  log-change (`VIX`, `OIL`, `DXY`, `USDJPY`) factors.
+- **Dual plausibility (cumulative state + conditional AR(1) transition):** Every checkpoint
+  reports multivariate Student-$t_5$ (`p(t₅)` and `χ²`) Mahalanobis plausibility for BOTH the
+  cumulative state at $t_k$ and the leg transition $t_{k-1} \to t_k$. On leg 1 (`k = 1`), leg
+  plausibility aliases cumulative plausibility (preserving bit-for-bit Phase 58 parity when
+  `K = 1`). On legs `k ≥ 2`, `VIX` uses the conditional AR(1) innovation
+  $\varepsilon_{\text{VIX},k} = S_{\text{VIX}}(t_k) - \rho^{\Delta t_k} S_{\text{VIX}}(t_{k-1})$
+  under SPD transition covariance $D_{\text{leg}}(\Delta t_k)\Sigma_1 D_{\text{leg}}(\Delta t_k)$
+  with `VIX` variance scale $(1 - \rho^{2\Delta t_k}) / (2(1 - \rho))$ — rewarding realistic
+  volatility mean-reversion and flagging implausible multi-leg whipsaws.
+- **Rolling-`m` historical envelopes (no NaN bridging, `n_eff ≥ 3`):** For each horizon $m$
+  weeks, `compute_rolling_horizon_envelope` slices curated history strictly `date ≤ as_of`,
+  rejects any rolling window containing a `NaN` (no NaN-bridging), computes
+  `n_effective_blocks = n_valid_weeks / m`, and enforces hard `[min, max]` validation bounds
+  only when `n_effective_blocks ≥ 3.0`.
+- **Compounded path pricing, equity price floor, and `1e-12` reconciliation:**
+  - `K = 1` delegates directly to Phase 58's `portfolio_pnl_completed` (unfloored linear,
+    explicit anchor Shapley) for bit-for-bit parity.
+  - `K ≥ 2` prices each leg in `RelativeBasis` under either **Buy & Hold**
+    ($N_{i,k} = N_{i,k-1}\max(1 + r_{i,k}, 0)$) or **Rebalanced**
+    ($N_{i,k} = w_{i,0}\max(1 + \text{PnL}_k, 0)$ for funded books; $N_{i,k} = w_{i,0}$ for
+    dollar-neutral books). Stock equity returns are floored at `-100%` ($0 equity price floor
+    preventing long/short sign-flips), while short-squeeze upside moves (`> +100%`) remain
+    uncapped and emit `PositionLossExceeds100Pct`. Exact `limited_liability_floor_delta` is
+    tracked so both `cumulative_pnl == linear_cumulative_pnl + limited_liability_floor_delta`
+    and `macro_implied + override_delta + periphery + limited_liability_floor_delta == cumulative_pnl`
+    reconcile to `1e-12` at every checkpoint.
+  - Per-leg Conditional Shapley runs in `RelativeBasis` against drifted leg notionals
+    `E_rel,k = Σ_i N_{i,k-1} β_rel,i` and sums across legs to match `linear_cumulative_pnl − periphery`
+    to `1e-12`. Holding-level `max_drawdown` tracks relative wealth drawdown for longs and
+    signed short-notional drawdown `(1 + p/|w0|) / (1 + peak_short_ret) - 1` for shorts.
+  - Cumulative idiosyncratic dispersion accumulates empirical residual variance across drifted
+    notionals: $\sigma_{\text{cum},k} = \sqrt{\sum_{j=1}^k \Delta t_j\,\sigma_{\text{idio},j}^2}$
+    (dispersion floor under cross-leg independence, not a confidence interval).
+
+---
+
+## Browser local library (Phase 59)
+
+Visitors and admins can save single-horizon scenarios and multi-horizon trajectories locally
+inside the browser via IndexedDB (`nami_browser_library_v1`, with automatic `localStorage` and
+in-memory fallbacks) without requiring admin credentials or server storage. Saved local records
+strip ephemeral server `cache_key` handles, persist recent session `runHistory` across reloads,
+and support full JSON backup/import (including importing cloud `SavedScenarioRecord` JSON exports)
+plus multi-select routing straight into **Horizons → Merge Saved**.
 
 ### Why cross-sectional fundamental risk models remain out of scope
 
@@ -947,10 +1035,10 @@ Treasury and corporate credit OAS curves, and fail-closed nightly QA gates.
   + portfolio_key                  # "us_tech_growth" / "custom" / ...
   + market_date.isoformat()
   + vertex_model_id                # gemini-4-hydrogen
-  + PROMPT_VERSION                 # v13 — bumped for any prompt OR schema change
-  + factor_universe_version()      # 12-char hash of FACTORS dict
+  + PROMPT_VERSION                 # v15 — bumped for any prompt OR schema change
+  + factor_universe_version()      # 12-char hash of FACTORS (28 factors + units)
   + events_version()               # 12-char hash of historical_events.yaml
-  + regression_spec                # estimator id|lookback|alpha|min_obs — engine-math lever
+  + regression_spec                # ridge-rel-v4|lookback|alpha|min_obs — engine-math lever
   + position_quantities            # only when present (MTM share counts)
   + pinned_event_ids               # only when present (fixed-context theme-sensitivity subsets)
   + structured_thinking_level      # only when set
@@ -999,10 +1087,9 @@ NAV                    = Σ position_value_usd[i]
 weight[i]              = position_value_usd[i] / NAV        (price-derived; drifts from any target)
 ```
 
-The quote currency is inferred from the Yahoo exchange suffix (e.g. `.T` → JPY; `.L` → GBP
-quoted in **pence**, so the price is divided by 100; no suffix → USD; an **unknown**
-suffix falls back to USD with a logged warning — currency inference is the one
-non-fail-closed input). FX uses explicit, direction-checked pairs (e.g. `USDJPY=X`
+The exchange suffix determines the assumed quote currency. Examples include `.SI` → SGD, `.HK` → HKD, `.T` → JPY and `.L` → GBP
+quoted in **pence**, so the price is divided by 100. No suffix means USD. An **unknown**
+suffix falls back to USD with a logged warning. Verify the trading currency for dual-currency listings. FX uses explicit, direction-checked pairs (e.g. `USDJPY=X`
 inverted to USD-per-JPY) marked at the **last valid close on or before the as-of date**
 (same 7-day staleness rule), and the per-instrument close date and per-currency FX date
 are recorded independently.
@@ -1161,11 +1248,13 @@ that bracket it.
 
 ## Where things live
 
-- Engine math & curated factor store: `app/factors/{universe,regression,shocks,analogs,completion,stress_pack,regime,warm_cache,curated_store,curator}.py`
-- Market & macro data: `app/data/{market,fred,fx,marking,cache,sample_portfolios}.py`, `app/utils/hashing.py`
-- LLM pipeline: `app/llm/{schemas,prompts,grounding,validation,gemini_client,scenario}.py`
-- API: `app/api/main.py`
-- UI: `frontend/src/` (React + TypeScript + React-owned SVG/D3 scales + bilingual EN/JA)
+- Core contracts, 28-factor universe, NYSE calendar, hashing, schemas: `backend/crates/nami-core/src/`
+- Quantitative engine (relative-basis ridge, antithetic Shapley, completion, multi-horizon trajectory, diagnostics): `backend/crates/nami-math/src/`
+- Market & macro data (Yahoo v8, FRED CSV, MOF JGB CSV, GCS/Firestore REST, FX/MTM, warm caches): `backend/crates/nami-data/src/`
+- Nightly curator Cloud Run Job & QA circuit breakers: `backend/crates/nami-curator/src/`
+- LLM pipeline (`v15` & `h2` prompts, Vertex AI SSE client, metering, narrative Shapley, orchestrator): `backend/crates/nami-llm/src/`
+- Axum HTTP/SSE server, auth, rate limits, metrics, SPA serving: `backend/crates/nami-server/src/`
+- UI & browser local library: `frontend/src/` (React + TypeScript + React-owned SVG/D3 scales + IndexedDB + bilingual EN/JA)
 
 For implementation conventions, see [`CLAUDE.md`](../CLAUDE.md).
 

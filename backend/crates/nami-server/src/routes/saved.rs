@@ -7,14 +7,17 @@ use base64::Engine;
 use chrono::{Duration, Utc};
 use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode};
+use indexmap::IndexMap;
 use nami_core::calendar::latest_market_date;
 use nami_core::disclaimers::DISCLAIMER_SHORT;
-use nami_core::portfolio::validate_holdings;
+use nami_core::portfolio::{
+    normalize_ticker, validate_holdings, validate_nav, validate_quantities,
+};
 use nami_core::schemas::{
-    AuditEntry, CreateShareSnapshotRequest, CreateShareSnapshotResponse, PortfolioSnapshotRecord,
-    PortfolioSnapshotRequest, PurgeRequest, PurgeResponse, SavePortfolioRequest,
-    SaveScenarioRequest, SavedPortfolioRecord, SavedScenarioListItem, SavedScenarioRecord,
-    SharedSnapshotRecord,
+    AuditEntry, CreateShareSnapshotRequest, CreateShareSnapshotResponse, PortfolioHoldingsMode,
+    PortfolioSnapshotRecord, PortfolioSnapshotRequest, PurgeRequest, PurgeResponse,
+    SavePortfolioRequest, SaveScenarioRequest, SavedPortfolioRecord, SavedScenarioListItem,
+    SavedScenarioRecord, SharedSnapshotRecord, UpdatePortfolioRequest,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -27,6 +30,10 @@ use crate::state::AppState;
 
 const SHARE_TTL_DAYS: i64 = 30;
 const MAX_NAME_CHARS: usize = 200;
+const MAX_DESCRIPTION_CHARS: usize = 2_000;
+const MAX_PORTFOLIO_TAGS: usize = 20;
+const MAX_TAG_CHARS: usize = 48;
+const MAX_BENCHMARK_CHARS: usize = 24;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -49,12 +56,19 @@ pub fn router() -> Router<AppState> {
             post(create_portfolio).get(list_saved_portfolios),
         )
         .route(
+            "/api/portfolios/{portfolio_id}",
+            get(get_saved_portfolio)
+                .put(update_portfolio)
+                .patch(update_portfolio)
+                .delete(delete_portfolio),
+        )
+        .route(
             "/api/portfolios/{portfolio_id}/snapshots",
             post(create_portfolio_snapshot).get(list_portfolio_snapshots),
         )
         .route(
             "/api/portfolios/{portfolio_id}/snapshots/{snapshot_id}",
-            get(get_portfolio_snapshot),
+            get(get_portfolio_snapshot).delete(delete_portfolio_snapshot),
         )
         .route("/api/audit", get(audit_log))
         .route("/api/export", get(export_all))
@@ -62,13 +76,303 @@ pub fn router() -> Router<AppState> {
 }
 
 fn validate_record_name(name: &str) -> Result<(), ApiError> {
-    let chars = name.chars().count();
+    let chars = name.trim().chars().count();
     if chars == 0 || chars > MAX_NAME_CHARS {
         return Err(ApiError::unprocessable(format!(
             "Name must be between 1 and {MAX_NAME_CHARS} characters."
         )));
     }
     Ok(())
+}
+
+fn normalize_optional_benchmark(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let norm = normalize_ticker(s);
+    if norm.chars().count() > MAX_BENCHMARK_CHARS
+        || !norm
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '^' | '-' | '='))
+    {
+        return Err(ApiError::unprocessable(format!(
+            "Invalid benchmark ticker '{s}'."
+        )));
+    }
+    Ok(Some(norm))
+}
+
+fn normalize_optional_currency(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let upper = s.to_ascii_uppercase();
+    if upper != "USD" {
+        return Err(ApiError::unprocessable(
+            "Only USD reporting is supported in v1.",
+        ));
+    }
+    Ok(Some(upper))
+}
+
+fn normalize_portfolio_tags(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
+    let mut out = Vec::new();
+    for tag in raw {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_TAG_CHARS {
+            return Err(ApiError::unprocessable(format!(
+                "Portfolio tags must be {MAX_TAG_CHARS} characters or fewer."
+            )));
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+        if out.len() > MAX_PORTFOLIO_TAGS {
+            return Err(ApiError::unprocessable(format!(
+                "Portfolios support at most {MAX_PORTFOLIO_TAGS} tags."
+            )));
+        }
+    }
+    Ok(out)
+}
+
+type ValidatedHoldingsPair = (IndexMap<String, f64>, Option<IndexMap<String, f64>>);
+
+fn validate_portfolio_holdings_for_mode(
+    mode: PortfolioHoldingsMode,
+    raw_holdings: &IndexMap<String, f64>,
+    raw_quantities: Option<&IndexMap<String, f64>>,
+) -> Result<ValidatedHoldingsPair, ApiError> {
+    match mode {
+        PortfolioHoldingsMode::Weights => {
+            if raw_holdings.is_empty() {
+                Ok((IndexMap::new(), None))
+            } else {
+                let (norm, errors) = validate_holdings(raw_holdings);
+                if !errors.is_empty() {
+                    return Err(ApiError::bad_request_errors(errors));
+                }
+                Ok((norm, None))
+            }
+        }
+        PortfolioHoldingsMode::Shares => {
+            let norm_qtys = match raw_quantities {
+                Some(qtys) if !qtys.is_empty() => {
+                    let (norm, errors) = validate_quantities(qtys);
+                    if !errors.is_empty() {
+                        return Err(ApiError::bad_request_errors(errors));
+                    }
+                    Some(norm)
+                }
+                _ => None,
+            };
+            let norm_holdings = if raw_holdings.is_empty() {
+                IndexMap::new()
+            } else {
+                let (norm, errors) = validate_holdings(raw_holdings);
+                if !errors.is_empty() {
+                    return Err(ApiError::bad_request_errors(errors));
+                }
+                norm
+            };
+            Ok((norm_holdings, norm_qtys))
+        }
+    }
+}
+
+/// Validate and persist a new saved admin portfolio (shared by HTTP and MCP).
+pub async fn create_validated_portfolio(
+    state: &AppState,
+    body: SavePortfolioRequest,
+    ctx: Option<&RequestContext>,
+) -> Result<SavedPortfolioRecord, ApiError> {
+    validate_record_name(&body.name)?;
+    if body.description.chars().count() > MAX_DESCRIPTION_CHARS {
+        return Err(ApiError::unprocessable(format!(
+            "Description must be {MAX_DESCRIPTION_CHARS} characters or fewer."
+        )));
+    }
+    let benchmark = normalize_optional_benchmark(body.benchmark.as_deref())?;
+    let reporting_currency = normalize_optional_currency(body.reporting_currency.as_deref())?;
+    let default_nav = match body.default_nav {
+        Some(raw) => {
+            let (nav, errs) = validate_nav(raw);
+            if !errs.is_empty() {
+                return Err(ApiError::unprocessable_errors(errs));
+            }
+            Some(nav)
+        }
+        None => None,
+    };
+    let tags = normalize_portfolio_tags(body.tags)?;
+    let (holdings, position_quantities) = validate_portfolio_holdings_for_mode(
+        body.holdings_mode,
+        &body.holdings,
+        body.position_quantities.as_ref(),
+    )?;
+
+    let now = Utc::now();
+    let mut rec = SavedPortfolioRecord {
+        id: "pending".to_string(),
+        name: body.name.trim().to_string(),
+        description: body.description.trim().to_string(),
+        created_at: now,
+        updated_at: Some(now),
+        created_by: "admin".to_string(),
+        owner_label: body
+            .owner_label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        holdings_mode: body.holdings_mode,
+        holdings,
+        position_quantities,
+        benchmark,
+        default_nav,
+        reporting_currency,
+        tags,
+        is_default: body.is_default,
+    };
+
+    let pid = state
+        .store
+        .create_portfolio(&rec)
+        .await
+        .map_err(map_store_error)?;
+    rec.id = pid.clone();
+
+    if rec.is_default {
+        clear_other_default_portfolios(state, &pid).await;
+    }
+
+    state
+        .audit("portfolio.create", "portfolio", Some(pid), ctx)
+        .await;
+    Ok(rec)
+}
+
+/// Validate and apply a partial or full update to an existing admin portfolio (shared by HTTP and MCP).
+pub async fn update_validated_portfolio(
+    state: &AppState,
+    portfolio_id: &str,
+    body: UpdatePortfolioRequest,
+    ctx: Option<&RequestContext>,
+) -> Result<SavedPortfolioRecord, ApiError> {
+    let existing = state
+        .store
+        .get_portfolio(portfolio_id)
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(|| ApiError::not_found(format!("Portfolio {portfolio_id} not found.")))?;
+
+    let name = match body.name {
+        Some(n) => {
+            validate_record_name(&n)?;
+            n.trim().to_string()
+        }
+        None => existing.name.clone(),
+    };
+    let description = match body.description {
+        Some(d) => {
+            if d.chars().count() > MAX_DESCRIPTION_CHARS {
+                return Err(ApiError::unprocessable(format!(
+                    "Description must be {MAX_DESCRIPTION_CHARS} characters or fewer."
+                )));
+            }
+            d.trim().to_string()
+        }
+        None => existing.description.clone(),
+    };
+    let owner_label = match body.owner_label {
+        Some(opt) => opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        None => existing.owner_label.clone(),
+    };
+    let benchmark = match body.benchmark {
+        Some(opt) => normalize_optional_benchmark(opt.as_deref())?,
+        None => existing.benchmark.clone(),
+    };
+    let reporting_currency = match body.reporting_currency {
+        Some(opt) => normalize_optional_currency(opt.as_deref())?,
+        None => existing.reporting_currency.clone(),
+    };
+    let default_nav = match body.default_nav {
+        Some(Some(raw)) => {
+            let (nav, errs) = validate_nav(raw);
+            if !errs.is_empty() {
+                return Err(ApiError::unprocessable_errors(errs));
+            }
+            Some(nav)
+        }
+        Some(None) => None,
+        None => existing.default_nav,
+    };
+    let tags = match body.tags {
+        Some(t) => normalize_portfolio_tags(t)?,
+        None => existing.tags.clone(),
+    };
+    let holdings_mode = body.holdings_mode.unwrap_or(existing.holdings_mode);
+    let raw_holdings = body.holdings.unwrap_or_else(|| existing.holdings.clone());
+    let raw_quantities = match body.position_quantities {
+        Some(opt) => opt,
+        None => existing.position_quantities.clone(),
+    };
+    let (holdings, position_quantities) = validate_portfolio_holdings_for_mode(
+        holdings_mode,
+        &raw_holdings,
+        raw_quantities.as_ref(),
+    )?;
+    let is_default = body.is_default.unwrap_or(existing.is_default);
+
+    let updated = SavedPortfolioRecord {
+        id: existing.id.clone(),
+        name,
+        description,
+        created_at: existing.created_at,
+        updated_at: Some(Utc::now()),
+        created_by: existing.created_by,
+        owner_label,
+        holdings_mode,
+        holdings,
+        position_quantities,
+        benchmark,
+        default_nav,
+        reporting_currency,
+        tags,
+        is_default,
+    };
+
+    state
+        .store
+        .update_portfolio(portfolio_id, &updated)
+        .await
+        .map_err(map_store_error)?;
+
+    if updated.is_default {
+        clear_other_default_portfolios(state, portfolio_id).await;
+    }
+
+    state
+        .audit(
+            "portfolio.update",
+            "portfolio",
+            Some(portfolio_id.to_string()),
+            ctx,
+        )
+        .await;
+    Ok(updated)
+}
+
+async fn clear_other_default_portfolios(state: &AppState, keep_id: &str) {
+    if let Ok(all) = state.store.list_portfolios().await {
+        for mut pf in all {
+            if pf.id != keep_id && pf.is_default {
+                pf.is_default = false;
+                let _ = state.store.update_portfolio(&pf.id, &pf).await;
+            }
+        }
+    }
 }
 
 fn generate_share_id() -> String {
@@ -321,7 +625,7 @@ pub async fn get_shared_snapshot(
     Ok(Json(record))
 }
 
-/// `POST /api/portfolios` — admin-only create named portfolio.
+/// `POST /api/portfolios` — admin-only create named portfolio (weights or shares MTM).
 pub async fn create_portfolio(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -330,32 +634,7 @@ pub async fn create_portfolio(
 ) -> Result<Json<SavedPortfolioRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Creating portfolios")?;
-    validate_record_name(&body.name)?;
-
-    let mut rec = SavedPortfolioRecord {
-        id: "pending".to_string(),
-        name: body.name,
-        description: body.description,
-        created_at: Utc::now(),
-        created_by: "admin".to_string(),
-        owner_label: body.owner_label,
-    };
-
-    let pid = state
-        .store
-        .create_portfolio(&rec)
-        .await
-        .map_err(map_store_error)?;
-    state
-        .audit(
-            "portfolio.create",
-            "portfolio",
-            Some(pid.clone()),
-            Some(&ctx),
-        )
-        .await;
-
-    rec.id = pid;
+    let rec = create_validated_portfolio(&state, body, Some(&ctx)).await?;
     Ok(Json(rec))
 }
 
@@ -376,21 +655,87 @@ pub async fn list_saved_portfolios(
     Ok(Json(portfolios))
 }
 
-/// `POST /api/portfolios/{portfolio_id}/snapshots` — admin-only dated holdings snapshot
-/// with future-date look-ahead guard and `validate_holdings`.
-pub async fn create_portfolio_snapshot(
+/// `GET /api/portfolios/{portfolio_id}` — admin-only single portfolio read.
+pub async fn get_saved_portfolio(
     State(state): State<AppState>,
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
     Path(portfolio_id): Path<String>,
-    AppJson(body): AppJson<PortfolioSnapshotRequest>,
-) -> Result<Json<PortfolioSnapshotRecord>, ApiError> {
+) -> Result<Json<SavedPortfolioRecord>, ApiError> {
     let ctx = extract_context(ext);
-    state.require_admin(&headers, Some(&ctx), "Creating portfolio snapshots")?;
+    state.require_admin(&headers, Some(&ctx), "Reading saved portfolios")?;
 
-    let exists = state
+    let rec = state
         .store
         .get_portfolio(&portfolio_id)
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(|| ApiError::not_found(format!("Portfolio {portfolio_id} not found.")))?;
+    Ok(Json(rec))
+}
+
+/// `PUT/PATCH /api/portfolios/{portfolio_id}` — admin-only portfolio update.
+pub async fn update_portfolio(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    Path(portfolio_id): Path<String>,
+    AppJson(body): AppJson<UpdatePortfolioRequest>,
+) -> Result<Json<SavedPortfolioRecord>, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Updating portfolios")?;
+    let updated = update_validated_portfolio(&state, &portfolio_id, body, Some(&ctx)).await?;
+    Ok(Json(updated))
+}
+
+/// `DELETE /api/portfolios/{portfolio_id}` — admin-only portfolio delete (cascades snapshots).
+pub async fn delete_portfolio(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    Path(portfolio_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Deleting portfolios")?;
+
+    if state
+        .store
+        .get_portfolio(&portfolio_id)
+        .await
+        .map_err(map_store_error)?
+        .is_none()
+    {
+        return Err(ApiError::not_found(format!(
+            "Portfolio {portfolio_id} not found."
+        )));
+    }
+
+    let _ = state
+        .store
+        .delete_portfolio(&portfolio_id)
+        .await
+        .map_err(map_store_error)?;
+    state
+        .audit(
+            "portfolio.delete",
+            "portfolio",
+            Some(portfolio_id),
+            Some(&ctx),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Validate and persist a dated holdings snapshot for an admin portfolio (shared by HTTP and MCP).
+pub async fn create_validated_snapshot(
+    state: &AppState,
+    portfolio_id: &str,
+    body: PortfolioSnapshotRequest,
+    ctx: Option<&RequestContext>,
+) -> Result<PortfolioSnapshotRecord, ApiError> {
+    let exists = state
+        .store
+        .get_portfolio(portfolio_id)
         .await
         .map_err(map_store_error)?
         .is_some();
@@ -416,7 +761,7 @@ pub async fn create_portfolio_snapshot(
 
     let mut snap = PortfolioSnapshotRecord {
         id: "pending".to_string(),
-        portfolio_id: portfolio_id.clone(),
+        portfolio_id: portfolio_id.to_string(),
         as_of_date: body.as_of_date,
         holdings,
         notes: body.notes,
@@ -427,14 +772,29 @@ pub async fn create_portfolio_snapshot(
 
     let sid = state
         .store
-        .save_snapshot(&portfolio_id, &snap)
+        .save_snapshot(portfolio_id, &snap)
         .await
         .map_err(map_store_error)?;
     state
-        .audit("snapshot.create", "snapshot", Some(sid.clone()), Some(&ctx))
+        .audit("snapshot.create", "snapshot", Some(sid.clone()), ctx)
         .await;
 
     snap.id = sid;
+    Ok(snap)
+}
+
+/// `POST /api/portfolios/{portfolio_id}/snapshots` — admin-only dated holdings snapshot
+/// with future-date look-ahead guard and `validate_holdings`.
+pub async fn create_portfolio_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    Path(portfolio_id): Path<String>,
+    AppJson(body): AppJson<PortfolioSnapshotRequest>,
+) -> Result<Json<PortfolioSnapshotRecord>, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Creating portfolio snapshots")?;
+    let snap = create_validated_snapshot(&state, &portfolio_id, body, Some(&ctx)).await?;
     Ok(Json(snap))
 }
 
@@ -489,6 +849,39 @@ pub async fn get_portfolio_snapshot(
         )));
     };
     Ok(Json(record))
+}
+
+/// `DELETE /api/portfolios/{portfolio_id}/snapshots/{snapshot_id}` — admin-only snapshot delete.
+pub async fn delete_portfolio_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    Path((portfolio_id, snapshot_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Deleting portfolio snapshots")?;
+
+    if state
+        .store
+        .get_snapshot(&portfolio_id, &snapshot_id)
+        .await
+        .map_err(map_store_error)?
+        .is_none()
+    {
+        return Err(ApiError::not_found(format!(
+            "Snapshot {snapshot_id} not found under portfolio {portfolio_id}."
+        )));
+    }
+
+    state
+        .store
+        .delete_snapshot(&portfolio_id, &snapshot_id)
+        .await
+        .map_err(map_store_error)?;
+    state
+        .audit("snapshot.delete", "snapshot", Some(snapshot_id), Some(&ctx))
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn default_audit_limit() -> i64 {

@@ -136,8 +136,9 @@ fn timestamp_to_local_date(ts: i64, meta: &ChartMeta) -> Option<NaiveDate> {
 
 fn normalize_bar_date(d: NaiveDate, interval: &str) -> NaiveDate {
     if interval == "1wk" {
-        let days_since_mon = i64::from(d.weekday().num_days_from_monday());
-        d - chrono::Duration::days(days_since_mon)
+        let days_since_mon = u64::from(d.weekday().num_days_from_monday());
+        d.checked_sub_days(chrono::Days::new(days_since_mon))
+            .unwrap_or(d)
     } else {
         d
     }
@@ -267,7 +268,12 @@ fn resolve_start_date(
     }
     let lookback = lookback_periods?;
     let anchor = end.unwrap_or_else(|| Utc::now().date_naive());
-    Some(anchor - chrono::Duration::days((lookback as i64) * days_per_period))
+    let delta_days = (lookback as u64).saturating_mul(days_per_period.max(0) as u64);
+    Some(
+        anchor
+            .checked_sub_days(chrono::Days::new(delta_days))
+            .unwrap_or_else(nami_core::calendar::min_market_date),
+    )
 }
 
 fn assemble_outer_join(
@@ -386,6 +392,9 @@ impl YahooMarketData {
         end: Option<NaiveDate>,
         auto_adjust: bool,
     ) -> SymbolOutcome {
+        if nami_core::portfolio::validate_ticker_symbol(symbol).is_err() {
+            return SymbolOutcome::PermanentEmpty;
+        }
         let encoded = percent_encode_component(symbol);
         let url = format!(
             "{}/v8/finance/chart/{encoded}?period1={period1}&period2={period2}&interval={interval}&events=div%2Csplits",
@@ -421,7 +430,7 @@ impl YahooMarketData {
             return SymbolOutcome::TransientError(format!("HTTP {} for {symbol}", status.as_u16()));
         }
 
-        let body = match resp.text().await {
+        let body = match crate::read_text_limited(resp, crate::MAX_HTTP_BODY_BYTES).await {
             Ok(b) => b,
             Err(err) => {
                 return SymbolOutcome::TransientError(format!(

@@ -84,10 +84,32 @@ pub fn sse_channel() -> (mpsc::Sender<SseEvent>, mpsc::Receiver<SseEvent>) {
     mpsc::channel(SSE_CHANNEL_CAPACITY)
 }
 
+/// Drop guard aborting a spawned background SSE worker when the HTTP client disconnects.
+struct AbortOnDropHandle(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDropHandle {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Build an Axum SSE response draining `rx` with an immediate `: connected` preamble
 /// and 5-second `: keepalive` heartbeats.
 pub fn sse_response_from_rx(rx: mpsc::Receiver<SseEvent>) -> Response {
-    sse_response_from_rx_with_heartbeat(rx, Duration::from_secs(SSE_HEARTBEAT_SECONDS))
+    sse_response_from_rx_inner(rx, Duration::from_secs(SSE_HEARTBEAT_SECONDS), None)
+}
+
+/// Same as [`sse_response_from_rx`], except dropping the response stream (client disconnect)
+/// automatically aborts `worker_handle` so non-single-flight workers stop burning CPU/LLM budget.
+pub fn sse_response_from_rx_abort_on_drop<T>(
+    rx: mpsc::Receiver<SseEvent>,
+    worker_handle: tokio::task::JoinHandle<T>,
+) -> Response {
+    sse_response_from_rx_inner(
+        rx,
+        Duration::from_secs(SSE_HEARTBEAT_SECONDS),
+        Some(AbortOnDropHandle(worker_handle.abort_handle())),
+    )
 }
 
 /// Variant of [`sse_response_from_rx`] allowing a custom heartbeat duration (for tests).
@@ -95,13 +117,21 @@ pub fn sse_response_from_rx_with_heartbeat(
     rx: mpsc::Receiver<SseEvent>,
     heartbeat: Duration,
 ) -> Response {
+    sse_response_from_rx_inner(rx, heartbeat, None)
+}
+
+fn sse_response_from_rx_inner(
+    rx: mpsc::Receiver<SseEvent>,
+    heartbeat: Duration,
+    abort_guard: Option<AbortOnDropHandle>,
+) -> Response {
     let event_stream = stream::unfold(
-        (false, rx, heartbeat),
-        |(preamble_sent, mut rx, heartbeat)| async move {
+        (false, rx, heartbeat, abort_guard),
+        |(preamble_sent, mut rx, heartbeat, abort_guard)| async move {
             if !preamble_sent {
                 return Some((
                     Ok::<Bytes, Infallible>(Bytes::from_static(b": connected\n\n")),
-                    (true, rx, heartbeat),
+                    (true, rx, heartbeat, abort_guard),
                 ));
             }
 
@@ -118,12 +148,12 @@ pub fn sse_response_from_rx_with_heartbeat(
                             Bytes::from(format!("data: {fallback}\n\n"))
                         }
                     };
-                    Some((Ok(frame), (true, rx, heartbeat)))
+                    Some((Ok(frame), (true, rx, heartbeat, abort_guard)))
                 }
                 Ok(None) => None,
                 Err(_) => Some((
                     Ok(Bytes::from_static(b": keepalive\n\n")),
-                    (true, rx, heartbeat),
+                    (true, rx, heartbeat, abort_guard),
                 )),
             }
         },

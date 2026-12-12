@@ -22,7 +22,7 @@ interface CommandPaletteProps {
  * substring filter, no dependency. Esc/scroll-lock come from the parent useOverlay.
  */
 export function CommandPalette({ isOpen, onClose, actions }: CommandPaletteProps) {
-  const { t } = useLanguage();
+  const { lang, t } = useLanguage();
   const inputRef = useRef<HTMLInputElement>(null);
   const idBase = useId();
   const listboxId = `${idBase}-command-listbox`;
@@ -86,7 +86,7 @@ export function CommandPalette({ isOpen, onClose, actions }: CommandPaletteProps
       isOpen={isOpen}
       onClose={onClose}
       className="command-palette"
-      ariaLabel="Command palette"
+      ariaLabel={lang === "ja" ? "コマンドパレット" : "Command palette"}
       backdropClassName="drawer-backdrop command-backdrop"
       initialFocusRef={inputRef}
       panelElement="section"
@@ -109,10 +109,15 @@ export function CommandPalette({ isOpen, onClose, actions }: CommandPaletteProps
           aria-expanded={isOpen}
           aria-controls={listboxId}
           aria-activedescendant={filtered[active] ? optionId(filtered[active]) : undefined}
-          aria-label="Command search"
+          aria-label={lang === "ja" ? "コマンドを検索" : "Command search"}
         />
       </div>
-      <ul id={listboxId} className="command-list" role="listbox" aria-label="Commands">
+      <ul
+        id={listboxId}
+        className="command-list"
+        role="listbox"
+        aria-label={lang === "ja" ? "コマンド一覧" : "Commands"}
+      >
         {filtered.map((action, index) => (
           <li
             key={action.id}

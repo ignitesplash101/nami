@@ -1,11 +1,95 @@
 import { formatPercent } from "../charts";
+import { registerJaErrorPresentations } from "../errorCopy";
+import type { ErrorPresentationMap } from "../errorCopy";
 import type { RiskDiagnostic } from "../types";
 import type { JaBundle } from "./index";
+
+const PRESENTATIONS_JA: ErrorPresentationMap = {
+  rate_limited: () => ({
+    message: "リクエストが集中しています。少し時間をおいて再試行してください。",
+    cta: "retry",
+    ctaLabel: "再試行"
+  }),
+  budget_exhausted: () => ({
+    message: "1日のLLM予算上限に達しました。翌日（00:00 UTC）に再開します。",
+    cta: "wait_tomorrow",
+    ctaLabel: null
+  }),
+  run_cap: () => ({
+    message: "1日のシナリオ実行上限に達しました。翌日（00:00 UTC）に再開します。",
+    cta: "wait_tomorrow",
+    ctaLabel: null
+  }),
+  expired: () => ({
+    message:
+      "このシナリオのサーバーキャッシュ有効期限が切れました。シナリオを再実行してから再度調整してください。",
+    cta: "rerun",
+    ctaLabel: "シナリオを再実行"
+  }),
+  too_large: () => ({
+    message:
+      "保存データが大きすぎます。メモやタグを減らすか、テーマ感応度を実行する前に保存してください。",
+    cta: "reduce_size",
+    ctaLabel: null
+  }),
+  validation: (detail) => ({ message: detail, cta: null, ctaLabel: null }),
+  rerun_required: (detail) => ({
+    message: `${detail} — この編集はシナリオ本体を変更するため、新規の再実行が必要です。`,
+    cta: "rerun",
+    ctaLabel: "再実行フォームに入力"
+  }),
+  marking_unavailable: () => ({
+    message:
+      "最新の終値または為替レートを取得できないため安全側で中断しました。しばらく待ってから再試行するか、「ウェイト」モードに切り替えてください。",
+    cta: "retry",
+    ctaLabel: "再試行"
+  }),
+  auth: (detail) => ({ message: detail, cta: null, ctaLabel: null }),
+  forbidden: () => ({
+    message: "この操作には管理者モードが必要です（セッション期限切れの可能性があります）。",
+    cta: "unlock",
+    ctaLabel: "解除"
+  }),
+  network: (detail) => ({
+    message: detail.startsWith("Connection dropped")
+      ? "実行中に接続が途切れました。サーバー側で計算が完了してキャッシュに保存されている場合、再試行は即座に完了します。"
+      : detail.startsWith("Connection was interrupted while loading")
+        ? "読み込み中に接続が中断されました。回線復帰またはタブ復帰時に自動再接続します。"
+        : "ネットワークエラーが発生しました。接続をご確認のうえ再試行してください。",
+    cta: "retry",
+    ctaLabel: "再試行"
+  }),
+  timeout: () => ({
+    message:
+      "応答がタイムアウトしました。サーバー側で処理が継続している可能性があるため、少し待って再試行してください。",
+    cta: "retry",
+    ctaLabel: "再試行"
+  }),
+  cancelled: () => ({ message: "実行をキャンセルしました。", cta: null, ctaLabel: null }),
+  unavailable: (detail) => ({
+    message: /^\d{3}\s/.test(detail)
+      ? "サービスが一時的に利用できません。しばらくしてから再試行してください。"
+      : detail,
+    cta: "retry",
+    ctaLabel: "再試行"
+  }),
+  unknown: (detail) => ({ message: detail, cta: "retry", ctaLabel: "再試行" })
+};
+
+registerJaErrorPresentations(PRESENTATIONS_JA);
 
 function signedPct1(value: unknown): string {
   const num = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(num)) return "—";
   return `${num > 0 ? "+" : ""}${formatPercent(num, 1)}`;
+}
+
+function signedBps(value: unknown): string {
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) return "—";
+  const bps = num * 10_000;
+  const rounded = Math.abs(bps - Math.round(bps)) < 0.05 ? Math.round(bps).toString() : bps.toFixed(1);
+  return `${bps > 0 ? "+" : ""}${rounded} bps`;
 }
 
 function formatDiagnosticJa(
@@ -64,7 +148,11 @@ function formatDiagnosticJa(
     }
     case "position_loss_exceeds_100pct": {
       const ticker = String(ev.ticker ?? "");
+      const rawRet = typeof ev.modeled_return === "number" ? ev.modeled_return : Number(ev.modeled_return);
       const ret = signedPct1(ev.modeled_return);
+      if (Number.isFinite(rawRet) && rawRet > 0) {
+        return `${ticker} のショートポジションに対するモデル化騰落率が ${ret} となり、元本を超える損失水準です。線形ファクターモデルは上限クランプを行わないため、ショートスクイーズ相当の損失として扱ってください。`;
+      }
       return `${ticker} のモデル化リターンが ${ret} となっています。線形ファクターモデルは −100% で下限クランプを行わないため、ポジション全損相当として扱ってください。`;
     }
     case "periphery_magnitude": {
@@ -77,12 +165,14 @@ function formatDiagnosticJa(
       return `${ticker} のモデル化P&Lはファクターモデルではなく個別銘柄（ペリフェリー）ショックが主因となっています。ファクター寄与度ビューではこの銘柄の結果を説明できません。`;
     }
     case "covariance_tension": {
-      const target = diagnostic.factors[0] ? fName(diagnostic.factors[0]) : "主要ファクター";
+      const targetKey = diagnostic.factors[0];
+      const target = targetKey ? fName(targetKey) : "主要ファクター";
       const dist = typeof ev.mahalanobis_d === "number" ? ev.mahalanobis_d.toFixed(1) : "—";
       const dof = typeof ev.dof === "number" ? Math.round(ev.dof) : "—";
       const horizon = typeof ev.horizon_weeks === "number" ? ev.horizon_weeks.toFixed(1) : "—";
-      const proposed = signedPct1(ev.proposed_shock);
-      const implied = signedPct1(ev.implied_shock);
+      const fmtShock = targetKey === "TNX" ? signedBps : signedPct1;
+      const proposed = fmtShock(ev.proposed_shock);
+      const implied = fmtShock(ev.implied_shock);
       const zVal =
         typeof ev.max_cond_z === "number"
           ? `${ev.max_cond_z > 0 ? "+" : ""}${ev.max_cond_z.toFixed(1)}σ`
@@ -95,6 +185,17 @@ function formatDiagnosticJa(
       const efa = signedPct1(ev.efa_shock);
       const em = signedPct1(ev.implied_em);
       return `グローバル株式 (ACWI ${acwi}) のショック幅が米国大型株 (SPY ${spy})・米国除く先進国株式 (EFA ${efa}) と整合していません。ACWI の概算構成比（米国64%・先進国除く米国25%・新興国11%）から逆算すると、新興国株が市場全体と逆方向の ${em} と暗黙仮定されています。`;
+    }
+    case "periphery_vol_outlier": {
+      const ticker = String(ev.ticker ?? "");
+      const shock = signedPct1(ev.shock);
+      const zIdio = typeof ev.z_idio === "number" ? ev.z_idio.toFixed(1) : "—";
+      const hVol = signedPct1(ev.episode_idio_vol ?? ev.horizon_idio_vol);
+      return `${ticker} の個別（ペリフェリー）ショック ${shock} は、期間換算の固有ボラティリティ（${hVol}）の ${zIdio}σ に相当する極端な変動です。固有ストレス幅の妥当性を確認してください。`;
+    }
+    case "outside_analog_range": {
+      const count = diagnostic.factors.length;
+      return `アナログレンジ外のショック: ${fList}（${count}件）が選択された類似イベントの過去最小〜最大レンジを超えています。現在の市場レジーム差に基づく想定か確認してください。`;
     }
     default:
       return diagnostic.message;
@@ -145,6 +246,8 @@ export const JA_BUNDLE: JaBundle = {
     "Workbench areas": "ワークベンチ領域",
     "Scenario": "シナリオ",
     "Your book": "ポートフォリオ",
+    "Optimize": "最適化",
+    "Go to Optimize": "最適化スタジオへ移動",
     "Compare": "並列比較",
     "Library": "ライブラリ",
 
@@ -152,7 +255,37 @@ export const JA_BUNDLE: JaBundle = {
     "Portfolio": "ポートフォリオ",
     "Portfolio source": "ポートフォリオ種別",
     "Sample": "サンプル",
+    "My portfolios": "マイポートフォリオ",
     "Custom": "カスタム",
+    "Admin portfolios": "管理者ポートフォリオ",
+    "Saved portfolios": "保存済みポートフォリオ",
+    "Saved portfolio holdings": "保存済みポートフォリオの保有銘柄",
+    "Edit in Custom": "カスタムで編集",
+    "New portfolio": "新規ポートフォリオ",
+    "New": "新規",
+    "Manage in Library": "ライブラリで管理",
+    "Default": "デフォルト",
+    "Save to my portfolios": "マイポートフォリオに保存",
+    "Update saved": "保存済みを更新",
+    "Save as new": "別名で保存",
+    "Unlink": "リンク解除",
+    "Saving…": "保存中…",
+    "Set as default portfolio": "デフォルトポートフォリオに設定",
+    "Paste CSV / rows": "CSV / 銘柄行を貼付",
+    "Close paste": "貼付欄を閉じる",
+    "Paste holdings CSV or rows": "保有銘柄CSVまたは行を貼り付け",
+    "Apply pasted rows": "貼り付けた行を適用",
+    "New portfolio name": "新規ポートフォリオ名",
+    "Portfolio description": "ポートフォリオ説明",
+    "Create": "作成",
+    "Use": "使用",
+    "Edit": "編集",
+    "Confirm delete": "削除を確定",
+    "Notes": "メモ",
+    "Save current holdings as snapshot": "現在の保有銘柄をスナップショット保存",
+    "No snapshots yet for this portfolio.": "このポートフォリオのスナップショットはまだありません。",
+    "Load": "読込",
+    "Loading...": "読み込み中...",
     "Sample book": "サンプル・ポートフォリオ",
     "Portfolio name": "ポートフォリオ名",
     "Benchmark (optional)": "ベンチマーク（任意）",
@@ -442,6 +575,7 @@ export const JA_BUNDLE: JaBundle = {
     "Check shock coherence": "整合性をチェック",
     "Computing covariance…": "共分散を計算中…",
     "Direct shocked factors P&L": "明示ショックのみの P&L",
+    "Modeled factor P&L (completed)": "モデル化ファクター P&L（補完込み）",
     "With correlated completion": "相関補完込みの P&L",
     "Unshocked correlation spillover": "未指定ファクターの波及差分",
     "Horizon / Ledoit–Wolf δ": "想定期間 / 縮小係数 δ",
@@ -503,12 +637,37 @@ export const JA_BUNDLE: JaBundle = {
     "My Portfolio": "マイ・ポートフォリオ",
     "Close": "閉じる",
     "Expand": "拡大",
-    "Collapse": "縮小"
+    "Collapse": "縮小",
+    // Phase 59: Multi-Horizon Trajectory & Browser Local Library
+    "Horizons": "ホライズン",
+    "Go to Horizons": "ホライズンへ移動",
+    "Save to browser": "ブラウザに保存",
+    "Saved in browser": "ブラウザに保存済み",
+    "Browser saved library": "ブラウザ保存ライブラリ",
+    "Multi-horizon trajectory studio": "マルチホライズン推移スタジオ",
+    "Multi-horizon macro stress": "マルチホライズン・マクロストレス",
+    "Import JSON": "JSON読込",
+    "Backup JSON": "JSONバックアップ",
+    "Clear local": "ローカル全消去",
+    "Portfolio path": "ポートフォリオ推移",
+    "Benchmark": "ベンチマーク",
+    "Group": "グループ",
+    "Total P&L": "合計 P&L",
+    "Delete": "削除",
+    "All": "すべて",
+    // Phase 61: LLM-first direct pricing & advisory coherence
+    "Modeled LLM factor P&L": "モデル化ファクターP&L（LLM直接）",
+    "3y-covariance completed reference": "3年共分散補完の参考P&L",
+    "Fine-tune shocks": "ショック幅を微調整",
+    "Thin analog evidence": "類似観測少",
+    "Outside analog range": "類似レンジ外",
+    "Synthesize coherent path (AI)": "AIで一貫した推移を再構成"
   },
   factors: {
     SPY: { short: "米国大型株", full: "米国大型株" },
     ACWI: { short: "世界株式", full: "グローバル株式" },
     EFA: { short: "先進国株(除米)", full: "米国除く先進国株式" },
+    EWJ: { short: "日本株", full: "日本株 (EWJ)" },
     XLK: { short: "米テクノロジー", full: "米国テクノロジー" },
     XLF: { short: "米金融", full: "米国金融" },
     XLE: { short: "米エネルギー", full: "米国エネルギー" },
@@ -527,6 +686,7 @@ export const JA_BUNDLE: JaBundle = {
     USMV: { short: "低ボラティリティ", full: "低ボラティリティ株" },
     TNX: { short: "米10年債利回り", full: "米国10年債利回り" },
     DXY: { short: "米ドル指数", full: "米ドル指数" },
+    USDJPY: { short: "ドル円", full: "米ドル/円為替" },
     VIX: { short: "株式ボラティリティ", full: "株式ボラティリティ" },
     OIL: { short: "原油価格", full: "原油価格" },
     HYG: { short: "ハイイールド債", full: "ハイイールド債券" },
@@ -601,7 +761,11 @@ export const JA_BUNDLE: JaBundle = {
     technology: "テクノロジー",
     volatility: "ボラティリティ",
     credit: "クレジット",
-    disaster: "災害"
+    disaster: "災害",
+    "multi-horizon": "マルチホライズン",
+    sandbox: "サンドボックス",
+    merged: "シナリオ統合",
+    llm: "LLM生成"
   },
   events: {
     "bnp-paribas-credit-2007": "パリバ・ショック（初期信用収縮・2007）",
@@ -718,10 +882,20 @@ export const JA_BUNDLE: JaBundle = {
     proposed_shock: "想定ショック",
     implied_shock: "共分散推計",
     chi2_tail_prob: "χ²裾確率",
+    student_t_tail_prob: "t₅裾確率",
+    tail_model: "裾分布モデル",
+    z_idio: "固有ボラz値",
+    idio_vol_weekly: "週次固有ボラ",
+    episode_idio_vol: "期間固有ボラ",
+    horizon_idio_vol: "期間固有ボラ",
     acwi_shock: "ACWIショック",
     spy_shock: "SPYショック",
     efa_shock: "EFAショック",
-    implied_em: "暗黙の新興国リターン"
+    implied_em: "暗黙の新興国リターン",
+    horizon: "期間",
+    mahalanobis_distance: "マハラノビス距離",
+    max_conditional_z: "最大条件付きz値",
+    limited_liability_floor_delta: "有限責任フロア調整"
   },
   formatDiagnostic: formatDiagnosticJa,
   glossary: {
@@ -729,28 +903,28 @@ export const JA_BUNDLE: JaBundle = {
       term: "個別銘柄ノイズ (±1σ)",
       plain: "市場全体のファクターでは説明しきれない、個別銘柄独自の値動きによる振れ幅の目安です。",
       detail:
-        "ファクターモデル推定値の周囲における ±1σ 固有リスク分散（類似イベント期間中央値へスケーリング）。独立性仮定の下での分散フロアであり、シナリオ全体の信頼区間ではありません。"
+        "ファクターモデル推定値の周囲における ±1σ 固有リスク分散（ポートフォリオ残差の実証共分散から算出し、履歴重複が不足する場合は対角近似へフォールバック。類似イベント期間中央値へスケーリング）。時間独立仮定の下での分散フロアであり、シナリオ全体の信頼区間ではありません。"
     },
     historicalEvents: {
       term: "過去類似イベント",
       plain: "今回のシナリオと市場メカニズムが近い過去のストレス局面。実績変動がショック幅の上下限を規定します。",
-      detail: "各選定イベントの実現ファクターリターンから実証エンベロープ（平均・p10・p90）を算出します。"
+      detail: "各選定イベントの実現ファクター変動から実証エンベロープ（平均・p10・p90・min・max）を算出します。"
     },
     rSquaredAdj: {
       term: "自由度調整済み R²",
-      plain: "この銘柄の週次リターンを26ファクターがどれだけ説明できているかの指標です（高いほど説明力が高い）。",
+      plain: "この銘柄の週次リターンを28ファクターがどれだけ説明できているかの指標です（高いほど説明力が高い）。",
       detail: "標準化リッジ回帰の有効自由度 p_eff を用いた調整済み決定係数。説明力が極めて低い場合は負値になり得ます。"
     },
     idioVolWeekly: {
       term: "週次固有ボラティリティ",
       plain: "ファクターで説明されない、この銘柄特有の標準的な週次振れ幅です。",
-      detail: "回帰残差の週次標準偏差（年率換算前）。"
+      detail: "回帰残差の週次標準偏差（年率換算前・自由度補正済み）。"
     },
     scenarioMove: {
       term: "想定変動（ショック幅）",
       plain: "シナリオが各市場ドライバーに与える変動幅（ポートフォリオに依存しない共通値）。白抜き丸は過去類似局面での実績です。",
       detail:
-        "エピソード全体の累積変化率。網掛け帯域は観測件数3件以上のときの p10–p90 エンベロープ。各行はファクター固有スケールで描画されます。"
+        "エピソード全体の累積変化（ETFは単純リターン、TNXは利回り変化幅bps、VIX/OIL/DXY/USDJPYは対数変化）。網掛け帯域は観測件数3件以上のときの典型レンジ p10–p90（上限下限はmin–max）。各行はファクター固有スケールで描画されます。"
     },
     pnlEffect: {
       term: "損益への影響",

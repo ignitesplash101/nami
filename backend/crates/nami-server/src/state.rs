@@ -141,13 +141,13 @@ impl AppState {
         }
     }
 
-    /// Detect HTTPS (direct or via `X-Forwarded-Proto`) and `prod` environment for cookie flags.
+    /// Detect HTTPS (direct or via rightmost `X-Forwarded-Proto`) and `prod` environment for cookie flags.
     pub fn cookie_flags(&self, headers: &HeaderMap, uri: &Uri) -> (bool, bool) {
         let forwarded_https = headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|raw| {
-                raw.split(',')
+                raw.rsplit(',')
                     .next()
                     .unwrap_or("")
                     .trim()

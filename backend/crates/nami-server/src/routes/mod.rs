@@ -8,17 +8,180 @@ use std::sync::OnceLock;
 
 use axum::extract::Extension;
 use axum::Router;
+use chrono::NaiveDate;
 use indexmap::IndexMap;
 use nami_core::calendar::latest_market_date;
 use nami_core::errors::Result;
 use nami_core::events::load_events;
-use nami_core::portfolio::{sample_as_of, sample_portfolios, validate_holdings, Portfolio};
-use nami_core::schemas::{AccessPermissions, AccessResponse, AnalogEventResponse};
+use nami_core::portfolio::{
+    sample_as_of, sample_portfolios, validate_holdings, validate_quantities, Portfolio,
+};
+use nami_core::schemas::{
+    AccessPermissions, AccessResponse, AnalogEventResponse, PortfolioHoldingsMode,
+    SavedPortfolioRecord,
+};
+use nami_data::mark_book;
 
 use crate::context::RequestContext;
-use crate::errors::ApiError;
+use crate::errors::{map_free_engine_error, map_store_error, ApiError};
 use crate::security;
 use crate::state::AppState;
+
+pub const SAVED_PORTFOLIO_KEY_PREFIX: &str = "saved:";
+
+/// Resolved admin-saved portfolio loaded from persistence.
+pub struct ResolvedSavedPortfolio {
+    pub portfolio: Portfolio,
+    pub portfolio_key: String,
+    pub position_quantities: Option<IndexMap<String, f64>>,
+    pub default_nav: Option<f64>,
+    pub reporting_currency: Option<String>,
+    pub record: SavedPortfolioRecord,
+}
+
+/// Extract a saved portfolio ID from either `saved_portfolio_id` or a `"saved:<id>"` `portfolio_key`
+/// (case-insensitive on the `"saved:"` prefix so visitors cannot bypass checks with casing tricks).
+pub fn extract_saved_portfolio_id<'a>(
+    saved_portfolio_id: Option<&'a str>,
+    portfolio_key: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(id) = saved_portfolio_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id);
+    }
+    let key = portfolio_key.map(str::trim)?;
+    if key.len() >= SAVED_PORTFOLIO_KEY_PREFIX.len()
+        && key[..SAVED_PORTFOLIO_KEY_PREFIX.len()].eq_ignore_ascii_case(SAVED_PORTFOLIO_KEY_PREFIX)
+    {
+        let id = key[SAVED_PORTFOLIO_KEY_PREFIX.len()..].trim();
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Load and validate a saved admin portfolio by ID (falls back to latest dated snapshot if
+/// a legacy weight portfolio has no inline holdings yet).
+pub async fn resolve_saved_portfolio(
+    state: &AppState,
+    saved_portfolio_id: &str,
+) -> std::result::Result<ResolvedSavedPortfolio, ApiError> {
+    let record = state
+        .store
+        .get_portfolio(saved_portfolio_id)
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("Saved portfolio '{saved_portfolio_id}' not found."))
+        })?;
+
+    let portfolio_key = format!("{SAVED_PORTFOLIO_KEY_PREFIX}{}", record.id);
+
+    if record.holdings_mode == PortfolioHoldingsMode::Shares {
+        let Some(ref raw_qtys) = record.position_quantities else {
+            return Err(ApiError::bad_request(format!(
+                "Saved shares portfolio '{}' has no position quantities.",
+                record.name
+            )));
+        };
+        let (quantities, errors) = validate_quantities(raw_qtys);
+        if !errors.is_empty() {
+            return Err(ApiError::bad_request_errors(errors));
+        }
+        let total: f64 = quantities.values().sum();
+        let provisional: IndexMap<String, f64> = quantities
+            .iter()
+            .map(|(t, &q)| (t.clone(), q / total))
+            .collect();
+        let portfolio = Portfolio::new(
+            record.name.clone(),
+            record.description.clone(),
+            provisional,
+            record.benchmark.clone(),
+        )
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        let reporting_currency = record
+            .reporting_currency
+            .clone()
+            .or_else(|| Some("USD".to_string()));
+        return Ok(ResolvedSavedPortfolio {
+            portfolio,
+            portfolio_key,
+            position_quantities: Some(quantities),
+            default_nav: None,
+            reporting_currency,
+            record,
+        });
+    }
+
+    let raw_holdings = if !record.holdings.is_empty() {
+        record.holdings.clone()
+    } else {
+        let snapshots = state
+            .store
+            .list_snapshots(&record.id)
+            .await
+            .map_err(map_store_error)?;
+        match snapshots.into_iter().next() {
+            Some(latest) => latest.holdings,
+            None => {
+                return Err(ApiError::bad_request(format!(
+                    "Saved portfolio '{}' has no holdings or snapshots yet.",
+                    record.name
+                )));
+            }
+        }
+    };
+
+    let (holdings, errors) = validate_holdings(&raw_holdings);
+    if !errors.is_empty() {
+        return Err(ApiError::bad_request_errors(errors));
+    }
+    let portfolio = Portfolio::new(
+        record.name.clone(),
+        record.description.clone(),
+        holdings,
+        record.benchmark.clone(),
+    )
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    Ok(ResolvedSavedPortfolio {
+        portfolio,
+        portfolio_key,
+        position_quantities: None,
+        default_nav: record.default_nav,
+        reporting_currency: record.reporting_currency.clone(),
+        record,
+    })
+}
+
+/// Resolve a saved admin portfolio into a weight-space [`Portfolio`], automatically marking
+/// `Shares` (MTM) books to market at `as_of` (or latest NYSE close) so free-engine and
+/// multi-horizon endpoints work seamlessly on MTM books too.
+pub async fn resolve_saved_portfolio_as_weights(
+    state: &AppState,
+    saved_portfolio_id: &str,
+    as_of: Option<NaiveDate>,
+) -> std::result::Result<(Portfolio, String), ApiError> {
+    let resolved = resolve_saved_portfolio(state, saved_portfolio_id).await?;
+    if let Some(ref qtys) = resolved.position_quantities {
+        let mark_date = as_of.unwrap_or_else(latest_market_date);
+        let ccy = resolved.reporting_currency.as_deref().unwrap_or("USD");
+        let marked = mark_book(qtys, mark_date, ccy, state.deps.market.as_ref())
+            .await
+            .map_err(map_free_engine_error)?;
+        let portfolio = Portfolio::new(
+            resolved.record.name,
+            resolved.record.description,
+            marked.weights,
+            resolved.record.benchmark,
+        )
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        Ok((portfolio, resolved.portfolio_key))
+    } else {
+        Ok((resolved.portfolio, resolved.portfolio_key))
+    }
+}
 
 /// Extract the middleware-installed [`RequestContext`], falling back cleanly if
 /// a route is invoked directly without the middleware layer in unit tests.
@@ -120,7 +283,7 @@ pub fn resolve_portfolio(
     ))
 }
 
-/// Mount all 44 `/api/*` endpoints onto a single stateful router.
+/// Mount all 37 `/api/*` endpoints onto a single stateful router.
 pub fn api_router() -> Router<AppState> {
     Router::new()
         .merge(health::router())

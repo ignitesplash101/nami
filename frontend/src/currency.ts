@@ -9,7 +9,9 @@ export const DISPLAY_CURRENCIES: readonly DisplayCurrency[] = [
   "USD",
   "JPY",
   "EUR",
-  "GBP"
+  "GBP",
+  "SGD",
+  "HKD"
 ] as const;
 
 const STORAGE_KEY = "nami-currency";
@@ -28,7 +30,9 @@ export const CURRENCY_META: Record<
   USD: { symbol: "$", nameEn: "US Dollar", nameJa: "米ドル", pairKind: "direct" },
   JPY: { symbol: "¥", nameEn: "Japanese Yen", nameJa: "日本円", pairKind: "direct" },
   EUR: { symbol: "€", nameEn: "Euro", nameJa: "ユーロ", pairKind: "inverse" },
-  GBP: { symbol: "£", nameEn: "British Pound", nameJa: "英ポンド", pairKind: "inverse" }
+  GBP: { symbol: "£", nameEn: "British Pound", nameJa: "英ポンド", pairKind: "inverse" },
+  SGD: { symbol: "S$", nameEn: "Singapore Dollar", nameJa: "シンガポールドル", pairKind: "direct" },
+  HKD: { symbol: "HK$", nameEn: "Hong Kong Dollar", nameJa: "香港ドル", pairKind: "direct" }
 };
 
 export function isDisplayCurrency(value: unknown): value is DisplayCurrency {
@@ -68,6 +72,10 @@ export function displayModeForCurrency(
       return "eur";
     case "GBP":
       return "gbp";
+    case "SGD":
+      return "sgd";
+    case "HKD":
+      return "hkd";
     default:
       return "usd";
   }
@@ -83,6 +91,10 @@ export function currencyFromDisplayMode(mode: DisplayUnits): DisplayCurrency | n
       return "EUR";
     case "gbp":
       return "GBP";
+    case "sgd":
+      return "SGD";
+    case "hkd":
+      return "HKD";
     default:
       return null;
   }
@@ -109,7 +121,7 @@ export function formatMarketFxQuote(
   if (meta.pairKind === "inverse") {
     return `${currency}/USD ${(1 / scale).toFixed(3)}`;
   }
-  return `USD/${currency} ${scale.toFixed(2)}`;
+  return `USD/${currency} ${scale.toFixed(currency === "SGD" || currency === "HKD" ? 4 : 2)}`;
 }
 
 /** Full provenance badge text for toolbars, tearsheets, and copied briefs. */

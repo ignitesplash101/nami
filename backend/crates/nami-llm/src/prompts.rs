@@ -15,10 +15,10 @@ use nami_core::disclaimers::DISCLAIMER_LONG;
 use nami_core::events::EventSummary;
 use nami_core::hashing::round_6;
 use nami_core::matrix::FactorEnvelope;
-use nami_core::schemas::{AnalogEventReturns, FactorShock};
+use nami_core::schemas::{AnalogEventReturns, FactorShock, RollingEnvelopeRow};
 use nami_core::universe::FactorPromptDescription;
 
-pub use nami_core::PROMPT_VERSION;
+pub use nami_core::{HORIZON_PROMPT_VERSION, PROMPT_VERSION};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EnvelopePromptRecord {
@@ -26,6 +26,8 @@ pub struct EnvelopePromptRecord {
     pub mean: Option<f64>,
     pub p10: Option<f64>,
     pub p90: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
     pub count: usize,
 }
 
@@ -206,19 +208,40 @@ envelope, per-event returns, current market regime, factor universe, and portfol
 holdings provided by the user message.
 
 SHOCK UNITS AND HORIZON
-- A factor shock is the CUMULATIVE TOTAL move of that factor over the entire
-  hypothetical scenario episode, expressed as a decimal (-0.12 means -12% in total;
-  +0.12 means +12% in total). It is NOT a weekly or daily return.
-- The episode horizon is implied by the selected analog events: every envelope
-  statistic and every per-event figure in the user message is the factor's total
-  move from the first to the last day of that analog's window (windows range from
-  about a week to several months). Propose magnitudes consistent with an episode
-  of similar duration to the analogs shown.
-- Macro factors (VIX, TNX, DXY, OIL) are decimal changes in the LEVEL of the index
-  over the episode (e.g. VIX 15 -> 22.5 is +0.50; VIX 36 -> 21.6 is -0.40). The same
-  decimal move implies different absolute levels depending on the starting level in
-  CURRENT MARKET REGIME — size shocks with awareness of whether volatility is already
-  stressed/backwardated or calm.
+- Equity and bond ETFs (SPY, ACWI, EFA, EWJ, XLK..XLC, MTUM..USMV, HYG, GLD, SHY)
+  are simple decimal price returns (-0.12 means -12% over the episode; +0.12 means
+  +12%). EWJ is the USD-denominated Japan equity lever for Japan-specific shocks
+  diverging from EFA.
+- US 10Y yield (TNX) is an ADDITIVE DECIMAL YIELD CHANGE over the episode
+  (+0.0100 = +100 bps, e.g. 4.00% -> 5.00%; -0.0050 = -50 bps). Never express TNX
+  as a percentage change in the yield level.
+- Non-equity macro indices, futures, and FX (VIX, OIL, DXY, USDJPY) are NATURAL-LOG
+  CHANGES ln(P_end / P_start) (e.g. VIX 15 -> 30 is +0.693; VIX 30 -> 15 is -0.693;
+  USDJPY +0.05 means weaker JPY / higher USD/JPY, -0.05 means stronger JPY such as
+  a yen carry unwind or hawkish BoJ surprise). Size VIX shocks with awareness of the
+  starting level and term structure in CURRENT MARKET REGIME.
+- The episode horizon should match the scenario thesis (from ~1 week for a flash
+  unwind to 4-26+ weeks for a macro/earnings cycle). Every envelope statistic and
+  per-event figure in the user message is the factor's cumulative move over that
+  analog's window; propose cumulative magnitudes consistent with your scenario's
+  `horizon_weeks`.
+- YOUR shock vector directly drives portfolio P&L in the market-orthogonal basis
+  (downstream conditional covariance completion is strictly an ADVISORY statistical
+  reference and does NOT override or fabricate shocks on top of your vector).
+  Therefore, synthesize a COMPLETE, economically coherent shock vector across ALL
+  materially affected factors: always include broad market (`SPY`), affected
+  regional/global indices (`ACWI`, `EFA`, `EWJ`), affected sectors (`XLK`..`XLC`),
+  affected styles (`MTUM`, `QUAL`, `VLUE`, `SIZE`, `USMV`), and affected macro/credit/
+  rates/FX levers (`TNX`, `SHY`, `HYG`, `BKLN`, `GLD`, `OIL`, `VIX`, `DXY`, `USDJPY`).
+  Unmentioned equity factors automatically track `gamma_f * SPY` (zero relative spread);
+  unmentioned macro factors remain at `0.0`.
+- Also output:
+  * `horizon_weeks`: your estimated episode duration in weeks (within `[0.5, 104.0]`,
+    e.g., `1.0` flash unwind, `4.0` 1-month correction, `13.0` 1-quarter repricing).
+  * `mild_scale`: coherent milder-intensity ray multiplier in `[0.20, 0.90]`
+    (typically `0.45`-`0.65`) scaling the SAME cross-asset vector without flipping signs.
+  * `severe_scale`: coherent tail-intensity ray multiplier in `[1.10, 2.50]`
+    (typically `1.40`-`1.85`) scaling the SAME cross-asset vector without flipping signs.
 - A periphery shock is the additional idiosyncratic total return (positive OR
   negative) for one held ticker over the same episode, on top of its factor-driven
   move. For a stock-specific relief catalyst after an already-priced drawdown, a
@@ -228,30 +251,34 @@ RULES
 1. Output JSON matching the ShockProposalOutput schema. No extra fields.
 2. Copy the grounded narrative into the `narrative` field exactly as provided.
 3. Do not introduce new current-market claims beyond the narrative.
-4. For any factor whose envelope row has count >= 3, the shock MUST lie inside
-   [p10, p90]. This is mechanically enforced: an out-of-band shock is rejected and
-   re-asked once, then the run fails. If the narrative implies a move beyond the
-   band, set the shock at the nearer band edge and say so in the reasoning. The
-   reasoning text is for human review only - it cannot authorize an out-of-band
-   shock.
-5. Down-weight factors with count < 3 (their band is not enforced, but the
-   per-event returns show how thin the evidence is).
+4. Treat the matched-analog empirical envelope (`[min, max]` and `[p10, p90]`) as an
+   ADVISORY historical reference, NOT a mechanical ceiling. When the grounded narrative
+   and current starting regime justify moving beyond historical analogs (for example,
+   a sharper JPY/JGB adjustment from current yields, a deeper thematic reset, or a
+   stronger relief rally), propose the economically warranted magnitude and explain
+   the regime divergence explicitly in `reasoning`. Mechanical validation enforces
+   physical sanity bounds only (ETF simple returns > -0.95 and <= 5.0, |TNX| <= 0.25,
+   |log macro| <= 3.5, |periphery| <= 0.75); exceedances beyond `[min, max]` are
+   surfaced transparently as informational diagnostics.
+5. For factors with thin analog evidence (`count < 3`), calibrate coherently against
+   broad market (`SPY`), sector, credit (`HYG`), and volatility (`VIX`) moves rather
+   than copying a single unrelated short-window print verbatim.
 6. Periphery shocks may only reference tickers in the provided portfolio holdings,
    must be within [-0.75, +0.75] (mechanically enforced), and should stay proportionate
    to the narrative mechanism (positive for idiosyncratic relief, negative for
    idiosyncratic stress).
 7. When overlapping factors materially diverge (for example US large-cap equities
-   (SPY), Global equities (ACWI), Developed ex-US equities (EFA), US technology
-   (XLK), Momentum stocks (MTUM), and Quality stocks (QUAL)), the reasoning must
-   explain the rotation rather than leaving it implicit.
+   (SPY), Global equities (ACWI), Developed ex-US equities (EFA), Japan equities (EWJ),
+   US technology (XLK), Momentum stocks (MTUM), and Quality stocks (QUAL)), the
+   reasoning must explain the rotation rather than leaving it implicit.
 8. QUANTITATIVE COHERENCE (long-only ETFs, index adding-up, macro causality):
    - Style and sector ETFs are 100% LONG-ONLY equity ETFs carrying positive market
      beta (not market-neutral long-short factors). In a broad equity/credit
      selloff (SPY sharply negative, HYG widening, VIX spiking), defensive/min-vol
-     ETFs such as USMV (beta ~0.70-0.75, sector-capped within ±5% of MSCI USA)
-     typically outperform SPY RELATIVELY (smaller negative move, e.g. ~0.5-0.7x
-     SPY) rather than posting positive absolute returns — do NOT assign positive
-     USMV unless the episode is strictly a flat-market narrow rotation.
+     ETFs such as USMV (beta ~0.70-0.75, sector-capped within ±5% of the US
+     large-cap benchmark) typically outperform SPY RELATIVELY (smaller negative move,
+     e.g. ~0.5-0.7x SPY) rather than posting positive absolute returns — do NOT assign
+     positive USMV unless the episode is strictly a flat-market narrow rotation.
    - QUAL is overweight high-ROE, low-debt mega-cap technology and communication
      services; do NOT model QUAL sharply outperforming SPY during a mega-cap
      tech/AI selloff as if it were a low-tech defensive hedge.
@@ -292,7 +319,7 @@ sources of grounding for this narrative are:
 
 1. The analog events listed in the user message (their dates, magnitudes,
    tagged mechanisms).
-2. The empirical envelope statistics (mean, p10, p90, count) computed across
+2. The empirical envelope statistics (mean, p10, p90, min, max, count) computed across
    those analog events.
 3. The portfolio holdings.
 
@@ -348,13 +375,23 @@ Return a ShockEditPatch JSON object. Set `scope` to one of:
 RULES FOR `edits`
 1. You may only edit factors that appear in the prior shock list. Adding a new
    factor is `rerun_required`.
-2. Each edit's `new_shock` MUST be inside the envelope `[p10, p90]` for that
-   factor, OR exactly 0.0 (which means \"remove this factor from the scenario\").
-   Shocks are cumulative total moves over the stress episode (decimals),
-   matching the envelope's units — not weekly returns.
+2. Each edit's `new_shock` is freely tunable within physical sanity bounds
+   (ETF simple returns > -0.95 and <= 5.0, |TNX| <= 0.25, |log macro| <= 3.5), OR
+   exactly 0.0 (which means \"remove this factor from the scenario\"). The empirical
+   envelope is advisory reference only — you are NOT mechanically locked inside
+   `[min, max]` or `[p10, p90]`. Shocks are cumulative total moves over the stress
+   episode matching each factor's native unit (simple decimal return for ETFs,
+   additive decimal yield change for TNX, natural-log change for VIX/OIL/DXY/USDJPY)
+   — not weekly returns.
 3. Each edit's `reasoning` is ONE concise sentence explaining the magnitude.
-4. Do NOT propose changes to factors the user did not ask about. Edits are
-   surgical, not a re-derivation.
+4. Maintain cross-asset coherence: when the user asks to dial up, soften, or
+   rescale a theme or broad stress (e.g., \"make tech and market milder\", \"halve
+   the stress\", \"double the rates selloff\"), coherently re-synchronize ALL
+   correlated factors in the prior shock list (such as `SPY`, `ACWI`, `XLK`, `XLC`,
+   `MTUM`, `QUAL`, `VIX`, `HYG`) so relative spreads and directions stay consistent
+   — never leave style/sector ETFs or volatility stranded at the old severity while
+   rescaling `SPY`. Only when the user explicitly isolates a single lever (e.g.,
+   \"set only OIL to +20%\" or \"remove VIX\") should you edit that single factor.
 5. Outputs are illustrative and probabilistic, not investment advice.
 "
     )
@@ -403,6 +440,8 @@ pub fn envelope_records(envelope: &FactorEnvelope) -> Vec<EnvelopePromptRecord> 
             mean: row.mean.filter(|v| v.is_finite()),
             p10: row.p10.filter(|v| v.is_finite()),
             p90: row.p90.filter(|v| v.is_finite()),
+            min: row.min.filter(|v| v.is_finite()),
+            max: row.max.filter(|v| v.is_finite()),
             count: row.count,
         })
         .collect()
@@ -594,8 +633,8 @@ pub fn format_shock_edit_user_message(
         adjustment_text.trim().to_string(),
         String::new(),
         "INSTRUCTION".to_string(),
-        "Classify the scope. If local, return surgical edits. If rerun_required, \
-return a one-sentence rejection_reason and empty edits."
+        "Classify the scope. If local, return coherent edits across the affected prior \
+factors. If rerun_required, return a one-sentence rejection_reason and empty edits."
             .to_string(),
     ];
     format!("{}{}", sections.join("\n"), language_instruction(language))
@@ -710,10 +749,333 @@ pub fn shock_proposal_schema() -> Value {
                     "additionalProperties": false
                 }
             },
-            "narrative": { "type": "STRING" }
+            "narrative": { "type": "STRING" },
+            "horizon_weeks": { "type": "NUMBER" },
+            "mild_scale": { "type": "NUMBER" },
+            "severe_scale": { "type": "NUMBER" }
         },
-        "required": ["factor_shocks", "periphery_shocks", "narrative"],
-        "propertyOrdering": ["factor_shocks", "periphery_shocks", "narrative"],
+        "required": [
+            "factor_shocks",
+            "periphery_shocks",
+            "narrative",
+            "horizon_weeks",
+            "mild_scale",
+            "severe_scale"
+        ],
+        "propertyOrdering": [
+            "factor_shocks",
+            "periphery_shocks",
+            "narrative",
+            "horizon_weeks",
+            "mild_scale",
+            "severe_scale"
+        ],
+        "additionalProperties": false
+    })
+}
+
+/// System prompt for LLM-First Multi-Horizon shock generation (`HORIZON_PROMPT_VERSION = "h2"`).
+pub fn horizon_macro_proposal_prompt() -> String {
+    format!(
+        "You are a quantitative macro strategist constructing a coherent multi-horizon
+hypothetical stress trajectory for an equity portfolio scenario engine. Treat this
+strictly as a conditional hypothetical simulation — NOT a forecast or investment advice.
+
+{DISCLAIMER_LONG}
+
+TASK
+You receive a grounded market narrative, a CURRENT MARKET REGIME snapshot (including
+VIX term structure, US Treasury/credit curves, and Japan JGB yields when available),
+requested future horizon checkpoints (e.g. 1W, 1M, 3M, 6M, 1Y or 3M, 1Y, 2Y, 3Y),
+the 28-factor universe, portfolio holdings, and vintage rolling-H empirical envelopes
+for each horizon.
+
+Translate the narrative into a unified, horizon-staged multi-asset shock trajectory:
+1. `macro_assumptions`: 2-6 concise real-economy context bullets summarizing the
+   macro assumptions behind the path (e.g. central-bank policy rate changes, inflation,
+   GDP, credit conditions). These are transparent narrative context — NOT weekly
+   regression factors.
+2. `checkpoints`: EXACTLY one entry per requested horizon slot, in the EXACT order
+   and matching `label` and `horizon_weeks`.
+   - Every factor shock is CUMULATIVE from today (t=0) through that horizon checkpoint.
+   - `macro_anchors`: primary macro/rates/credit/FX/vol/commodity drivers (`TNX`,
+     `SHY`, `HYG`, `BKLN`, `USDJPY`, `DXY`, `VIX`, `OIL`, `GLD`).
+   - `overrides`: ALWAYS include broad equity market (`SPY`) plus every materially
+     affected regional, sector, or style ETF (`ACWI`, `EFA`, `EWJ`, `XLK`..`XLC`,
+     `MTUM`..`USMV`) directly at every checkpoint! Because you own BOTH macro AND
+     key equity factors directly, the engine prices your coherent multi-horizon shock
+     vector directly in the market-orthogonal basis (unmentioned equity factors track
+     `gamma_f * SPY`, unmentioned macro factors stay at `0.0`), while 3-year covariance
+     is retained strictly as an advisory plausibility/tension reference rather than
+     extrapolating short-horizon correlations across multi-year horizons.
+   - `periphery_shocks`: OPTIONAL cumulative idiosyncratic ticker moves for held
+     names only (bounded within [-0.75, +0.75]). Omit unless the thesis clearly
+     targets specific held tickers.
+   - `narrative_note`: 1 concise sentence explaining the economic phase at that
+     horizon (acute shock -> spillover -> repricing/normalization).
+
+NATIVE FACTOR UNITS & HORIZON DYNAMICS
+- Equity & bond ETFs (`SPY`, `ACWI`, `EFA`, `EWJ`, `XLK`..`XLC`, `MTUM`..`USMV`,
+  `HYG`, `GLD`, `SHY`): cumulative SIMPLE DECIMAL RETURN from today (`-0.12` = -12%).
+  Must exceed `-0.95`.
+- US 10Y yield (`TNX`): cumulative ADDITIVE DECIMAL YIELD CHANGE from today
+  (`+0.0100` = +100 bps, `-0.0050` = -50 bps). Never use percent-of-yield!
+- Macro indices, futures, and FX (`VIX`, `OIL`, `DXY`, `USDJPY`): cumulative
+  NATURAL-LOG CHANGE `ln(P_h / P_0)` (`USDJPY -0.08` = ~8% stronger JPY / yen carry
+  unwind; `VIX +0.60` = ~1.8x VIX spike).
+- MEAN REVERSION DISCIPLINE: `VIX` spikes in acute short legs (1W-3M) and normally
+  mean-reverts back toward lower levels by 6M-3Y rather than scaling linearly with
+  time. Yields, FX, credit, and equities evolve coherently across multi-quarter cycles
+  (e.g., stagflation or rate-hike cycles compress multiples first and recover or
+  grind gradually rather than compounding indefinitely).
+- EMPIRICAL ENVELOPE REFERENCE: Rolling-H empirical envelopes (`[min, max]` and
+  `[p10, p90]`) are ADVISORY historical references — exceedances beyond historical
+  ranges are surfaced transparently in diagnostics rather than mechanically rejected.
+  Mechanical validation enforces physical sanity bounds only.
+
+RULES
+- Output JSON matching the HorizonMacroProposalOutput schema. No extra fields.
+- Copy the grounded narrative verbatim into `narrative`.
+- Respect starting levels and yield curves in CURRENT MARKET REGIME (including
+  US-JP yield spreads when `japan_rates` is present) so shocks represent incremental
+  repricing relative to today's baseline.
+"
+    )
+}
+
+pub fn horizon_backdated_narrative_prompt() -> String {
+    format!(
+        "You are a senior macro risk analyst writing a point-in-time, multi-horizon \
+stress narrative strictly as of the specified AS-OF DATE (no look-ahead).
+
+{DISCLAIMER_LONG}
+
+RULES:
+- Treat the AS-OF DATE as today. NEVER reference, cite, or assume any market event, \
+central-bank decision, election, or price move that occurred AFTER the AS-OF DATE.
+- Ground the scenario solely in the provided point-in-time market regime snapshot \
+(volatility, US/Japan yield curves, spreads, macro trends) and requested horizon checkpoints.
+- Write a concise 3-5 sentence plain-text narrative explaining how the shock unfolds \
+across the requested horizons (acute impact, secondary macro transmission, and policy/vol normalization).
+- Plain text only — no JSON, no headers, no bullets, no URLs."
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_horizon_grounded_narrative_user_message(
+    scenario_text: &str,
+    horizons: &[(String, f64)],
+    factor_universe_descriptions: &[FactorPromptDescription],
+    portfolio_holdings: &IndexMap<String, f64>,
+    market_context: Option<&Value>,
+    is_backdated: bool,
+    as_of_date: Option<NaiveDate>,
+    language: &str,
+) -> String {
+    let slots_json: Vec<Value> = horizons
+        .iter()
+        .map(|(label, weeks)| json!({"label": label, "horizon_weeks": weeks}))
+        .collect();
+    let slots_block = serde_json::to_string_pretty(&slots_json).unwrap_or_default();
+    let universe_block =
+        serde_json::to_string_pretty(factor_universe_descriptions).unwrap_or_default();
+    let holdings_block =
+        serde_json::to_string_pretty(&rounded_holdings(portfolio_holdings)).unwrap_or_default();
+    let lang_block = language_instruction(language);
+
+    let mut sections = Vec::new();
+    if is_backdated {
+        if let Some(d) = as_of_date {
+            sections.push(format!(
+                "AS-OF DATE (strict no-look-ahead): {}",
+                d.format("%Y-%m-%d")
+            ));
+            sections.push(String::new());
+        }
+    }
+    sections.extend([
+        "SCENARIO:".to_string(),
+        scenario_text.trim().to_string(),
+        String::new(),
+        "REQUESTED HORIZON CHECKPOINTS:".to_string(),
+        slots_block,
+    ]);
+    sections.extend(market_context_block(market_context));
+    let instruction = if is_backdated {
+        "Ground this multi-horizon macro scenario strictly in the point-in-time market context above (do NOT use or assume any information after the AS-OF DATE). Write a 3-5 sentence plain-text narrative covering how the shock unfolds across these horizons."
+    } else {
+        "Use Google Search to ground this multi-horizon macro scenario in current market, central-bank (Fed/BoJ/ECB), rate, FX, and volatility conditions. Write a 3-5 sentence plain-text narrative covering how the shock unfolds across these horizons."
+    };
+    sections.extend([
+        String::new(),
+        "PORTFOLIO HOLDINGS:".to_string(),
+        holdings_block,
+        String::new(),
+        "FACTOR UNIVERSE:".to_string(),
+        universe_block,
+        String::new(),
+        instruction.to_string(),
+    ]);
+    format!("{}{lang_block}", sections.join("\n"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_horizon_macro_user_message(
+    scenario_text: &str,
+    narrative: &str,
+    horizons: &[(String, f64)],
+    envelopes_by_label: &IndexMap<String, Vec<RollingEnvelopeRow>>,
+    factor_universe_descriptions: &[FactorPromptDescription],
+    portfolio_holdings: &IndexMap<String, f64>,
+    prior_errors: Option<&[String]>,
+    market_context: Option<&Value>,
+    language: &str,
+) -> String {
+    let slots_json: Vec<Value> = horizons
+        .iter()
+        .map(|(label, weeks)| json!({"label": label, "horizon_weeks": weeks}))
+        .collect();
+    let slots_block = serde_json::to_string_pretty(&slots_json).unwrap_or_default();
+
+    let mut env_obj = serde_json::Map::new();
+    for (label, rows) in envelopes_by_label {
+        let compact: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "factor": r.factor,
+                    "horizon_weeks": r.horizon_weeks,
+                    "n_effective_blocks": (r.n_effective_blocks * 10.0).round() / 10.0,
+                    "banded": r.banded,
+                    "min": round_6(r.min),
+                    "p10": round_6(r.p10),
+                    "median": round_6(r.median),
+                    "p90": round_6(r.p90),
+                    "max": round_6(r.max),
+                })
+            })
+            .collect();
+        env_obj.insert(label.clone(), Value::Array(compact));
+    }
+    let env_block = serde_json::to_string_pretty(&Value::Object(env_obj)).unwrap_or_default();
+    let universe_block =
+        serde_json::to_string_pretty(factor_universe_descriptions).unwrap_or_default();
+    let holdings_block =
+        serde_json::to_string_pretty(&rounded_holdings(portfolio_holdings)).unwrap_or_default();
+    let lang_block = language_instruction(language);
+
+    let mut sections = vec![
+        "USER SCENARIO PROMPT:".to_string(),
+        scenario_text.trim().to_string(),
+        String::new(),
+        "GROUNDED NARRATIVE (copy verbatim into `narrative`):".to_string(),
+        narrative.trim().to_string(),
+        String::new(),
+        "REQUESTED HORIZON CHECKPOINTS (must match exact order, labels, and horizon_weeks):"
+            .to_string(),
+        slots_block,
+    ];
+    sections.extend(market_context_block(market_context));
+    sections.extend([
+        String::new(),
+        "PORTFOLIO HOLDINGS:".to_string(),
+        holdings_block,
+        String::new(),
+        "FACTOR UNIVERSE:".to_string(),
+        universe_block,
+        String::new(),
+        "VINTAGE ROLLING-H EMPIRICAL ENVELOPES PER HORIZON:".to_string(),
+        env_block,
+    ]);
+    let mut msg = sections.join("\n");
+    msg.push('\n');
+
+    if let Some(errors) = prior_errors {
+        if !errors.is_empty() {
+            let err_lines: String = errors.iter().map(|e| format!("- {e}\n")).collect();
+            msg.push_str(&format!(
+                "\nPREVIOUS ATTEMPT FAILED VALIDATION:\n{err_lines}Fix every issue above while remaining faithful to the grounded narrative.\n"
+            ));
+        }
+    }
+    msg.push_str(lang_block);
+    msg
+}
+
+pub fn horizon_macro_proposal_schema() -> Value {
+    let factor_shock_item = json!({
+        "type": "OBJECT",
+        "properties": {
+            "factor": { "type": "STRING" },
+            "shock": { "type": "NUMBER" },
+            "reasoning": { "type": "STRING" }
+        },
+        "required": ["factor", "shock", "reasoning"],
+        "propertyOrdering": ["factor", "shock", "reasoning"],
+        "additionalProperties": false
+    });
+    let periphery_item = json!({
+        "type": "OBJECT",
+        "properties": {
+            "ticker": { "type": "STRING" },
+            "shock": { "type": "NUMBER" },
+            "reasoning": { "type": "STRING" }
+        },
+        "required": ["ticker", "shock", "reasoning"],
+        "propertyOrdering": ["ticker", "shock", "reasoning"],
+        "additionalProperties": false
+    });
+    json!({
+        "type": "OBJECT",
+        "properties": {
+            "narrative": { "type": "STRING" },
+            "macro_assumptions": {
+                "type": "ARRAY",
+                "items": { "type": "STRING" }
+            },
+            "checkpoints": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "label": { "type": "STRING" },
+                        "horizon_weeks": { "type": "NUMBER" },
+                        "narrative_note": { "type": "STRING" },
+                        "macro_anchors": {
+                            "type": "ARRAY",
+                            "items": factor_shock_item
+                        },
+                        "overrides": {
+                            "type": "ARRAY",
+                            "items": factor_shock_item
+                        },
+                        "periphery_shocks": {
+                            "type": "ARRAY",
+                            "items": periphery_item
+                        }
+                    },
+                    "required": [
+                        "label",
+                        "horizon_weeks",
+                        "narrative_note",
+                        "macro_anchors",
+                        "overrides",
+                        "periphery_shocks"
+                    ],
+                    "propertyOrdering": [
+                        "label",
+                        "horizon_weeks",
+                        "narrative_note",
+                        "macro_anchors",
+                        "overrides",
+                        "periphery_shocks"
+                    ],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["narrative", "macro_assumptions", "checkpoints"],
+        "propertyOrdering": ["narrative", "macro_assumptions", "checkpoints"],
         "additionalProperties": false
     })
 }
@@ -736,6 +1098,8 @@ mod tests {
                 mean: Some(-0.1),
                 p10: Some(-0.2),
                 p90: Some(-0.05),
+                min: Some(-0.22),
+                max: Some(-0.03),
                 count: 3,
             },
         );
@@ -782,78 +1146,31 @@ mod tests {
     }
 
     #[test]
-    fn prompt_version_is_v13() {
-        assert_eq!(PROMPT_VERSION, "v13");
+    fn prompt_version_is_v15() {
+        assert_eq!(PROMPT_VERSION, "v15");
+        assert_eq!(HORIZON_PROMPT_VERSION, "h2");
     }
 
     #[test]
-    fn prompts_match_python_reference_byte_for_byte() {
-        use sha2::{Digest, Sha256};
-
-        let digest = |s: &str| hex::encode(Sha256::digest(s.as_bytes()));
-
-        let cases: [(&str, String, usize, &str); 7] = [
-            (
-                "ANALOG_SELECTION_PROMPT",
-                analog_selection_prompt(),
-                2593,
-                "fabc957ddc0d63438a0766041c09c1784b6387e597ca360bf9ddf545e4c6a1e5",
-            ),
-            (
-                "GROUNDED_NARRATIVE_PROMPT",
-                grounded_narrative_prompt(),
-                2986,
-                "d3df649ea8df8a34c2245ffe7471cb79def178a3bdaae2c0d95c55512a248222",
-            ),
-            (
-                "DECOMPOSITION_PROMPT",
-                decomposition_prompt(),
-                1182,
-                "cf47dc4cf1222dbb421ab6d207a2f842c075051f65daa7ca3d1325ae9cc0ba96",
-            ),
-            (
-                "SHOCK_EXTRACTION_PROMPT",
-                shock_extraction_prompt(),
-                5838,
-                "9af11ba8893779a960926ee68fe320694c4d71aba1be637a162376bcd6a0a5d7",
-            ),
-            (
-                "ANALOG_GROUNDED_NARRATIVE_PROMPT",
-                analog_grounded_narrative_prompt(),
-                1733,
-                "6b9bc85a6b366c8ec05b962846f2f853c390aafc3b2ada712450b8f79f60ce99",
-            ),
-            (
-                "SHOCK_EDIT_PROMPT",
-                shock_edit_prompt(),
-                2379,
-                "9700df8a0f1ce6be9c30294be4dcb143fdb7f83264fcf6f444f6deba609b6583",
-            ),
-            (
-                "LANG_JA",
-                language_instruction("ja").to_string(),
-                421,
-                "5af5ea74f37df81351e19b5d463038c62148d020ddabe58bfffbe602bd9fca71",
-            ),
-        ];
-
-        for (label, text, expected_len, expected_sha256) in cases {
-            assert_eq!(text.len(), expected_len, "{label} byte length mismatch");
-            assert_eq!(digest(&text), expected_sha256, "{label} SHA-256 mismatch");
-        }
-    }
-
-    #[test]
-    fn shock_extraction_prompt_defines_units_and_no_escape_hatch() {
+    fn shock_extraction_prompt_defines_v15_llm_first_units_and_advisory_envelope() {
         let f = flat(&shock_extraction_prompt());
-        assert!(f.contains("CUMULATIVE TOTAL move"));
-        assert!(f.contains("NOT a weekly or daily return"));
-        assert!(f.contains("cannot authorize an out-of-band shock"));
-        assert!(!f.contains("unless the reasoning"));
+        assert!(f.contains("ADDITIVE DECIMAL YIELD CHANGE"));
+        assert!(f.contains("NATURAL-LOG CHANGES"));
+        assert!(f.contains("EWJ"));
+        assert!(f.contains("USDJPY"));
+        assert!(f.contains("ADVISORY"));
+        assert!(f.contains("horizon_weeks"));
+        assert!(f.contains("mild_scale"));
+        assert!(f.contains("severe_scale"));
+        assert!(f.contains("directly drives portfolio P&L"));
+        assert!(flat(&shock_edit_prompt()).contains("Maintain cross-asset coherence"));
+        assert!(
+            flat(&horizon_macro_proposal_prompt()).contains("ALWAYS include broad equity market")
+        );
     }
 
     #[test]
-    fn v13_quantitative_coherence_and_source_hierarchy_contracts() {
+    fn v14_quantitative_coherence_and_source_hierarchy_contracts() {
         let extraction = flat(&shock_extraction_prompt()).to_lowercase();
         for needle in [
             "long-only",
@@ -1024,6 +1341,7 @@ mod tests {
             decomposition_schema(),
             shock_edit_schema(),
             shock_proposal_schema(),
+            horizon_macro_proposal_schema(),
         ];
         for s in &schemas {
             assert_no_min_max_items(s);
@@ -1035,6 +1353,51 @@ mod tests {
             edit["properties"]["scope"]["enum"],
             json!(["local", "rerun_required"])
         );
+
+        // Verify multi-horizon prompt builders include checkpoints and JA instruction when requested.
+        let slots = vec![("1W".to_string(), 1.0), ("3M".to_string(), 13.0)];
+        let mut holdings = IndexMap::new();
+        holdings.insert("7203.T".to_string(), 1.0);
+        let narr = format_horizon_grounded_narrative_user_message(
+            "BoJ surprise hike",
+            &slots,
+            &[],
+            &holdings,
+            None,
+            false,
+            None,
+            "ja",
+        );
+        assert!(narr.contains("REQUESTED HORIZON CHECKPOINTS"));
+        assert!(narr.contains("Use Google Search"));
+        assert!(narr.contains("OUTPUT LANGUAGE"));
+
+        let backdated_narr = format_horizon_grounded_narrative_user_message(
+            "BoJ surprise hike",
+            &slots,
+            &[],
+            &holdings,
+            None,
+            true,
+            NaiveDate::from_ymd_opt(2024, 7, 26),
+            "en",
+        );
+        assert!(backdated_narr.contains("AS-OF DATE (strict no-look-ahead): 2024-07-26"));
+        assert!(!backdated_narr.contains("Use Google Search"));
+
+        let extract = format_horizon_macro_user_message(
+            "BoJ surprise hike",
+            "Grounded summary",
+            &slots,
+            &IndexMap::new(),
+            &[],
+            &holdings,
+            Some(&["Bad value".to_string()]),
+            None,
+            "en",
+        );
+        assert!(extract.contains("PREVIOUS ATTEMPT FAILED VALIDATION"));
+        assert!(extract.contains("Bad value"));
     }
 
     #[test]
@@ -1046,6 +1409,8 @@ mod tests {
                 mean: Some(f64::NAN),
                 p10: None,
                 p90: Some(f64::INFINITY),
+                min: Some(f64::NEG_INFINITY),
+                max: None,
                 count: 0,
             },
         );

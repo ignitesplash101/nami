@@ -15,6 +15,7 @@ pub fn currency_for_ticker(ticker: &str) -> &'static str {
         match suffix.as_str() {
             "T" => "JPY",
             "HK" => "HKD",
+            "SI" => "SGD",
             "TO" => "CAD",
             "SW" => "CHF",
             "PA" | "DE" | "AS" | "MI" => "EUR",
@@ -50,6 +51,7 @@ pub fn fx_pair_for_currency(major: &str) -> Result<(&'static str, bool)> {
     match major {
         "JPY" => Ok(("USDJPY=X", true)),
         "HKD" => Ok(("USDHKD=X", true)),
+        "SGD" => Ok(("USDSGD=X", true)),
         "CAD" => Ok(("USDCAD=X", true)),
         "CHF" => Ok(("USDCHF=X", true)),
         "EUR" => Ok(("EURUSD=X", false)),
@@ -264,6 +266,7 @@ mod tests {
         assert_eq!(currency_for_ticker("AAPL"), "USD");
         assert_eq!(currency_for_ticker("7203.T"), "JPY");
         assert_eq!(currency_for_ticker("0700.HK"), "HKD");
+        assert_eq!(currency_for_ticker("D05.SI"), "SGD");
         assert_eq!(currency_for_ticker("RY.TO"), "CAD");
         assert_eq!(currency_for_ticker("NESN.SW"), "CHF");
         assert_eq!(currency_for_ticker("AIR.PA"), "EUR");
@@ -279,6 +282,7 @@ mod tests {
 
         assert_eq!(fx_pair_for_currency("JPY").unwrap(), ("USDJPY=X", true));
         assert_eq!(fx_pair_for_currency("HKD").unwrap(), ("USDHKD=X", true));
+        assert_eq!(fx_pair_for_currency("SGD").unwrap(), ("USDSGD=X", true));
         assert_eq!(fx_pair_for_currency("CAD").unwrap(), ("USDCAD=X", true));
         assert_eq!(fx_pair_for_currency("CHF").unwrap(), ("USDCHF=X", true));
         assert_eq!(fx_pair_for_currency("EUR").unwrap(), ("EURUSD=X", false));

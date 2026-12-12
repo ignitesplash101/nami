@@ -9,8 +9,8 @@ pub use decomposition::{decompose_scenario, DEFAULT_DECOMPOSITION_TTL_HOURS};
 pub use gemini_client::{
     build_vertex_request_body, call_shape, extract_citations, has_grounding,
     is_transient_grpc_status, is_transient_http_code, parse_vertex_sse_stream, vertex_base_url,
-    vertex_stream_generate_url, GeminiService, ProposeShocksRequest, VertexGeminiTransport,
-    GEMINI_CALL_TIMEOUT_SECS, GEMINI_RETRY_DELAYS_MS,
+    vertex_stream_generate_url, GeminiService, ProposeHorizonShocksRequest, ProposeShocksRequest,
+    VertexGeminiTransport, GEMINI_CALL_TIMEOUT_SECS, GEMINI_RETRY_DELAYS_MS,
 };
 pub use metering::{
     cost_usd, enforce_run_cap, today_key, MeteredGeminiTransport, RunTelemetry,
@@ -22,15 +22,19 @@ pub use prompts::{
     decomposition_prompt, decomposition_schema, envelope_records,
     format_analog_grounded_narrative_user_message, format_analog_selection_user_message,
     format_decomposition_user_message, format_grounded_narrative_user_message,
+    format_horizon_grounded_narrative_user_message, format_horizon_macro_user_message,
     format_shock_edit_user_message, format_shock_extraction_user_message,
-    grounded_narrative_prompt, language_instruction, market_context_block, rounded_holdings,
+    grounded_narrative_prompt, horizon_backdated_narrative_prompt, horizon_macro_proposal_prompt,
+    horizon_macro_proposal_schema, language_instruction, market_context_block, rounded_holdings,
     shock_edit_prompt, shock_edit_schema, shock_extraction_prompt, shock_proposal_schema,
-    EnvelopePromptRecord, PROMPT_VERSION,
+    EnvelopePromptRecord, HORIZON_PROMPT_VERSION, PROMPT_VERSION,
 };
 pub use scenario::{
-    adjust_scenario_shocks, compute_book_profile, compute_events_replay,
-    compute_scenario_cache_key, compute_shock_completion, compute_stress_pack, resolve_benchmark,
-    run_scenario, AdjustScenarioRequest, RunScenarioRequest, ScenarioEngineDeps,
-    ScenarioSingleFlight, SingleFlightGuard, MAX_INFLIGHT_KEYS, MAX_SELECTED_ANALOGS,
-    MIN_ELIGIBLE_ANALOG_EVENTS, MIN_SELECTED_ANALOGS,
+    adjust_scenario_shocks, compute_book_profile, compute_events_replay, compute_horizon_cache_key,
+    compute_horizon_path_free, compute_scenario_cache_key, compute_shock_completion,
+    compute_stress_pack, default_tactical_horizons, optimize_portfolio, resolve_benchmark,
+    run_horizon_scenario, run_scenario, AdjustScenarioRequest, OptimizePortfolioEngineRequest,
+    RunHorizonScenarioRequest, RunScenarioRequest, ScenarioEngineDeps, ScenarioSingleFlight,
+    SingleFlightGuard, MAX_INFLIGHT_KEYS, MAX_SELECTED_ANALOGS, MIN_ELIGIBLE_ANALOG_EVENTS,
+    MIN_SELECTED_ANALOGS,
 };

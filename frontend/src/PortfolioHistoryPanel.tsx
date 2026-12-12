@@ -1,25 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Archive, Plus } from "lucide-react";
+import { Archive, Pencil, Play, Plus, Star, Trash2 } from "lucide-react";
 import {
-  createPortfolio,
+  createSavedPortfolio,
+  deletePortfolioSnapshot,
+  deleteSavedPortfolio,
+  updateSavedPortfolio
+} from "./adminPortfoliosApi";
+import {
   createPortfolioSnapshot,
   listPortfolioSnapshots,
   listSavedPortfolios,
   toApiError
 } from "./api";
 import type { ApiError } from "./api";
+import { formatCurrency } from "./charts";
 import { ErrorNotice } from "./ErrorNotice";
+import { useLanguage } from "./i18n";
 import { useToasts } from "./toast";
 import type { PortfolioSnapshotRecord, SavedPortfolioRecord } from "./types";
 
 interface PortfolioHistoryPanelProps {
-  // Holdings currently in the active custom-portfolio editor; the "Save
-  // current as snapshot" action stamps these as a dated snapshot.
   currentHoldings: Record<string, number>;
-  // When set, snapshotting is disabled (e.g. the editor is in Shares/MTM mode and
-  // snapshots store weights in v1). The string is shown as the reason.
+  currentQuantities?: Record<string, number> | null;
+  currentMode?: "weights" | "shares";
+  currentBenchmark?: string;
   snapshotDisabledReason?: string;
+  onLoadPortfolio?: (portfolio: SavedPortfolioRecord) => void;
+  onEditPortfolio?: (portfolio: SavedPortfolioRecord) => void;
   onLoadSnapshot: (snapshot: PortfolioSnapshotRecord) => void;
+  onPortfoliosChanged?: () => void;
   onForbidden?: () => void;
 }
 
@@ -29,14 +38,25 @@ function todayIso(): string {
 
 export function PortfolioHistoryPanel({
   currentHoldings,
+  currentQuantities = null,
+  currentMode = "weights",
+  currentBenchmark = "",
   snapshotDisabledReason,
+  onLoadPortfolio,
+  onEditPortfolio,
   onLoadSnapshot,
+  onPortfoliosChanged,
   onForbidden
 }: PortfolioHistoryPanelProps) {
+  const { lang, t } = useLanguage();
   const [portfolios, setPortfolios] = useState<SavedPortfolioRecord[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [snapshots, setSnapshots] = useState<PortfolioSnapshotRecord[]>([]);
   const [newName, setNewName] = useState("");
+  const [newDescription, setNewDescription] = useState("");
+  const [includeCurrentEditor, setIncludeCurrentEditor] = useState(true);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
   const [snapDate, setSnapDate] = useState(todayIso());
   const [snapNotes, setSnapNotes] = useState("");
   const [error, setError] = useState<ApiError | string | null>(null);
@@ -44,6 +64,15 @@ export function PortfolioHistoryPanel({
   const { push } = useToasts();
   const onForbiddenRef = useRef(onForbidden);
   onForbiddenRef.current = onForbidden;
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const reportError = useCallback((exc: unknown) => {
     const err = toApiError(exc);
@@ -51,24 +80,24 @@ export function PortfolioHistoryPanel({
     setError(err);
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
+  const refreshList = useCallback(async () => {
     setLoading(true);
-    listSavedPortfolios()
-      .then((list) => {
-        if (!cancelled) setPortfolios(list);
-      })
-      .catch((exc) => {
-        if (!cancelled) reportError(exc);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    // Mount-only fetch (reportError is permanently stable); a remount refetches.
-    return () => {
-      cancelled = true;
-    };
+    try {
+      const list = await listSavedPortfolios();
+      setPortfolios(list);
+      setActiveId((prev) =>
+        prev && list.some((p) => p.id === prev) ? prev : list[0]?.id ?? null
+      );
+    } catch (exc) {
+      reportError(exc);
+    } finally {
+      setLoading(false);
+    }
   }, [reportError]);
+
+  useEffect(() => {
+    void refreshList();
+  }, [refreshList]);
 
   useEffect(() => {
     if (!activeId) {
@@ -88,29 +117,104 @@ export function PortfolioHistoryPanel({
     };
   }, [activeId, reportError]);
 
+  const hasCurrentRows =
+    currentMode === "shares"
+      ? Object.keys(currentQuantities ?? {}).length > 0
+      : Object.keys(currentHoldings).length > 0;
+
   async function handleCreate() {
     if (!newName.trim()) return;
+    setError(null);
+    setBusyId("create");
     try {
-      const rec = await createPortfolio({
+      const seedFromEditor = includeCurrentEditor && hasCurrentRows;
+      const rec = await createSavedPortfolio({
         name: newName.trim(),
-        description: "",
-        owner_label: null
+        description: newDescription.trim(),
+        owner_label: null,
+        holdings_mode: seedFromEditor ? currentMode : "weights",
+        holdings: seedFromEditor && currentMode === "weights" ? currentHoldings : {},
+        position_quantities:
+          seedFromEditor && currentMode === "shares" ? currentQuantities : null,
+        benchmark: seedFromEditor && currentBenchmark.trim() ? currentBenchmark.trim() : null,
+        reporting_currency: seedFromEditor && currentMode === "shares" ? "USD" : null,
+        tags: [],
+        is_default: portfolios.length === 0
       });
-      setPortfolios((p) => [rec, ...p]);
+      setPortfolios((prev) => [rec, ...prev]);
       setNewName("");
+      setNewDescription("");
       setActiveId(rec.id);
-      push({ variant: "success", message: "Portfolio created." });
+      onPortfoliosChanged?.();
+      push({
+        variant: "success",
+        message: lang === "ja" ? "ポートフォリオを作成しました。" : "Portfolio created."
+      });
     } catch (exc) {
       reportError(exc);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleSetDefault(rec: SavedPortfolioRecord) {
+    setError(null);
+    setBusyId(rec.id);
+    try {
+      const updated = await updateSavedPortfolio(rec.id, { is_default: true });
+      setPortfolios((prev) =>
+        prev.map((p) => (p.id === updated.id ? updated : { ...p, is_default: false }))
+      );
+      onPortfoliosChanged?.();
+      push({
+        variant: "success",
+        message:
+          lang === "ja"
+            ? `「${updated.name}」をデフォルトに設定しました。`
+            : `"${updated.name}" set as default portfolio.`
+      });
+    } catch (exc) {
+      reportError(exc);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDeletePortfolio(rec: SavedPortfolioRecord) {
+    setError(null);
+    setBusyId(rec.id);
+    try {
+      await deleteSavedPortfolio(rec.id);
+      if (!mountedRef.current) return;
+      setConfirmDeleteId(null);
+      const remaining = portfolios.filter((p) => p.id !== rec.id);
+      setPortfolios(remaining);
+      if (activeIdRef.current === rec.id) {
+        setActiveId(remaining[0]?.id ?? null);
+      }
+      onPortfoliosChanged?.();
+      push({
+        variant: "success",
+        message:
+          lang === "ja"
+            ? `ポートフォリオ「${rec.name}」を削除しました。`
+            : `Deleted portfolio "${rec.name}".`
+      });
+    } catch (exc) {
+      if (mountedRef.current) reportError(exc);
+    } finally {
+      if (mountedRef.current) setBusyId(null);
     }
   }
 
   async function handleSnapshot() {
+    if (busyId === "snapshot") return;
     if (snapshotDisabledReason) {
       setError(snapshotDisabledReason);
       return;
     }
-    if (!activeId) {
+    const targetPortfolioId = activeId;
+    if (!targetPortfolioId) {
       setError("Select a saved portfolio first.");
       return;
     }
@@ -118,74 +222,248 @@ export function PortfolioHistoryPanel({
       setError("Active portfolio editor is empty; nothing to snapshot.");
       return;
     }
+    setError(null);
+    setBusyId("snapshot");
     try {
-      const snap = await createPortfolioSnapshot(activeId, {
+      const snap = await createPortfolioSnapshot(targetPortfolioId, {
         as_of_date: snapDate,
         holdings: currentHoldings,
         notes: snapNotes,
         owner_label: null
       });
-      setSnapshots((s) => [snap, ...s]);
+      if (!mountedRef.current) return;
+      if (activeIdRef.current === targetPortfolioId) {
+        setSnapshots((s) => [snap, ...s]);
+      }
       setSnapNotes("");
-      push({ variant: "success", message: "Snapshot saved." });
+      push({
+        variant: "success",
+        message: lang === "ja" ? "スナップショットを保存しました。" : "Snapshot saved."
+      });
     } catch (exc) {
-      reportError(exc);
+      if (mountedRef.current) reportError(exc);
+    } finally {
+      if (mountedRef.current) setBusyId(null);
     }
   }
+
+  async function handleDeleteSnapshot(snapshotId: string) {
+    const targetPortfolioId = activeId;
+    if (!targetPortfolioId || busyId === `snap-del:${snapshotId}`) return;
+    setError(null);
+    setBusyId(`snap-del:${snapshotId}`);
+    try {
+      await deletePortfolioSnapshot(targetPortfolioId, snapshotId);
+      if (!mountedRef.current) return;
+      if (activeIdRef.current === targetPortfolioId) {
+        setSnapshots((prev) => prev.filter((s) => s.id !== snapshotId));
+      }
+      push({
+        variant: "success",
+        message: lang === "ja" ? "スナップショットを削除しました。" : "Snapshot deleted."
+      });
+    } catch (exc) {
+      if (mountedRef.current) reportError(exc);
+    } finally {
+      if (mountedRef.current) setBusyId(null);
+    }
+  }
+
+  const activePortfolio = portfolios.find((p) => p.id === activeId) ?? null;
 
   return (
     <section className="result-card portfolio-history">
       <div className="card-heading">
         <div>
-          <p className="eyebrow">Library</p>
-          <h3>Saved portfolios &amp; snapshots</h3>
+          <p className="eyebrow">{t("Admin portfolios")}</p>
+          <h3>{t("Saved portfolios & snapshots")}</h3>
         </div>
         <Archive size={18} />
       </div>
 
-      <div className="port-history-create">
+      <div className="port-history-create-stack">
+        <div className="port-history-create">
+          <input
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder={
+              lang === "ja"
+                ? "新規ポートフォリオ名（例: コア成長株）"
+                : "New portfolio name (e.g. 'Core Growth')"
+            }
+            aria-label={t("New portfolio name")}
+            maxLength={200}
+          />
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => void handleCreate()}
+            disabled={!newName.trim() || busyId === "create"}
+          >
+            <Plus size={13} aria-hidden="true" /> {t("Create")}
+          </button>
+        </div>
         <input
-          value={newName}
-          onChange={(e) => setNewName(e.target.value)}
-          placeholder="New portfolio name (e.g. 'Active book')"
-          aria-label="New portfolio name"
-          maxLength={200}
+          value={newDescription}
+          onChange={(e) => setNewDescription(e.target.value)}
+          placeholder={
+            lang === "ja" ? "説明（任意）" : "Optional description or mandate note"
+          }
+          aria-label={t("Portfolio description")}
+          maxLength={2000}
         />
-        <button className="ghost-button" onClick={handleCreate} disabled={!newName.trim()}>
-          <Plus size={13} /> Create
-        </button>
+        {hasCurrentRows ? (
+          <label className="checkbox-inline">
+            <input
+              type="checkbox"
+              checked={includeCurrentEditor}
+              onChange={(e) => setIncludeCurrentEditor(e.target.checked)}
+            />
+            <span>
+              {lang === "ja"
+                ? "現在のカスタム編集内容を初期保有銘柄として保存"
+                : "Seed with current Custom editor holdings"}
+            </span>
+          </label>
+        ) : null}
       </div>
 
       {error ? <ErrorNotice variant="inline" error={error} /> : null}
-      {loading ? <p className="muted">Loading...</p> : null}
+      {loading ? <p className="muted">{t("Loading...")}</p> : null}
 
       {portfolios.length === 0 ? (
         <p className="muted">
-          No saved portfolios yet. Create one above to start snapshotting your book
-          over time.
+          {lang === "ja"
+            ? "保存済みのポートフォリオはまだありません。上のフォームまたはサイドバーのカスタム編集から作成できます。"
+            : "No saved portfolios yet. Create one above or save from the sidebar Custom editor."}
         </p>
       ) : (
         <>
-          <label>
-            Portfolio
-            <select
-              value={activeId ?? ""}
-              onChange={(e) => setActiveId(e.target.value || null)}
-            >
-              <option value="">(select)</option>
-              {portfolios.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <ul className="saved-portfolio-list" aria-label={t("Saved portfolios")}>
+            {portfolios.map((p) => {
+              const isShares = p.holdings_mode === "shares";
+              const nPos = isShares
+                ? Object.keys(p.position_quantities ?? {}).length
+                : Object.keys(p.holdings ?? {}).length;
+              const isSelected = p.id === activeId;
+              const confirming = confirmDeleteId === p.id;
+              return (
+                <li
+                  key={p.id}
+                  className={`saved-portfolio-item${isSelected ? " is-selected" : ""}`}
+                >
+                  <div className="saved-portfolio-item-main">
+                    <button
+                      type="button"
+                      className="saved-portfolio-select-btn"
+                      onClick={() => setActiveId(p.id)}
+                    >
+                      <strong>{p.name}</strong>
+                      <span className="saved-portfolio-badges">
+                        <span className="meta-pill">
+                          {isShares ? t("Shares (MTM)") : t("Weights")}
+                        </span>
+                        <span className="meta-pill">
+                          {lang === "ja" ? `${nPos}銘柄` : `${nPos} pos`}
+                        </span>
+                        {p.is_default ? (
+                          <span className="meta-pill meta-pill-accent">
+                            <Star size={11} aria-hidden="true" /> {t("Default")}
+                          </span>
+                        ) : null}
+                        {p.benchmark ? (
+                          <span className="meta-pill">
+                            <code>{p.benchmark}</code>
+                          </span>
+                        ) : null}
+                        {!isShares && p.default_nav != null ? (
+                          <span className="meta-pill">
+                            {formatCurrency(p.default_nav, "USD")}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                    {p.description ? (
+                      <p className="muted saved-portfolio-desc">{p.description}</p>
+                    ) : null}
+                  </div>
+                  <div className="saved-portfolio-item-actions">
+                    {onLoadPortfolio ? (
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        onClick={() => onLoadPortfolio(p)}
+                        aria-label={`Use ${p.name}`}
+                      >
+                        <Play size={12} aria-hidden="true" /> {t("Use")}
+                      </button>
+                    ) : null}
+                    {onEditPortfolio ? (
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        onClick={() => onEditPortfolio(p)}
+                        aria-label={`Edit ${p.name}`}
+                      >
+                        <Pencil size={12} aria-hidden="true" /> {t("Edit")}
+                      </button>
+                    ) : null}
+                    {!p.is_default ? (
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        disabled={busyId === p.id}
+                        onClick={() => void handleSetDefault(p)}
+                        aria-label={`Set ${p.name} as default`}
+                      >
+                        <Star size={12} aria-hidden="true" /> {t("Default")}
+                      </button>
+                    ) : null}
+                    {confirming ? (
+                      <>
+                        <button
+                          type="button"
+                          className="danger-button"
+                          disabled={busyId === p.id}
+                          onClick={() => void handleDeletePortfolio(p)}
+                        >
+                          {t("Confirm delete")}
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-button"
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          {t("Cancel")}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        disabled={busyId === p.id}
+                        onClick={() => setConfirmDeleteId(p.id)}
+                        aria-label={`Delete ${p.name}`}
+                      >
+                        <Trash2 size={12} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
 
-          {activeId ? (
-            <>
+          {activePortfolio ? (
+            <div className="snap-section">
+              <h4>
+                {lang === "ja"
+                  ? `スナップショット — ${activePortfolio.name}`
+                  : `Dated snapshots — ${activePortfolio.name}`}
+              </h4>
               <div className="snap-create">
                 <label>
-                  As-of date
+                  {t("As-of date")}
                   <input
                     type="date"
                     max={todayIso()}
@@ -194,7 +472,7 @@ export function PortfolioHistoryPanel({
                   />
                 </label>
                 <label>
-                  Notes
+                  {t("Notes")}
                   <input
                     value={snapNotes}
                     onChange={(e) => setSnapNotes(e.target.value)}
@@ -202,12 +480,13 @@ export function PortfolioHistoryPanel({
                   />
                 </label>
                 <button
+                  type="button"
                   className="primary-button"
-                  onClick={handleSnapshot}
-                  disabled={Boolean(snapshotDisabledReason)}
+                  onClick={() => void handleSnapshot()}
+                  disabled={Boolean(snapshotDisabledReason) || busyId === "snapshot"}
                   title={snapshotDisabledReason}
                 >
-                  Save current holdings as snapshot
+                  {t("Save current holdings as snapshot")}
                 </button>
                 {snapshotDisabledReason ? (
                   <p className="muted" style={{ gridColumn: "1 / -1", margin: 0 }}>
@@ -217,9 +496,8 @@ export function PortfolioHistoryPanel({
               </div>
 
               <div className="snap-list">
-                <h4>Snapshots</h4>
                 {snapshots.length === 0 ? (
-                  <p className="muted">No snapshots yet for this portfolio.</p>
+                  <p className="muted">{t("No snapshots yet for this portfolio.")}</p>
                 ) : (
                   <ol>
                     {snapshots.map((snap) => (
@@ -229,24 +507,35 @@ export function PortfolioHistoryPanel({
                             <code>{snap.as_of_date}</code>
                           </span>
                           <span className="muted">
-                            {Object.keys(snap.holdings).length} positions
+                            {Object.keys(snap.holdings).length}{" "}
+                            {lang === "ja" ? "銘柄" : "positions"}
                           </span>
-                          <button
-                            className="ghost-button"
-                            onClick={() => onLoadSnapshot(snap)}
-                          >
-                            Load
-                          </button>
+                          <div className="button-row">
+                            <button
+                              type="button"
+                              className="ghost-button"
+                              onClick={() => onLoadSnapshot(snap)}
+                            >
+                              {t("Load")}
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost-button"
+                              aria-label={`Delete snapshot ${snap.as_of_date}`}
+                              disabled={busyId === `snap-del:${snap.id}`}
+                              onClick={() => void handleDeleteSnapshot(snap.id)}
+                            >
+                              <Trash2 size={12} aria-hidden="true" />
+                            </button>
+                          </div>
                         </div>
-                        {snap.notes ? (
-                          <p className="snap-notes muted">{snap.notes}</p>
-                        ) : null}
+                        {snap.notes ? <p className="snap-notes muted">{snap.notes}</p> : null}
                       </li>
                     ))}
                   </ol>
                 )}
               </div>
-            </>
+            </div>
           ) : null}
         </>
       )}

@@ -148,7 +148,57 @@ export const scenarioEnvelope = {
       { event_id: "tariffs-2025", window_calendar_days: 59, factor_returns: { SPY: 0.051, XLK: 0.11, VIX: -0.147 } }
     ],
     benchmark_ticker: "SPY",
-    active_return: -0.01
+    active_return: -0.01,
+    // Realistic Phase 58 diagnostics + inline shock completion so Playwright
+    // catches mobile card/grid overflow inside `.drivers-foot`.
+    diagnostics: [
+      {
+        kind: "envelope_direction_conflict",
+        severity: "warning",
+        message:
+          "US consumer staples (XLP) shock direction differs from the selected analog envelope mean; review whether the narrative explains the divergence.",
+        factors: ["XLP"],
+        evidence: { analog_count: 4, envelope_mean: -0.0123, shock: 0.01 }
+      },
+      {
+        kind: "band_coverage",
+        severity: "info",
+        message:
+          "11 of 28 material factor shocks lie outside any enforced evidence band (envelope count < 3): Global equities (ACWI), Gold (GLD), High-yield credit (HYG), Momentum stocks (MTUM), Quality stocks (QUAL), Short-duration Treasuries (SHY).",
+        factors: ["ACWI", "GLD", "HYG", "MTUM", "QUAL", "SHY"],
+        evidence: { material: 28, unbanded: 11 }
+      }
+    ],
+    shock_completion: {
+      anchors: { SPY: -0.1, XLK: -0.03 },
+      completed_shocks: { SPY: -0.1, XLK: -0.03, HYG: -0.03 },
+      implied_shocks: {},
+      horizon_weeks: 4,
+      mahalanobis_distance: 5.5,
+      dof: 12,
+      chi2_tail_prob: 0.269,
+      student_t_tail_prob: 0.269,
+      plausibility_band: "typical",
+      shrinkage_delta: 0.14,
+      anchored_pnl: -0.08,
+      completed_pnl: -0.08,
+      completion_delta: 0,
+      top_implied_impacts: [],
+      tensioned_shocks: [
+        {
+          factor: "TLT",
+          proposed_shock: -0.03,
+          conditional_expected: 0.018,
+          conditional_z: -3.2
+        },
+        {
+          factor: "USDJPY",
+          proposed_shock: -0.03,
+          conditional_expected: -0.004,
+          conditional_z: -2.4
+        }
+      ]
+    }
   },
   analog_events: {},
   cache_key: "fixture-cache-key",
@@ -175,6 +225,7 @@ type MockOptions = {
   admin?: boolean;
   failFirstAccessTransport?: boolean;
   savedScenario?: boolean;
+  savedPortfolios?: boolean;
 };
 
 const localHosts = new Set(["127.0.0.1", "localhost"]);
@@ -199,6 +250,25 @@ export async function installApiMocks(page: Page, options: MockOptions = {}) {
   const unexpectedExternal: string[] = [];
   const escapedExternal: string[] = [];
   let accessAttempts = 0;
+  const savedPortfolioStore = options.savedPortfolios
+    ? [
+        {
+          id: "pf-1",
+          name: "Personal Core",
+          description: "Admin core equity holdings",
+          created_at: "2026-07-10T00:00:00Z",
+          updated_at: "2026-07-14T00:00:00Z",
+          holdings_mode: "weights",
+          holdings: { AAPL: 0.6, MSFT: 0.4 },
+          position_quantities: null,
+          benchmark: "SPY",
+          default_nav: 250000,
+          reporting_currency: "USD",
+          tags: ["core"],
+          is_default: true
+        }
+      ]
+    : [];
 
   page.on("requestfinished", (request) => {
     if (isExternalHttpRequest(request.url())) {
@@ -236,6 +306,10 @@ export async function installApiMocks(page: Page, options: MockOptions = {}) {
       await json(route, options.admin ? adminAccess : visitorAccess);
       return;
     }
+    if (key === "POST /api/auth/lock") {
+      await json(route, visitorAccess);
+      return;
+    }
     if (key === "GET /api/portfolios/samples") return void (await json(route, portfolios));
     if (key === "GET /api/scenarios/samples") return void (await json(route, scenarios));
     if (key === "GET /api/factors") return void (await json(route, factors));
@@ -243,10 +317,23 @@ export async function installApiMocks(page: Page, options: MockOptions = {}) {
       return void (await route.fulfill({ status: 200, contentType: "text/plain", body: "# Methodology" }));
     }
     if (key === "POST /api/scenarios/run-stream") {
+      const payload = request.postDataJSON();
+      const result = payload.portfolio_holdings
+        ? {
+            ...scenarioEnvelope,
+            result: {
+              ...scenarioEnvelope.result,
+              portfolio_name: payload.portfolio_name,
+              portfolio_key: "custom",
+              portfolio_holdings: payload.portfolio_holdings,
+              scenario_text: payload.scenario_text ?? scenarioEnvelope.result.scenario_text
+            }
+          }
+        : scenarioEnvelope;
       const body = [
         { stage: "cache_check", status: "start" },
         { stage: "cache_check", status: "done" },
-        { stage: "done", result: scenarioEnvelope }
+        { stage: "done", result }
       ]
         .map((event) => `data: ${JSON.stringify(event)}\n\n`)
         .join("");
@@ -341,13 +428,258 @@ export async function installApiMocks(page: Page, options: MockOptions = {}) {
         reproducibility: scenarioEnvelope.reproducibility
       }));
     }
-    if (key === "GET /api/portfolios") return void (await json(route, []));
+    if (key === "GET /api/portfolios") {
+      if (!options.admin) {
+        return void (await route.fulfill({
+          status: 403,
+          contentType: "application/json",
+          body: JSON.stringify({ detail: "Admin access required." })
+        }));
+      }
+      return void (await json(route, savedPortfolioStore));
+    }
+    if (key === "POST /api/portfolios") {
+      const payload = request.postDataJSON() as Record<string, unknown>;
+      const created = {
+        id: `pf-${savedPortfolioStore.length + 1}`,
+        name: String(payload.name ?? "Untitled"),
+        description: String(payload.description ?? ""),
+        created_at: "2026-07-14T00:00:00Z",
+        updated_at: "2026-07-14T00:00:00Z",
+        holdings_mode: String(payload.holdings_mode ?? "weights"),
+        holdings: (payload.holdings as Record<string, number>) ?? {},
+        position_quantities: (payload.position_quantities as Record<string, number> | null) ?? null,
+        benchmark: (payload.benchmark as string | null) ?? null,
+        default_nav: (payload.default_nav as number | null) ?? null,
+        reporting_currency: "USD",
+        tags: (payload.tags as string[]) ?? [],
+        is_default: Boolean(payload.is_default)
+      };
+      savedPortfolioStore.unshift(created);
+      return void (await route.fulfill({
+        status: 201,
+        contentType: "application/json",
+        body: JSON.stringify(created)
+      }));
+    }
+    if (request.method() === "GET" && /^\/api\/portfolios\/[^/]+\/snapshots$/.test(url.pathname)) {
+      return void (await json(route, []));
+    }
+    if (key === "POST /api/portfolios/optimize-stream" || key === "POST /api/portfolios/optimize") {
+      if (!options.admin) {
+        return void (await route.fulfill({
+          status: 403,
+          contentType: "application/json",
+          body: JSON.stringify({ detail: "Admin access required." })
+        }));
+      }
+      const optBody = {
+        portfolio_name: "Personal Core",
+        as_of: "2026-07-13",
+        goal: "stress_hardened",
+        book_mode: "long_only",
+        benchmark_ticker: "SPY",
+        portfolio_nav: 250000,
+        feasible: true,
+        solver_status: "optimal",
+        solver_iterations: 38,
+        warnings: [],
+        constraint_diagnostics: [],
+        current: {
+          holdings: { AAPL: 0.6, MSFT: 0.4 },
+          annualized_vol: 0.24,
+          factor_vol: 0.20,
+          specific_vol: 0.13,
+          factor_risk_share: 0.70,
+          expected_return_annual: 0.11,
+          sharpe_ratio: 0.46,
+          tracking_error: 0.08,
+          diversification_ratio: 1.10,
+          effective_n_weights: 1.92,
+          effective_n_risk: 1.85,
+          gross_exposure: 1.0,
+          net_exposure: 1.0,
+          worst_stress_pnl: -0.21,
+          worst_stress_name: "Tariff escalation",
+          cvar_stress_pnl: -0.18,
+          factor_exposures: { SPY: 1.2, XLK: 0.5 },
+          factor_risk_by_group: { market: 0.5, sector: 0.2, style: 0.0, macro: 0.0, specific: 0.3 },
+          risk_contribution_by_ticker: { AAPL: 0.61, MSFT: 0.39 }
+        },
+        optimized: {
+          holdings: { AAPL: 0.35, MSFT: 0.25, GLD: 0.25, CASH: 0.15 },
+          annualized_vol: 0.14,
+          factor_vol: 0.12,
+          specific_vol: 0.07,
+          factor_risk_share: 0.72,
+          expected_return_annual: 0.09,
+          sharpe_ratio: 0.64,
+          tracking_error: 0.10,
+          diversification_ratio: 1.46,
+          effective_n_weights: 3.6,
+          effective_n_risk: 2.9,
+          gross_exposure: 1.0,
+          net_exposure: 1.0,
+          worst_stress_pnl: -0.10,
+          worst_stress_name: "Tariff escalation",
+          cvar_stress_pnl: -0.09,
+          factor_exposures: { SPY: 0.72, XLK: 0.30, GLD: 0.24 },
+          factor_risk_by_group: { market: 0.45, sector: 0.15, style: 0.0, macro: 0.12, specific: 0.28 },
+          risk_contribution_by_ticker: { AAPL: 0.45, MSFT: 0.32, GLD: 0.23 }
+        },
+        trades: [
+          {
+            ticker: "AAPL",
+            current_weight: 0.6,
+            optimized_weight: 0.35,
+            delta_weight: -0.25,
+            current_risk_share: 0.61,
+            optimized_risk_share: 0.45,
+            marginal_risk: 0.18,
+            implied_return_annual: 0.11,
+            notional_delta_usd: -62500,
+            action: "sell",
+            is_candidate: false
+          },
+          {
+            ticker: "GLD",
+            current_weight: 0.0,
+            optimized_weight: 0.25,
+            delta_weight: 0.25,
+            current_risk_share: 0.0,
+            optimized_risk_share: 0.23,
+            marginal_risk: 0.12,
+            implied_return_annual: 0.06,
+            notional_delta_usd: 62500,
+            action: "add_hedge",
+            is_candidate: true
+          }
+        ],
+        turnover_one_way: 0.4,
+        estimated_cost_bps: 4.0,
+        estimated_cost_usd: 100.0,
+        stress_comparison: [
+          {
+            key: "china_tariffs",
+            name: "Tariff escalation",
+            current_pnl: -0.21,
+            optimized_pnl: -0.10,
+            delta_pnl: 0.11,
+            is_custom: false
+          }
+        ],
+        frontier: [
+          {
+            label: "Current",
+            turnover: 0.0,
+            annualized_vol: 0.24,
+            expected_return_annual: 0.11,
+            worst_stress_pnl: -0.21,
+            tracking_error: 0.08,
+            holdings: { AAPL: 0.6, MSFT: 0.4 }
+          },
+          {
+            label: "20% TO",
+            turnover: 0.2,
+            annualized_vol: 0.18,
+            expected_return_annual: 0.10,
+            worst_stress_pnl: -0.15,
+            tracking_error: 0.09,
+            holdings: { AAPL: 0.48, MSFT: 0.32, GLD: 0.12, CASH: 0.08 }
+          },
+          {
+            label: "Optimal",
+            turnover: 0.4,
+            annualized_vol: 0.14,
+            expected_return_annual: 0.09,
+            worst_stress_pnl: -0.10,
+            tracking_error: 0.10,
+            holdings: { AAPL: 0.35, MSFT: 0.25, GLD: 0.25, CASH: 0.15 }
+          }
+        ],
+        disclaimer: "Hypothetical stress tool; not investment advice."
+      };
+      Object.assign(optBody.frontier[0], {
+        detail: {
+          summary: optBody.current,
+          stress_comparison: optBody.stress_comparison.map(row => ({
+            ...row, optimized_pnl: row.current_pnl, delta_pnl: 0
+          })),
+          trades: Object.entries(optBody.current.holdings).map(([ticker, weight]) => {
+            const share = ticker === "AAPL" ? 0.61 : 0.39;
+            return {
+              ticker, current_weight: weight, optimized_weight: weight, delta_weight: 0,
+              current_risk_share: share, optimized_risk_share: share, marginal_risk: 0.12,
+              implied_return_annual: 0.11, notional_delta_usd: 0, action: "hold", is_candidate: false
+            };
+          })
+        }
+      });
+      if (key === "POST /api/portfolios/optimize-stream") {
+        const body = [
+          ": connected\n\n",
+          `data: ${JSON.stringify({ stage: "optimize", status: "start" })}\n\n`,
+          `data: ${JSON.stringify({ stage: "done", result: optBody })}\n\n`
+        ].join("");
+        return void (await route.fulfill({
+          status: 200,
+          contentType: "text/event-stream",
+          headers: { "x-request-id": "fixture-opt" },
+          body
+        }));
+      }
+      return void (await json(route, optBody));
+    }
+    if (key === "POST /api/portfolios/stress-pack-stream" || key === "POST /api/portfolios/stress-pack") {
+      const packBody = {
+        portfolio_name: request.postDataJSON().portfolio_name ?? "US tech growth",
+        n_factors: 28,
+        summary: {
+          worst_pnl: -0.08, best_pnl: -0.08, avg_pnl: -0.08,
+          best_scenario_name: "Tariff escalation", worst_scenario_name: "Tariff escalation",
+          n_cached_macro: 0, n_historical_median: 1
+        },
+        as_of: "2026-07-13",
+        benchmark_ticker: "SPY",
+        scenarios: [
+          {
+            key: "china_tariffs",
+            name: "Tariff escalation",
+            text: "A sharp tariff escalation",
+            source: "historical_median",
+            total_pnl: -0.08,
+            benchmark_pnl: -0.05,
+            active_return: -0.03,
+            n_factors_shocked: 1,
+            top_holdings: [],
+            top_drivers: [{ factor: "SPY", pnl: -0.04 }],
+            analog_ids: []
+          }
+        ],
+        worst_scenario_key: "china_tariffs",
+        best_scenario_key: "china_tariffs",
+        disclaimer: "fixture"
+      };
+      if (key === "POST /api/portfolios/stress-pack-stream") {
+        const body = [
+          ": connected\n\n",
+          `data: ${JSON.stringify({ stage: "done", result: packBody })}\n\n`
+        ].join("");
+        return void (await route.fulfill({
+          status: 200,
+          contentType: "text/event-stream",
+          headers: { "x-request-id": "fixture-pack" },
+          body
+        }));
+      }
+      return void (await json(route, packBody));
+    }
     if (key === "GET /api/fx/rates") {
       return void (await json(route, {
         base: "USD",
-        rates: { JPY: 154.25, EUR: 0.9259, GBP: 0.7874 },
-        as_of: { JPY: "2026-07-13", EUR: "2026-07-13", GBP: "2026-07-13" },
-        source: "yfinance (USDJPY=X, EURUSD=X, GBPUSD=X)"
+        rates: { JPY: 154.25, EUR: 0.9259, GBP: 0.7874, SGD: 1.3176, HKD: 7.7831 },
+        as_of: { JPY: "2026-07-13", EUR: "2026-07-13", GBP: "2026-07-13", SGD: "2026-07-13", HKD: "2026-07-13" },
+        source: "FX closes (USDJPY=X, EURUSD=X, GBPUSD=X, USDSGD=X, USDHKD=X)"
       }));
     }
     if (key === "GET /api/usage") {

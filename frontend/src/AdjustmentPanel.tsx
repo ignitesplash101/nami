@@ -1,10 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { RotateCcw, Sliders, X } from "lucide-react";
 import { adjustScenarioShocks, toApiError } from "./api";
 import type { ApiError } from "./api";
 import { formatPercent } from "./charts";
 import { ErrorNotice } from "./ErrorNotice";
-import { factorDisplayName } from "./factors";
+import {
+  factorDisplayName,
+  factorShockToInputValue,
+  factorUnit,
+  formatFactorShock,
+  inputValueToFactorShock
+} from "./factors";
 import { formatDateTime } from "./format";
 import { useLanguage } from "./i18n";
 import { previewAdjustedPnl } from "./results/adjustPreview";
@@ -37,11 +43,11 @@ function rowsFromResult(result: ScenarioResult): SliderRow[] {
   }));
 }
 
-/** Percent-unit display for the number inputs: the raw decimal is the model
- * unit, but every label around the panel reads percent — show percent here
- * too (rounded so float noise never renders as 24.999999...). */
-function toPercentInput(value: number): number {
-  return Number((value * 100).toFixed(2));
+function clampPhysicalShock(unit: string, value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  if (unit === "yield_change") return Math.max(-0.25, Math.min(0.25, value));
+  if (unit === "log_return") return Math.max(-3.5, Math.min(3.5, value));
+  return Math.max(-0.949, Math.min(5.0, value));
 }
 
 export function AdjustmentPanel({
@@ -66,12 +72,23 @@ export function AdjustmentPanel({
   const [isAdjusting, setIsAdjusting] = useState(false);
   const [error, setError] = useState<ApiError | string | null>(null);
   const [rerunSuggestion, setRerunSuggestion] = useState<string | null>(null);
-
-  // Reset slider state when a new canonical scenario lands.
+  const reqGenRef = useRef(0);
+  const mountedRef = useRef(true);
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqGenRef.current += 1;
+    };
+  }, []);
+
+  // Reset slider state when a new canonical scenario lands and invalidate in-flight adjustments.
+  useEffect(() => {
+    reqGenRef.current += 1;
     setRows(rowsFromResult(result));
     setRerunSuggestion(null);
     setError(null);
+    setIsAdjusting(false);
   }, [result]);
 
   const canonicalShocks = useMemo(() => {
@@ -82,30 +99,26 @@ export function AdjustmentPanel({
     return map;
   }, [canonicalSnapshot]);
 
-  // Presentation partition: rows the server lets the user re-tune (envelope
-  // count >= 3) get slider rows; the keep-or-remove majority becomes a chip
-  // grid. Both sort by |naive contribution| so the impactful factors lead,
-  // matching how the Drivers tab reads. Indices point back into `rows` so
-  // setValue keeps working on the canonical-ordered state array (the server
-  // requires EVERY canonical key on submit, so `rows` itself never filters).
-  const partition = useMemo(() => {
+  // All canonical factors are freely tunable within physical sanity bounds
+  // (analog ranges are advisory references, never locks). Sorted by |naive
+  // contribution| so the impactful drivers lead.
+  const orderedRows = useMemo(() => {
     const naive = result.portfolio_pnl.by_factor_naive;
-    const enriched = rows.map((row, index) => {
-      const env = result.factor_envelope[row.factor];
-      return {
-        row,
-        index,
-        p10: env?.p10 ?? -0.5,
-        p90: env?.p90 ?? 0.5,
-        count: env?.count ?? 0,
-        impact: Math.abs(naive[row.factor] ?? 0)
-      };
-    });
-    const byImpact = (a: { impact: number }, b: { impact: number }) => b.impact - a.impact;
-    return {
-      tunable: enriched.filter((e) => e.count >= 3).sort(byImpact),
-      keepOrRemove: enriched.filter((e) => e.count < 3).sort(byImpact)
-    };
+    return rows
+      .map((row, index) => {
+        const env = result.factor_envelope[row.factor];
+        const envLo = env?.min ?? env?.p10 ?? null;
+        const envHi = env?.max ?? env?.p90 ?? null;
+        return {
+          row,
+          index,
+          envLo,
+          envHi,
+          count: env?.count ?? 0,
+          impact: Math.abs(naive[row.factor] ?? 0)
+        };
+      })
+      .sort((a, b) => b.impact - a.impact);
   }, [rows, result]);
 
   const preview = useMemo(() => previewAdjustedPnl(result, rows), [result, rows]);
@@ -131,6 +144,7 @@ export function AdjustmentPanel({
 
   async function applyManual() {
     if (!cacheKey) return;
+    const gen = ++reqGenRef.current;
     setError(null);
     setRerunSuggestion(null);
     setIsAdjusting(true);
@@ -144,19 +158,22 @@ export function AdjustmentPanel({
         overrides,
         benchmark: result.benchmark_ticker
       });
+      if (!mountedRef.current || reqGenRef.current !== gen) return;
       onResult(response);
       push({ variant: "success", message: t("Adjustment applied.") });
     } catch (exc) {
+      if (!mountedRef.current || reqGenRef.current !== gen) return;
       const err = toApiError(exc);
       if (err.kind === "forbidden") onForbidden?.();
       setError(err);
     } finally {
-      setIsAdjusting(false);
+      if (mountedRef.current && reqGenRef.current === gen) setIsAdjusting(false);
     }
   }
 
   async function applyPrompt() {
     if (!cacheKey || !adjustmentText.trim()) return;
+    const gen = ++reqGenRef.current;
     setError(null);
     setRerunSuggestion(null);
     setIsAdjusting(true);
@@ -166,10 +183,12 @@ export function AdjustmentPanel({
         adjustment_text: adjustmentText.trim(),
         benchmark: result.benchmark_ticker
       });
+      if (!mountedRef.current || reqGenRef.current !== gen) return;
       onResult(response);
       push({ variant: "success", message: t("Adjustment applied.") });
       setAdjustmentText("");
     } catch (exc) {
+      if (!mountedRef.current || reqGenRef.current !== gen) return;
       const err = toApiError(exc);
       if (err.kind === "forbidden") onForbidden?.();
       // kind dispatch via X-Error-Code — the rejection_reason detail is LLM
@@ -180,7 +199,7 @@ export function AdjustmentPanel({
         setError(err);
       }
     } finally {
-      setIsAdjusting(false);
+      if (mountedRef.current && reqGenRef.current === gen) setIsAdjusting(false);
     }
   }
 
@@ -270,54 +289,82 @@ export function AdjustmentPanel({
         ) : null}
       </div>
 
-      {partition.tunable.length > 0 ? (
+      {orderedRows.length > 0 ? (
         <>
-          <h4 className="adjust-section-title">
-            {lang === "ja" ? "根拠バンド内のショックを微調整" : "Fine-tune banded shocks"}
-          </h4>
+          <h4 className="adjust-section-title">{t("Fine-tune shocks")}</h4>
           <div className="adjust-tunable">
-            {partition.tunable.map(({ row, index, p10, p90 }) => {
+            {orderedRows.map(({ row, index, envLo, envHi, count }) => {
               const canonical = canonicalShocks.get(row.factor) ?? row.value;
               const changed = Math.abs(row.value - canonical) > 1e-9;
               const isRemoved = row.value === 0 && canonical !== 0;
-              const sliderOutOfRange = row.value < p10 || row.value > p90;
+              const unit = factorUnit(factorMeta, row.factor);
+              const isBps = unit === "yield_change";
+              const isLog = unit === "log_return";
+              const fmtShock = (val: number) => formatFactorShock(row.factor, val, factorMeta, isBps ? 1 : 2);
+              const defaultSpan = isBps ? 0.03 : isLog ? 1.0 : 0.4;
+              const sliderLo = clampPhysicalShock(
+                unit,
+                Math.min(envLo ?? -defaultSpan, canonical, row.value, -defaultSpan)
+              );
+              const sliderHi = clampPhysicalShock(
+                unit,
+                Math.max(envHi ?? defaultSpan, canonical, row.value, defaultSpan)
+              );
+              const sliderStep = isBps || row.factor === "SHY" ? 0.0005 : 0.005;
+              const hasAdvisoryRange = count >= 3 && envLo != null && envHi != null;
+              const outsideAnalogs =
+                hasAdvisoryRange &&
+                Math.abs(row.value) > 1e-9 &&
+                (row.value < envLo! - 1e-9 || row.value > envHi! + 1e-9);
               return (
                 <div key={row.factor} className={`adjust-row${changed ? " changed" : ""}`}>
                   <div className="adjust-row-head">
                     <strong>{factorLabel(row.factor)}</strong>
                     <span className="muted">
-                      {lang === "ja"
-                        ? `許容幅 ${formatPercent(p10, 2)} 〜 ${formatPercent(p90, 2)}`
-                        : `envelope ${formatPercent(p10, 2)} to ${formatPercent(p90, 2)}`}
+                      {hasAdvisoryRange
+                        ? lang === "ja"
+                          ? `参考アナログ幅 ${fmtShock(envLo!)} 〜 ${fmtShock(envHi!)}${outsideAnalogs ? " · 類似レンジ外" : ""}`
+                          : `analog ref ${fmtShock(envLo!)} to ${fmtShock(envHi!)}${outsideAnalogs ? " · outside analogs" : ""}`
+                        : lang === "ja"
+                          ? `類似観測少 (n=${count}) · 自由に調整可`
+                          : `thin analog evidence (n=${count}) · freely tunable`}
                     </span>
                   </div>
                   <div className="adjust-row-controls">
                     <input
                       type="range"
-                      min={p10}
-                      max={p90}
-                      step={0.001}
+                      min={sliderLo}
+                      max={sliderHi}
+                      step={sliderStep}
                       value={row.value}
                       onChange={(event) => setValue(index, Number(event.target.value))}
-                      disabled={isAdjusting || sliderOutOfRange}
+                      disabled={isAdjusting}
                       aria-label={`${factorDisplayName(factorMeta, row.factor)} shock (slider)`}
                     />
                     <span className="pct-input">
                       <input
                         type="number"
-                        step={0.1}
-                        value={toPercentInput(row.value)}
-                        onChange={(event) => setValue(index, Number(event.target.value) / 100)}
+                        step={isBps ? 5 : 0.5}
+                        value={factorShockToInputValue(row.factor, row.value, factorMeta)}
+                        onChange={(event) =>
+                          setValue(
+                            index,
+                            clampPhysicalShock(
+                              unit,
+                              inputValueToFactorShock(row.factor, Number(event.target.value), factorMeta)
+                            )
+                          )
+                        }
                         onBlur={() =>
                           setValue(
                             index,
-                            row.value === 0 ? 0 : Math.min(p90, Math.max(p10, row.value))
+                            row.value === 0 ? 0 : clampPhysicalShock(unit, row.value)
                           )
                         }
                         disabled={isAdjusting}
-                        aria-label={`${factorDisplayName(factorMeta, row.factor)} shock value (percent)`}
+                        aria-label={`${factorDisplayName(factorMeta, row.factor)} shock value (${isBps ? "bps" : "percent"})`}
                       />
-                      <span aria-hidden="true">%</span>
+                      <span aria-hidden="true">{isBps ? "bps" : "%"}</span>
                     </span>
                     <button
                       className="ghost-button"
@@ -343,8 +390,7 @@ export function AdjustmentPanel({
                   {changed ? (
                     <div className="adjust-row-meta">
                       <span>
-                        Canonical {formatPercent(canonical, 2)} {"->"} Current{" "}
-                        {formatPercent(row.value, 2)}
+                        Canonical {fmtShock(canonical)} {"->"} Current {fmtShock(row.value)}
                       </span>
                     </div>
                   ) : null}
@@ -353,48 +399,6 @@ export function AdjustmentPanel({
             })}
           </div>
         </>
-      ) : null}
-
-      {partition.keepOrRemove.length > 0 ? (
-        <div className="keep-remove">
-          <h4 className="adjust-section-title">{t("Keep or remove")}</h4>
-          <p className="muted">
-            {lang === "ja"
-              ? "類似イベント観測数が少ないため幅の微調整はできません（維持または除外のみ）。"
-              : "These shocks have too few analog observations to re-tune (server rule): keep them as proposed, or remove them."}
-          </p>
-          <div className="keep-remove-chips">
-            {partition.keepOrRemove.map(({ row, index }) => {
-              const canonical = canonicalShocks.get(row.factor) ?? row.value;
-              const isRemoved = row.value === 0 && canonical !== 0;
-              const label = factorLabel(row.factor);
-              const inert = canonical === 0;
-              return (
-                <button
-                  key={row.factor}
-                  type="button"
-                  className={`kr-chip${isRemoved ? " removed" : ""}`}
-                  aria-pressed={isRemoved}
-                  onClick={() => setValue(index, isRemoved ? canonical : 0)}
-                  disabled={isAdjusting || inert}
-                  title={
-                    inert
-                      ? "This factor's proposed shock is already 0"
-                      : isRemoved
-                        ? `Restore ${label} (${formatPercent(canonical, 2)})`
-                        : `Remove ${label} from the scenario`
-                  }
-                >
-                  <span className="kr-chip-label">{label}</span>
-                  <span className="kr-chip-value">{formatPercent(canonical, 2)}</span>
-                  <span className="kr-chip-x" aria-hidden="true">
-                    {isRemoved ? <RotateCcw size={12} /> : <X size={12} />}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
       ) : null}
 
       {error ? (
@@ -447,13 +451,12 @@ function AdjustmentHistory({
             {entry.prompt_text ? <em>{entry.prompt_text}</em> : null}
             <span className="changes">
               {Object.entries(entry.changed_factors)
-                .map(
-                  ([factor, [before, after]]) =>
-                    `${factorDisplayName(factorMeta, factor)}: ${formatPercent(
-                      before,
-                      2
-                    )} -> ${formatPercent(after, 2)}`
-                )
+                .map(([factor, [before, after]]) => {
+                  const isBps = factorUnit(factorMeta, factor) === "yield_change";
+                  const fmt = (v: number) =>
+                    formatFactorShock(factor, v, factorMeta, isBps ? 1 : 2);
+                  return `${factorDisplayName(factorMeta, factor)}: ${fmt(before)} -> ${fmt(after)}`;
+                })
                 .join(" | ")}
             </span>
           </li>

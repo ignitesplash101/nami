@@ -42,6 +42,9 @@ steps:
         npm run lint
         npm run typecheck
         npm test
+        npm run test:budget
+        npm run build
+        npm run bundle:check
 
   - id: build
     name: gcr.io/cloud-builders/docker
@@ -73,9 +76,8 @@ steps:
       - --region=${_REGION}
       - --platform=managed
       - --service-account=${_RUNTIME_SA}
-      - --memory=2Gi
-      - --cpu=2
-      - --cpu-boost
+      - --memory=512Mi
+      - --cpu=1
       # 900s: the decompose stream (up to 15 pipeline reruns over 4 workers) can
       # legitimately exceed the 300s default.
       - --timeout=900
@@ -84,7 +86,9 @@ steps:
       - --concurrency=20
       - --session-affinity
       - --allow-unauthenticated
-      - --set-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},VERTEX_AI_LOCATION=global,GCS_BUCKET=nami-cache-${PROJECT_ID},ENVIRONMENT=prod,LOG_LEVEL=INFO,RATE_LIMIT_LLM=10/minute,RATE_LIMIT_UNLOCK=5/minute,DAILY_LLM_RUN_CAP=500,DAILY_LLM_COST_CAP_USD=25
+      # Use --update-env-vars (never --set-env-vars) so operator-managed runtime security
+      # settings (e.g. PUBLIC_BASE_URL, MCP_ALLOWED_REDIRECT_HOSTS, MCP_API_KEY) survive deploys.
+      - --update-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},VERTEX_AI_LOCATION=global,GCS_BUCKET=nami-cache-${PROJECT_ID},ENVIRONMENT=prod,LOG_LEVEL=INFO,RATE_LIMIT_LLM=10/minute,RATE_LIMIT_UNLOCK=5/minute,DAILY_LLM_RUN_CAP=60,DAILY_LLM_COST_CAP_USD=5
       - --set-secrets=PASSCODE=nami-passcode:latest
 
   - id: deploy-curator-job
@@ -101,20 +105,22 @@ steps:
       - --service-account=${_RUNTIME_SA}
       - --command=/usr/local/bin/nami-curate-factors
       - --args=
-      - --memory=2Gi
-      - --cpu=2
+      - --memory=512Mi
+      - --cpu=1
       - --task-timeout=600s
       - --max-retries=2
-      - --set-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},VERTEX_AI_LOCATION=global,GCS_BUCKET=nami-cache-${PROJECT_ID},ENVIRONMENT=prod,LOG_LEVEL=INFO
+      - --update-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},VERTEX_AI_LOCATION=global,GCS_BUCKET=nami-cache-${PROJECT_ID},ENVIRONMENT=prod,LOG_LEVEL=INFO
 
-images:
-  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE}:${SHORT_SHA}
-  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE}:latest
+  - id: verify-release
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    waitFor: ['deploy', 'deploy-curator-job']
+    entrypoint: python3
+    args: ['scripts/verify_release.py', '${_SERVICE}', '${_REGION}']
 
-# Rust release compile + test gates can exceed the 10-minute default.
-timeout: 1800s
+# Pure-Rust release compile + parallel test gates on default e2-standard-2
+# (2,500 free build-minutes/month; omit paid E2_HIGHCPU_8).
+timeout: 2400s
 
 options:
   dynamicSubstitutions: true
   logging: CLOUD_LOGGING_ONLY
-  machineType: E2_HIGHCPU_8

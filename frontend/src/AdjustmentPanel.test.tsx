@@ -116,25 +116,21 @@ function renderRichPanel() {
 }
 
 describe("AdjustmentPanel presentation", () => {
-  it("renders low-evidence factors as keep-or-remove chips, not slider rows", () => {
+  it("renders low-evidence factors as freely tunable sliders with thin-evidence advisory", () => {
     renderRichPanel();
-    const chip = screen.getByRole("button", { name: /QUAL/ });
-    expect(chip).toHaveClass("kr-chip");
-    expect(chip).toHaveAttribute("aria-pressed", "false");
-    expect(chip).toHaveTextContent("-32.00%");
-    // no slider or percent input exists for the low-evidence factor
-    expect(screen.queryByLabelText(/QUAL\) shock \(slider\)/)).toBeNull();
-    expect(screen.queryByLabelText(/QUAL\) shock value \(percent\)/)).toBeNull();
-    // the single shared caption replaces 26 per-row copies
-    expect(screen.getByText(/too few analog observations to re-tune/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/QUAL\) shock \(slider\)/)).toBeInTheDocument();
+    const qualInput = screen.getByLabelText(/QUAL\) shock value \(percent\)/) as HTMLInputElement;
+    expect(qualInput.value).toBe("-32");
+    expect(screen.getByText(/thin analog evidence \(n=1\)/)).toBeInTheDocument();
   });
 
   it("orders tunable rows by |P&L contribution| and shows percent-unit inputs", () => {
     renderRichPanel();
     const sliders = screen.getAllByLabelText(/shock \(slider\)/);
     expect(sliders.map((el) => el.getAttribute("aria-label"))).toEqual([
-      "US large-cap equities (SPY) shock (slider)", // |-0.08| beats |-0.01|
-      "US 10Y yield (TNX) shock (slider)"
+      "US large-cap equities (SPY) shock (slider)", // |-0.08|
+      "Quality stocks (QUAL) shock (slider)", // |-0.05|
+      "US 10Y yield (TNX) shock (slider)" // |-0.01|
     ]);
     const spyInput = screen.getByLabelText(
       "US large-cap equities (SPY) shock value (percent)"
@@ -142,14 +138,16 @@ describe("AdjustmentPanel presentation", () => {
     expect(spyInput.value).toBe("-10"); // -0.10 decimal rendered as percent
   });
 
-  it("shows the live preview after an edit and drops a removed chip's contribution", () => {
+  it("shows the live preview after an edit and drops a removed factor's contribution", () => {
     renderRichPanel();
     expect(screen.queryByText(/After your edits/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /QUAL/ }));
+    // Order by |naive|: SPY (0), QUAL (1), TNX (2) -> remove QUAL
+    const removeButtons = screen.getAllByRole("button", { name: /Remove/ });
+    fireEvent.click(removeButtons[1]);
     // periphery 0 + SPY -0.08 + TNX -0.01 + removed QUAL 0 = -9.00%
     expect(screen.getByText(/After your edits/)).toBeInTheDocument();
     expect(screen.getByText("-9.00%")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /QUAL/ })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: /Restore/ })).toBeInTheDocument();
   });
 });
 

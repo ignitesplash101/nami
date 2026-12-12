@@ -15,7 +15,7 @@ export function AccessPanel({
   onAccessChange: (access: AccessResponse, opts?: { intentional?: boolean }) => void;
   passcodeInputRef?: RefObject<HTMLInputElement>;
 }) {
-  const { t } = useLanguage();
+  const { t, lang } = useLanguage();
   const [passcode, setPasscode] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<ApiError | string | null>(null);
@@ -63,6 +63,8 @@ export function AccessPanel({
           <LogOut size={15} /> {t("Return to visitor mode")}
         </button>
       ) : (
+        <details className="access-login">
+          <summary>{lang === "ja" ? "管理者ログイン" : "Admin sign in"}</summary>
         <form
           className="unlock-row"
           onSubmit={(event) => {
@@ -77,7 +79,7 @@ export function AccessPanel({
             type="password"
             autoComplete="current-password"
             placeholder={t("Admin passcode")}
-            aria-label="Admin passcode"
+            aria-label={t("Admin passcode")}
             aria-invalid={Boolean(message)}
             aria-describedby={message ? "unlock-message" : undefined}
             disabled={!access?.admin_available || busy}
@@ -86,6 +88,7 @@ export function AccessPanel({
             <Shield size={15} /> {t("Unlock")}
           </button>
         </form>
+        </details>
       )}
       {message ? <ErrorNotice variant="inline" error={message} id="unlock-message" /> : null}
     </section>

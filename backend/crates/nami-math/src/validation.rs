@@ -5,36 +5,70 @@ use indexmap::IndexMap;
 use nami_core::matrix::FactorEnvelope;
 use nami_core::portfolio::Portfolio;
 use nami_core::schemas::{ScenarioResult, ShockProposalOutput};
-use nami_core::universe::FACTORS;
+use nami_core::universe::{factor_unit_for_column, FactorReturnUnit, FACTORS};
 
-/// Minimum analog-event count required to enforce the `[p10, p90]` envelope band check.
+/// Minimum analog-event count required to mark a factor as analog-banded in diagnostics/UI.
 pub const MIN_ENVELOPE_COUNT_FOR_BAND_CHECK: usize = 3;
 
 /// Hard bound on single-episode idiosyncratic periphery shocks (`|shock| <= 0.75`).
 pub const MAX_ABS_PERIPHERY_SHOCK: f64 = 0.75;
+
+/// Physical sanity bounds for factor shocks (advisory analog ranges are surfaced as diagnostics
+/// rather than hard rejections so novel regimes are never mechanically clamped).
+pub const SIMPLE_RETURN_FLOOR: f64 = -0.95;
+pub const SIMPLE_RETURN_CAP: f64 = 5.0;
+pub const YIELD_CHANGE_ABS_CAP: f64 = 0.25; // +/- 2,500 bps
+pub const LOG_RETURN_ABS_CAP: f64 = 3.5;
+
+fn validate_physical_shock_bounds(factor: &str, value: f64) -> Option<String> {
+    if !value.is_finite() {
+        return Some(format!("Factor '{factor}' shock is not finite: {value}."));
+    }
+    match factor_unit_for_column(factor) {
+        FactorReturnUnit::SimpleReturn => {
+            if value <= SIMPLE_RETURN_FLOOR || value > SIMPLE_RETURN_CAP {
+                return Some(format!(
+                    "Factor '{factor}' simple-return shock {value:.4} is outside physical bounds ({SIMPLE_RETURN_FLOOR:.2}, +{SIMPLE_RETURN_CAP:.1}]."
+                ));
+            }
+        }
+        FactorReturnUnit::YieldChange => {
+            if value.abs() > YIELD_CHANGE_ABS_CAP {
+                return Some(format!(
+                    "Factor '{factor}' yield-change shock {:+.0} bps exceeds +/-{:.0} bps physical bound.",
+                    value * 10_000.0,
+                    YIELD_CHANGE_ABS_CAP * 10_000.0
+                ));
+            }
+        }
+        FactorReturnUnit::LogReturn => {
+            if value.abs() > LOG_RETURN_ABS_CAP {
+                return Some(format!(
+                    "Factor '{factor}' log-return shock {value:.4} exceeds +/-{LOG_RETURN_ABS_CAP:.1} physical bound."
+                ));
+            }
+        }
+    }
+    None
+}
 
 fn format_py_str_list(items: &[String]) -> String {
     let quoted: Vec<String> = items.iter().map(|s| format!("'{s}'")).collect();
     format!("[{}]", quoted.join(", "))
 }
 
-fn is_close(a: f64, b: f64, rel_tol: f64, abs_tol: f64) -> bool {
-    if !a.is_finite() || !b.is_finite() {
-        return false;
-    }
-    (a - b).abs() <= (rel_tol * a.abs().max(b.abs())).max(abs_tol)
-}
-
-/// Validate a `ShockProposalOutput` against the factor universe, empirical envelope,
-/// and portfolio holdings. Every returned string is blocking.
+/// Validate a `ShockProposalOutput` against the factor universe, physical unit sanity bounds,
+/// optional LLM horizon/severity scales, and portfolio holdings.
+/// Historical analog envelopes are advisory (surfaced via `OutsideAnalogRange` diagnostics)
+/// rather than hard clamps.
 pub fn validate_shock_proposal(
     output: &ShockProposalOutput,
-    envelope: &FactorEnvelope,
+    _envelope: &FactorEnvelope,
     portfolio: &Portfolio,
 ) -> Vec<String> {
     let mut errors = Vec::new();
 
-    // --- Factor shocks: known factors, no duplicates, finite ---
+    // --- Factor shocks: known factors, no duplicates, finite, physical sanity bounds ---
     let mut valid_factors_sorted: Vec<String> =
         FACTORS.iter().map(|f| f.name.to_string()).collect();
     valid_factors_sorted.sort();
@@ -42,7 +76,8 @@ pub fn validate_shock_proposal(
     let mut seen_factors: HashSet<&str> = HashSet::new();
 
     for fs in &output.factor_shocks {
-        if !valid_factors.contains(fs.factor.as_str()) {
+        let known = valid_factors.contains(fs.factor.as_str());
+        if !known {
             errors.push(format!(
                 "Unknown factor '{}' in factor_shocks. Valid factors: {}",
                 fs.factor,
@@ -55,10 +90,30 @@ pub fn validate_shock_proposal(
                 fs.factor
             ));
         }
-        if !fs.shock.is_finite() {
+        if let Some(err) = validate_physical_shock_bounds(&fs.factor, fs.shock) {
+            errors.push(err);
+        }
+    }
+
+    // --- Optional LLM horizon & coherent severity scales ---
+    if let Some(h) = output.horizon_weeks {
+        if !h.is_finite() || !(0.25..=156.0).contains(&h) {
             errors.push(format!(
-                "Factor '{}' shock is not finite: {}.",
-                fs.factor, fs.shock
+                "horizon_weeks ({h}) must be finite and within [0.25, 156.0]."
+            ));
+        }
+    }
+    if let Some(m) = output.mild_scale {
+        if !m.is_finite() || !(0.10..=0.95).contains(&m) {
+            errors.push(format!(
+                "mild_scale ({m}) must be finite and within [0.10, 0.95]."
+            ));
+        }
+    }
+    if let Some(s) = output.severe_scale {
+        if !s.is_finite() || !(1.05..=3.0).contains(&s) {
+            errors.push(format!(
+                "severe_scale ({s}) must be finite and within [1.05, 3.0]."
             ));
         }
     }
@@ -96,31 +151,6 @@ pub fn validate_shock_proposal(
         }
     }
 
-    // --- Envelope band check (count >= 3) ---
-    for fs in &output.factor_shocks {
-        if !fs.shock.is_finite() {
-            continue;
-        }
-        let Some(row) = envelope.get(&fs.factor) else {
-            continue;
-        };
-        let (Some(p10), Some(p90)) = (row.p10, row.p90) else {
-            continue;
-        };
-        if !p10.is_finite() || !p90.is_finite() {
-            continue;
-        }
-        if row.count < MIN_ENVELOPE_COUNT_FOR_BAND_CHECK {
-            continue;
-        }
-        if !(p10 <= fs.shock && fs.shock <= p90) {
-            errors.push(format!(
-                "Factor '{}' shock {:.4} is outside the empirical envelope [p10={:.4}, p90={:.4}] (n={}). Move the shock inside the band.",
-                fs.factor, fs.shock, p10, p90, row.count
-            ));
-        }
-    }
-
     errors
 }
 
@@ -128,11 +158,9 @@ pub fn validate_shock_proposal(
 ///
 /// Enforces:
 /// 1. Exact factor-key equality with `canonical.factor_shocks`.
-/// 2. Zero-removal carve-out: `0.0` is always accepted.
-/// 3. For `count >= 3` with finite `p10`/`p90`, override must lie in `[p10, p90]`.
-/// 4. For low-evidence factors (`count < 3` or missing bounds), keep-or-remove only
-///    (`0.0` or `is_close(value, canonical_shock, 1e-9, 1e-12)`).
-/// 5. Rejects NaN / Inf.
+/// 2. Finite values within physical unit sanity bounds (`0.0` is an explicit pinned zero).
+///
+/// Analog envelopes are advisory rather than locking `count < 3` factors or blocking tuning.
 pub fn validate_factor_overrides(
     canonical: &ScenarioResult,
     overrides: &IndexMap<String, f64>,
@@ -172,9 +200,9 @@ pub fn validate_factor_overrides(
     }
 
     for (factor, &value) in overrides {
-        let Some(&canon_shock) = canonical_shocks.get(factor.as_str()) else {
+        if !canonical_shocks.contains_key(factor.as_str()) {
             continue;
-        };
+        }
         if !value.is_finite() {
             errors.push(format!("Override for '{factor}' is not finite: {value}."));
             continue;
@@ -182,40 +210,8 @@ pub fn validate_factor_overrides(
         if value == 0.0 {
             continue;
         }
-
-        let env = canonical.factor_envelope.get(factor);
-        let count = env.and_then(|e| e.get("count").copied());
-        let p10 = env.and_then(|e| e.get("p10").copied());
-        let p90 = env.and_then(|e| e.get("p90").copied());
-
-        let band_reliable = matches!(
-            (count, p10, p90),
-            (Some(c), Some(lo), Some(hi))
-                if c.is_finite()
-                    && c >= MIN_ENVELOPE_COUNT_FOR_BAND_CHECK as f64
-                    && lo.is_finite()
-                    && hi.is_finite()
-        );
-
-        if band_reliable {
-            let lo = p10.unwrap();
-            let hi = p90.unwrap();
-            if !(lo <= value && value <= hi) {
-                errors.push(format!(
-                    "Factor '{factor}' override {value:.4} is outside the envelope [p10={lo:.4}, p90={hi:.4}]. Move inside the band or set to 0.0 to remove."
-                ));
-            }
-            continue;
-        }
-
-        if !is_close(value, canon_shock, 1e-9, 1e-12) {
-            let n = count
-                .filter(|c| c.is_finite())
-                .map(|c| c as i64)
-                .unwrap_or(0);
-            errors.push(format!(
-                "Factor '{factor}' has only n={n} analog observation(s) — no reliable envelope. Keep the proposed shock, set 0.0 to remove, or re-run the scenario."
-            ));
+        if let Some(err) = validate_physical_shock_bounds(factor, value) {
+            errors.push(err);
         }
     }
 
@@ -246,6 +242,8 @@ mod tests {
                 mean: Some(-0.05),
                 p10: Some(-0.10),
                 p90: Some(0.0),
+                min: Some(-0.12),
+                max: Some(0.01),
                 count: 3,
             },
         );
@@ -255,6 +253,8 @@ mod tests {
                 mean: Some(0.20),
                 p10: Some(0.05),
                 p90: Some(0.40),
+                min: Some(0.02),
+                max: Some(0.50),
                 count: 3,
             },
         );
@@ -282,6 +282,9 @@ mod tests {
                 reasoning: "bound".into(),
             }],
             narrative: "ok".into(),
+            horizon_weeks: Some(4.0),
+            mild_scale: Some(0.55),
+            severe_scale: Some(1.5),
         };
         assert!(validate_shock_proposal(&clean, &test_envelope(), &test_portfolio()).is_empty());
 
@@ -294,8 +297,8 @@ mod tests {
                 },
                 FactorShock {
                     factor: "SPY".into(),
-                    shock: -0.50,
-                    reasoning: "out of band".into(),
+                    shock: -0.99,
+                    reasoning: "below physical floor".into(),
                 },
                 FactorShock {
                     factor: "SPY".into(),
@@ -321,6 +324,9 @@ mod tests {
                 },
             ],
             narrative: "bad".into(),
+            horizon_weeks: None,
+            mild_scale: None,
+            severe_scale: None,
         };
         let errs = validate_shock_proposal(&bad, &test_envelope(), &test_portfolio());
         assert!(errs
@@ -333,31 +339,34 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("Duplicate ticker 'AAPL'")));
         assert!(errs.iter().any(|e| e.contains("|shock| must be <= 0.75")));
         assert!(errs.iter().any(|e| e.contains("not finite")));
-        assert!(errs
-            .iter()
-            .any(|e| e.contains("outside the empirical envelope") && e.contains("n=3")));
+        assert!(errs.iter().any(|e| e.contains("outside physical bounds")));
     }
 
     #[test]
-    fn shock_proposal_skips_band_check_when_count_below_3() {
+    fn shock_proposal_allows_advisory_analog_range_exceedance_within_physical_bounds() {
         let mut env = FactorEnvelope::new();
         env.insert(
-            "MTUM".to_string(),
+            "SPY".to_string(),
             EnvelopeRow {
-                mean: Some(-0.34),
-                p10: Some(-0.34),
-                p90: Some(-0.30),
-                count: 2,
+                mean: Some(-0.10),
+                p10: Some(-0.15),
+                p90: Some(-0.05),
+                min: Some(-0.18),
+                max: Some(-0.02),
+                count: 4,
             },
         );
         let out = ShockProposalOutput {
             factor_shocks: vec![FactorShock {
-                factor: "MTUM".into(),
-                shock: -0.50,
-                reasoning: "x".into(),
+                factor: "SPY".into(),
+                shock: -0.35,
+                reasoning: "novel regime beyond analog min".into(),
             }],
             periphery_shocks: vec![],
             narrative: "ok".into(),
+            horizon_weeks: Some(8.0),
+            mild_scale: Some(0.5),
+            severe_scale: Some(1.4),
         };
         assert!(validate_shock_proposal(&out, &env, &test_portfolio()).is_empty());
     }
@@ -384,6 +393,9 @@ mod tests {
             ],
             periphery_shocks: vec![],
             narrative: "bad".into(),
+            horizon_weeks: None,
+            mild_scale: None,
+            severe_scale: None,
         };
         let errs = validate_shock_proposal(&out, &test_envelope(), &test_portfolio());
         assert_eq!(
@@ -400,16 +412,10 @@ mod tests {
         assert!(errs
             .iter()
             .any(|e| e == "Factor 'XLK' shock is not finite: -inf."));
-        assert!(
-            !errs
-                .iter()
-                .any(|e| e.contains("outside the empirical envelope")),
-            "non-finite shocks must not emit duplicate band errors: {errs:?}"
-        );
     }
 
     #[test]
-    fn factor_overrides_enforces_zero_removal_and_keep_or_remove_carveout() {
+    fn factor_overrides_allows_free_tuning_within_physical_bounds_and_enforces_exact_keys() {
         let mut factor_envelope = IndexMap::new();
         let mut spy_row = IndexMap::new();
         spy_row.insert("mean".into(), -0.05);
@@ -481,22 +487,23 @@ mod tests {
             benchmark_pnl: None,
             active_return: None,
             language: SupportedLanguage::En,
+            shock_completion: None,
         };
 
-        // Zero removal on SPY (even though 0.0 is outside [-0.10, -0.02]) + keep canonical on XLC
+        // Zero removal on SPY + freely tuning low-evidence XLC both pass in LLM-first mode
         let mut ok_overrides = IndexMap::new();
         ok_overrides.insert("SPY".into(), 0.0);
-        ok_overrides.insert("XLC".into(), -0.12 + 1e-13);
+        ok_overrides.insert("XLC".into(), -0.08);
         assert!(validate_factor_overrides(&canonical, &ok_overrides).is_empty());
 
-        // Retuning low-evidence XLC fails; out-of-band SPY fails
+        // Physical floor breach fails
         let mut bad_overrides = IndexMap::new();
-        bad_overrides.insert("SPY".into(), -0.15);
-        bad_overrides.insert("XLC".into(), -0.08);
+        bad_overrides.insert("SPY".into(), -0.99);
+        bad_overrides.insert("XLC".into(), f64::NAN);
         let errs = validate_factor_overrides(&canonical, &bad_overrides);
         assert_eq!(errs.len(), 2);
-        assert!(errs[0].contains("outside the envelope"));
-        assert!(errs[1].contains("n=2 analog observation(s)"));
+        assert!(errs[0].contains("outside physical bounds"));
+        assert!(errs[1].contains("not finite"));
 
         // Missing/extra keys rejected
         let mut mismatch = IndexMap::new();

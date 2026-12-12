@@ -12,9 +12,11 @@ use nami_core::schemas::{
     ImpliedFactorImpact, ShockCompletionResponse, StressPackDriver, StressPackHoldingImpact,
     StressPackResponse, StressPackScenarioRow, StressPackSummary,
 };
+use nami_core::universe::{factor_unit_for_column, FactorReturnUnit};
 
 use crate::completion::{
-    classify_plausibility, complete_shocks, conditional_shock_tensions, mahalanobis_distance,
+    classify_plausibility, classify_plausibility_student_t, complete_shocks_at_horizon,
+    conditional_shock_tensions, mahalanobis_distance, RelativeBasis, DEFAULT_STUDENT_T_NU,
 };
 use crate::envelope::linear_quantile;
 
@@ -71,6 +73,21 @@ pub fn empirical_shocks_for_tags(
             .collect()
     };
 
+    let total_rows = row_indices.len();
+    let spy_idx = matrix.factors.iter().position(|f| f == "SPY");
+    let spy_median = spy_idx.and_then(|si| {
+        let mut spy_vals: Vec<f64> = row_indices
+            .iter()
+            .map(|&ri| matrix.rows[ri][si])
+            .filter(|v| v.is_finite())
+            .collect();
+        if spy_vals.is_empty() {
+            return None;
+        }
+        spy_vals.sort_by(|a, b| a.total_cmp(b));
+        linear_quantile(&spy_vals, 0.5)
+    });
+
     let mut shocks = IndexMap::new();
     for (fi, factor) in matrix.factors.iter().enumerate() {
         let mut vals: Vec<f64> = row_indices
@@ -81,11 +98,30 @@ pub fn empirical_shocks_for_tags(
         if vals.is_empty() {
             continue;
         }
+        // Avoid mixing pre-launch missing rows with post-launch episodes into a
+        // Frankenstein median (e.g., 1/3 style ETF coverage paired with a 3/3
+        // SPY crash median creates artificial relative alpha in RelativeBasis).
+        if total_rows >= 2 && vals.len() * 2 <= total_rows {
+            continue;
+        }
         vals.sort_by(|a, b| a.total_cmp(b));
         if let Some(med) = linear_quantile(&vals, 0.5) {
-            if med.is_finite() {
-                shocks.insert(factor.clone(), med);
+            if !med.is_finite() {
+                continue;
             }
+            // If an equity factor only covers a partial subset of crash episodes
+            // and flips positive while the full-panel SPY median is deeply negative,
+            // omit it so RelativeBasis tracks the market cleanly without phantom alpha.
+            if total_rows >= 2
+                && vals.len() < total_rows
+                && factor != "SPY"
+                && factor_unit_for_column(factor) == FactorReturnUnit::SimpleReturn
+                && spy_median.is_some_and(|sm| sm < -0.05)
+                && med > 0.0
+            {
+                continue;
+            }
+            shocks.insert(factor.clone(), med);
         }
     }
 
@@ -101,9 +137,9 @@ pub fn complete_and_score_shocks(
     horizon_weeks: f64,
     exposures: Option<&IndexMap<String, f64>>,
 ) -> Result<ShockCompletionResponse> {
-    if !horizon_weeks.is_finite() || horizon_weeks <= 0.0 {
+    if !horizon_weeks.is_finite() || horizon_weeks <= 0.0 || horizon_weeks > 156.0 {
         return Err(NamiError::Validation(format!(
-            "horizon_weeks must be a finite positive number; got {horizon_weeks}"
+            "horizon_weeks must be finite and within (0, 156]; got {horizon_weeks}"
         )));
     }
 
@@ -114,10 +150,22 @@ pub fn complete_and_score_shocks(
                 "Non-finite shock for factor '{factor}'"
             )));
         }
-        if val.abs() > 5.0 {
-            return Err(NamiError::Validation(format!(
-                "Shock for '{factor}' ({val:.2}) exceeds ±500% sanity bound"
-            )));
+        match factor_unit_for_column(factor) {
+            FactorReturnUnit::YieldChange => {
+                if val.abs() > 0.25 {
+                    return Err(NamiError::Validation(format!(
+                        "Shock for '{factor}' ({:+.0} bps) exceeds ±2,500 bps sanity bound",
+                        val * 10_000.0
+                    )));
+                }
+            }
+            FactorReturnUnit::SimpleReturn | FactorReturnUnit::LogReturn => {
+                if val.abs() > 5.0 {
+                    return Err(NamiError::Validation(format!(
+                        "Shock for '{factor}' ({val:.2}) exceeds ±500% sanity bound"
+                    )));
+                }
+            }
         }
         if val.abs() > 1e-12 {
             clean_anchors.insert(factor.clone(), val);
@@ -130,9 +178,11 @@ pub fn complete_and_score_shocks(
         ));
     }
 
-    let completion = complete_shocks(cov, &clean_anchors)?;
+    let completion = complete_shocks_at_horizon(cov, &clean_anchors, horizon_weeks)?;
     let distance = mahalanobis_distance(cov, &clean_anchors, horizon_weeks)?;
-    let (tail_prob, band) = classify_plausibility(distance, clean_anchors.len());
+    let (chi2_tail_prob, _) = classify_plausibility(distance, clean_anchors.len());
+    let (student_t_tail_prob, band) =
+        classify_plausibility_student_t(distance, clean_anchors.len(), DEFAULT_STUDENT_T_NU);
     let tensions = conditional_shock_tensions(cov, &clean_anchors, horizon_weeks)?;
     let tensioned_shocks = tensions
         .into_iter()
@@ -189,7 +239,9 @@ pub fn complete_and_score_shocks(
         horizon_weeks,
         mahalanobis_distance: distance,
         dof: clean_anchors.len(),
-        chi2_tail_prob: tail_prob,
+        chi2_tail_prob,
+        student_t_tail_prob: Some(student_t_tail_prob),
+        tail_model: Some("student_t_5".to_string()),
         plausibility_band: band,
         shrinkage_delta,
         anchored_pnl,
@@ -200,13 +252,12 @@ pub fn complete_and_score_shocks(
     })
 }
 
-/// Score a portfolio across all curated stress scenarios using one beta matrix.
-///
-/// Sorts scenarios worst-first, computes top 4 factor drivers by `|pnl|`, top 4 holdings
-/// by worst signed loss, optional benchmark active return, and aggregate fragility metrics.
-pub fn score_stress_pack(
+/// Score a portfolio across all curated stress scenarios using one beta matrix
+/// (optionally mapping each scenario's shock vector into a market-orthogonal `RelativeBasis`).
+pub fn score_stress_pack_in_basis(
     portfolio: &Portfolio,
     betas: &BetaMatrix,
+    basis: Option<&RelativeBasis>,
     scenarios: &[StressScenarioSpec],
     as_of: &str,
     benchmark_ticker: Option<&str>,
@@ -245,9 +296,20 @@ pub fn score_stress_pack(
     let mut ticker_worst_loss: IndexMap<String, f64> = IndexMap::new();
 
     for spec in scenarios {
+        let priced_map = if let Some(b) = basis {
+            if spec.shocks.contains_key(&b.market) || b.loadings.is_empty() {
+                b.to_relative(&spec.shocks)
+                    .unwrap_or_else(|_| spec.shocks.clone())
+            } else {
+                spec.shocks.clone()
+            }
+        } else {
+            spec.shocks.clone()
+        };
+
         let shock_vec: Vec<f64> = factor_cols
             .iter()
-            .map(|col| spec.shocks.get(col).copied().unwrap_or(0.0))
+            .map(|col| priced_map.get(col).copied().unwrap_or(0.0))
             .collect();
 
         let factor_contribs: Vec<f64> = exp_vec
@@ -256,6 +318,28 @@ pub fn score_stress_pack(
             .map(|(e, s)| e * s)
             .collect();
         let total_pnl: f64 = factor_contribs.iter().sum();
+
+        // Map relative-basis contributions back onto absolute factor shocks so each
+        // driver chip pairs its displayed absolute shock with its matching absolute
+        // P&L contribution (exact identity: sum(display_contribs) == total_pnl).
+        let mut display_contribs = factor_contribs.clone();
+        if let Some(b) = basis {
+            if spec.shocks.contains_key(&b.market) && !b.loadings.is_empty() {
+                let m_shock = spec.shocks.get(&b.market).copied().unwrap_or(0.0);
+                if let Some(m_idx) = factor_cols.iter().position(|c| c == &b.market) {
+                    let mut spy_adjust = 0.0;
+                    for (i, col) in factor_cols.iter().enumerate() {
+                        if let Some(&gamma) = b.loadings.get(col) {
+                            if let Some(&abs_s) = spec.shocks.get(col) {
+                                display_contribs[i] = exp_vec[i] * abs_s;
+                                spy_adjust += exp_vec[i] * gamma * m_shock;
+                            }
+                        }
+                    }
+                    display_contribs[m_idx] -= spy_adjust;
+                }
+            }
+        }
 
         let per_ticker_pnl: Vec<f64> = betas
             .rows
@@ -268,11 +352,15 @@ pub fn score_stress_pack(
             .collect();
 
         let mut top_drivers: Vec<StressPackDriver> = (0..factor_cols.len())
-            .filter(|&i| factor_contribs[i].abs() > 1e-6)
+            .filter(|&i| display_contribs[i].abs() > 1e-6)
             .map(|i| StressPackDriver {
                 factor: factor_cols[i].clone(),
-                shock: shock_vec[i],
-                pnl: factor_contribs[i],
+                shock: spec
+                    .shocks
+                    .get(&factor_cols[i])
+                    .copied()
+                    .unwrap_or(shock_vec[i]),
+                pnl: display_contribs[i],
             })
             .collect();
         top_drivers.sort_by(|a, b| b.pnl.abs().total_cmp(&a.pnl.abs()));
@@ -290,7 +378,7 @@ pub fn score_stress_pack(
         top_holdings.truncate(4);
 
         for (i, col) in factor_cols.iter().enumerate() {
-            let c_val = factor_contribs[i];
+            let c_val = display_contribs[i];
             let current = factor_worst_loss.get(col).copied().unwrap_or(0.0);
             if c_val < current {
                 factor_worst_loss.insert(col.clone(), c_val);
@@ -312,7 +400,11 @@ pub fn score_stress_pack(
             None => (None, None),
         };
 
-        let n_factors_shocked = shock_vec.iter().filter(|&&s| s.abs() > 1e-12).count();
+        let n_factors_shocked = spec
+            .shocks
+            .values()
+            .filter(|&&s| s.is_finite() && s.abs() > 1e-12)
+            .count();
 
         rows.push(StressPackScenarioRow {
             key: spec.key.clone(),
@@ -382,6 +474,26 @@ pub fn score_stress_pack(
         },
         scenarios: rows,
     }
+}
+
+/// Score a portfolio across all curated stress scenarios using one beta matrix.
+pub fn score_stress_pack(
+    portfolio: &Portfolio,
+    betas: &BetaMatrix,
+    scenarios: &[StressScenarioSpec],
+    as_of: &str,
+    benchmark_ticker: Option<&str>,
+    benchmark_betas: Option<&BetaMatrix>,
+) -> StressPackResponse {
+    score_stress_pack_in_basis(
+        portfolio,
+        betas,
+        None,
+        scenarios,
+        as_of,
+        benchmark_ticker,
+        benchmark_betas,
+    )
 }
 
 #[cfg(test)]
@@ -510,5 +622,106 @@ mod tests {
         assert_eq!(resp.summary.most_fragile_ticker.as_deref(), Some("AAPL"));
         assert_eq!(resp.summary.n_cached_macro, 1);
         assert_eq!(resp.summary.n_historical_median, 1);
+    }
+
+    #[test]
+    fn complete_and_score_shocks_enforces_yield_bps_sanity_bound() {
+        let cov = CovarianceMatrix {
+            factors: vec!["SPY".into(), "TNX".into()],
+            data: vec![vec![0.0004, 0.00002], vec![0.00002, 0.000004]],
+        };
+
+        // +100 bps (+0.01) is realistic and accepted.
+        let mut ok_anchors = IndexMap::new();
+        ok_anchors.insert("TNX".into(), 0.01);
+        let ok = complete_and_score_shocks(&ok_anchors, &cov, 0.1, 4.0, None).unwrap();
+        assert!((ok.anchors["TNX"] - 0.01).abs() < 1e-12);
+
+        // +5,000 bps (+0.50, e.g. accidental legacy %-of-yield shock) exceeds ±2,500 bps bound.
+        let mut bad_anchors = IndexMap::new();
+        bad_anchors.insert("TNX".into(), 0.50);
+        let err = complete_and_score_shocks(&bad_anchors, &cov, 0.1, 4.0, None).unwrap_err();
+        assert!(
+            err.to_string().contains("2,500 bps"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn empirical_shocks_drops_sparse_pre_launch_factors_and_drivers_match_absolute_signs() {
+        let events = load_events().unwrap();
+        // 3 banking events: SPY & EWJ covered in 3/3; QUAL only covered in 1/3 (2023)
+        let matrix = EventReturnsMatrix {
+            event_ids: vec![
+                "lehman-gfc-2008".into(),
+                "euro-crisis-2010".into(),
+                "svb-banking-2023".into(),
+            ],
+            factors: vec!["SPY".into(), "EWJ".into(), "QUAL".into()],
+            rows: vec![
+                vec![-0.30, -0.20, f64::NAN],
+                vec![-0.14, -0.12, f64::NAN],
+                vec![-0.03, -0.04, 0.03],
+            ],
+        };
+        let (shocks, _) = empirical_shocks_for_tags(
+            &matrix,
+            events,
+            &["banking"],
+            &["lehman-gfc-2008", "euro-crisis-2010", "svb-banking-2023"],
+        );
+        assert!(shocks.contains_key("SPY"));
+        assert!(shocks.contains_key("EWJ"));
+        assert!(
+            !shocks.contains_key("QUAL"),
+            "1/3 sparse pre-launch ETF must be omitted from median vector"
+        );
+
+        // Score a Japan-heavy book in RelativeBasis: EWJ -17% must pair with NEGATIVE P&L,
+        // NOT positive relative outperformance!
+        let mut holdings = IndexMap::new();
+        holdings.insert("7203.T".into(), 1.0);
+        let portfolio = Portfolio::new("Japan", "test", holdings, None).unwrap();
+        let betas_rel = BetaMatrix {
+            tickers: vec!["7203.T".into()],
+            factors: vec!["SPY".into(), "EWJ".into()],
+            rows: vec![vec![0.75, 0.85]],
+        };
+        let mut loadings = IndexMap::new();
+        loadings.insert("EWJ".into(), 0.72);
+        let basis = RelativeBasis {
+            market: "SPY".into(),
+            loadings,
+        };
+        let mut sc_shocks = IndexMap::new();
+        sc_shocks.insert("SPY".into(), -0.34);
+        sc_shocks.insert("EWJ".into(), -0.17);
+        let resp = score_stress_pack_in_basis(
+            &portfolio,
+            &betas_rel,
+            Some(&basis),
+            &[StressScenarioSpec {
+                key: "covid".into(),
+                name: "COVID".into(),
+                text: "crash".into(),
+                source: "historical_median".into(),
+                shocks: sc_shocks,
+                analog_ids: vec![],
+                narrative_summary: None,
+            }],
+            "2026-12-11",
+            None,
+            None,
+        );
+        let row = &resp.scenarios[0];
+        let ewj = row.top_drivers.iter().find(|d| d.factor == "EWJ").unwrap();
+        assert!((ewj.shock - (-0.17)).abs() < 1e-12);
+        assert!(
+            ewj.pnl < 0.0,
+            "EWJ -17% must produce negative absolute P&L on long Japan book; got {}",
+            ewj.pnl
+        );
+        let driver_sum: f64 = row.top_drivers.iter().map(|d| d.pnl).sum();
+        assert!((driver_sum - row.total_pnl).abs() < 1e-12);
     }
 }

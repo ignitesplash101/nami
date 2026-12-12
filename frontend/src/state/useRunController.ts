@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { decomposeScenarioStream, runScenarioStream } from "../api";
 import type { RunScenarioPayload } from "../api";
 import { createRunLifecycle } from "../runLifecycle";
@@ -89,9 +89,9 @@ export function useRunController(opts: {
     }
   }
 
-  function handleCancelRun() {
+  const handleCancelRun = useCallback(() => {
     runLifecycle.cancel();
-  }
+  }, [runLifecycle]);
 
   async function handleDecompose() {
     const source = opts.getDecomposeSource();
@@ -121,9 +121,9 @@ export function useRunController(opts: {
     }
   }
 
-  function handleCancelDecompose() {
+  const handleCancelDecompose = useCallback(() => {
     decomposeLifecycle.cancel();
-  }
+  }, [decomposeLifecycle]);
 
   return {
     isRunning,

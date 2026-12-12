@@ -5,6 +5,7 @@ import {
   formatPercent,
   hasCorrelationCrossCredit
 } from "../charts";
+import { formatFactorShock } from "../factors";
 import { FullscreenButton } from "../FullscreenButton";
 import { ChoiceGroup } from "../ChoiceGroup";
 import { useLanguage } from "../i18n";
@@ -125,7 +126,9 @@ export function MethodologyDiagnostics({
               return (
                 <tr key={row.factor} className={row.isCorrelationCredit ? "diagnostic-row" : ""}>
                   <td>{label}</td>
-                  <td className="num">{formatPercent(row.shockApplied)}</td>
+                  <td className="num">
+                    {formatFactorShock(row.factor, row.shockApplied, factorMeta, 2)}
+                  </td>
                   <td className="num">{formatPercent(row.contribution)}</td>
                 </tr>
               );

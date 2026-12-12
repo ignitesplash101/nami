@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { Table2, Trash2, Upload } from "lucide-react";
 import { toApiError, validatePortfolio } from "../api";
@@ -7,7 +7,14 @@ import { formatPercent, normalizeTicker } from "../charts";
 import { holdingsFromRows, parseCsv } from "../holdings";
 import type { HoldingRow, HoldingUnits, PortfolioMode } from "../holdings";
 import { useLanguage } from "../i18n";
-import type { AccessResponse, SamplePortfolio } from "../types";
+import type { AccessResponse, SamplePortfolio, SavedPortfolioRecord } from "../types";
+
+const AdminSavedPortfolioView = lazy(() =>
+  import("./AdminPortfolioControls").then((m) => ({ default: m.AdminSavedPortfolioView }))
+);
+const AdminCustomSaveBar = lazy(() =>
+  import("./AdminPortfolioControls").then((m) => ({ default: m.AdminCustomSaveBar }))
+);
 
 export function PortfolioPanel({
   access,
@@ -24,7 +31,18 @@ export function PortfolioPanel({
   customUnits,
   setCustomUnits,
   customBenchmark,
-  setCustomBenchmark
+  setCustomBenchmark,
+  savedPortfolios = [],
+  savedPortfolioId = null,
+  onSelectSavedPortfolio,
+  onEditSavedPortfolio,
+  onCreateNewPortfolio,
+  onManageLibrary,
+  editingSavedPortfolio = null,
+  onSavedPortfolioSaved,
+  onUnlinkEditingPortfolio,
+  navInput,
+  onForbidden
 }: {
   access: AccessResponse | null;
   portfolioSelectRef?: RefObject<HTMLSelectElement>;
@@ -41,6 +59,17 @@ export function PortfolioPanel({
   setCustomUnits: (units: HoldingUnits) => void;
   customBenchmark: string;
   setCustomBenchmark: (ticker: string) => void;
+  savedPortfolios?: SavedPortfolioRecord[];
+  savedPortfolioId?: string | null;
+  onSelectSavedPortfolio?: (id: string) => void;
+  onEditSavedPortfolio?: (rec: SavedPortfolioRecord) => void;
+  onCreateNewPortfolio?: () => void;
+  onManageLibrary?: () => void;
+  editingSavedPortfolio?: SavedPortfolioRecord | null;
+  onSavedPortfolioSaved?: (rec: SavedPortfolioRecord) => void;
+  onUnlinkEditingPortfolio?: () => void;
+  navInput?: string;
+  onForbidden?: () => void;
 }) {
   const { lang, ja, t } = useLanguage();
   const selected = portfolios.find((portfolio) => portfolio.key === portfolioKey);
@@ -94,25 +123,39 @@ export function PortfolioPanel({
   const admin = Boolean(access?.permissions.custom_portfolio);
   const weightSumInfo = (() => {
     if (isShares) return null;
-    let total = 0;
+    let net = 0;
+    let gross = 0;
     let count = 0;
-    for (const row of customRows) {
-      if (!normalizeTicker(row.ticker)) continue;
-      const val = Number(row.weight);
-      if (Number.isFinite(val) && val > 0) {
-        total += val;
+    let hasShort = false;
+    for (const val of Object.values(holdingsFromRows(customRows))) {
+      if (Number.isFinite(val) && val !== 0) {
+        net += val;
+        gross += Math.abs(val);
+        if (val < 0) hasShort = true;
         count += 1;
       }
     }
     if (count === 0) return null;
-    const isPctScale = total > 2;
-    const pctDisplay = isPctScale ? total : total * 100;
-    const balanced = Math.abs(pctDisplay - 100) <= 0.5;
-    return { total, isPctScale, pctDisplay, balanced };
+    const isPctScale = hasShort ? gross > 5 : net > 2;
+    const pctDisplay = isPctScale ? net : net * 100;
+    const grossPctDisplay = isPctScale ? gross : gross * 100;
+    const isFunded = Math.abs(pctDisplay - 100) <= 0.5 && grossPctDisplay <= 500;
+    const isDollarNeutral =
+      hasShort && Math.abs(pctDisplay) <= 0.5 && grossPctDisplay >= 10 && grossPctDisplay <= 500;
+    const balanced = hasShort ? isFunded || isDollarNeutral : Math.abs(pctDisplay - 100) <= 0.5;
+    return {
+      total: net,
+      gross,
+      hasShort,
+      isPctScale,
+      pctDisplay,
+      grossPctDisplay,
+      balanced
+    };
   })();
 
   function normalizeCustomWeights() {
-    if (!weightSumInfo || weightSumInfo.total <= 0) return;
+    if (!weightSumInfo || weightSumInfo.hasShort || weightSumInfo.total <= 0) return;
     const targetScale = weightSumInfo.isPctScale ? 100 : 1;
     const digits = weightSumInfo.isPctScale ? 2 : 4;
     const next = customRows.map((row) => {
@@ -133,12 +176,13 @@ export function PortfolioPanel({
       </div>
       {admin ? (
         <ChoiceGroup<PortfolioMode>
-          ariaLabel="Portfolio source"
+          ariaLabel={lang === "ja" ? "ポートフォリオ種別" : "Portfolio source"}
           className="segmented"
           value={portfolioMode}
           onChange={setPortfolioMode}
           options={[
             { key: "sample", label: t("Sample") },
+            { key: "saved", label: t("My portfolios") },
             { key: "custom", label: t("Custom") }
           ]}
         />
@@ -168,6 +212,20 @@ export function PortfolioPanel({
           ) : null}
           <MiniHoldings holdings={selected?.holdings ?? {}} />
         </>
+      ) : portfolioMode === "saved" ? (
+        <Suspense fallback={null}>
+          <AdminSavedPortfolioView
+            portfolioSelectRef={portfolioSelectRef}
+            savedPortfolios={savedPortfolios}
+            savedPortfolioId={savedPortfolioId}
+            onSelectSavedPortfolio={(id) => onSelectSavedPortfolio?.(id)}
+            onEditSavedPortfolio={(rec) => onEditSavedPortfolio?.(rec)}
+            onCreateNewPortfolio={() =>
+              onCreateNewPortfolio ? onCreateNewPortfolio() : setPortfolioMode("custom")
+            }
+            onManageLibrary={onManageLibrary}
+          />
+        </Suspense>
       ) : (
         <>
           <label>
@@ -184,7 +242,7 @@ export function PortfolioPanel({
             />
           </label>
           <ChoiceGroup<HoldingUnits>
-            ariaLabel="Holding units"
+            ariaLabel={lang === "ja" ? "保有数量の単位" : "Holding units"}
             className="segmented"
             value={customUnits}
             onChange={(units) => {
@@ -257,11 +315,15 @@ export function PortfolioPanel({
           {weightSumInfo ? (
             <div className={`weight-total-bar ${weightSumInfo.balanced ? "is-ok" : "is-warn"}`}>
               <span>
-                {lang === "ja"
-                  ? `合計ウェイト: ${weightSumInfo.pctDisplay.toFixed(1)}%`
-                  : `Total weight: ${weightSumInfo.pctDisplay.toFixed(1)}%`}
+                {weightSumInfo.hasShort
+                  ? lang === "ja"
+                    ? `ネット: ${weightSumInfo.pctDisplay.toFixed(1)}% · グロス: ${weightSumInfo.grossPctDisplay.toFixed(1)}%`
+                    : `Net: ${weightSumInfo.pctDisplay.toFixed(1)}% · Gross: ${weightSumInfo.grossPctDisplay.toFixed(1)}%`
+                  : lang === "ja"
+                    ? `合計ウェイト: ${weightSumInfo.pctDisplay.toFixed(1)}%`
+                    : `Total weight: ${weightSumInfo.pctDisplay.toFixed(1)}%`}
               </span>
-              {!weightSumInfo.balanced ? (
+              {!weightSumInfo.balanced && !weightSumInfo.hasShort ? (
                 <button
                   type="button"
                   className="weight-normalize-btn"
@@ -319,9 +381,30 @@ export function PortfolioPanel({
             </div>
           ) : (
             <p className="muted">
-              {t("Weights may be decimals near 1.0 or percentages near 100.")}
+              {lang === "ja"
+                ? "ウェイトは合計1.0の小数または100%表記で入力可能。ショート（負ウェイト）による130/30やドル中立ブックにも対応。"
+                : "Weights may be decimals near 1.0 or percentages near 100. Negative weights are supported for funded long/short (e.g. 130/30) and dollar-neutral books."}
             </p>
           )}
+          {onSavedPortfolioSaved ? (
+            <Suspense fallback={null}>
+              <AdminCustomSaveBar
+                customName={customName}
+                customRows={customRows}
+                customUnits={customUnits}
+                customBenchmark={customBenchmark}
+                navInput={navInput}
+                editingPortfolio={editingSavedPortfolio}
+                onReplaceRows={(rows) => {
+                  updateCustomRows(rows);
+                  void validateCustom(rows);
+                }}
+                onSaved={onSavedPortfolioSaved}
+                onUnlinkEditing={onUnlinkEditingPortfolio}
+                onForbidden={onForbidden}
+              />
+            </Suspense>
+          ) : null}
         </>
       )}
     </section>
@@ -342,7 +425,7 @@ export function summarizeTopHoldings(
   const entries = Object.entries(holdings)
     .map(([ticker, weight]) => ({ ticker, weight: Number(weight) }))
     .sort((left, right) => {
-      const byWeight = right.weight - left.weight;
+      const byWeight = Math.abs(right.weight) - Math.abs(left.weight);
       if (byWeight !== 0) return byWeight;
       if (left.ticker < right.ticker) return -1;
       if (left.ticker > right.ticker) return 1;
@@ -370,7 +453,7 @@ function MiniHoldings({ holdings }: { holdings: Record<string, number> }) {
     return <p className="muted mini-holdings-empty">{t("No holdings available.")}</p>;
   }
 
-  const largest = Math.max(...summary.rows.map((row) => row.weight), 0);
+  const largest = Math.max(...summary.rows.map((row) => Math.abs(row.weight)), 0);
   return (
     <div className="mini-holdings">
       <p className="mini-holdings-summary">
@@ -381,13 +464,13 @@ function MiniHoldings({ holdings }: { holdings: Record<string, number> }) {
       </p>
       <ol
         className={`mini-holdings-list${expanded ? " is-expanded" : ""}`}
-        aria-label="Largest holdings"
+        aria-label={lang === "ja" ? "主要保有銘柄" : "Largest holdings"}
       >
         {summary.rows.map((row) => (
           <li key={row.ticker}>
             <span className="mini-holding-ticker">{row.ticker}</span>
             <span className="mini-holding-bar" aria-hidden="true">
-              <span style={{ width: `${largest > 0 ? (row.weight / largest) * 100 : 0}%` }} />
+              <span style={{ width: `${largest > 0 ? (Math.abs(row.weight) / largest) * 100 : 0}%` }} />
             </span>
             <span className="mini-holding-weight">{formatPercent(row.weight, 1)}</span>
           </li>

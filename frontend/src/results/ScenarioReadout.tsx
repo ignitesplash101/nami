@@ -70,7 +70,10 @@ export const ScenarioReadout = memo(function ScenarioReadout({
       : readout.headline;
 
   return (
-    <section className={`scenario-readout ${toneClass}`} aria-label="Impact summary">
+    <section
+      className={`scenario-readout ${toneClass}`}
+      aria-label={lang === "ja" ? "影響サマリー" : "Impact summary"}
+    >
       <p className="readout-eyebrow">{t("Impact summary")}</p>
       <p className="readout-headline">{headline}</p>
       <div className="readout-body">
@@ -85,7 +88,7 @@ export const ScenarioReadout = memo(function ScenarioReadout({
                 ? formatCurrency((nav ?? 0) * readout.idioBand, currency)
                 : formatPercent(readout.idioBand)}{" "}
               {t("single-name noise")}
-              <InfoTip label="About single-name noise">
+              <InfoTip label={lang === "ja" ? "個別銘柄ノイズについて" : "About single-name noise"}>
                 {singleNameGlossary.plain} {singleNameGlossary.detail}
               </InfoTip>
             </span>
@@ -104,7 +107,13 @@ export const ScenarioReadout = memo(function ScenarioReadout({
               <span className="readout-metric-label">
                 {t("Active vs {ticker}", { ticker: readout.benchmarkTicker })}
                 {Math.abs(readout.peripheryTotal) >= 0.005 ? (
-                  <InfoTip label={`About active return vs ${readout.benchmarkTicker}`}>
+                  <InfoTip
+                    label={
+                      lang === "ja"
+                        ? `対 ${readout.benchmarkTicker} 超過リターンについて`
+                        : `About active return vs ${readout.benchmarkTicker}`
+                    }
+                  >
                     {lang === "ja"
                       ? `個別銘柄ショック（${signedPercent(readout.peripheryTotal)}）はポートフォリオのみに適用され、${readout.benchmarkTicker} には適用されません。ファクターのみの対 ${readout.benchmarkTicker} アクティブ: ${signedPercent(readout.activeReturn - readout.peripheryTotal)}。`
                       : `Single-name periphery shocks (${signedPercent(readout.peripheryTotal)}) apply to this portfolio only, not to ${readout.benchmarkTicker}. Factor-only active vs ${readout.benchmarkTicker}: ${signedPercent(readout.activeReturn - readout.peripheryTotal)}.`}
@@ -134,7 +143,9 @@ export const ScenarioReadout = memo(function ScenarioReadout({
                 analogs: readout.analogCount,
                 citations: readout.citationCount
               })}
-              <InfoTip label="About the evidence">{eventsGlossary.plain}</InfoTip>
+              <InfoTip label={lang === "ja" ? "根拠について" : "About the evidence"}>
+                {eventsGlossary.plain}
+              </InfoTip>
             </span>
           </div>
         </div>

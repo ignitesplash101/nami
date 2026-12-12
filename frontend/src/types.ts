@@ -29,6 +29,8 @@ export interface SamplePortfolio {
 // ticker -> {sector, country} classification tags for exposure breakdowns.
 export type TickerMetadata = Record<string, { sector: string; country: string }>;
 
+export type FactorReturnUnit = "simple_return" | "yield_change" | "log_return";
+
 export interface FactorMetadata {
   key: string;
   ticker: string;
@@ -36,6 +38,7 @@ export interface FactorMetadata {
   short_label: string;
   display_name: string;
   description: string;
+  unit?: FactorReturnUnit;
 }
 
 export type FactorMetadataMap = Record<string, FactorMetadata>;
@@ -93,6 +96,7 @@ export interface NarrativeShapleyResult {
   subset_pnls: Record<string, number>;
   total_pnl: number;
   n_subsets_evaluated: number;
+  headline_gap?: number | null;
 }
 
 export interface ShockAdjustment {
@@ -117,7 +121,9 @@ export interface RiskDiagnostic {
     | "scenario_vs_replay"
     | "low_regression_dof"
     | "covariance_tension"
-    | "index_consistency";
+    | "index_consistency"
+    | "periphery_vol_outlier"
+    | "outside_analog_range";
   severity: "info" | "warning";
   message: string;
   factors: string[];
@@ -170,12 +176,15 @@ export interface SeverityLadder {
   best_pnl: number;
   n_banded: number;
   n_held: number;
+  mild_scale?: number | null;
+  severe_scale?: number | null;
 }
 
 export interface PnLUncertainty {
   band_1sigma: number;
   portfolio_idio_vol_weekly: number;
   horizon_weeks: number;
+  idio_vol_method?: string | null;
 }
 
 export interface ScenarioResult {
@@ -205,6 +214,8 @@ export interface ScenarioResult {
   pnl_uncertainty?: PnLUncertainty | null;
   // Envelope-constrained worst/base/best (Phase 26). Null/absent on older payloads.
   severity_ladder?: SeverityLadder | null;
+  // Conditional covariance completion & plausibility audit (Phase 58). Null on older payloads.
+  shock_completion?: ShockCompletionResponse | null;
   // Backdating metadata (added Phase 11). Defaults match live runs so older
   // cached payloads deserialize cleanly.
   requested_as_of_date: string | null;
@@ -304,13 +315,52 @@ export interface SavedScenarioRecord {
   reproducibility: ScenarioReproducibility;
 }
 
+export type PortfolioHoldingsMode = "weights" | "shares";
+
 export interface SavedPortfolioRecord {
   id: string;
   name: string;
   description: string;
   created_at: string;
+  updated_at?: string | null;
   created_by: string;
   owner_label: string | null;
+  holdings_mode?: PortfolioHoldingsMode;
+  holdings?: Record<string, number>;
+  position_quantities?: Record<string, number> | null;
+  benchmark?: string | null;
+  default_nav?: number | null;
+  reporting_currency?: string | null;
+  tags?: string[];
+  is_default?: boolean;
+}
+
+export interface SavePortfolioPayload {
+  name: string;
+  description?: string;
+  owner_label?: string | null;
+  holdings_mode?: PortfolioHoldingsMode;
+  holdings?: Record<string, number>;
+  position_quantities?: Record<string, number> | null;
+  benchmark?: string | null;
+  default_nav?: number | null;
+  reporting_currency?: string | null;
+  tags?: string[];
+  is_default?: boolean;
+}
+
+export interface UpdatePortfolioPayload {
+  name?: string;
+  description?: string;
+  owner_label?: string | null;
+  holdings_mode?: PortfolioHoldingsMode;
+  holdings?: Record<string, number>;
+  position_quantities?: Record<string, number> | null;
+  benchmark?: string | null;
+  default_nav?: number | null;
+  reporting_currency?: string | null;
+  tags?: string[];
+  is_default?: boolean;
 }
 
 export interface PortfolioSnapshotRecord {
@@ -360,6 +410,8 @@ export interface PortfolioValidationResponse {
   errors: string[];
   normalized_holdings: Record<string, number>;
   total_weight: number;
+  gross_exposure?: number | null;
+  net_exposure?: number | null;
 }
 
 // --- Free pre-scenario book profile — mirrors BookProfileResponse ---
@@ -419,6 +471,8 @@ export interface CuratedFactorStatus {
   cov_condition_number: number | null;
   storage_bytes: number | null;
   fred_as_of_date: string | null;
+  jgb_series_count?: number;
+  jgb_as_of_date?: string | null;
 }
 
 export interface StatusResponse {
@@ -528,6 +582,8 @@ export interface ShockCompletionResponse {
   mahalanobis_distance: number;
   dof: number;
   chi2_tail_prob: number;
+  student_t_tail_prob?: number | null;
+  tail_model?: string | null;
   plausibility_band: PlausibilityBand;
   shrinkage_delta: number;
   anchored_pnl: number | null;
@@ -614,5 +670,280 @@ export interface DisplayFxRatesResponse {
   source: string;
 }
 
-export type DisplayCurrency = "USD" | "JPY" | "EUR" | "GBP";
-export type DisplayUnits = "pct" | "usd" | "jpy" | "eur" | "gbp";
+export type DisplayCurrency = "USD" | "JPY" | "EUR" | "GBP" | "SGD" | "HKD";
+export type DisplayUnits = "pct" | Lowercase<DisplayCurrency>;
+
+// --- Multi-Horizon Macro Stress & Trajectory (Phase 59) ---
+
+export type HorizonWeightMode = "buy_and_hold" | "rebalanced";
+
+export interface HorizonSlotInput {
+  label: string;
+  horizon_weeks: number;
+}
+
+export interface HorizonCheckpointInput {
+  label: string;
+  horizon_weeks: number;
+  macro_anchors: Record<string, number>;
+  overrides: Record<string, number>;
+  periphery_shocks: Record<string, number>;
+  narrative_note?: string | null;
+}
+
+export interface RollingEnvelopeRow {
+  factor: string;
+  horizon_weeks: number;
+  n_windows: number;
+  n_valid_weeks: number;
+  n_effective_blocks: number;
+  banded: boolean;
+  min: number;
+  p05: number;
+  p10: number;
+  median: number;
+  p90: number;
+  p95: number;
+  max: number;
+}
+
+export interface HorizonPlausibilitySummary {
+  mahalanobis_distance: number;
+  dof: number;
+  chi2_tail_prob: number;
+  student_t_tail_prob: number;
+  plausibility_band: PlausibilityBand;
+  tensioned_shocks: TensionedFactorShock[];
+  variance_model: string;
+}
+
+export interface HorizonCheckpointResult {
+  label: string;
+  horizon_weeks: number;
+  dt_weeks: number;
+  macro_anchors: Record<string, number>;
+  overrides: Record<string, number>;
+  periphery_shocks: Record<string, number>;
+  completed_shocks: Record<string, number>;
+  implied_shocks: Record<string, number>;
+  macro_only_completed_shocks: Record<string, number>;
+  leg_shocks: Record<string, number>;
+  cumulative_pnl: number;
+  leg_pnl: number;
+  linear_cumulative_pnl: number;
+  limited_liability_floor_delta: number;
+  macro_implied_cumulative_pnl: number;
+  override_delta_cumulative_pnl: number;
+  periphery_cumulative_pnl: number;
+  macro_implied_leg_pnl: number;
+  override_delta_leg_pnl: number;
+  periphery_leg_pnl: number;
+  benchmark_cumulative_pnl: number | null;
+  active_return: number | null;
+  drawdown_from_peak: number;
+  idio_band_1sigma: number;
+  idio_vol_method: string;
+  by_factor_cumulative: Record<string, number>;
+  by_factor_leg: Record<string, number>;
+  by_group_cumulative: Record<string, number>;
+  by_group_leg: Record<string, number>;
+  by_ticker_cumulative_pnl: Record<string, number>;
+  by_ticker_cumulative_return: Record<string, number>;
+  by_ticker_notional: Record<string, number>;
+  cumulative_plausibility: HorizonPlausibilitySummary;
+  leg_plausibility: HorizonPlausibilitySummary;
+  rolling_envelope_breaches: string[];
+  narrative_note: string | null;
+}
+
+export interface HorizonHoldingTrajectory {
+  ticker: string;
+  initial_weight: number;
+  cumulative_pnls: number[];
+  cumulative_returns: number[];
+  max_drawdown: number;
+  trough_horizon: string;
+  terminal_pnl: number;
+  terminal_return: number;
+}
+
+export interface HorizonPathSummary {
+  trough_pnl: number;
+  trough_drawdown: number;
+  trough_horizon: string;
+  terminal_pnl: number;
+  terminal_active_return: number | null;
+  peak_driver_factor: string | null;
+  peak_driver_pnl: number | null;
+  any_limited_liability_floor: boolean;
+  n_horizons: number;
+}
+
+export interface HorizonPathResponse {
+  portfolio_name: string;
+  portfolio_key: string;
+  portfolio_holdings: Record<string, number>;
+  as_of: string;
+  weight_mode: HorizonWeightMode;
+  is_dollar_neutral: boolean;
+  benchmark_ticker: string | null;
+  scenario_text: string;
+  narrative: string;
+  macro_assumptions: string[];
+  citations: Citation[];
+  checkpoints: HorizonCheckpointResult[];
+  holdings_trajectory: HorizonHoldingTrajectory[];
+  summary: HorizonPathSummary;
+  rolling_envelopes: Record<string, RollingEnvelopeRow[]>;
+  diagnostics: RiskDiagnostic[];
+  shrinkage_delta: number;
+  source_mode: "llm" | "sandbox" | "merged" | string;
+  language: SupportedLanguage;
+  cache_key: string | null;
+  disclaimer: string;
+}
+
+// --- Phase 63: Admin-Only Factor-Risk & Stress-Aware Portfolio Optimizer ---
+
+export type OptimizationGoal =
+  | "min_volatility"
+  | "risk_parity"
+  | "stress_hardened"
+  | "factor_target"
+  | "max_sharpe"
+  | "track_benchmark";
+
+export type OptimizationBookMode = "long_only" | "funded_long_short" | "dollar_neutral";
+
+export interface OptimizerBound {
+  min?: number | null;
+  max?: number | null;
+  target?: number | null;
+}
+
+export interface OptimizerView {
+  ticker: string;
+  expected_return_annual: number;
+  confidence?: number;
+  vs_ticker?: string | null;
+}
+
+export interface PortfolioOptimizePayload {
+  saved_portfolio_id?: string | null;
+  portfolio_key?: string | null;
+  portfolio_holdings?: Record<string, number> | null;
+  portfolio_name?: string | null;
+  benchmark?: string | null;
+  portfolio_nav?: number | null;
+  as_of_date?: string | null;
+  goal: OptimizationGoal;
+  book_mode: OptimizationBookMode;
+  candidate_tickers?: string[];
+  max_weight?: number | null;
+  min_weight?: number | null;
+  max_gross_exposure?: number | null;
+  max_turnover?: number | null;
+  min_position_weight?: number;
+  transaction_cost_bps?: number;
+  risk_aversion?: number | null;
+  factor_bounds?: Record<string, OptimizerBound>;
+  ticker_bounds?: Record<string, OptimizerBound>;
+  locked_tickers?: string[];
+  excluded_tickers?: string[];
+  max_stress_loss?: number | null;
+  stress_scenario_keys?: string[];
+  custom_stress_shocks?: Record<string, number> | null;
+  views?: OptimizerView[];
+  include_frontier?: boolean;
+}
+
+export interface OptimizerConstraintDiagnostic {
+  constraint: string;
+  status: "satisfied" | "binding" | "relaxed" | string;
+  target: string;
+  achieved: string;
+  message: string;
+}
+
+export interface OptimizerPortfolioSummary {
+  holdings: Record<string, number>;
+  annualized_vol: number;
+  factor_vol: number;
+  specific_vol: number;
+  factor_risk_share: number;
+  expected_return_annual: number;
+  sharpe_ratio: number;
+  tracking_error: number | null;
+  diversification_ratio: number;
+  effective_n_weights: number;
+  effective_n_risk: number;
+  gross_exposure: number;
+  net_exposure: number;
+  worst_stress_pnl: number;
+  worst_stress_name: string;
+  cvar_stress_pnl: number;
+  factor_exposures: Record<string, number>;
+  factor_risk_by_group: Record<string, number>;
+  risk_contribution_by_ticker: Record<string, number>;
+}
+
+export interface OptimizerTradeRow {
+  ticker: string;
+  current_weight: number;
+  optimized_weight: number;
+  delta_weight: number;
+  current_risk_share: number;
+  optimized_risk_share: number;
+  marginal_risk: number;
+  implied_return_annual: number;
+  notional_delta_usd: number | null;
+  action: "buy" | "sell" | "add_hedge" | "exit" | "short" | "cover" | "hold" | string;
+  is_candidate: boolean;
+}
+
+export interface OptimizerStressComparisonRow {
+  key: string;
+  name: string;
+  current_pnl: number;
+  optimized_pnl: number;
+  delta_pnl: number;
+  is_custom: boolean;
+}
+
+export interface OptimizerFrontierPoint {
+  detail?: {
+    summary: OptimizerPortfolioSummary;
+    trades: OptimizerTradeRow[];
+    stress_comparison: OptimizerStressComparisonRow[];
+  };
+  label: string;
+  turnover: number;
+  annualized_vol: number;
+  expected_return_annual: number;
+  worst_stress_pnl: number;
+  tracking_error: number | null;
+  holdings: Record<string, number>;
+}
+
+export interface PortfolioOptimizeResponse {
+  portfolio_name: string;
+  as_of: string;
+  goal: OptimizationGoal;
+  book_mode: OptimizationBookMode;
+  benchmark_ticker: string | null;
+  portfolio_nav: number | null;
+  feasible: boolean;
+  solver_status: string;
+  solver_iterations: number;
+  warnings: string[];
+  constraint_diagnostics: OptimizerConstraintDiagnostic[];
+  current: OptimizerPortfolioSummary;
+  optimized: OptimizerPortfolioSummary;
+  trades: OptimizerTradeRow[];
+  turnover_one_way: number;
+  estimated_cost_bps: number;
+  estimated_cost_usd: number | null;
+  stress_comparison: OptimizerStressComparisonRow[];
+  frontier: OptimizerFrontierPoint[];
+  disclaimer: string;
+}
