@@ -4,7 +4,8 @@ use chrono::{DateTime, Duration, Utc};
 use indexmap::IndexMap;
 use nami_core::errors::{NamiError, Result};
 use nami_core::schemas::{
-    MetricsDay, MetricsErrorCount, MetricsKeyCount, MetricsPathCount, MetricsTotals,
+    InterestFeature, MetricsDay, MetricsErrorCount, MetricsInterestCount, MetricsKeyCount,
+    MetricsPathCount, MetricsTotals,
 };
 use nami_core::traits::AccessTokenProvider;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,9 @@ pub const LATENCY_EXCLUDED_PATHS: [&str; 2] = [
 /// Endpoints counted as scenario runs in feature-usage metrics.
 pub const RUN_PATHS: [&str; 2] = ["/api/scenarios/run", "/api/scenarios/run-stream"];
 
+/// Endpoint recording anonymous, allowlisted visitor feature-interest signals.
+pub const INTEREST_PATH: &str = "/api/interest";
+
 /// Cloud Logging REST API v2 entries:list endpoint.
 pub const CLOUD_LOGGING_LIST_URL: &str = "https://logging.googleapis.com/v2/entries:list";
 
@@ -41,6 +45,7 @@ pub struct LogEntry {
     pub access_mode: Option<String>,
     pub scenario_key: Option<String>,
     pub portfolio_key: Option<String>,
+    pub interest_feature: Option<String>,
     pub cache_hit: Option<bool>,
     pub synthetic: bool,
 }
@@ -56,6 +61,7 @@ pub struct MetricsWindow {
     pub top_paths: Vec<MetricsPathCount>,
     pub scenario_runs: Vec<MetricsKeyCount>,
     pub portfolio_runs: Vec<MetricsKeyCount>,
+    pub interest_signals: Vec<MetricsInterestCount>,
     pub status_counts: IndexMap<String, usize>,
     pub top_errors: Vec<MetricsErrorCount>,
     pub totals: MetricsTotals,
@@ -106,6 +112,9 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
     let mut paths: HashMap<&str, usize> = HashMap::new();
     let mut scenarios: HashMap<&str, usize> = HashMap::new();
     let mut portfolios: HashMap<&str, usize> = HashMap::new();
+    let mut interest_by_feature: HashMap<&str, (usize, HashSet<&str>)> = HashMap::new();
+    let mut interest_visitors_all: HashSet<&str> = HashSet::new();
+    let mut interest_total_clicks: usize = 0;
     let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
     let mut errors: HashMap<(&str, u16), usize> = HashMap::new();
     let mut latencies: Vec<f64> = Vec::new();
@@ -161,6 +170,19 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
                 }
             }
         }
+        if entry.path == INTEREST_PATH && entry.status == 200 {
+            if let Some(ref feature) = entry.interest_feature {
+                if InterestFeature::is_valid_key(feature) {
+                    let (clicks, visitors) = interest_by_feature
+                        .entry(feature.as_str())
+                        .or_insert_with(|| (0, HashSet::new()));
+                    *clicks += 1;
+                    visitors.insert(entry.ip_hash.as_str());
+                    interest_visitors_all.insert(entry.ip_hash.as_str());
+                    interest_total_clicks += 1;
+                }
+            }
+        }
     }
 
     let daily: Vec<MetricsDay> = per_day
@@ -206,6 +228,21 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
         .collect();
     portfolio_runs.sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| a.key.cmp(&b.key)));
 
+    let mut interest_signals: Vec<MetricsInterestCount> = interest_by_feature
+        .into_iter()
+        .map(|(feature, (clicks, visitors))| MetricsInterestCount {
+            feature: feature.to_string(),
+            clicks,
+            unique_visitors: visitors.len(),
+        })
+        .collect();
+    interest_signals.sort_by(|a, b| {
+        b.unique_visitors
+            .cmp(&a.unique_visitors)
+            .then_with(|| b.clicks.cmp(&a.clicks))
+            .then_with(|| a.feature.cmp(&b.feature))
+    });
+
     let status_counts: IndexMap<String, usize> = statuses.into_iter().collect();
 
     let mut top_errors: Vec<MetricsErrorCount> = errors
@@ -249,6 +286,7 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
         top_paths,
         scenario_runs,
         portfolio_runs,
+        interest_signals,
         status_counts,
         top_errors,
         totals: MetricsTotals {
@@ -267,6 +305,8 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
                 .iter()
                 .map(|p| (*p).to_string())
                 .collect(),
+            interest_unique_visitors: interest_visitors_all.len(),
+            interest_total_clicks,
         },
     }
 }
@@ -353,6 +393,11 @@ pub fn parse_entry(payload: &Value, timestamp: Option<DateTime<Utc>>) -> Option<
             .map(str::to_string),
         portfolio_key: obj
             .get("portfolio_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        interest_feature: obj
+            .get("interest_feature")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
@@ -513,6 +558,7 @@ mod tests {
             access_mode: None,
             scenario_key: None,
             portfolio_key: None,
+            interest_feature: None,
             cache_hit: None,
             synthetic: false,
         }
@@ -915,5 +961,36 @@ mod tests {
         assert!(matches!(err_503, NamiError::Unavailable(_)));
 
         server.abort();
+    }
+
+    #[test]
+    fn interest_signals_aggregate_deduped_unique_visitors_and_ignore_invalid_or_failed() {
+        let mut a1 = entry("2026-12-12", INTEREST_PATH, 200, 1.2, "v1_hash");
+        a1.interest_feature = Some("portfolio_optimizer".to_string());
+        let mut a2 = entry("2026-12-12", INTEREST_PATH, 200, 1.1, "v1_hash");
+        a2.interest_feature = Some("portfolio_optimizer".to_string());
+        let mut a3 = entry("2026-12-12", INTEREST_PATH, 200, 1.0, "v2_hash");
+        a3.interest_feature = Some("portfolio_optimizer".to_string());
+        let mut b1 = entry("2026-12-12", INTEREST_PATH, 200, 1.0, "v1_hash");
+        b1.interest_feature = Some("self_host_repo".to_string());
+        let mut ignored_err = entry("2026-12-12", INTEREST_PATH, 429, 0.5, "v3_hash");
+        ignored_err.interest_feature = Some("custom_portfolios".to_string());
+        let mut ignored_bad_key = entry("2026-12-12", INTEREST_PATH, 200, 0.5, "v4_hash");
+        ignored_bad_key.interest_feature = Some("arbitrary_pii".to_string());
+
+        let window = aggregate(&[a1, a2, a3, b1, ignored_err, ignored_bad_key], 7, false);
+        assert_eq!(window.totals.interest_unique_visitors, 2);
+        assert_eq!(window.totals.interest_total_clicks, 4);
+        assert_eq!(window.interest_signals.len(), 2);
+        assert_eq!(window.interest_signals[0].feature, "portfolio_optimizer");
+        assert_eq!(window.interest_signals[0].unique_visitors, 2);
+        assert_eq!(window.interest_signals[0].clicks, 3);
+        assert_eq!(window.interest_signals[1].feature, "self_host_repo");
+        assert_eq!(window.interest_signals[1].unique_visitors, 1);
+        assert_eq!(window.interest_signals[1].clicks, 1);
+
+        let serialized = serde_json::to_string(&window).unwrap();
+        assert!(!serialized.contains("v1_hash"));
+        assert!(!serialized.contains("v2_hash"));
     }
 }

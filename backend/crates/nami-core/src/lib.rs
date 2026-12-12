@@ -5,12 +5,16 @@ pub mod disclaimers;
 pub mod errors;
 pub mod events;
 pub mod hashing;
+pub mod instruments;
 pub mod matrix;
 pub mod portfolio;
+pub mod predictive_stress;
 pub mod samples;
 pub mod schemas;
+pub mod security;
 pub mod traits;
 pub mod universe;
+pub mod wealth;
 
 pub const NAMI_ENGINE_VERSION: &str = "0.2.0";
 pub const PROMPT_VERSION: &str = "v15";

@@ -621,8 +621,14 @@ pub async fn complete_horizon_path(
         body.saved_portfolio_id.as_deref(),
         body.portfolio_key.as_deref(),
     );
+    let group_id = body
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if mode == "visitor"
         && (saved_id.is_some()
+            || group_id.is_some()
             || body.portfolio_holdings.is_some()
             || body.portfolio_name.is_some()
             || body.benchmark.is_some())
@@ -632,8 +638,56 @@ pub async fn complete_horizon_path(
         ));
     }
 
-    let (portfolio, portfolio_key): (Portfolio, String) = if let Some(id) = saved_id {
-        resolve_saved_portfolio_as_weights(&state, id, body.as_of_date).await?
+    let mut mtm_nav_override: Option<f64> = body.portfolio_nav;
+    let mut mtm_ccy_override: Option<String> = body.reporting_currency.clone();
+
+    let (portfolio, portfolio_key): (Portfolio, String) = if let Some(gid) = group_id {
+        let sel = nami_core::wealth::UnifiedPortfolioSelector {
+            group_id: Some(gid.to_string()),
+            reporting_currency: body.reporting_currency.clone(),
+            as_of_date: body.as_of_date,
+            include_proxies: true,
+            ..Default::default()
+        };
+        let (resolved, val) = crate::wealth_service::evaluate_selector_mtm(
+            &state,
+            &sel,
+            std::collections::HashMap::new(),
+        )
+        .await?;
+        mtm_nav_override = Some(val.nav);
+        mtm_ccy_override = Some(val.reporting_currency.clone());
+        let p = crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark)?;
+        (p, format!("group:{gid}"))
+    } else if let Some(id) = saved_id {
+        let sel = nami_core::wealth::UnifiedPortfolioSelector {
+            portfolio_id: Some(id.to_string()),
+            reporting_currency: body.reporting_currency.clone(),
+            as_of_date: body.as_of_date,
+            include_proxies: true,
+            ..Default::default()
+        };
+        if let Ok((resolved, val)) = crate::wealth_service::evaluate_selector_mtm(
+            &state,
+            &sel,
+            std::collections::HashMap::new(),
+        )
+        .await
+        {
+            if let Ok(p) =
+                crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark)
+            {
+                if val.nav.is_finite() && val.nav.abs() > 0.0 {
+                    mtm_nav_override = Some(val.nav);
+                    mtm_ccy_override = Some(val.reporting_currency.clone());
+                }
+                (p, format!("saved:{id}"))
+            } else {
+                resolve_saved_portfolio_as_weights(&state, id, body.as_of_date).await?
+            }
+        } else {
+            resolve_saved_portfolio_as_weights(&state, id, body.as_of_date).await?
+        }
     } else if let Some(ref raw_holdings) = body.portfolio_holdings {
         let (holdings, errors) = validate_holdings(raw_holdings);
         if !errors.is_empty() {
@@ -684,7 +738,7 @@ pub async fn complete_horizon_path(
         .collect();
 
     let effective_benchmark = body.benchmark.as_deref().or(portfolio.benchmark.as_deref());
-    let resp = compute_horizon_path_free(
+    let mut resp = compute_horizon_path_free(
         &state.deps,
         &portfolio,
         &portfolio_key,
@@ -698,6 +752,13 @@ pub async fn complete_horizon_path(
     )
     .await
     .map_err(map_free_engine_error)?;
+
+    if mode != "visitor" {
+        if let Some(nav) = mtm_nav_override.filter(|v| v.is_finite() && *v > 0.0) {
+            resp.portfolio_nav = Some(nav);
+            resp.reporting_currency = mtm_ccy_override.or_else(|| Some("USD".to_string()));
+        }
+    }
 
     Ok(Json(resp))
 }
@@ -836,6 +897,40 @@ pub async fn optimize_portfolio_route(
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Portfolio optimization")?;
     state.check_llm_limit(&ctx)?;
+
+    let use_wealth_pipeline = body.group_id.is_some()
+        || body.saved_portfolio_id.is_some()
+        || body
+            .portfolio_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("saved:") || k.starts_with("group:"))
+        || body.household_constraints.is_some()
+        || body.share_rounding_mode.is_some()
+        || body.reporting_currency.is_some();
+
+    if use_wealth_pipeline {
+        let target_id = format!(
+            "{}:{}",
+            body.group_id
+                .as_deref()
+                .or(body.saved_portfolio_id.as_deref())
+                .or(body.portfolio_key.as_deref())
+                .unwrap_or("custom"),
+            body.goal.as_str()
+        );
+        let resp =
+            crate::wealth_service::run_wealth_optimization(&state, &body, &NoopProgress).await?;
+        state
+            .audit(
+                "portfolio.optimize",
+                "portfolio",
+                Some(target_id),
+                Some(&ctx),
+            )
+            .await;
+        return Ok(Json(resp));
+    }
+
     let req = resolve_optimize_engine_request(&state, body).await?;
     let target_id = format!("{}:{}", req.portfolio_key, req.goal.as_str());
 
@@ -865,6 +960,75 @@ pub async fn optimize_portfolio_stream(
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Portfolio optimization")?;
     state.check_llm_limit(&ctx)?;
+
+    let use_wealth_pipeline = body.group_id.is_some()
+        || body.saved_portfolio_id.is_some()
+        || body
+            .portfolio_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("saved:") || k.starts_with("group:"))
+        || body.household_constraints.is_some()
+        || body.share_rounding_mode.is_some()
+        || body.reporting_currency.is_some();
+
+    if use_wealth_pipeline {
+        let (tx, rx) = sse_channel();
+        let state_bg = state.clone();
+        let ctx_bg = ctx.clone();
+        let target_id = format!(
+            "{}:{}",
+            body.group_id
+                .as_deref()
+                .or(body.saved_portfolio_id.as_deref())
+                .or(body.portfolio_key.as_deref())
+                .unwrap_or("custom"),
+            body.goal.as_str()
+        );
+        let handle = tokio::spawn(async move {
+            let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
+            match crate::wealth_service::run_wealth_optimization(&state_bg, &body, &sink).await {
+                Ok(resp) => {
+                    state_bg
+                        .audit(
+                            "portfolio.optimize",
+                            "portfolio",
+                            Some(target_id),
+                            Some(&ctx_bg),
+                        )
+                        .await;
+                    match serde_json::to_value(resp) {
+                        Ok(val) => {
+                            let _ = tx.send(SseEvent::Done { result: val }).await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(SseEvent::Error {
+                                    message: format!("Failed to serialize optimizer result: {err}"),
+                                    code: None,
+                                })
+                                .await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = err
+                        .body
+                        .get("detail")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Portfolio optimization failed.")
+                        .to_string();
+                    let _ = tx
+                        .send(SseEvent::Error {
+                            message: msg,
+                            code: err.code,
+                        })
+                        .await;
+                }
+            }
+        });
+        return Ok(sse_response_from_rx_abort_on_drop(rx, handle));
+    }
+
     let req = resolve_optimize_engine_request(&state, body).await?;
 
     let (tx, rx) = sse_channel();

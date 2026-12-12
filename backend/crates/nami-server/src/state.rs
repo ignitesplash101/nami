@@ -1,18 +1,20 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use http::{HeaderMap, Uri};
 use nami_core::config::Config;
 use nami_core::errors::Result;
+use nami_core::predictive_stress::PredictiveJobStatusRecord;
 use nami_core::schemas::AuditEntry;
 use nami_core::traits::{AccessTokenProvider, GeminiTransport, PersistenceStore};
 use nami_data::GcsJsonCache;
 use nami_llm::{
-    enforce_run_cap, today_key, GeminiService, MeteredGeminiTransport, RunTelemetry,
-    ScenarioEngineDeps,
+    enforce_run_cap, today_key, GeminiService, MeteredGeminiTransport,
+    PredictiveRefreshSingleFlight, RunTelemetry, ScenarioEngineDeps,
 };
 
 use crate::context::RequestContext;
@@ -41,12 +43,15 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub llm_limiter: Arc<InMemoryRateLimiter>,
     pub unlock_limiter: Arc<InMemoryRateLimiter>,
+    pub interest_limiter: Arc<InMemoryRateLimiter>,
     /// `None` in production (reads `PASSCODE` env dynamically); `Some(...)` in tests
     /// (`Some("")` simulates an unconfigured passcode without mutating process env).
     pub passcode_override: Option<String>,
     pub spa_config: SpaConfig,
     pub docs_dir: Option<PathBuf>,
     pub metrics_fetcher: MetricsFetcherFn,
+    pub predictive_refresh_sf: Arc<PredictiveRefreshSingleFlight>,
+    pub predictive_jobs: Arc<Mutex<HashMap<String, PredictiveJobStatusRecord>>>,
 }
 
 impl AppState {
@@ -96,6 +101,13 @@ impl AppState {
     /// Enforce per-IP sliding-window auth unlock rate limit.
     pub fn check_unlock_limit(&self, ctx: &RequestContext) -> std::result::Result<(), ApiError> {
         self.unlock_limiter
+            .check(&ctx.client_ip)
+            .map_err(|err| ApiError::rate_limited(err.to_string()))
+    }
+
+    /// Enforce per-IP sliding-window limit on anonymous feature-interest signals.
+    pub fn check_interest_limit(&self, ctx: &RequestContext) -> std::result::Result<(), ApiError> {
+        self.interest_limiter
             .check(&ctx.client_ip)
             .map_err(|err| ApiError::rate_limited(err.to_string()))
     }
@@ -156,6 +168,40 @@ impl AppState {
         let is_https = uri.scheme_str() == Some("https") || forwarded_https;
         let is_prod = self.config.environment.eq_ignore_ascii_case("prod");
         (is_https, is_prod)
+    }
+
+    /// Record or update an in-memory Predictive Stress job status entry (bounded to 256 records).
+    pub fn record_predictive_job(&self, record: PredictiveJobStatusRecord) {
+        let mut guard = self
+            .predictive_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 256 && !guard.contains_key(&record.job_id) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.updated_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(record.job_id.clone(), record);
+    }
+
+    /// Owner-scoped lookup of a Predictive Stress job status record.
+    pub fn get_predictive_job(
+        &self,
+        job_id: &str,
+        owner_id: &str,
+    ) -> Option<PredictiveJobStatusRecord> {
+        let guard = self
+            .predictive_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(job_id)
+            .filter(|rec| rec.owner_id == owner_id)
+            .cloned()
     }
 }
 

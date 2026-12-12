@@ -9,13 +9,22 @@ use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
 use nami_core::errors::{NamiError, Result};
+use nami_core::predictive_stress::{
+    PredictiveForecastRecord, PredictiveMonthlyUsageDoc, PredictiveScenarioSetRecord,
+    PredictiveStressRunRecord,
+};
 use nami_core::schemas::{
     AuditEntry, DailyUsageDoc, OAuthAuthCodeRecord, OAuthClientRecord, PortfolioSnapshotRecord,
     PurgeResponse, SavedPortfolioRecord, SavedScenarioListItem, SavedScenarioRecord,
     SharedSnapshotRecord,
 };
 use nami_core::traits::{AccessTokenProvider, PersistenceStore};
+use nami_core::wealth::{
+    GroupSnapshotRecord, InstrumentRecord, PortfolioGroupRecord, SavedOptimizationRecord,
+    TagDefinition, TagRuleRecord, TransactionRecord, WhatIfScenarioRecord,
+};
 
+use crate::crypto::{is_encrypted_envelope, FieldCipher};
 use crate::{
     percent_encode_component, read_bytes_limited, read_text_limited, validate_document_id,
     MAX_HTTP_BODY_BYTES,
@@ -41,6 +50,27 @@ const COL_THROTTLE: &str = "auth_throttle";
 const COL_AUDIT: &str = "audit_log";
 const COL_OAUTH_CLIENTS: &str = "oauth_clients";
 const COL_OAUTH_CODES: &str = "oauth_codes";
+const COL_GROUPS: &str = "portfolio_groups";
+const COL_TAGS: &str = "tags";
+const COL_TAG_RULES: &str = "tag_rules";
+const COL_INSTRUMENTS: &str = "instruments";
+const COL_TRANSACTIONS: &str = "transactions";
+const COL_OPTIMIZATIONS: &str = "saved_optimizations";
+const COL_WHAT_IFS: &str = "what_if_scenarios";
+const COL_PS_SCENARIO_SETS: &str = "predictive_scenario_sets";
+const COL_PS_RUNS: &str = "predictive_stress_runs";
+const COL_PS_FORECASTS: &str = "predictive_stress_forecasts";
+const COL_PS_USAGE: &str = "predictive_stress_usage";
+
+const PORTFOLIO_SENSITIVE_FIELDS: &[&str] = &[
+    "holdings",
+    "position_quantities",
+    "positions",
+    "description",
+];
+const TX_SENSITIVE_FIELDS: &[&str] = &["quantity", "price", "amount", "fees", "taxes", "notes"];
+const OPT_SENSITIVE_FIELDS: &[&str] = &["notes", "executable_plan"];
+const WHAT_IF_SENSITIVE_FIELDS: &[&str] = &["actions", "notes"];
 
 const TIMESTAMP_FIELD_NAMES: &[&str] = &[
     "created_at",
@@ -48,6 +78,7 @@ const TIMESTAMP_FIELD_NAMES: &[&str] = &[
     "expires_at",
     "at",
     "window_start",
+    "last_updated",
 ];
 
 const MISSING_INDEX_MESSAGE: &str = "\
@@ -334,6 +365,7 @@ pub struct FirestoreRestStore {
     auth: Arc<dyn AccessTokenProvider>,
     api_base: String,
     tx_retry_delay_ms: u64,
+    cipher: Option<FieldCipher>,
 }
 
 impl FirestoreRestStore {
@@ -358,7 +390,60 @@ impl FirestoreRestStore {
             auth,
             api_base: api_base.into().trim_end_matches('/').to_string(),
             tx_retry_delay_ms: 60,
+            cipher: None,
         })
+    }
+
+    /// Attach an optional AES-256-GCM field cipher for sensitive financial fields at rest.
+    pub fn with_field_cipher(mut self, cipher: Option<FieldCipher>) -> Self {
+        self.cipher = cipher;
+        self
+    }
+
+    fn encrypt_sensitive_fields(
+        &self,
+        collection: &str,
+        obj: &mut Map<String, Value>,
+        fields: &[&str],
+    ) -> Result<()> {
+        let Some(ref cipher) = self.cipher else {
+            return Ok(());
+        };
+        for &field in fields {
+            if let Some(val) = obj.get(field) {
+                if !val.is_null() {
+                    let aad = format!("{collection}/{field}");
+                    let enc = cipher.encrypt_json(&aad, val)?;
+                    obj.insert(field.to_string(), Value::String(enc));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn decrypt_sensitive_fields(
+        &self,
+        collection: &str,
+        obj: &mut Map<String, Value>,
+        fields: &[&str],
+    ) -> Result<()> {
+        for &field in fields {
+            let Some(Value::String(raw)) = obj.get(field) else {
+                continue;
+            };
+            if !is_encrypted_envelope(raw) {
+                continue;
+            }
+            let Some(ref cipher) = self.cipher else {
+                return Err(NamiError::Config(format!(
+                    "PORTFOLIO_ENCRYPTION_KEY is required to read encrypted field '{collection}/{field}'."
+                )));
+            };
+            let aad = format!("{collection}/{field}");
+            let plain: Value = cipher.decrypt_json(&aad, raw)?;
+            obj.insert(field.to_string(), plain);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -907,6 +992,7 @@ impl PersistenceStore for FirestoreRestStore {
             .as_object_mut()
             .ok_or_else(|| NamiError::Internal("Expected portfolio JSON object".to_string()))?;
         obj.remove("id");
+        self.encrypt_sensitive_fields(COL_PORTFOLIOS, obj, PORTFOLIO_SENSITIVE_FIELDS)?;
         check_doc_size(&Value::Object(obj.clone()), "Saved portfolio")?;
         self.create_document(COL_PORTFOLIOS, obj).await
     }
@@ -920,6 +1006,7 @@ impl PersistenceStore for FirestoreRestStore {
             return Ok(None);
         };
         let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(COL_PORTFOLIOS, &mut map, PORTFOLIO_SENSITIVE_FIELDS)?;
         map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
         let rec: SavedPortfolioRecord =
             serde_json::from_value(Value::Object(map)).map_err(|e| {
@@ -938,6 +1025,7 @@ impl PersistenceStore for FirestoreRestStore {
         let mut out = Vec::with_capacity(docs.len());
         for doc in docs {
             let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_PORTFOLIOS, &mut map, PORTFOLIO_SENSITIVE_FIELDS)?;
             map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
             let rec: SavedPortfolioRecord =
                 serde_json::from_value(Value::Object(map)).map_err(|e| {
@@ -956,6 +1044,7 @@ impl PersistenceStore for FirestoreRestStore {
             .as_object_mut()
             .ok_or_else(|| NamiError::Internal("Expected portfolio JSON object".to_string()))?;
         obj.remove("id");
+        self.encrypt_sensitive_fields(COL_PORTFOLIOS, obj, PORTFOLIO_SENSITIVE_FIELDS)?;
         check_doc_size(&Value::Object(obj.clone()), "Saved portfolio")?;
         let rel = format!("{COL_PORTFOLIOS}/{}", percent_encode_component(id));
         self.update_existing_document(&rel, obj, &format!("Unknown portfolio '{id}'"))
@@ -1538,6 +1627,7 @@ impl PersistenceStore for FirestoreRestStore {
         for pdoc in portfolio_docs {
             let pid = doc_id_from_name(&pdoc.name);
             let mut pmap = firestore_fields_to_json(&pdoc.fields);
+            self.decrypt_sensitive_fields(COL_PORTFOLIOS, &mut pmap, PORTFOLIO_SENSITIVE_FIELDS)?;
             pmap.insert("id".to_string(), Value::String(pid.clone()));
             let snap_col = format!(
                 "{COL_PORTFOLIOS}/{}/{COL_SNAPSHOTS}",
@@ -1557,9 +1647,24 @@ impl PersistenceStore for FirestoreRestStore {
             portfolios.push(Value::Object(pmap));
         }
 
+        let groups = self.list_groups().await.unwrap_or_default();
+        let tags = self.list_tags().await.unwrap_or_default();
+        let tag_rules = self.list_tag_rules().await.unwrap_or_default();
+        let instruments = self.list_instruments().await.unwrap_or_default();
+        let transactions = self.list_transactions(None).await.unwrap_or_default();
+        let optimizations = self.list_optimizations().await.unwrap_or_default();
+        let what_ifs = self.list_what_ifs().await.unwrap_or_default();
+
         Ok(serde_json::json!({
             "scenarios": scenarios,
             "portfolios": portfolios,
+            "portfolio_groups": groups,
+            "tags": tags,
+            "tag_rules": tag_rules,
+            "instruments": instruments,
+            "transactions": transactions,
+            "saved_optimizations": optimizations,
+            "what_if_scenarios": what_ifs,
         }))
     }
 
@@ -1631,6 +1736,43 @@ impl PersistenceStore for FirestoreRestStore {
             }
         }
 
+        for gdoc in self.list_all_documents(COL_GROUPS).await? {
+            let gid = doc_id_from_name(&gdoc.name);
+            let snap_col = format!(
+                "{COL_GROUPS}/{}/{COL_SNAPSHOTS}",
+                percent_encode_component(&gid)
+            );
+            for sdoc in self.list_all_documents(&snap_col).await? {
+                batch.push(serde_json::json!({ "delete": sdoc.name }));
+                if batch.len() >= BATCH_LIMIT {
+                    flush(self, &mut batch).await?;
+                }
+            }
+            batch.push(serde_json::json!({ "delete": gdoc.name }));
+            if batch.len() >= BATCH_LIMIT {
+                flush(self, &mut batch).await?;
+            }
+        }
+
+        for col in [
+            COL_TAGS,
+            COL_TAG_RULES,
+            COL_INSTRUMENTS,
+            COL_TRANSACTIONS,
+            COL_OPTIMIZATIONS,
+            COL_WHAT_IFS,
+            COL_PS_SCENARIO_SETS,
+            COL_PS_RUNS,
+            COL_PS_FORECASTS,
+        ] {
+            for doc in self.list_all_documents(col).await? {
+                batch.push(serde_json::json!({ "delete": doc.name }));
+                if batch.len() >= BATCH_LIMIT {
+                    flush(self, &mut batch).await?;
+                }
+            }
+        }
+
         flush(self, &mut batch).await?;
 
         Ok(PurgeResponse {
@@ -1665,6 +1807,940 @@ impl PersistenceStore for FirestoreRestStore {
             )))
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Portfolio groups & group snapshots (Phase 3)
+    // -----------------------------------------------------------------------
+
+    async fn create_group(&self, record: &PortfolioGroupRecord) -> Result<String> {
+        let mut val = serde_json::to_value(record).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize portfolio group: {e}"))
+        })?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected group JSON object".to_string()))?;
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Portfolio group")?;
+        self.create_document(COL_GROUPS, obj).await
+    }
+
+    async fn get_group(&self, id: &str) -> Result<Option<PortfolioGroupRecord>> {
+        if validate_document_id(id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!("{COL_GROUPS}/{}", percent_encode_component(id));
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+        let rec: PortfolioGroupRecord =
+            serde_json::from_value(Value::Object(map)).map_err(|e| {
+                NamiError::StoreUnavailable(format!("Failed to decode group '{id}': {e}"))
+            })?;
+        Ok(Some(rec))
+    }
+
+    async fn list_groups(&self) -> Result<Vec<PortfolioGroupRecord>> {
+        let docs = self.list_all_documents(COL_GROUPS).await?;
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+            let rec: PortfolioGroupRecord = serde_json::from_value(Value::Object(map))
+                .map_err(|e| NamiError::StoreUnavailable(format!("Failed to decode group: {e}")))?;
+            out.push(rec);
+        }
+        out.sort_by(|a, b| {
+            a.sort_order
+                .cmp(&b.sort_order)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(out)
+    }
+
+    async fn update_group(&self, id: &str, record: &PortfolioGroupRecord) -> Result<()> {
+        validate_document_id(id)?;
+        let mut val = serde_json::to_value(record).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize portfolio group: {e}"))
+        })?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected group JSON object".to_string()))?;
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Portfolio group")?;
+        let rel = format!("{COL_GROUPS}/{}", percent_encode_component(id));
+        self.update_existing_document(&rel, obj, &format!("Unknown portfolio group '{id}'"))
+            .await
+    }
+
+    async fn delete_group(&self, id: &str) -> Result<usize> {
+        validate_document_id(id)?;
+        let snap_col = format!(
+            "{COL_GROUPS}/{}/{COL_SNAPSHOTS}",
+            percent_encode_component(id)
+        );
+        let snap_docs = self.list_all_documents(&snap_col).await?;
+        let mut deleted_snaps = 0_usize;
+        let mut batch: Vec<Value> = Vec::new();
+        for sdoc in snap_docs {
+            batch.push(serde_json::json!({ "delete": sdoc.name }));
+            deleted_snaps += 1;
+            if batch.len() >= BATCH_LIMIT {
+                let ops = std::mem::take(&mut batch);
+                let ok = self.commit_writes(None, ops).await?;
+                if !ok {
+                    return Err(NamiError::StoreUnavailable(
+                        "Document store delete_group batch commit conflicted".to_string(),
+                    ));
+                }
+            }
+        }
+        let rel_raw = format!("{COL_GROUPS}/{id}");
+        batch.push(serde_json::json!({ "delete": self.doc_resource_name(&rel_raw) }));
+        let ok = self.commit_writes(None, batch).await?;
+        if !ok {
+            return Err(NamiError::StoreUnavailable(
+                "Document store delete_group commit conflicted".to_string(),
+            ));
+        }
+        Ok(deleted_snaps)
+    }
+
+    async fn save_group_snapshot(
+        &self,
+        group_id: &str,
+        record: &GroupSnapshotRecord,
+    ) -> Result<String> {
+        validate_document_id(group_id)?;
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize group snapshot: {e}")))?;
+        let obj = val.as_object_mut().ok_or_else(|| {
+            NamiError::Internal("Expected group snapshot JSON object".to_string())
+        })?;
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Group snapshot")?;
+        let col = format!(
+            "{COL_GROUPS}/{}/{COL_SNAPSHOTS}",
+            percent_encode_component(group_id)
+        );
+        self.create_document(&col, obj).await
+    }
+
+    async fn list_group_snapshots(&self, group_id: &str) -> Result<Vec<GroupSnapshotRecord>> {
+        if validate_document_id(group_id).is_err() {
+            return Ok(Vec::new());
+        }
+        let col = format!(
+            "{COL_GROUPS}/{}/{COL_SNAPSHOTS}",
+            percent_encode_component(group_id)
+        );
+        let docs = self.list_all_documents(&col).await?;
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+            map.insert("group_id".to_string(), Value::String(group_id.to_string()));
+            let rec: GroupSnapshotRecord =
+                serde_json::from_value(Value::Object(map)).map_err(|e| {
+                    NamiError::StoreUnavailable(format!("Failed to decode group snapshot: {e}"))
+                })?;
+            out.push(rec);
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.as_of_date));
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // Tags & auto-classification rules (Phase 4)
+    // -----------------------------------------------------------------------
+
+    async fn save_tag(&self, record: &TagDefinition) -> Result<String> {
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize tag: {e}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected tag JSON object".to_string()))?;
+        let explicit_id = record.id.trim().to_string();
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Tag definition")?;
+        if !explicit_id.is_empty() && validate_document_id(&explicit_id).is_ok() {
+            let rel = format!("{COL_TAGS}/{}", percent_encode_component(&explicit_id));
+            self.upsert_document(&rel, obj).await?;
+            Ok(explicit_id)
+        } else {
+            self.create_document(COL_TAGS, obj).await
+        }
+    }
+
+    async fn list_tags(&self) -> Result<Vec<TagDefinition>> {
+        let docs = self.list_all_documents(COL_TAGS).await?;
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+            let rec: TagDefinition = serde_json::from_value(Value::Object(map))
+                .map_err(|e| NamiError::StoreUnavailable(format!("Failed to decode tag: {e}")))?;
+            out.push(rec);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    async fn delete_tag(&self, id: &str) -> Result<()> {
+        validate_document_id(id)?;
+        let rel = format!("{COL_TAGS}/{}", percent_encode_component(id));
+        self.delete_document(&rel).await
+    }
+
+    async fn save_tag_rule(&self, record: &TagRuleRecord) -> Result<String> {
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize tag rule: {e}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected tag rule JSON object".to_string()))?;
+        let explicit_id = record.id.trim().to_string();
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Tag rule")?;
+        if !explicit_id.is_empty() && validate_document_id(&explicit_id).is_ok() {
+            let rel = format!("{COL_TAG_RULES}/{}", percent_encode_component(&explicit_id));
+            self.upsert_document(&rel, obj).await?;
+            Ok(explicit_id)
+        } else {
+            self.create_document(COL_TAG_RULES, obj).await
+        }
+    }
+
+    async fn list_tag_rules(&self) -> Result<Vec<TagRuleRecord>> {
+        let docs = self.list_all_documents(COL_TAG_RULES).await?;
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+            let rec: TagRuleRecord = serde_json::from_value(Value::Object(map)).map_err(|e| {
+                NamiError::StoreUnavailable(format!("Failed to decode tag rule: {e}"))
+            })?;
+            out.push(rec);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    async fn delete_tag_rule(&self, id: &str) -> Result<()> {
+        validate_document_id(id)?;
+        let rel = format!("{COL_TAG_RULES}/{}", percent_encode_component(id));
+        self.delete_document(&rel).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Custom instrument registry & risk proxies (Phase 6)
+    // -----------------------------------------------------------------------
+
+    async fn save_instrument(&self, record: &InstrumentRecord) -> Result<String> {
+        validate_document_id(&record.instrument_id)?;
+        let val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize instrument: {e}")))?;
+        check_doc_size(&val, "Instrument record")?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| NamiError::Internal("Expected instrument JSON object".to_string()))?;
+        let rel = format!(
+            "{COL_INSTRUMENTS}/{}",
+            percent_encode_component(&record.instrument_id)
+        );
+        self.upsert_document(&rel, obj).await?;
+        Ok(record.instrument_id.clone())
+    }
+
+    async fn get_instrument(&self, instrument_id: &str) -> Result<Option<InstrumentRecord>> {
+        if validate_document_id(instrument_id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!(
+            "{COL_INSTRUMENTS}/{}",
+            percent_encode_component(instrument_id)
+        );
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        map.insert(
+            "instrument_id".to_string(),
+            Value::String(doc_id_from_name(&doc.name)),
+        );
+        let rec: InstrumentRecord = serde_json::from_value(Value::Object(map)).map_err(|e| {
+            NamiError::StoreUnavailable(format!(
+                "Failed to decode instrument '{instrument_id}': {e}"
+            ))
+        })?;
+        Ok(Some(rec))
+    }
+
+    async fn list_instruments(&self) -> Result<Vec<InstrumentRecord>> {
+        let docs = self.list_all_documents(COL_INSTRUMENTS).await?;
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            map.insert(
+                "instrument_id".to_string(),
+                Value::String(doc_id_from_name(&doc.name)),
+            );
+            let rec: InstrumentRecord =
+                serde_json::from_value(Value::Object(map)).map_err(|e| {
+                    NamiError::StoreUnavailable(format!("Failed to decode instrument: {e}"))
+                })?;
+            out.push(rec);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    async fn delete_instrument(&self, instrument_id: &str) -> Result<()> {
+        validate_document_id(instrument_id)?;
+        let rel = format!(
+            "{COL_INSTRUMENTS}/{}",
+            percent_encode_component(instrument_id)
+        );
+        self.delete_document(&rel).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Transactions ledger (Phase 8)
+    // -----------------------------------------------------------------------
+
+    async fn save_transaction(&self, record: &TransactionRecord) -> Result<String> {
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize transaction: {e}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected transaction JSON object".to_string()))?;
+        let explicit_id = record.id.trim().to_string();
+        obj.remove("id");
+        self.encrypt_sensitive_fields(COL_TRANSACTIONS, obj, TX_SENSITIVE_FIELDS)?;
+        check_doc_size(&Value::Object(obj.clone()), "Transaction record")?;
+        if !explicit_id.is_empty() && validate_document_id(&explicit_id).is_ok() {
+            let rel = format!(
+                "{COL_TRANSACTIONS}/{}",
+                percent_encode_component(&explicit_id)
+            );
+            self.upsert_document(&rel, obj).await?;
+            Ok(explicit_id)
+        } else {
+            self.create_document(COL_TRANSACTIONS, obj).await
+        }
+    }
+
+    async fn list_transactions(
+        &self,
+        portfolio_id: Option<&str>,
+    ) -> Result<Vec<TransactionRecord>> {
+        let docs = self.list_all_documents(COL_TRANSACTIONS).await?;
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_TRANSACTIONS, &mut map, TX_SENSITIVE_FIELDS)?;
+            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+            let rec: TransactionRecord =
+                serde_json::from_value(Value::Object(map)).map_err(|e| {
+                    NamiError::StoreUnavailable(format!("Failed to decode transaction: {e}"))
+                })?;
+            if portfolio_id.is_none_or(|pid| rec.portfolio_id == pid) {
+                out.push(rec);
+            }
+        }
+        out.sort_by_key(|t| std::cmp::Reverse((t.trade_date, t.created_at)));
+        Ok(out)
+    }
+
+    async fn delete_transaction(&self, id: &str) -> Result<()> {
+        validate_document_id(id)?;
+        let rel = format!("{COL_TRANSACTIONS}/{}", percent_encode_component(id));
+        self.delete_document(&rel).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Saved optimizations & What-If scenarios (Phases 11 & 12)
+    // -----------------------------------------------------------------------
+
+    async fn save_optimization(&self, record: &SavedOptimizationRecord) -> Result<String> {
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize optimization: {e}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected optimization JSON object".to_string()))?;
+        let explicit_id = record.id.trim().to_string();
+        obj.remove("id");
+        self.encrypt_sensitive_fields(COL_OPTIMIZATIONS, obj, OPT_SENSITIVE_FIELDS)?;
+        check_doc_size(&Value::Object(obj.clone()), "Saved optimization")?;
+        if !explicit_id.is_empty() && validate_document_id(&explicit_id).is_ok() {
+            let rel = format!(
+                "{COL_OPTIMIZATIONS}/{}",
+                percent_encode_component(&explicit_id)
+            );
+            self.upsert_document(&rel, obj).await?;
+            Ok(explicit_id)
+        } else {
+            self.create_document(COL_OPTIMIZATIONS, obj).await
+        }
+    }
+
+    async fn get_optimization(&self, id: &str) -> Result<Option<SavedOptimizationRecord>> {
+        if validate_document_id(id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!("{COL_OPTIMIZATIONS}/{}", percent_encode_component(id));
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(COL_OPTIMIZATIONS, &mut map, OPT_SENSITIVE_FIELDS)?;
+        map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+        let rec: SavedOptimizationRecord =
+            serde_json::from_value(Value::Object(map)).map_err(|e| {
+                NamiError::StoreUnavailable(format!("Failed to decode optimization '{id}': {e}"))
+            })?;
+        Ok(Some(rec))
+    }
+
+    async fn list_optimizations(&self) -> Result<Vec<SavedOptimizationRecord>> {
+        let docs = self.list_all_documents(COL_OPTIMIZATIONS).await?;
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_OPTIMIZATIONS, &mut map, OPT_SENSITIVE_FIELDS)?;
+            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+            let rec: SavedOptimizationRecord =
+                serde_json::from_value(Value::Object(map)).map_err(|e| {
+                    NamiError::StoreUnavailable(format!("Failed to decode optimization: {e}"))
+                })?;
+            out.push(rec);
+        }
+        out.sort_by_key(|o| std::cmp::Reverse(o.created_at));
+        Ok(out)
+    }
+
+    async fn delete_optimization(&self, id: &str) -> Result<()> {
+        validate_document_id(id)?;
+        let rel = format!("{COL_OPTIMIZATIONS}/{}", percent_encode_component(id));
+        self.delete_document(&rel).await
+    }
+
+    async fn save_what_if(&self, record: &WhatIfScenarioRecord) -> Result<String> {
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize what-if: {e}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected what-if JSON object".to_string()))?;
+        let explicit_id = record.id.trim().to_string();
+        obj.remove("id");
+        self.encrypt_sensitive_fields(COL_WHAT_IFS, obj, WHAT_IF_SENSITIVE_FIELDS)?;
+        check_doc_size(&Value::Object(obj.clone()), "What-if scenario")?;
+        if !explicit_id.is_empty() && validate_document_id(&explicit_id).is_ok() {
+            let rel = format!("{COL_WHAT_IFS}/{}", percent_encode_component(&explicit_id));
+            self.upsert_document(&rel, obj).await?;
+            Ok(explicit_id)
+        } else {
+            self.create_document(COL_WHAT_IFS, obj).await
+        }
+    }
+
+    async fn get_what_if(&self, id: &str) -> Result<Option<WhatIfScenarioRecord>> {
+        if validate_document_id(id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!("{COL_WHAT_IFS}/{}", percent_encode_component(id));
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(COL_WHAT_IFS, &mut map, WHAT_IF_SENSITIVE_FIELDS)?;
+        map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+        let rec: WhatIfScenarioRecord =
+            serde_json::from_value(Value::Object(map)).map_err(|e| {
+                NamiError::StoreUnavailable(format!("Failed to decode what-if '{id}': {e}"))
+            })?;
+        Ok(Some(rec))
+    }
+
+    async fn list_what_ifs(&self) -> Result<Vec<WhatIfScenarioRecord>> {
+        let docs = self.list_all_documents(COL_WHAT_IFS).await?;
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_WHAT_IFS, &mut map, WHAT_IF_SENSITIVE_FIELDS)?;
+            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+            let rec: WhatIfScenarioRecord =
+                serde_json::from_value(Value::Object(map)).map_err(|e| {
+                    NamiError::StoreUnavailable(format!("Failed to decode what-if: {e}"))
+                })?;
+            out.push(rec);
+        }
+        out.sort_by_key(|w| std::cmp::Reverse(w.created_at));
+        Ok(out)
+    }
+
+    async fn delete_what_if(&self, id: &str) -> Result<()> {
+        validate_document_id(id)?;
+        let rel = format!("{COL_WHAT_IFS}/{}", percent_encode_component(id));
+        self.delete_document(&rel).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Experimental Admin-Only Predictive Stress Testing (Phase 71)
+    // -----------------------------------------------------------------------
+
+    async fn save_predictive_scenario_set(
+        &self,
+        record: &PredictiveScenarioSetRecord,
+    ) -> Result<String> {
+        let mut val = serde_json::to_value(record).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize predictive scenario set: {e}"))
+        })?;
+        let obj = val.as_object_mut().ok_or_else(|| {
+            NamiError::Internal("Expected predictive scenario set JSON object".to_string())
+        })?;
+        let explicit_id = record.id.trim().to_string();
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Predictive scenario set")?;
+        if !explicit_id.is_empty() && validate_document_id(&explicit_id).is_ok() {
+            let rel = format!(
+                "{COL_PS_SCENARIO_SETS}/{}",
+                percent_encode_component(&explicit_id)
+            );
+            self.upsert_document(&rel, obj).await?;
+            Ok(explicit_id)
+        } else {
+            self.create_document(COL_PS_SCENARIO_SETS, obj).await
+        }
+    }
+
+    async fn get_predictive_scenario_set(
+        &self,
+        id: &str,
+        owner_id: &str,
+    ) -> Result<Option<PredictiveScenarioSetRecord>> {
+        if validate_document_id(id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!("{COL_PS_SCENARIO_SETS}/{}", percent_encode_component(id));
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+        let rec: PredictiveScenarioSetRecord =
+            serde_json::from_value(Value::Object(map)).map_err(|e| {
+                NamiError::StoreUnavailable(format!(
+                    "Failed to decode predictive scenario set '{id}': {e}"
+                ))
+            })?;
+        if rec.owner_id != owner_id {
+            return Ok(None);
+        }
+        Ok(Some(rec))
+    }
+
+    async fn list_predictive_scenario_sets(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PredictiveScenarioSetRecord>> {
+        let docs = self.list_all_documents(COL_PS_SCENARIO_SETS).await?;
+        let mut out = Vec::new();
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+            let rec: PredictiveScenarioSetRecord = serde_json::from_value(Value::Object(map))
+                .map_err(|e| {
+                    NamiError::StoreUnavailable(format!(
+                        "Failed to decode predictive scenario set: {e}"
+                    ))
+                })?;
+            if rec.owner_id == owner_id {
+                out.push(rec);
+            }
+        }
+        out.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    async fn delete_predictive_scenario_set(&self, id: &str, owner_id: &str) -> Result<bool> {
+        if self
+            .get_predictive_scenario_set(id, owner_id)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let rel = format!("{COL_PS_SCENARIO_SETS}/{}", percent_encode_component(id));
+        self.delete_document(&rel).await?;
+        Ok(true)
+    }
+
+    async fn save_predictive_stress_run(
+        &self,
+        record: &PredictiveStressRunRecord,
+    ) -> Result<String> {
+        let mut val = serde_json::to_value(record).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize predictive stress run: {e}"))
+        })?;
+        let obj = val.as_object_mut().ok_or_else(|| {
+            NamiError::Internal("Expected predictive stress run JSON object".to_string())
+        })?;
+        let explicit_id = record.id.trim().to_string();
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Predictive stress run")?;
+        if !explicit_id.is_empty() && validate_document_id(&explicit_id).is_ok() {
+            let rel = format!("{COL_PS_RUNS}/{}", percent_encode_component(&explicit_id));
+            self.upsert_document(&rel, obj).await?;
+            Ok(explicit_id)
+        } else {
+            self.create_document(COL_PS_RUNS, obj).await
+        }
+    }
+
+    async fn get_predictive_stress_run(
+        &self,
+        id: &str,
+        owner_id: &str,
+    ) -> Result<Option<PredictiveStressRunRecord>> {
+        if validate_document_id(id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!("{COL_PS_RUNS}/{}", percent_encode_component(id));
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+        let rec: PredictiveStressRunRecord =
+            serde_json::from_value(Value::Object(map)).map_err(|e| {
+                NamiError::StoreUnavailable(format!(
+                    "Failed to decode predictive stress run '{id}': {e}"
+                ))
+            })?;
+        if rec.owner_id != owner_id {
+            return Ok(None);
+        }
+        Ok(Some(rec))
+    }
+
+    async fn list_predictive_stress_runs(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PredictiveStressRunRecord>> {
+        let docs = self.list_all_documents(COL_PS_RUNS).await?;
+        let mut out = Vec::new();
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+            let rec: PredictiveStressRunRecord = serde_json::from_value(Value::Object(map))
+                .map_err(|e| {
+                    NamiError::StoreUnavailable(format!(
+                        "Failed to decode predictive stress run: {e}"
+                    ))
+                })?;
+            if rec.owner_id == owner_id {
+                out.push(rec);
+            }
+        }
+        out.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    async fn save_predictive_forecast(&self, record: &PredictiveForecastRecord) -> Result<String> {
+        let mut val = serde_json::to_value(record).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize predictive forecast: {e}"))
+        })?;
+        let obj = val.as_object_mut().ok_or_else(|| {
+            NamiError::Internal("Expected predictive forecast JSON object".to_string())
+        })?;
+        let explicit_id = record.id.trim().to_string();
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Predictive forecast")?;
+        if !explicit_id.is_empty() && validate_document_id(&explicit_id).is_ok() {
+            let rel = format!(
+                "{COL_PS_FORECASTS}/{}",
+                percent_encode_component(&explicit_id)
+            );
+            self.upsert_document(&rel, obj).await?;
+            Ok(explicit_id)
+        } else {
+            self.create_document(COL_PS_FORECASTS, obj).await
+        }
+    }
+
+    async fn list_predictive_forecasts(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PredictiveForecastRecord>> {
+        let docs = self.list_all_documents(COL_PS_FORECASTS).await?;
+        let mut out = Vec::new();
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+            let rec: PredictiveForecastRecord = serde_json::from_value(Value::Object(map))
+                .map_err(|e| {
+                    NamiError::StoreUnavailable(format!(
+                        "Failed to decode predictive forecast: {e}"
+                    ))
+                })?;
+            if rec.owner_id == owner_id {
+                out.push(rec);
+            }
+        }
+        out.sort_by(|a, b| {
+            a.forecast_date
+                .cmp(&b.forecast_date)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
+        if out.len() > limit {
+            let start = out.len() - limit;
+            out = out.split_off(start);
+        }
+        Ok(out)
+    }
+
+    async fn update_predictive_forecast_outcome(
+        &self,
+        id: &str,
+        owner_id: &str,
+        realized_loss_pct: f64,
+    ) -> Result<Option<PredictiveForecastRecord>> {
+        if validate_document_id(id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!("{COL_PS_FORECASTS}/{}", percent_encode_component(id));
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
+        let mut rec: PredictiveForecastRecord = serde_json::from_value(Value::Object(map))
+            .map_err(|e| {
+                NamiError::StoreUnavailable(format!(
+                    "Failed to decode predictive forecast '{id}': {e}"
+                ))
+            })?;
+        if rec.owner_id != owner_id {
+            return Ok(None);
+        }
+        rec.realized_loss_pct = Some(realized_loss_pct);
+        rec.realized_recorded_at = Some(Utc::now());
+        rec.breach_95 = Some(realized_loss_pct > rec.baseline_var_95_pct);
+        rec.breach_99 = Some(realized_loss_pct > rec.baseline_var_99_pct);
+        let mut val = serde_json::to_value(&rec).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize updated forecast: {e}"))
+        })?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected forecast JSON object".to_string()))?;
+        obj.remove("id");
+        self.upsert_document(&rel, obj).await?;
+        Ok(Some(rec))
+    }
+
+    async fn reserve_predictive_stress_budget(
+        &self,
+        month_key: &str,
+        owner_id: &str,
+        amount_usd: f64,
+        monthly_cap_usd: f64,
+    ) -> Result<bool> {
+        let doc_id = format!("{month_key}__{owner_id}");
+        validate_document_id(&doc_id)?;
+        let rel_url = format!("{COL_PS_USAGE}/{}", percent_encode_component(&doc_id));
+        let rel_raw = format!("{COL_PS_USAGE}/{doc_id}");
+        for attempt in 0..TX_MAX_ATTEMPTS {
+            let tx = self.begin_transaction().await?;
+            let existing = match self.get_document_raw(&rel_url, Some(&tx)).await {
+                Ok(v) => v,
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
+            };
+            let usage = existing
+                .and_then(|d| {
+                    serde_json::from_value::<PredictiveMonthlyUsageDoc>(Value::Object(
+                        firestore_fields_to_json(&d.fields),
+                    ))
+                    .ok()
+                })
+                .unwrap_or_else(|| PredictiveMonthlyUsageDoc {
+                    month_key: month_key.to_string(),
+                    owner_id: owner_id.to_string(),
+                    ..Default::default()
+                });
+
+            if usage.spent_usd + usage.reserved_usd + amount_usd > monthly_cap_usd + 1e-12 {
+                self.rollback_transaction(&tx).await;
+                return Ok(false);
+            }
+
+            let mut update = Map::new();
+            update.insert(
+                "month_key".to_string(),
+                Value::String(month_key.to_string()),
+            );
+            update.insert("owner_id".to_string(), Value::String(owner_id.to_string()));
+            update.insert(
+                "reserved_usd".to_string(),
+                serde_json::json!(usage.reserved_usd + amount_usd),
+            );
+            update.insert(
+                "updated_at".to_string(),
+                Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)),
+            );
+            let write = self.build_merge_write(
+                &rel_raw,
+                &update,
+                Some(&["month_key", "owner_id", "reserved_usd", "updated_at"]),
+            );
+            match self.commit_writes(Some(&tx), vec![write]).await {
+                Ok(true) => return Ok(true),
+                Ok(false) => {
+                    self.rollback_transaction(&tx).await;
+                    self.tx_backoff(attempt).await;
+                }
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
+            }
+        }
+        Err(NamiError::StoreUnavailable(
+            "Firestore reserve_predictive_stress_budget transaction aborted after retries"
+                .to_string(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_predictive_stress_budget(
+        &self,
+        month_key: &str,
+        owner_id: &str,
+        reserved_usd: f64,
+        actual_usd: f64,
+        tokens_in: u64,
+        tokens_out: u64,
+        calls: u64,
+    ) -> Result<()> {
+        let doc_id = format!("{month_key}__{owner_id}");
+        validate_document_id(&doc_id)?;
+        let rel_url = format!("{COL_PS_USAGE}/{}", percent_encode_component(&doc_id));
+        let rel_raw = format!("{COL_PS_USAGE}/{doc_id}");
+        for attempt in 0..TX_MAX_ATTEMPTS {
+            let tx = self.begin_transaction().await?;
+            let existing = match self.get_document_raw(&rel_url, Some(&tx)).await {
+                Ok(v) => v,
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
+            };
+            let usage = existing
+                .and_then(|d| {
+                    serde_json::from_value::<PredictiveMonthlyUsageDoc>(Value::Object(
+                        firestore_fields_to_json(&d.fields),
+                    ))
+                    .ok()
+                })
+                .unwrap_or_else(|| PredictiveMonthlyUsageDoc {
+                    month_key: month_key.to_string(),
+                    owner_id: owner_id.to_string(),
+                    ..Default::default()
+                });
+
+            let mut update = Map::new();
+            update.insert(
+                "month_key".to_string(),
+                Value::String(month_key.to_string()),
+            );
+            update.insert("owner_id".to_string(), Value::String(owner_id.to_string()));
+            update.insert(
+                "reserved_usd".to_string(),
+                serde_json::json!((usage.reserved_usd - reserved_usd).max(0.0)),
+            );
+            update.insert(
+                "spent_usd".to_string(),
+                serde_json::json!(usage.spent_usd + actual_usd),
+            );
+            update.insert(
+                "tokens_in".to_string(),
+                serde_json::json!(usage.tokens_in + tokens_in),
+            );
+            update.insert(
+                "tokens_out".to_string(),
+                serde_json::json!(usage.tokens_out + tokens_out),
+            );
+            update.insert("calls".to_string(), serde_json::json!(usage.calls + calls));
+            update.insert(
+                "refreshes".to_string(),
+                serde_json::json!(usage.refreshes + u64::from(calls > 0)),
+            );
+            update.insert(
+                "updated_at".to_string(),
+                Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)),
+            );
+            let write = self.build_merge_write(
+                &rel_raw,
+                &update,
+                Some(&[
+                    "month_key",
+                    "owner_id",
+                    "reserved_usd",
+                    "spent_usd",
+                    "tokens_in",
+                    "tokens_out",
+                    "calls",
+                    "refreshes",
+                    "updated_at",
+                ]),
+            );
+            match self.commit_writes(Some(&tx), vec![write]).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    self.rollback_transaction(&tx).await;
+                    self.tx_backoff(attempt).await;
+                }
+                Err(err) => {
+                    self.rollback_transaction(&tx).await;
+                    return Err(err);
+                }
+            }
+        }
+        Err(NamiError::StoreUnavailable(
+            "Firestore settle_predictive_stress_budget transaction aborted after retries"
+                .to_string(),
+        ))
+    }
+
+    async fn get_predictive_stress_usage(
+        &self,
+        month_key: &str,
+        owner_id: &str,
+    ) -> Result<PredictiveMonthlyUsageDoc> {
+        let doc_id = format!("{month_key}__{owner_id}");
+        validate_document_id(&doc_id)?;
+        let rel = format!("{COL_PS_USAGE}/{}", percent_encode_component(&doc_id));
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(PredictiveMonthlyUsageDoc {
+                month_key: month_key.to_string(),
+                owner_id: owner_id.to_string(),
+                ..Default::default()
+            });
+        };
+        serde_json::from_value(Value::Object(firestore_fields_to_json(&doc.fields))).map_err(|e| {
+            NamiError::StoreUnavailable(format!(
+                "Failed to decode predictive stress usage '{doc_id}': {e}"
+            ))
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1689,6 +2765,18 @@ struct InMemoryState {
     usage: HashMap<String, DailyUsageDoc>,
     throttle: HashMap<String, ThrottleEntry>,
     audit: Vec<AuditEntry>,
+    groups: IndexMap<String, PortfolioGroupRecord>,
+    group_snapshots: HashMap<String, IndexMap<String, GroupSnapshotRecord>>,
+    tags: IndexMap<String, TagDefinition>,
+    tag_rules: IndexMap<String, TagRuleRecord>,
+    instruments: IndexMap<String, InstrumentRecord>,
+    transactions: IndexMap<String, TransactionRecord>,
+    optimizations: IndexMap<String, SavedOptimizationRecord>,
+    what_ifs: IndexMap<String, WhatIfScenarioRecord>,
+    ps_scenario_sets: IndexMap<String, PredictiveScenarioSetRecord>,
+    ps_runs: IndexMap<String, PredictiveStressRunRecord>,
+    ps_forecasts: IndexMap<String, PredictiveForecastRecord>,
+    ps_usage: HashMap<String, PredictiveMonthlyUsageDoc>,
 }
 
 impl InMemoryState {
@@ -2065,9 +3153,51 @@ impl PersistenceStore for InMemoryFirestoreStore {
             }
             portfolios.push(val);
         }
+        let groups: Vec<Value> = st
+            .groups
+            .values()
+            .map(|r| serde_json::to_value(r).expect("serialize group"))
+            .collect();
+        let tags: Vec<Value> = st
+            .tags
+            .values()
+            .map(|r| serde_json::to_value(r).expect("serialize tag"))
+            .collect();
+        let tag_rules: Vec<Value> = st
+            .tag_rules
+            .values()
+            .map(|r| serde_json::to_value(r).expect("serialize tag rule"))
+            .collect();
+        let instruments: Vec<Value> = st
+            .instruments
+            .values()
+            .map(|r| serde_json::to_value(r).expect("serialize instrument"))
+            .collect();
+        let transactions: Vec<Value> = st
+            .transactions
+            .values()
+            .map(|r| serde_json::to_value(r).expect("serialize transaction"))
+            .collect();
+        let optimizations: Vec<Value> = st
+            .optimizations
+            .values()
+            .map(|r| serde_json::to_value(r).expect("serialize optimization"))
+            .collect();
+        let what_ifs: Vec<Value> = st
+            .what_ifs
+            .values()
+            .map(|r| serde_json::to_value(r).expect("serialize what-if"))
+            .collect();
         Ok(serde_json::json!({
             "scenarios": scenarios,
             "portfolios": portfolios,
+            "portfolio_groups": groups,
+            "tags": tags,
+            "tag_rules": tag_rules,
+            "instruments": instruments,
+            "transactions": transactions,
+            "saved_optimizations": optimizations,
+            "what_if_scenarios": what_ifs,
         }))
     }
 
@@ -2084,12 +3214,545 @@ impl PersistenceStore for InMemoryFirestoreStore {
         st.shared_snapshots.clear();
         st.oauth_clients.clear();
         st.oauth_codes.clear();
-        // Deliberately preserve `audit` log across purges!
+        st.groups.clear();
+        st.group_snapshots.clear();
+        st.tags.clear();
+        st.tag_rules.clear();
+        st.instruments.clear();
+        st.transactions.clear();
+        st.optimizations.clear();
+        st.what_ifs.clear();
+        st.ps_scenario_sets.clear();
+        st.ps_runs.clear();
+        st.ps_forecasts.clear();
+        // Deliberately preserve `audit` log and spend ledgers across purges!
         Ok(resp)
     }
 
     async fn ping(&self) -> Result<()> {
         Ok(())
+    }
+
+    async fn create_group(&self, record: &PortfolioGroupRecord) -> Result<String> {
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize group: {e}")))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("id");
+        }
+        check_doc_size(&val, "Portfolio group")?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let gid = st.new_id("grp");
+        let mut copy = record.clone();
+        copy.id = gid.clone();
+        st.groups.insert(gid.clone(), copy);
+        st.group_snapshots.entry(gid.clone()).or_default();
+        Ok(gid)
+    }
+
+    async fn get_group(&self, id: &str) -> Result<Option<PortfolioGroupRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st.groups.get(id).cloned())
+    }
+
+    async fn list_groups(&self) -> Result<Vec<PortfolioGroupRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<PortfolioGroupRecord> = st.groups.values().cloned().collect();
+        items.sort_by(|a, b| {
+            a.sort_order
+                .cmp(&b.sort_order)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(items)
+    }
+
+    async fn update_group(&self, id: &str, record: &PortfolioGroupRecord) -> Result<()> {
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize group: {e}")))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("id");
+        }
+        check_doc_size(&val, "Portfolio group")?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.groups.contains_key(id) {
+            return Err(NamiError::NotFound(format!(
+                "Unknown portfolio group '{id}'"
+            )));
+        }
+        let mut copy = record.clone();
+        copy.id = id.to_string();
+        st.groups.insert(id.to_string(), copy);
+        Ok(())
+    }
+
+    async fn delete_group(&self, id: &str) -> Result<usize> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.groups.shift_remove(id);
+        let removed_snaps = st.group_snapshots.remove(id).map(|m| m.len()).unwrap_or(0);
+        Ok(removed_snaps)
+    }
+
+    async fn save_group_snapshot(
+        &self,
+        group_id: &str,
+        record: &GroupSnapshotRecord,
+    ) -> Result<String> {
+        validate_document_id(group_id)?;
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize group snapshot: {e}")))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("id");
+        }
+        check_doc_size(&val, "Group snapshot")?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.groups.contains_key(group_id) {
+            return Err(NamiError::NotFound(format!(
+                "Unknown portfolio group '{group_id}'"
+            )));
+        }
+        let sid = st.new_id("gsn");
+        let mut copy = record.clone();
+        copy.id = sid.clone();
+        copy.group_id = group_id.to_string();
+        st.group_snapshots
+            .entry(group_id.to_string())
+            .or_default()
+            .insert(sid.clone(), copy);
+        Ok(sid)
+    }
+
+    async fn list_group_snapshots(&self, group_id: &str) -> Result<Vec<GroupSnapshotRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<GroupSnapshotRecord> = st
+            .group_snapshots
+            .get(group_id)
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        items.sort_by_key(|a| std::cmp::Reverse(a.as_of_date));
+        Ok(items)
+    }
+
+    async fn save_tag(&self, record: &TagDefinition) -> Result<String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = if record.id.trim().is_empty() {
+            st.new_id("tag")
+        } else {
+            record.id.trim().to_string()
+        };
+        let mut copy = record.clone();
+        copy.id = id.clone();
+        st.tags.insert(id.clone(), copy);
+        Ok(id)
+    }
+
+    async fn list_tags(&self) -> Result<Vec<TagDefinition>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<TagDefinition> = st.tags.values().cloned().collect();
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(items)
+    }
+
+    async fn delete_tag(&self, id: &str) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.tags.shift_remove(id);
+        Ok(())
+    }
+
+    async fn save_tag_rule(&self, record: &TagRuleRecord) -> Result<String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = if record.id.trim().is_empty() {
+            st.new_id("tr")
+        } else {
+            record.id.trim().to_string()
+        };
+        let mut copy = record.clone();
+        copy.id = id.clone();
+        st.tag_rules.insert(id.clone(), copy);
+        Ok(id)
+    }
+
+    async fn list_tag_rules(&self) -> Result<Vec<TagRuleRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<TagRuleRecord> = st.tag_rules.values().cloned().collect();
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(items)
+    }
+
+    async fn delete_tag_rule(&self, id: &str) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.tag_rules.shift_remove(id);
+        Ok(())
+    }
+
+    async fn save_instrument(&self, record: &InstrumentRecord) -> Result<String> {
+        validate_document_id(&record.instrument_id)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.instruments
+            .insert(record.instrument_id.clone(), record.clone());
+        Ok(record.instrument_id.clone())
+    }
+
+    async fn get_instrument(&self, instrument_id: &str) -> Result<Option<InstrumentRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st.instruments.get(instrument_id).cloned())
+    }
+
+    async fn list_instruments(&self) -> Result<Vec<InstrumentRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<InstrumentRecord> = st.instruments.values().cloned().collect();
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(items)
+    }
+
+    async fn delete_instrument(&self, instrument_id: &str) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.instruments.shift_remove(instrument_id);
+        Ok(())
+    }
+
+    async fn save_transaction(&self, record: &TransactionRecord) -> Result<String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = if record.id.trim().is_empty() {
+            st.new_id("tx")
+        } else {
+            record.id.trim().to_string()
+        };
+        let mut copy = record.clone();
+        copy.id = id.clone();
+        st.transactions.insert(id.clone(), copy);
+        Ok(id)
+    }
+
+    async fn list_transactions(
+        &self,
+        portfolio_id: Option<&str>,
+    ) -> Result<Vec<TransactionRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<TransactionRecord> = st
+            .transactions
+            .values()
+            .filter(|t| portfolio_id.is_none_or(|pid| t.portfolio_id == pid))
+            .cloned()
+            .collect();
+        items.sort_by_key(|t| std::cmp::Reverse((t.trade_date, t.created_at)));
+        Ok(items)
+    }
+
+    async fn delete_transaction(&self, id: &str) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.transactions.shift_remove(id);
+        Ok(())
+    }
+
+    async fn save_optimization(&self, record: &SavedOptimizationRecord) -> Result<String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = if record.id.trim().is_empty() {
+            st.new_id("opt")
+        } else {
+            record.id.trim().to_string()
+        };
+        let mut copy = record.clone();
+        copy.id = id.clone();
+        st.optimizations.insert(id.clone(), copy);
+        Ok(id)
+    }
+
+    async fn get_optimization(&self, id: &str) -> Result<Option<SavedOptimizationRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st.optimizations.get(id).cloned())
+    }
+
+    async fn list_optimizations(&self) -> Result<Vec<SavedOptimizationRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<SavedOptimizationRecord> = st.optimizations.values().cloned().collect();
+        items.sort_by_key(|o| std::cmp::Reverse(o.created_at));
+        Ok(items)
+    }
+
+    async fn delete_optimization(&self, id: &str) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.optimizations.shift_remove(id);
+        Ok(())
+    }
+
+    async fn save_what_if(&self, record: &WhatIfScenarioRecord) -> Result<String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = if record.id.trim().is_empty() {
+            st.new_id("wif")
+        } else {
+            record.id.trim().to_string()
+        };
+        let mut copy = record.clone();
+        copy.id = id.clone();
+        st.what_ifs.insert(id.clone(), copy);
+        Ok(id)
+    }
+
+    async fn get_what_if(&self, id: &str) -> Result<Option<WhatIfScenarioRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st.what_ifs.get(id).cloned())
+    }
+
+    async fn list_what_ifs(&self) -> Result<Vec<WhatIfScenarioRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<WhatIfScenarioRecord> = st.what_ifs.values().cloned().collect();
+        items.sort_by_key(|w| std::cmp::Reverse(w.created_at));
+        Ok(items)
+    }
+
+    async fn delete_what_if(&self, id: &str) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.what_ifs.shift_remove(id);
+        Ok(())
+    }
+
+    async fn save_predictive_scenario_set(
+        &self,
+        record: &PredictiveScenarioSetRecord,
+    ) -> Result<String> {
+        let val = serde_json::to_value(record).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize predictive scenario set: {e}"))
+        })?;
+        check_doc_size(&val, "Predictive scenario set")?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = if record.id.trim().is_empty() {
+            st.new_id("pset")
+        } else {
+            record.id.trim().to_string()
+        };
+        let mut copy = record.clone();
+        copy.id = id.clone();
+        st.ps_scenario_sets.insert(id.clone(), copy);
+        Ok(id)
+    }
+
+    async fn get_predictive_scenario_set(
+        &self,
+        id: &str,
+        owner_id: &str,
+    ) -> Result<Option<PredictiveScenarioSetRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st
+            .ps_scenario_sets
+            .get(id)
+            .filter(|r| r.owner_id == owner_id)
+            .cloned())
+    }
+
+    async fn list_predictive_scenario_sets(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PredictiveScenarioSetRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<PredictiveScenarioSetRecord> = st
+            .ps_scenario_sets
+            .values()
+            .filter(|r| r.owner_id == owner_id)
+            .cloned()
+            .collect();
+        items.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    async fn delete_predictive_scenario_set(&self, id: &str, owner_id: &str) -> Result<bool> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let matches_owner = st
+            .ps_scenario_sets
+            .get(id)
+            .is_some_and(|r| r.owner_id == owner_id);
+        if !matches_owner {
+            return Ok(false);
+        }
+        st.ps_scenario_sets.shift_remove(id);
+        Ok(true)
+    }
+
+    async fn save_predictive_stress_run(
+        &self,
+        record: &PredictiveStressRunRecord,
+    ) -> Result<String> {
+        let val = serde_json::to_value(record).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize predictive stress run: {e}"))
+        })?;
+        check_doc_size(&val, "Predictive stress run")?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = if record.id.trim().is_empty() {
+            st.new_id("psrun")
+        } else {
+            record.id.trim().to_string()
+        };
+        let mut copy = record.clone();
+        copy.id = id.clone();
+        st.ps_runs.insert(id.clone(), copy);
+        Ok(id)
+    }
+
+    async fn get_predictive_stress_run(
+        &self,
+        id: &str,
+        owner_id: &str,
+    ) -> Result<Option<PredictiveStressRunRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st
+            .ps_runs
+            .get(id)
+            .filter(|r| r.owner_id == owner_id)
+            .cloned())
+    }
+
+    async fn list_predictive_stress_runs(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PredictiveStressRunRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<PredictiveStressRunRecord> = st
+            .ps_runs
+            .values()
+            .filter(|r| r.owner_id == owner_id)
+            .cloned()
+            .collect();
+        items.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    async fn save_predictive_forecast(&self, record: &PredictiveForecastRecord) -> Result<String> {
+        let val = serde_json::to_value(record).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize predictive forecast: {e}"))
+        })?;
+        check_doc_size(&val, "Predictive forecast")?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = if record.id.trim().is_empty() {
+            st.new_id("psfc")
+        } else {
+            record.id.trim().to_string()
+        };
+        let mut copy = record.clone();
+        copy.id = id.clone();
+        st.ps_forecasts.insert(id.clone(), copy);
+        Ok(id)
+    }
+
+    async fn list_predictive_forecasts(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PredictiveForecastRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<PredictiveForecastRecord> = st
+            .ps_forecasts
+            .values()
+            .filter(|r| r.owner_id == owner_id)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.forecast_date
+                .cmp(&b.forecast_date)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
+        if items.len() > limit {
+            let start = items.len() - limit;
+            items = items.split_off(start);
+        }
+        Ok(items)
+    }
+
+    async fn update_predictive_forecast_outcome(
+        &self,
+        id: &str,
+        owner_id: &str,
+        realized_loss_pct: f64,
+    ) -> Result<Option<PredictiveForecastRecord>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = st.ps_forecasts.get_mut(id) else {
+            return Ok(None);
+        };
+        if rec.owner_id != owner_id {
+            return Ok(None);
+        }
+        rec.realized_loss_pct = Some(realized_loss_pct);
+        rec.realized_recorded_at = Some(Utc::now());
+        rec.breach_95 = Some(realized_loss_pct > rec.baseline_var_95_pct);
+        rec.breach_99 = Some(realized_loss_pct > rec.baseline_var_99_pct);
+        Ok(Some(rec.clone()))
+    }
+
+    async fn reserve_predictive_stress_budget(
+        &self,
+        month_key: &str,
+        owner_id: &str,
+        amount_usd: f64,
+        monthly_cap_usd: f64,
+    ) -> Result<bool> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{month_key}__{owner_id}");
+        let doc = st
+            .ps_usage
+            .entry(key)
+            .or_insert_with(|| PredictiveMonthlyUsageDoc {
+                month_key: month_key.to_string(),
+                owner_id: owner_id.to_string(),
+                ..Default::default()
+            });
+        if doc.spent_usd + doc.reserved_usd + amount_usd > monthly_cap_usd + 1e-12 {
+            return Ok(false);
+        }
+        doc.reserved_usd += amount_usd;
+        doc.updated_at = Some(Utc::now());
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_predictive_stress_budget(
+        &self,
+        month_key: &str,
+        owner_id: &str,
+        reserved_usd: f64,
+        actual_usd: f64,
+        tokens_in: u64,
+        tokens_out: u64,
+        calls: u64,
+    ) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{month_key}__{owner_id}");
+        let doc = st
+            .ps_usage
+            .entry(key)
+            .or_insert_with(|| PredictiveMonthlyUsageDoc {
+                month_key: month_key.to_string(),
+                owner_id: owner_id.to_string(),
+                ..Default::default()
+            });
+        doc.reserved_usd = (doc.reserved_usd - reserved_usd).max(0.0);
+        doc.spent_usd += actual_usd;
+        doc.tokens_in += tokens_in;
+        doc.tokens_out += tokens_out;
+        doc.calls += calls;
+        if calls > 0 {
+            doc.refreshes += 1;
+        }
+        doc.updated_at = Some(Utc::now());
+        Ok(())
+    }
+
+    async fn get_predictive_stress_usage(
+        &self,
+        month_key: &str,
+        owner_id: &str,
+    ) -> Result<PredictiveMonthlyUsageDoc> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{month_key}__{owner_id}");
+        Ok(st
+            .ps_usage
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| PredictiveMonthlyUsageDoc {
+                month_key: month_key.to_string(),
+                owner_id: owner_id.to_string(),
+                ..Default::default()
+            }))
     }
 }
 
@@ -2224,6 +3887,7 @@ mod tests {
             price_date_by_ticker: None,
             fx_rates: None,
             fx_date_by_currency: None,
+            privacy_mode: false,
         };
 
         SavedScenarioRecord {
@@ -2332,11 +3996,17 @@ mod tests {
                 holdings_mode: nami_core::schemas::PortfolioHoldingsMode::Weights,
                 holdings: IndexMap::new(),
                 position_quantities: None,
+                positions: Vec::new(),
                 benchmark: None,
                 default_nav: None,
                 reporting_currency: None,
                 tags: Vec::new(),
                 is_default: false,
+                archived: false,
+                account: None,
+                brokerage: None,
+                tax_wrapper: None,
+                sort_order: 0,
             })
             .await
             .unwrap();
@@ -2743,5 +4413,126 @@ mod tests {
         let purged = store.purge_all().await.unwrap();
         assert_eq!(purged.scenarios, 500);
         assert_eq!(*batch_sizes.lock().unwrap(), vec![450, 50]);
+    }
+
+    #[tokio::test]
+    async fn rest_store_encrypts_sensitive_portfolio_fields_and_reads_legacy_unencrypted() {
+        let stored_fields: Arc<Mutex<HashMap<String, Map<String, Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let sf = stored_fields.clone();
+
+        let server = MockServer::start(move |req| {
+            let p = req.path.as_str();
+            let root = "/v1/projects/proj/databases/(default)/documents";
+            if req.method == "POST" && p == format!("{root}/portfolios") {
+                let body: Value = serde_json::from_str(&req.body).unwrap();
+                let fields = body["fields"].as_object().unwrap().clone();
+                sf.lock().unwrap().insert("p_enc".to_string(), fields.clone());
+                return MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "name": "projects/proj/databases/(default)/documents/portfolios/p_enc",
+                        "fields": fields
+                    }),
+                );
+            }
+            if req.method == "GET" && p == format!("{root}/portfolios/p_enc") {
+                if let Some(fields) = sf.lock().unwrap().get("p_enc").cloned() {
+                    return MockResponse::json(
+                        200,
+                        serde_json::json!({
+                            "name": "projects/proj/databases/(default)/documents/portfolios/p_enc",
+                            "fields": fields
+                        }),
+                    );
+                }
+            }
+            if req.method == "GET" && p == format!("{root}/portfolios/p_legacy") {
+                return MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "name": "projects/proj/databases/(default)/documents/portfolios/p_legacy",
+                        "fields": {
+                            "name": { "stringValue": "Legacy Plain" },
+                            "description": { "stringValue": "plain text" },
+                            "created_at": { "timestampValue": "2026-06-01T00:00:00Z" },
+                            "created_by": { "stringValue": "admin" },
+                            "holdings_mode": { "stringValue": "weights" },
+                            "holdings": { "mapValue": { "fields": { "AAPL": { "doubleValue": 1.0 } } } },
+                            "tags": { "arrayValue": {} },
+                            "is_default": { "booleanValue": false }
+                        }
+                    }),
+                );
+            }
+            MockResponse::text(404, "not found")
+        })
+        .await;
+
+        let cipher = FieldCipher::from_encoded_key(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let auth = Arc::new(StaticTokenProvider::new("tok"));
+        let store_enc = FirestoreRestStore::with_base_url("proj", auth.clone(), server.base_url())
+            .unwrap()
+            .with_field_cipher(Some(cipher));
+
+        let mut holdings = IndexMap::new();
+        holdings.insert("NVDA".to_string(), 1.0);
+        let rec = SavedPortfolioRecord {
+            id: String::new(),
+            name: "Encrypted Book".to_string(),
+            description: "sensitive note".to_string(),
+            created_at: Utc::now(),
+            updated_at: None,
+            created_by: "admin".to_string(),
+            owner_label: None,
+            holdings_mode: nami_core::schemas::PortfolioHoldingsMode::Weights,
+            holdings,
+            position_quantities: None,
+            positions: Vec::new(),
+            benchmark: None,
+            default_nav: None,
+            reporting_currency: Some("JPY".to_string()),
+            tags: vec![],
+            is_default: false,
+            archived: false,
+            account: None,
+            brokerage: None,
+            tax_wrapper: None,
+            sort_order: 0,
+        };
+
+        let pid = store_enc.create_portfolio(&rec).await.unwrap();
+        assert_eq!(pid, "p_enc");
+
+        // Verify stored Firestore fields are encrypted envelopes (no plaintext ticker/note!)
+        {
+            let raw = stored_fields.lock().unwrap().get("p_enc").unwrap().clone();
+            let holdings_wire = raw["holdings"]["stringValue"].as_str().unwrap();
+            assert!(is_encrypted_envelope(holdings_wire));
+            assert!(!holdings_wire.contains("NVDA"));
+            let desc_wire = raw["description"]["stringValue"].as_str().unwrap();
+            assert!(is_encrypted_envelope(desc_wire));
+        }
+
+        // Reading with the key decrypts seamlessly
+        let loaded = store_enc.get_portfolio("p_enc").await.unwrap().unwrap();
+        assert_eq!(loaded.description, "sensitive note");
+        assert!((loaded.holdings["NVDA"] - 1.0).abs() < 1e-12);
+
+        // Reading legacy unencrypted doc with key enabled still works transparently
+        let legacy = store_enc.get_portfolio("p_legacy").await.unwrap().unwrap();
+        assert_eq!(legacy.name, "Legacy Plain");
+        assert!((legacy.holdings["AAPL"] - 1.0).abs() < 1e-12);
+
+        // Reading encrypted doc WITHOUT key fails closed!
+        let store_no_key =
+            FirestoreRestStore::with_base_url("proj", auth, server.base_url()).unwrap();
+        assert!(matches!(
+            store_no_key.get_portfolio("p_enc").await,
+            Err(NamiError::Config(_))
+        ));
     }
 }

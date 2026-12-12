@@ -87,10 +87,11 @@ steps:
       - --concurrency=20
       - --session-affinity
       - --allow-unauthenticated
-      # Use --update-env-vars (never --set-env-vars) so operator-managed runtime security
-      # settings (e.g. PUBLIC_BASE_URL, MCP_ALLOWED_REDIRECT_HOSTS, MCP_API_KEY) survive deploys.
+      # Use --update-env-vars and --update-secrets so operator-managed runtime security
+      # settings (e.g. PUBLIC_BASE_URL, MCP_ALLOWED_REDIRECT_HOSTS, MCP_API_KEY,
+      # ADMIN_TOTP_SECRET, PORTFOLIO_ENCRYPTION_KEY) survive deploys.
       - --update-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},VERTEX_AI_LOCATION=global,GCS_BUCKET=nami-cache-${PROJECT_ID},ENVIRONMENT=prod,LOG_LEVEL=INFO,RATE_LIMIT_LLM=10/minute,RATE_LIMIT_UNLOCK=5/minute,DAILY_LLM_RUN_CAP=60,DAILY_LLM_COST_CAP_USD=5
-      - --set-secrets=PASSCODE=nami-passcode:latest
+      - --update-secrets=PASSCODE=nami-passcode:latest
 
   - id: deploy-curator-job
     name: gcr.io/google.com/cloudsdktool/cloud-sdk

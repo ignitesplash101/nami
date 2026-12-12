@@ -30,6 +30,10 @@ use nami_core::schemas::{
     OptimizerStressComparisonRow, OptimizerTradeRow, OptimizerView, PortfolioOptimizeResponse,
 };
 use nami_core::universe::factor_by_name;
+use nami_core::wealth::{
+    AllocationDriftResponse, AllocationDriftRow, ExecutableTradePlan, ExecutableTradePlanRow,
+    ShareRoundingMode,
+};
 
 use crate::completion::RelativeBasis;
 use crate::stress_pack::StressScenarioSpec;
@@ -1430,8 +1434,91 @@ pub fn scenario_inputs_from_stress_pack(
 }
 
 /// Run the institutional factor-risk & stress-aware portfolio optimizer end to end.
+/// A linear weight constraint over a subset of universe tickers (e.g., tag, sector,
+/// asset class, currency, or account group). Overlapping tags work cleanly because each
+/// bound adds its own linear row `sum_{i in tickers} w_i <= max` / `>= min` without
+/// double-counting portfolio NAV.
+#[derive(Debug, Clone)]
+pub struct GroupWeightBound {
+    pub label: String,
+    pub tickers: Vec<String>,
+    pub min_weight: Option<f64>,
+    pub max_weight: Option<f64>,
+}
+
+/// Live mark-to-market price & holding context for one ticker used to convert optimizer
+/// target weights into exact executable share counts (`Buy +14 sh`, `Sell -100 sh`).
+#[derive(Debug, Clone)]
+pub struct ExecutablePositionQuote {
+    pub ticker: String,
+    pub instrument_name: String,
+    pub currency: String,
+    pub mark_price_local: Option<f64>,
+    pub fx_rate_to_reporting: Option<f64>,
+    pub unit_multiplier: f64,
+    pub current_shares: Option<f64>,
+    pub current_mtm_reporting: Option<f64>,
+    pub account_scope: Option<String>,
+    pub binding_constraints: Vec<String>,
+}
+
+/// Inputs for computing an executable share-quantity trade plan + post-rounding risk verification.
+#[derive(Debug, Clone)]
+pub struct ExecutablePlanInput {
+    pub reporting_currency: String,
+    pub current_nav_reporting: f64,
+    pub rounding_mode: ShareRoundingMode,
+    pub min_trade_amount_reporting: f64,
+    pub quotes: IndexMap<String, ExecutablePositionQuote>,
+    pub household_notes: Vec<String>,
+}
+
+/// Default exchange lot size for executable share rounding.
+pub fn default_lot_size_for_ticker(ticker: &str, mode: ShareRoundingMode) -> f64 {
+    let up = ticker.trim().to_ascii_uppercase();
+    if up == CASH_TICKER || up.starts_with("CASH:") {
+        return 1.0;
+    }
+    if up.ends_with("-USD") || up == "BTC" || up == "ETH" || up == "ETHX" {
+        return match mode {
+            ShareRoundingMode::Integer => 0.0001,
+            ShareRoundingMode::ExchangeLot | ShareRoundingMode::Fractional => 0.0001,
+        };
+    }
+    match mode {
+        ShareRoundingMode::Fractional => 0.0001,
+        ShareRoundingMode::Integer => 1.0,
+        ShareRoundingMode::ExchangeLot => {
+            if up.ends_with(".T") || up.ends_with(".SI") || up.ends_with(".HK") {
+                100.0
+            } else {
+                1.0
+            }
+        }
+    }
+}
+
+fn round_to_lot(qty: f64, lot: f64) -> f64 {
+    if !qty.is_finite() || lot <= 0.0 {
+        return qty;
+    }
+    (qty / lot).round() * lot
+}
+
+/// Public entry point — keeps backward compatibility for callers without group/executable options.
 pub fn optimize_portfolio_math(
     input: &OptimizePortfolioInput<'_>,
+) -> Result<PortfolioOptimizeResponse> {
+    optimize_portfolio_math_extended(input, &[], None)
+}
+
+/// Extended optimization entry point supporting arbitrary linear group constraints
+/// (tags, sectors, asset classes, currencies) and exact executable share-quantity plans
+/// with post-rounding volatility & stress recalculation.
+pub fn optimize_portfolio_math_extended(
+    input: &OptimizePortfolioInput<'_>,
+    extra_group_bounds: &[GroupWeightBound],
+    executable_input: Option<&ExecutablePlanInput>,
 ) -> Result<PortfolioOptimizeResponse> {
     const MAX_VIEWS: usize = 32;
     const MAX_FACTOR_BOUNDS: usize = 28;
@@ -1791,6 +1878,48 @@ pub fn optimize_portfolio_math(
         }
     }
 
+    // Apply arbitrary group linear bounds (tags, sectors, asset classes, currencies).
+    // Overlapping tags are handled cleanly because each group is an independent linear row.
+    let ticker_idx_upper: IndexMap<String, usize> = model
+        .tickers
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.to_ascii_uppercase(), i))
+        .collect();
+    for gb in extra_group_bounds {
+        let mut row = DVector::<f64>::zeros(n);
+        let mut matched = 0_usize;
+        for tk in &gb.tickers {
+            if let Some(&idx) = ticker_idx_upper.get(&tk.trim().to_ascii_uppercase()) {
+                row[idx] = 1.0;
+                matched += 1;
+            }
+        }
+        if matched == 0 {
+            continue;
+        }
+        if let Some(mx) = gb.max_weight.filter(|v| v.is_finite()) {
+            ineqs.push(LinearInequality {
+                label: format!("{} max", gb.label),
+                target_desc: format!("<= {:.1}%", mx * 100.0),
+                coeffs: row.clone(),
+                rhs: mx,
+                report_scale: 1.0,
+                is_percent: true,
+            });
+        }
+        if let Some(mn) = gb.min_weight.filter(|v| v.is_finite()) {
+            ineqs.push(LinearInequality {
+                label: format!("{} min", gb.label),
+                target_desc: format!(">= {:.1}%", mn * 100.0),
+                coeffs: -row,
+                rhs: -mn,
+                report_scale: -1.0,
+                is_percent: true,
+            });
+        }
+    }
+
     if let Some(max_loss) = input.max_stress_loss.filter(|v| v.is_finite() && *v > 0.0) {
         let loss_cap = max_loss.abs().clamp(0.01, 0.95);
         let floor_indices: Vec<usize> = if objective_scenario_indices.is_empty() {
@@ -2075,6 +2204,22 @@ pub fn optimize_portfolio_math(
         "relaxed_closest_feasible".to_string()
     };
 
+    // Build exact executable share-quantity trade plan + post-rounding risk/stress verification!
+    let (reporting_currency, executable_plan) = if let Some(exec) = executable_input {
+        let plan = build_executable_trade_plan_internal(
+            &model,
+            &w0,
+            w_opt,
+            &trades,
+            input.scenarios,
+            tc_bps,
+            exec,
+        );
+        (Some(exec.reporting_currency.clone()), Some(plan))
+    } else {
+        (None, None)
+    };
+
     Ok(PortfolioOptimizeResponse {
         portfolio_name: input.portfolio_name.to_string(),
         as_of: input.as_of.to_string(),
@@ -2082,6 +2227,7 @@ pub fn optimize_portfolio_math(
         book_mode: input.book_mode,
         benchmark_ticker: input.benchmark_ticker.map(str::to_string),
         portfolio_nav: input.portfolio_nav,
+        reporting_currency,
         feasible,
         solver_status,
         solver_iterations: outcome.iterations,
@@ -2095,8 +2241,329 @@ pub fn optimize_portfolio_math(
         estimated_cost_usd,
         stress_comparison,
         frontier,
+        executable_plan,
         disclaimer: DISCLAIMER_SHORT.to_string(),
     })
+}
+
+fn build_executable_trade_plan_internal(
+    model: &RiskModel,
+    w0: &DVector<f64>,
+    w_opt: &DVector<f64>,
+    trades: &[OptimizerTradeRow],
+    scenarios: &[OptimizerScenarioInput],
+    tc_bps: f64,
+    exec: &ExecutablePlanInput,
+) -> ExecutableTradePlan {
+    let nav = exec.current_nav_reporting.max(1.0);
+    let trade_by_ticker: IndexMap<String, &OptimizerTradeRow> = trades
+        .iter()
+        .map(|t| (t.ticker.to_ascii_uppercase(), t))
+        .collect();
+
+    let mut rows: Vec<ExecutableTradePlanRow> = Vec::with_capacity(model.tickers.len());
+    let mut w_rounded = DVector::<f64>::zeros(model.tickers.len());
+    let mut total_buy = 0.0_f64;
+    let mut total_sell = 0.0_f64;
+    let mut total_cost = 0.0_f64;
+    let mut trade_count = 0_usize;
+    let mut allocated_non_cash = 0.0_f64;
+    let mut cash_idx: Option<usize> = None;
+
+    for (i, tk) in model.tickers.iter().enumerate() {
+        let up = tk.to_ascii_uppercase();
+        let cw = w0[i];
+        let ow = if w_opt[i].abs() < 1e-6 { 0.0 } else { w_opt[i] };
+        let quote = exec.quotes.get(&up);
+        let is_cash = model.is_cash[i] || up.starts_with("CASH");
+        if is_cash {
+            cash_idx = Some(i);
+            continue;
+        }
+        // Skip unused zero-weight candidates.
+        if cw.abs() < 1e-6 && ow.abs() < 1e-6 {
+            continue;
+        }
+
+        let price_local = quote
+            .and_then(|q| q.mark_price_local)
+            .filter(|p| p.is_finite() && *p > 0.0);
+        let fx = quote
+            .and_then(|q| q.fx_rate_to_reporting)
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(1.0);
+        let unit_mult = quote
+            .map(|q| q.unit_multiplier)
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .unwrap_or(1.0);
+        let lot = default_lot_size_for_ticker(tk, exec.rounding_mode);
+
+        let cur_mtm = quote
+            .and_then(|q| q.current_mtm_reporting)
+            .unwrap_or(nav * cw);
+        let target_mtm_exact = nav * ow;
+
+        let price_per_unit_rep = price_local.map(|p| (p / unit_mult) * fx);
+        let current_shares = quote.and_then(|q| q.current_shares).or_else(|| {
+            price_per_unit_rep
+                .filter(|v| *v > 1e-12)
+                .map(|p| cur_mtm / p)
+        });
+        let target_shares_exact = price_per_unit_rep
+            .filter(|v| *v > 1e-12)
+            .map(|p| target_mtm_exact / p);
+
+        let (target_shares_rounded, delta_shares, target_mtm_rounded, trade_amt) =
+            match (current_shares, target_shares_exact, price_per_unit_rep) {
+                (Some(cs), Some(ts), Some(p_rep)) => {
+                    let mut tr = round_to_lot(ts, lot);
+                    let mut ds = tr - cs;
+                    let mut amt = ds * p_rep;
+                    if amt.abs() < exec.min_trade_amount_reporting {
+                        tr = cs;
+                        ds = 0.0;
+                        amt = 0.0;
+                    }
+                    (Some(tr), Some(ds), tr * p_rep, amt)
+                }
+                _ => {
+                    let amt = target_mtm_exact - cur_mtm;
+                    (None, None, target_mtm_exact, amt)
+                }
+            };
+
+        let est_cost = trade_amt.abs() * (tc_bps / 10_000.0);
+        if trade_amt > 1e-6 {
+            total_buy += trade_amt;
+            total_cost += est_cost;
+            trade_count += 1;
+        } else if trade_amt < -1e-6 {
+            total_sell += -trade_amt;
+            total_cost += est_cost;
+            trade_count += 1;
+        }
+        allocated_non_cash += target_mtm_rounded;
+        let rw = target_mtm_rounded / nav;
+        w_rounded[i] = rw;
+
+        let action = if trade_amt.abs() < 1e-6 {
+            "hold"
+        } else if cur_mtm.abs() < 1e-6 && target_mtm_rounded > 0.0 {
+            "add_hedge"
+        } else if cur_mtm > 1e-6 && target_mtm_rounded.abs() < 1e-6 {
+            "exit"
+        } else if trade_amt > 0.0 {
+            "buy"
+        } else {
+            "sell"
+        };
+
+        let binding = quote
+            .map(|q| q.binding_constraints.clone())
+            .unwrap_or_default();
+        let reason = if !binding.is_empty() && action == "hold" {
+            format!("Held unchanged ({})", binding.join(", "))
+        } else if let Some(tr) = trade_by_ticker.get(&up) {
+            let dr_pp = (tr.optimized_risk_share - tr.current_risk_share) * 100.0;
+            if action == "add_hedge" {
+                format!(
+                    "Introduces diversifying sleeve (target weight {:.1}%, marginal risk {:.1}%)",
+                    rw * 100.0,
+                    tr.marginal_risk * 100.0
+                )
+            } else if dr_pp < -0.5 {
+                format!(
+                    "Trims risk concentration ({:.1}% -> {:.1}% of portfolio risk)",
+                    tr.current_risk_share * 100.0,
+                    tr.optimized_risk_share * 100.0
+                )
+            } else if dr_pp > 0.5 {
+                format!(
+                    "Increases capital efficiency ({:.1}% -> {:.1}% of risk, implied return {:+.1}%)",
+                    tr.current_risk_share * 100.0,
+                    tr.optimized_risk_share * 100.0,
+                    tr.implied_return_annual * 100.0
+                )
+            } else if action == "hold" {
+                "Within rounding / minimum-trade threshold; no order required.".to_string()
+            } else {
+                format!(
+                    "Rebalances weight from {:.1}% to {:.1}% to satisfy objective & constraints.",
+                    cw * 100.0,
+                    rw * 100.0
+                )
+            }
+        } else {
+            "Rebalanced to target allocation.".to_string()
+        };
+
+        rows.push(ExecutableTradePlanRow {
+            ticker: tk.clone(),
+            instrument_name: quote
+                .map(|q| q.instrument_name.clone())
+                .unwrap_or_else(|| tk.clone()),
+            currency: quote
+                .map(|q| q.currency.clone())
+                .unwrap_or_else(|| exec.reporting_currency.clone()),
+            mark_price_local: price_local,
+            fx_rate_to_reporting: Some(fx),
+            lot_size: lot,
+            current_shares,
+            target_shares_exact,
+            target_shares_rounded,
+            delta_shares,
+            current_mtm_reporting: Some(cur_mtm),
+            target_mtm_reporting: Some(target_mtm_rounded),
+            trade_amount_reporting: Some(trade_amt),
+            estimated_cost_reporting: Some(est_cost),
+            current_weight: cw,
+            target_weight_exact: ow,
+            rounded_weight: rw,
+            action: action.to_string(),
+            account_scope: quote.and_then(|q| q.account_scope.clone()),
+            binding_constraints: binding,
+            reason,
+        });
+    }
+
+    let residual_cash = nav - allocated_non_cash - total_cost;
+    if let Some(ci) = cash_idx {
+        let cur_cash = nav * w0[ci];
+        let target_cash = residual_cash;
+        let delta_cash = target_cash - cur_cash;
+        w_rounded[ci] = target_cash / nav;
+        rows.push(ExecutableTradePlanRow {
+            ticker: model.tickers[ci].clone(),
+            instrument_name: format!("Cash ({})", exec.reporting_currency),
+            currency: exec.reporting_currency.clone(),
+            mark_price_local: Some(1.0),
+            fx_rate_to_reporting: Some(1.0),
+            lot_size: 1.0,
+            current_shares: Some(cur_cash),
+            target_shares_exact: Some(nav * w_opt[ci]),
+            target_shares_rounded: Some(target_cash),
+            delta_shares: Some(delta_cash),
+            current_mtm_reporting: Some(cur_cash),
+            target_mtm_reporting: Some(target_cash),
+            trade_amount_reporting: Some(delta_cash),
+            estimated_cost_reporting: Some(0.0),
+            current_weight: w0[ci],
+            target_weight_exact: w_opt[ci],
+            rounded_weight: w_rounded[ci],
+            action: if delta_cash.abs() < 1.0 {
+                "hold".to_string()
+            } else if delta_cash > 0.0 {
+                "raise_cash".to_string()
+            } else {
+                "deploy_cash".to_string()
+            },
+            account_scope: None,
+            binding_constraints: Vec::new(),
+            reason: "Absorbs share-rounding residual and estimated trading costs.".to_string(),
+        });
+    }
+
+    rows.sort_by(|a, b| {
+        b.trade_amount_reporting
+            .unwrap_or(0.0)
+            .abs()
+            .total_cmp(&a.trade_amount_reporting.unwrap_or(0.0).abs())
+    });
+
+    // Re-evaluate post-rounding volatility & worst stress scenario directly on w_rounded!
+    let (post_summary, _, _) = summarize_portfolio(model, &w_rounded, scenarios);
+
+    ExecutableTradePlan {
+        reporting_currency: exec.reporting_currency.clone(),
+        rounding_mode: exec.rounding_mode,
+        current_nav_reporting: nav,
+        target_nav_after_costs_reporting: (nav - total_cost).max(0.0),
+        total_buy_reporting: total_buy,
+        total_sell_reporting: total_sell,
+        estimated_trading_cost_reporting: total_cost,
+        residual_cash_reporting: residual_cash,
+        post_rounding_vol: Some(post_summary.annualized_vol),
+        post_rounding_worst_stress: Some(post_summary.worst_stress_pnl),
+        trade_count,
+        rows,
+        household_notes: exec.household_notes.clone(),
+    }
+}
+
+/// Compute live allocation drift & executable rebalancing share quantities against a saved target.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_allocation_drift(
+    optimization_id: &str,
+    optimization_name: &str,
+    reporting_currency: &str,
+    target_weights: &IndexMap<String, f64>,
+    current_weights: &IndexMap<String, f64>,
+    current_nav_reporting: Option<f64>,
+    price_per_unit_reporting: &IndexMap<String, f64>,
+    rounding_mode: ShareRoundingMode,
+) -> AllocationDriftResponse {
+    let mut all_tickers: Vec<String> = Vec::new();
+    for k in target_weights.keys().chain(current_weights.keys()) {
+        let up = k.to_ascii_uppercase();
+        if !all_tickers.contains(&up) {
+            all_tickers.push(up);
+        }
+    }
+
+    let mut rows = Vec::with_capacity(all_tickers.len());
+    let mut max_abs_drift = 0.0_f64;
+    let mut l1_drift = 0.0_f64;
+    for tk in all_tickers {
+        let tw = target_weights
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&tk))
+            .map(|(_, &v)| v)
+            .unwrap_or(0.0);
+        let cw = current_weights
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&tk))
+            .map(|(_, &v)| v)
+            .unwrap_or(0.0);
+        let drift = cw - tw;
+        let trade_w = tw - cw;
+        max_abs_drift = max_abs_drift.max(drift.abs());
+        l1_drift += drift.abs();
+        let drift_rep = current_nav_reporting.map(|nav| nav * trade_w);
+        let rebal_shares = match (drift_rep, price_per_unit_reporting.get(&tk)) {
+            (Some(amt), Some(&p)) if p.is_finite() && p > 1e-12 => {
+                let lot = default_lot_size_for_ticker(&tk, rounding_mode);
+                Some(round_to_lot(amt / p, lot))
+            }
+            _ => None,
+        };
+        let action = if trade_w.abs() < 1e-4 {
+            "hold"
+        } else if trade_w > 0.0 {
+            "buy"
+        } else {
+            "sell"
+        };
+        rows.push(AllocationDriftRow {
+            ticker: tk,
+            target_weight: tw,
+            current_weight: cw,
+            drift_weight: drift,
+            drift_reporting: drift_rep,
+            rebalance_shares: rebal_shares,
+            action: action.to_string(),
+        });
+    }
+    rows.sort_by(|a, b| b.drift_weight.abs().total_cmp(&a.drift_weight.abs()));
+
+    AllocationDriftResponse {
+        optimization_id: optimization_id.to_string(),
+        optimization_name: optimization_name.to_string(),
+        reporting_currency: reporting_currency.to_string(),
+        current_nav_reporting,
+        max_abs_drift,
+        one_way_rebalance_turnover: 0.5 * l1_drift,
+        rows,
+    }
 }
 
 /// Build a temporary `Portfolio` containing all non-CASH universe tickers (uniform provisional
@@ -2820,5 +3287,175 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(err, NamiError::Validation(_)));
+    }
+
+    #[test]
+    fn extended_optimizer_enforces_tag_bounds_and_computes_exact_executable_shares() {
+        let (tickers, betas_rel, basis, cov_1w, stats, scenarios) = synthetic_fixture();
+        let mut current = IndexMap::new();
+        current.insert("NVDA".to_string(), 0.60);
+        current.insert("JNJ".to_string(), 0.25);
+        current.insert("TLT".to_string(), 0.10);
+        current.insert("CASH".to_string(), 0.05);
+
+        let cands: HashSet<String> = ["GLD".to_string()].into_iter().collect();
+        let empty_fb = IndexMap::new();
+        let empty_tb = IndexMap::new();
+
+        // Cap tag "Semiconductors" (NVDA) at <= 30% and compute executable integer shares for $100k NAV.
+        let group_bounds = vec![GroupWeightBound {
+            label: "Tag: Semiconductors".to_string(),
+            tickers: vec!["NVDA".to_string()],
+            min_weight: None,
+            max_weight: Some(0.30),
+        }];
+
+        let mut quotes = IndexMap::new();
+        quotes.insert(
+            "NVDA".to_string(),
+            ExecutablePositionQuote {
+                ticker: "NVDA".to_string(),
+                instrument_name: "NVIDIA Corp".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(120.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: Some(500.0),
+                current_mtm_reporting: Some(60_000.0),
+                account_scope: Some("Taxable".to_string()),
+                binding_constraints: vec!["Tag: Semiconductors <= 30%".to_string()],
+            },
+        );
+        quotes.insert(
+            "JNJ".to_string(),
+            ExecutablePositionQuote {
+                ticker: "JNJ".to_string(),
+                instrument_name: "Johnson & Johnson".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(160.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: Some(156.25),
+                current_mtm_reporting: Some(25_000.0),
+                account_scope: Some("Taxable".to_string()),
+                binding_constraints: vec![],
+            },
+        );
+        quotes.insert(
+            "TLT".to_string(),
+            ExecutablePositionQuote {
+                ticker: "TLT".to_string(),
+                instrument_name: "20+ Year Treasury ETF".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(90.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: Some(111.11),
+                current_mtm_reporting: Some(10_000.0),
+                account_scope: Some("Taxable".to_string()),
+                binding_constraints: vec![],
+            },
+        );
+        quotes.insert(
+            "GLD".to_string(),
+            ExecutablePositionQuote {
+                ticker: "GLD".to_string(),
+                instrument_name: "SPDR Gold Shares".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(250.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: Some(0.0),
+                current_mtm_reporting: Some(0.0),
+                account_scope: None,
+                binding_constraints: vec![],
+            },
+        );
+
+        let exec_in = ExecutablePlanInput {
+            reporting_currency: "USD".to_string(),
+            current_nav_reporting: 100_000.0,
+            rounding_mode: ShareRoundingMode::Integer,
+            min_trade_amount_reporting: 50.0,
+            quotes,
+            household_notes: vec!["Synthetic test".to_string()],
+        };
+
+        let resp = optimize_portfolio_math_extended(
+            &OptimizePortfolioInput {
+                portfolio_name: "Household Synthetic",
+                as_of: "2026-12-12",
+                current_holdings: &current,
+                universe_tickers: &tickers,
+                candidate_tickers: &cands,
+                betas_rel: &betas_rel,
+                basis: &basis,
+                cov_1w_abs: &cov_1w,
+                stats: &stats,
+                benchmark_ticker: None,
+                benchmark_betas_rel: None,
+                benchmark_idio_weekly: None,
+                portfolio_nav: Some(100_000.0),
+                scenarios: &scenarios,
+                goal: OptimizationGoal::MinVolatility,
+                book_mode: OptimizationBookMode::LongOnly,
+                max_weight: Some(0.60),
+                min_weight: None,
+                max_gross_exposure: None,
+                max_turnover: Some(0.50),
+                min_position_weight: 0.0,
+                transaction_cost_bps: 10.0,
+                risk_aversion: None,
+                factor_bounds: &empty_fb,
+                ticker_bounds: &empty_tb,
+                locked_tickers: &[],
+                excluded_tickers: &[],
+                max_stress_loss: None,
+                views: &[],
+                include_frontier: false,
+            },
+            &group_bounds,
+            Some(&exec_in),
+        )
+        .unwrap();
+
+        let nvda_w = resp.optimized.holdings.get("NVDA").copied().unwrap_or(0.0);
+        assert!(
+            nvda_w <= 0.305,
+            "NVDA weight {nvda_w} exceeded 30% tag bound"
+        );
+
+        let plan = resp.executable_plan.as_ref().expect("executable plan");
+        assert_eq!(plan.reporting_currency, "USD");
+        assert!(plan.post_rounding_vol.unwrap() > 0.0);
+        let nvda_row = plan.rows.iter().find(|r| r.ticker == "NVDA").unwrap();
+        assert!(nvda_row.delta_shares.unwrap() < 0.0);
+        // Rounded target shares must be an integer
+        let tr = nvda_row.target_shares_rounded.unwrap();
+        assert!((tr - tr.round()).abs() < 1e-9);
+        // ExchangeLot mode gives 100-share lots for Tokyo stocks
+        assert_eq!(
+            default_lot_size_for_ticker("7203.T", ShareRoundingMode::ExchangeLot),
+            100.0
+        );
+
+        // Allocation drift check
+        let mut prices = IndexMap::new();
+        prices.insert("NVDA".to_string(), 120.0);
+        prices.insert("JNJ".to_string(), 160.0);
+        let drift = compute_allocation_drift(
+            "opt_1",
+            "Target MinVol",
+            "USD",
+            &resp.optimized.holdings,
+            &current,
+            Some(100_000.0),
+            &prices,
+            ShareRoundingMode::Integer,
+        );
+        assert!(drift.max_abs_drift > 0.20);
+        let nvda_drift = drift.rows.iter().find(|r| r.ticker == "NVDA").unwrap();
+        assert_eq!(nvda_drift.action, "sell");
+        assert!(nvda_drift.rebalance_shares.unwrap() < 0.0);
     }
 }

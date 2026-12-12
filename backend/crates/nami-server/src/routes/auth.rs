@@ -8,7 +8,7 @@ use nami_core::schemas::UnlockRequest;
 
 use crate::context::RequestContext;
 use crate::errors::{ApiError, AppJson};
-use crate::routes::{build_access_response, extract_context};
+use crate::routes::{build_access_response_full, extract_context};
 use crate::security;
 use crate::state::AppState;
 
@@ -33,7 +33,17 @@ pub async fn access(
 ) -> Response {
     let ctx = extract_context(ext);
     let mode = state.access_mode(&headers, Some(&ctx));
-    let payload = build_access_response(mode, state.passcode().is_some());
+    let mfa_required = state
+        .config
+        .admin_totp_secret
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let payload = build_access_response_full(
+        mode,
+        state.passcode().is_some(),
+        mfa_required,
+        state.config.predictive_stress_enabled,
+    );
     let mut response = Json(payload).into_response();
     response
         .headers_mut()
@@ -87,6 +97,31 @@ pub async fn unlock(
         return Err(ApiError::unauthorized("Incorrect passcode."));
     }
 
+    let mfa_required = state
+        .config
+        .admin_totp_secret
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if let Some(secret) = state
+        .config
+        .admin_totp_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let code = body.totp_code.as_deref().unwrap_or("");
+        let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
+        if !nami_core::security::verify_totp_code(secret, code, now_unix, 1) {
+            let _ = state
+                .store
+                .record_failed_unlock(key, state.config.unlock_window_seconds)
+                .await;
+            return Err(ApiError::unauthorized(
+                "Valid 6-digit authenticator code (MFA) is required.",
+            ));
+        }
+    }
+
     let _ = state.store.clear_unlock_failures(key).await;
 
     let (is_https, is_prod) = state.cookie_flags(&headers, &uri);
@@ -100,7 +135,12 @@ pub async fn unlock(
 
     state.audit("auth.unlock", "auth", None, Some(&ctx)).await;
 
-    let payload = build_access_response("admin", true);
+    let payload = build_access_response_full(
+        "admin",
+        true,
+        mfa_required,
+        state.config.predictive_stress_enabled,
+    );
     let mut response = Json(payload).into_response();
     response.headers_mut().append(SET_COOKIE, cookie_header);
     Ok(response)
@@ -111,7 +151,13 @@ pub async fn unlock(
 pub async fn lock(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
     let (is_https, is_prod) = state.cookie_flags(&headers, &uri);
     let clear_header = security::build_clear_admin_cookie_header(is_https, is_prod);
-    let payload = build_access_response("visitor", state.passcode().is_some());
+    let mfa_required = state
+        .config
+        .admin_totp_secret
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let payload =
+        build_access_response_full("visitor", state.passcode().is_some(), mfa_required, false);
     let mut response = Json(payload).into_response();
     response.headers_mut().append(SET_COOKIE, clear_header);
     response

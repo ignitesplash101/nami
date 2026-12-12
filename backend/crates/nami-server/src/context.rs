@@ -14,6 +14,7 @@ pub struct UsageTags {
     pub access_mode: Option<String>,
     pub scenario_key: Option<String>,
     pub portfolio_key: Option<String>,
+    pub interest_feature: Option<String>,
     pub cache_hit: Option<bool>,
     pub synthetic: Option<bool>,
     pub error_code: Option<String>,
@@ -32,6 +33,12 @@ impl UsageTags {
             map.insert(
                 "portfolio_key".to_string(),
                 Value::String(portfolio.clone()),
+            );
+        }
+        if let Some(ref feature) = self.interest_feature {
+            map.insert(
+                "interest_feature".to_string(),
+                Value::String(feature.clone()),
             );
         }
         if let Some(hit) = self.cache_hit {
@@ -87,6 +94,12 @@ impl RequestContext {
         if let Some(portfolio) = portfolio_key {
             guard.portfolio_key = Some(portfolio.to_string());
         }
+    }
+
+    /// Record a non-personal, allowlisted feature-interest signal key.
+    pub fn tag_interest_feature(&self, feature: impl Into<String>) {
+        let mut guard = self.tags.lock().unwrap_or_else(|e| e.into_inner());
+        guard.interest_feature = Some(feature.into());
     }
 
     /// Record whether a scenario run was served from cache.
@@ -179,6 +192,7 @@ mod tests {
         cloned.tag_access_mode("admin");
         cloned.tag_run_dimensions(Some("china_tariffs"), Some("us_tech_growth"));
         cloned.tag_run_dimensions(None, Some("japan_equity"));
+        cloned.tag_interest_feature("portfolio_optimizer");
         cloned.tag_cache_hit(true);
         cloned.tag_synthetic(true);
         cloned.tag_error_code("rate_limited");
@@ -187,6 +201,10 @@ mod tests {
         assert_eq!(snap.access_mode.as_deref(), Some("admin"));
         assert_eq!(snap.scenario_key.as_deref(), Some("china_tariffs"));
         assert_eq!(snap.portfolio_key.as_deref(), Some("japan_equity"));
+        assert_eq!(
+            snap.interest_feature.as_deref(),
+            Some("portfolio_optimizer")
+        );
         assert_eq!(snap.cache_hit, Some(true));
         assert_eq!(snap.synthetic, Some(true));
         assert_eq!(snap.error_code.as_deref(), Some("rate_limited"));
@@ -206,6 +224,7 @@ mod tests {
         assert_eq!(map["cache_hit"], Value::Bool(false));
         assert!(!map.contains_key("scenario_key"));
         assert!(!map.contains_key("portfolio_key"));
+        assert!(!map.contains_key("interest_feature"));
         assert!(!map.contains_key("synthetic"));
         assert!(!map.contains_key("error_code"));
     }

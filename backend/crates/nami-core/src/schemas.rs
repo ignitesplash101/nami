@@ -406,18 +406,25 @@ pub struct AccessResponse {
     pub permissions: AccessPermissions,
     pub latest_market_date: String,
     pub sample_weights_as_of: String,
+    #[serde(default)]
+    pub mfa_required: bool,
+    #[serde(default)]
+    pub predictive_stress_enabled: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnlockRequest {
     pub passcode: String,
+    #[serde(default)]
+    pub totp_code: Option<String>,
 }
 
 impl std::fmt::Debug for UnlockRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UnlockRequest")
             .field("passcode", &"[REDACTED]")
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -495,6 +502,8 @@ pub struct ScenarioRunRequest {
     #[serde(default)]
     pub saved_portfolio_id: Option<String>,
     #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
     pub portfolio_holdings: Option<IndexMap<String, f64>>,
@@ -512,6 +521,8 @@ pub struct ScenarioRunRequest {
     pub language: SupportedLanguage,
     #[serde(default)]
     pub shock_completion: Option<ShockCompletionResponse>,
+    #[serde(default)]
+    pub privacy_mode: bool,
 }
 
 fn default_market_data_source() -> String {
@@ -554,6 +565,8 @@ pub struct ScenarioReproducibility {
     pub fx_rates: Option<IndexMap<String, f64>>,
     #[serde(default)]
     pub fx_date_by_currency: Option<IndexMap<String, String>>,
+    #[serde(default)]
+    pub privacy_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -955,6 +968,18 @@ pub struct SavePortfolioRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub is_default: bool,
+    #[serde(default)]
+    pub positions: Vec<crate::wealth::PositionRecord>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub brokerage: Option<String>,
+    #[serde(default)]
+    pub tax_wrapper: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -982,6 +1007,18 @@ pub struct UpdatePortfolioRequest {
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub is_default: Option<bool>,
+    #[serde(default)]
+    pub positions: Option<Vec<crate::wealth::PositionRecord>>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub account: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub brokerage: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub tax_wrapper: Option<Option<String>>,
+    #[serde(default)]
+    pub sort_order: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1014,6 +1051,18 @@ pub struct SavedPortfolioRecord {
     pub tags: Vec<String>,
     #[serde(default)]
     pub is_default: bool,
+    #[serde(default)]
+    pub positions: Vec<crate::wealth::PositionRecord>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub brokerage: Option<String>,
+    #[serde(default)]
+    pub tax_wrapper: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1210,6 +1259,59 @@ pub struct MetricsErrorCount {
     pub count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterestFeature {
+    CustomPortfolios,
+    PortfolioOptimizer,
+    MultiHorizon,
+    McpIntegration,
+    SelfHostRepo,
+}
+
+impl InterestFeature {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CustomPortfolios => "custom_portfolios",
+            Self::PortfolioOptimizer => "portfolio_optimizer",
+            Self::MultiHorizon => "multi_horizon",
+            Self::McpIntegration => "mcp_integration",
+            Self::SelfHostRepo => "self_host_repo",
+        }
+    }
+
+    pub fn is_valid_key(raw: &str) -> bool {
+        matches!(
+            raw,
+            "custom_portfolios"
+                | "portfolio_optimizer"
+                | "multi_horizon"
+                | "mcp_integration"
+                | "self_host_repo"
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterestSignalRequest {
+    pub feature: InterestFeature,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterestSignalResponse {
+    pub recorded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsInterestCount {
+    pub feature: String,
+    pub clicks: usize,
+    pub unique_visitors: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsTotals {
@@ -1225,6 +1327,10 @@ pub struct MetricsTotals {
     pub latency_p50_ms: Option<f64>,
     pub latency_p95_ms: Option<f64>,
     pub latency_excluded_paths: Vec<String>,
+    #[serde(default)]
+    pub interest_unique_visitors: usize,
+    #[serde(default)]
+    pub interest_total_clicks: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1253,6 +1359,8 @@ pub struct MetricsResponse {
     pub top_paths: Vec<MetricsPathCount>,
     pub scenario_runs: Vec<MetricsKeyCount>,
     pub portfolio_runs: Vec<MetricsKeyCount>,
+    #[serde(default)]
+    pub interest_signals: Vec<MetricsInterestCount>,
     pub status_counts: IndexMap<String, usize>,
     pub top_errors: Vec<MetricsErrorCount>,
     pub totals: MetricsTotals,
@@ -1346,6 +1454,8 @@ pub struct HorizonPathRequest {
     #[serde(default)]
     pub saved_portfolio_id: Option<String>,
     #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
     pub portfolio_holdings: Option<IndexMap<String, f64>>,
@@ -1353,6 +1463,10 @@ pub struct HorizonPathRequest {
     pub benchmark: Option<String>,
     #[serde(default)]
     pub as_of_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub portfolio_nav: Option<f64>,
+    #[serde(default)]
+    pub reporting_currency: Option<String>,
     #[serde(default)]
     pub source_mode: Option<String>,
     #[serde(default)]
@@ -1377,6 +1491,8 @@ pub struct HorizonScenarioRunRequest {
     #[serde(default)]
     pub saved_portfolio_id: Option<String>,
     #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
     pub portfolio_holdings: Option<IndexMap<String, f64>>,
@@ -1385,7 +1501,13 @@ pub struct HorizonScenarioRunRequest {
     #[serde(default)]
     pub as_of_date: Option<NaiveDate>,
     #[serde(default)]
+    pub portfolio_nav: Option<f64>,
+    #[serde(default)]
+    pub reporting_currency: Option<String>,
+    #[serde(default)]
     pub language: SupportedLanguage,
+    #[serde(default)]
+    pub privacy_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1527,6 +1649,10 @@ pub struct HorizonPathResponse {
     pub language: SupportedLanguage,
     #[serde(default)]
     pub cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portfolio_nav: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporting_currency: Option<String>,
     pub disclaimer: String,
 }
 
@@ -1658,6 +1784,8 @@ pub struct PortfolioOptimizeRequest {
     #[serde(default)]
     pub saved_portfolio_id: Option<String>,
     #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
     pub portfolio_key: Option<String>,
     #[serde(default)]
     pub portfolio_holdings: Option<IndexMap<String, f64>>,
@@ -1667,6 +1795,8 @@ pub struct PortfolioOptimizeRequest {
     pub benchmark: Option<String>,
     #[serde(default)]
     pub portfolio_nav: Option<f64>,
+    #[serde(default)]
+    pub reporting_currency: Option<String>,
     #[serde(default)]
     pub as_of_date: Option<String>,
     #[serde(default)]
@@ -1724,6 +1854,12 @@ pub struct PortfolioOptimizeRequest {
     /// Whether to compute the 7-point Risk-vs-Turnover frontier curve (default true).
     #[serde(default = "default_include_frontier")]
     pub include_frontier: bool,
+    /// Optional household / tag / wrapper / owner / rounding constraints (Phase 11).
+    #[serde(default)]
+    pub household_constraints: Option<crate::wealth::HouseholdOptimizerConstraints>,
+    /// Optional explicit share-rounding mode for executable share trade sheets.
+    #[serde(default)]
+    pub share_rounding_mode: Option<crate::wealth::ShareRoundingMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1841,5 +1977,9 @@ pub struct PortfolioOptimizeResponse {
     pub stress_comparison: Vec<OptimizerStressComparisonRow>,
     #[serde(default)]
     pub frontier: Vec<OptimizerFrontierPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporting_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_plan: Option<crate::wealth::ExecutableTradePlan>,
     pub disclaimer: String,
 }

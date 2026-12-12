@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use axum::extract::{Extension, State};
+use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
@@ -12,8 +12,8 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use indexmap::IndexMap;
 use nami_core::disclaimers::DISCLAIMER_SHORT;
 use nami_core::schemas::{
-    DisplayFxRatesResponse, MetricsCostDay, MetricsResponse, ReadinessResponse, StatusResponse,
-    SupportedLanguage, UsageSummary,
+    DisplayFxRatesResponse, InterestSignalRequest, InterestSignalResponse, MetricsCostDay,
+    MetricsResponse, ReadinessResponse, StatusResponse, SupportedLanguage, UsageSummary,
 };
 use nami_core::{NAMI_ENGINE_VERSION, PROMPT_VERSION};
 use nami_llm::today_key;
@@ -21,12 +21,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::context::RequestContext;
-use crate::errors::{ApiError, AppQuery};
+use crate::errors::{ApiError, AppJson, AppQuery};
 use crate::metrics::{aggregate, LOG_RETENTION_DAYS};
 use crate::routes::extract_context;
 use crate::state::AppState;
 
 const PUBLIC_CACHE_300: &str = "public, max-age=300";
+const NO_STORE: &str = "no-store";
+const MAX_INTEREST_BODY_BYTES: usize = 1024;
 const READY_TIMEOUT_SECS: u64 = 5;
 
 pub fn router() -> Router<AppState> {
@@ -36,6 +38,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/status", get(status))
         .route("/api/usage", get(usage))
         .route("/api/metrics", get(metrics))
+        .route(
+            "/api/interest",
+            post(record_interest).layer(DefaultBodyLimit::max(MAX_INTEREST_BODY_BYTES)),
+        )
         .route("/api/docs/methodology", get(methodology))
         .route("/api/fx/rates", get(display_fx_rates))
         .route("/api/meta", get(meta))
@@ -239,6 +245,7 @@ pub async fn metrics(
         top_paths: window.top_paths,
         scenario_runs: window.scenario_runs,
         portfolio_runs: window.portfolio_runs,
+        interest_signals: window.interest_signals,
         status_counts: window.status_counts,
         top_errors: window.top_errors,
         totals: window.totals,
@@ -246,6 +253,29 @@ pub async fn metrics(
         cost_cap_usd: state.config.daily_llm_cost_cap_usd,
         run_cap: state.config.daily_llm_run_cap,
     }))
+}
+
+/// `POST /api/interest` — anonymous, zero-PII, allowlisted feature-interest signal.
+///
+/// Stores nothing in the document store or object storage; tags the structured
+/// `nami.access` log line with the static allowlisted key so `GET /api/metrics`
+/// aggregates unique visitor demand in memory without persisting personal data.
+pub async fn record_interest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppJson(payload): AppJson<InterestSignalRequest>,
+) -> Result<Response, ApiError> {
+    let ctx = extract_context(ext);
+    let _mode = state.access_mode(&headers, Some(&ctx));
+    state.check_interest_limit(&ctx)?;
+    ctx.tag_interest_feature(payload.feature.as_str());
+
+    let mut response = Json(InterestSignalResponse { recorded: true }).into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]

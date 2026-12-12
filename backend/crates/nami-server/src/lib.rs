@@ -2,17 +2,22 @@ pub mod context;
 pub mod errors;
 pub mod logging;
 pub mod mcp;
+pub mod mcp_predictive_stress;
+pub mod mcp_wealth;
 pub mod metrics;
 pub mod middleware;
 pub mod oauth;
+pub mod predictive_stress_service;
 pub mod ratelimit;
 pub mod routes;
 pub mod security;
 pub mod spa;
 pub mod sse;
 pub mod state;
+pub mod wealth_service;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -27,10 +32,12 @@ use nami_core::traits::{
     PersistenceStore,
 };
 use nami_data::{
-    FirestoreRestStore, GcpAuthProvider, GcsCuratedFactorStore, GcsJsonCache, WarmCache,
-    YahooMarketData, EVENT_MATRIX_CACHE_PREFIX, MARKET_CACHE_PREFIX,
+    FieldCipher, FirestoreRestStore, GcpAuthProvider, GcsCuratedFactorStore, GcsJsonCache,
+    WarmCache, YahooMarketData, EVENT_MATRIX_CACHE_PREFIX, MARKET_CACHE_PREFIX,
 };
-use nami_llm::{ScenarioEngineDeps, ScenarioSingleFlight, VertexGeminiTransport};
+use nami_llm::{
+    PredictiveRefreshSingleFlight, ScenarioEngineDeps, ScenarioSingleFlight, VertexGeminiTransport,
+};
 
 use crate::logging::emit_json_log;
 use crate::middleware::{
@@ -72,7 +79,8 @@ pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.config.cors_allow_origins);
     let spa = spa_router(state.spa_config.clone());
 
-    let api = routes::api_router().layer(from_fn_with_state(state.clone(), api_csrf_middleware));
+    let api = routes::api_router(state.clone())
+        .layer(from_fn_with_state(state.clone(), api_csrf_middleware));
 
     let mut router = api
         .merge(oauth::router())
@@ -149,10 +157,19 @@ pub fn build_production_state(config: Config) -> Result<AppState> {
         Some(curated_store),
     ));
 
-    let store: Arc<dyn PersistenceStore> = Arc::new(FirestoreRestStore::new(
-        &config.google_cloud_project,
-        Arc::clone(&auth),
-    )?);
+    let field_cipher = match config
+        .portfolio_encryption_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(FieldCipher::from_encoded_key(raw)?),
+        None => None,
+    };
+    let store: Arc<dyn PersistenceStore> = Arc::new(
+        FirestoreRestStore::new(&config.google_cloud_project, Arc::clone(&auth))?
+            .with_field_cipher(field_cipher),
+    );
     let gemini_transport: Arc<dyn GeminiTransport> = Arc::new(VertexGeminiTransport::new(
         &config,
         Arc::clone(&auth),
@@ -172,6 +189,7 @@ pub fn build_production_state(config: Config) -> Result<AppState> {
     let unlock_limiter = Arc::new(InMemoryRateLimiter::from_spec_str(
         &config.rate_limit_unlock,
     )?);
+    let interest_limiter = Arc::new(InMemoryRateLimiter::from_spec_str("30/minute")?);
 
     let metrics_fetcher = default_cloud_logging_fetcher(
         http_client.clone(),
@@ -189,10 +207,13 @@ pub fn build_production_state(config: Config) -> Result<AppState> {
         http_client,
         llm_limiter,
         unlock_limiter,
+        interest_limiter,
         passcode_override: None,
         spa_config: SpaConfig::detect(),
         docs_dir: None,
         metrics_fetcher,
+        predictive_refresh_sf: Arc::new(PredictiveRefreshSingleFlight::new()),
+        predictive_jobs: Arc::new(Mutex::new(HashMap::new())),
     })
 }
 

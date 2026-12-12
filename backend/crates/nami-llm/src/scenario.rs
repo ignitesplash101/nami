@@ -48,20 +48,23 @@ use nami_core::universe::{
     factor_by_name, factor_prompt_descriptions, factor_unit_for_column, factor_universe_version,
     FactorPromptDescription, FactorReturnUnit, FACTORS,
 };
+use nami_core::wealth::{PortfolioValuationResponse, ReverseStressResponse, RiskAnalyticsResponse};
 use nami_core::{HORIZON_PROMPT_VERSION, MIN_REGRESSION_WEEKS, REGRESSION_ESTIMATOR_ID};
 use nami_data::{convert_weekly_returns_to_usd, fetch_regime_indicators, mark_book, WarmCache};
 use nami_math::{
     analog_replay_pnl_in_basis, build_market_regime_context, build_universe_fitting_portfolio,
     complete_and_score_shocks, compute_envelope_from_matrix, compute_horizon_path,
-    compute_rolling_horizon_envelope, compute_severity_ladder_coherent, empirical_shocks_for_tags,
-    envelope_from_map, envelope_to_map, estimate_betas_stats_and_residuals_tiered,
-    fit_equity_relative_basis, generate_risk_diagnostics_with_cov, localize_diagnostics_ja,
-    merge_jgb_macro_context, optimize_portfolio_math, portfolio_idio_band_empirical, portfolio_pnl,
+    compute_reverse_stress, compute_risk_analytics, compute_rolling_horizon_envelope,
+    compute_severity_ladder_coherent, empirical_shocks_for_tags, envelope_from_map,
+    envelope_to_map, estimate_betas_stats_and_residuals_tiered, fit_equity_relative_basis,
+    generate_risk_diagnostics_with_cov, localize_diagnostics_ja, merge_jgb_macro_context,
+    optimize_portfolio_math_extended, portfolio_idio_band_empirical, portfolio_pnl,
     portfolio_pnl_direct_relative, scenario_inputs_from_stress_pack, score_stress_pack_in_basis,
     select_vintage_factors, shrunk_covariance, validate_factor_overrides,
     validate_horizon_proposal, validate_shock_proposal, warm_full_conditional_explainer,
-    HorizonPathComputeInput, OptimizePortfolioInput, OptimizerScenarioInput, RelativeBasis,
-    StressScenarioSpec, DEFAULT_MIN_BACKGROUND_ROWS,
+    ExecutablePlanInput, GroupWeightBound, HorizonPathComputeInput, OptimizePortfolioInput,
+    OptimizerScenarioInput, RelativeBasis, RiskAnalyticsInput, StressScenarioSpec,
+    DEFAULT_MIN_BACKGROUND_ROWS,
 };
 
 use crate::gemini_client::{GeminiService, ProposeHorizonShocksRequest, ProposeShocksRequest};
@@ -2425,15 +2428,138 @@ pub struct OptimizePortfolioEngineRequest {
     pub include_frontier: bool,
 }
 
+/// Zero-LLM enhanced risk analytics: Euler MCTR/CCTR, risk-vs-capital scatter, clustered
+/// asset correlation matrix, historical/Student-t5 VaR & Expected Shortfall, concentration,
+/// and cross-account overlap detection.
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_book_risk_analytics(
+    deps: &ScenarioEngineDeps,
+    portfolio: &Portfolio,
+    reporting_currency: &str,
+    as_of_date: Option<NaiveDate>,
+    valuation: Option<&PortfolioValuationResponse>,
+    var_horizon_weeks: f64,
+) -> Result<RiskAnalyticsResponse> {
+    let live_as_of = latest_market_date();
+    let yf_end = match as_of_date.filter(|&d| d < live_as_of) {
+        Some(d) => {
+            nami_core::calendar::validate_market_date(d, live_as_of)?;
+            Some(checked_next_day(d)?)
+        }
+        None => None,
+    };
+
+    let (model_res, cov_res, fr_res) = tokio::join!(
+        book_betas_as_of(deps, portfolio, as_of_date),
+        deps.warm_cache.get_factor_covariance_for_vintage(
+            deps.config.beta_lookback_weeks,
+            yf_end,
+            deps.market.as_ref(),
+            shrunk_covariance,
+        ),
+        deps.warm_cache.get_factor_returns_with_history(
+            deps.config.beta_lookback_weeks,
+            deps.market.as_ref(),
+        ),
+    );
+    let (model, as_of) = model_res?;
+    let (cov_1w, _delta) = cov_res?;
+    let factor_returns_opt = fr_res.ok().map(|(fr, hist)| hist.unwrap_or(fr));
+
+    let scope_label = portfolio.name.clone();
+    let rep_ccy = reporting_currency.to_string();
+    let holdings = portfolio.holdings.clone();
+    let val_owned = valuation.cloned();
+
+    tokio::task::spawn_blocking(move || {
+        compute_risk_analytics(&RiskAnalyticsInput {
+            scope_label: &scope_label,
+            reporting_currency: &rep_ccy,
+            as_of_date: &as_of,
+            holdings: &holdings,
+            betas_rel: &model.betas_rel,
+            basis: &model.basis,
+            cov_1w_abs: &cov_1w,
+            stats: &model.stats,
+            factor_returns_weekly: factor_returns_opt.as_ref(),
+            valuation: val_owned.as_ref(),
+            var_horizon_weeks,
+        })
+    })
+    .await
+    .map_err(|e| NamiError::Internal(format!("Risk analytics task failed: {e}")))?
+}
+
+/// Zero-LLM closed-form minimum-Mahalanobis reverse stress test.
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_book_reverse_stress(
+    deps: &ScenarioEngineDeps,
+    portfolio: &Portfolio,
+    reporting_currency: &str,
+    nav_reporting: Option<f64>,
+    liquid_assets_reporting: Option<f64>,
+    target_loss_pct: Option<f64>,
+    target_loss_reporting: Option<f64>,
+    horizon_weeks: f64,
+    allowed_factors: &[String],
+    as_of_date: Option<NaiveDate>,
+) -> Result<ReverseStressResponse> {
+    let live_as_of = latest_market_date();
+    let yf_end = match as_of_date.filter(|&d| d < live_as_of) {
+        Some(d) => {
+            nami_core::calendar::validate_market_date(d, live_as_of)?;
+            Some(checked_next_day(d)?)
+        }
+        None => None,
+    };
+
+    let (model_res, cov_res) = tokio::join!(
+        book_betas_as_of(deps, portfolio, as_of_date),
+        deps.warm_cache.get_factor_covariance_for_vintage(
+            deps.config.beta_lookback_weeks,
+            yf_end,
+            deps.market.as_ref(),
+            shrunk_covariance,
+        ),
+    );
+    let (model, _as_of) = model_res?;
+    let (cov_1w, _delta) = cov_res?;
+    let rel_exp = model.betas_rel.portfolio_exposures(&portfolio.holdings);
+    let abs_exp = model.basis.exposures_to_absolute(&rel_exp);
+
+    compute_reverse_stress(
+        &portfolio.name,
+        reporting_currency,
+        nav_reporting,
+        liquid_assets_reporting,
+        &abs_exp,
+        &cov_1w,
+        target_loss_pct,
+        target_loss_reporting,
+        horizon_weeks,
+        allowed_factors,
+    )
+}
+
 /// Zero-LLM factor-risk & stress-aware portfolio optimizer orchestrator.
 ///
 /// Concurrently fits `ridge-rel-v4` betas on the union of current holdings and
 /// candidate hedge sleeves, loads the Ledoit–Wolf factor covariance + 9 Stress Pack
-/// scenarios + optional benchmark betas, and runs [`optimize_portfolio_math`] off
-/// the async runtime via `spawn_blocking`.
+/// scenarios + optional benchmark betas, and runs [`optimize_portfolio_math_extended`]
+/// off the async runtime via `spawn_blocking`.
 pub async fn optimize_portfolio(
     deps: &ScenarioEngineDeps,
     req: &OptimizePortfolioEngineRequest,
+    progress: &dyn ProgressSink,
+) -> Result<PortfolioOptimizeResponse> {
+    optimize_portfolio_extended(deps, req, &[], None, progress).await
+}
+
+pub async fn optimize_portfolio_extended(
+    deps: &ScenarioEngineDeps,
+    req: &OptimizePortfolioEngineRequest,
+    extra_group_bounds: &[GroupWeightBound],
+    executable_input: Option<ExecutablePlanInput>,
     progress: &dyn ProgressSink,
 ) -> Result<PortfolioOptimizeResponse> {
     let live_as_of = latest_market_date();
@@ -2614,40 +2740,45 @@ pub async fn optimize_portfolio(
     let views = req.views.clone();
     let include_frontier = req.include_frontier;
     let portfolio_nav = req.portfolio_nav;
+    let extra_bounds_owned = extra_group_bounds.to_vec();
 
     let response = tokio::task::spawn_blocking(move || {
-        optimize_portfolio_math(&OptimizePortfolioInput {
-            portfolio_name: &portfolio_name,
-            as_of: &as_of,
-            current_holdings: &current_holdings,
-            universe_tickers: &universe_tickers,
-            candidate_tickers: &candidate_set,
-            betas_rel: &model.betas_rel,
-            basis: &model.basis,
-            cov_1w_abs: &cov_1w_abs,
-            stats: &model.stats,
-            benchmark_ticker: benchmark_ticker.as_deref(),
-            benchmark_betas_rel: bench_res.as_ref().map(|(b, _)| b),
-            benchmark_idio_weekly: bench_res.as_ref().and_then(|(_, idio)| *idio),
-            portfolio_nav,
-            scenarios: &scenarios,
-            goal,
-            book_mode,
-            max_weight,
-            min_weight,
-            max_gross_exposure,
-            max_turnover,
-            min_position_weight,
-            transaction_cost_bps,
-            risk_aversion,
-            factor_bounds: &factor_bounds,
-            ticker_bounds: &ticker_bounds,
-            locked_tickers: &locked_tickers,
-            excluded_tickers: &excluded_tickers,
-            max_stress_loss,
-            views: &views,
-            include_frontier,
-        })
+        optimize_portfolio_math_extended(
+            &OptimizePortfolioInput {
+                portfolio_name: &portfolio_name,
+                as_of: &as_of,
+                current_holdings: &current_holdings,
+                universe_tickers: &universe_tickers,
+                candidate_tickers: &candidate_set,
+                betas_rel: &model.betas_rel,
+                basis: &model.basis,
+                cov_1w_abs: &cov_1w_abs,
+                stats: &model.stats,
+                benchmark_ticker: benchmark_ticker.as_deref(),
+                benchmark_betas_rel: bench_res.as_ref().map(|(b, _)| b),
+                benchmark_idio_weekly: bench_res.as_ref().and_then(|(_, idio)| *idio),
+                portfolio_nav,
+                scenarios: &scenarios,
+                goal,
+                book_mode,
+                max_weight,
+                min_weight,
+                max_gross_exposure,
+                max_turnover,
+                min_position_weight,
+                transaction_cost_bps,
+                risk_aversion,
+                factor_bounds: &factor_bounds,
+                ticker_bounds: &ticker_bounds,
+                locked_tickers: &locked_tickers,
+                excluded_tickers: &excluded_tickers,
+                max_stress_loss,
+                views: &views,
+                include_frontier,
+            },
+            &extra_bounds_owned,
+            executable_input.as_ref(),
+        )
     })
     .await
     .map_err(|e| NamiError::Internal(format!("Portfolio optimization task failed: {e}")))??;

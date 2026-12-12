@@ -38,6 +38,36 @@ pub struct Config {
     /// Optional comma-separated host allowlist for OAuth 2.1 Dynamic Client Registration redirects.
     /// When empty, any valid `https://` redirect URI plus loopback (`localhost`/`127.0.0.1`) is accepted.
     pub mcp_allowed_redirect_hosts: Vec<String>,
+    /// Optional Base32 RFC 6238 TOTP secret enforcing 6-digit MFA on admin unlock & OAuth consent.
+    pub admin_totp_secret: Option<String>,
+    /// Optional 32-byte (base64 or hex) AES-256-GCM key encrypting sensitive portfolio fields at rest.
+    pub portfolio_encryption_key: Option<String>,
+    /// Configurable audit log retention policy in days (metadata/pruning guidance; default 365).
+    pub audit_retention_days: u64,
+    /// Configurable snapshot retention policy in days (default 1825 = 5 years).
+    pub snapshot_retention_days: u64,
+    /// Default privacy mode minimizing financial details sent to external LLM prompts.
+    pub default_privacy_mode: bool,
+    /// Feature flag for experimental admin-only Predictive Stress Testing (disabled by default).
+    pub predictive_stress_enabled: bool,
+    /// Max paid Gemini attempts (including retries) per scenario-set refresh (default 3).
+    pub predictive_stress_max_attempts: u32,
+    /// Max estimated/reserved USD per scenario-set refresh (default $0.20).
+    pub predictive_stress_max_refresh_usd: f64,
+    /// Dedicated monthly spend cap USD for Predictive Stress Testing (default $5.00).
+    pub predictive_stress_monthly_cap_usd: f64,
+    /// Max input token budget enforced before dispatch (default 12,000).
+    pub predictive_stress_max_input_tokens: u64,
+    /// Max output token ceiling passed to `maxOutputTokens` (default 6,000).
+    pub predictive_stress_max_output_tokens: u64,
+    /// Optional thinking level for Predictive Stress refresh (default `Some("LOW")`).
+    pub predictive_stress_thinking_level: Option<String>,
+    /// Whether paid Google Search grounding is allowed for Predictive Stress (default `false`).
+    pub predictive_stress_allow_search: bool,
+    /// Bounded simulation path batch size to keep memory flat under 512 MiB (default 2,500).
+    pub predictive_stress_batch_size: usize,
+    /// Staleness threshold in calendar days for market snapshots & scenario sets (default 3).
+    pub predictive_stress_stale_days: i64,
 }
 
 impl fmt::Debug for Config {
@@ -92,6 +122,54 @@ impl fmt::Debug for Config {
                 "mcp_allowed_redirect_hosts",
                 &self.mcp_allowed_redirect_hosts,
             )
+            .field(
+                "admin_totp_secret",
+                &self.admin_totp_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "portfolio_encryption_key",
+                &self.portfolio_encryption_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("audit_retention_days", &self.audit_retention_days)
+            .field("snapshot_retention_days", &self.snapshot_retention_days)
+            .field("default_privacy_mode", &self.default_privacy_mode)
+            .field("predictive_stress_enabled", &self.predictive_stress_enabled)
+            .field(
+                "predictive_stress_max_attempts",
+                &self.predictive_stress_max_attempts,
+            )
+            .field(
+                "predictive_stress_max_refresh_usd",
+                &self.predictive_stress_max_refresh_usd,
+            )
+            .field(
+                "predictive_stress_monthly_cap_usd",
+                &self.predictive_stress_monthly_cap_usd,
+            )
+            .field(
+                "predictive_stress_max_input_tokens",
+                &self.predictive_stress_max_input_tokens,
+            )
+            .field(
+                "predictive_stress_max_output_tokens",
+                &self.predictive_stress_max_output_tokens,
+            )
+            .field(
+                "predictive_stress_thinking_level",
+                &self.predictive_stress_thinking_level,
+            )
+            .field(
+                "predictive_stress_allow_search",
+                &self.predictive_stress_allow_search,
+            )
+            .field(
+                "predictive_stress_batch_size",
+                &self.predictive_stress_batch_size,
+            )
+            .field(
+                "predictive_stress_stale_days",
+                &self.predictive_stress_stale_days,
+            )
             .finish()
     }
 }
@@ -127,6 +205,21 @@ impl Default for Config {
             mcp_api_key: None,
             public_base_url: None,
             mcp_allowed_redirect_hosts: Vec::new(),
+            admin_totp_secret: None,
+            portfolio_encryption_key: None,
+            audit_retention_days: 365,
+            snapshot_retention_days: 1825,
+            default_privacy_mode: false,
+            predictive_stress_enabled: false,
+            predictive_stress_max_attempts: 3,
+            predictive_stress_max_refresh_usd: 0.20,
+            predictive_stress_monthly_cap_usd: 5.00,
+            predictive_stress_max_input_tokens: 12_000,
+            predictive_stress_max_output_tokens: 6_000,
+            predictive_stress_thinking_level: Some("LOW".to_string()),
+            predictive_stress_allow_search: false,
+            predictive_stress_batch_size: 2_500,
+            predictive_stress_stale_days: 3,
         }
     }
 }
@@ -199,6 +292,13 @@ pub fn load_config() -> Result<Config> {
         &vertex_model_id,
         non_empty_env("SELECTION_THINKING_LEVEL"),
     )?;
+    let predictive_stress_thinking_level = validate_thinking_level(
+        "PREDICTIVE_STRESS_THINKING_LEVEL",
+        &vertex_model_id,
+        Some(
+            non_empty_env("PREDICTIVE_STRESS_THINKING_LEVEL").unwrap_or_else(|| "LOW".to_string()),
+        ),
+    )?;
 
     let parse_u64 = |name: &str, default: u64| -> Result<u64> {
         match non_empty_env(name) {
@@ -231,6 +331,19 @@ pub fn load_config() -> Result<Config> {
                 .parse::<f64>()
                 .map_err(|e| NamiError::Config(format!("Invalid {name}='{v}': {e}"))),
         }
+    };
+    let parse_i64 = |name: &str, default: i64| -> Result<i64> {
+        match non_empty_env(name) {
+            None => Ok(default),
+            Some(v) => v
+                .parse::<i64>()
+                .map_err(|e| NamiError::Config(format!("Invalid {name}='{v}': {e}"))),
+        }
+    };
+    let parse_bool = |name: &str, default: bool| -> bool {
+        non_empty_env(name).map_or(default, |v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        })
     };
 
     Ok(Config {
@@ -266,5 +379,31 @@ pub fn load_config() -> Result<Config> {
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty()),
         mcp_allowed_redirect_hosts: split_origins(non_empty_env("MCP_ALLOWED_REDIRECT_HOSTS")),
+        admin_totp_secret: non_empty_env("ADMIN_TOTP_SECRET"),
+        portfolio_encryption_key: non_empty_env("PORTFOLIO_ENCRYPTION_KEY"),
+        audit_retention_days: parse_u64("AUDIT_RETENTION_DAYS", 365)?,
+        snapshot_retention_days: parse_u64("SNAPSHOT_RETENTION_DAYS", 1825)?,
+        default_privacy_mode: parse_bool("DEFAULT_PRIVACY_MODE", false),
+        predictive_stress_enabled: parse_bool("PREDICTIVE_STRESS_ENABLED", false),
+        predictive_stress_max_attempts: parse_u32("PREDICTIVE_STRESS_MAX_ATTEMPTS", 3)?.clamp(1, 5),
+        predictive_stress_max_refresh_usd: parse_f64("PREDICTIVE_STRESS_MAX_REFRESH_USD", 0.20)?
+            .max(0.0),
+        predictive_stress_monthly_cap_usd: parse_f64("PREDICTIVE_STRESS_MONTHLY_CAP_USD", 5.00)?
+            .max(0.0),
+        predictive_stress_max_input_tokens: parse_u64(
+            "PREDICTIVE_STRESS_MAX_INPUT_TOKENS",
+            12_000,
+        )?
+        .clamp(1_000, 64_000),
+        predictive_stress_max_output_tokens: parse_u64(
+            "PREDICTIVE_STRESS_MAX_OUTPUT_TOKENS",
+            6_000,
+        )?
+        .clamp(512, 16_384),
+        predictive_stress_thinking_level,
+        predictive_stress_allow_search: parse_bool("PREDICTIVE_STRESS_ALLOW_SEARCH", false),
+        predictive_stress_batch_size: parse_usize("PREDICTIVE_STRESS_BATCH_SIZE", 2_500)?
+            .clamp(250, 10_000),
+        predictive_stress_stale_days: parse_i64("PREDICTIVE_STRESS_STALE_DAYS", 3)?.clamp(1, 30),
     })
 }

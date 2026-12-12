@@ -1,4 +1,5 @@
 pub mod analogs;
+pub mod crypto;
 pub mod curated_store;
 pub mod firestore;
 pub mod fred;
@@ -8,9 +9,12 @@ pub mod gcs_cache;
 pub mod market;
 pub mod marking;
 pub mod mof_jgb;
+pub mod reconcile;
+pub mod valuation;
 pub mod warm_cache;
 
 pub use analogs::{fetch_event_returns, fetch_event_returns_matrix};
+pub use crypto::{is_encrypted_envelope, FieldCipher};
 pub use curated_store::{
     failed_run_object_path, latest_manifest_object_path, slice_curated_factor_returns_with_history,
     snapshot_object_path, GcsCuratedFactorStore, InMemoryCuratedFactorStore,
@@ -29,8 +33,8 @@ pub use fred::{
     FRED_MAX_CONCURRENCY, FRED_REQUEST_TIMEOUT_SECONDS,
 };
 pub use fx::{
-    convert_weekly_returns_to_usd, currency_for_ticker, fx_pair_for_currency, major_currency,
-    minor_unit_scale,
+    convert_weekly_returns_to_usd, cross_fx_rate, currency_for_ticker, fx_pair_for_currency,
+    major_currency, minor_unit_scale, SUPPORTED_CURRENCIES,
 };
 pub use gcp_auth::{create_service_account_jwt, GcpAuthProvider, StaticTokenProvider};
 pub use gcs_cache::{GcsJsonCache, InMemoryCache};
@@ -43,6 +47,8 @@ pub use mof_jgb::{
     fetch_mof_jgb_curves, parse_mof_jgb_csv, MOF_JGB_CURRENT_URL, MOF_JGB_HISTORICAL_URL,
     MOF_JGB_SERIES,
 };
+pub use reconcile::{parse_delimited_import, reconcile_positions};
+pub use valuation::{evaluate_positions_mtm, MtmOptions, PositionContext};
 pub use warm_cache::{
     cacheable_event_matrix, demean_factor_history, fetch_factor_returns,
     fetch_factor_returns_with_history, fetch_regime_indicators, healthy_event_matrix,

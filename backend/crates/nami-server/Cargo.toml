@@ -17,6 +17,7 @@ indexmap.workspace = true
 nami-core.workspace = true
 nami-data.workspace = true
 nami-llm.workspace = true
+nami-math.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

@@ -95,6 +95,14 @@ pub struct McpCaller {
     pub scope: String,
 }
 
+impl McpCaller {
+    /// Returns true if the caller's granted OAuth scope satisfies `required_scope`
+    /// (`nami:admin` acts as the backward-compatible superset).
+    pub fn has_scope(&self, required_scope: &str) -> bool {
+        nami_core::security::scope_grants(&self.scope, required_scope)
+    }
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
@@ -516,7 +524,7 @@ async fn protected_resource_metadata(
     let mut resp = Json(json!({
         "resource": resource,
         "authorization_servers": [origin],
-        "scopes_supported": [OAUTH_SCOPE_ADMIN],
+        "scopes_supported": nami_core::security::ALL_SUPPORTED_SCOPES,
         "bearer_methods_supported": ["header"],
         "resource_name": "nami Portfolio Stress Explorer",
     }))
@@ -561,7 +569,7 @@ async fn authorization_server_metadata(
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
         "code_challenge_methods_supported": ["S256"],
-        "scopes_supported": [OAUTH_SCOPE_ADMIN],
+        "scopes_supported": nami_core::security::ALL_SUPPORTED_SCOPES,
         "authorization_response_iss_parameter_supported": true,
     }))
     .into_response();
@@ -900,6 +908,7 @@ fn render_consent_page(
     redirect_uri: &str,
     params: &AuthorizeParams,
     csrf_token: &str,
+    mfa_required: bool,
     error_message: Option<&str>,
 ) -> String {
     let redirect_host = redirect_uri
@@ -914,6 +923,12 @@ fn render_consent_page(
             escape_html(msg)
         ),
         None => String::new(),
+    };
+
+    let mfa_html = if mfa_required {
+        "<label>Authenticator code (6-digit TOTP)<input type=\"text\" name=\"totp_code\" inputmode=\"numeric\" pattern=\"[0-9]{6}\" autocomplete=\"one-time-code\" placeholder=\"123456\"></label>"
+    } else {
+        ""
     };
 
     format!(
@@ -977,6 +992,7 @@ button {{ flex: 1; min-height: 42px; padding: 0 14px; border-radius: 8px; font-w
       Admin passcode
       <input type="password" name="passcode" autocomplete="current-password" autofocus>
     </label>
+    {mfa_html}
     <div class="actions">
       <button type="submit" name="decision" value="deny" class="ghost">Deny</button>
       <button type="submit" name="decision" value="approve" class="primary">Authorize</button>
@@ -1001,6 +1017,7 @@ button {{ flex: 1; min-height: 42px; padding: 0 14px; border-radius: 8px; font-w
         state_esc = escape_html(&params.state),
         resource_esc = escape_html(&params.resource),
         csrf_esc = escape_html(csrf_token),
+        mfa_html = mfa_html,
         error_html = error_html,
     )
 }
@@ -1053,15 +1070,13 @@ async fn validate_authorize_request(
             "Only response_type=code is supported.",
         ));
     }
-    let normalized_scope = {
-        let raw = params.scope.trim();
-        if raw.is_empty() || raw == OAUTH_SCOPE_ADMIN {
-            OAUTH_SCOPE_ADMIN.to_string()
-        } else {
+    let normalized_scope = match nami_core::security::normalize_and_validate_scopes(&params.scope) {
+        Ok(s) => s,
+        Err(msg) => {
             return Err(oauth_error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_scope",
-                "Only scope 'nami:admin' is supported.",
+                &msg,
             ));
         }
     };
@@ -1169,11 +1184,17 @@ async fn authorize_get(
 
     let (is_https, is_prod) = state.cookie_flags(&headers, &uri);
     let cookie = build_csrf_cookie(&nonce, is_https, is_prod);
+    let mfa_required = state
+        .config
+        .admin_totp_secret
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let html = render_consent_page(
         &client.client_name,
         &params.redirect_uri,
         &params,
         &csrf_token,
+        mfa_required,
         None,
     );
     html_consent_response(StatusCode::OK, html, cookie)
@@ -1310,11 +1331,17 @@ async fn authorize_post(
         };
         let fresh_tok = sign_token(&fresh_claims, "csrf_", &expected_passcode, PURPOSE_CSRF)
             .unwrap_or_default();
+        let mfa_req_csrf = state
+            .config
+            .admin_totp_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let html = render_consent_page(
             &client.client_name,
             &params.redirect_uri,
             &params,
             &fresh_tok,
+            mfa_req_csrf,
             Some("Authorization form expired. Please try again."),
         );
         return html_consent_response(
@@ -1342,6 +1369,12 @@ async fn authorize_post(
         return resp;
     }
 
+    let mfa_required = state
+        .config
+        .admin_totp_secret
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
     // Enforce the same sliding-window rate limit + persistent brute-force lockout as `/api/auth/unlock`.
     if state.check_unlock_limit(&ctx).is_err() {
         let html = render_consent_page(
@@ -1349,6 +1382,7 @@ async fn authorize_post(
             &params.redirect_uri,
             &params,
             &csrf_token,
+            mfa_required,
             Some("Too many authorization attempts; please wait a minute and retry."),
         );
         return html_consent_response(StatusCode::TOO_MANY_REQUESTS, html, None);
@@ -1371,6 +1405,7 @@ async fn authorize_post(
             &params.redirect_uri,
             &params,
             &csrf_token,
+            mfa_required,
             Some("Too many failed attempts; try again later."),
         );
         return html_consent_response(StatusCode::TOO_MANY_REQUESTS, html, None);
@@ -1386,9 +1421,36 @@ async fn authorize_post(
             &params.redirect_uri,
             &params,
             &csrf_token,
+            mfa_required,
             Some("Incorrect admin passcode."),
         );
         return html_consent_response(StatusCode::UNAUTHORIZED, html, None);
+    }
+
+    if let Some(secret) = state
+        .config
+        .admin_totp_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let totp_code = get_field("totp_code");
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+        if !nami_core::security::verify_totp_code(secret, &totp_code, now_unix, 1) {
+            let _ = state
+                .store
+                .record_failed_unlock(throttle_key, state.config.unlock_window_seconds)
+                .await;
+            let html = render_consent_page(
+                &client.client_name,
+                &params.redirect_uri,
+                &params,
+                &csrf_token,
+                mfa_required,
+                Some("Valid 6-digit authenticator code is required."),
+            );
+            return html_consent_response(StatusCode::UNAUTHORIZED, html, None);
+        }
     }
 
     let _ = state.store.clear_unlock_failures(throttle_key).await;
@@ -1403,7 +1465,7 @@ async fn authorize_post(
         code_challenge: params.code_challenge.clone(),
         code_challenge_method: params.code_challenge_method.clone(),
         resource: Some(resource),
-        scope: OAUTH_SCOPE_ADMIN.to_string(),
+        scope: scope.clone(),
         created_at: now,
         expires_at: now + Duration::seconds(AUTH_CODE_TTL_SECS),
     };
@@ -1415,6 +1477,7 @@ async fn authorize_post(
             &params.redirect_uri,
             &params,
             &csrf_token,
+            mfa_required,
             Some(
                 mapped.body["detail"]
                     .as_str()

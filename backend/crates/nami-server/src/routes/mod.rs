@@ -1,8 +1,10 @@
 pub mod auth;
 pub mod health;
 pub mod portfolios;
+pub mod predictive_stress;
 pub mod saved;
 pub mod scenarios;
+pub mod wealth;
 
 use std::sync::OnceLock;
 
@@ -224,9 +226,28 @@ pub fn build_permissions(mode: &str) -> AccessPermissions {
 }
 
 pub fn build_access_response(mode: &str, admin_available: bool) -> AccessResponse {
+    build_access_response_full(mode, admin_available, false, false)
+}
+
+pub fn build_access_response_with_mfa(
+    mode: &str,
+    admin_available: bool,
+    mfa_required: bool,
+) -> AccessResponse {
+    build_access_response_full(mode, admin_available, mfa_required, false)
+}
+
+pub fn build_access_response_full(
+    mode: &str,
+    admin_available: bool,
+    mfa_required: bool,
+    predictive_stress_enabled: bool,
+) -> AccessResponse {
     AccessResponse {
         access_mode: mode.to_string(),
         admin_available,
+        mfa_required,
+        predictive_stress_enabled: mode == "admin" && predictive_stress_enabled,
         permissions: build_permissions(mode),
         latest_market_date: latest_market_date().format("%Y-%m-%d").to_string(),
         sample_weights_as_of: sample_as_of().unwrap_or("unknown").to_string(),
@@ -283,12 +304,14 @@ pub fn resolve_portfolio(
     ))
 }
 
-/// Mount all 37 `/api/*` endpoints onto a single stateful router.
-pub fn api_router() -> Router<AppState> {
+/// Mount all `/api/*` endpoints onto a single stateful router.
+pub fn api_router(state: AppState) -> Router<AppState> {
     Router::new()
         .merge(health::router())
         .merge(auth::router())
         .merge(portfolios::router())
         .merge(scenarios::router())
         .merge(saved::router())
+        .merge(wealth::router(state.clone()))
+        .merge(predictive_stress::router(state))
 }

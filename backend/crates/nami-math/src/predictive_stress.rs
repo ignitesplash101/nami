@@ -1,0 +1,3374 @@
+//! Seeded Filtered Historical Simulation (FHS) & Conditional Student-t Monte Carlo
+//! Risk Engine for Admin-Only Predictive Stress Testing.
+//!
+//! # Quantitative Design & Contracts
+//! 1. **Horizon discipline:** Operates on aligned, point-in-time weekly returns (`1W`).
+//!    Never infers daily calibration from weekly observations (`horizon_weeks < 1.0` rejected).
+//! 2. **Filtered Historical Simulation (FHS) baseline:** Applies weekly EWMA volatility
+//!    filtering (`lambda = 0.88`) to each factor and security residual series, standardizes
+//!    historical shocks synchronously, and rescales them to current conditional volatility.
+//!    Drawing synchronized week indices preserves empirical fat tails, skewness, cross-factor
+//!    tail dependence, and cross-security residual dependence where overlapping history exists.
+//! 3. **Conditional Stress Simulation:** Constructs current-volatility-scaled Ledoit–Wolf
+//!    factor covariance `Sigma_cur = D_cur R_reg D_cur` (correlation eigenvalues floored at
+//!    `1e-5`). Given anchored factor shocks `S_A = s_A`, derives the exact Schur-complement
+//!    conditional mean `mu_{U|A}` and conditional covariance `Sigma_{U|A}` (with Cholesky
+//!    primary solve and ridge/SymmetricEigen fallback documented in `ConditioningDiagnostics`).
+//!    Unconstrained factors `S_U` are sampled from the exact conditional multivariate
+//!    Student-t (`nu = 5`, conditional scale bounded in `[1.0, 3.0]`), while synchronized
+//!    orthogonal security residuals retain residual risk and cross-name dependence.
+//! 4. **Zero double-shocking:** Anchored shocks enter `S_abs` exactly once; equity factors
+//!    are transformed via `S_rel = T S_abs` matching `ridge-rel-v4` betas; USD-converted
+//!    regression residuals are orthogonal to factors; `JPY` cash/FX ties directly to `USDJPY`.
+//! 5. **Bounded-memory shared paths:** Processes `10,000` (preview) or `100,000` (detailed)
+//!    paths in bounded batches (`default 2,500`) using deterministic `StdRng` (`ChaCha12`).
+//!    All selected books and Before/After comparisons share the exact same market outcomes
+//!    per path. Two-pass deterministic tail attribution reconciles position, currency, and
+//!    factor+residual+FX breakdowns to `ES_99` without storing `N_paths x N_positions` in RAM.
+
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+
+use chrono::NaiveDate;
+use indexmap::IndexMap;
+use nalgebra::{DMatrix, DVector, SymmetricEigen};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+use nami_core::errors::{NamiError, Result};
+use nami_core::matrix::{BetaMatrix, TickerRegressionStats, TimeSeriesMatrix};
+use nami_core::portfolio::CASH_TICKER;
+use nami_core::predictive_stress::{
+    BeforeAfterComparison, BookSimulationResult, BreachClusteringStats, ConditioningDiagnostics,
+    ConditioningMethod, DataQualitySummary, DistributionRiskMetrics, ForecastValidationSummary,
+    HypotheticalPositionEdit, LossHistogramBin, PredictiveForecastRecord, PredictiveStressScenario,
+    RepresentativePositionImpact, RepresentativeTailPath, TailDriverCurrency, TailDriverFactor,
+    TailDriverPosition, TailDriverTag, TailDriversBreakdown, ThresholdBreachRate,
+    JUDGMENTAL_MIXTURE_DISCLOSURE, PREDICTIVE_STRESS_DEFAULT_BATCH_SIZE,
+    PREDICTIVE_STRESS_MAX_PATHS, PREDICTIVE_STRESS_MIN_PATHS, PREDICTIVE_STRESS_SAMPLER_VERSION,
+};
+use nami_core::universe::{factor_by_name, FactorReturnUnit};
+
+use crate::completion::{ledoit_wolf_shrinkage, RelativeBasis, DEFAULT_STUDENT_T_NU};
+
+/// Weekly EWMA decay parameter (half-life ≈ 5.4 weeks).
+pub const EWMA_LAMBDA_WEEKLY: f64 = 0.88;
+
+/// Minimum complete aligned weekly rows required by the FHS engine.
+pub const MIN_FHS_COMPLETE_WEEKS: usize = 20;
+
+/// Minimum recommended complete weekly rows before emitting a short-history warning.
+pub const RECOMMENDED_FHS_WEEKS: usize = 52;
+
+/// Minimum correlation eigenvalue floor ensuring strict SPD conditioning.
+const MIN_CORR_EIGENVALUE: f64 = 1e-5;
+
+/// Condition number above which `Sigma_AA` triggers ridge fallback regularization.
+const MAX_ANCHOR_CONDITION_NUMBER: f64 = 1e6;
+
+/// Upper cap on the Student-t conditional variance inflation multiplier so extreme shocks
+/// widen unconstrained dispersion smoothly without numerical blowup.
+const MAX_CONDITIONAL_SCALE_MULTIPLIER: f64 = 3.0;
+
+/// Minimum out-of-sample evaluated weekly forecasts required before passing calibration gate.
+pub const MIN_WALK_FORWARD_SAMPLES: usize = 52;
+
+const HISTOGRAM_BINS: usize = 32;
+
+// ============================================================================
+// Engine Input Types
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct SimulationPositionInput {
+    pub position_id: String,
+    pub ticker: String,
+    pub name: String,
+    pub currency: String,
+    pub market_value_reporting: f64,
+    pub is_cash_like: bool,
+    pub is_excluded: bool,
+    /// Risk proxy weights summing to 1.0 for modeled assets (empty for cash or excluded).
+    pub proxy_weights: IndexMap<String, f64>,
+    /// Optional currency to which the position's proxy is explicitly FX-hedged.
+    pub currency_hedged_to: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WhatIfBookVariant {
+    pub label: String,
+    pub edits_applied: Vec<HypotheticalPositionEdit>,
+    pub after_nav_reporting: f64,
+    pub after_positions: Vec<SimulationPositionInput>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SimulationBookInput {
+    pub book_id: String,
+    pub book_name: String,
+    pub scope_kind: String,
+    pub member_portfolio_ids: Vec<String>,
+    pub is_consolidated: bool,
+    pub nav_reporting: f64,
+    pub holdings_snapshot_id: String,
+    pub data_quality: DataQualitySummary,
+    pub positions: Vec<SimulationPositionInput>,
+    pub what_if_variants: Vec<WhatIfBookVariant>,
+}
+
+pub struct PredictiveSimulationInput<'a> {
+    pub as_of_date: NaiveDate,
+    pub horizon_weeks: f64,
+    pub reporting_currency: String,
+    pub factor_returns_weekly: &'a TimeSeriesMatrix,
+    pub basis: &'a RelativeBasis,
+    pub betas_rel: &'a BetaMatrix,
+    pub residuals_weekly: &'a TimeSeriesMatrix,
+    pub ticker_stats: &'a IndexMap<String, TickerRegressionStats>,
+    /// Optional aligned weekly FX log-returns (`ln(FX_t / FX_{t-1})` in units-per-USD)
+    /// for non-USD, non-JPY currencies. `JPY` always binds directly to factor `USDJPY`.
+    pub fx_returns_weekly: Option<&'a TimeSeriesMatrix>,
+    pub books: Vec<SimulationBookInput>,
+    pub scenarios: Vec<PredictiveStressScenario>,
+    /// Optional explicit user weights for a judgmental scenario-weighted mixture.
+    /// Keys may be `"baseline"` or any simulated `scenario_id`.
+    pub scenario_weights: Option<IndexMap<String, f64>>,
+    pub seed: u64,
+    pub num_paths: usize,
+    pub batch_size: usize,
+    pub threshold_losses_pct: Vec<f64>,
+    pub threshold_loss_reporting: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PredictiveSimulationOutput {
+    pub books: Vec<BookSimulationResult>,
+    pub books_overlap: bool,
+    pub overlap_warning: Option<String>,
+    pub deduplicated_consolidated_book: Option<BookSimulationResult>,
+    pub current_factor_1w_vol: IndexMap<String, f64>,
+    pub peak_batch_memory_bytes: usize,
+}
+
+// ============================================================================
+// Internal Calibrated State
+// ============================================================================
+
+struct CalibratedFhsModel {
+    factors: Vec<String>,
+    factor_units: Vec<FactorReturnUnit>,
+    /// `T x K` EWMA-rescaled historical factor returns.
+    rescaled_factors: Vec<Vec<f64>>,
+    /// Current conditional 1w factor volatilities (length `K`).
+    current_factor_vol: Vec<f64>,
+    /// Current-volatility-scaled regularized Ledoit–Wolf factor covariance (`K x K`).
+    sigma_cur: DMatrix<f64>,
+    shrinkage_delta: f64,
+    cov_condition_number: f64,
+    cov_min_eigenvalue: f64,
+    cov_regularized: bool,
+    /// Ordered unique modeled tickers across all books and what-if variants.
+    tickers: Vec<String>,
+    ticker_index: HashMap<String, usize>,
+    /// `M x K` absolute-basis betas `B_abs = B_rel * T` so `r_factor = sum_k b_abs[m][k] * s_abs[k]`.
+    betas_abs: Vec<Vec<f64>>,
+    /// `T x M` aligned rescaled residuals (`f64::NAN` if missing on that date).
+    rescaled_residuals: Vec<Vec<f64>>,
+    /// Per-ticker pool of finite rescaled residuals for missing-date fallback.
+    residual_pools: Vec<Vec<f64>>,
+    /// Per-ticker current residual 1w vol (used only if pool is empty).
+    residual_current_vol: Vec<f64>,
+    /// Whether any security has overlapping historical residual dates with another.
+    has_shared_residual_dates: bool,
+    /// Non-USD, non-JPY FX currencies tracked (`currency -> index`).
+    fx_currencies: Vec<String>,
+    fx_index: HashMap<String, usize>,
+    /// `T x C` synchronized rescaled weekly FX log-returns (`units_per_USD`).
+    fx_rescaled: Vec<Vec<f64>>,
+    /// Conditional linear response of each tracked FX currency to `(DXY, USDJPY)`: `(beta_dxy, beta_usdjpy)`.
+    fx_factor_betas: Vec<(f64, f64)>,
+    /// `T x C` synchronized FX residuals orthogonal to `(DXY, USDJPY)`.
+    fx_cond_residuals: Vec<Vec<f64>>,
+    dxy_idx: Option<usize>,
+    usdjpy_idx: Option<usize>,
+}
+
+struct ConditionalDistribution {
+    anchored_indices: Vec<usize>,
+    anchored_values: Vec<f64>,
+    unconstrained_indices: Vec<usize>,
+    mu_u: DVector<f64>,
+    chol_u: DMatrix<f64>,
+    nu_cond: f64,
+    scale_cond: f64,
+    diagnostics: ConditioningDiagnostics,
+}
+
+#[derive(Clone)]
+struct CompiledPosition {
+    position_id: String,
+    ticker: String,
+    name: String,
+    currency: String,
+    market_value_reporting: f64,
+    is_cash_like: bool,
+    is_excluded: bool,
+    /// `(ticker_idx, weight)` for modeled assets.
+    proxy_legs: Vec<(usize, f64)>,
+    /// Effective absolute-basis factor exposures for this position (`len = K`).
+    eff_betas_abs: Vec<f64>,
+    currency_hedged_to_reporting: bool,
+    tags: Vec<String>,
+}
+
+#[derive(Clone)]
+struct CompiledBook {
+    nav_reporting: f64,
+    positions: Vec<CompiledPosition>,
+}
+
+struct PathBatch {
+    /// `count x K` absolute factor moves.
+    s_abs: Vec<Vec<f64>>,
+    /// `count x C` FX log moves for tracked non-USD/non-JPY currencies.
+    fx_log: Vec<Vec<f64>>,
+    /// `count x M` modeled security USD returns (floored at -1.0).
+    asset_usd_ret: Vec<Vec<f64>>,
+    /// `count` reporting-currency FX log-change (`units_rep per 1 USD`).
+    rep_fx_log: Vec<f64>,
+    /// `count` reporting-currency FX multiplier `exp(rep_fx_log)`.
+    rep_fx_mult: Vec<f64>,
+}
+
+// ============================================================================
+// Deterministic Seed & Random Sampling Utilities
+// ============================================================================
+
+/// Derive an isolated deterministic 64-bit sub-seed from `(base_seed, stream_tag)`.
+pub fn derive_stream_seed(base_seed: u64, stream_tag: &str) -> u64 {
+    let payload = format!("{PREDICTIVE_STRESS_SAMPLER_VERSION}|{base_seed}|{stream_tag}");
+    let id = nami_core::predictive_stress::deterministic_snapshot_id("seed", &payload);
+    let hex_part = id.strip_prefix("seed_").unwrap_or(&id);
+    u64::from_str_radix(hex_part, 16).unwrap_or(base_seed ^ 0x9E37_79B9_7F4A_7C15)
+}
+
+#[inline]
+fn sample_standard_normal(rng: &mut StdRng) -> f64 {
+    let u1 = rng.gen::<f64>().clamp(1e-15, 1.0 - 1e-15);
+    let u2 = rng.gen::<f64>();
+    (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+}
+
+/// Marsaglia–Tsang Gamma(shape, scale=1) sampler for `shape >= 1.0` (exact for chi-square `df >= 2`).
+fn sample_gamma(rng: &mut StdRng, shape: f64) -> f64 {
+    if shape < 1.0 {
+        let g = sample_gamma(rng, shape + 1.0);
+        let u = rng.gen::<f64>().clamp(1e-15, 1.0 - 1e-15);
+        return g * u.powf(1.0 / shape);
+    }
+    let d = shape - 1.0 / 3.0;
+    let c = 1.0 / (9.0 * d).sqrt();
+    loop {
+        let x = sample_standard_normal(rng);
+        let v_base = 1.0 + c * x;
+        if v_base <= 0.0 {
+            continue;
+        }
+        let v = v_base * v_base * v_base;
+        let u = rng.gen::<f64>().clamp(1e-15, 1.0 - 1e-15);
+        let x2 = x * x;
+        if u < 1.0 - 0.0331 * x2 * x2 {
+            return d * v;
+        }
+        if u.ln() < 0.5 * x2 + d * (1.0 - v + v.ln()) {
+            return d * v;
+        }
+    }
+}
+
+#[inline]
+fn sample_chi_squared(rng: &mut StdRng, df: f64) -> f64 {
+    2.0 * sample_gamma(rng, 0.5 * df)
+}
+
+#[inline]
+fn sample_student_t_unit_var(rng: &mut StdRng, nu: f64) -> f64 {
+    let z = sample_standard_normal(rng);
+    let w = sample_chi_squared(rng, nu).max(1e-12);
+    z * ((nu - 2.0) / w).sqrt()
+}
+
+fn clamp_factor_move(unit: FactorReturnUnit, v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    match unit {
+        FactorReturnUnit::SimpleReturn => v.clamp(-0.99, 5.0),
+        FactorReturnUnit::YieldChange => v.clamp(-0.25, 0.25),
+        FactorReturnUnit::LogReturn => v.clamp(-4.0, 4.0),
+    }
+}
+
+// ============================================================================
+// EWMA Filtering & Covariance Calibration
+// ============================================================================
+
+/// Run weekly EWMA volatility filtering on a finite slice of observations.
+/// Returns `(standardized_zero_mean_unit_std, current_cond_vol, is_constant)`.
+fn ewma_filter_series(values: &[f64], lambda: f64) -> (Vec<f64>, f64, bool) {
+    let n = values.len();
+    if n == 0 {
+        return (Vec::new(), 0.0, true);
+    }
+    if n == 1 {
+        return (vec![0.0], 0.0, true);
+    }
+    let first = values[0];
+    if values.iter().all(|&v| (v - first).abs() <= 1e-15) {
+        return (vec![0.0; n], 0.0, true);
+    }
+    let mean = values.iter().sum::<f64>() / (n as f64);
+    let centered: Vec<f64> = values.iter().map(|&v| v - mean).collect();
+    let sample_var = centered.iter().map(|&c| c * c).sum::<f64>() / ((n - 1) as f64);
+    if !sample_var.is_finite() || sample_var <= 1e-16 {
+        return (vec![0.0; n], 0.0, true);
+    }
+
+    let var_floor = (sample_var * 1e-8).max(1e-16);
+    let mut cond_var = sample_var;
+    let mut z = Vec::with_capacity(n);
+    for &c in &centered {
+        let sigma_t = cond_var.max(var_floor).sqrt();
+        z.push(c / sigma_t);
+        cond_var = lambda * cond_var + (1.0 - lambda) * (c * c);
+    }
+    let current_vol = cond_var.max(var_floor).sqrt();
+
+    // Normalize standardized series to exact zero mean and unit ddof=1 std so rescaling by
+    // `current_vol` yields exact current volatility while preserving empirical shape & rank order.
+    let z_mean = z.iter().sum::<f64>() / (n as f64);
+    for val in &mut z {
+        *val -= z_mean;
+    }
+    let z_var = z.iter().map(|&v| v * v).sum::<f64>() / ((n - 1) as f64);
+    if z_var.is_finite() && z_var > 1e-14 {
+        let inv_sd = 1.0 / z_var.sqrt();
+        for val in &mut z {
+            *val *= inv_sd;
+        }
+    }
+
+    (z, current_vol, false)
+}
+
+fn build_t_matrix(factors: &[String], basis: &RelativeBasis) -> DMatrix<f64> {
+    let k = factors.len();
+    let mut t_mat = DMatrix::<f64>::identity(k, k);
+    if let Some(mkt_pos) = factors.iter().position(|f| f == &basis.market) {
+        for (i, f) in factors.iter().enumerate() {
+            if let Some(&b) = basis.loadings.get(f) {
+                t_mat[(i, mkt_pos)] -= b;
+            }
+        }
+    }
+    t_mat
+}
+
+fn calibrate_fhs_model(input: &PredictiveSimulationInput<'_>) -> Result<CalibratedFhsModel> {
+    // Filter factor matrix strictly <= as_of_date and drop any incomplete rows.
+    let mut aligned_dates = Vec::new();
+    let mut aligned_rows = Vec::new();
+    for (d, row) in input
+        .factor_returns_weekly
+        .dates
+        .iter()
+        .zip(input.factor_returns_weekly.rows.iter())
+    {
+        if *d <= input.as_of_date && row.iter().all(|v| v.is_finite()) {
+            aligned_dates.push(*d);
+            aligned_rows.push(row.clone());
+        }
+    }
+    let t_len = aligned_dates.len();
+    let k = input.factor_returns_weekly.columns.len();
+    if t_len < MIN_FHS_COMPLETE_WEEKS || k == 0 {
+        return Err(NamiError::InsufficientHistory(format!(
+            "Predictive stress FHS requires at least {MIN_FHS_COMPLETE_WEEKS} complete aligned weekly factor rows on or before {}; found {t_len} rows across {k} factors.",
+            input.as_of_date
+        )));
+    }
+
+    let factors = input.factor_returns_weekly.columns.clone();
+    let factor_units: Vec<FactorReturnUnit> = factors
+        .iter()
+        .map(|f| {
+            factor_by_name(f)
+                .map(|d| d.unit)
+                .unwrap_or(FactorReturnUnit::SimpleReturn)
+        })
+        .collect();
+
+    // 1. EWMA-filter each factor synchronously across all T dates.
+    let mut z_mat = DMatrix::<f64>::zeros(t_len, k);
+    let mut current_factor_vol = vec![0.0_f64; k];
+    let mut rescaled_factors = vec![vec![0.0_f64; k]; t_len];
+    let mut live_cols = Vec::new();
+    for c in 0..k {
+        let col: Vec<f64> = aligned_rows.iter().map(|r| r[c]).collect();
+        let (z, cur_vol, is_const) = ewma_filter_series(&col, EWMA_LAMBDA_WEEKLY);
+        current_factor_vol[c] = cur_vol;
+        if !is_const {
+            live_cols.push(c);
+        }
+        for r in 0..t_len {
+            z_mat[(r, c)] = z[r];
+            rescaled_factors[r][c] = z[r] * cur_vol;
+        }
+    }
+
+    // 2. Ledoit–Wolf shrinkage on live standardized factor returns -> current-vol scaled covariance.
+    let mut corr_full = DMatrix::<f64>::identity(k, k);
+    let shrinkage_delta;
+    if !live_cols.is_empty() {
+        let mut z_live = DMatrix::<f64>::zeros(t_len, live_cols.len());
+        for (li, &c) in live_cols.iter().enumerate() {
+            for r in 0..t_len {
+                z_live[(r, li)] = z_mat[(r, c)];
+            }
+        }
+        let (shrunk_corr, delta) = ledoit_wolf_shrinkage(&z_live)?;
+        shrinkage_delta = delta;
+        for (li, &ci) in live_cols.iter().enumerate() {
+            for (lj, &cj) in live_cols.iter().enumerate() {
+                corr_full[(ci, cj)] = shrunk_corr[(li, lj)];
+            }
+        }
+    } else {
+        shrinkage_delta = 0.0;
+    }
+
+    // Symmetrize & regularize correlation eigenvalues so conditional Schur solves are well-posed.
+    let sym_corr = (&corr_full + corr_full.transpose()) * 0.5;
+    let eig = SymmetricEigen::new(sym_corr);
+    let mut vals = eig.eigenvalues;
+    let raw_min_eig = vals.iter().copied().fold(f64::INFINITY, |a, b| a.min(b));
+    let mut cov_regularized = false;
+    for v in vals.iter_mut() {
+        if !v.is_finite() || *v < MIN_CORR_EIGENVALUE {
+            *v = MIN_CORR_EIGENVALUE;
+            cov_regularized = true;
+        }
+    }
+    let min_eig_post = vals.iter().copied().fold(f64::INFINITY, |a, b| a.min(b));
+    let max_eig_post = vals.iter().copied().fold(0.0_f64, |a, b| a.max(b));
+    let cov_condition_number = if min_eig_post > 0.0 {
+        max_eig_post / min_eig_post
+    } else {
+        f64::INFINITY
+    };
+
+    let recon_corr = if cov_regularized {
+        let r = &eig.eigenvectors * DMatrix::from_diagonal(&vals) * eig.eigenvectors.transpose();
+        (&r + r.transpose()) * 0.5
+    } else {
+        (&corr_full + corr_full.transpose()) * 0.5
+    };
+    let mut corr_unit = DMatrix::<f64>::zeros(k, k);
+    let diag_sqrt: Vec<f64> = (0..k)
+        .map(|i| recon_corr[(i, i)].max(1e-12).sqrt())
+        .collect();
+    for i in 0..k {
+        for j in 0..k {
+            corr_unit[(i, j)] = if i == j {
+                1.0
+            } else {
+                (recon_corr[(i, j)] / (diag_sqrt[i] * diag_sqrt[j])).clamp(-0.9999, 0.9999)
+            };
+        }
+    }
+
+    let mut sigma_cur = DMatrix::<f64>::zeros(k, k);
+    for i in 0..k {
+        for j in 0..k {
+            sigma_cur[(i, j)] = corr_unit[(i, j)] * current_factor_vol[i] * current_factor_vol[j];
+        }
+    }
+
+    let t_matrix = build_t_matrix(&factors, input.basis);
+
+    // 3. Collect unique modeled proxy tickers across all books & what-if variants.
+    let mut ticker_set: Vec<String> = Vec::new();
+    let mut seen_tickers: HashSet<String> = HashSet::new();
+    let mut push_positions = |positions: &[SimulationPositionInput]| {
+        for p in positions {
+            if p.is_cash_like || p.is_excluded {
+                continue;
+            }
+            for t in p.proxy_weights.keys() {
+                if t != CASH_TICKER && seen_tickers.insert(t.clone()) {
+                    ticker_set.push(t.clone());
+                }
+            }
+        }
+    };
+    for book in &input.books {
+        push_positions(&book.positions);
+        for v in &book.what_if_variants {
+            push_positions(&v.after_positions);
+        }
+    }
+    ticker_set.sort();
+    let m = ticker_set.len();
+    let ticker_index: HashMap<String, usize> = ticker_set
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.clone(), i))
+        .collect();
+
+    // 4. Convert relative-basis betas to absolute-basis betas `b_abs = T^T * b_rel` (exact match
+    //    to `b_rel^T * (T * s_abs)`), avoiding any SPY double-counting.
+    let beta_factor_pos: Vec<Option<usize>> = factors
+        .iter()
+        .map(|f| input.betas_rel.factors.iter().position(|bf| bf == f))
+        .collect();
+    let mut betas_abs = vec![vec![0.0_f64; k]; m];
+    for (ti, ticker) in ticker_set.iter().enumerate() {
+        let mut b_rel_vec = DVector::<f64>::zeros(k);
+        if let Some(row_idx) = input.betas_rel.ticker_index(ticker) {
+            for (fi, &bf_opt) in beta_factor_pos.iter().enumerate() {
+                if let Some(bf_idx) = bf_opt {
+                    let v = input.betas_rel.rows[row_idx][bf_idx];
+                    b_rel_vec[fi] = if v.is_finite() { v } else { 0.0 };
+                }
+            }
+        }
+        let b_abs_vec = t_matrix.transpose() * b_rel_vec;
+        for fi in 0..k {
+            betas_abs[ti][fi] = b_abs_vec[fi];
+        }
+    }
+
+    // 5. Synchronize security residuals to `aligned_dates` and apply weekly EWMA filtering.
+    let resid_date_idx: HashMap<NaiveDate, usize> = input
+        .residuals_weekly
+        .dates
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| (d, i))
+        .collect();
+    let mut rescaled_residuals = vec![vec![f64::NAN; m]; t_len];
+    let mut residual_pools = vec![Vec::<f64>::new(); m];
+    let mut residual_current_vol = vec![0.0_f64; m];
+
+    for (ti, ticker) in ticker_set.iter().enumerate() {
+        let stat_idio = input
+            .ticker_stats
+            .get(ticker)
+            .map(|s| s.idio_vol_weekly)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        if let Some(col_idx) = input.residuals_weekly.col_index(ticker) {
+            let mut finite_positions = Vec::new();
+            let mut finite_vals = Vec::new();
+            for (ri, d) in aligned_dates.iter().enumerate() {
+                if let Some(&src_ri) = resid_date_idx.get(d) {
+                    let v = input.residuals_weekly.rows[src_ri][col_idx];
+                    if v.is_finite() {
+                        finite_positions.push(ri);
+                        finite_vals.push(v);
+                    }
+                }
+            }
+            if finite_vals.len() >= 8 {
+                let (z, cur_vol, is_const) = ewma_filter_series(&finite_vals, EWMA_LAMBDA_WEEKLY);
+                residual_current_vol[ti] = if is_const { 0.0 } else { cur_vol };
+                for (pos_i, &ri) in finite_positions.iter().enumerate() {
+                    let val = if is_const { 0.0 } else { z[pos_i] * cur_vol };
+                    rescaled_residuals[ri][ti] = val;
+                    residual_pools[ti].push(val);
+                }
+            } else if !finite_vals.is_empty() {
+                let is_all_zero = finite_vals.iter().all(|v| v.abs() <= 1e-15);
+                residual_current_vol[ti] = if is_all_zero { 0.0 } else { stat_idio };
+                for (pos_i, &ri) in finite_positions.iter().enumerate() {
+                    rescaled_residuals[ri][ti] = finite_vals[pos_i];
+                    residual_pools[ti].push(finite_vals[pos_i]);
+                }
+            } else {
+                residual_current_vol[ti] = stat_idio;
+            }
+        } else {
+            residual_current_vol[ti] = stat_idio;
+        }
+    }
+
+    let has_shared_residual_dates = m >= 2
+        && (0..t_len).any(|ri| {
+            rescaled_residuals[ri]
+                .iter()
+                .filter(|v| v.is_finite())
+                .count()
+                >= 2
+        });
+
+    // 6. Calibrate aligned weekly FX log-returns for non-USD, non-JPY currencies.
+    let dxy_idx = factors.iter().position(|f| f == "DXY");
+    let usdjpy_idx = factors.iter().position(|f| f == "USDJPY");
+    let mut fx_currencies: Vec<String> = Vec::new();
+    let mut fx_seen: HashSet<String> = HashSet::new();
+    let mut maybe_add_ccy = |ccy: &str| {
+        let up = ccy.trim().to_ascii_uppercase();
+        if !up.is_empty() && up != "USD" && up != "JPY" && fx_seen.insert(up.clone()) {
+            fx_currencies.push(up);
+        }
+    };
+    maybe_add_ccy(&input.reporting_currency);
+    for book in &input.books {
+        for p in &book.positions {
+            maybe_add_ccy(&p.currency);
+        }
+        for v in &book.what_if_variants {
+            for p in &v.after_positions {
+                maybe_add_ccy(&p.currency);
+            }
+        }
+    }
+    fx_currencies.sort();
+    let fx_index: HashMap<String, usize> = fx_currencies
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.clone(), i))
+        .collect();
+    let n_fx = fx_currencies.len();
+    let mut fx_rescaled = vec![vec![0.0_f64; n_fx]; t_len];
+    let mut fx_factor_betas = vec![(0.0_f64, 0.0_f64); n_fx];
+    let mut fx_cond_residuals = vec![vec![0.0_f64; n_fx]; t_len];
+
+    if let Some(fx_mat) = input.fx_returns_weekly {
+        let fx_date_idx: HashMap<NaiveDate, usize> = fx_mat
+            .dates
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (d, i))
+            .collect();
+        for (fi, ccy) in fx_currencies.iter().enumerate() {
+            if let Some(col_idx) = fx_mat.col_index(ccy) {
+                let mut raw_col = vec![f64::NAN; t_len];
+                let mut finite_idx = Vec::new();
+                let mut finite_vals = Vec::new();
+                for (ri, d) in aligned_dates.iter().enumerate() {
+                    if let Some(&src_ri) = fx_date_idx.get(d) {
+                        let v = fx_mat.rows[src_ri][col_idx];
+                        if v.is_finite() {
+                            raw_col[ri] = v;
+                            finite_idx.push(ri);
+                            finite_vals.push(v);
+                        }
+                    }
+                }
+                if finite_vals.len() >= 8 {
+                    let (z, cur_vol, is_const) =
+                        ewma_filter_series(&finite_vals, EWMA_LAMBDA_WEEKLY);
+                    for (pos_i, &ri) in finite_idx.iter().enumerate() {
+                        fx_rescaled[ri][fi] = if is_const { 0.0 } else { z[pos_i] * cur_vol };
+                    }
+                    // Estimate simple 2-factor sensitivity on (DXY, USDJPY) so conditional
+                    // scenarios propagate FX moves coherently without double-counting.
+                    let (b_dxy, b_jpy) = fit_fx_two_factor_betas(
+                        &fx_rescaled,
+                        fi,
+                        &rescaled_factors,
+                        dxy_idx,
+                        usdjpy_idx,
+                    );
+                    fx_factor_betas[fi] = (b_dxy, b_jpy);
+                    for ri in 0..t_len {
+                        let dxy_v = dxy_idx.map(|i| rescaled_factors[ri][i]).unwrap_or(0.0);
+                        let jpy_v = usdjpy_idx.map(|i| rescaled_factors[ri][i]).unwrap_or(0.0);
+                        fx_cond_residuals[ri][fi] =
+                            fx_rescaled[ri][fi] - (b_dxy * dxy_v + b_jpy * jpy_v);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(CalibratedFhsModel {
+        factors,
+        factor_units,
+        rescaled_factors,
+        current_factor_vol,
+        sigma_cur,
+        shrinkage_delta,
+        cov_condition_number,
+        cov_min_eigenvalue: raw_min_eig.min(min_eig_post),
+        cov_regularized,
+        tickers: ticker_set,
+        ticker_index,
+        betas_abs,
+        rescaled_residuals,
+        residual_pools,
+        residual_current_vol,
+        has_shared_residual_dates,
+        fx_currencies,
+        fx_index,
+        fx_rescaled,
+        fx_factor_betas,
+        fx_cond_residuals,
+        dxy_idx,
+        usdjpy_idx,
+    })
+}
+
+fn fit_fx_two_factor_betas(
+    fx_rescaled: &[Vec<f64>],
+    fx_col: usize,
+    rescaled_factors: &[Vec<f64>],
+    dxy_idx: Option<usize>,
+    usdjpy_idx: Option<usize>,
+) -> (f64, f64) {
+    let n = fx_rescaled.len();
+    if n < 8 || (dxy_idx.is_none() && usdjpy_idx.is_none()) {
+        return (0.0, 0.0);
+    }
+    let mut s11 = 0.0;
+    let mut s12 = 0.0;
+    let mut s22 = 0.0;
+    let mut sy1 = 0.0;
+    let mut sy2 = 0.0;
+    for r in 0..n {
+        let y = fx_rescaled[r][fx_col];
+        let x1 = dxy_idx.map(|i| rescaled_factors[r][i]).unwrap_or(0.0);
+        let x2 = usdjpy_idx.map(|i| rescaled_factors[r][i]).unwrap_or(0.0);
+        s11 += x1 * x1;
+        s12 += x1 * x2;
+        s22 += x2 * x2;
+        sy1 += x1 * y;
+        sy2 += x2 * y;
+    }
+    // Small ridge prevents singular normal equations if one factor is absent/collinear.
+    let ridge = 1e-6;
+    let a11 = s11 + ridge;
+    let a22 = s22 + ridge;
+    let det = a11 * a22 - s12 * s12;
+    if det.abs() <= 1e-14 {
+        return (0.0, 0.0);
+    }
+    let b1 = ((a22 * sy1 - s12 * sy2) / det).clamp(-2.0, 2.0);
+    let b2 = ((a11 * sy2 - s12 * sy1) / det).clamp(-2.0, 2.0);
+    (
+        if dxy_idx.is_some() { b1 } else { 0.0 },
+        if usdjpy_idx.is_some() { b2 } else { 0.0 },
+    )
+}
+
+// ============================================================================
+// Conditional Distribution (Schur Complement + Student-t5 + Fallback)
+// ============================================================================
+
+fn build_conditional_distribution(
+    model: &CalibratedFhsModel,
+    scenario: &PredictiveStressScenario,
+) -> Result<ConditionalDistribution> {
+    let k = model.factors.len();
+    let mut anchored_map: HashMap<usize, f64> = HashMap::new();
+    for leg in &scenario.factor_shocks {
+        let Some(idx) = model.factors.iter().position(|f| f == &leg.factor) else {
+            return Err(NamiError::Validation(format!(
+                "Scenario '{}' references unknown factor '{}' not in active universe.",
+                scenario.scenario_id, leg.factor
+            )));
+        };
+        if !leg.shock.is_finite() {
+            return Err(NamiError::Validation(format!(
+                "Scenario '{}' has non-finite shock on factor '{}'.",
+                scenario.scenario_id, leg.factor
+            )));
+        }
+        anchored_map.insert(idx, leg.shock);
+    }
+    if anchored_map.is_empty() {
+        return Err(NamiError::Validation(format!(
+            "Scenario '{}' must specify at least one factor shock.",
+            scenario.scenario_id
+        )));
+    }
+
+    let mut anchored_indices: Vec<usize> = anchored_map.keys().copied().collect();
+    anchored_indices.sort_unstable();
+    let anchored_values: Vec<f64> = anchored_indices.iter().map(|i| anchored_map[i]).collect();
+    let unconstrained_indices: Vec<usize> =
+        (0..k).filter(|i| !anchored_map.contains_key(i)).collect();
+
+    let p = anchored_indices.len();
+    let u = unconstrained_indices.len();
+
+    // Extract Sigma_AA and inspect conditioning.
+    let mut sigma_aa = DMatrix::<f64>::zeros(p, p);
+    for (ri, &i) in anchored_indices.iter().enumerate() {
+        for (ci, &j) in anchored_indices.iter().enumerate() {
+            sigma_aa[(ri, ci)] = model.sigma_cur[(i, j)];
+        }
+    }
+    let sym_aa = (&sigma_aa + sigma_aa.transpose()) * 0.5;
+    let eig_aa = SymmetricEigen::new(sym_aa.clone());
+    let min_aa = eig_aa
+        .eigenvalues
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, |a, b| a.min(b));
+    let max_aa = eig_aa
+        .eigenvalues
+        .iter()
+        .copied()
+        .fold(0.0_f64, |a, b| a.max(b));
+    let cond_aa = if min_aa > 1e-15 {
+        max_aa / min_aa
+    } else {
+        f64::INFINITY
+    };
+
+    let mut fallback_used = false;
+    let mut fallback_reasons: Vec<String> = Vec::new();
+    let mut reg_applied = model.cov_regularized;
+
+    // Invert Sigma_AA cleanly: Cholesky when well-conditioned, ridge-stabilized SymmetricEigen fallback otherwise.
+    let s_a_vec = DVector::from_vec(anchored_values.clone());
+    let sigma_aa_inv = if cond_aa <= MAX_ANCHOR_CONDITION_NUMBER {
+        if let Some(chol) = sym_aa.clone().cholesky() {
+            chol.inverse()
+        } else {
+            fallback_used = true;
+            reg_applied = true;
+            fallback_reasons.push(
+                "Cholesky factorization of Sigma_AA failed; used ridge-stabilized eigendecomposition."
+                    .to_string(),
+            );
+            regularized_inverse(&sym_aa, max_aa)
+        }
+    } else {
+        fallback_used = true;
+        reg_applied = true;
+        fallback_reasons.push(format!(
+            "Sigma_AA condition number ({cond_aa:.2e}) exceeded {MAX_ANCHOR_CONDITION_NUMBER:.0e}; applied diagonal ridge regularization."
+        ));
+        regularized_inverse(&sym_aa, max_aa)
+    };
+
+    let q_a = s_a_vec.dot(&(&sigma_aa_inv * &s_a_vec)).max(0.0);
+    let mahalanobis = q_a.sqrt();
+
+    let residual_dep_mode = if model.has_shared_residual_dates {
+        "synchronized_empirical_ewma_residuals"
+    } else {
+        "per_security_ewma_residuals"
+    }
+    .to_string();
+    let double_shock_guard = "anchored_shocks_applied_once_in_absolute_basis_then_mapped_via_T_to_relative_betas_with_orthogonal_residuals_and_single_fx_translation".to_string();
+
+    if u == 0 {
+        return Ok(ConditionalDistribution {
+            anchored_indices,
+            anchored_values,
+            unconstrained_indices,
+            mu_u: DVector::zeros(0),
+            chol_u: DMatrix::zeros(0, 0),
+            nu_cond: DEFAULT_STUDENT_T_NU + p as f64,
+            scale_cond: 1.0,
+            diagnostics: ConditioningDiagnostics {
+                method: ConditioningMethod::AllFactorsAnchored,
+                student_t_nu: Some(DEFAULT_STUDENT_T_NU),
+                shrinkage_delta: model.shrinkage_delta,
+                condition_number: cond_aa.min(1e12),
+                min_eigenvalue: min_aa.max(0.0),
+                regularization_applied: reg_applied,
+                fallback_used,
+                fallback_reason: if fallback_reasons.is_empty() {
+                    None
+                } else {
+                    Some(fallback_reasons.join(" "))
+                },
+                mahalanobis_distance: Some(mahalanobis),
+                conditional_scale_factor: Some(1.0),
+                anchored_factor_count: p,
+                unconstrained_factor_count: 0,
+                residual_dependence_mode: residual_dep_mode,
+                double_shock_guard,
+            },
+        });
+    }
+
+    let mut sigma_ua = DMatrix::<f64>::zeros(u, p);
+    for (ri, &i) in unconstrained_indices.iter().enumerate() {
+        for (ci, &j) in anchored_indices.iter().enumerate() {
+            sigma_ua[(ri, ci)] = model.sigma_cur[(i, j)];
+        }
+    }
+    let mut sigma_uu = DMatrix::<f64>::zeros(u, u);
+    for (ri, &i) in unconstrained_indices.iter().enumerate() {
+        for (ci, &j) in unconstrained_indices.iter().enumerate() {
+            sigma_uu[(ri, ci)] = model.sigma_cur[(i, j)];
+        }
+    }
+
+    let gain = &sigma_ua * &sigma_aa_inv;
+    let mu_u = &gain * &s_a_vec;
+    let raw_cond = &sigma_uu - &gain * sigma_ua.transpose();
+    let sym_cond = (&raw_cond + raw_cond.transpose()) * 0.5;
+
+    // Symmetrize & Cholesky-factor conditional covariance (SymmetricEigen sqrt fallback if needed).
+    let diag_scale = (0..u)
+        .map(|i| sym_cond[(i, i)].abs())
+        .fold(0.0_f64, |a, b| a.max(b))
+        .max(1e-12);
+    let cond_floor = diag_scale * 1e-10;
+
+    let (chol_u, cond_min_eig) = match sym_cond.clone().cholesky() {
+        Some(ch) => {
+            let e = SymmetricEigen::new(sym_cond.clone());
+            let me = e.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+            (ch.l(), me)
+        }
+        None => {
+            fallback_used = true;
+            reg_applied = true;
+            fallback_reasons.push(
+                "Conditional Schur covariance not strictly PD; used PSD-clamped eigendecomposition square root."
+                    .to_string(),
+            );
+            let e = SymmetricEigen::new(sym_cond);
+            let mut root_vals = DVector::<f64>::zeros(u);
+            let mut min_e = f64::INFINITY;
+            for i in 0..u {
+                let clamped = e.eigenvalues[i].max(cond_floor);
+                min_e = min_e.min(clamped);
+                root_vals[i] = clamped.sqrt();
+            }
+            let sqrt_mat = &e.eigenvectors * DMatrix::from_diagonal(&root_vals);
+            (sqrt_mat, min_e)
+        }
+    };
+
+    let nu = DEFAULT_STUDENT_T_NU;
+    let nu_cond = nu + (p as f64);
+    let raw_scale = (nu - 2.0 + q_a) / (nu + (p as f64) - 2.0);
+    let scale_cond = raw_scale.clamp(1.0, MAX_CONDITIONAL_SCALE_MULTIPLIER);
+
+    Ok(ConditionalDistribution {
+        anchored_indices,
+        anchored_values,
+        unconstrained_indices,
+        mu_u,
+        chol_u,
+        nu_cond,
+        scale_cond,
+        diagnostics: ConditioningDiagnostics {
+            method: ConditioningMethod::StudentTSchurConditional,
+            student_t_nu: Some(nu),
+            shrinkage_delta: model.shrinkage_delta,
+            condition_number: model.cov_condition_number.max(cond_aa).min(1e12),
+            min_eigenvalue: cond_min_eig.min(min_aa).max(0.0),
+            regularization_applied: reg_applied,
+            fallback_used,
+            fallback_reason: if fallback_reasons.is_empty() {
+                None
+            } else {
+                Some(fallback_reasons.join(" "))
+            },
+            mahalanobis_distance: Some(mahalanobis),
+            conditional_scale_factor: Some(scale_cond),
+            anchored_factor_count: p,
+            unconstrained_factor_count: u,
+            residual_dependence_mode: residual_dep_mode,
+            double_shock_guard,
+        },
+    })
+}
+
+fn regularized_inverse(sym_mat: &DMatrix<f64>, max_eig: f64) -> DMatrix<f64> {
+    let p = sym_mat.nrows();
+    let eig = SymmetricEigen::new(sym_mat.clone());
+    let floor = (max_eig.abs() * 1e-6).max(1e-10);
+    let mut inv_vals = DVector::<f64>::zeros(p);
+    for i in 0..p {
+        let v = eig.eigenvalues[i].max(floor);
+        inv_vals[i] = 1.0 / v;
+    }
+    let inv = &eig.eigenvectors * DMatrix::from_diagonal(&inv_vals) * eig.eigenvectors.transpose();
+    (&inv + inv.transpose()) * 0.5
+}
+
+// ============================================================================
+// Book Compilation & Shared Batch Generation
+// ============================================================================
+
+fn compile_book(
+    positions: &[SimulationPositionInput],
+    nav_reporting: f64,
+    reporting_currency: &str,
+    model: &CalibratedFhsModel,
+) -> CompiledBook {
+    let k = model.factors.len();
+    let rep_up = reporting_currency.trim().to_ascii_uppercase();
+    let compiled: Vec<CompiledPosition> = positions
+        .iter()
+        .map(|p| {
+            let mut proxy_legs = Vec::new();
+            let mut eff_betas_abs = vec![0.0_f64; k];
+            if !p.is_cash_like && !p.is_excluded {
+                for (ticker, &w) in &p.proxy_weights {
+                    if ticker == CASH_TICKER || !w.is_finite() || w == 0.0 {
+                        continue;
+                    }
+                    if let Some(&ti) = model.ticker_index.get(ticker) {
+                        proxy_legs.push((ti, w));
+                        for fi in 0..k {
+                            eff_betas_abs[fi] += w * model.betas_abs[ti][fi];
+                        }
+                    }
+                }
+            }
+            let hedged_to_rep = p
+                .currency_hedged_to
+                .as_deref()
+                .is_some_and(|c| c.trim().eq_ignore_ascii_case(&rep_up));
+            CompiledPosition {
+                position_id: p.position_id.clone(),
+                ticker: p.ticker.clone(),
+                name: p.name.clone(),
+                currency: p.currency.trim().to_ascii_uppercase(),
+                market_value_reporting: p.market_value_reporting,
+                is_cash_like: p.is_cash_like,
+                is_excluded: p.is_excluded,
+                proxy_legs,
+                eff_betas_abs,
+                currency_hedged_to_reporting: hedged_to_rep,
+                tags: p.tags.clone(),
+            }
+        })
+        .collect();
+    CompiledBook {
+        nav_reporting,
+        positions: compiled,
+    }
+}
+
+#[inline]
+fn fx_log_for_currency(
+    ccy_upper: &str,
+    s_abs_row: &[f64],
+    fx_row: &[f64],
+    model: &CalibratedFhsModel,
+) -> f64 {
+    if ccy_upper == "USD" {
+        0.0
+    } else if ccy_upper == "JPY" {
+        model.usdjpy_idx.map(|i| s_abs_row[i]).unwrap_or(0.0)
+    } else {
+        model
+            .fx_index
+            .get(ccy_upper)
+            .map(|&idx| fx_row[idx])
+            .unwrap_or(0.0)
+    }
+}
+
+fn generate_batch(
+    model: &CalibratedFhsModel,
+    cond: Option<&ConditionalDistribution>,
+    reporting_currency_upper: &str,
+    rng: &mut StdRng,
+    count: usize,
+) -> PathBatch {
+    let t_len = model.rescaled_factors.len();
+    let k = model.factors.len();
+    let m = model.tickers.len();
+    let n_fx = model.fx_currencies.len();
+
+    let mut s_abs = vec![vec![0.0_f64; k]; count];
+    let mut resid_row = vec![0.0_f64; m];
+    let mut fx_log = vec![vec![0.0_f64; n_fx]; count];
+    let mut asset_usd_ret = vec![vec![0.0_f64; m]; count];
+    let mut rep_fx_log = vec![0.0_f64; count];
+    let mut rep_fx_mult = vec![1.0_f64; count];
+
+    let mut z_u_buf = cond
+        .map(|c| DVector::<f64>::zeros(c.unconstrained_indices.len()))
+        .unwrap_or_else(|| DVector::zeros(0));
+
+    for p in 0..count {
+        let res_week_idx: usize;
+        if let Some(cd) = cond {
+            // 1. Anchored factor shocks applied ONCE.
+            for (&idx, &val) in cd.anchored_indices.iter().zip(cd.anchored_values.iter()) {
+                s_abs[p][idx] = clamp_factor_move(model.factor_units[idx], val);
+            }
+            // 2. Unconstrained factor draws from exact conditional Student-t_5.
+            let u = cd.unconstrained_indices.len();
+            if u > 0 {
+                for j in 0..u {
+                    z_u_buf[j] = sample_standard_normal(rng);
+                }
+                let w = sample_chi_squared(rng, cd.nu_cond).max(1e-12);
+                let mult = (((cd.nu_cond - 2.0) / w) * cd.scale_cond).sqrt();
+                let draw_u = &cd.mu_u + (&cd.chol_u * &z_u_buf) * mult;
+                for (j, &idx) in cd.unconstrained_indices.iter().enumerate() {
+                    s_abs[p][idx] = clamp_factor_move(model.factor_units[idx], draw_u[j]);
+                }
+            }
+            // 3. Synchronized historical week draw for orthogonal residuals & non-JPY FX residuals.
+            res_week_idx = rng.gen_range(0..t_len);
+            let dxy_v = model.dxy_idx.map(|i| s_abs[p][i]).unwrap_or(0.0);
+            let jpy_v = model.usdjpy_idx.map(|i| s_abs[p][i]).unwrap_or(0.0);
+            for fi in 0..n_fx {
+                let (b_dxy, b_jpy) = model.fx_factor_betas[fi];
+                let fx_move =
+                    b_dxy * dxy_v + b_jpy * jpy_v + model.fx_cond_residuals[res_week_idx][fi];
+                fx_log[p][fi] = fx_move.clamp(-1.5, 1.5);
+            }
+        } else {
+            // Pure Filtered Historical Simulation baseline: single synchronized historical week!
+            let week_idx = rng.gen_range(0..t_len);
+            res_week_idx = week_idx;
+            for fi in 0..k {
+                s_abs[p][fi] =
+                    clamp_factor_move(model.factor_units[fi], model.rescaled_factors[week_idx][fi]);
+            }
+            for fi in 0..n_fx {
+                fx_log[p][fi] = model.fx_rescaled[week_idx][fi].clamp(-1.5, 1.5);
+            }
+        }
+
+        // Security residuals (synchronized across securities whenever finite on `res_week_idx`).
+        for ti in 0..m {
+            let sync_v = model.rescaled_residuals[res_week_idx][ti];
+            let r_val = if sync_v.is_finite() {
+                sync_v
+            } else if !model.residual_pools[ti].is_empty() {
+                let pool = &model.residual_pools[ti];
+                pool[rng.gen_range(0..pool.len())]
+            } else if model.residual_current_vol[ti] > 0.0 {
+                sample_student_t_unit_var(rng, DEFAULT_STUDENT_T_NU)
+                    * model.residual_current_vol[ti]
+            } else {
+                0.0
+            };
+            resid_row[ti] = r_val;
+        }
+
+        // Compute USD returns for all modeled tickers on path `p`.
+        for ti in 0..m {
+            let mut fac_ret = 0.0_f64;
+            let b_row = &model.betas_abs[ti];
+            let s_row = &s_abs[p];
+            for fi in 0..k {
+                fac_ret += b_row[fi] * s_row[fi];
+            }
+            // Limited liability floor at -100% (-1.0) on physical security USD returns.
+            asset_usd_ret[p][ti] = (fac_ret + resid_row[ti]).max(-1.0);
+        }
+
+        let g_rep = fx_log_for_currency(reporting_currency_upper, &s_abs[p], &fx_log[p], model);
+        rep_fx_log[p] = g_rep;
+        rep_fx_mult[p] = g_rep.exp();
+    }
+
+    PathBatch {
+        s_abs,
+        fx_log,
+        asset_usd_ret,
+        rep_fx_log,
+        rep_fx_mult,
+    }
+}
+
+/// Evaluate one book's total reporting-currency loss (positive = loss) on path `p` in `batch`.
+#[inline]
+fn evaluate_book_loss_on_path(
+    book: &CompiledBook,
+    batch: &PathBatch,
+    p: usize,
+    model: &CalibratedFhsModel,
+) -> f64 {
+    let g_rep = batch.rep_fx_log[p];
+    let rep_mult = batch.rep_fx_mult[p];
+    let s_row = &batch.s_abs[p];
+    let fx_row = &batch.fx_log[p];
+    let asset_rets = &batch.asset_usd_ret[p];
+
+    let mut total_loss = 0.0_f64;
+    for pos in &book.positions {
+        if pos.is_excluded || pos.market_value_reporting == 0.0 {
+            continue;
+        }
+        let ret_rep = if pos.is_cash_like {
+            let g_c = fx_log_for_currency(&pos.currency, s_row, fx_row, model);
+            (g_rep - g_c).exp() - 1.0
+        } else if pos.proxy_legs.is_empty() {
+            0.0
+        } else {
+            let mut r_usd = 0.0_f64;
+            for &(ti, w) in &pos.proxy_legs {
+                r_usd += w * asset_rets[ti];
+            }
+            r_usd = r_usd.max(-1.0);
+            if pos.currency_hedged_to_reporting {
+                r_usd
+            } else {
+                (1.0 + r_usd) * rep_mult - 1.0
+            }
+        };
+        total_loss -= pos.market_value_reporting * ret_rep;
+    }
+    total_loss
+}
+
+// ============================================================================
+// Distribution Statistics & Two-Pass Exact Tail Attribution
+// ============================================================================
+
+struct TailAccumulator {
+    k_tail: usize,
+    rep_path_idx: usize,
+    rep_percentile_rank: f64,
+    pos_losses: Vec<f64>,
+    factor_losses: Vec<f64>,
+    factor_moves_sum: Vec<f64>,
+    residual_loss: f64,
+    fx_translation_loss: f64,
+    currency_losses: HashMap<String, f64>,
+    tag_losses: HashMap<String, f64>,
+    rep_path: Option<RepresentativeTailPath>,
+}
+
+impl TailAccumulator {
+    fn new(
+        book: &CompiledBook,
+        n_factors: usize,
+        k_tail: usize,
+        rep_path_idx: usize,
+        rep_percentile_rank: f64,
+    ) -> Self {
+        Self {
+            k_tail,
+            rep_path_idx,
+            rep_percentile_rank,
+            pos_losses: vec![0.0_f64; book.positions.len()],
+            factor_losses: vec![0.0_f64; n_factors],
+            factor_moves_sum: vec![0.0_f64; n_factors],
+            residual_loss: 0.0,
+            fx_translation_loss: 0.0,
+            currency_losses: HashMap::new(),
+            tag_losses: HashMap::new(),
+            rep_path: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_path(
+        &mut self,
+        global_path_idx: usize,
+        book: &CompiledBook,
+        batch: &PathBatch,
+        p: usize,
+        model: &CalibratedFhsModel,
+        reporting_currency_upper: &str,
+        seed: u64,
+    ) {
+        let g_rep = batch.rep_fx_log[p];
+        let rep_mult = batch.rep_fx_mult[p];
+        let rep_fx_delta = rep_mult - 1.0;
+        let s_row = &batch.s_abs[p];
+        let fx_row = &batch.fx_log[p];
+        let asset_rets = &batch.asset_usd_ret[p];
+        let k = model.factors.len();
+        let inv_nav = if book.nav_reporting.abs() > 1e-12 {
+            1.0 / book.nav_reporting.abs()
+        } else {
+            0.0
+        };
+
+        for fi in 0..k {
+            self.factor_moves_sum[fi] += s_row[fi];
+        }
+
+        let is_rep = global_path_idx == self.rep_path_idx;
+        let mut rep_impacts = if is_rep {
+            Vec::with_capacity(book.positions.len())
+        } else {
+            Vec::new()
+        };
+        let mut path_total_loss = 0.0_f64;
+
+        for (pi, pos) in book.positions.iter().enumerate() {
+            if pos.is_excluded || pos.market_value_reporting == 0.0 {
+                continue;
+            }
+            let v0 = pos.market_value_reporting;
+            let ret_rep;
+            if pos.is_cash_like {
+                let g_c = fx_log_for_currency(&pos.currency, s_row, fx_row, model);
+                ret_rep = (g_rep - g_c).exp() - 1.0;
+                let loss_j = -v0 * ret_rep;
+                self.pos_losses[pi] += loss_j;
+                path_total_loss += loss_j;
+                // Attribute JPY/USD cash FX directly to USDJPY factor when pure JPY<->USD pair;
+                // otherwise record in FX translation so total factor + residual + FX == ES_99.
+                if let Some(jpy_idx) = model.usdjpy_idx {
+                    if (pos.currency == "JPY" && reporting_currency_upper == "USD")
+                        || (pos.currency == "USD" && reporting_currency_upper == "JPY")
+                    {
+                        self.factor_losses[jpy_idx] += loss_j;
+                    } else {
+                        self.fx_translation_loss += loss_j;
+                    }
+                } else {
+                    self.fx_translation_loss += loss_j;
+                }
+                *self
+                    .currency_losses
+                    .entry(pos.currency.clone())
+                    .or_insert(0.0) += loss_j;
+                if pos.tags.is_empty() {
+                    *self.tag_losses.entry("Untagged".to_string()).or_insert(0.0) += loss_j;
+                } else {
+                    for tag in &pos.tags {
+                        *self.tag_losses.entry(tag.clone()).or_insert(0.0) += loss_j;
+                    }
+                }
+                if is_rep {
+                    rep_impacts.push(RepresentativePositionImpact {
+                        position_id: pos.position_id.clone(),
+                        ticker: pos.ticker.clone(),
+                        name: pos.name.clone(),
+                        currency: pos.currency.clone(),
+                        loss_reporting: loss_j,
+                        loss_pct_of_nav: loss_j * inv_nav,
+                        asset_return_reporting: ret_rep,
+                    });
+                }
+            } else if !pos.proxy_legs.is_empty() {
+                let mut r_usd = 0.0_f64;
+                for &(ti, w) in &pos.proxy_legs {
+                    r_usd += w * asset_rets[ti];
+                }
+                r_usd = r_usd.max(-1.0);
+                let fx_component = if pos.currency_hedged_to_reporting {
+                    0.0
+                } else {
+                    (1.0 + r_usd) * rep_fx_delta
+                };
+                ret_rep = r_usd + fx_component;
+                let loss_j = -v0 * ret_rep;
+                self.pos_losses[pi] += loss_j;
+                path_total_loss += loss_j;
+
+                // Exact additive decomposition of loss_j = factor + residual + fx_translation:
+                let mut fac_ret_linear = 0.0_f64;
+                for fi in 0..k {
+                    let contrib_ret = pos.eff_betas_abs[fi] * s_row[fi];
+                    fac_ret_linear += contrib_ret;
+                    self.factor_losses[fi] -= v0 * contrib_ret;
+                }
+                let resid_and_floor_ret = r_usd - fac_ret_linear;
+                self.residual_loss -= v0 * resid_and_floor_ret;
+                self.fx_translation_loss -= v0 * fx_component;
+
+                *self
+                    .currency_losses
+                    .entry(pos.currency.clone())
+                    .or_insert(0.0) += loss_j;
+                if pos.tags.is_empty() {
+                    *self.tag_losses.entry("Untagged".to_string()).or_insert(0.0) += loss_j;
+                } else {
+                    for tag in &pos.tags {
+                        *self.tag_losses.entry(tag.clone()).or_insert(0.0) += loss_j;
+                    }
+                }
+                if is_rep {
+                    rep_impacts.push(RepresentativePositionImpact {
+                        position_id: pos.position_id.clone(),
+                        ticker: pos.ticker.clone(),
+                        name: pos.name.clone(),
+                        currency: pos.currency.clone(),
+                        loss_reporting: loss_j,
+                        loss_pct_of_nav: loss_j * inv_nav,
+                        asset_return_reporting: ret_rep,
+                    });
+                }
+            }
+        }
+
+        if is_rep {
+            rep_impacts.sort_by(|a, b| b.loss_reporting.abs().total_cmp(&a.loss_reporting.abs()));
+            rep_impacts.truncate(15);
+            let mut factor_moves = IndexMap::with_capacity(k);
+            for (fi, fname) in model.factors.iter().enumerate() {
+                factor_moves.insert(fname.clone(), s_row[fi]);
+            }
+            let mut fx_moves_to_reporting = IndexMap::new();
+            for ccy in [
+                "USD", "JPY", "EUR", "GBP", "SGD", "HKD", "CAD", "AUD", "CHF",
+            ] {
+                if ccy == "USD"
+                    || ccy == "JPY"
+                    || model.fx_index.contains_key(ccy)
+                    || ccy == reporting_currency_upper
+                {
+                    let g_c = fx_log_for_currency(ccy, s_row, fx_row, model);
+                    fx_moves_to_reporting.insert(ccy.to_string(), (g_rep - g_c).exp() - 1.0);
+                }
+            }
+            self.rep_path = Some(RepresentativeTailPath {
+                path_index: global_path_idx,
+                percentile_rank: self.rep_percentile_rank,
+                seed,
+                sampler_version: PREDICTIVE_STRESS_SAMPLER_VERSION.to_string(),
+                portfolio_loss_reporting: path_total_loss,
+                portfolio_loss_pct: path_total_loss * inv_nav,
+                factor_moves,
+                fx_moves_to_reporting,
+                top_position_impacts: rep_impacts,
+            });
+        }
+    }
+
+    fn finalize(
+        self,
+        book: &CompiledBook,
+        model: &CalibratedFhsModel,
+        scenario: Option<&PredictiveStressScenario>,
+        es_99_reporting: f64,
+    ) -> (TailDriversBreakdown, RepresentativeTailPath) {
+        let denom = self.k_tail.max(1) as f64;
+        let inv_nav = if book.nav_reporting.abs() > 1e-12 {
+            1.0 / book.nav_reporting.abs()
+        } else {
+            0.0
+        };
+        let share_of = |val: f64| -> f64 {
+            if es_99_reporting.abs() > 1e-9 {
+                val / es_99_reporting
+            } else {
+                0.0
+            }
+        };
+
+        let mut positions: Vec<TailDriverPosition> = book
+            .positions
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.is_excluded && p.market_value_reporting != 0.0)
+            .map(|(pi, p)| {
+                let mean_loss = self.pos_losses[pi] / denom;
+                TailDriverPosition {
+                    position_id: p.position_id.clone(),
+                    ticker: p.ticker.clone(),
+                    name: p.name.clone(),
+                    currency: p.currency.clone(),
+                    weight: p.market_value_reporting * inv_nav,
+                    market_value_reporting: p.market_value_reporting,
+                    tail_mean_loss_reporting: mean_loss,
+                    tail_mean_loss_pct_of_nav: mean_loss * inv_nav,
+                    share_of_es99: share_of(mean_loss),
+                    tags: p.tags.clone(),
+                }
+            })
+            .collect();
+        positions.sort_by(|a, b| {
+            b.tail_mean_loss_reporting
+                .total_cmp(&a.tail_mean_loss_reporting)
+        });
+
+        let anchored_lookup: HashMap<&str, f64> = scenario
+            .map(|sc| {
+                sc.factor_shocks
+                    .iter()
+                    .map(|leg| (leg.factor.as_str(), leg.shock))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut factors: Vec<TailDriverFactor> = model
+            .factors
+            .iter()
+            .enumerate()
+            .map(|(fi, fname)| {
+                let mean_loss = self.factor_losses[fi] / denom;
+                let mean_move = self.factor_moves_sum[fi] / denom;
+                let fdef = factor_by_name(fname);
+                let anchored_val = anchored_lookup.get(fname.as_str()).copied();
+                TailDriverFactor {
+                    factor: fname.clone(),
+                    label: fdef
+                        .map(|d| d.display_name.to_string())
+                        .unwrap_or_else(|| fname.clone()),
+                    group: fdef
+                        .map(|d| d.group.to_string())
+                        .unwrap_or_else(|| "other".to_string()),
+                    is_anchored: anchored_val.is_some(),
+                    scenario_shock: anchored_val,
+                    tail_mean_factor_move: mean_move,
+                    tail_mean_loss_reporting: mean_loss,
+                    tail_mean_loss_pct_of_nav: mean_loss * inv_nav,
+                    share_of_es99: share_of(mean_loss),
+                }
+            })
+            .collect();
+        factors.sort_by(|a, b| {
+            b.tail_mean_loss_reporting
+                .abs()
+                .total_cmp(&a.tail_mean_loss_reporting.abs())
+        });
+
+        let residual_tail = self.residual_loss / denom;
+        let fx_tail = self.fx_translation_loss / denom;
+        let factor_sum: f64 = factors.iter().map(|f| f.tail_mean_loss_reporting).sum();
+        let reconciliation_gap = es_99_reporting - (factor_sum + residual_tail + fx_tail);
+
+        // Currencies
+        let mut ccy_exp: HashMap<String, f64> = HashMap::new();
+        for p in &book.positions {
+            if !p.is_excluded {
+                *ccy_exp.entry(p.currency.clone()).or_insert(0.0) += p.market_value_reporting;
+            }
+        }
+        let mut currencies: Vec<TailDriverCurrency> = ccy_exp
+            .into_iter()
+            .map(|(ccy, exp)| {
+                let mean_loss = self.currency_losses.get(&ccy).copied().unwrap_or(0.0) / denom;
+                TailDriverCurrency {
+                    currency: ccy,
+                    exposure_reporting: exp,
+                    exposure_weight: exp * inv_nav,
+                    tail_mean_loss_reporting: mean_loss,
+                    tail_mean_loss_pct_of_nav: mean_loss * inv_nav,
+                    share_of_es99: share_of(mean_loss),
+                }
+            })
+            .collect();
+        currencies.sort_by(|a, b| {
+            b.tail_mean_loss_reporting
+                .total_cmp(&a.tail_mean_loss_reporting)
+        });
+
+        // Tags (with explicit overlapping-tag detection & explanation)
+        let mut overlapping_tags_present = false;
+        let mut tag_exp: HashMap<String, (f64, usize)> = HashMap::new();
+        for p in &book.positions {
+            if p.is_excluded || p.market_value_reporting == 0.0 {
+                continue;
+            }
+            if p.tags.is_empty() {
+                let e = tag_exp.entry("Untagged".to_string()).or_insert((0.0, 0));
+                e.0 += p.market_value_reporting;
+                e.1 += 1;
+            } else {
+                if p.tags.len() > 1 {
+                    overlapping_tags_present = true;
+                }
+                for tag in &p.tags {
+                    let e = tag_exp.entry(tag.clone()).or_insert((0.0, 0));
+                    e.0 += p.market_value_reporting;
+                    e.1 += 1;
+                }
+            }
+        }
+        let mut tags: Vec<TailDriverTag> = tag_exp
+            .into_iter()
+            .map(|(tag, (exp, cnt))| {
+                let mean_loss = self.tag_losses.get(&tag).copied().unwrap_or(0.0) / denom;
+                TailDriverTag {
+                    tag,
+                    exposure_reporting: exp,
+                    exposure_weight: exp * inv_nav,
+                    tail_mean_loss_reporting: mean_loss,
+                    tail_mean_loss_pct_of_nav: mean_loss * inv_nav,
+                    share_of_es99: share_of(mean_loss),
+                    position_count: cnt,
+                }
+            })
+            .collect();
+        tags.sort_by(|a, b| {
+            b.tail_mean_loss_reporting
+                .total_cmp(&a.tail_mean_loss_reporting)
+        });
+
+        let tag_overlap_explanation = if overlapping_tags_present {
+            "Overlapping tags detected: positions carrying multiple tags contribute their full tail loss to each assigned tag, so tag contributions are non-additive and their sum can exceed 100% of total ES99."
+                .to_string()
+        } else {
+            "Tags are mutually exclusive across modeled positions (positions without tags are grouped under 'Untagged'), so tag contributions reconcile to total ES99."
+                .to_string()
+        };
+
+        let breakdown = TailDriversBreakdown {
+            tail_path_count: self.k_tail,
+            positions,
+            factors,
+            residual_tail_loss_reporting: residual_tail,
+            residual_tail_loss_pct_of_nav: residual_tail * inv_nav,
+            fx_translation_tail_loss_reporting: fx_tail,
+            fx_translation_tail_loss_pct_of_nav: fx_tail * inv_nav,
+            currencies,
+            tags,
+            overlapping_tags_present,
+            tag_overlap_explanation,
+            es99_reconciliation_gap_reporting: reconciliation_gap,
+        };
+        let rep = self.rep_path.unwrap_or_default();
+        (breakdown, rep)
+    }
+}
+
+struct ScalarRiskSummary {
+    var_95_reporting: f64,
+    var_95_se_pct: f64,
+    es_95_reporting: f64,
+    es_95_se_pct: f64,
+    var_99_reporting: f64,
+    var_99_se_pct: f64,
+    es_99_reporting: f64,
+    es_99_se_pct: f64,
+    mean_reporting: f64,
+    median_reporting: f64,
+    max_reporting: f64,
+    quantiles_pct: IndexMap<String, f64>,
+    threshold_breaches: Vec<ThresholdBreachRate>,
+    histogram: Vec<LossHistogramBin>,
+    tail_indices_99: Vec<usize>,
+    rep_path_idx: usize,
+    rep_percentile_rank: f64,
+}
+
+fn summarize_losses(
+    losses: &[f64],
+    nav_reporting: f64,
+    threshold_losses_pct: &[f64],
+    threshold_loss_reporting: Option<f64>,
+) -> ScalarRiskSummary {
+    let n = losses.len();
+    let inv_nav = if nav_reporting.abs() > 1e-12 {
+        1.0 / nav_reporting.abs()
+    } else {
+        0.0
+    };
+    if n == 0 {
+        return ScalarRiskSummary {
+            var_95_reporting: 0.0,
+            var_95_se_pct: 0.0,
+            es_95_reporting: 0.0,
+            es_95_se_pct: 0.0,
+            var_99_reporting: 0.0,
+            var_99_se_pct: 0.0,
+            es_99_reporting: 0.0,
+            es_99_se_pct: 0.0,
+            mean_reporting: 0.0,
+            median_reporting: 0.0,
+            max_reporting: 0.0,
+            quantiles_pct: IndexMap::new(),
+            threshold_breaches: Vec::new(),
+            histogram: Vec::new(),
+            tail_indices_99: Vec::new(),
+            rep_path_idx: 0,
+            rep_percentile_rank: 0.995,
+        };
+    }
+
+    let mut indexed: Vec<(f64, usize)> = losses.iter().enumerate().map(|(i, &l)| (l, i)).collect();
+    indexed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let quantile_idx = |q: f64| -> usize {
+        (((q * (n as f64)).ceil() as isize) - 1).clamp(0, (n as isize) - 1) as usize
+    };
+    let idx_95 = quantile_idx(0.95);
+    let idx_99 = quantile_idx(0.99);
+    let var_95 = indexed[idx_95].0;
+    let var_99 = indexed[idx_99].0;
+
+    let tail_95_start = n - ((0.05 * (n as f64)).ceil() as usize).clamp(1, n);
+    let tail_99_start = n - ((0.01 * (n as f64)).ceil() as usize).clamp(1, n);
+    let tail_95 = &indexed[tail_95_start..];
+    let tail_99 = &indexed[tail_99_start..];
+
+    let es_95 = tail_95.iter().map(|(l, _)| *l).sum::<f64>() / (tail_95.len() as f64);
+    let es_99 = tail_99.iter().map(|(l, _)| *l).sum::<f64>() / (tail_99.len() as f64);
+
+    // Monte Carlo standard error for ES via tail sample std / sqrt(k_tail), and quantile SE via
+    // local order-statistic spacing (asymptotic order-statistic Bahadur representation).
+    let tail_se_pct = |slice: &[(f64, usize)], mean_v: f64| -> f64 {
+        if slice.len() <= 1 || inv_nav == 0.0 {
+            return 0.0;
+        }
+        let var = slice
+            .iter()
+            .map(|(l, _)| {
+                let d = (*l - mean_v) * inv_nav;
+                d * d
+            })
+            .sum::<f64>()
+            / ((slice.len() - 1) as f64);
+        (var / (slice.len() as f64)).sqrt()
+    };
+    let quantile_se_pct = |idx: usize, alpha: f64| -> f64 {
+        if n < 20 || inv_nav == 0.0 {
+            return 0.0;
+        }
+        let half_w = (((n as f64).sqrt() * 0.5).ceil() as usize).clamp(1, (n / 10).max(1));
+        let lo = idx.saturating_sub(half_w);
+        let hi = (idx + half_w).min(n - 1);
+        let span_pct = (indexed[hi].0 - indexed[lo].0).abs() * inv_nav;
+        let dp = ((hi - lo) as f64) / (n as f64);
+        if dp <= 0.0 || span_pct <= 0.0 {
+            return 0.0;
+        }
+        // f_hat = dp / span_pct -> SE(VaR) = sqrt(alpha*(1-alpha)/n) / f_hat = (span_pct/dp) * sqrt(...)
+        (span_pct / dp) * ((alpha * (1.0 - alpha)) / (n as f64)).sqrt()
+    };
+
+    let mean_reporting = losses.iter().sum::<f64>() / (n as f64);
+    let median_reporting = indexed[n / 2].0;
+    let max_reporting = indexed[n - 1].0;
+
+    let mut quantiles_pct = IndexMap::new();
+    for (name, q) in [
+        ("p01", 0.01),
+        ("p05", 0.05),
+        ("p10", 0.10),
+        ("p25", 0.25),
+        ("p50", 0.50),
+        ("p75", 0.75),
+        ("p90", 0.90),
+        ("p95", 0.95),
+        ("p99", 0.99),
+    ] {
+        quantiles_pct.insert(name.to_string(), indexed[quantile_idx(q)].0 * inv_nav);
+    }
+
+    // Threshold breach rates
+    let mut threshold_breaches = Vec::new();
+    for &thr_pct in threshold_losses_pct {
+        if !thr_pct.is_finite() || thr_pct <= 0.0 {
+            continue;
+        }
+        let thr_rep = thr_pct * nav_reporting.abs();
+        let count = losses
+            .iter()
+            .filter(|&&l| l >= thr_rep && thr_rep > 0.0)
+            .count();
+        let rate = (count as f64) / (n as f64);
+        let se = (rate * (1.0 - rate) / (n as f64)).sqrt();
+        threshold_breaches.push(ThresholdBreachRate {
+            threshold_loss_pct: thr_pct,
+            threshold_loss_reporting: thr_rep,
+            breach_count: count,
+            breach_rate: rate,
+            standard_error: se,
+        });
+    }
+    if let Some(custom_rep) = threshold_loss_reporting {
+        if custom_rep.is_finite() && custom_rep > 0.0 {
+            let count = losses.iter().filter(|&&l| l >= custom_rep).count();
+            let rate = (count as f64) / (n as f64);
+            let se = (rate * (1.0 - rate) / (n as f64)).sqrt();
+            threshold_breaches.push(ThresholdBreachRate {
+                threshold_loss_pct: custom_rep * inv_nav,
+                threshold_loss_reporting: custom_rep,
+                breach_count: count,
+                breach_rate: rate,
+                standard_error: se,
+            });
+        }
+    }
+
+    // Histogram across [p0.5, p99.9] clamped cleanly so outliers don't crush bin resolution.
+    let min_v = indexed[0].0;
+    let max_v = indexed[n - 1].0;
+    let histogram = if (max_v - min_v).abs() <= 1e-12 {
+        vec![LossHistogramBin {
+            bin_start_pct: min_v * inv_nav,
+            bin_end_pct: max_v * inv_nav,
+            bin_start_reporting: min_v,
+            bin_end_reporting: max_v,
+            count: n,
+            probability: 1.0,
+        }]
+    } else {
+        let width = (max_v - min_v) / (HISTOGRAM_BINS as f64);
+        let mut counts = vec![0_usize; HISTOGRAM_BINS];
+        for &l in losses {
+            let idx = (((l - min_v) / width).floor() as isize)
+                .clamp(0, (HISTOGRAM_BINS as isize) - 1) as usize;
+            counts[idx] += 1;
+        }
+        (0..HISTOGRAM_BINS)
+            .map(|b| {
+                let start = min_v + (b as f64) * width;
+                let end = if b + 1 == HISTOGRAM_BINS {
+                    max_v
+                } else {
+                    start + width
+                };
+                LossHistogramBin {
+                    bin_start_pct: start * inv_nav,
+                    bin_end_pct: end * inv_nav,
+                    bin_start_reporting: start,
+                    bin_end_reporting: end,
+                    count: counts[b],
+                    probability: (counts[b] as f64) / (n as f64),
+                }
+            })
+            .collect()
+    };
+
+    let tail_indices_99: Vec<usize> = tail_99.iter().map(|(_, idx)| *idx).collect();
+    let rep_offset = tail_99.len() / 2;
+    let rep_path_idx = tail_99[rep_offset].1;
+    let rep_percentile_rank = ((tail_99_start + rep_offset + 1) as f64) / (n as f64);
+
+    ScalarRiskSummary {
+        var_95_reporting: var_95,
+        var_95_se_pct: quantile_se_pct(idx_95, 0.95),
+        es_95_reporting: es_95,
+        es_95_se_pct: tail_se_pct(tail_95, es_95),
+        var_99_reporting: var_99,
+        var_99_se_pct: quantile_se_pct(idx_99, 0.99),
+        es_99_reporting: es_99,
+        es_99_se_pct: tail_se_pct(tail_99, es_99),
+        mean_reporting,
+        median_reporting,
+        max_reporting,
+        quantiles_pct,
+        threshold_breaches,
+        histogram,
+        tail_indices_99,
+        rep_path_idx,
+        rep_percentile_rank,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_distribution_metrics(
+    label: String,
+    scenario_id: Option<String>,
+    metric_kind: &str,
+    is_predictive_var: bool,
+    calibration_notice: Option<String>,
+    num_paths: usize,
+    nav_reporting: f64,
+    summary: ScalarRiskSummary,
+    tail_drivers: TailDriversBreakdown,
+    representative_tail_path: RepresentativeTailPath,
+    conditioning: ConditioningDiagnostics,
+    baseline_ref: Option<&DistributionRiskMetrics>,
+) -> DistributionRiskMetrics {
+    let inv_nav = if nav_reporting.abs() > 1e-12 {
+        1.0 / nav_reporting.abs()
+    } else {
+        0.0
+    };
+    let var_95_pct = summary.var_95_reporting * inv_nav;
+    let es_95_pct = summary.es_95_reporting * inv_nav;
+    let var_99_pct = summary.var_99_reporting * inv_nav;
+    let es_99_pct = summary.es_99_reporting * inv_nav;
+    DistributionRiskMetrics {
+        label,
+        scenario_id,
+        metric_kind: metric_kind.to_string(),
+        is_predictive_var,
+        calibration_notice,
+        num_paths,
+        var_95_pct,
+        var_95_reporting: summary.var_95_reporting,
+        var_95_se_pct: summary.var_95_se_pct,
+        es_95_pct,
+        es_95_reporting: summary.es_95_reporting,
+        es_95_se_pct: summary.es_95_se_pct,
+        var_99_pct,
+        var_99_reporting: summary.var_99_reporting,
+        var_99_se_pct: summary.var_99_se_pct,
+        es_99_pct,
+        es_99_reporting: summary.es_99_reporting,
+        es_99_se_pct: summary.es_99_se_pct,
+        mean_loss_pct: summary.mean_reporting * inv_nav,
+        mean_loss_reporting: summary.mean_reporting,
+        median_loss_pct: summary.median_reporting * inv_nav,
+        median_loss_reporting: summary.median_reporting,
+        max_loss_pct: summary.max_reporting * inv_nav,
+        max_loss_reporting: summary.max_reporting,
+        delta_vs_baseline_var99_pct: baseline_ref.map(|b| var_99_pct - b.var_99_pct),
+        delta_vs_baseline_var99_reporting: baseline_ref
+            .map(|b| summary.var_99_reporting - b.var_99_reporting),
+        delta_vs_baseline_es99_pct: baseline_ref.map(|b| es_99_pct - b.es_99_pct),
+        delta_vs_baseline_es99_reporting: baseline_ref
+            .map(|b| summary.es_99_reporting - b.es_99_reporting),
+        quantiles_pct: summary.quantiles_pct,
+        threshold_breaches: summary.threshold_breaches,
+        histogram: summary.histogram,
+        tail_drivers,
+        representative_tail_path,
+        conditioning,
+    }
+}
+
+/// Run one regime (baseline OR one conditional stress scenario) across ALL compiled books
+/// simultaneously on the EXACT SAME seeded path draws in bounded batches.
+#[allow(clippy::too_many_arguments)]
+fn simulate_regime_across_books(
+    model: &CalibratedFhsModel,
+    cond: Option<&ConditionalDistribution>,
+    scenario: Option<&PredictiveStressScenario>,
+    books: &[CompiledBook],
+    reporting_currency_upper: &str,
+    stream_seed: u64,
+    num_paths: usize,
+    batch_size: usize,
+    threshold_losses_pct: &[f64],
+    threshold_loss_reporting: Option<f64>,
+    baseline_refs: Option<&[DistributionRiskMetrics]>,
+) -> (Vec<DistributionRiskMetrics>, Vec<Vec<f64>>, usize) {
+    let n_books = books.len();
+    let mut losses_per_book: Vec<Vec<f64>> = (0..n_books)
+        .map(|_| Vec::with_capacity(num_paths))
+        .collect();
+
+    let mut rng = StdRng::seed_from_u64(stream_seed);
+    let mut generated = 0_usize;
+    let mut peak_batch_bytes = 0_usize;
+
+    // Pass 1: generate coherent market outcomes in bounded batches, revalue every book separately.
+    while generated < num_paths {
+        let count = (num_paths - generated).min(batch_size);
+        let batch = generate_batch(model, cond, reporting_currency_upper, &mut rng, count);
+        let est_bytes = count
+            * (model.factors.len() + model.tickers.len() * 2 + model.fx_currencies.len() + 2)
+            * std::mem::size_of::<f64>();
+        peak_batch_bytes = peak_batch_bytes.max(est_bytes);
+
+        for p in 0..count {
+            for (bi, book) in books.iter().enumerate() {
+                losses_per_book[bi].push(evaluate_book_loss_on_path(book, &batch, p, model));
+            }
+        }
+        generated += count;
+    }
+
+    // Summarize quantiles & select exact worst 1% tail path indices per book.
+    let mut summaries = Vec::with_capacity(n_books);
+    let mut tail_sets: Vec<HashSet<usize>> = Vec::with_capacity(n_books);
+    let mut accumulators = Vec::with_capacity(n_books);
+
+    for (bi, book) in books.iter().enumerate() {
+        let summary = summarize_losses(
+            &losses_per_book[bi],
+            book.nav_reporting,
+            threshold_losses_pct,
+            threshold_loss_reporting,
+        );
+        let tset: HashSet<usize> = summary.tail_indices_99.iter().copied().collect();
+        let acc = TailAccumulator::new(
+            book,
+            model.factors.len(),
+            summary.tail_indices_99.len(),
+            summary.rep_path_idx,
+            summary.rep_percentile_rank,
+        );
+        tail_sets.push(tset);
+        accumulators.push(acc);
+        summaries.push(summary);
+    }
+
+    // Pass 2: re-seed with IDENTICAL `stream_seed` to attribute ONLY worst-1% tail paths with
+    // zero extra `N_paths x N_positions` memory overhead.
+    let mut rng2 = StdRng::seed_from_u64(stream_seed);
+    let mut offset = 0_usize;
+    while offset < num_paths {
+        let count = (num_paths - offset).min(batch_size);
+        let batch = generate_batch(model, cond, reporting_currency_upper, &mut rng2, count);
+        for p in 0..count {
+            let global_idx = offset + p;
+            for bi in 0..n_books {
+                if tail_sets[bi].contains(&global_idx) {
+                    accumulators[bi].accumulate_path(
+                        global_idx,
+                        &books[bi],
+                        &batch,
+                        p,
+                        model,
+                        reporting_currency_upper,
+                        stream_seed,
+                    );
+                }
+            }
+        }
+        offset += count;
+    }
+
+    let conditioning_diag =
+        cond.map(|c| c.diagnostics.clone())
+            .unwrap_or_else(|| ConditioningDiagnostics {
+                method: ConditioningMethod::FilteredHistoricalBaseline,
+                student_t_nu: None,
+                shrinkage_delta: model.shrinkage_delta,
+                condition_number: model.cov_condition_number.min(1e12),
+                min_eigenvalue: model.cov_min_eigenvalue.max(0.0),
+                regularization_applied: model.cov_regularized,
+                fallback_used: false,
+                fallback_reason: None,
+                mahalanobis_distance: None,
+                conditional_scale_factor: None,
+                anchored_factor_count: 0,
+                unconstrained_factor_count: model.factors.len(),
+                residual_dependence_mode: if model.has_shared_residual_dates {
+                    "synchronized_empirical_ewma_residuals".to_string()
+                } else {
+                    "per_security_ewma_residuals".to_string()
+                },
+                double_shock_guard:
+                    "fhs_synchronized_historical_returns_rescaled_to_current_ewma_vol".to_string(),
+            });
+
+    let mut metrics = Vec::with_capacity(n_books);
+    for (bi, ((book, summary), acc)) in books.iter().zip(summaries).zip(accumulators).enumerate() {
+        let es99_rep = summary.es_99_reporting;
+        let (drivers, rep_path) = acc.finalize(book, model, scenario, es99_rep);
+        let (label, sid, kind, is_pred, notice) = match scenario {
+            None => (
+                "FHS Statistical Baseline (No AI)".to_string(),
+                None,
+                "fhs_baseline",
+                true,
+                None,
+            ),
+            Some(sc) => (
+                sc.title.clone(),
+                Some(sc.scenario_id.clone()),
+                "conditional_stress",
+                false,
+                Some(
+                    "Conditional stress distribution given specified factor shocks — NOT unconditional predictive portfolio VaR."
+                        .to_string(),
+                ),
+            ),
+        };
+        let base_ref = baseline_refs.and_then(|arr| arr.get(bi));
+        metrics.push(build_distribution_metrics(
+            label,
+            sid,
+            kind,
+            is_pred,
+            notice,
+            num_paths,
+            book.nav_reporting,
+            summary,
+            drivers,
+            rep_path,
+            conditioning_diag.clone(),
+            base_ref,
+        ));
+    }
+
+    let loss_vec_bytes = n_books * num_paths * std::mem::size_of::<f64>();
+    (metrics, losses_per_book, peak_batch_bytes + loss_vec_bytes)
+}
+
+// ============================================================================
+// Judgmental Scenario-Weighted Mixture
+// ============================================================================
+
+fn validate_scenario_weights(
+    weights: &IndexMap<String, f64>,
+    scenarios: &[PredictiveStressScenario],
+) -> Result<()> {
+    if weights.is_empty() {
+        return Err(NamiError::Validation(
+            "scenario_weights cannot be empty when supplied.".to_string(),
+        ));
+    }
+    let valid_ids: HashSet<&str> = scenarios.iter().map(|s| s.scenario_id.as_str()).collect();
+    let mut sum = 0.0_f64;
+    for (k, &w) in weights {
+        if k != "baseline" && !valid_ids.contains(k.as_str()) {
+            return Err(NamiError::Validation(format!(
+                "scenario_weights references unknown scenario_id '{k}' (allowed: 'baseline' or simulated scenario IDs)."
+            )));
+        }
+        if !w.is_finite() || w < 0.0 || w > 1.0 {
+            return Err(NamiError::Validation(format!(
+                "scenario_weights['{k}'] must be finite in [0, 1]; got {w}."
+            )));
+        }
+        sum += w;
+    }
+    if (sum - 1.0).abs() > 1e-4 {
+        return Err(NamiError::Validation(format!(
+            "scenario_weights must sum to 1.0 (got {sum:.6})."
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_weighted_mixture_for_book(
+    book_idx: usize,
+    nav_reporting: f64,
+    weights: &IndexMap<String, f64>,
+    baseline_losses: &[f64],
+    baseline_metric: &DistributionRiskMetrics,
+    scenario_ids: &[String],
+    scenario_losses: &[Vec<Vec<f64>>],
+    scenario_metrics: &[Vec<DistributionRiskMetrics>],
+    num_paths: usize,
+    threshold_losses_pct: &[f64],
+    threshold_loss_reporting: Option<f64>,
+) -> DistributionRiskMetrics {
+    // Allocate deterministic stratified path counts proportional to user weights.
+    let mut entries: Vec<(&str, f64, usize)> = weights
+        .iter()
+        .map(|(k, &w)| (k.as_str(), w, (w * (num_paths as f64)).round() as usize))
+        .collect();
+    let total_alloc: usize = entries.iter().map(|(_, _, c)| *c).sum();
+    if total_alloc != num_paths {
+        if let Some(max_entry) = entries.iter_mut().max_by(|a, b| a.1.total_cmp(&b.1)) {
+            if total_alloc < num_paths {
+                max_entry.2 += num_paths - total_alloc;
+            } else {
+                let diff = total_alloc - num_paths;
+                max_entry.2 = max_entry.2.saturating_sub(diff);
+            }
+        }
+    }
+
+    let mut mixed_losses = Vec::with_capacity(num_paths);
+    let mut comp_refs: Vec<(&DistributionRiskMetrics, f64)> = Vec::new();
+    for (key, w, count) in entries {
+        if count == 0 {
+            continue;
+        }
+        if key == "baseline" {
+            let take = count.min(baseline_losses.len());
+            mixed_losses.extend_from_slice(&baseline_losses[..take]);
+            comp_refs.push((baseline_metric, w));
+        } else if let Some(si) = scenario_ids.iter().position(|id| id == key) {
+            let src = &scenario_losses[si][book_idx];
+            let take = count.min(src.len());
+            mixed_losses.extend_from_slice(&src[..take]);
+            comp_refs.push((&scenario_metrics[si][book_idx], w));
+        }
+    }
+
+    let summary = summarize_losses(
+        &mixed_losses,
+        nav_reporting,
+        threshold_losses_pct,
+        threshold_loss_reporting,
+    );
+
+    // Pick the component with highest ES99 contribution for representative tail metadata & blended drivers.
+    let dominant = comp_refs
+        .iter()
+        .max_by(|a, b| (a.0.es_99_reporting * a.1).total_cmp(&(b.0.es_99_reporting * b.1)))
+        .map(|(m, _)| *m)
+        .unwrap_or(baseline_metric);
+
+    let mut drivers = dominant.tail_drivers.clone();
+    drivers.tag_overlap_explanation = format!(
+        "{} (Mixture drivers shown for dominant tail component '{}'.)",
+        drivers.tag_overlap_explanation, dominant.label
+    );
+
+    build_distribution_metrics(
+        "Scenario-Weighted Stress Result (Judgmental Mixture)".to_string(),
+        Some("weighted_mixture".to_string()),
+        "scenario_weighted_stress_result",
+        false,
+        Some(JUDGMENTAL_MIXTURE_DISCLOSURE.to_string()),
+        mixed_losses.len(),
+        nav_reporting,
+        summary,
+        drivers,
+        dominant.representative_tail_path.clone(),
+        ConditioningDiagnostics {
+            method: ConditioningMethod::StudentTSchurConditional,
+            student_t_nu: Some(DEFAULT_STUDENT_T_NU),
+            shrinkage_delta: baseline_metric.conditioning.shrinkage_delta,
+            condition_number: baseline_metric.conditioning.condition_number,
+            min_eigenvalue: baseline_metric.conditioning.min_eigenvalue,
+            regularization_applied: baseline_metric.conditioning.regularization_applied,
+            fallback_used: false,
+            fallback_reason: None,
+            mahalanobis_distance: None,
+            conditional_scale_factor: None,
+            anchored_factor_count: 0,
+            unconstrained_factor_count: 0,
+            residual_dependence_mode: "stratified_user_weighted_mixture".to_string(),
+            double_shock_guard:
+                "each_component_path_simulated_independently_without_reapplying_shocks".to_string(),
+        },
+        Some(baseline_metric),
+    )
+}
+
+// ============================================================================
+// Book Overlap & Deduplication Guard
+// ============================================================================
+
+fn detect_book_overlap(books: &[SimulationBookInput]) -> (bool, Option<String>) {
+    let mut seen_book_ids: HashSet<&str> = HashSet::new();
+    let mut seen_members: HashMap<&str, &str> = HashMap::new();
+    let mut overlap_msgs: Vec<String> = Vec::new();
+
+    for b in books {
+        if !seen_book_ids.insert(b.book_id.as_str()) {
+            overlap_msgs.push(format!(
+                "Duplicate book '{}' selected multiple times — revalued separately and never double-summed.",
+                b.book_name
+            ));
+        }
+        for mid in &b.member_portfolio_ids {
+            if let Some(prev_name) = seen_members.get(mid.as_str()) {
+                overlap_msgs.push(format!(
+                    "Portfolio '{mid}' belongs to both '{prev_name}' and '{}' — books are revalued separately and consolidated components are never double-counted.",
+                    b.book_name
+                ));
+            } else {
+                seen_members.insert(mid.as_str(), b.book_name.as_str());
+            }
+        }
+    }
+
+    if overlap_msgs.is_empty() {
+        (false, None)
+    } else {
+        overlap_msgs.sort();
+        overlap_msgs.dedup();
+        (true, Some(overlap_msgs.join(" ")))
+    }
+}
+
+fn build_deduplicated_consolidated_input(
+    books: &[SimulationBookInput],
+) -> Option<SimulationBookInput> {
+    if books.len() <= 1 {
+        return None;
+    }
+    // Deduplicate by (member_portfolio_id or book_id) + position_id so a consolidated book
+    // is NEVER summed with its component books!
+    let mut seen_position_keys: HashSet<String> = HashSet::new();
+    let mut unique_members: Vec<String> = Vec::new();
+    let mut seen_members: HashSet<String> = HashSet::new();
+    let mut positions: Vec<SimulationPositionInput> = Vec::new();
+    let mut nav_sum = 0.0_f64;
+
+    for b in books {
+        let mut book_added_any = false;
+        for m in &b.member_portfolio_ids {
+            if seen_members.insert(m.clone()) {
+                unique_members.push(m.clone());
+            }
+        }
+        for p in &b.positions {
+            let dedup_key = if !p.position_id.is_empty() {
+                p.position_id.clone()
+            } else {
+                format!("{}::{}::{}", b.book_id, p.ticker, p.currency)
+            };
+            if seen_position_keys.insert(dedup_key) {
+                nav_sum += p.market_value_reporting;
+                positions.push(p.clone());
+                book_added_any = true;
+            }
+        }
+        if !book_added_any && b.positions.is_empty() && b.member_portfolio_ids.is_empty() {
+            // Empty/zero-exposure book already contributes 0.
+        }
+    }
+
+    let first_dq = books[0].data_quality.clone();
+    Some(SimulationBookInput {
+        book_id: "deduplicated_consolidated".to_string(),
+        book_name: "Deduplicated Consolidated View".to_string(),
+        scope_kind: "deduplicated_consolidated".to_string(),
+        member_portfolio_ids: unique_members,
+        is_consolidated: true,
+        nav_reporting: nav_sum,
+        holdings_snapshot_id: format!("consolidated_{}", books.len()),
+        data_quality: first_dq,
+        positions,
+        what_if_variants: Vec::new(),
+    })
+}
+
+// ============================================================================
+// Main Simulation Entrypoint
+// ============================================================================
+
+/// Run the full deterministic seeded FHS Baseline + Conditional Stress Monte Carlo simulation
+/// across one or more books (and any Before/After hypothetical edits) with zero network I/O.
+pub fn run_predictive_stress_simulation(
+    input: &PredictiveSimulationInput<'_>,
+) -> Result<PredictiveSimulationOutput> {
+    // 1. Validate horizon strictly (1W supported; never infer daily from weekly observations).
+    if !input.horizon_weeks.is_finite() || input.horizon_weeks < 1.0 {
+        return Err(NamiError::Validation(format!(
+            "Sub-weekly / daily horizons cannot be inferred from weekly market observations; requested horizon_weeks={}. Use horizon_weeks=1.0 (1W).",
+            input.horizon_weeks
+        )));
+    }
+    if (input.horizon_weeks - 1.0).abs() > 1e-6 {
+        return Err(NamiError::Validation(format!(
+            "Predictive Stress Testing currently calibrates exact 1-week (1.0) aligned returns; requested horizon_weeks={}.",
+            input.horizon_weeks
+        )));
+    }
+    if input.books.is_empty() {
+        return Err(NamiError::Validation(
+            "At least one book is required for predictive stress simulation.".to_string(),
+        ));
+    }
+    if input.num_paths < PREDICTIVE_STRESS_MIN_PATHS
+        || input.num_paths > PREDICTIVE_STRESS_MAX_PATHS
+    {
+        return Err(NamiError::Validation(format!(
+            "num_paths must be between {PREDICTIVE_STRESS_MIN_PATHS} and {PREDICTIVE_STRESS_MAX_PATHS}; got {}.",
+            input.num_paths
+        )));
+    }
+    if let Some(ref weights) = input.scenario_weights {
+        validate_scenario_weights(weights, &input.scenarios)?;
+    }
+
+    let batch_size = if input.batch_size == 0 {
+        PREDICTIVE_STRESS_DEFAULT_BATCH_SIZE
+    } else {
+        input.batch_size.clamp(250, 10_000)
+    };
+    let reporting_upper = if input.reporting_currency.trim().is_empty() {
+        "USD".to_string()
+    } else {
+        input.reporting_currency.trim().to_ascii_uppercase()
+    };
+    let thresholds = if input.threshold_losses_pct.is_empty() {
+        vec![0.02, 0.05, 0.10, 0.20]
+    } else {
+        input.threshold_losses_pct.clone()
+    };
+
+    // 2. Calibrate EWMA FHS factor + synchronized residual + FX model once.
+    let model = calibrate_fhs_model(input)?;
+
+    // 3. Build conditional distributions for every requested stress scenario.
+    let mut cond_dists = Vec::with_capacity(input.scenarios.len());
+    for sc in &input.scenarios {
+        cond_dists.push(build_conditional_distribution(&model, sc)?);
+    }
+
+    // 4. Detect duplicate/overlapping books & compile all books + what-if variants + optional
+    //    deduplicated consolidated view into ONE flat slice so every book shares the EXACT SAME
+    //    seeded market outcomes per path!
+    let (books_overlap, overlap_warning) = detect_book_overlap(&input.books);
+    let dedup_consolidated_input = build_deduplicated_consolidated_input(&input.books);
+
+    let mut all_compiled: Vec<CompiledBook> = Vec::new();
+    let mut primary_indices: Vec<usize> = Vec::with_capacity(input.books.len());
+    let mut variant_indices: Vec<Vec<usize>> = Vec::with_capacity(input.books.len());
+
+    for book in &input.books {
+        primary_indices.push(all_compiled.len());
+        all_compiled.push(compile_book(
+            &book.positions,
+            book.nav_reporting,
+            &reporting_upper,
+            &model,
+        ));
+        let mut v_idx = Vec::with_capacity(book.what_if_variants.len());
+        for v in &book.what_if_variants {
+            v_idx.push(all_compiled.len());
+            all_compiled.push(compile_book(
+                &v.after_positions,
+                v.after_nav_reporting,
+                &reporting_upper,
+                &model,
+            ));
+        }
+        variant_indices.push(v_idx);
+    }
+
+    let consolidated_idx = dedup_consolidated_input.as_ref().map(|cb| {
+        let idx = all_compiled.len();
+        all_compiled.push(compile_book(
+            &cb.positions,
+            cb.nav_reporting,
+            &reporting_upper,
+            &model,
+        ));
+        idx
+    });
+
+    // 5. Simulate FHS Baseline (No AI) across all compiled books on shared seeded paths.
+    let baseline_seed = derive_stream_seed(input.seed, "baseline");
+    let (baseline_metrics, baseline_losses, mut peak_mem) = simulate_regime_across_books(
+        &model,
+        None,
+        None,
+        &all_compiled,
+        &reporting_upper,
+        baseline_seed,
+        input.num_paths,
+        batch_size,
+        &thresholds,
+        input.threshold_loss_reporting,
+        None,
+    );
+
+    // 6. Simulate each Conditional Stress Scenario across all compiled books on shared seeded paths.
+    let mut scenario_metrics_all: Vec<Vec<DistributionRiskMetrics>> =
+        Vec::with_capacity(input.scenarios.len());
+    let mut scenario_losses_all: Vec<Vec<Vec<f64>>> = Vec::with_capacity(input.scenarios.len());
+    let scenario_ids: Vec<String> = input
+        .scenarios
+        .iter()
+        .map(|s| s.scenario_id.clone())
+        .collect();
+
+    for (sc, cd) in input.scenarios.iter().zip(cond_dists.iter()) {
+        let sc_seed = derive_stream_seed(input.seed, &sc.scenario_id);
+        let (sc_metrics, sc_losses, mem) = simulate_regime_across_books(
+            &model,
+            Some(cd),
+            Some(sc),
+            &all_compiled,
+            &reporting_upper,
+            sc_seed,
+            input.num_paths,
+            batch_size,
+            &thresholds,
+            input.threshold_loss_reporting,
+            Some(&baseline_metrics),
+        );
+        peak_mem = peak_mem.max(mem);
+        scenario_metrics_all.push(sc_metrics);
+        scenario_losses_all.push(sc_losses);
+    }
+
+    // 7. Assemble per-book outputs + paired Before/After comparisons (common random numbers!).
+    let build_book_output = |book_in: &SimulationBookInput,
+                             compiled_idx: usize,
+                             v_indices: &[usize]|
+     -> BookSimulationResult {
+        let base_m = baseline_metrics[compiled_idx].clone();
+        let cond_ms: Vec<DistributionRiskMetrics> = scenario_metrics_all
+            .iter()
+            .map(|arr| arr[compiled_idx].clone())
+            .collect();
+        let weighted_mixture = input.scenario_weights.as_ref().map(|weights| {
+            compute_weighted_mixture_for_book(
+                compiled_idx,
+                book_in.nav_reporting,
+                weights,
+                &baseline_losses[compiled_idx],
+                &base_m,
+                &scenario_ids,
+                &scenario_losses_all,
+                &scenario_metrics_all,
+                input.num_paths,
+                &thresholds,
+                input.threshold_loss_reporting,
+            )
+        });
+
+        let mut before_after = Vec::new();
+        for (vi, variant) in book_in.what_if_variants.iter().enumerate() {
+            let after_idx = v_indices[vi];
+            // Compare on Baseline
+            before_after.push(build_paired_before_after(
+                None,
+                format!("{} — Baseline", variant.label),
+                &variant.edits_applied,
+                book_in.nav_reporting,
+                variant.after_nav_reporting,
+                &base_m,
+                &baseline_metrics[after_idx],
+                &baseline_losses[compiled_idx],
+                &baseline_losses[after_idx],
+            ));
+            // Compare on each conditional scenario
+            for (si, sc) in input.scenarios.iter().enumerate() {
+                before_after.push(build_paired_before_after(
+                    Some(sc.scenario_id.clone()),
+                    format!("{} — {}", variant.label, sc.title),
+                    &variant.edits_applied,
+                    book_in.nav_reporting,
+                    variant.after_nav_reporting,
+                    &scenario_metrics_all[si][compiled_idx],
+                    &scenario_metrics_all[si][after_idx],
+                    &scenario_losses_all[si][compiled_idx],
+                    &scenario_losses_all[si][after_idx],
+                ));
+            }
+        }
+
+        BookSimulationResult {
+            book_id: book_in.book_id.clone(),
+            book_name: book_in.book_name.clone(),
+            scope_kind: book_in.scope_kind.clone(),
+            member_portfolio_ids: book_in.member_portfolio_ids.clone(),
+            is_consolidated: book_in.is_consolidated,
+            nav_reporting: book_in.nav_reporting,
+            reporting_currency: reporting_upper.clone(),
+            holdings_snapshot_id: book_in.holdings_snapshot_id.clone(),
+            data_quality: book_in.data_quality.clone(),
+            baseline: base_m,
+            conditional_scenarios: cond_ms,
+            weighted_mixture,
+            before_after,
+        }
+    };
+
+    let mut book_results = Vec::with_capacity(input.books.len());
+    for (bi, book_in) in input.books.iter().enumerate() {
+        book_results.push(build_book_output(
+            book_in,
+            primary_indices[bi],
+            &variant_indices[bi],
+        ));
+    }
+
+    let deduplicated_consolidated_book = match (dedup_consolidated_input.as_ref(), consolidated_idx)
+    {
+        (Some(cb), Some(cidx)) => Some(build_book_output(cb, cidx, &[])),
+        _ => None,
+    };
+
+    let mut current_factor_1w_vol = IndexMap::with_capacity(model.factors.len());
+    for (fname, &vol) in model.factors.iter().zip(model.current_factor_vol.iter()) {
+        current_factor_1w_vol.insert(fname.clone(), vol);
+    }
+
+    Ok(PredictiveSimulationOutput {
+        books: book_results,
+        books_overlap,
+        overlap_warning,
+        deduplicated_consolidated_book,
+        current_factor_1w_vol,
+        peak_batch_memory_bytes: peak_mem,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_paired_before_after(
+    scenario_id: Option<String>,
+    label: String,
+    edits_applied: &[HypotheticalPositionEdit],
+    before_nav: f64,
+    after_nav: f64,
+    before: &DistributionRiskMetrics,
+    after: &DistributionRiskMetrics,
+    before_losses: &[f64],
+    after_losses: &[f64],
+) -> BeforeAfterComparison {
+    // Paired common-random-numbers standard error on the worst-1% tail loss difference.
+    let n = before_losses.len().min(after_losses.len());
+    let inv_b = if before_nav.abs() > 1e-12 {
+        1.0 / before_nav.abs()
+    } else {
+        0.0
+    };
+    let inv_a = if after_nav.abs() > 1e-12 {
+        1.0 / after_nav.abs()
+    } else {
+        0.0
+    };
+    let mut diffs = Vec::new();
+    for i in 0..n {
+        if before_losses[i] >= before.var_99_reporting || after_losses[i] >= after.var_99_reporting
+        {
+            diffs.push(after_losses[i] * inv_a - before_losses[i] * inv_b);
+        }
+    }
+    let delta_es_99_se_pct = if diffs.len() > 1 {
+        let mean = diffs.iter().sum::<f64>() / (diffs.len() as f64);
+        let var = diffs.iter().map(|&d| (d - mean) * (d - mean)).sum::<f64>()
+            / ((diffs.len() - 1) as f64);
+        (var / (diffs.len() as f64)).sqrt()
+    } else {
+        0.0
+    };
+
+    BeforeAfterComparison {
+        scenario_id,
+        label,
+        edits_applied: edits_applied.to_vec(),
+        before_nav_reporting: before_nav,
+        after_nav_reporting: after_nav,
+        before: before.clone(),
+        after: after.clone(),
+        delta_var_95_pct: after.var_95_pct - before.var_95_pct,
+        delta_var_95_reporting: after.var_95_reporting - before.var_95_reporting,
+        delta_es_95_pct: after.es_95_pct - before.es_95_pct,
+        delta_es_95_reporting: after.es_95_reporting - before.es_95_reporting,
+        delta_var_99_pct: after.var_99_pct - before.var_99_pct,
+        delta_var_99_reporting: after.var_99_reporting - before.var_99_reporting,
+        delta_es_99_pct: after.es_99_pct - before.es_99_pct,
+        delta_es_99_reporting: after.es_99_reporting - before.es_99_reporting,
+        delta_es_99_se_pct,
+        saved_holdings_modified: false,
+    }
+}
+
+// ============================================================================
+// Walk-Forward Forecast Validation, Breach Clustering & Wilson Uncertainty
+// ============================================================================
+
+fn wilson_95_ci(k: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 1.0);
+    }
+    let z = 1.959_963_984_540_054_f64;
+    let z2 = z * z;
+    let nf = n as f64;
+    let p = (k as f64) / nf;
+    let denom = 1.0 + z2 / nf;
+    let center = (p + z2 / (2.0 * nf)) / denom;
+    let half = (z / denom) * (p * (1.0 - p) / nf + z2 / (4.0 * nf * nf)).sqrt();
+    (
+        (center - half).clamp(0.0, 1.0),
+        (center + half).clamp(0.0, 1.0),
+    )
+}
+
+fn compute_breach_clustering(breaches: &[bool]) -> BreachClusteringStats {
+    let mut n00 = 0_usize;
+    let mut n01 = 0_usize;
+    let mut n10 = 0_usize;
+    let mut n11 = 0_usize;
+    let mut max_run = 0_usize;
+    let mut cur_run = 0_usize;
+
+    for (i, &b) in breaches.iter().enumerate() {
+        if b {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+        if i > 0 {
+            match (breaches[i - 1], b) {
+                (false, false) => n00 += 1,
+                (false, true) => n01 += 1,
+                (true, false) => n10 += 1,
+                (true, true) => n11 += 1,
+            }
+        }
+    }
+
+    let total_breaches = breaches.iter().filter(|&&b| b).count();
+    let clustering_ratio = if n10 + n11 > 0 && total_breaches > 0 && !breaches.is_empty() {
+        let p_cond = (n11 as f64) / ((n10 + n11) as f64);
+        let p_uncond = (total_breaches as f64) / (breaches.len() as f64);
+        if p_uncond > 0.0 {
+            Some(p_cond / p_uncond)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    BreachClusteringStats {
+        n00,
+        n01,
+        n10,
+        n11,
+        max_consecutive_breaches: max_run,
+        clustering_ratio,
+    }
+}
+
+/// Evaluate walk-forward VaR forecast accuracy, sample size, breach clustering, and binomial
+/// uncertainty across persisted forecast/realized records.
+pub fn compute_forecast_validation_summary(
+    records: &[PredictiveForecastRecord],
+) -> ForecastValidationSummary {
+    let mut ordered: Vec<&PredictiveForecastRecord> = records.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.forecast_date
+            .cmp(&b.forecast_date)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
+
+    let mut b95 = Vec::new();
+    let mut b99 = Vec::new();
+    for r in &ordered {
+        if let Some(realized) = r.realized_loss_pct {
+            b95.push(r.breach_95.unwrap_or(realized > r.baseline_var_95_pct));
+            b99.push(r.breach_99.unwrap_or(realized > r.baseline_var_99_pct));
+        }
+    }
+    let evaluated = b95.len();
+    let total = ordered.len();
+    let pending = total.saturating_sub(evaluated);
+
+    if evaluated == 0 {
+        return ForecastValidationSummary {
+            total_forecasts: total,
+            evaluated_sample_size: 0,
+            pending_forecasts: pending,
+            min_required_samples: MIN_WALK_FORWARD_SAMPLES,
+            calibration_gate_passed: false,
+            status_message: format!(
+                "No realized outcomes recorded yet (0 / {MIN_WALK_FORWARD_SAMPLES} required weekly observations). Cannot validate predictive calibration."
+            ),
+            ..Default::default()
+        };
+    }
+
+    let c95 = b95.iter().filter(|&&x| x).count();
+    let c99 = b99.iter().filter(|&&x| x).count();
+    let r95 = (c95 as f64) / (evaluated as f64);
+    let r99 = (c99 as f64) / (evaluated as f64);
+    let (ci95_lo, ci95_hi) = wilson_95_ci(c95, evaluated);
+    let (ci99_lo, ci99_hi) = wilson_95_ci(c99, evaluated);
+    let clust95 = compute_breach_clustering(&b95);
+    let clust99 = compute_breach_clustering(&b99);
+
+    let enough = evaluated >= MIN_WALK_FORWARD_SAMPLES;
+    let cov95_ok = ci95_lo <= 0.05 && 0.05 <= ci95_hi;
+    let cov99_ok = ci99_lo <= 0.01 && 0.01 <= ci99_hi;
+    let gate_passed = enough && cov95_ok && cov99_ok;
+
+    let status_message = if !enough {
+        format!(
+            "Insufficient out-of-sample history ({evaluated} / {MIN_WALK_FORWARD_SAMPLES} weekly realizations). Experimental only — walk-forward calibration gate not met."
+        )
+    } else if gate_passed {
+        format!(
+            "Walk-forward baseline VaR coverage within 95% Wilson CI over {evaluated} realizations (95% breach {:.2}%, 99% breach {:.2}%). Conditional AI mixtures still require independent scenario-probability calibration.",
+            r95 * 100.0,
+            r99 * 100.0
+        )
+    } else {
+        format!(
+            "Calibration warning over {evaluated} realizations: observed breach rates (95%: {:.2}%, 99%: {:.2}%) fall outside nominal 95% Wilson bounds.",
+            r95 * 100.0,
+            r99 * 100.0
+        )
+    };
+
+    ForecastValidationSummary {
+        total_forecasts: total,
+        evaluated_sample_size: evaluated,
+        pending_forecasts: pending,
+        breach_count_95: c95,
+        breach_rate_95: Some(r95),
+        breach_rate_95_ci_low: Some(ci95_lo),
+        breach_rate_95_ci_high: Some(ci95_hi),
+        clustering_95: clust95,
+        breach_count_99: c99,
+        breach_rate_99: Some(r99),
+        breach_rate_99_ci_low: Some(ci99_lo),
+        breach_rate_99_ci_high: Some(ci99_hi),
+        clustering_99: clust99,
+        min_required_samples: MIN_WALK_FORWARD_SAMPLES,
+        calibration_gate_passed: gate_passed,
+        status_message,
+    }
+}
+
+// ============================================================================
+// Unit Tests (Zero Exposure, Known Quantiles, FX Direction, Correlation,
+// Duplicate Books, Seeded Replay, Before/After, Sub-Weekly Rejection, Backtest)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+    use nami_core::predictive_stress::PredictiveFactorShockSpec;
+
+    fn make_synthetic_dates(n: usize) -> Vec<NaiveDate> {
+        let start = NaiveDate::from_ymd_opt(2023, 1, 2).unwrap();
+        (0..n).map(|i| start + Duration::weeks(i as i64)).collect()
+    }
+
+    fn make_synthetic_factors(n: usize) -> (TimeSeriesMatrix, RelativeBasis) {
+        let dates = make_synthetic_dates(n);
+        let cols = vec![
+            "SPY".to_string(),
+            "XLK".to_string(),
+            "USDJPY".to_string(),
+            "TNX".to_string(),
+        ];
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut rows = Vec::with_capacity(n);
+        for _ in 0..n {
+            let z_spy = sample_standard_normal(&mut rng);
+            let spy = 0.02 * z_spy;
+            let xlk = 1.2 * spy + 0.01 * sample_standard_normal(&mut rng);
+            let usdjpy = 0.015 * sample_standard_normal(&mut rng);
+            let tnx = 0.0012 * sample_standard_normal(&mut rng);
+            rows.push(vec![spy, xlk, usdjpy, tnx]);
+        }
+        let mat = TimeSeriesMatrix {
+            dates,
+            columns: cols,
+            rows,
+        };
+        let mut loadings = IndexMap::new();
+        loadings.insert("XLK".to_string(), 1.2);
+        let basis = RelativeBasis {
+            market: "SPY".to_string(),
+            loadings,
+        };
+        (mat, basis)
+    }
+
+    #[test]
+    fn rejects_sub_weekly_horizon_never_infers_daily_from_weekly() {
+        let (fac, basis) = make_synthetic_factors(60);
+        let betas = BetaMatrix {
+            tickers: vec!["SPY".to_string()],
+            factors: fac.columns.clone(),
+            rows: vec![vec![1.0, 0.0, 0.0, 0.0]],
+        };
+        let resid = TimeSeriesMatrix::empty();
+        let stats = IndexMap::new();
+        let input = PredictiveSimulationInput {
+            as_of_date: *fac.dates.last().unwrap(),
+            horizon_weeks: 0.2, // 1 day -> MUST reject!
+            reporting_currency: "USD".to_string(),
+            factor_returns_weekly: &fac,
+            basis: &basis,
+            betas_rel: &betas,
+            residuals_weekly: &resid,
+            ticker_stats: &stats,
+            fx_returns_weekly: None,
+            books: vec![SimulationBookInput {
+                book_id: "b1".to_string(),
+                book_name: "Book 1".to_string(),
+                scope_kind: "portfolio".to_string(),
+                member_portfolio_ids: vec!["b1".to_string()],
+                is_consolidated: false,
+                nav_reporting: 100_000.0,
+                holdings_snapshot_id: "h1".to_string(),
+                data_quality: DataQualitySummary::default(),
+                positions: vec![],
+                what_if_variants: vec![],
+            }],
+            scenarios: vec![],
+            scenario_weights: None,
+            seed: 7,
+            num_paths: 2_000,
+            batch_size: 500,
+            threshold_losses_pct: vec![0.05],
+            threshold_loss_reporting: None,
+        };
+        let err = run_predictive_stress_simulation(&input).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("daily"));
+    }
+
+    #[test]
+    fn zero_exposure_cash_book_has_exact_zero_loss_everywhere() {
+        let (fac, basis) = make_synthetic_factors(80);
+        let betas = BetaMatrix {
+            tickers: vec![],
+            factors: fac.columns.clone(),
+            rows: vec![],
+        };
+        let resid = TimeSeriesMatrix::empty();
+        let stats = IndexMap::new();
+        let sc = PredictiveStressScenario {
+            scenario_id: "crash".to_string(),
+            title: "Equity Crash".to_string(),
+            horizon_weeks: 1.0,
+            market_hypothesis: "Broad drawdown".to_string(),
+            factor_shocks: vec![PredictiveFactorShockSpec {
+                factor: "SPY".to_string(),
+                unit: "simple_return".to_string(),
+                shock: -0.10,
+                range_low: -0.15,
+                range_high: -0.05,
+                rationale: "Drawdown".to_string(),
+            }],
+            evidence_timestamps: vec!["2024-06-01".to_string()],
+            assumptions: vec!["Broad risk-off".to_string()],
+            tags: vec![],
+        };
+        let input = PredictiveSimulationInput {
+            as_of_date: *fac.dates.last().unwrap(),
+            horizon_weeks: 1.0,
+            reporting_currency: "USD".to_string(),
+            factor_returns_weekly: &fac,
+            basis: &basis,
+            betas_rel: &betas,
+            residuals_weekly: &resid,
+            ticker_stats: &stats,
+            fx_returns_weekly: None,
+            books: vec![SimulationBookInput {
+                book_id: "cash_only".to_string(),
+                book_name: "USD Cash Book".to_string(),
+                scope_kind: "portfolio".to_string(),
+                member_portfolio_ids: vec!["cash_only".to_string()],
+                is_consolidated: false,
+                nav_reporting: 250_000.0,
+                holdings_snapshot_id: "h_cash".to_string(),
+                data_quality: DataQualitySummary::default(),
+                positions: vec![SimulationPositionInput {
+                    position_id: "p_cash".to_string(),
+                    ticker: "CASH".to_string(),
+                    name: "USD Cash".to_string(),
+                    currency: "USD".to_string(),
+                    market_value_reporting: 250_000.0,
+                    is_cash_like: true,
+                    is_excluded: false,
+                    proxy_weights: IndexMap::new(),
+                    currency_hedged_to: None,
+                    tags: vec!["cash".to_string()],
+                }],
+                what_if_variants: vec![],
+            }],
+            scenarios: vec![sc],
+            scenario_weights: None,
+            seed: 99,
+            num_paths: 2_000,
+            batch_size: 500,
+            threshold_losses_pct: vec![0.02, 0.05],
+            threshold_loss_reporting: None,
+        };
+        let out = run_predictive_stress_simulation(&input).unwrap();
+        let b = &out.books[0];
+        assert_eq!(b.baseline.var_95_reporting, 0.0);
+        assert_eq!(b.baseline.var_99_reporting, 0.0);
+        assert_eq!(b.baseline.es_99_reporting, 0.0);
+        assert_eq!(b.conditional_scenarios[0].var_99_reporting, 0.0);
+        assert_eq!(b.conditional_scenarios[0].es_99_reporting, 0.0);
+    }
+
+    #[test]
+    fn single_asset_known_loss_quantiles_match_analytical_fhs() {
+        // Construct a 100-week SPY series where 95% and 99% quantiles lie cleanly on flat
+        // interior plateaus (not on a discrete jump boundary): 2 extreme weeks at -0.10 (2% mass ->
+        // 99% quantile strictly inside), 6 stressed weeks at -0.05 (8% cumulative tail mass -> 95%
+        // quantile strictly inside), and 92 balanced +/-0.02 weeks so EWMA current vol stabilizes.
+        let n = 100;
+        let dates = make_synthetic_dates(n);
+        let mut spy_series = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = if i < 2 {
+                -0.10
+            } else if i < 8 {
+                -0.05
+            } else if i % 2 == 0 {
+                0.02
+            } else {
+                -0.02
+            };
+            spy_series.push(v);
+        }
+        let rows: Vec<Vec<f64>> = spy_series.iter().map(|&v| vec![v]).collect();
+        let fac = TimeSeriesMatrix {
+            dates,
+            columns: vec!["SPY".to_string()],
+            rows,
+        };
+        let basis = RelativeBasis {
+            market: "SPY".to_string(),
+            loadings: IndexMap::new(),
+        };
+        let betas = BetaMatrix {
+            tickers: vec!["SPY".to_string()],
+            factors: vec!["SPY".to_string()],
+            rows: vec![vec![1.0]],
+        };
+        let resid = TimeSeriesMatrix::empty();
+        let stats = IndexMap::new();
+        let mut pw = IndexMap::new();
+        pw.insert("SPY".to_string(), 1.0);
+
+        // Compute expected FHS rescaled losses directly from `ewma_filter_series`.
+        let (z, cur_vol, _) = ewma_filter_series(&spy_series, EWMA_LAMBDA_WEEKLY);
+        let mut expected_losses: Vec<f64> = z.iter().map(|&zi| -(zi * cur_vol)).collect();
+        expected_losses.sort_by(|a, b| a.total_cmp(b));
+        // For a 100-point discrete uniform FHS distribution, F(x_94) = 0.95 sits on the
+        // jump boundary between x_94 and x_95 (and F(x_98) = 0.99 between x_98 and x_99),
+        // so the Monte Carlo empirical quantile lands tightly in [x_{k-1}, x_k].
+        let exp_var_95_lo = expected_losses[94];
+        let exp_var_95_hi = expected_losses[95];
+        let exp_var_99_lo = expected_losses[98];
+        let exp_var_99_hi = expected_losses[99];
+        let exp_es_99 = expected_losses[99];
+
+        let input = PredictiveSimulationInput {
+            as_of_date: *fac.dates.last().unwrap(),
+            horizon_weeks: 1.0,
+            reporting_currency: "USD".to_string(),
+            factor_returns_weekly: &fac,
+            basis: &basis,
+            betas_rel: &betas,
+            residuals_weekly: &resid,
+            ticker_stats: &stats,
+            fx_returns_weekly: None,
+            books: vec![SimulationBookInput {
+                book_id: "spy_only".to_string(),
+                book_name: "Single Asset SPY".to_string(),
+                scope_kind: "portfolio".to_string(),
+                member_portfolio_ids: vec!["spy_only".to_string()],
+                is_consolidated: false,
+                nav_reporting: 100_000.0,
+                holdings_snapshot_id: "h_spy".to_string(),
+                data_quality: DataQualitySummary::default(),
+                positions: vec![SimulationPositionInput {
+                    position_id: "p_spy".to_string(),
+                    ticker: "SPY".to_string(),
+                    name: "SPY".to_string(),
+                    currency: "USD".to_string(),
+                    market_value_reporting: 100_000.0,
+                    is_cash_like: false,
+                    is_excluded: false,
+                    proxy_weights: pw,
+                    currency_hedged_to: None,
+                    tags: vec!["core".to_string(), "us".to_string()],
+                }],
+                what_if_variants: vec![],
+            }],
+            scenarios: vec![],
+            scenario_weights: None,
+            seed: 12345,
+            num_paths: 50_000,
+            batch_size: 2_500,
+            threshold_losses_pct: vec![0.02, 0.05],
+            threshold_loss_reporting: None,
+        };
+        let out = run_predictive_stress_simulation(&input).unwrap();
+        let base = &out.books[0].baseline;
+        assert!(
+            base.var_95_pct >= exp_var_95_lo - 1e-4 && base.var_95_pct <= exp_var_95_hi + 1e-4,
+            "VaR95 {} outside discrete FHS bracket [{}, {}]",
+            base.var_95_pct,
+            exp_var_95_lo,
+            exp_var_95_hi
+        );
+        assert!(
+            base.var_99_pct >= exp_var_99_lo - 1e-4 && base.var_99_pct <= exp_var_99_hi + 1e-4,
+            "VaR99 {} outside discrete FHS bracket [{}, {}]",
+            base.var_99_pct,
+            exp_var_99_lo,
+            exp_var_99_hi
+        );
+        assert!(
+            (base.es_99_pct - exp_es_99).abs() < 0.015,
+            "ES99 {} vs expected {}",
+            base.es_99_pct,
+            exp_es_99
+        );
+        assert!(base.es_99_reporting >= base.var_99_reporting - 1e-9);
+        assert!(base.tail_drivers.es99_reconciliation_gap_reporting.abs() < 1e-6);
+        assert!(base.tail_drivers.overlapping_tags_present);
+    }
+
+    #[test]
+    fn fx_direction_jpy_cash_in_usd_vs_jpy_reporting() {
+        let (fac, basis) = make_synthetic_factors(80);
+        let betas = BetaMatrix {
+            tickers: vec![],
+            factors: fac.columns.clone(),
+            rows: vec![],
+        };
+        let resid = TimeSeriesMatrix::empty();
+        let stats = IndexMap::new();
+        // Yen appreciation: USDJPY drops -5% => log return = ln(0.95) < 0.
+        let shock_jpy = 0.95_f64.ln();
+        let sc = PredictiveStressScenario {
+            scenario_id: "yen_surge".to_string(),
+            title: "Yen Appreciation".to_string(),
+            horizon_weeks: 1.0,
+            market_hypothesis: "BoJ hike strengthens JPY".to_string(),
+            factor_shocks: vec![PredictiveFactorShockSpec {
+                factor: "USDJPY".to_string(),
+                unit: "log_return".to_string(),
+                shock: shock_jpy,
+                range_low: -0.08,
+                range_high: -0.02,
+                rationale: "Stronger JPY".to_string(),
+            }],
+            evidence_timestamps: vec!["2024-06-01".to_string()],
+            assumptions: vec!["BoJ hawkish surprise".to_string()],
+            tags: vec![],
+        };
+        let make_book = |nav: f64| SimulationBookInput {
+            book_id: "jpy_cash".to_string(),
+            book_name: "JPY Cash".to_string(),
+            scope_kind: "portfolio".to_string(),
+            member_portfolio_ids: vec!["jpy_cash".to_string()],
+            is_consolidated: false,
+            nav_reporting: nav,
+            holdings_snapshot_id: "h_jpy".to_string(),
+            data_quality: DataQualitySummary::default(),
+            positions: vec![SimulationPositionInput {
+                position_id: "p_jpy".to_string(),
+                ticker: "JPY".to_string(),
+                name: "Japanese Yen Cash".to_string(),
+                currency: "JPY".to_string(),
+                market_value_reporting: nav,
+                is_cash_like: true,
+                is_excluded: false,
+                proxy_weights: IndexMap::new(),
+                currency_hedged_to: None,
+                tags: vec![],
+            }],
+            what_if_variants: vec![],
+        };
+
+        // 1. JPY cash reported in USD: yen appreciation is a GAIN (negative loss = -(1/0.95 - 1))!
+        let usd_out = run_predictive_stress_simulation(&PredictiveSimulationInput {
+            as_of_date: *fac.dates.last().unwrap(),
+            horizon_weeks: 1.0,
+            reporting_currency: "USD".to_string(),
+            factor_returns_weekly: &fac,
+            basis: &basis,
+            betas_rel: &betas,
+            residuals_weekly: &resid,
+            ticker_stats: &stats,
+            fx_returns_weekly: None,
+            books: vec![make_book(100_000.0)],
+            scenarios: vec![sc.clone()],
+            scenario_weights: None,
+            seed: 42,
+            num_paths: 2_000,
+            batch_size: 500,
+            threshold_losses_pct: vec![0.05],
+            threshold_loss_reporting: None,
+        })
+        .unwrap();
+        let expected_usd_loss_pct = -(1.0 / 0.95 - 1.0); // -5.263% loss = +5.263% gain
+        assert!(
+            (usd_out.books[0].conditional_scenarios[0].mean_loss_pct - expected_usd_loss_pct).abs()
+                < 1e-10
+        );
+
+        // 2. JPY cash reported in JPY: exact 0.0 JPY P&L regardless of USDJPY shock!
+        let jpy_out = run_predictive_stress_simulation(&PredictiveSimulationInput {
+            as_of_date: *fac.dates.last().unwrap(),
+            horizon_weeks: 1.0,
+            reporting_currency: "JPY".to_string(),
+            factor_returns_weekly: &fac,
+            basis: &basis,
+            betas_rel: &betas,
+            residuals_weekly: &resid,
+            ticker_stats: &stats,
+            fx_returns_weekly: None,
+            books: vec![make_book(15_000_000.0)],
+            scenarios: vec![sc],
+            scenario_weights: None,
+            seed: 42,
+            num_paths: 2_000,
+            batch_size: 500,
+            threshold_losses_pct: vec![0.05],
+            threshold_loss_reporting: None,
+        })
+        .unwrap();
+        assert!(
+            jpy_out.books[0].conditional_scenarios[0]
+                .mean_loss_reporting
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            jpy_out.books[0].conditional_scenarios[0]
+                .es_99_reporting
+                .abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
+    fn correlated_vs_hedged_positions_and_duplicate_book_guard_and_identical_replay() {
+        let (fac, basis) = make_synthetic_factors(100);
+        // Two assets: LONG_A (beta SPY = +1.0) and HEDGE_B (beta SPY = -1.0) vs CORR_C (beta SPY = +1.0)
+        let betas = BetaMatrix {
+            tickers: vec![
+                "LONG_A".to_string(),
+                "CORR_C".to_string(),
+                "HEDGE_B".to_string(),
+            ],
+            factors: fac.columns.clone(),
+            rows: vec![
+                vec![1.0, 0.0, 0.0, 0.0],
+                vec![1.0, 0.0, 0.0, 0.0],
+                vec![-1.0, 0.0, 0.0, 0.0],
+            ],
+        };
+        let resid = TimeSeriesMatrix::empty();
+        let stats = IndexMap::new();
+        let pw = |t: &str| {
+            let mut m = IndexMap::new();
+            m.insert(t.to_string(), 1.0);
+            m
+        };
+
+        let book_corr = SimulationBookInput {
+            book_id: "b_corr".to_string(),
+            book_name: "Correlated Long Book".to_string(),
+            scope_kind: "portfolio".to_string(),
+            member_portfolio_ids: vec!["p1".to_string()],
+            is_consolidated: false,
+            nav_reporting: 100_000.0,
+            holdings_snapshot_id: "h1".to_string(),
+            data_quality: DataQualitySummary::default(),
+            positions: vec![
+                SimulationPositionInput {
+                    position_id: "pos_a".to_string(),
+                    ticker: "LONG_A".to_string(),
+                    name: "Long A".to_string(),
+                    currency: "USD".to_string(),
+                    market_value_reporting: 50_000.0,
+                    is_cash_like: false,
+                    is_excluded: false,
+                    proxy_weights: pw("LONG_A"),
+                    currency_hedged_to: None,
+                    tags: vec!["growth".to_string()],
+                },
+                SimulationPositionInput {
+                    position_id: "pos_c".to_string(),
+                    ticker: "CORR_C".to_string(),
+                    name: "Corr C".to_string(),
+                    currency: "USD".to_string(),
+                    market_value_reporting: 50_000.0,
+                    is_cash_like: false,
+                    is_excluded: false,
+                    proxy_weights: pw("CORR_C"),
+                    currency_hedged_to: None,
+                    tags: vec!["growth".to_string()],
+                },
+            ],
+            what_if_variants: vec![WhatIfBookVariant {
+                label: "Replace C with Hedge B".to_string(),
+                edits_applied: vec![HypotheticalPositionEdit {
+                    action: "add_notional".to_string(),
+                    ticker: "HEDGE_B".to_string(),
+                    quantity_delta: None,
+                    target_quantity: None,
+                    notional_reporting: Some(50_000.0),
+                    weight_delta: None,
+                    currency: Some("USD".to_string()),
+                    tags: vec!["hedge".to_string()],
+                }],
+                after_nav_reporting: 100_000.0,
+                after_positions: vec![
+                    SimulationPositionInput {
+                        position_id: "pos_a".to_string(),
+                        ticker: "LONG_A".to_string(),
+                        name: "Long A".to_string(),
+                        currency: "USD".to_string(),
+                        market_value_reporting: 50_000.0,
+                        is_cash_like: false,
+                        is_excluded: false,
+                        proxy_weights: pw("LONG_A"),
+                        currency_hedged_to: None,
+                        tags: vec!["growth".to_string()],
+                    },
+                    SimulationPositionInput {
+                        position_id: "pos_b".to_string(),
+                        ticker: "HEDGE_B".to_string(),
+                        name: "Hedge B".to_string(),
+                        currency: "USD".to_string(),
+                        market_value_reporting: 50_000.0,
+                        is_cash_like: false,
+                        is_excluded: false,
+                        proxy_weights: pw("HEDGE_B"),
+                        currency_hedged_to: None,
+                        tags: vec!["hedge".to_string()],
+                    },
+                ],
+            }],
+        };
+
+        // Pass book_corr TWICE (duplicate book!) to verify overlap guard & zero double-summing.
+        let make_input = || PredictiveSimulationInput {
+            as_of_date: *fac.dates.last().unwrap(),
+            horizon_weeks: 1.0,
+            reporting_currency: "USD".to_string(),
+            factor_returns_weekly: &fac,
+            basis: &basis,
+            betas_rel: &betas,
+            residuals_weekly: &resid,
+            ticker_stats: &stats,
+            fx_returns_weekly: None,
+            books: vec![book_corr.clone(), book_corr.clone()],
+            scenarios: vec![],
+            scenario_weights: None,
+            seed: 777,
+            num_paths: 5_000,
+            batch_size: 1_000,
+            threshold_losses_pct: vec![0.02, 0.05],
+            threshold_loss_reporting: None,
+        };
+
+        let out1 = run_predictive_stress_simulation(&make_input()).unwrap();
+        let out2 = run_predictive_stress_simulation(&make_input()).unwrap();
+
+        // Identical seeded replay is bit-for-bit deterministic.
+        assert_eq!(
+            out1.books[0].baseline.var_99_reporting,
+            out2.books[0].baseline.var_99_reporting
+        );
+        assert_eq!(
+            out1.books[0].baseline.es_99_reporting,
+            out2.books[0].baseline.es_99_reporting
+        );
+        assert_eq!(
+            out1.books[0].baseline.representative_tail_path.path_index,
+            out2.books[0].baseline.representative_tail_path.path_index
+        );
+
+        // Duplicate books detected & deduplicated consolidated NAV stays 100k (NOT 200k!).
+        assert!(out1.books_overlap);
+        assert!(out1.overlap_warning.is_some());
+        let cons = out1.deduplicated_consolidated_book.as_ref().unwrap();
+        assert!((cons.nav_reporting - 100_000.0).abs() < 1e-6);
+
+        // Hedged variant collapses correlated tail risk dramatically!
+        let cmp = &out1.books[0].before_after[0];
+        assert!(!cmp.saved_holdings_modified);
+        assert!(cmp.before.es_99_reporting > 1_000.0);
+        assert!(cmp.after.es_99_reporting < 1e-6);
+        assert!(cmp.delta_es_99_reporting < -1_000.0);
+    }
+
+    #[test]
+    fn walk_forward_validation_reports_clustering_and_sample_gate() {
+        let now = Utc::now();
+        let mut recs = Vec::new();
+        for i in 0..10 {
+            let realized = if i == 3 || i == 4 { 0.08 } else { 0.01 };
+            recs.push(PredictiveForecastRecord {
+                id: format!("f_{i}"),
+                owner_id: "admin".to_string(),
+                run_id: "r1".to_string(),
+                scenario_set_id: None,
+                book_id: "b1".to_string(),
+                book_name: "Book 1".to_string(),
+                forecast_date: format!("2026-01-{:02}", i + 1),
+                target_end_date: format!("2026-01-{:02}", i + 8),
+                horizon_weeks: 1.0,
+                reporting_currency: "USD".to_string(),
+                baseline_var_95_pct: 0.04,
+                baseline_var_99_pct: 0.07,
+                baseline_es_95_pct: 0.055,
+                baseline_es_99_pct: 0.085,
+                realized_loss_pct: Some(realized),
+                realized_recorded_at: Some(now),
+                breach_95: Some(realized > 0.04),
+                breach_99: Some(realized > 0.07),
+                created_at: now,
+            });
+        }
+        let summary = compute_forecast_validation_summary(&recs);
+        assert_eq!(summary.evaluated_sample_size, 10);
+        assert_eq!(summary.breach_count_95, 2);
+        assert_eq!(summary.clustering_95.max_consecutive_breaches, 2);
+        assert_eq!(summary.clustering_95.n11, 1);
+        assert!(!summary.calibration_gate_passed); // < 52 samples!
+    }
+}

@@ -6,6 +6,11 @@ use nami_core::errors::{NamiError, Result};
 use nami_core::matrix::TimeSeriesMatrix;
 use nami_core::traits::MarketDataProvider;
 
+/// Supported baseline reporting & holding currencies (extensible via manual FX overrides).
+pub const SUPPORTED_CURRENCIES: [&str; 9] = [
+    "USD", "JPY", "SGD", "HKD", "EUR", "GBP", "CAD", "AUD", "CHF",
+];
+
 /// Infer quote-currency unit from a Yahoo exchange suffix.
 /// Returns `"GBp"` (London pence = 0.01 GBP) for `.L`, major codes for known exchanges,
 /// and `"USD"` for no suffix or unknown suffixes (logging a warning on unknown suffixes).
@@ -17,6 +22,7 @@ pub fn currency_for_ticker(ticker: &str) -> &'static str {
             "HK" => "HKD",
             "SI" => "SGD",
             "TO" => "CAD",
+            "AX" => "AUD",
             "SW" => "CHF",
             "PA" | "DE" | "AS" | "MI" => "EUR",
             "L" => "GBp",
@@ -56,9 +62,39 @@ pub fn fx_pair_for_currency(major: &str) -> Result<(&'static str, bool)> {
         "CHF" => Ok(("USDCHF=X", true)),
         "EUR" => Ok(("EURUSD=X", false)),
         "GBP" => Ok(("GBPUSD=X", false)),
+        "AUD" => Ok(("AUDUSD=X", false)),
         other => Err(NamiError::MarkingUnavailable(format!(
             "No FX pair configured for currency: {other}."
         ))),
+    }
+}
+
+/// Cross-currency conversion factor converting 1 unit of `from_ccy` into `to_ccy`,
+/// given a map of `major_currency -> usd_per_unit` (with `"USD" => 1.0`).
+pub fn cross_fx_rate(
+    from_ccy: &str,
+    to_ccy: &str,
+    usd_per_unit: &HashMap<String, f64>,
+) -> Option<f64> {
+    let from = major_currency(from_ccy).to_ascii_uppercase();
+    let to = major_currency(to_ccy).to_ascii_uppercase();
+    if from == to {
+        return Some(1.0);
+    }
+    let from_usd = if from == "USD" {
+        1.0
+    } else {
+        *usd_per_unit.get(&from)?
+    };
+    let to_usd = if to == "USD" {
+        1.0
+    } else {
+        *usd_per_unit.get(&to)?
+    };
+    if from_usd.is_finite() && from_usd > 0.0 && to_usd.is_finite() && to_usd > 0.0 {
+        Some(from_usd / to_usd)
+    } else {
+        None
     }
 }
 

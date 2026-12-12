@@ -2,6 +2,7 @@ pub mod decomposition;
 pub mod gemini_client;
 pub mod metering;
 pub mod narrative_shapley;
+pub mod predictive_stress;
 pub mod prompts;
 pub mod scenario;
 
@@ -17,6 +18,12 @@ pub use metering::{
     RunTelemetrySnapshot, RESERVE_TOKENS_IN, RESERVE_TOKENS_OUT,
 };
 pub use narrative_shapley::{compute_narrative_shapley, compute_shapley_from_payoffs};
+pub use predictive_stress::{
+    build_deterministic_fallback_scenario_set, estimate_refresh_cost,
+    format_predictive_stress_user_message, parse_and_validate_scenario_set_json,
+    predictive_scenario_set_schema, refresh_predictive_scenario_set, PredictiveRefreshSingleFlight,
+    RefreshScenarioSetOutcome, RefreshScenarioSetRequest,
+};
 pub use prompts::{
     analog_grounded_narrative_prompt, analog_selection_prompt, analog_selection_schema,
     decomposition_prompt, decomposition_schema, envelope_records,
@@ -30,11 +37,12 @@ pub use prompts::{
     EnvelopePromptRecord, HORIZON_PROMPT_VERSION, PROMPT_VERSION,
 };
 pub use scenario::{
-    adjust_scenario_shocks, compute_book_profile, compute_events_replay, compute_horizon_cache_key,
+    adjust_scenario_shocks, compute_book_profile, compute_book_reverse_stress,
+    compute_book_risk_analytics, compute_events_replay, compute_horizon_cache_key,
     compute_horizon_path_free, compute_scenario_cache_key, compute_shock_completion,
-    compute_stress_pack, default_tactical_horizons, optimize_portfolio, resolve_benchmark,
-    run_horizon_scenario, run_scenario, AdjustScenarioRequest, OptimizePortfolioEngineRequest,
-    RunHorizonScenarioRequest, RunScenarioRequest, ScenarioEngineDeps, ScenarioSingleFlight,
-    SingleFlightGuard, MAX_INFLIGHT_KEYS, MAX_SELECTED_ANALOGS, MIN_ELIGIBLE_ANALOG_EVENTS,
-    MIN_SELECTED_ANALOGS,
+    compute_stress_pack, default_tactical_horizons, optimize_portfolio,
+    optimize_portfolio_extended, resolve_benchmark, run_horizon_scenario, run_scenario,
+    AdjustScenarioRequest, OptimizePortfolioEngineRequest, RunHorizonScenarioRequest,
+    RunScenarioRequest, ScenarioEngineDeps, ScenarioSingleFlight, SingleFlightGuard,
+    MAX_INFLIGHT_KEYS, MAX_SELECTED_ANALOGS, MIN_ELIGIBLE_ANALOG_EVENTS, MIN_SELECTED_ANALOGS,
 };

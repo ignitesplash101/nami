@@ -788,6 +788,10 @@ impl TestHarness {
             RateLimitSpec::parse(&config.rate_limit_unlock).unwrap(),
             disable_rate_limiters,
         ));
+        let interest_limiter = Arc::new(InMemoryRateLimiter::with_disabled(
+            RateLimitSpec::parse("30/minute").unwrap(),
+            disable_rate_limiters,
+        ));
 
         let spa_guard = TempSpaDir::new();
         let state = AppState {
@@ -800,10 +804,13 @@ impl TestHarness {
             http_client: reqwest::Client::new(),
             llm_limiter,
             unlock_limiter,
+            interest_limiter,
             passcode_override,
             spa_config: SpaConfig::new(spa_guard.0.clone()),
             docs_dir: None,
             metrics_fetcher,
+            predictive_refresh_sf: Arc::new(nami_llm::PredictiveRefreshSingleFlight::new()),
+            predictive_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         };
 
         let app = build_router(state);
@@ -2329,7 +2336,21 @@ async fn status_usage_and_metrics_gating_and_independent_degradation() {
             access_mode: Some("visitor".to_string()),
             scenario_key: Some("china_tariffs".to_string()),
             portfolio_key: Some("us_tech_growth".to_string()),
+            interest_feature: None,
             cache_hit: Some(true),
+            synthetic: false,
+        },
+        LogEntry {
+            day: today_key(),
+            path: "/api/interest".to_string(),
+            status: 200,
+            latency_ms: 1.2,
+            ip_hash: "deadbeefcafebabe".to_string(),
+            access_mode: Some("visitor".to_string()),
+            scenario_key: None,
+            portfolio_key: None,
+            interest_feature: Some("portfolio_optimizer".to_string()),
+            cache_hit: None,
             synthetic: false,
         },
         LogEntry {
@@ -2341,6 +2362,7 @@ async fn status_usage_and_metrics_gating_and_independent_degradation() {
             access_mode: None,
             scenario_key: None,
             portfolio_key: None,
+            interest_feature: None,
             cache_hit: None,
             synthetic: true,
         },
@@ -2405,7 +2427,71 @@ async fn status_usage_and_metrics_gating_and_independent_degradation() {
     assert_eq!(met_json["logs_available"], true);
     assert_eq!(met_json["synthetic_excluded"], 1);
     assert_eq!(met_json["totals"]["runs"], 1);
+    assert_eq!(met_json["totals"]["interest_unique_visitors"], 1);
+    assert_eq!(met_json["totals"]["interest_total_clicks"], 1);
+    assert_eq!(
+        met_json["interest_signals"][0]["feature"],
+        "portfolio_optimizer"
+    );
+    assert_eq!(met_json["interest_signals"][0]["unique_visitors"], 1);
+    assert_eq!(met_json["interest_signals"][0]["clicks"], 1);
     assert_eq!(met_json["cost_daily"].as_array().unwrap().len(), 30);
+
+    // POST /api/interest: accepts allowlisted enum, rejects extra PII fields & oversized bodies
+    let ok_interest = h
+        .post_json(
+            "/api/interest",
+            &json!({ "feature": "self_host_repo" }),
+            None,
+        )
+        .await;
+    assert_eq!(ok_interest.status(), StatusCode::OK);
+    assert_eq!(
+        ok_interest
+            .headers()
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(read_json(ok_interest).await, json!({ "recorded": true }));
+
+    let pii_rejected = h
+        .post_json(
+            "/api/interest",
+            &json!({ "feature": "custom_portfolios", "email": "user@example.com" }),
+            None,
+        )
+        .await;
+    assert_eq!(pii_rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let unknown_feature = h
+        .post_json(
+            "/api/interest",
+            &json!({ "feature": "free_text_reason" }),
+            None,
+        )
+        .await;
+    assert_eq!(unknown_feature.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let oversized = h
+        .post_json(
+            "/api/interest",
+            &json!({ "feature": "x".repeat(2048) }),
+            None,
+        )
+        .await;
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Cross-site Origin on POST /api/interest is blocked by api_csrf_middleware
+    let csrf_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/interest")
+        .header(http::header::HOST, "nami.example")
+        .header(http::header::ORIGIN, "https://evil.example")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"feature":"mcp_integration"}"#))
+        .unwrap();
+    assert_eq!(h.send(csrf_req).await.status(), StatusCode::FORBIDDEN);
 
     // Independent log degradation: Cloud Logging error sets logs_available=false, truncates error <= 300 chars, cost still populated
     let long_err = format!("Missing roles/logging.viewer: {}", "x".repeat(400));
@@ -2483,6 +2569,39 @@ async fn rate_limiter_enforces_coded_429_and_spa_fallback_serves_assets_and_404s
     assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         throttled.headers().get(ERROR_CODE_HEADER).unwrap(),
+        "rate_limited"
+    );
+
+    // POST /api/interest uses its own 30/minute bucket (does not collide with llm_limiter)
+    let interest_body = json!({ "feature": "multi_horizon" }).to_string();
+    for i in 0..30 {
+        let r = h
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/interest")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", "9.9.9.9")
+                    .body(Body::from(interest_body.clone()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::OK, "interest call {i} should pass");
+    }
+    let interest_throttled = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/interest")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "9.9.9.9")
+                .body(Body::from(interest_body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(interest_throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        interest_throttled.headers().get(ERROR_CODE_HEADER).unwrap(),
         "rate_limited"
     );
 
@@ -3284,7 +3403,7 @@ async fn mcp_streamable_http_end_to_end_tools_resources_prompts() {
     .await;
     assert_eq!(notif.status(), StatusCode::ACCEPTED);
 
-    // 3. tools/list returns all 20 tools.
+    // 3. tools/list returns all 34 tools (20 core + 14 wealth parity).
     let tools_body = read_json(
         mcp_call(json!({
             "jsonrpc": "2.0",
@@ -3295,7 +3414,7 @@ async fn mcp_streamable_http_end_to_end_tools_resources_prompts() {
         .await,
     )
     .await;
-    assert_eq!(tools_body["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(tools_body["result"]["tools"].as_array().unwrap().len(), 34);
 
     // 4. Create saved portfolio via MCP, list, get, update + snapshot.
     let created = read_json(

@@ -531,6 +531,7 @@ mod tests {
             use_google_search: false,
             response_schema: None,
             thinking_level: None,
+            max_output_tokens: None,
         }
     }
 

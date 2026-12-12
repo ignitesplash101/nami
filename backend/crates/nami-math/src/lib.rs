@@ -4,8 +4,11 @@ pub mod diagnostics;
 pub mod envelope;
 pub mod horizon;
 pub mod optimizer;
+pub mod performance;
+pub mod predictive_stress;
 pub mod regime;
 pub mod regression;
+pub mod risk_analytics;
 pub mod shocks;
 pub mod stress_pack;
 pub mod validation;
@@ -38,8 +41,15 @@ pub use horizon::{
     MIN_HORIZON_CHECKPOINTS,
 };
 pub use optimizer::{
-    build_universe_fitting_portfolio, optimize_portfolio_math, scenario_inputs_from_stress_pack,
-    OptimizePortfolioInput, OptimizerScenarioInput,
+    build_universe_fitting_portfolio, compute_allocation_drift, default_lot_size_for_ticker,
+    optimize_portfolio_math, optimize_portfolio_math_extended, scenario_inputs_from_stress_pack,
+    ExecutablePlanInput, ExecutablePositionQuote, GroupWeightBound, OptimizePortfolioInput,
+    OptimizerScenarioInput,
+};
+pub use performance::{compute_performance_analytics, compute_xirr, PerformanceInput};
+pub use predictive_stress::{
+    compute_forecast_validation_summary, run_predictive_stress_simulation,
+    PredictiveSimulationInput, SimulationBookInput, SimulationPositionInput, WhatIfBookVariant,
 };
 pub use regime::{
     build_market_regime_context, classify_vix_regime, classify_vix_term_structure,
@@ -53,6 +63,7 @@ pub use regression::{
     select_vintage_factors, tiered_relative_alphas, TIERED_ALPHA_MULT_MACRO,
     TIERED_ALPHA_MULT_REGIONAL, TIERED_ALPHA_MULT_SECTOR_STYLE,
 };
+pub use risk_analytics::{compute_reverse_stress, compute_risk_analytics, RiskAnalyticsInput};
 pub use shocks::{
     analog_replay_pnl, analog_replay_pnl_in_basis, apply_shocks, compute_severity_ladder,
     compute_severity_ladder_coherent, compute_severity_ladder_with_exposures,

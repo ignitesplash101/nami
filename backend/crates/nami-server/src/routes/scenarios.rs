@@ -134,6 +134,12 @@ fn reject_visitor_admin_fields(body: &ScenarioRunRequest, mode: &str) -> Result<
     if body.benchmark.is_some() {
         forbidden.push("benchmark");
     }
+    if body.group_id.is_some() {
+        forbidden.push("group_id");
+    }
+    if body.privacy_mode {
+        forbidden.push("privacy_mode");
+    }
     if !forbidden.is_empty() {
         return Err(ApiError::forbidden(format!(
             "Visitor mode does not support: {}.",
@@ -218,11 +224,52 @@ async fn resolve_mtm_and_portfolio(
     }
 
     if let Some(ref raw_ccy) = body.reporting_currency {
-        if !raw_ccy.trim().eq_ignore_ascii_case("USD") {
-            return Err(ApiError::unprocessable(
-                "Only USD reporting is supported in v1.",
-            ));
+        let up = raw_ccy.trim().to_ascii_uppercase();
+        if !nami_data::SUPPORTED_CURRENCIES.contains(&up.as_str()) {
+            return Err(ApiError::unprocessable(format!(
+                "Unsupported reporting currency '{up}'."
+            )));
         }
+    }
+
+    if let Some(gid) = body
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if mode == "visitor" {
+            return Err(ApiError::forbidden("Portfolio groups require admin mode."));
+        }
+        let sel = nami_core::wealth::UnifiedPortfolioSelector {
+            group_id: Some(gid.to_string()),
+            reporting_currency: body.reporting_currency.clone(),
+            as_of_date: body.as_of_date,
+            include_proxies: true,
+            ..Default::default()
+        };
+        let (resolved, val) = crate::wealth_service::evaluate_selector_mtm(
+            state,
+            &sel,
+            std::collections::HashMap::new(),
+        )
+        .await?;
+        let mut p = crate::wealth_service::risk_portfolio_from_valuation(
+            &val,
+            body.benchmark.clone().or(resolved.benchmark),
+        )?;
+        if body.privacy_mode {
+            p.name = "Private Portfolio".to_string();
+            p.description = "Anonymized portfolio weights".to_string();
+        }
+        return Ok(ResolvedMtmPortfolio {
+            quantities: None,
+            nav: Some(val.nav),
+            currency: Some(val.reporting_currency),
+            benchmark: p.benchmark.clone(),
+            portfolio: p,
+            portfolio_key: format!("group:{gid}"),
+        });
     }
 
     if let Some(saved_id) = extract_saved_portfolio_id(
@@ -424,6 +471,7 @@ pub fn build_reproducibility(
         price_date_by_ticker: result.price_date_by_ticker.clone(),
         fx_rates: result.fx_rates.clone(),
         fx_date_by_currency: result.fx_date_by_currency.clone(),
+        privacy_mode: false,
     })
 }
 
@@ -500,7 +548,7 @@ pub async fn run_scenario_handler(
     )
     .map_err(map_run_error)?;
 
-    let reproducibility = build_reproducibility(
+    let mut reproducibility = build_reproducibility(
         &state.config,
         &result,
         &resolved.portfolio_key,
@@ -508,6 +556,7 @@ pub async fn run_scenario_handler(
         result.market_date,
     )
     .map_err(map_run_error)?;
+    reproducibility.privacy_mode = body.privacy_mode;
 
     let analog_events = cached_analog_events().map_err(map_run_error)?.clone();
 
@@ -875,21 +924,37 @@ pub async fn decompose_stream(
     Ok(sse_response_from_rx_abort_on_drop(rx, handle))
 }
 
+struct ResolvedHorizonRun {
+    req: RunHorizonScenarioRequest,
+    sample_tag: Option<String>,
+    mtm_nav: Option<f64>,
+    mtm_currency: Option<String>,
+    real_portfolio_name: String,
+}
+
 async fn resolve_horizon_run_inputs(
     state: &AppState,
     headers: &HeaderMap,
     ctx: &RequestContext,
     body: &HorizonScenarioRunRequest,
-) -> Result<(RunHorizonScenarioRequest, Option<String>), ApiError> {
+) -> Result<ResolvedHorizonRun, ApiError> {
     let mode = state.access_mode(headers, Some(ctx));
     let saved_id = extract_saved_portfolio_id(
         body.saved_portfolio_id.as_deref(),
         body.portfolio_key.as_deref(),
     );
+    let group_id = body
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if mode == "visitor" {
         let mut forbidden: Vec<&'static str> = Vec::new();
         if saved_id.is_some() {
             forbidden.push("saved_portfolio_id");
+        }
+        if group_id.is_some() {
+            forbidden.push("group_id");
         }
         if body.portfolio_holdings.is_some() {
             forbidden.push("portfolio_holdings");
@@ -902,6 +967,9 @@ async fn resolve_horizon_run_inputs(
         }
         if body.as_of_date.is_some() {
             forbidden.push("as_of_date");
+        }
+        if body.privacy_mode {
+            forbidden.push("privacy_mode");
         }
         if !forbidden.is_empty() {
             return Err(ApiError::forbidden(format!(
@@ -930,8 +998,56 @@ async fn resolve_horizon_run_inputs(
         return Err(ApiError::bad_request("Scenario text is required."));
     };
 
-    let (portfolio, portfolio_key) = if let Some(id) = saved_id {
-        resolve_saved_portfolio_as_weights(state, id, body.as_of_date).await?
+    let mut mtm_nav = body.portfolio_nav;
+    let mut mtm_currency = body.reporting_currency.clone();
+
+    let (mut portfolio, portfolio_key) = if let Some(gid) = group_id {
+        let sel = nami_core::wealth::UnifiedPortfolioSelector {
+            group_id: Some(gid.to_string()),
+            reporting_currency: body.reporting_currency.clone(),
+            as_of_date: body.as_of_date,
+            include_proxies: true,
+            ..Default::default()
+        };
+        let (resolved, val) = crate::wealth_service::evaluate_selector_mtm(
+            state,
+            &sel,
+            std::collections::HashMap::new(),
+        )
+        .await?;
+        mtm_nav = Some(val.nav);
+        mtm_currency = Some(val.reporting_currency.clone());
+        let p = crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark)?;
+        (p, format!("group:{gid}"))
+    } else if let Some(id) = saved_id {
+        let sel = nami_core::wealth::UnifiedPortfolioSelector {
+            portfolio_id: Some(id.to_string()),
+            reporting_currency: body.reporting_currency.clone(),
+            as_of_date: body.as_of_date,
+            include_proxies: true,
+            ..Default::default()
+        };
+        if let Ok((resolved, val)) = crate::wealth_service::evaluate_selector_mtm(
+            state,
+            &sel,
+            std::collections::HashMap::new(),
+        )
+        .await
+        {
+            if let Ok(p) =
+                crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark)
+            {
+                if val.nav.is_finite() && val.nav.abs() > 0.0 {
+                    mtm_nav = Some(val.nav);
+                    mtm_currency = Some(val.reporting_currency.clone());
+                }
+                (p, format!("saved:{id}"))
+            } else {
+                resolve_saved_portfolio_as_weights(state, id, body.as_of_date).await?
+            }
+        } else {
+            resolve_saved_portfolio_as_weights(state, id, body.as_of_date).await?
+        }
     } else {
         resolve_portfolio(
             body.portfolio_key.as_deref(),
@@ -940,6 +1056,11 @@ async fn resolve_horizon_run_inputs(
             mode,
         )?
     };
+    let real_portfolio_name = portfolio.name.clone();
+    if body.privacy_mode {
+        portfolio.name = "Private Portfolio".to_string();
+        portfolio.description = "Anonymized portfolio weights".to_string();
+    }
     let effective_benchmark = body
         .benchmark
         .clone()
@@ -971,7 +1092,17 @@ async fn resolve_horizon_run_inputs(
         language: body.language,
         skip_cache: false,
     };
-    Ok((req, sample_tag))
+    Ok(ResolvedHorizonRun {
+        req,
+        sample_tag,
+        mtm_nav: if mode == "visitor" { None } else { mtm_nav },
+        mtm_currency: if mode == "visitor" {
+            None
+        } else {
+            mtm_currency
+        },
+        real_portfolio_name,
+    })
 }
 
 /// `POST /api/scenarios/horizon-path` — one-shot LLM Macro-First Multi-Horizon scenario run.
@@ -983,17 +1114,22 @@ pub async fn horizon_path_handler(
 ) -> Result<Json<HorizonPathResponse>, ApiError> {
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
-    let (run_req, sample_tag) = resolve_horizon_run_inputs(&state, &headers, &ctx, &body).await?;
+    let resolved = resolve_horizon_run_inputs(&state, &headers, &ctx, &body).await?;
     ctx.tag_run_dimensions(
-        Some(sample_tag.as_deref().unwrap_or("horizon_custom")),
-        Some(run_req.portfolio_key.as_str()),
+        Some(resolved.sample_tag.as_deref().unwrap_or("horizon_custom")),
+        Some(resolved.req.portfolio_key.as_str()),
     );
     let (model, _telemetry) = state.metered_gemini().await?;
     let progress = CacheHitContextSink { ctx };
 
-    let resp = run_horizon_scenario(&state.deps, &model, &run_req, &progress)
+    let mut resp = run_horizon_scenario(&state.deps, &model, &resolved.req, &progress)
         .await
         .map_err(map_run_error)?;
+    resp.portfolio_name = resolved.real_portfolio_name;
+    if let Some(nav) = resolved.mtm_nav.filter(|v| v.is_finite() && *v > 0.0) {
+        resp.portfolio_nav = Some(nav);
+        resp.reporting_currency = resolved.mtm_currency.or_else(|| Some("USD".to_string()));
+    }
     Ok(Json(resp))
 }
 
@@ -1006,10 +1142,10 @@ pub async fn horizon_path_stream(
 ) -> Result<Response, ApiError> {
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
-    let (run_req, sample_tag) = resolve_horizon_run_inputs(&state, &headers, &ctx, &body).await?;
+    let resolved = resolve_horizon_run_inputs(&state, &headers, &ctx, &body).await?;
     ctx.tag_run_dimensions(
-        Some(sample_tag.as_deref().unwrap_or("horizon_custom")),
-        Some(run_req.portfolio_key.as_str()),
+        Some(resolved.sample_tag.as_deref().unwrap_or("horizon_custom")),
+        Some(resolved.req.portfolio_key.as_str()),
     );
     let (model, _telemetry) = state.metered_gemini().await?;
 
@@ -1017,20 +1153,30 @@ pub async fn horizon_path_stream(
     let deps = state.deps.clone();
     let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
     tokio::spawn(async move {
-        match run_horizon_scenario(&deps, &model, &run_req, &sink).await {
-            Ok(resp) => match serde_json::to_value(resp) {
-                Ok(result) => {
-                    let _ = tx.send(SseEvent::Done { result }).await;
+        match run_horizon_scenario(&deps, &model, &resolved.req, &sink).await {
+            Ok(mut resp) => {
+                resp.portfolio_name = resolved.real_portfolio_name;
+                if let Some(nav) = resolved.mtm_nav.filter(|v| v.is_finite() && *v > 0.0) {
+                    resp.portfolio_nav = Some(nav);
+                    resp.reporting_currency =
+                        resolved.mtm_currency.or_else(|| Some("USD".to_string()));
                 }
-                Err(err) => {
-                    let _ = tx
-                        .send(SseEvent::Error {
-                            message: format!("Failed to serialize horizon path response: {err}"),
-                            code: None,
-                        })
-                        .await;
+                match serde_json::to_value(resp) {
+                    Ok(result) => {
+                        let _ = tx.send(SseEvent::Done { result }).await;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(SseEvent::Error {
+                                message: format!(
+                                    "Failed to serialize horizon path response: {err}"
+                                ),
+                                code: None,
+                            })
+                            .await;
+                    }
                 }
-            },
+            }
             Err(err) => {
                 let _ = tx
                     .send(SseEvent::Error {

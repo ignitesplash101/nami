@@ -7,10 +7,18 @@ use serde_json::Value;
 use crate::curated::{CuratedManifest, CuratedSnapshotBundle};
 use crate::errors::Result;
 use crate::matrix::{CovarianceMatrix, EventReturnsMatrix, TimeSeriesMatrix};
+use crate::predictive_stress::{
+    PredictiveForecastRecord, PredictiveMonthlyUsageDoc, PredictiveScenarioSetRecord,
+    PredictiveStressRunRecord,
+};
 use crate::schemas::{
     AuditEntry, DailyUsageDoc, DisplayFxRatesResponse, OAuthAuthCodeRecord, OAuthClientRecord,
     PortfolioSnapshotRecord, PurgeResponse, SavedPortfolioRecord, SavedScenarioListItem,
     SavedScenarioRecord, SharedSnapshotRecord,
+};
+use crate::wealth::{
+    GroupSnapshotRecord, InstrumentRecord, PortfolioGroupRecord, SavedOptimizationRecord,
+    TagDefinition, TagRuleRecord, TransactionRecord, WhatIfScenarioRecord,
 };
 
 /// OAuth2 Bearer access token provider for GCP REST APIs (GCS, Firestore, Vertex AI, Cloud Logging).
@@ -40,6 +48,7 @@ pub struct GenerateContentRequest {
     pub use_google_search: bool,
     pub response_schema: Option<Value>,
     pub thinking_level: Option<String>,
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -164,12 +173,234 @@ pub trait PersistenceStore: Send + Sync {
     async fn record_failed_unlock(&self, key: &str, window_seconds: u64) -> Result<u32>;
     async fn clear_unlock_failures(&self, key: &str) -> Result<()>;
 
-    // Audit log & governance
+    // Governance
     async fn write_audit(&self, entry: &AuditEntry) -> Result<()>;
     async fn list_audit(&self, limit: usize) -> Result<Vec<AuditEntry>>;
     async fn export_all(&self) -> Result<Value>;
     async fn purge_all(&self) -> Result<PurgeResponse>;
     async fn ping(&self) -> Result<()>;
+
+    // Portfolio groups & group snapshots (Phase 3)
+    async fn create_group(&self, _record: &PortfolioGroupRecord) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Portfolio groups not supported by this store".to_string(),
+        ))
+    }
+    async fn get_group(&self, _id: &str) -> Result<Option<PortfolioGroupRecord>> {
+        Ok(None)
+    }
+    async fn list_groups(&self) -> Result<Vec<PortfolioGroupRecord>> {
+        Ok(Vec::new())
+    }
+    async fn update_group(&self, _id: &str, _record: &PortfolioGroupRecord) -> Result<()> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Portfolio groups not supported by this store".to_string(),
+        ))
+    }
+    async fn delete_group(&self, _id: &str) -> Result<usize> {
+        Ok(0)
+    }
+    async fn save_group_snapshot(
+        &self,
+        _group_id: &str,
+        _record: &GroupSnapshotRecord,
+    ) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Group snapshots not supported by this store".to_string(),
+        ))
+    }
+    async fn list_group_snapshots(&self, _group_id: &str) -> Result<Vec<GroupSnapshotRecord>> {
+        Ok(Vec::new())
+    }
+
+    // Tags & auto-classification rules (Phase 4)
+    async fn save_tag(&self, _record: &TagDefinition) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Tags not supported by this store".to_string(),
+        ))
+    }
+    async fn list_tags(&self) -> Result<Vec<TagDefinition>> {
+        Ok(Vec::new())
+    }
+    async fn delete_tag(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn save_tag_rule(&self, _record: &TagRuleRecord) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Tag rules not supported by this store".to_string(),
+        ))
+    }
+    async fn list_tag_rules(&self) -> Result<Vec<TagRuleRecord>> {
+        Ok(Vec::new())
+    }
+    async fn delete_tag_rule(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    // Custom instrument registry & risk proxies (Phase 6)
+    async fn save_instrument(&self, _record: &InstrumentRecord) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Instruments not supported by this store".to_string(),
+        ))
+    }
+    async fn get_instrument(&self, _instrument_id: &str) -> Result<Option<InstrumentRecord>> {
+        Ok(None)
+    }
+    async fn list_instruments(&self) -> Result<Vec<InstrumentRecord>> {
+        Ok(Vec::new())
+    }
+    async fn delete_instrument(&self, _instrument_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    // Transactions ledger (Phase 8)
+    async fn save_transaction(&self, _record: &TransactionRecord) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Transactions not supported by this store".to_string(),
+        ))
+    }
+    async fn list_transactions(
+        &self,
+        _portfolio_id: Option<&str>,
+    ) -> Result<Vec<TransactionRecord>> {
+        Ok(Vec::new())
+    }
+    async fn delete_transaction(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    // Saved optimizations & What-If scenarios (Phases 11 & 12)
+    async fn save_optimization(&self, _record: &SavedOptimizationRecord) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Saved optimizations not supported by this store".to_string(),
+        ))
+    }
+    async fn get_optimization(&self, _id: &str) -> Result<Option<SavedOptimizationRecord>> {
+        Ok(None)
+    }
+    async fn list_optimizations(&self) -> Result<Vec<SavedOptimizationRecord>> {
+        Ok(Vec::new())
+    }
+    async fn delete_optimization(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn save_what_if(&self, _record: &WhatIfScenarioRecord) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "What-if scenarios not supported by this store".to_string(),
+        ))
+    }
+    async fn get_what_if(&self, _id: &str) -> Result<Option<WhatIfScenarioRecord>> {
+        Ok(None)
+    }
+    async fn list_what_ifs(&self) -> Result<Vec<WhatIfScenarioRecord>> {
+        Ok(Vec::new())
+    }
+    async fn delete_what_if(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    // Experimental admin-only Predictive Stress Testing (Phase 71)
+    async fn save_predictive_scenario_set(
+        &self,
+        _record: &PredictiveScenarioSetRecord,
+    ) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Predictive stress scenario sets not supported by this store".to_string(),
+        ))
+    }
+    async fn get_predictive_scenario_set(
+        &self,
+        _id: &str,
+        _owner_id: &str,
+    ) -> Result<Option<PredictiveScenarioSetRecord>> {
+        Ok(None)
+    }
+    async fn list_predictive_scenario_sets(
+        &self,
+        _owner_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<PredictiveScenarioSetRecord>> {
+        Ok(Vec::new())
+    }
+    async fn delete_predictive_scenario_set(&self, _id: &str, _owner_id: &str) -> Result<bool> {
+        Ok(false)
+    }
+    async fn save_predictive_stress_run(
+        &self,
+        _record: &PredictiveStressRunRecord,
+    ) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Predictive stress runs not supported by this store".to_string(),
+        ))
+    }
+    async fn get_predictive_stress_run(
+        &self,
+        _id: &str,
+        _owner_id: &str,
+    ) -> Result<Option<PredictiveStressRunRecord>> {
+        Ok(None)
+    }
+    async fn list_predictive_stress_runs(
+        &self,
+        _owner_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<PredictiveStressRunRecord>> {
+        Ok(Vec::new())
+    }
+    async fn save_predictive_forecast(&self, _record: &PredictiveForecastRecord) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Predictive stress forecasts not supported by this store".to_string(),
+        ))
+    }
+    async fn list_predictive_forecasts(
+        &self,
+        _owner_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<PredictiveForecastRecord>> {
+        Ok(Vec::new())
+    }
+    async fn update_predictive_forecast_outcome(
+        &self,
+        _id: &str,
+        _owner_id: &str,
+        _realized_loss_pct: f64,
+    ) -> Result<Option<PredictiveForecastRecord>> {
+        Ok(None)
+    }
+    async fn reserve_predictive_stress_budget(
+        &self,
+        _month_key: &str,
+        _owner_id: &str,
+        _amount_usd: f64,
+        _monthly_cap_usd: f64,
+    ) -> Result<bool> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Predictive stress budget accounting unavailable — refusing paid call (fail closed)."
+                .to_string(),
+        ))
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_predictive_stress_budget(
+        &self,
+        _month_key: &str,
+        _owner_id: &str,
+        _reserved_usd: f64,
+        _actual_usd: f64,
+        _tokens_in: u64,
+        _tokens_out: u64,
+        _calls: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn get_predictive_stress_usage(
+        &self,
+        _month_key: &str,
+        _owner_id: &str,
+    ) -> Result<PredictiveMonthlyUsageDoc> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Predictive stress budget status unavailable (fail closed).".to_string(),
+        ))
+    }
 }
 
 /// Optional progress sink used by SSE endpoints and scenario/decomposition orchestration.

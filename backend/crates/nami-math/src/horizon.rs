@@ -1479,6 +1479,8 @@ pub fn compute_horizon_path(input: &HorizonPathComputeInput<'_>) -> Result<Horiz
         portfolio_name: input.portfolio.name.clone(),
         portfolio_key: input.portfolio_key.to_string(),
         portfolio_holdings: input.portfolio.holdings.clone(),
+        portfolio_nav: None,
+        reporting_currency: None,
         as_of: input.as_of.format("%Y-%m-%d").to_string(),
         weight_mode: input.weight_mode,
         is_dollar_neutral,

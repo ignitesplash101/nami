@@ -1,0 +1,860 @@
+//! Transaction-aware portfolio performance, XIRR/MWR, TWR, drawdown, and attribution engine.
+//!
+//! Never fabricates historical performance when transaction or historical NAV records are
+//! absent: sets `data_basis` explicitly (`actual_transactions`, `snapshot_reconstructed`, or
+//! `insufficient_history`) and returns `None` for metrics that require unavailable history.
+
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::Datelike;
+use chrono::NaiveDate;
+use indexmap::IndexMap;
+use nami_core::wealth::{
+    MonthlyReturnCell, NavHistoryPoint, PerformanceAnalyticsResponse, PerformanceAttributionRow,
+    PortfolioValuationResponse, TransactionKind, TransactionRecord,
+};
+
+#[derive(Debug, Clone)]
+pub struct PerformanceInput<'a> {
+    pub scope_label: &'a str,
+    pub reporting_currency: &'a str,
+    pub as_of_date: NaiveDate,
+    pub current_valuation: Option<&'a PortfolioValuationResponse>,
+    pub transactions: &'a [TransactionRecord],
+    /// Historical dated NAV observations already converted into `reporting_currency`.
+    pub nav_observations: &'a [(NaiveDate, f64)],
+    /// `usd_per_unit` map for converting transaction amounts into `reporting_currency`.
+    pub usd_per_unit: &'a HashMap<String, f64>,
+    /// Optional dated benchmark price/index series for relative return, TE, and IR.
+    pub benchmark_series: Option<&'a [(NaiveDate, f64)]>,
+}
+
+fn convert_amount(
+    amount: f64,
+    from_ccy: &str,
+    to_ccy: &str,
+    tx_fx_to_usd: Option<f64>,
+    usd_per_unit: &HashMap<String, f64>,
+) -> f64 {
+    let from = from_ccy.trim().to_ascii_uppercase();
+    let to = to_ccy.trim().to_ascii_uppercase();
+    if from == to {
+        return amount;
+    }
+    let from_usd = tx_fx_to_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            if from == "USD" {
+                Some(1.0)
+            } else {
+                usd_per_unit.get(&from).copied()
+            }
+        });
+    let to_usd = if to == "USD" {
+        Some(1.0)
+    } else {
+        usd_per_unit.get(&to).copied()
+    };
+    match (from_usd, to_usd) {
+        (Some(f), Some(t)) if f > 0.0 && t > 0.0 => amount * (f / t),
+        _ => amount,
+    }
+}
+
+/// Solve annualized Money-Weighted Return (XIRR) for dated cashflows `(date, cf)` where
+/// contributions are negative and terminal value / withdrawals are positive.
+pub fn compute_xirr(cashflows: &[(NaiveDate, f64)]) -> Option<f64> {
+    if cashflows.len() < 2 {
+        return None;
+    }
+    let has_pos = cashflows.iter().any(|(_, c)| *c > 1e-9);
+    let has_neg = cashflows.iter().any(|(_, c)| *c < -1e-9);
+    if !has_pos || !has_neg {
+        return None;
+    }
+    let d0 = cashflows.iter().map(|(d, _)| *d).min()?;
+    let d_max = cashflows.iter().map(|(d, _)| *d).max()?;
+    if (d_max - d0).num_days() < 1 {
+        return None;
+    }
+
+    let items: Vec<(f64, f64)> = cashflows
+        .iter()
+        .map(|(d, cf)| (((*d - d0).num_days() as f64) / 365.25, *cf))
+        .collect();
+
+    let npv = |r: f64| -> f64 {
+        items
+            .iter()
+            .map(|(t, cf)| cf / (1.0 + r).powf(*t))
+            .sum::<f64>()
+    };
+    let d_npv = |r: f64| -> f64 {
+        items
+            .iter()
+            .map(|(t, cf)| -t * cf / (1.0 + r).powf(*t + 1.0))
+            .sum::<f64>()
+    };
+
+    // Attempt Newton-Raphson from several starting guesses.
+    for &init in &[0.08_f64, 0.0, -0.2, 0.25] {
+        let mut r = init;
+        for _ in 0..80 {
+            if r <= -0.995 || r > 50.0 || !r.is_finite() {
+                break;
+            }
+            let f = npv(r);
+            if f.abs() < 1e-7 {
+                return Some(r);
+            }
+            let df = d_npv(r);
+            if df.abs() < 1e-12 || !df.is_finite() {
+                break;
+            }
+            let step = (f / df).clamp(-0.5, 0.5);
+            r -= step;
+        }
+        if r > -0.995 && r <= 50.0 && npv(r).abs() < 1e-5 {
+            return Some(r);
+        }
+    }
+
+    // Robust bisection fallback over [-0.95, 10.0] using coarse sign-change scan.
+    let grid = [
+        -0.95, -0.80, -0.50, -0.25, -0.10, 0.0, 0.10, 0.25, 0.50, 1.0, 2.5, 5.0, 10.0,
+    ];
+    for w in grid.windows(2) {
+        let (mut lo, mut hi) = (w[0], w[1]);
+        let mut f_lo = npv(lo);
+        let f_hi = npv(hi);
+        if !f_lo.is_finite() || !f_hi.is_finite() {
+            continue;
+        }
+        if f_lo * f_hi <= 0.0 {
+            for _ in 0..100 {
+                let mid = 0.5 * (lo + hi);
+                let f_mid = npv(mid);
+                if f_mid.abs() < 1e-7 || (hi - lo) < 1e-9 {
+                    return Some(mid);
+                }
+                if f_lo * f_mid <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    f_lo = f_mid;
+                }
+            }
+            return Some(0.5 * (lo + hi));
+        }
+    }
+
+    None
+}
+
+#[derive(Default)]
+struct CostLotState {
+    shares: f64,
+    total_cost_reporting: f64,
+}
+
+/// Compute complete transaction-aware performance, drawdown, XIRR/TWR, and attribution analytics.
+pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> PerformanceAnalyticsResponse {
+    let mut txs: Vec<&TransactionRecord> = input.transactions.iter().collect();
+    txs.sort_by_key(|t| (t.trade_date, t.created_at));
+
+    let mut cost_lots: HashMap<(String, String), CostLotState> = HashMap::new();
+    let mut realized_by_ticker: HashMap<String, f64> = HashMap::new();
+    let mut income_by_ticker: HashMap<String, f64> = HashMap::new();
+
+    let mut realized_pnl = 0.0_f64;
+    let mut dividend_income = 0.0_f64;
+    let mut interest_income = 0.0_f64;
+    let mut total_fees = 0.0_f64;
+    let mut total_taxes = 0.0_f64;
+    let mut net_external_cashflows = 0.0_f64;
+
+    // External cashflows by date: +ve = inflow into portfolio (deposit/buy funded externally),
+    // -ve = outflow (withdrawal).
+    let mut ext_cf_by_date: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    let mut contributions_by_date: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    let mut withdrawals_by_date: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    let mut income_by_date: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    let mut xirr_cfs: Vec<(NaiveDate, f64)> = Vec::new();
+
+    for tx in &txs {
+        let amt = convert_amount(
+            tx.gross_amount.abs(),
+            &tx.currency,
+            input.reporting_currency,
+            tx.fx_rate_to_usd,
+            input.usd_per_unit,
+        );
+        let fee = convert_amount(
+            tx.fee.abs(),
+            &tx.currency,
+            input.reporting_currency,
+            tx.fx_rate_to_usd,
+            input.usd_per_unit,
+        );
+        let tax = convert_amount(
+            tx.tax.abs(),
+            &tx.currency,
+            input.reporting_currency,
+            tx.fx_rate_to_usd,
+            input.usd_per_unit,
+        );
+        total_fees += fee;
+        total_taxes += tax;
+
+        let ticker_key = tx.ticker.trim().to_ascii_uppercase();
+        let lot_key = (tx.portfolio_id.clone(), ticker_key.clone());
+
+        match tx.kind {
+            TransactionKind::Buy => {
+                let qty = tx.quantity.abs();
+                let cost = if amt > 0.0 {
+                    amt + fee
+                } else {
+                    qty * tx.price.unwrap_or(0.0).abs() + fee
+                };
+                let st = cost_lots.entry(lot_key).or_default();
+                st.shares += qty;
+                st.total_cost_reporting += cost;
+            }
+            TransactionKind::Sell => {
+                let qty = tx.quantity.abs();
+                let proceeds = (if amt > 0.0 {
+                    amt
+                } else {
+                    qty * tx.price.unwrap_or(0.0).abs()
+                }) - fee
+                    - tax;
+                let st = cost_lots.entry(lot_key).or_default();
+                if st.shares > 1e-12 && qty > 0.0 {
+                    let sold = qty.min(st.shares);
+                    let avg_cost = st.total_cost_reporting / st.shares;
+                    let cost_basis_sold = sold * avg_cost;
+                    let gain = proceeds - cost_basis_sold;
+                    realized_pnl += gain;
+                    *realized_by_ticker.entry(ticker_key).or_insert(0.0) += gain;
+                    st.shares = (st.shares - sold).max(0.0);
+                    st.total_cost_reporting = (st.total_cost_reporting - cost_basis_sold).max(0.0);
+                }
+            }
+            TransactionKind::Split => {
+                if tx.quantity.is_finite() && tx.quantity > 0.0 {
+                    let st = cost_lots.entry(lot_key).or_default();
+                    st.shares *= tx.quantity;
+                }
+            }
+            TransactionKind::Deposit => {
+                net_external_cashflows += amt;
+                *ext_cf_by_date.entry(tx.trade_date).or_insert(0.0) += amt;
+                *contributions_by_date.entry(tx.trade_date).or_insert(0.0) += amt;
+                xirr_cfs.push((tx.trade_date, -amt));
+            }
+            TransactionKind::Withdrawal => {
+                net_external_cashflows -= amt;
+                *ext_cf_by_date.entry(tx.trade_date).or_insert(0.0) -= amt;
+                *withdrawals_by_date.entry(tx.trade_date).or_insert(0.0) += amt;
+                xirr_cfs.push((tx.trade_date, amt));
+            }
+            TransactionKind::Dividend => {
+                let net_div = (amt - tax - fee).max(0.0);
+                dividend_income += net_div;
+                *income_by_date.entry(tx.trade_date).or_insert(0.0) += net_div;
+                if !ticker_key.is_empty() {
+                    *income_by_ticker.entry(ticker_key).or_insert(0.0) += net_div;
+                }
+            }
+            TransactionKind::Interest => {
+                let net_int = (amt - tax - fee).max(0.0);
+                interest_income += net_int;
+                *income_by_date.entry(tx.trade_date).or_insert(0.0) += net_int;
+                if !ticker_key.is_empty() {
+                    *income_by_ticker.entry(ticker_key).or_insert(0.0) += net_int;
+                }
+            }
+            TransactionKind::Fee => {
+                total_fees += amt;
+            }
+            TransactionKind::Tax => {
+                total_taxes += amt;
+            }
+            TransactionKind::Transfer
+            | TransactionKind::CorporateAction
+            | TransactionKind::FxConversion => {}
+        }
+    }
+
+    // Combine historical NAV observations + latest live MTM valuation.
+    let mut nav_map: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    for &(dt, nav) in input.nav_observations {
+        if nav.is_finite() {
+            nav_map.insert(dt, nav);
+        }
+    }
+    if let Some(val) = input.current_valuation {
+        if val.nav.is_finite() && val.nav.abs() > 0.0 {
+            nav_map.insert(input.as_of_date, val.nav);
+        }
+    }
+
+    let sorted_navs: Vec<(NaiveDate, f64)> = nav_map.into_iter().collect();
+    let has_txs = !txs.is_empty();
+    let (data_basis, data_basis_note) = if sorted_navs.len() >= 2 && has_txs {
+        (
+            "actual_transactions".to_string(),
+            format!(
+                "Computed from {} transaction record(s) and {} dated NAV observation(s).",
+                txs.len(),
+                sorted_navs.len()
+            ),
+        )
+    } else if sorted_navs.len() >= 2 {
+        (
+            "snapshot_reconstructed".to_string(),
+            format!(
+                "Reconstructed from {} dated portfolio/group snapshot NAV observation(s); record cashflow transactions for exact MWR/XIRR.",
+                sorted_navs.len()
+            ),
+        )
+    } else {
+        (
+            "insufficient_history".to_string(),
+            "Fewer than two dated NAV observations exist; save snapshots or record transactions over time to unlock historical TWR, drawdown, and monthly heatmaps. No historical returns were fabricated.".to_string(),
+        )
+    };
+
+    // Benchmark lookup helper (last observation <= date).
+    let bench_lookup = |dt: NaiveDate| -> Option<f64> {
+        let series = input.benchmark_series?;
+        let mut best: Option<f64> = None;
+        for &(bd, bp) in series {
+            if bd <= dt && bp.is_finite() && bp > 0.0 {
+                best = Some(bp);
+            }
+        }
+        best
+    };
+
+    // Build NAV history, sub-period TWR returns, drawdowns, and monthly returns.
+    let mut nav_history: Vec<NavHistoryPoint> = Vec::with_capacity(sorted_navs.len());
+    let mut sub_returns: Vec<(NaiveDate, NaiveDate, f64)> = Vec::new();
+    let mut bench_sub_returns: Vec<f64> = Vec::new();
+
+    let mut peak_twr_index = 1.0_f64;
+    let mut twr_index = 1.0_f64;
+    let mut max_drawdown = 0.0_f64;
+    let mut peak_date: Option<NaiveDate> = None;
+    let mut trough_date: Option<NaiveDate> = None;
+    let mut max_dd_peak_date: Option<NaiveDate> = None;
+    let mut recovery_days: Option<i64> = None;
+
+    let first_nav = sorted_navs.first().map(|(_, v)| *v).unwrap_or(0.0);
+    let first_bench = sorted_navs.first().and_then(|(d, _)| bench_lookup(*d));
+
+    for (idx, &(dt, nav)) in sorted_navs.iter().enumerate() {
+        let prev_dt = if idx > 0 {
+            Some(sorted_navs[idx - 1].0)
+        } else {
+            None
+        };
+
+        let period_cf: f64 = ext_cf_by_date
+            .iter()
+            .filter(|(d, _)| match prev_dt {
+                Some(pd) => **d > pd && **d <= dt,
+                None => **d <= dt,
+            })
+            .map(|(_, v)| *v)
+            .sum();
+
+        let running_contrib: f64 = contributions_by_date
+            .iter()
+            .filter(|(d, _)| **d <= dt)
+            .map(|(_, v)| *v)
+            .sum();
+        let running_withdraw: f64 = withdrawals_by_date
+            .iter()
+            .filter(|(d, _)| **d <= dt)
+            .map(|(_, v)| *v)
+            .sum();
+        let running_income: f64 = income_by_date
+            .iter()
+            .filter(|(d, _)| **d <= dt)
+            .map(|(_, v)| *v)
+            .sum();
+
+        if let Some(pd) = prev_dt {
+            let prev_nav = sorted_navs[idx - 1].1;
+            let denom = prev_nav + 0.5 * period_cf;
+            let r = if denom.abs() > 1e-9 {
+                (nav - prev_nav - period_cf) / denom
+            } else {
+                0.0
+            };
+            let clamped_r = r.clamp(-0.99, 10.0);
+            twr_index *= 1.0 + clamped_r;
+            sub_returns.push((pd, dt, clamped_r));
+
+            if let (Some(b0), Some(b1)) = (bench_lookup(pd), bench_lookup(dt)) {
+                if b0 > 0.0 {
+                    bench_sub_returns.push((b1 / b0) - 1.0);
+                }
+            }
+        } else {
+            peak_date = Some(dt);
+        }
+
+        if twr_index >= peak_twr_index {
+            if max_dd_peak_date.is_some() && recovery_days.is_none() {
+                if let Some(td) = trough_date {
+                    recovery_days = Some((dt - td).num_days().max(0));
+                }
+            }
+            peak_twr_index = twr_index;
+            peak_date = Some(dt);
+        }
+        let dd = if peak_twr_index > 0.0 {
+            (twr_index / peak_twr_index) - 1.0
+        } else {
+            0.0
+        };
+        if dd < max_drawdown {
+            max_drawdown = dd;
+            max_dd_peak_date = peak_date;
+            trough_date = Some(dt);
+            recovery_days = None;
+        }
+
+        let bench_indexed = match (first_bench, bench_lookup(dt)) {
+            (Some(b0), Some(bt)) if b0 > 0.0 && first_nav.abs() > 0.0 => {
+                Some(first_nav * (bt / b0))
+            }
+            _ => None,
+        };
+
+        let cum_gains = nav - first_nav - (running_contrib - running_withdraw);
+        nav_history.push(NavHistoryPoint {
+            date: dt.to_string(),
+            nav,
+            cumulative_contributions: running_contrib,
+            cumulative_withdrawals: running_withdraw,
+            cumulative_gains: cum_gains,
+            cumulative_income: running_income,
+            drawdown: dd,
+            benchmark_indexed: bench_indexed,
+        });
+    }
+
+    // Summary time-series metrics.
+    let twr_total = if !sub_returns.is_empty() {
+        Some(twr_index - 1.0)
+    } else {
+        None
+    };
+
+    let twr_annualized = match (twr_total, sorted_navs.first(), sorted_navs.last()) {
+        (Some(tot), Some((d0, _)), Some((d1, _))) if (*d1 - *d0).num_days() >= 30 && tot > -1.0 => {
+            let years = ((*d1 - *d0).num_days() as f64) / 365.25;
+            Some((1.0 + tot).powf(1.0 / years) - 1.0)
+        }
+        _ => None,
+    };
+
+    // XIRR: if we have starting NAV + cashflows + ending NAV, include initial NAV as negative outflow.
+    let mwr_xirr = if let (Some(&(d_first, v_first)), Some(&(d_last, v_last))) =
+        (sorted_navs.first(), sorted_navs.last())
+    {
+        if d_last > d_first {
+            let mut cfs = Vec::new();
+            if v_first > 0.0 {
+                cfs.push((d_first, -v_first));
+            }
+            for &(d, cf) in &xirr_cfs {
+                if d > d_first && d <= d_last {
+                    cfs.push((d, cf));
+                }
+            }
+            if v_last > 0.0 {
+                cfs.push((d_last, v_last));
+            }
+            compute_xirr(&cfs)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // MTD & YTD compounded sub-period returns.
+    let mtd_return = {
+        let month_rets: Vec<f64> = sub_returns
+            .iter()
+            .filter(|(_, d, _)| {
+                d.year() == input.as_of_date.year() && d.month() == input.as_of_date.month()
+            })
+            .map(|(_, _, r)| *r)
+            .collect();
+        if month_rets.is_empty() {
+            None
+        } else {
+            Some(month_rets.iter().fold(1.0, |acc, r| acc * (1.0 + r)) - 1.0)
+        }
+    };
+    let ytd_return = {
+        let yr_rets: Vec<f64> = sub_returns
+            .iter()
+            .filter(|(_, d, _)| d.year() == input.as_of_date.year())
+            .map(|(_, _, r)| *r)
+            .collect();
+        if yr_rets.is_empty() {
+            None
+        } else {
+            Some(yr_rets.iter().fold(1.0, |acc, r| acc * (1.0 + r)) - 1.0)
+        }
+    };
+
+    // Annualized vol, Sharpe, Sortino from sub-period returns.
+    let (annualized_vol, sharpe_ratio, sortino_ratio) = if sub_returns.len() >= 3 {
+        let avg_days = sub_returns
+            .iter()
+            .map(|(d0, d1, _)| ((*d1 - *d0).num_days().max(1)) as f64)
+            .sum::<f64>()
+            / (sub_returns.len() as f64);
+        let periods_per_year = (365.25 / avg_days).clamp(1.0, 252.0);
+        let rets: Vec<f64> = sub_returns.iter().map(|(_, _, r)| *r).collect();
+        let mean = rets.iter().sum::<f64>() / (rets.len() as f64);
+        let var =
+            rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / ((rets.len() - 1).max(1) as f64);
+        let vol_ann = var.sqrt() * periods_per_year.sqrt();
+        let down_var = rets.iter().map(|r| r.min(0.0).powi(2)).sum::<f64>() / (rets.len() as f64);
+        let down_ann = down_var.sqrt() * periods_per_year.sqrt();
+        let ann_ret = mean * periods_per_year;
+        let sharpe = if vol_ann > 1e-8 {
+            Some(ann_ret / vol_ann)
+        } else {
+            None
+        };
+        let sortino = if down_ann > 1e-8 {
+            Some(ann_ret / down_ann)
+        } else {
+            None
+        };
+        (Some(vol_ann), sharpe, sortino)
+    } else {
+        (None, None, None)
+    };
+
+    // Benchmark relative return, TE, IR.
+    let (benchmark_return, active_return, tracking_error, information_ratio) =
+        if let (Some(b0), Some(b1)) = (
+            first_bench,
+            sorted_navs.last().and_then(|(d, _)| bench_lookup(*d)),
+        ) {
+            let b_ret = if b0 > 0.0 {
+                Some((b1 / b0) - 1.0)
+            } else {
+                None
+            };
+            let act = match (twr_total, b_ret) {
+                (Some(t), Some(b)) => Some(t - b),
+                _ => None,
+            };
+            let (te, ir) = if bench_sub_returns.len() == sub_returns.len() && sub_returns.len() >= 3
+            {
+                let avg_days = sub_returns
+                    .iter()
+                    .map(|(d0, d1, _)| ((*d1 - *d0).num_days().max(1)) as f64)
+                    .sum::<f64>()
+                    / (sub_returns.len() as f64);
+                let ppy = (365.25 / avg_days).clamp(1.0, 252.0);
+                let diffs: Vec<f64> = sub_returns
+                    .iter()
+                    .zip(&bench_sub_returns)
+                    .map(|((_, _, r), b)| r - b)
+                    .collect();
+                let mean_d = diffs.iter().sum::<f64>() / (diffs.len() as f64);
+                let var_d = diffs.iter().map(|d| (d - mean_d).powi(2)).sum::<f64>()
+                    / ((diffs.len() - 1).max(1) as f64);
+                let te_ann = var_d.sqrt() * ppy.sqrt();
+                let ir_val = if te_ann > 1e-8 {
+                    Some((mean_d * ppy) / te_ann)
+                } else {
+                    None
+                };
+                (Some(te_ann), ir_val)
+            } else {
+                (None, None)
+            };
+            (b_ret, act, te, ir)
+        } else {
+            (None, None, None, None)
+        };
+
+    // Monthly return heatmap.
+    let mut monthly_map: BTreeMap<(i32, u32), f64> = BTreeMap::new();
+    for &(_, dt, r) in &sub_returns {
+        let entry = monthly_map.entry((dt.year(), dt.month())).or_insert(1.0);
+        *entry *= 1.0 + r;
+    }
+    let monthly_returns: Vec<MonthlyReturnCell> = monthly_map
+        .into_iter()
+        .map(|((year, month), gross)| MonthlyReturnCell {
+            year,
+            month,
+            return_pct: gross - 1.0,
+        })
+        .collect();
+
+    // Multi-dimensional attribution from current valuation + realized/income ledgers.
+    let mut attribution: Vec<PerformanceAttributionRow> = Vec::new();
+    let nav_denom = input
+        .current_valuation
+        .map(|v| v.nav.abs())
+        .filter(|v| *v > 1e-9)
+        .unwrap_or(1.0);
+
+    if let Some(val) = input.current_valuation {
+        let mut by_sec: IndexMap<String, (f64, f64, f64)> = IndexMap::new();
+        let mut by_sector: IndexMap<String, (f64, f64, f64)> = IndexMap::new();
+        let mut by_ccy: IndexMap<String, (f64, f64, f64)> = IndexMap::new();
+        let mut by_acct: IndexMap<String, (f64, f64, f64)> = IndexMap::new();
+        let mut by_tag: IndexMap<String, (f64, f64, f64)> = IndexMap::new();
+
+        let add_triplet =
+            |map: &mut IndexMap<String, (f64, f64, f64)>, key: String, u: f64, r: f64, inc: f64| {
+                let e = map.entry(key).or_insert((0.0, 0.0, 0.0));
+                e.0 += u;
+                e.1 += r;
+                e.2 += inc;
+            };
+
+        for p in &val.positions {
+            let tk = p.ticker.trim().to_ascii_uppercase();
+            let u = p.unrealized_pnl_reporting.unwrap_or(0.0);
+            let r = p.realized_pnl_reporting + realized_by_ticker.get(&tk).copied().unwrap_or(0.0);
+            let inc = p.income_reporting + income_by_ticker.get(&tk).copied().unwrap_or(0.0);
+            add_triplet(&mut by_sec, p.ticker.clone(), u, r, inc);
+            add_triplet(
+                &mut by_sector,
+                p.sector
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}", p.asset_class)),
+                u,
+                r,
+                inc,
+            );
+            add_triplet(&mut by_ccy, p.original_currency.clone(), u, r, inc);
+            add_triplet(
+                &mut by_acct,
+                p.account
+                    .clone()
+                    .unwrap_or_else(|| p.portfolio_name.clone()),
+                u,
+                r,
+                inc,
+            );
+            for t in &p.tags {
+                add_triplet(&mut by_tag, t.clone(), u, r, inc);
+            }
+        }
+
+        for (dim, map) in [
+            ("security", by_sec),
+            ("sector", by_sector),
+            ("currency", by_ccy),
+            ("account", by_acct),
+            ("tag", by_tag),
+        ] {
+            let mut rows: Vec<PerformanceAttributionRow> = map
+                .into_iter()
+                .map(|(key, (u, r, inc))| {
+                    let contrib = u + r + inc;
+                    PerformanceAttributionRow {
+                        dimension: dim.to_string(),
+                        key,
+                        contribution_reporting: contrib,
+                        contribution_pct: contrib / nav_denom,
+                        income_reporting: inc,
+                        realized_pnl_reporting: r,
+                        unrealized_pnl_reporting: u,
+                    }
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                b.contribution_reporting
+                    .abs()
+                    .total_cmp(&a.contribution_reporting.abs())
+            });
+            attribution.extend(rows);
+        }
+    }
+
+    PerformanceAnalyticsResponse {
+        scope_label: input.scope_label.to_string(),
+        reporting_currency: input.reporting_currency.to_string(),
+        as_of_date: input.as_of_date.to_string(),
+        data_basis,
+        data_basis_note,
+        twr_total,
+        twr_annualized,
+        mwr_xirr,
+        mtd_return,
+        ytd_return,
+        sharpe_ratio,
+        sortino_ratio,
+        annualized_vol,
+        max_drawdown: if sorted_navs.len() >= 2 {
+            Some(max_drawdown)
+        } else {
+            None
+        },
+        recovery_days,
+        benchmark_return,
+        active_return,
+        tracking_error,
+        information_ratio,
+        realized_pnl,
+        unrealized_pnl: input.current_valuation.and_then(|v| v.unrealized_pnl),
+        dividend_income,
+        interest_income,
+        total_fees,
+        total_taxes,
+        net_external_cashflows,
+        fx_attribution_reporting: input.current_valuation.and_then(|v| v.daily_fx_pnl),
+        nav_history,
+        monthly_returns,
+        attribution,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn xirr_recovers_known_annualized_rate() {
+        // Invest 10,000 on 2025-01-01, receive 11,000 on 2026-01-01 -> ~10.0% XIRR.
+        let cfs = vec![(d(2025, 1, 1), -10_000.0), (d(2026, 1, 1), 11_000.0)];
+        let r = compute_xirr(&cfs).unwrap();
+        assert!((r - 0.10).abs() < 1e-3, "got {r}");
+    }
+
+    #[test]
+    fn performance_engine_reconciles_twr_realized_pnl_and_honest_insufficient_history() {
+        let now = Utc::now();
+        let txs = vec![
+            TransactionRecord {
+                id: "tx1".into(),
+                portfolio_id: "pf1".into(),
+                position_id: None,
+                instrument_id: None,
+                ticker: "NVDA".into(),
+                kind: TransactionKind::Buy,
+                trade_date: d(2026, 1, 10),
+                quantity: 10.0,
+                price: Some(100.0),
+                gross_amount: 1_000.0,
+                fee: 5.0,
+                tax: 0.0,
+                currency: "USD".into(),
+                fx_rate_to_usd: Some(1.0),
+                account: None,
+                notes: String::new(),
+                source: None,
+                idempotency_key: None,
+                created_at: now,
+            },
+            TransactionRecord {
+                id: "tx2".into(),
+                portfolio_id: "pf1".into(),
+                position_id: None,
+                instrument_id: None,
+                ticker: "NVDA".into(),
+                kind: TransactionKind::Sell,
+                trade_date: d(2026, 3, 15),
+                quantity: 5.0,
+                price: Some(140.0),
+                gross_amount: 700.0,
+                fee: 5.0,
+                tax: 10.0,
+                currency: "USD".into(),
+                fx_rate_to_usd: Some(1.0),
+                account: None,
+                notes: String::new(),
+                source: None,
+                idempotency_key: None,
+                created_at: now,
+            },
+            TransactionRecord {
+                id: "tx3".into(),
+                portfolio_id: "pf1".into(),
+                position_id: None,
+                instrument_id: None,
+                ticker: "NVDA".into(),
+                kind: TransactionKind::Dividend,
+                trade_date: d(2026, 4, 1),
+                quantity: 0.0,
+                price: None,
+                gross_amount: 20.0,
+                fee: 0.0,
+                tax: 2.0,
+                currency: "USD".into(),
+                fx_rate_to_usd: Some(1.0),
+                account: None,
+                notes: String::new(),
+                source: None,
+                idempotency_key: None,
+                created_at: now,
+            },
+        ];
+
+        // 1) Insufficient history: must NOT fabricate TWR!
+        let usd_map = HashMap::new();
+        let res_empty = compute_performance_analytics(&PerformanceInput {
+            scope_label: "Synthetic",
+            reporting_currency: "USD",
+            as_of_date: d(2026, 6, 1),
+            current_valuation: None,
+            transactions: &txs,
+            nav_observations: &[(d(2026, 6, 1), 10_000.0)],
+            usd_per_unit: &usd_map,
+            benchmark_series: None,
+        });
+        assert_eq!(res_empty.data_basis, "insufficient_history");
+        assert!(res_empty.twr_total.is_none());
+        // Average cost = (1000 + 5) / 10 = 100.5; sold 5 shares cost = 502.5; net proceeds = 700 - 5 - 10 = 685 -> realized = 182.5
+        assert!((res_empty.realized_pnl - 182.5).abs() < 1e-6);
+        assert!((res_empty.dividend_income - 18.0).abs() < 1e-6);
+
+        // 2) With dated NAV series -> exact chain-linked TWR & drawdown
+        let navs = vec![
+            (d(2026, 1, 1), 10_000.0),
+            (d(2026, 2, 1), 12_000.0), // +20%
+            (d(2026, 3, 1), 10_800.0), // -10% drawdown
+            (d(2026, 4, 1), 12_960.0), // +20% -> recovered!
+        ];
+        let res = compute_performance_analytics(&PerformanceInput {
+            scope_label: "Synthetic",
+            reporting_currency: "USD",
+            as_of_date: d(2026, 4, 1),
+            current_valuation: None,
+            transactions: &txs,
+            nav_observations: &navs,
+            usd_per_unit: &usd_map,
+            benchmark_series: None,
+        });
+        assert_eq!(res.data_basis, "actual_transactions");
+        assert!((res.twr_total.unwrap() - 0.296).abs() < 1e-6);
+        assert!((res.max_drawdown.unwrap() - (-0.10)).abs() < 1e-6);
+        assert_eq!(res.recovery_days, Some(31));
+        assert_eq!(res.monthly_returns.len(), 3);
+    }
+}

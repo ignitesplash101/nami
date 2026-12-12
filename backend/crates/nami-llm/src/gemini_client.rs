@@ -128,6 +128,11 @@ pub fn build_vertex_request_body(req: &GenerateContentRequest) -> Value {
             );
         }
     }
+    if let Some(max_out) = req.max_output_tokens {
+        if max_out > 0 {
+            gen_cfg.insert("maxOutputTokens".to_string(), json!(max_out));
+        }
+    }
     if !gen_cfg.is_empty() {
         body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
     }
@@ -866,6 +871,7 @@ impl GeminiService {
             use_google_search: false,
             response_schema: Some(analog_selection_schema()),
             thinking_level: self.selection_thinking_level.clone(),
+            max_output_tokens: None,
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "analog selection")?;
@@ -887,6 +893,7 @@ impl GeminiService {
             use_google_search: false,
             response_schema: Some(decomposition_schema()),
             thinking_level: self.structured_thinking_level.clone(),
+            max_output_tokens: None,
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "decomposition")?;
@@ -917,6 +924,7 @@ impl GeminiService {
             use_google_search: false,
             response_schema: Some(shock_edit_schema()),
             thinking_level: self.structured_thinking_level.clone(),
+            max_output_tokens: None,
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "shock edit")?;
@@ -949,6 +957,7 @@ impl GeminiService {
             use_google_search: true,
             response_schema: None,
             thinking_level: None,
+            max_output_tokens: None,
         };
         let resp = self.transport.generate_content(&req).await?;
         let citations = extract_citations(&resp);
@@ -982,6 +991,7 @@ impl GeminiService {
             use_google_search: false,
             response_schema: None,
             thinking_level: None,
+            max_output_tokens: None,
         };
         let resp = self.transport.generate_content(&req).await?;
         Ok((resp.text.unwrap_or_default(), Vec::new()))
@@ -1014,6 +1024,7 @@ impl GeminiService {
             use_google_search: false,
             response_schema: Some(shock_proposal_schema()),
             thinking_level: self.structured_thinking_level.clone(),
+            max_output_tokens: None,
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "shock extraction")?;
@@ -1144,6 +1155,7 @@ Google Search, so current-market stress context cannot be returned."
             use_google_search: !req.is_backdated,
             response_schema: None,
             thinking_level: None,
+            max_output_tokens: None,
         };
         let narr_resp = self.transport.generate_content(&narrative_req).await?;
         let narrative = narr_resp.text.clone().unwrap_or_default();
@@ -1182,6 +1194,7 @@ Google Search, so current-market stress context cannot be returned."
                 use_google_search: false,
                 response_schema: Some(horizon_macro_proposal_schema()),
                 thinking_level: self.structured_thinking_level.clone(),
+                max_output_tokens: None,
             };
             let resp = self.transport.generate_content(&struct_req).await?;
             let text = require_json_text(&resp, "multi-horizon macro extraction")?;
@@ -1327,6 +1340,7 @@ mod tests {
             use_google_search: false,
             response_schema: None,
             thinking_level: None,
+            max_output_tokens: None,
         };
         assert_eq!(call_shape(&base), "plain");
 
@@ -1352,6 +1366,7 @@ mod tests {
             use_google_search: false,
             response_schema: Some(decomposition_schema()),
             thinking_level: Some("MEDIUM".to_string()),
+            max_output_tokens: None,
         };
         let body = build_vertex_request_body(&req);
         assert_eq!(body["contents"][0]["parts"][0]["text"], "hello");
@@ -1371,6 +1386,7 @@ mod tests {
             use_google_search: true,
             response_schema: None,
             thinking_level: None,
+            max_output_tokens: None,
         };
         let grounded_body = build_vertex_request_body(&grounded_req);
         assert_eq!(grounded_body["tools"], json!([{ "googleSearch": {} }]));
@@ -1562,6 +1578,7 @@ mod tests {
             use_google_search: false,
             response_schema: Some(json!({"type": "OBJECT"})),
             thinking_level: None,
+            max_output_tokens: None,
         };
         let resp = transport.generate_content(&req).await.unwrap();
         handle.await.unwrap();
@@ -1609,6 +1626,7 @@ mod tests {
             use_google_search: false,
             response_schema: None,
             thinking_level: None,
+            max_output_tokens: None,
         };
         let err = transport_400.generate_content(&req).await.unwrap_err();
         handle_400.await.unwrap();
@@ -2045,6 +2063,7 @@ mod tests {
             use_google_search: false,
             response_schema: None,
             thinking_level: None,
+            max_output_tokens: None,
         };
         let resp = transport.generate_content(&req).await.unwrap();
         handle.await.unwrap();
@@ -2082,6 +2101,7 @@ mod tests {
                 use_google_search: false,
                 response_schema: None,
                 thinking_level: None,
+                max_output_tokens: None,
             };
             let err = transport.generate_content(&req).await.unwrap_err();
             handle.await.unwrap();

@@ -107,10 +107,11 @@ fn normalize_optional_currency(raw: Option<&str>) -> Result<Option<String>, ApiE
         return Ok(None);
     };
     let upper = s.to_ascii_uppercase();
-    if upper != "USD" {
-        return Err(ApiError::unprocessable(
-            "Only USD reporting is supported in v1.",
-        ));
+    if !nami_data::SUPPORTED_CURRENCIES.contains(&upper.as_str()) {
+        return Err(ApiError::unprocessable(format!(
+            "Unsupported reporting currency '{upper}'. Supported: {}.",
+            nami_data::SUPPORTED_CURRENCIES.join(", ")
+        )));
     }
     Ok(Some(upper))
 }
@@ -229,11 +230,17 @@ pub async fn create_validated_portfolio(
         holdings_mode: body.holdings_mode,
         holdings,
         position_quantities,
+        positions: body.positions,
         benchmark,
         default_nav,
         reporting_currency,
         tags,
         is_default: body.is_default,
+        archived: body.archived,
+        account: body.account,
+        brokerage: body.brokerage,
+        tax_wrapper: body.tax_wrapper,
+        sort_order: body.sort_order,
     };
 
     let pid = state
@@ -324,6 +331,21 @@ pub async fn update_validated_portfolio(
         raw_quantities.as_ref(),
     )?;
     let is_default = body.is_default.unwrap_or(existing.is_default);
+    let positions = body.positions.unwrap_or(existing.positions);
+    let archived = body.archived.unwrap_or(existing.archived);
+    let account = match body.account {
+        Some(opt) => opt,
+        None => existing.account,
+    };
+    let brokerage = match body.brokerage {
+        Some(opt) => opt,
+        None => existing.brokerage,
+    };
+    let tax_wrapper = match body.tax_wrapper {
+        Some(opt) => opt,
+        None => existing.tax_wrapper,
+    };
+    let sort_order = body.sort_order.unwrap_or(existing.sort_order);
 
     let updated = SavedPortfolioRecord {
         id: existing.id.clone(),
@@ -336,11 +358,17 @@ pub async fn update_validated_portfolio(
         holdings_mode,
         holdings,
         position_quantities,
+        positions,
         benchmark,
         default_nav,
         reporting_currency,
         tags,
         is_default,
+        archived,
+        account,
+        brokerage,
+        tax_wrapper,
+        sort_order,
     };
 
     state
