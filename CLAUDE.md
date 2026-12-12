@@ -114,7 +114,8 @@ all 4 REQUIRED keys populated. Template: `.env.example`.
 ## Phase status
 
 Phases 0–68 implemented. Phase 68 adds SGD and HKD display rates and Singapore listing conversion.
- Phases 65–67 cover portfolio consistency, point-specific
+Releases also check traffic, readiness and public OAuth discovery after deployment.
+Phases 65–67 cover portfolio consistency, point-specific
 risk and exports, scenario discovery, comparison and startup performance. See the
 owning documents and phase log for details.
 

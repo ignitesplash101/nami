@@ -6,6 +6,8 @@ here → update this doc in the same commit.
 
 ## Gotchas
 
+- After both deployments, `verify-release` checks that the newest ready revision serves 100% of traffic. It checks public readiness, the source prompt version, both OAuth metadata documents and the unauthenticated MCP challenge. The probe uses no application credentials. A failed probe marks the build failed after deployment and does not roll traffic back.
+
 - **(Phase 64, 2026-12-12) Hardened non-root container, safe Cloud Build env updates, and least-privilege GitHub Actions.**
   - **`Dockerfile` & `.dockerignore`:** Runtime container runs as non-root `USER 10001:10001` and copies only `docs/methodology*.md` (excluding `docs/agents/` internal notes from the production image).
   - **`cloudbuild.yaml`:** Deploy step switched from `--set-env-vars` to `--update-env-vars` so manual Cloud Run env overrides (`PUBLIC_BASE_URL`, `MCP_ALLOWED_REDIRECT_HOSTS`, `MCP_API_KEY`) are never silently wiped on push deploys; `frontend-tests` now also runs `npm run test:budget`, `npm run build`, and `npm run bundle:check`; removed redundant `images:` section after explicit `push`.

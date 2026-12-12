@@ -111,6 +111,12 @@ steps:
       - --max-retries=2
       - --update-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},VERTEX_AI_LOCATION=global,GCS_BUCKET=nami-cache-${PROJECT_ID},ENVIRONMENT=prod,LOG_LEVEL=INFO
 
+  - id: verify-release
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    waitFor: ['deploy', 'deploy-curator-job']
+    entrypoint: python3
+    args: ['scripts/verify_release.py', '${_SERVICE}', '${_REGION}']
+
 # Pure-Rust release compile + parallel test gates on default e2-standard-2
 # (2,500 free build-minutes/month; omit paid E2_HIGHCPU_8).
 timeout: 2400s
