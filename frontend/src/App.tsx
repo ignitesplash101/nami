@@ -37,7 +37,12 @@ import { isCompletedUnlock, wrapWithDrawerClose } from "./railDrawerClose";
 import { useToasts } from "./toast";
 import { formatPercent, parseNav } from "./charts";
 import { useMarketMetadata } from "./state/useMarketMetadata";
-import { defaultCustomRows, holdingsFromRows } from "./holdings";
+import {
+  AUTO_SCENARIO_PROMPT_EN,
+  AUTO_SCENARIO_PROMPT_JA,
+  defaultCustomRows,
+  holdingsFromRows
+} from "./holdings";
 import type { HoldingRow, PortfolioMode, ScenarioDraftMode } from "./holdings";
 import { RailContent } from "./panels/RailContent";
 import { NAMI_GITHUB_URL, trackSelfHostClick } from "./panels/OpenSourceInterest";
@@ -177,7 +182,7 @@ export default function App() {
   const [scenarios, setScenarios] = useState<SampleScenario[]>([]);
   const [portfolioKey, setPortfolioKey] = useState("us_tech_growth");
   const [scenarioKey, setScenarioKey] = useState("ai_capex_unwind");
-  const [scenarioDraftMode, setScenarioDraftMode] = useState<ScenarioDraftMode>("sample");
+  const [scenarioDraftMode, setScenarioDraftMode] = useState<ScenarioDraftMode>("auto");
   const [portfolioMode, setPortfolioMode] = useState<PortfolioMode>("sample");
   const [customName, setCustomName] = useState("Custom Book");
   const [customRows, setCustomRows] = useState<HoldingRow[]>(defaultCustomRows);
@@ -497,8 +502,8 @@ export default function App() {
         bootSeededRef.current = true;
         setPortfolioKey(portfolioResponse[0]?.key ?? "us_tech_growth");
         setScenarioKey(scenarioResponse[0]?.key ?? "ai_capex_unwind");
-        setScenarioText(scenarioResponse[0]?.text ?? "");
-        setScenarioDraftMode("sample");
+        setScenarioText("");
+        setScenarioDraftMode("auto");
       }
       setBootFailed(false);
       if (lastFailedActionRef.current === "boot") {
@@ -948,6 +953,7 @@ export default function App() {
 
   function handleScenarioTextChange(text: string) {
     setScenarioText(text);
+    if (scenarioDraftMode === "auto") return;
     const trimmed = text.trim();
     const matchesSample =
       trimmed === selectedScenario?.text.trim() ||
@@ -1026,6 +1032,13 @@ export default function App() {
     ])
   ]), [asOfDate, portfolioMode, activeSavedPortfolio, portfolioKey, customName, customBenchmark, customUnits, customRows]);
 
+  function buildAutoScenarioText(): string {
+    const base = lang === "ja" ? AUTO_SCENARIO_PROMPT_JA : AUTO_SCENARIO_PROMPT_EN;
+    const hint = scenarioText.trim();
+    if (!hint) return base;
+    return lang === "ja" ? `${base} 特に着目するテーマ: ${hint}` : `${base} Focus angle: ${hint}`;
+  }
+
   function buildRunPayload() {
     if (!access || (scenarioDraftMode === "custom" && !scenarioLength(scenarioText).valid)) {
       scenarioTextareaRef.current?.focus();
@@ -1041,9 +1054,11 @@ export default function App() {
     // `sample_scenario_key` for BOTH admins and visitors so the server resolves
     // the canonical sample text and shares one cache key across modes.
     const adminScenarioFields =
-      scenarioDraftMode === "sample" && selectedScenario
-        ? { sample_scenario_key: scenarioKey }
-        : { scenario_text: scenarioText.trim() };
+      scenarioDraftMode === "auto"
+        ? { scenario_text: buildAutoScenarioText() }
+        : scenarioDraftMode === "sample" && selectedScenario
+          ? { sample_scenario_key: scenarioKey }
+          : { scenario_text: scenarioText.trim() };
     const baseAdmin = activeGroup
       ? {
           ...adminScenarioFields,
@@ -1087,17 +1102,23 @@ export default function App() {
         };
     return isAdmin
       ? baseAdmin
-      : scenarioDraftMode === "custom"
+      : scenarioDraftMode === "auto"
         ? {
-            scenario_text: scenarioText.trim(),
+            scenario_text: buildAutoScenarioText(),
             portfolio_key: portfolioKey,
             ...langField
           }
-        : {
-            sample_scenario_key: scenarioKey,
-            portfolio_key: portfolioKey,
-            ...langField
-          };
+        : scenarioDraftMode === "custom"
+          ? {
+              scenario_text: scenarioText.trim(),
+              portfolio_key: portfolioKey,
+              ...langField
+            }
+          : {
+              sample_scenario_key: scenarioKey,
+              portfolio_key: portfolioKey,
+              ...langField
+            };
   }
 
   // A completed RUN resets the canonical + attribution and surfaces dollars by
@@ -1246,6 +1267,10 @@ export default function App() {
   const hasResult = resultEnvelope != null;
   const hasReproducibility = Boolean(resultEnvelope?.reproducibility);
   const openBookArea = useCallback(() => setActiveArea("book"), []);
+  const setAutoDraftMode = useCallback(() => {
+    setScenarioDraftMode("auto");
+    setScenarioText("");
+  }, []);
   const setCustomDraftMode = useCallback(() => setScenarioDraftMode("custom"), []);
   const handleForbidden = useCallback(() => void refreshAccess().catch(() => {}), [refreshAccess]);
   const handleSelectCurrency = useCallback(
@@ -1607,9 +1632,17 @@ export default function App() {
       activeBookKey !== res.portfolio_key ||
       (activeBookKey === "custom" && activeBookLabel !== res.portfolio_name);
     const composerCanonical =
-      scenarioDraftMode === "sample" && selectedScenario
-        ? selectedScenario.text.trim()
-        : scenarioText.trim();
+      scenarioDraftMode === "auto"
+        ? (scenarioText.trim()
+            ? lang === "ja"
+              ? `${AUTO_SCENARIO_PROMPT_JA} 特に着目するテーマ: ${scenarioText.trim()}`
+              : `${AUTO_SCENARIO_PROMPT_EN} Focus angle: ${scenarioText.trim()}`
+            : lang === "ja"
+              ? AUTO_SCENARIO_PROMPT_JA
+              : AUTO_SCENARIO_PROMPT_EN)
+        : scenarioDraftMode === "sample" && selectedScenario
+          ? selectedScenario.text.trim()
+          : scenarioText.trim();
     const scenarioChanged =
       composerCanonical !== res.scenario_text.trim();
     if (inputsChanged && !portfolioChanged) {
@@ -1659,6 +1692,7 @@ export default function App() {
         scenarioKey={scenarioKey}
         scenarioDraftMode={scenarioDraftMode}
         onSelectScenario={handleScenarioSeed}
+        onSetAutoMode={setAutoDraftMode}
         onSetCustomMode={setCustomDraftMode}
         scenarioText={scenarioText}
         setScenarioText={handleScenarioTextChange}

@@ -14,7 +14,7 @@ import type {
   UnifiedPortfolioSelector
 } from "../types";
 import { evaluateRiskAnalytics, runReverseStress, runStressMatrix } from "../wealthApi";
-import { fmtMoney, fmtPct, fmtSignedMoney } from "../wealthFormat";
+import { filterDisplayTags, fmtMoney, fmtPct, fmtSignedMoney } from "../wealthFormat";
 
 export function AdminRiskTab({
   selector,
@@ -38,6 +38,7 @@ export function AdminRiskTab({
   const [varHorizonWeeks, setVarHorizonWeeks] = useState<number>(4);
   const [breakdownMode, setBreakdownMode] = useState<"position" | "tag">("position");
   const [breakdownUnit, setBreakdownUnit] = useState<"amt" | "pct">("amt");
+  const [showImportTags, setShowImportTags] = useState(false);
 
   // Reverse stress state
   const [targetLossPct, setTargetLossPct] = useState("15");
@@ -136,20 +137,23 @@ export function AdminRiskTab({
     if (breakdownMode === "position") {
       return [...pts]
         .sort((a, b) => b.risk_contribution_share - a.risk_contribution_share)
-        .map((p) => ({
-          id: p.ticker,
-          label: p.ticker,
-          sub: p.tags.length > 0 ? p.tags.map((t) => `#${t}`).join(" ") : p.sector || "",
-          count: 1,
-          mtm: p.mtm_reporting ?? null,
-          weight: p.weight,
-          riskShare: p.risk_contribution_share,
-          ratio: p.risk_to_capital_ratio,
-          compVar95Amt: var95Amt != null ? p.risk_contribution_share * Math.abs(var95Amt) : null,
-          compVar95Pct: p.risk_contribution_share * var95Pct,
-          compEs99Amt: es99Amt != null ? p.risk_contribution_share * Math.abs(es99Amt) : null,
-          compEs99Pct: p.risk_contribution_share * es99Pct
-        }));
+        .map((p) => {
+          const cleanTags = filterDisplayTags(p.tags, showImportTags);
+          return {
+            id: p.ticker,
+            label: p.ticker,
+            sub: cleanTags.length > 0 ? cleanTags.slice(0, 3).map((t) => `#${t}`).join(" ") : p.sector || "",
+            count: 1,
+            mtm: p.mtm_reporting ?? null,
+            weight: p.weight,
+            riskShare: p.risk_contribution_share,
+            ratio: p.risk_to_capital_ratio,
+            compVar95Amt: var95Amt != null ? p.risk_contribution_share * Math.abs(var95Amt) : null,
+            compVar95Pct: p.risk_contribution_share * var95Pct,
+            compEs99Amt: es99Amt != null ? p.risk_contribution_share * Math.abs(es99Amt) : null,
+            compEs99Pct: p.risk_contribution_share * es99Pct
+          };
+        });
     }
 
     const buckets = new Map<
@@ -157,7 +161,8 @@ export function AdminRiskTab({
       { count: number; mtm: number; hasMtm: boolean; weight: number; riskShare: number }
     >();
     for (const p of pts) {
-      const tagKeys = p.tags.length > 0 ? p.tags : ["Untagged"];
+      const cleanTags = filterDisplayTags(p.tags, showImportTags);
+      const tagKeys = cleanTags.length > 0 ? cleanTags : ["Untagged"];
       for (const tg of tagKeys) {
         const cur = buckets.get(tg) ?? { count: 0, mtm: 0, hasMtm: false, weight: 0, riskShare: 0 };
         cur.count += 1;
@@ -186,7 +191,7 @@ export function AdminRiskTab({
         compEs99Pct: b.riskShare * es99Pct
       }))
       .sort((a, b) => b.riskShare - a.riskShare);
-  }, [risk, pts, breakdownMode]);
+  }, [risk, pts, breakdownMode, showImportTags]);
 
   return (
     <div className="wm-risk-tab">
@@ -454,6 +459,14 @@ export function AdminRiskTab({
                   </p>
                 </div>
                 <div className="wm-inline-row">
+                  <label className="wm-check-label" style={{ fontSize: "0.74rem" }}>
+                    <input
+                      type="checkbox"
+                      checked={showImportTags}
+                      onChange={(e) => setShowImportTags(e.target.checked)}
+                    />
+                    {lang === "ja" ? "取込タグ表示" : "Show import tags"}
+                  </label>
                   <button
                     type="button"
                     className={`wm-tab${breakdownMode === "position" ? " is-active" : ""}`}

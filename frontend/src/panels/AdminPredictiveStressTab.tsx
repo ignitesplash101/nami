@@ -1,13 +1,14 @@
-/** Strictly admin-only, feature-flagged Predictive Stress Testing Workbench.
+/** Strictly admin-only, feature-flagged 1-Week Monte Carlo VaR & Predictive Stress Studio.
  *
- * Guarantees:
+ * UX & Cost Guarantees:
  * - Lazy-loaded ONLY when `isAdmin && predictiveStressEnabled` (0 bytes for visitors).
  * - Opening this tab, reading history, or changing holdings NEVER triggers paid AI calls.
- * - Three explicit actions:
- *   1. Run statistical FHS baseline (No AI, $0)
- *   2. Refresh scenario set with Gemini (Paid, pre-dispatch cost estimate shown first) + No-AI fallback
- *   3. Replay saved scenario set on exact seeded paths (No AI, $0)
- * - Uses Kuroshio/Washi CSS design tokens only (zero hardcoded hex/rgba literals).
+ * - Defaults to Autonomous AI ("Auto — AI picks today's most likely 1W risks") with zero
+ *   hardcoded theme prompts, and automatically replays freshly generated AI scenarios onto
+ *   the active book in one click so results appear immediately above the fold.
+ * - Power controls (100k paths, seed, multi-book compare, Before/After edits, weights,
+ *   diagnostics, walk-forward ledger) stay 1 click away in collapsible drawers.
+ * - Uses Kuroshio/Washi CSS design tokens only.
  */
 import { scaleLinear } from "d3-scale";
 import {
@@ -30,7 +31,7 @@ import type {
   SavedPortfolioRecord,
   UnifiedPortfolioSelector
 } from "../types";
-import { fmtMoney, fmtPct, fmtSignedMoney } from "../wealthFormat";
+import { filterDisplayTags, fmtMoney, fmtPct, fmtSignedMoney } from "../wealthFormat";
 import {
   deletePredictiveScenarioSet,
   estimatePredictiveStressRefresh,
@@ -55,7 +56,8 @@ import type {
   PredictiveStressStatus
 } from "../predictiveStressApi";
 
-type DriverSubTab = "positions" | "factors" | "currencies" | "tags";
+type DriverSubTab = "positions" | "tags" | "factors" | "currencies";
+type FocusMode = "auto" | "custom";
 
 export interface AdminPredictiveStressTabProps {
   selector: UnifiedPortfolioSelector;
@@ -90,22 +92,22 @@ export function AdminPredictiveStressTab({
   const [activeBookIdx, setActiveBookIdx] = useState(0);
   const [activeMetricKey, setActiveMetricKey] = useState<string>("baseline");
   const [driverTab, setDriverTab] = useState<DriverSubTab>("positions");
+  const [showImportTags, setShowImportTags] = useState(false);
 
-  // Controls
+  // Focus mode defaults to Auto (AI chooses today's most likely 1W market risks)
+  const [focusMode, setFocusMode] = useState<FocusMode>("auto");
+  const [themePrompt, setThemePrompt] = useState("");
+
+  // Power controls (inside collapsible Options drawer)
   const [tier, setTier] = useState<"preview" | "detailed">("preview");
   const [seedInput, setSeedInput] = useState("42");
-  const [themePrompt, setThemePrompt] = useState(
-    "Semiconductor earnings shock combined with sharp yen appreciation and global rates repricing"
-  );
   const [allowStaleReplay, setAllowStaleReplay] = useState(false);
   const [customThresholdAmt, setCustomThresholdAmt] = useState("");
   const [selectedExtraBookIds, setSelectedExtraBookIds] = useState<string[]>([]);
-
-  // Optional explicit user scenario weights (judgmental mixture — off by default)
   const [useJudgmentalMixture, setUseJudgmentalMixture] = useState(false);
   const [weightInputs, setWeightInputs] = useState<Record<string, string>>({});
 
-  // Non-destructive Before/After hypothetical edits (never alters saved holdings)
+  // Non-destructive Before/After hypothetical edits
   const [edits, setEdits] = useState<HypotheticalPositionEdit[]>([]);
   const [editAction, setEditAction] = useState<HypotheticalPositionEdit["action"]>("add_cash");
   const [editTicker, setEditTicker] = useState("CASH");
@@ -135,7 +137,11 @@ export function AdminPredictiveStressTab({
       setRuns(runList);
       setForecasts(fc);
       setSelectedSetId((prev) => (prev && sets.some((s) => s.id === prev) ? prev : sets[0]?.id ?? ""));
-      setActiveRun((prev) => prev ?? runList[0] ?? null);
+      setActiveRun((prev) => {
+        if (prev) return prev;
+        // Prefer the most recent run that actually includes conditional scenarios if available
+        return runList.find((r) => (r.books[0]?.conditional_scenarios.length ?? 0) > 0) ?? runList[0] ?? null;
+      });
     } catch (exc) {
       if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
       setError(exc instanceof Error ? exc.message : "Failed to load Predictive Stress state.");
@@ -151,7 +157,6 @@ export function AdminPredictiveStressTab({
     [scenarioSets, selectedSetId]
   );
 
-  // Build selected book selectors (primary active selector + any extra checked saved books/groups)
   const buildBookSelectors = useCallback((): UnifiedPortfolioSelector[] => {
     const out: UnifiedPortfolioSelector[] = [{ ...selector, reporting_currency: currency }];
     for (const id of selectedExtraBookIds) {
@@ -169,13 +174,16 @@ export function AdminPredictiveStressTab({
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 42;
   }, [seedInput]);
 
+  const effectiveThemePrompt =
+    focusMode === "custom" && themePrompt.trim() ? themePrompt.trim() : undefined;
+
   async function handleEstimateRefresh() {
     setBusyAction("estimate");
     setError(null);
     try {
       const est = await estimatePredictiveStressRefresh({
         horizon_weeks: 1.0,
-        theme_prompt: themePrompt.trim() || undefined
+        theme_prompt: effectiveThemePrompt
       });
       setEstimate(est);
     } catch (exc) {
@@ -183,6 +191,38 @@ export function AdminPredictiveStressTab({
     } finally {
       setBusyAction(null);
     }
+  }
+
+  async function executeReplayForSet(targetSet: PredictiveScenarioSetRecord) {
+    let weightsPayload: Record<string, number> | undefined;
+    if (useJudgmentalMixture) {
+      weightsPayload = {};
+      const bW = Number(weightInputs.baseline ?? "0.6");
+      if (Number.isFinite(bW) && bW > 0) weightsPayload.baseline = bW;
+      for (const sc of targetSet.scenarios) {
+        const w = Number(weightInputs[sc.scenario_id] ?? "0");
+        if (Number.isFinite(w) && w > 0) weightsPayload[sc.scenario_id] = w;
+      }
+    }
+    const thrAmt = Number(customThresholdAmt);
+    const run = await replayPredictiveStress({
+      scenario_set_id: targetSet.id,
+      selectors: buildBookSelectors(),
+      scenario_weights: weightsPayload,
+      tier,
+      seed: parsedSeed,
+      reporting_currency: currency,
+      threshold_loss_reporting: Number.isFinite(thrAmt) && thrAmt > 0 ? thrAmt : undefined,
+      hypothetical_edits: edits,
+      hypothetical_label: edits.length > 0 ? "Proposed position change" : undefined,
+      allow_stale_replay: allowStaleReplay
+    });
+    setActiveRun(run);
+    setActiveBookIdx(0);
+    setActiveMetricKey(run.books[0]?.conditional_scenarios[0]?.scenario_id ?? "baseline");
+    setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)].slice(0, 20));
+    void listPredictiveForecasts(60).then(setForecasts).catch(() => {});
+    return run;
   }
 
   async function handleRunBaseline() {
@@ -208,8 +248,8 @@ export function AdminPredictiveStressTab({
       setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)].slice(0, 20));
       setNotice(
         isJa
-          ? `AI課金ゼロでベースライン計算を完了しました（${run.settings.num_paths.toLocaleString()}パス・${run.runtime_ms}ms）。`
-          : `Completed zero-AI FHS baseline (${run.settings.num_paths.toLocaleString()} paths, seed ${run.seed}, ${run.runtime_ms}ms).`
+          ? `統計ベースラインVaRを算出しました（$0 · ${run.settings.num_paths.toLocaleString()}パス · ${run.runtime_ms}ms）。`
+          : `Computed 1W Statistical FHS VaR ($0 · ${run.settings.num_paths.toLocaleString()} paths · ${run.runtime_ms}ms).`
       );
       void listPredictiveForecasts(60).then(setForecasts).catch(() => {});
     } catch (exc) {
@@ -220,14 +260,16 @@ export function AdminPredictiveStressTab({
     }
   }
 
-  async function handleRefreshScenarios(useFallbackNoAi: boolean) {
+  /** One-click flow: generates fresh scenarios (Auto AI or No-AI Fallback) AND immediately
+   *  runs the $0 seeded Monte Carlo replay on the active book so results appear right away. */
+  async function handleGenerateAndRun(useFallbackNoAi: boolean) {
     setBusyAction(useFallbackNoAi ? "fallback" : "refresh");
     setError(null);
     setNotice(null);
     try {
       const res = await refreshPredictiveScenarioSet({
         horizon_weeks: 1.0,
-        theme_prompt: themePrompt.trim() || undefined,
+        theme_prompt: effectiveThemePrompt,
         enable_search: false,
         use_fallback_no_ai: useFallbackNoAi,
         scenario_count_target: 3
@@ -235,19 +277,27 @@ export function AdminPredictiveStressTab({
       const rec = res.scenario_set;
       setScenarioSets((prev) => [rec, ...prev.filter((s) => s.id !== rec.id)]);
       setSelectedSetId(rec.id);
+
+      // Immediately price those scenarios on the active book with $0 seeded Monte Carlo
+      const run = await executeReplayForSet(rec);
       setNotice(
         useFallbackNoAi
           ? isJa
-            ? `AIなし決定論フォールバックで${rec.scenarios.length}シナリオを作成・保存しました（$0）。`
-            : `Saved zero-AI deterministic fallback set (${rec.scenarios.length} coherent scenarios, $0 spend).`
+            ? `AIなしフォールバックで${rec.scenarios.length}シナリオを生成し、即時シミュレーションしました（$0 · ${run.runtime_ms}ms）。`
+            : `Generated ${rec.scenarios.length} zero-AI scenarios and ran Monte Carlo immediately ($0 · ${run.runtime_ms}ms).`
           : isJa
-            ? `Geminiで${rec.scenarios.length}シナリオを更新しました（呼出${rec.cost_telemetry.paid_calls}回・推定$${rec.cost_telemetry.estimated_spend_usd.toFixed(4)}・月残高$${rec.cost_telemetry.remaining_monthly_budget_usd.toFixed(2)}）。`
-            : `Refreshed ${rec.scenarios.length} validated scenarios (${rec.cost_telemetry.paid_calls} paid call(s), est. $${rec.cost_telemetry.estimated_spend_usd.toFixed(4)}, monthly remaining $${rec.cost_telemetry.remaining_monthly_budget_usd.toFixed(2)}).`
+            ? `Geminiが足元の最有力リスク${rec.scenarios.length}件を提案し、即時シミュレーションしました（推定$${rec.cost_telemetry.estimated_spend_usd.toFixed(4)} · 月残高$${rec.cost_telemetry.remaining_monthly_budget_usd.toFixed(2)}）。`
+            : `Gemini proposed ${rec.scenarios.length} regime-matched scenarios and simulated them immediately (est. $${rec.cost_telemetry.estimated_spend_usd.toFixed(4)}, monthly remaining $${rec.cost_telemetry.remaining_monthly_budget_usd.toFixed(2)}).`
       );
-      void loadReadOnlyState();
+      void Promise.all([getPredictiveStressStatus(), estimatePredictiveStressRefresh({ horizon_weeks: 1.0 })])
+        .then(([st, est]) => {
+          setStatus(st);
+          setEstimate(est);
+        })
+        .catch(() => {});
     } catch (exc) {
       if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
-      setError(exc instanceof Error ? exc.message : "Scenario set refresh failed.");
+      setError(exc instanceof Error ? exc.message : "Scenario generation failed.");
     } finally {
       setBusyAction(null);
     }
@@ -259,39 +309,12 @@ export function AdminPredictiveStressTab({
     setError(null);
     setNotice(null);
     try {
-      let weightsPayload: Record<string, number> | undefined;
-      if (useJudgmentalMixture) {
-        weightsPayload = {};
-        const bW = Number(weightInputs.baseline ?? "0.6");
-        if (Number.isFinite(bW) && bW > 0) weightsPayload.baseline = bW;
-        for (const sc of selectedSet.scenarios) {
-          const w = Number(weightInputs[sc.scenario_id] ?? "0");
-          if (Number.isFinite(w) && w > 0) weightsPayload[sc.scenario_id] = w;
-        }
-      }
-      const thrAmt = Number(customThresholdAmt);
-      const run = await replayPredictiveStress({
-        scenario_set_id: selectedSet.id,
-        selectors: buildBookSelectors(),
-        scenario_weights: weightsPayload,
-        tier,
-        seed: parsedSeed,
-        reporting_currency: currency,
-        threshold_loss_reporting: Number.isFinite(thrAmt) && thrAmt > 0 ? thrAmt : undefined,
-        hypothetical_edits: edits,
-        hypothetical_label: edits.length > 0 ? "Proposed position change" : undefined,
-        allow_stale_replay: allowStaleReplay
-      });
-      setActiveRun(run);
-      setActiveBookIdx(0);
-      setActiveMetricKey(run.books[0]?.conditional_scenarios[0]?.scenario_id ?? "baseline");
-      setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)].slice(0, 20));
+      const run = await executeReplayForSet(selectedSet);
       setNotice(
         isJa
-          ? `保存済みシナリオセットをAI課金ゼロでリプレイしました（seed=${run.seed}・${run.settings.num_paths.toLocaleString()}パス・${run.runtime_ms}ms）。`
-          : `Replayed saved set '${selectedSet.id}' with $0 AI spend (seed ${run.seed}, ${run.settings.num_paths.toLocaleString()} paths, ${run.runtime_ms}ms).`
+          ? `保存済み${selectedSet.scenarios.length}シナリオをリプレイしました（$0 · ${run.settings.num_paths.toLocaleString()}パス · ${run.runtime_ms}ms）。`
+          : `Replayed ${selectedSet.scenarios.length} saved scenarios on ${run.books[0]?.book_name ?? "book"} ($0 · ${run.settings.num_paths.toLocaleString()} paths · ${run.runtime_ms}ms).`
       );
-      void listPredictiveForecasts(60).then(setForecasts).catch(() => {});
     } catch (exc) {
       if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
       setError(exc instanceof Error ? exc.message : "Scenario replay failed.");
@@ -348,82 +371,196 @@ export function AdminPredictiveStressTab({
     );
   }, [activeBook, activeMetricKey]);
 
+  // Find matching scenario spec for the currently selected distribution (shows exact hypothesis & factor shocks inline!)
+  const activeScenarioSpec = useMemo(() => {
+    if (!activeMetric?.scenario_id) return null;
+    for (const s of scenarioSets) {
+      const match = s.scenarios.find((sc) => sc.scenario_id === activeMetric.scenario_id);
+      if (match) return match;
+    }
+    return null;
+  }, [activeMetric?.scenario_id, scenarioSets]);
+
   const ccy = activeBook?.reporting_currency ?? currency;
+
+  const visibleTagDrivers = useMemo(() => {
+    const raw = activeMetric?.tail_drivers.tags ?? [];
+    if (showImportTags) return raw;
+    const clean = raw.filter((t) => filterDisplayTags([t.tag], false).length > 0);
+    return clean.length > 0 ? clean : raw;
+  }, [activeMetric?.tail_drivers.tags, showImportTags]);
+
+  const hasSavedScenariosNotInActiveRun =
+    Boolean(selectedSet && selectedSet.scenarios.length > 0) &&
+    Boolean(activeBook && activeBook.conditional_scenarios.length === 0);
 
   return (
     <div className="ps-workbench">
-      {/* Experimental & Anti-Optimization Guard Banner */}
-      <div className="result-card ps-banner" role="note">
-        <div className="wm-inline-row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
-          <div>
+      {/* Compact Single-Card Command Header (Results stay immediately above the fold) */}
+      <section className="result-card ps-banner">
+        <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+          <div className="wm-inline-row" style={{ gap: 10 }}>
             <strong>
-              <ShieldAlert size={15} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              {isJa
-                ? "実験的機能：予測ストレステスト（1週間 FHS + 条件付きモンテカルロ）"
-                : "Experimental: Predictive Stress Testing (1W FHS + Conditional Monte Carlo)"}
+              {activeScopeLabel ?? (isJa ? "対象ポートフォリオ" : "Active Book")}
             </strong>
-            <p className="muted" style={{ margin: "4px 0 0", fontSize: "0.8rem" }}>
-              {status?.disclaimer ??
-                "Conditional loss quantiles and scenario-weighted mixtures are NOT calibrated predictive portfolio VaR and are excluded from automated optimization."}
-            </p>
+            {activeMtmNav != null && activeMtmNav > 0 ? (
+              <span className="meta-pill">
+                NAV: <strong>{fmtMoney(activeMtmNav, currency)}</strong>
+              </span>
+            ) : null}
+            <span className="meta-pill">{currency}</span>
           </div>
           {status ? (
             <div className="ps-budget-pills">
               <span className="meta-pill">
-                {isJa ? "月次予算残" : "Monthly budget"}:{" "}
+                {isJa ? "月次AI予算" : "Monthly budget"}:{" "}
                 <strong>${status.monthly_remaining_usd.toFixed(2)}</strong> / ${status.monthly_cap_usd.toFixed(2)}
               </span>
-              <span className="meta-pill">
-                {isJa ? "1回上限" : "Refresh cap"}: ${status.max_refresh_usd.toFixed(2)} · Max {status.max_attempts_per_refresh} tries
-              </span>
-              <span className="meta-pill">
-                {isJa ? "検索課金" : "Paid search"}: {status.search_allowed ? "Opt-in" : "OFF"}
-              </span>
+              {estimate ? (
+                <span className="meta-pill">
+                  Est. <strong>${estimate.estimated_cost_per_attempt_usd.toFixed(4)}</strong>/run
+                </span>
+              ) : null}
             </div>
           ) : null}
         </div>
-      </div>
 
-      {error ? <p className="down" role="alert">{error}</p> : null}
-      {notice ? <p className="up" role="status">{notice}</p> : null}
-
-      {/* Active Target Book Context Bar */}
-      {activeScopeLabel ? (
-        <div className="wm-mtm-bar" style={{ marginBottom: 0 }}>
-          <span>
-            {isJa ? "対象ブック" : "Active target"}: <strong>{activeScopeLabel}</strong>
-          </span>
-          {activeMtmNav != null && activeMtmNav > 0 ? (
-            <span>
-              {isJa ? "ライブMTM純資産" : "Live MTM NAV"}:{" "}
-              <strong>{fmtMoney(activeMtmNav, currency)}</strong>
-            </span>
+        {/* Focus Mode: Default = Autonomous AI Most Likely Risks */}
+        <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+          <div className="wm-inline-row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className={`wm-tab${focusMode === "auto" ? " is-active" : ""}`}
+              onClick={() => setFocusMode("auto")}
+            >
+              <Sparkles size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />
+              {isJa ? "おまかせ AI (足元の最有力リスクを自動選定)" : "Auto — AI picks today's most likely 1W risks"}
+            </button>
+            <button
+              type="button"
+              className={`wm-tab${focusMode === "custom" ? " is-active" : ""}`}
+              onClick={() => setFocusMode("custom")}
+            >
+              {isJa ? "テーマを手動指定" : "Custom focus"}
+            </button>
+          </div>
+          {selectedSet ? (
+            <div className="wm-inline-row" style={{ gap: 6 }}>
+              <select
+                aria-label={isJa ? "保存済みシナリオセット" : "Saved scenario set"}
+                value={selectedSetId}
+                onChange={(e) => setSelectedSetId(e.target.value)}
+                style={{ fontSize: "0.78rem" }}
+              >
+                {scenarioSets.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.market_as_of_date} · {s.scenarios.length} scenarios ({s.source === "gemini" ? "AI" : "No-AI"})
+                    {s.is_stale ? " [Stale]" : ""}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="ghost-button"
+                disabled={busyAction !== null}
+                onClick={() => void deletePredictiveScenarioSet(selectedSet.id).then(() => loadReadOnlyState())}
+                aria-label="Delete saved scenario set"
+                title="Delete selected scenario set"
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
           ) : null}
-          <span className="meta-pill">{currency}</span>
-          <span className="muted" style={{ fontSize: "0.76rem" }}>
+        </div>
+
+        {focusMode === "auto" ? (
+          <p className="muted" style={{ fontSize: "0.78rem", margin: "0 0 10px" }}>
             {isJa
-              ? "サイドバーから保存済みポートフォリオ・グループを切替可能"
-              : "Switch saved portfolios or groups anytime from the sidebar"}
-          </span>
-        </div>
-      ) : null}
+              ? "保有銘柄や個人情報は送信せず、現在のVIX・金利・為替・ボラティリティからGeminiが今週最も起こりやすい3つの市場リスクを提案し、即座に1週間モンテカルロVaRを算出します。"
+              : "Gemini inspects today's live market regime (VIX, 10Y yields, FX, volatility) — with zero holdings or PII sent — proposes the 3 most likely 1-week market stresses, and immediately runs them on your book."}
+          </p>
+        ) : (
+          <input
+            style={{ width: "100%", marginBottom: 10 }}
+            value={themePrompt}
+            onChange={(e) => setThemePrompt(e.target.value)}
+            placeholder={
+              isJa
+                ? "任意の着目テーマを入力（空欄ならAI自動選定）例: 円高急進と半導体決算ショック"
+                : "Optional macro focus (leave blank for Auto AI), e.g. Yen carry unwind + Treasury auction shock"
+            }
+          />
+        )}
 
-      {/* 3 Explicit Separated Actions */}
-      <div className="ps-actions-grid">
-        {/* Action 1: Statistical Baseline (No AI) */}
-        <section className="result-card">
-          <div>
-            <div className="ps-step-head">
-              <h4 style={{ margin: 0 }}>1. {isJa ? "統計ベースライン (FHS VaR)" : "Statistical Baseline (FHS VaR)"}</h4>
-              <span className="ps-step-badge">$0 · No AI</span>
-            </div>
-            <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
-              {isJa
-                ? "同期標準化リターンを現在ボラティリティへリスケールした1週間FHSモンテカルロ。"
-                : "1-week Filtered Historical Simulation using synchronized EWMA-rescaled returns. Zero Gemini calls."}
-            </p>
-            <div className="wm-form-grid">
-              <label style={{ gridColumn: "1 / -1" }}>
+        {/* Primary 1-Click Actions */}
+        <div className="wm-inline-row" style={{ gap: 8 }}>
+          <button
+            type="button"
+            className="primary-button"
+            disabled={busyAction !== null || (estimate != null && !estimate.can_dispatch)}
+            onClick={() => void handleGenerateAndRun(false)}
+          >
+            <Sparkles size={14} />{" "}
+            {busyAction === "refresh"
+              ? isJa ? "AIシナリオ生成 & 試算中…" : "Generating AI scenarios & simulating…"
+              : isJa
+                ? `AI最有力リスク生成 & 実行${estimate ? ` (~$${estimate.estimated_cost_per_attempt_usd.toFixed(2)})` : ""}`
+                : `Generate AI Scenarios & Run${estimate ? ` (~$${estimate.estimated_cost_per_attempt_usd.toFixed(2)})` : ""}`}
+          </button>
+
+          {selectedSet ? (
+            <button
+              type="button"
+              className="ghost-button"
+              disabled={busyAction !== null}
+              onClick={() => void handleReplaySavedSet()}
+            >
+              <Repeat size={14} />{" "}
+              {busyAction === "replay"
+                ? isJa ? "計算中…" : "Running…"
+                : isJa
+                  ? "保存済みAIセットを再実行 ($0)"
+                  : "Replay Saved Set ($0)"}
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            className="ghost-button"
+            disabled={busyAction !== null}
+            onClick={() => void handleRunBaseline()}
+          >
+            <Play size={14} />{" "}
+            {busyAction === "baseline"
+              ? isJa ? "計算中…" : "Running…"
+              : isJa
+                ? "統計ベースラインVaRのみ ($0)"
+                : "Statistical Baseline Only ($0)"}
+          </button>
+        </div>
+
+        {estimate?.blocking_reason ? (
+          <p className="down" style={{ fontSize: "0.78rem", margin: "6px 0 0" }}>
+            {estimate.blocking_reason}
+          </p>
+        ) : null}
+        {selectedSet?.is_stale ? (
+          <p className="down" style={{ fontSize: "0.76rem", margin: "6px 0 0" }}>
+            <AlertTriangle size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+            {selectedSet.stale_reason}
+          </p>
+        ) : null}
+
+        {/* Progressive Disclosure: Advanced Simulation, Multi-Book & What-If Options */}
+        <details className="advanced-diagnostics" style={{ marginTop: 10, marginBottom: 0 }}>
+          <summary>
+            {isJa
+              ? `詳細設定 · パス数 (${tier === "detailed" ? "100k" : "10k"}) · 追加比較ブック (${selectedExtraBookIds.length}) · 仮想売買What-If (${edits.length}) · AIなしフォールバック`
+              : `Options · Paths (${tier === "detailed" ? "100k" : "10k"}) · Extra books (${selectedExtraBookIds.length}) · What-If trades (${edits.length}) · No-AI fallback & cost`}
+          </summary>
+          <div style={{ marginTop: 10, display: "grid", gap: 12 }}>
+            <div className="wm-form-grid" style={{ marginBottom: 0 }}>
+              <label>
                 <span>{isJa ? "パス数" : "Path tier"}</span>
                 <select value={tier} onChange={(e) => setTier(e.target.value as "preview" | "detailed")}>
                   <option value="preview">Preview — 10,000 paths</option>
@@ -432,12 +569,7 @@ export function AdminPredictiveStressTab({
               </label>
               <label>
                 <span>{isJa ? "乱数シード" : "Seed"}</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={seedInput}
-                  onChange={(e) => setSeedInput(e.target.value)}
-                />
+                <input type="number" min={0} value={seedInput} onChange={(e) => setSeedInput(e.target.value)} />
               </label>
               <label>
                 <span>{isJa ? `損失閾値 (${currency})` : `Loss threshold (${currency})`}</span>
@@ -449,134 +581,39 @@ export function AdminPredictiveStressTab({
                   onChange={(e) => setCustomThresholdAmt(e.target.value)}
                 />
               </label>
+              <div style={{ display: "flex", alignItems: "flex-end", gap: 6 }}>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleGenerateAndRun(true)}
+                >
+                  {isJa ? "AIなしフォールバック実行 ($0)" : "No-AI Fallback & Run ($0)"}
+                </button>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleEstimateRefresh()}
+                >
+                  <RefreshCw size={13} /> {isJa ? "見積更新" : "Re-estimate"}
+                </button>
+              </div>
             </div>
-          </div>
-          <button
-            type="button"
-            className="primary-button"
-            disabled={busyAction !== null}
-            onClick={() => void handleRunBaseline()}
-          >
-            <Play size={14} />{" "}
-            {busyAction === "baseline"
-              ? "…"
-              : isJa
-                ? "ベースライン実行 ($0)"
-                : "Run FHS Baseline ($0)"}
-          </button>
-        </section>
 
-        {/* Action 2: Explicit Gemini Scenario Refresh (with pre-dispatch cost estimate + No-AI fallback) */}
-        <section className="result-card">
-          <div>
-            <div className="ps-step-head">
-              <h4 style={{ margin: 0 }}>2. {isJa ? "マクロシナリオ更新" : "Refresh Macro Scenario Set"}</h4>
-              <span className="ps-step-badge">Paid AI / $0 Fallback</span>
-            </div>
-            <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
-              {isJa
-                ? "保有銘柄・数量・個人情報は一切送信せず、共有市場スナップショットから1回のGemini呼出で複数シナリオを生成します。"
-                : "One shared market snapshot → one Gemini request proposing coherent multi-factor shocks. Zero holdings, quantities, or PII sent."}
-            </p>
-            <textarea
-              rows={2}
-              style={{ width: "100%", marginBottom: 8 }}
-              value={themePrompt}
-              onChange={(e) => setThemePrompt(e.target.value)}
-              placeholder="Macro theme (no holdings or personal data)..."
-            />
             {estimate ? (
-              <div className="ps-estimate-box">
+              <div className="ps-estimate-box" style={{ marginTop: 0 }}>
                 <span>
                   Est. input <strong>{estimate.estimated_input_tokens.toLocaleString()}</strong> tok · Max out+think{" "}
-                  <strong>{estimate.max_output_tokens.toLocaleString()}</strong> tok
-                </span>
-                <span>
-                  Per attempt: <strong>${estimate.estimated_cost_per_attempt_usd.toFixed(4)}</strong> · Worst-case (
+                  <strong>{estimate.max_output_tokens.toLocaleString()}</strong> tok · Per attempt:{" "}
+                  <strong>${estimate.estimated_cost_per_attempt_usd.toFixed(4)}</strong> · Worst-case (
                   {estimate.max_attempts}×): <strong>${estimate.worst_case_refresh_cost_usd.toFixed(4)}</strong> (cap $
                   {estimate.per_refresh_cap_usd.toFixed(2)})
                 </span>
-                {estimate.blocking_reason ? (
-                  <span className="down">{estimate.blocking_reason}</span>
-                ) : null}
               </div>
             ) : null}
-          </div>
-          <div className="wm-inline-row" style={{ marginTop: 8 }}>
-            <button
-              type="button"
-              className="ghost-button"
-              disabled={busyAction !== null}
-              onClick={() => void handleEstimateRefresh()}
-            >
-              <RefreshCw size={13} /> {isJa ? "コスト見積" : "Re-estimate"}
-            </button>
-            <button
-              type="button"
-              className="primary-button"
-              disabled={busyAction !== null || (estimate != null && !estimate.can_dispatch)}
-              onClick={() => void handleRefreshScenarios(false)}
-            >
-              <Sparkles size={14} />{" "}
-              {busyAction === "refresh"
-                ? "…"
-                : isJa
-                  ? "Geminiで更新 (有料)"
-                  : "Refresh with Gemini (Paid)"}
-            </button>
-            <button
-              type="button"
-              className="ghost-button"
-              disabled={busyAction !== null}
-              onClick={() => void handleRefreshScenarios(true)}
-            >
-              {busyAction === "fallback"
-                ? "…"
-                : isJa
-                  ? "AIなしフォールバック ($0)"
-                  : "No-AI Fallback ($0)"}
-            </button>
-          </div>
-        </section>
 
-        {/* Action 3: Replay Saved Scenario Set (No AI) */}
-        <section className="result-card">
-          <div>
-            <div className="ps-step-head">
-              <h4 style={{ margin: 0 }}>3. {isJa ? "保存済みセットをリプレイ" : "Replay Saved Scenario Set"}</h4>
-              <span className="ps-step-badge">$0 · Seeded Replay</span>
-            </div>
-            <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
-              {isJa
-                ? "同一シードのパスを別の保有構成・複数ブック・仮想取引前後にAI課金ゼロで再実行します。"
-                : "Rerun identical seeded paths on different books or proposed edits with zero AI spend."}
-            </p>
-            <label style={{ display: "block", marginBottom: 8 }}>
-              <span>{isJa ? "保存済みシナリオセット" : "Saved scenario set"}</span>
-              <select
-                style={{ width: "100%" }}
-                value={selectedSetId}
-                onChange={(e) => setSelectedSetId(e.target.value)}
-              >
-                {scenarioSets.length === 0 ? (
-                  <option value="">{isJa ? "（未保存 — 上で作成）" : "(None saved — refresh or use fallback)"}</option>
-                ) : (
-                  scenarioSets.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.market_as_of_date} · {s.scenarios.length} scenarios ·{" "}
-                      {s.source === "gemini" ? "Gemini" : "No-AI"} {s.is_stale ? " [STALE]" : ""}
-                    </option>
-                  ))
-                )}
-              </select>
-            </label>
-            {selectedSet?.is_stale ? (
-              <p className="down" style={{ fontSize: "0.76rem", margin: "4px 0" }}>
-                <AlertTriangle size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                {selectedSet.stale_reason}
-              </p>
-            ) : null}
-            <div className="wm-inline-row" style={{ marginBottom: 8 }}>
+            <div className="wm-inline-row">
               <label className="wm-check-label">
                 <input
                   type="checkbox"
@@ -591,11 +628,12 @@ export function AdminPredictiveStressTab({
                   checked={useJudgmentalMixture}
                   onChange={(e) => setUseJudgmentalMixture(e.target.checked)}
                 />{" "}
-                {isJa ? "手動ウェイト混合（未校正）" : "Specify judgmental weights"}
+                {isJa ? "手動ウェイト混合（未校正）" : "Specify judgmental weights (uncalibrated)"}
               </label>
             </div>
+
             {useJudgmentalMixture && selectedSet ? (
-              <div className="ps-weights-box">
+              <div className="ps-weights-box" style={{ marginTop: 0 }}>
                 <div className="muted" style={{ fontSize: "0.72rem", marginBottom: 4 }}>
                   Must sum to 1.0 (labeled as uncalibrated scenario-weighted stress result):
                 </div>
@@ -618,245 +656,125 @@ export function AdminPredictiveStressTab({
                         step="0.05"
                         style={{ width: 64 }}
                         value={weightInputs[sc.scenario_id] ?? "0.2"}
-                        onChange={(e) =>
-                          setWeightInputs((p) => ({ ...p, [sc.scenario_id]: e.target.value }))
-                        }
+                        onChange={(e) => setWeightInputs((p) => ({ ...p, [sc.scenario_id]: e.target.value }))}
                       />
                     </label>
                   ))}
                 </div>
               </div>
             ) : null}
-          </div>
-          <div className="wm-inline-row" style={{ marginTop: 8 }}>
-            <button
-              type="button"
-              className="primary-button"
-              disabled={busyAction !== null || !selectedSet}
-              onClick={() => void handleReplaySavedSet()}
-            >
-              <Repeat size={14} />{" "}
-              {busyAction === "replay"
-                ? "…"
-                : isJa
-                  ? "保存セットをリプレイ ($0)"
-                  : "Replay Saved Set ($0)"}
-            </button>
-            {selectedSet ? (
-              <button
-                type="button"
-                className="ghost-button"
-                disabled={busyAction !== null}
-                onClick={() =>
-                  void deletePredictiveScenarioSet(selectedSet.id).then(() => loadReadOnlyState())
-                }
-                aria-label="Delete saved scenario set"
-              >
-                <Trash2 size={13} />
-              </button>
-            ) : null}
-          </div>
-        </section>
-      </div>
 
-      {/* Selected Scenario Set Shock Preview */}
-      {selectedSet && selectedSet.scenarios.length > 0 ? (
-        <section className="result-card">
-          <div className="wm-inline-row" style={{ justifyContent: "space-between" }}>
-            <strong style={{ fontSize: "0.86rem" }}>
-              {isJa ? "選択中のシナリオセット内訳" : "Selected Scenario Set Preview"} ·{" "}
-              <code>{selectedSet.market_as_of_date}</code> ({selectedSet.source === "gemini" ? "Gemini" : "No-AI Fallback"})
-            </strong>
-            <span className="meta-pill">
-              {selectedSet.scenarios.length} {isJa ? "シナリオ" : "scenarios"} · {selectedSet.horizon_weeks}W
-            </span>
-          </div>
-          <div className="ps-scenario-preview">
-            {selectedSet.scenarios.map((sc) => (
-              <div key={sc.scenario_id} className="ps-scenario-card">
-                <strong>{sc.title}</strong>
-                {sc.market_hypothesis ? (
-                  <span className="muted" style={{ lineHeight: 1.35 }}>
-                    {sc.market_hypothesis.slice(0, 140)}
-                    {sc.market_hypothesis.length > 140 ? "…" : ""}
-                  </span>
-                ) : null}
-                <div className="wm-inline-row" style={{ gap: 4, marginTop: 2 }}>
-                  {sc.factor_shocks.slice(0, 6).map((fs) => (
-                    <span key={fs.factor} className="wm-tag-pill">
-                      <code>{fs.factor}</code>{" "}
-                      <strong className={fs.shock < 0 ? "down" : "up"}>
-                        {fs.unit === "yield_change"
-                          ? `${fs.shock >= 0 ? "+" : ""}${Math.round(fs.shock * 10000)}bp`
-                          : fmtPct(fs.shock, 1, true)}
-                      </strong>
+            {/* Compare Additional Books */}
+            <div>
+              <strong style={{ fontSize: "0.78rem", display: "block", marginBottom: 4 }}>
+                {isJa ? "追加比較ブック（同一パスで個別評価）" : "Compare Additional Books (Shared Seeded Paths)"}
+              </strong>
+              <div className="wm-inline-row" style={{ gap: 6 }}>
+                {groups.map((g) => {
+                  const key = `group:${g.id}`;
+                  const checked = selectedExtraBookIds.includes(key);
+                  return (
+                    <label key={key} className="wm-tag-pill" style={{ cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) =>
+                          setSelectedExtraBookIds((prev) =>
+                            e.target.checked ? [...prev, key] : prev.filter((x) => x !== key)
+                          )
+                        }
+                      />
+                      Group: {g.name}
+                    </label>
+                  );
+                })}
+                {savedPortfolios
+                  .filter((p) => !p.archived)
+                  .map((p) => {
+                    const key = `portfolio:${p.id}`;
+                    const checked = selectedExtraBookIds.includes(key);
+                    return (
+                      <label key={key} className="wm-tag-pill" style={{ cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setSelectedExtraBookIds((prev) =>
+                              e.target.checked ? [...prev, key] : prev.filter((x) => x !== key)
+                            )
+                          }
+                        />
+                        {p.name}
+                      </label>
+                    );
+                  })}
+              </div>
+            </div>
+
+            {/* Proposed Position Change (Before vs After) */}
+            <div>
+              <strong style={{ fontSize: "0.78rem", display: "block", marginBottom: 4 }}>
+                {isJa ? "仮想ポジション変更（Before vs After · 非破壊）" : "Proposed Trade What-If (Before vs. After · Non-Destructive)"}
+              </strong>
+              <div className="wm-inline-row">
+                <select
+                  value={editAction}
+                  onChange={(e) => setEditAction(e.target.value as HypotheticalPositionEdit["action"])}
+                >
+                  <option value="add_cash">Add/Withdraw Cash ({currency})</option>
+                  <option value="add_notional">Add/Trim Notional ({currency})</option>
+                  <option value="add_shares">Buy Shares</option>
+                  <option value="remove_shares">Sell Shares</option>
+                  <option value="set_weight">Shift Weight (%)</option>
+                </select>
+                <input style={{ width: 90 }} value={editTicker} onChange={(e) => setEditTicker(e.target.value)} placeholder="Ticker" />
+                <input style={{ width: 95 }} type="number" step="any" value={editAmount} onChange={(e) => setEditAmount(e.target.value)} placeholder="Value" />
+                <input style={{ width: 64 }} value={editCurrency} onChange={(e) => setEditCurrency(e.target.value.toUpperCase())} placeholder="CCY" />
+                <button type="button" className="ghost-button" onClick={handleAddEdit}>
+                  <Plus size={13} /> Add
+                </button>
+              </div>
+              {edits.length > 0 ? (
+                <div className="wm-inline-row" style={{ marginTop: 6 }}>
+                  {edits.map((ed, idx) => (
+                    <span key={idx} className="wm-tag-pill">
+                      {ed.action} {ed.ticker}{" "}
+                      {ed.notional_reporting != null
+                        ? fmtSignedMoney(ed.notional_reporting, ed.currency ?? currency)
+                        : ed.quantity_delta != null
+                          ? `${ed.quantity_delta} sh`
+                          : ed.weight_delta != null
+                            ? fmtPct(ed.weight_delta, 1, true)
+                            : ""}
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        style={{ padding: "0 4px", minHeight: 18 }}
+                        onClick={() => setEdits((prev) => prev.filter((_, i) => i !== idx))}
+                        aria-label="Remove hypothetical edit"
+                      >
+                        ×
+                      </button>
                     </span>
                   ))}
                 </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      ) : null}
-
-      {/* Multi-Book Selection + Non-Destructive Hypothetical Position Edits */}
-      <div className="wm-grid-2" style={{ marginTop: 12 }}>
-        <section className="result-card">
-          <h4>{isJa ? "追加比較ブック（同一パスで個別評価）" : "Additional Books (Shared Paths, Evaluated Separately)"}</h4>
-          <p className="muted" style={{ fontSize: "0.76rem", marginTop: 0 }}>
-            {isJa
-              ? "統合グループとその構成ブックは二重加算せず個別に評価します。"
-              : "Every selected book is revalued separately on identical market paths; consolidated books are never double-summed with components."}
-          </p>
-          <div className="wm-inline-row" style={{ flexWrap: "wrap", gap: 6 }}>
-            {groups.map((g) => {
-              const key = `group:${g.id}`;
-              const checked = selectedExtraBookIds.includes(key);
-              return (
-                <label key={key} className="wm-tag-pill" style={{ cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={(e) =>
-                      setSelectedExtraBookIds((prev) =>
-                        e.target.checked ? [...prev, key] : prev.filter((x) => x !== key)
-                      )
-                    }
-                  />{" "}
-                  Group: {g.name}
-                </label>
-              );
-            })}
-            {savedPortfolios
-              .filter((p) => !p.archived)
-              .map((p) => {
-                const key = `portfolio:${p.id}`;
-                const checked = selectedExtraBookIds.includes(key);
-                return (
-                  <label key={key} className="wm-tag-pill" style={{ cursor: "pointer" }}>
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) =>
-                        setSelectedExtraBookIds((prev) =>
-                          e.target.checked ? [...prev, key] : prev.filter((x) => x !== key)
-                        )
-                      }
-                    />{" "}
-                    {p.name}
-                  </label>
-                );
-              })}
-          </div>
-        </section>
-
-        <section className="result-card">
-          <h4>{isJa ? "仮想ポジション変更（保存保有は非変更）" : "Proposed Position Change (Before vs. After · Non-Destructive)"}</h4>
-          <div className="wm-form-grid">
-            <label style={{ gridColumn: "1 / -1" }}>
-              <span>Action</span>
-              <select
-                value={editAction}
-                onChange={(e) => setEditAction(e.target.value as HypotheticalPositionEdit["action"])}
-              >
-                <option value="add_cash">Add/Withdraw Cash ({currency})</option>
-                <option value="add_notional">Add/Trim Notional ({currency})</option>
-                <option value="add_shares">Buy Shares</option>
-                <option value="remove_shares">Sell Shares</option>
-                <option value="set_weight">Shift Weight (%)</option>
-              </select>
-            </label>
-            <label>
-              <span>Ticker</span>
-              <input value={editTicker} onChange={(e) => setEditTicker(e.target.value)} />
-            </label>
-            <label>
-              <span>Value</span>
-              <input type="number" step="any" value={editAmount} onChange={(e) => setEditAmount(e.target.value)} />
-            </label>
-            <label>
-              <span>CCY</span>
-              <input value={editCurrency} onChange={(e) => setEditCurrency(e.target.value.toUpperCase())} />
-            </label>
-            <div style={{ display: "flex", alignItems: "flex-end" }}>
-              <button type="button" className="ghost-button" onClick={handleAddEdit}>
-                <Plus size={13} /> Add
-              </button>
+              ) : null}
             </div>
           </div>
-          {edits.length > 0 ? (
-            <div className="wm-inline-row" style={{ marginTop: 6, flexWrap: "wrap" }}>
-              {edits.map((ed, idx) => (
-                <span key={idx} className="wm-tag-pill">
-                  {ed.action} {ed.ticker}{" "}
-                  {ed.notional_reporting != null
-                    ? fmtSignedMoney(ed.notional_reporting, ed.currency ?? currency)
-                    : ed.quantity_delta != null
-                      ? `${ed.quantity_delta} sh`
-                      : ed.weight_delta != null
-                        ? fmtPct(ed.weight_delta, 1, true)
-                        : ""}
-                  <button
-                    type="button"
-                    className="ghost-button"
-                    style={{ padding: "0 4px", minHeight: 20 }}
-                    onClick={() => setEdits((prev) => prev.filter((_, i) => i !== idx))}
-                    aria-label="Remove hypothetical edit"
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
-            </div>
-          ) : null}
-        </section>
-      </div>
+        </details>
+      </section>
 
-      {/* Active Run Results */}
+      {error ? <p className="down" role="alert" style={{ margin: 0 }}>{error}</p> : null}
+      {notice ? <p className="up" role="status" style={{ margin: 0 }}>{notice}</p> : null}
+
+      {/* RESULTS IMMEDIATELY ABOVE THE FOLD */}
       {activeRun && activeBook && activeMetric ? (
-        <div style={{ marginTop: 14 }}>
-          {/* Run Provenance & Exports */}
-          <div className="result-card" style={{ marginBottom: 12 }}>
-            <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-              <div>
-                <strong>
-                  {isJa ? "実行結果" : "Simulation Run"} <code>{activeRun.id}</code>
-                </strong>{" "}
-                <span className="meta-pill">Seed: {activeRun.seed}</span>{" "}
-                <span className="meta-pill">{activeRun.settings.num_paths.toLocaleString()} paths</span>{" "}
-                <span className="meta-pill">{activeRun.sampler_version}</span>{" "}
-                <span className="meta-pill">Paid AI calls: {activeRun.paid_calls}</span>{" "}
-                <span className="meta-pill">{activeRun.runtime_ms}ms</span>{" "}
-                <span className="meta-pill">
-                  Peak batch: {(activeRun.peak_batch_memory_bytes / (1024 * 1024)).toFixed(1)} MiB
-                </span>
-              </div>
-              <div className="wm-inline-row">
-                <a
-                  className="ghost-button"
-                  href={predictiveRunExportUrl(activeRun.id, "csv")}
-                  download
-                >
-                  <Download size={13} /> CSV
-                </a>
-                <a
-                  className="ghost-button"
-                  href={predictiveRunExportUrl(activeRun.id, "json")}
-                  download
-                >
-                  <Download size={13} /> JSON
-                </a>
-              </div>
-            </div>
-            {activeRun.books_overlap && activeRun.overlap_warning ? (
-              <p className="down" style={{ fontSize: "0.78rem", margin: "8px 0 0" }}>
-                <AlertTriangle size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                {activeRun.overlap_warning}
-              </p>
-            ) : null}
-            {activeRun.books.length > 1 ? (
-              <div className="wm-inline-row" style={{ marginTop: 8 }}>
-                {activeRun.books.map((b, idx) => (
+        <div style={{ display: "grid", gap: 12 }}>
+          {/* Compact Book Switcher + Export Bar */}
+          <div className="wm-inline-row" style={{ justifyContent: "space-between" }}>
+            <div className="wm-inline-row" style={{ gap: 6 }}>
+              {activeRun.books.length > 1 ? (
+                activeRun.books.map((b, idx) => (
                   <button
                     key={`${b.book_id}-${idx}`}
                     type="button"
@@ -865,13 +783,35 @@ export function AdminPredictiveStressTab({
                   >
                     {b.book_name} ({fmtMoney(b.nav_reporting, b.reporting_currency, true)})
                   </button>
-                ))}
-              </div>
-            ) : null}
+                ))
+              ) : (
+                <strong style={{ fontSize: "0.9rem" }}>
+                  {activeBook.book_name} — {activeMetric.label}
+                </strong>
+              )}
+              <span className="meta-pill">
+                {activeRun.settings.num_paths.toLocaleString()} paths · {activeRun.runtime_ms}ms · {activeRun.market_as_of_date}
+              </span>
+            </div>
+            <div className="wm-inline-row" style={{ gap: 6 }}>
+              <a className="ghost-button" href={predictiveRunExportUrl(activeRun.id, "csv")} download>
+                <Download size={13} /> CSV
+              </a>
+              <a className="ghost-button" href={predictiveRunExportUrl(activeRun.id, "json")} download>
+                <Download size={13} /> JSON
+              </a>
+            </div>
           </div>
 
+          {activeRun.books_overlap && activeRun.overlap_warning ? (
+            <p className="down" style={{ fontSize: "0.78rem", margin: 0 }}>
+              <AlertTriangle size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />
+              {activeRun.overlap_warning}
+            </p>
+          ) : null}
+
           {/* Executive 4-Card Hero VaR / ES KPI Strip */}
-          <div className="wm-strip">
+          <div className="wm-strip" style={{ marginBottom: 0 }}>
             <div className="wm-kpi">
               <span className="wm-kpi-label">{isJa ? "1週間 95% VaR" : "1W VaR 95%"}</span>
               <span className="wm-kpi-val down">{fmtMoney(activeMetric.var_95_reporting, ccy)}</span>
@@ -905,17 +845,31 @@ export function AdminPredictiveStressTab({
             </div>
           </div>
 
-          {/* Baseline vs Conditional Loss Quantiles & Tail Means Table + Comparison Chart */}
-          <div className="result-card" style={{ marginBottom: 12 }}>
+          {/* Baseline VaR vs Conditional AI Scenarios Comparison */}
+          <div className="result-card">
             <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
               <h4 style={{ margin: 0 }}>
                 {isJa
-                  ? `ベースライン VaR/ES と条件付きストレス損失比較 — ${activeBook.book_name}`
-                  : `Baseline VaR/ES vs. Conditional Stress Loss Quantiles — ${activeBook.book_name}`}
+                  ? `ベースライン VaR と AI条件付きストレス比較 — ${activeBook.book_name}`
+                  : `Baseline VaR vs. AI Stress Scenarios — ${activeBook.book_name}`}
               </h4>
-              <span className="muted" style={{ fontSize: "0.75rem" }}>
-                {isJa ? "行またはバーをクリックして分布・寄与を切替" : "Click any row or bar to inspect distribution & tail drivers"}
-              </span>
+              {hasSavedScenariosNotInActiveRun && selectedSet ? (
+                <button
+                  type="button"
+                  className="primary-button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleReplaySavedSet()}
+                >
+                  <Repeat size={13} />{" "}
+                  {isJa
+                    ? `保存済みAIシナリオ${selectedSet.scenarios.length}件も今すぐ反映 ($0)`
+                    : `Run ${selectedSet.scenarios.length} saved AI scenarios on this book ($0)`}
+                </button>
+              ) : (
+                <span className="muted" style={{ fontSize: "0.75rem" }}>
+                  {isJa ? "行またはバーをクリックして詳細を切替" : "Click any row or bar to inspect its distribution & drivers"}
+                </span>
+              )}
             </div>
             {(() => {
               const allMetrics = [
@@ -939,11 +893,11 @@ export function AdminPredictiveStressTab({
                 <thead>
                   <tr>
                     <th>{isJa ? "分布" : "Distribution"}</th>
-                    <th>{isJa ? "区分" : "Classification"}</th>
-                    <th className="num">95% Q / VaR</th>
-                    <th className="num">95% Tail Mean (ES)</th>
-                    <th className="num">99% Q / VaR</th>
-                    <th className="num">99% Tail Mean (ES)</th>
+                    <th>{isJa ? "区分" : "Type"}</th>
+                    <th className="num">95% VaR</th>
+                    <th className="num">95% ES</th>
+                    <th className="num">99% VaR</th>
+                    <th className="num">99% ES</th>
                     <th className="num">Δ ES99 vs Base</th>
                   </tr>
                 </thead>
@@ -967,30 +921,20 @@ export function AdminPredictiveStressTab({
                           background: selected ? "var(--accent-soft)" : undefined
                         }}
                       >
-                        <td>
-                          <strong>{m.label}</strong>
-                        </td>
+                        <td><strong>{m.label}</strong></td>
                         <td>
                           <span className="meta-pill">
                             {m.metric_kind === "fhs_baseline"
                               ? "FHS Baseline VaR"
                               : m.metric_kind === "scenario_weighted_stress_result"
                                 ? "Weighted Stress (Uncalibrated)"
-                                : "Conditional Stress (Not VaR)"}
+                                : "Conditional Stress"}
                           </span>
                         </td>
-                        <td className="num down">
-                          {fmtMoney(m.var_95_reporting, ccy)} ({fmtPct(m.var_95_pct, 1)})
-                        </td>
-                        <td className="num down">
-                          {fmtMoney(m.es_95_reporting, ccy)} ({fmtPct(m.es_95_pct, 1)})
-                        </td>
-                        <td className="num down">
-                          <strong>{fmtMoney(m.var_99_reporting, ccy)}</strong> ({fmtPct(m.var_99_pct, 1)})
-                        </td>
-                        <td className="num down">
-                          <strong>{fmtMoney(m.es_99_reporting, ccy)}</strong> ({fmtPct(m.es_99_pct, 1)})
-                        </td>
+                        <td className="num down">{fmtMoney(m.var_95_reporting, ccy)} ({fmtPct(m.var_95_pct, 1)})</td>
+                        <td className="num down">{fmtMoney(m.es_95_reporting, ccy)} ({fmtPct(m.es_95_pct, 1)})</td>
+                        <td className="num down"><strong>{fmtMoney(m.var_99_reporting, ccy)}</strong> ({fmtPct(m.var_99_pct, 1)})</td>
+                        <td className="num down"><strong>{fmtMoney(m.es_99_reporting, ccy)}</strong> ({fmtPct(m.es_99_pct, 1)})</td>
                         <td className="num">
                           {m.delta_vs_baseline_es99_reporting != null
                             ? `${fmtSignedMoney(m.delta_vs_baseline_es99_reporting, ccy)} (${fmtPct(m.delta_vs_baseline_es99_pct ?? 0, 1, true)})`
@@ -1002,46 +946,59 @@ export function AdminPredictiveStressTab({
                 </tbody>
               </table>
             </TableScroll>
+            {/* Active AI Scenario Thesis & Factor Shocks Callout */}
+            {activeScenarioSpec ? (
+              <div className="wm-drawer-box" style={{ marginTop: 10 }}>
+                <div style={{ fontSize: "0.8rem", marginBottom: 6 }}>
+                  <strong>{activeScenarioSpec.title}:</strong>{" "}
+                  <span className="muted">{activeScenarioSpec.market_hypothesis}</span>
+                </div>
+                <div className="wm-inline-row" style={{ gap: 5 }}>
+                  {activeScenarioSpec.factor_shocks.map((fs) => (
+                    <span key={fs.factor} className="wm-tag-pill">
+                      <code>{fs.factor}</code>{" "}
+                      <strong className={fs.shock < 0 ? "down" : "up"}>
+                        {fs.unit === "yield_change"
+                          ? `${fs.shock >= 0 ? "+" : ""}${Math.round(fs.shock * 10000)}bp`
+                          : fmtPct(fs.shock, 1, true)}
+                      </strong>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : null}
             {activeMetric.calibration_notice ? (
-              <p className="muted" style={{ fontSize: "0.76rem", marginTop: 8 }}>
+              <p className="muted" style={{ fontSize: "0.75rem", margin: "8px 0 0" }}>
                 {activeMetric.calibration_notice}
               </p>
             ) : null}
           </div>
 
-          {/* Loss Distribution Histogram + Threshold Breaches */}
-          <div className="wm-grid-2" style={{ marginBottom: 12 }}>
+          {/* Loss Distribution Histogram + Worst-Case Day */}
+          <div className="wm-grid-2" style={{ marginBottom: 0 }}>
             <section className="result-card">
-              <h4>
-                {isJa ? "損失分布ヒストグラム" : "Loss Distribution"} — {activeMetric.label}
-              </h4>
+              <h4>{isJa ? "1週間 損失分布" : "1-Week Loss Distribution"} — {activeMetric.label}</h4>
               {activeMetric.histogram.length > 0 ? (
-                <LossDistributionSvg
-                  metric={activeMetric}
-                  baseline={activeBook.baseline}
-                  currency={ccy}
-                />
+                <LossDistributionSvg metric={activeMetric} baseline={activeBook.baseline} currency={ccy} />
               ) : null}
-              <div className="wm-inline-row" style={{ marginTop: 8, flexWrap: "wrap", gap: 6 }}>
+              <div className="wm-inline-row" style={{ marginTop: 8, gap: 6 }}>
                 {activeMetric.threshold_breaches.map((tb, idx) => (
                   <span key={idx} className="meta-pill">
-                    Loss ≥ {fmtPct(tb.threshold_loss_pct, 1)} ({fmtMoney(tb.threshold_loss_reporting, ccy, true)}):{" "}
-                    <strong>{fmtPct(tb.breach_rate, 2)}</strong> (±{fmtPct(tb.standard_error, 2)})
+                    Loss ≥ {fmtPct(tb.threshold_loss_pct, 0)} ({fmtMoney(tb.threshold_loss_reporting, ccy, true)}):{" "}
+                    <strong>{fmtPct(tb.breach_rate, 1)}</strong>
                   </span>
                 ))}
               </div>
             </section>
 
-            {/* Representative Replayable Tail Path */}
             <section className="result-card">
-              <h4>{isJa ? "代表テールパス（再現可能）" : "Replayable Representative Tail Path (~99.5th pct)"}</h4>
+              <h4>{isJa ? "代表テールパス（ワースト0.5%週）" : "Example Worst-0.5% Week (Replayable Path)"}</h4>
               <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
-                Path #{activeMetric.representative_tail_path.path_index} · Rank{" "}
-                {(activeMetric.representative_tail_path.percentile_rank * 100).toFixed(2)}% · Seed{" "}
-                <code>{activeMetric.representative_tail_path.seed}</code> · Loss{" "}
+                Path #{activeMetric.representative_tail_path.path_index} ·{" "}
+                {(activeMetric.representative_tail_path.percentile_rank * 100).toFixed(1)}th pct · Loss{" "}
                 <strong className="down">
                   {fmtMoney(activeMetric.representative_tail_path.portfolio_loss_reporting, ccy)} (
-                  {fmtPct(activeMetric.representative_tail_path.portfolio_loss_pct, 2)})
+                  {fmtPct(activeMetric.representative_tail_path.portfolio_loss_pct, 1)})
                 </strong>
               </p>
               <TableScroll>
@@ -1050,19 +1007,17 @@ export function AdminPredictiveStressTab({
                     <tr>
                       <th>Position</th>
                       <th>CCY</th>
-                      <th className="num">Return</th>
+                      <th className="num">1W Return</th>
                       <th className="num">Loss ({ccy})</th>
                     </tr>
                   </thead>
                   <tbody>
                     {activeMetric.representative_tail_path.top_position_impacts.slice(0, 8).map((imp) => (
                       <tr key={imp.position_id}>
-                        <td>
-                          <strong>{imp.ticker}</strong>
-                        </td>
+                        <td><strong>{imp.ticker}</strong></td>
                         <td>{imp.currency}</td>
                         <td className={`num ${imp.asset_return_reporting >= 0 ? "up" : "down"}`}>
-                          {fmtPct(imp.asset_return_reporting, 2, true)}
+                          {fmtPct(imp.asset_return_reporting, 1, true)}
                         </td>
                         <td className={`num ${imp.loss_reporting > 0 ? "down" : "up"}`}>
                           {fmtMoney(imp.loss_reporting, ccy)}
@@ -1075,32 +1030,44 @@ export function AdminPredictiveStressTab({
             </section>
           </div>
 
-          {/* Worst 1% Tail Drivers (Position, Factor, Currency, Tag with Overlap Explanation) */}
-          <div className="result-card" style={{ marginBottom: 12 }}>
+          {/* Worst 1% Tail Drivers (Positions, Tags, Factors, Currencies) */}
+          <div className="result-card">
             <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
               <h4 style={{ margin: 0 }}>
-                {isJa ? "ワースト1%（ES99）の主因分解" : "Drivers of the Worst 1% Tail (ES99 Decomposition)"}
+                {isJa ? "ワースト1%（ES99）の主因分解" : "What Drives Your Worst-1% Tail Loss (ES99)"}
               </h4>
-              <div className="wm-tabs" role="tablist">
-                {(
-                  [
-                    ["positions", isJa ? "銘柄別" : "Positions"],
-                    ["factors", isJa ? "ファクター別" : "Factors + Residual + FX"],
-                    ["currencies", isJa ? "通貨別" : "Currencies"],
-                    ["tags", isJa ? "タグ別" : "Tags"]
-                  ] as Array<[DriverSubTab, string]>
-                ).map(([k, lbl]) => (
-                  <button
-                    key={k}
-                    type="button"
-                    role="tab"
-                    aria-selected={driverTab === k}
-                    className={`wm-tab${driverTab === k ? " is-active" : ""}`}
-                    onClick={() => setDriverTab(k)}
-                  >
-                    {lbl}
-                  </button>
-                ))}
+              <div className="wm-inline-row" style={{ gap: 8 }}>
+                {driverTab === "positions" || driverTab === "tags" ? (
+                  <label className="wm-check-label" style={{ fontSize: "0.74rem" }}>
+                    <input
+                      type="checkbox"
+                      checked={showImportTags}
+                      onChange={(e) => setShowImportTags(e.target.checked)}
+                    />
+                    {isJa ? "取込タグ表示" : "Show import tags"}
+                  </label>
+                ) : null}
+                <div className="wm-tabs" role="tablist" style={{ marginBottom: 0 }}>
+                  {(
+                    [
+                      ["positions", isJa ? "銘柄別" : "Positions"],
+                      ["tags", isJa ? "タグ別" : "Tags"],
+                      ["factors", isJa ? "ファクター別" : "Factors + FX"],
+                      ["currencies", isJa ? "通貨別" : "Currencies"]
+                    ] as Array<[DriverSubTab, string]>
+                  ).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      role="tab"
+                      aria-selected={driverTab === k}
+                      className={`wm-tab${driverTab === k ? " is-active" : ""}`}
+                      onClick={() => setDriverTab(k)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -1109,11 +1076,7 @@ export function AdminPredictiveStressTab({
                 {activeMetric.tail_drivers.positions.length > 0 ? (
                   <div style={{ marginBottom: 10 }}>
                     <TailRiskComparisonSvg
-                      title={
-                        isJa
-                          ? "銘柄別：資本ウェイト vs ES99 テールリスク寄与率"
-                          : "Capital Weight vs. Share of Worst-1% Tail Loss (ES99)"
-                      }
+                      title={isJa ? "銘柄別：資本ウェイト vs ES99 テールリスク寄与率" : "Capital Weight vs. Share of Worst-1% Tail Loss (ES99)"}
                       rows={activeMetric.tail_drivers.positions.slice(0, 10).map((p) => ({
                         id: p.position_id,
                         label: p.ticker,
@@ -1129,7 +1092,7 @@ export function AdminPredictiveStressTab({
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Ticker / Tags</th>
+                        <th>Position</th>
                         <th>CCY</th>
                         <th className="num">Weight</th>
                         <th className="num">Tail Mean Loss (ES99)</th>
@@ -1140,16 +1103,21 @@ export function AdminPredictiveStressTab({
                     <tbody>
                       {activeMetric.tail_drivers.positions.slice(0, 15).map((p) => {
                         const ratio = Math.abs(p.weight) > 1e-4 ? p.share_of_es99 / Math.abs(p.weight) : null;
+                        const cleanName = p.name && p.name.trim().toUpperCase() !== p.ticker.trim().toUpperCase() ? p.name : null;
+                        const dispTags = filterDisplayTags(p.tags, showImportTags);
                         return (
                           <tr key={p.position_id}>
                             <td>
-                              <strong>{p.ticker}</strong>{" "}
-                              <span className="muted" style={{ fontSize: "0.75rem" }}>{p.name}</span>
-                              {p.tags.length > 0 ? (
+                              <strong>{p.ticker}</strong>
+                              {cleanName ? <span className="muted" style={{ fontSize: "0.75rem", marginLeft: 6 }}>{cleanName}</span> : null}
+                              {dispTags.length > 0 ? (
                                 <div className="wm-inline-row" style={{ gap: 3, marginTop: 2 }}>
-                                  {p.tags.slice(0, 4).map((tg) => (
+                                  {dispTags.slice(0, 3).map((tg) => (
                                     <span key={tg} className="wm-tag-pill">#{tg}</span>
                                   ))}
+                                  {dispTags.length > 3 ? (
+                                    <span className="muted" style={{ fontSize: "0.7rem" }}>+{dispTags.length - 3}</span>
+                                  ) : null}
                                 </div>
                               ) : null}
                             </td>
@@ -1171,15 +1139,74 @@ export function AdminPredictiveStressTab({
               </>
             ) : null}
 
+            {driverTab === "tags" ? (
+              <>
+                <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
+                  {activeMetric.tail_drivers.tag_overlap_explanation}
+                </p>
+                {visibleTagDrivers.length > 0 ? (
+                  <div style={{ marginBottom: 10 }}>
+                    <TailRiskComparisonSvg
+                      title={isJa ? "タグ別：資本ウェイト vs ES99 テールリスク寄与率" : "Tag / Theme Weight vs. Share of ES99 (Overlapping Thematic)"}
+                      rows={visibleTagDrivers.slice(0, 10).map((t) => ({
+                        id: t.tag,
+                        label: `#${t.tag}`,
+                        capitalPct: t.exposure_weight,
+                        tailSharePct: t.share_of_es99,
+                        lossAmt: t.tail_mean_loss_reporting
+                      }))}
+                      currency={ccy}
+                    />
+                  </div>
+                ) : null}
+                <TableScroll>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Tag</th>
+                        <th className="num">Positions</th>
+                        <th className="num">Exposure (% NAV)</th>
+                        <th className="num">Tail Mean Loss (ES99)</th>
+                        <th className="num">Tag Tail Loss %</th>
+                        <th className="num">Share of ES99</th>
+                        <th className="num">Tail Risk / Cap</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleTagDrivers.map((t) => {
+                        const tagLossPct = t.exposure_reporting > 1e-4 ? t.tail_mean_loss_reporting / t.exposure_reporting : null;
+                        const ratio = Math.abs(t.exposure_weight) > 1e-4 ? t.share_of_es99 / Math.abs(t.exposure_weight) : null;
+                        return (
+                          <tr key={t.tag}>
+                            <td><strong>#{t.tag}</strong></td>
+                            <td className="num">{t.position_count}</td>
+                            <td className="num">{fmtMoney(t.exposure_reporting, ccy)} ({fmtPct(t.exposure_weight, 1)})</td>
+                            <td className={`num ${t.tail_mean_loss_reporting > 0 ? "down" : "up"}`}>
+                              {fmtMoney(t.tail_mean_loss_reporting, ccy)}
+                            </td>
+                            <td className={`num ${tagLossPct != null && tagLossPct > 0 ? "down" : "up"}`}>
+                              {tagLossPct != null ? fmtPct(-tagLossPct, 1, true) : "—"}
+                            </td>
+                            <td className="num"><strong>{fmtPct(t.share_of_es99, 1)}</strong></td>
+                            <td className={`num ${ratio != null && ratio > 1.25 ? "down" : ""}`}>
+                              {ratio != null ? `${ratio.toFixed(2)}×` : "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </TableScroll>
+              </>
+            ) : null}
+
             {driverTab === "factors" ? (
               <>
                 <p className="muted" style={{ fontSize: "0.76rem", marginTop: 0 }}>
-                  Residual / specific tail loss:{" "}
+                  Residual / idiosyncratic tail:{" "}
                   <strong>{fmtMoney(activeMetric.tail_drivers.residual_tail_loss_reporting, ccy)}</strong> · FX
-                  translation tail loss:{" "}
-                  <strong>{fmtMoney(activeMetric.tail_drivers.fx_translation_tail_loss_reporting, ccy)}</strong> ·
-                  Reconciliation gap:{" "}
-                  <code>{activeMetric.tail_drivers.es99_reconciliation_gap_reporting.toFixed(4)}</code>
+                  translation tail:{" "}
+                  <strong>{fmtMoney(activeMetric.tail_drivers.fx_translation_tail_loss_reporting, ccy)}</strong>
                 </p>
                 {activeMetric.tail_drivers.factors.length > 0 ? (
                   <div style={{ marginBottom: 10 }}>
@@ -1196,20 +1223,14 @@ export function AdminPredictiveStressTab({
                           id: "__residual__",
                           label: "Idio / Resid",
                           lossAmt: activeMetric.tail_drivers.residual_tail_loss_reporting,
-                          sharePct:
-                            activeMetric.es_99_reporting > 1e-6
-                              ? activeMetric.tail_drivers.residual_tail_loss_reporting / activeMetric.es_99_reporting
-                              : 0,
+                          sharePct: activeMetric.es_99_reporting > 1e-6 ? activeMetric.tail_drivers.residual_tail_loss_reporting / activeMetric.es_99_reporting : 0,
                           anchored: false
                         },
                         {
                           id: "__fx__",
                           label: "FX Transl.",
                           lossAmt: activeMetric.tail_drivers.fx_translation_tail_loss_reporting,
-                          sharePct:
-                            activeMetric.es_99_reporting > 1e-6
-                              ? activeMetric.tail_drivers.fx_translation_tail_loss_reporting / activeMetric.es_99_reporting
-                              : 0,
+                          sharePct: activeMetric.es_99_reporting > 1e-6 ? activeMetric.tail_drivers.fx_translation_tail_loss_reporting / activeMetric.es_99_reporting : 0,
                           anchored: false
                         }
                       ]}
@@ -1235,11 +1256,7 @@ export function AdminPredictiveStressTab({
                             <strong>{f.factor}</strong>{" "}
                             <span className="muted" style={{ fontSize: "0.75rem" }}>{f.label}</span>
                           </td>
-                          <td>
-                            <span className="meta-pill">
-                              {f.is_anchored ? "Anchored shock" : "Conditional"}
-                            </span>
-                          </td>
+                          <td><span className="meta-pill">{f.is_anchored ? "Anchored" : "Conditional"}</span></td>
                           <td className="num">{fmtPct(f.tail_mean_factor_move, 2, true)}</td>
                           <td className={`num ${f.tail_mean_loss_reporting > 0 ? "down" : "up"}`}>
                             {fmtMoney(f.tail_mean_loss_reporting, ccy)}
@@ -1258,11 +1275,7 @@ export function AdminPredictiveStressTab({
                 {activeMetric.tail_drivers.currencies.length > 0 ? (
                   <div style={{ marginBottom: 10 }}>
                     <TailRiskComparisonSvg
-                      title={
-                        isJa
-                          ? "通貨別：保有比率 vs ES99 テールリスク寄与率"
-                          : "Currency Exposure Weight vs. Share of ES99"
-                      }
+                      title={isJa ? "通貨別：保有比率 vs ES99 テールリスク寄与率" : "Currency Exposure Weight vs. Share of ES99"}
                       rows={activeMetric.tail_drivers.currencies.map((c) => ({
                         id: c.currency,
                         label: c.currency,
@@ -1307,80 +1320,11 @@ export function AdminPredictiveStressTab({
                 </TableScroll>
               </>
             ) : null}
-
-            {driverTab === "tags" ? (
-              <>
-                <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
-                  {activeMetric.tail_drivers.tag_overlap_explanation}
-                </p>
-                {activeMetric.tail_drivers.tags.length > 0 ? (
-                  <div style={{ marginBottom: 10 }}>
-                    <TailRiskComparisonSvg
-                      title={
-                        isJa
-                          ? "タグ・テーマ別：資本ウェイト vs ES99 テールリスク寄与率（重複許容）"
-                          : "Tag / Theme Weight vs. Share of ES99 (Overlapping Thematic)"
-                      }
-                      rows={activeMetric.tail_drivers.tags.slice(0, 10).map((t) => ({
-                        id: t.tag,
-                        label: `#${t.tag}`,
-                        capitalPct: t.exposure_weight,
-                        tailSharePct: t.share_of_es99,
-                        lossAmt: t.tail_mean_loss_reporting
-                      }))}
-                      currency={ccy}
-                    />
-                  </div>
-                ) : null}
-                <TableScroll>
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Tag</th>
-                        <th className="num">Positions</th>
-                        <th className="num">Exposure (% NAV)</th>
-                        <th className="num">Tail Mean Loss (ES99)</th>
-                        <th className="num">Tag Tail Loss %</th>
-                        <th className="num">Share of ES99</th>
-                        <th className="num">Tail Risk / Cap</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activeMetric.tail_drivers.tags.map((t) => {
-                        const tagLossPct =
-                          t.exposure_reporting > 1e-4 ? t.tail_mean_loss_reporting / t.exposure_reporting : null;
-                        const ratio =
-                          Math.abs(t.exposure_weight) > 1e-4 ? t.share_of_es99 / Math.abs(t.exposure_weight) : null;
-                        return (
-                          <tr key={t.tag}>
-                            <td><strong>#{t.tag}</strong></td>
-                            <td className="num">{t.position_count}</td>
-                            <td className="num">
-                              {fmtMoney(t.exposure_reporting, ccy)} ({fmtPct(t.exposure_weight, 1)})
-                            </td>
-                            <td className={`num ${t.tail_mean_loss_reporting > 0 ? "down" : "up"}`}>
-                              {fmtMoney(t.tail_mean_loss_reporting, ccy)}
-                            </td>
-                            <td className={`num ${tagLossPct != null && tagLossPct > 0 ? "down" : "up"}`}>
-                              {tagLossPct != null ? fmtPct(-tagLossPct, 1, true) : "—"}
-                            </td>
-                            <td className="num"><strong>{fmtPct(t.share_of_es99, 1)}</strong></td>
-                            <td className={`num ${ratio != null && ratio > 1.25 ? "down" : ""}`}>
-                              {ratio != null ? `${ratio.toFixed(2)}×` : "—"}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </TableScroll>
-              </>
-            ) : null}
           </div>
 
-          {/* Before vs After Hypothetical Edit Deltas */}
+          {/* Before vs After Trade Impact (shown automatically when hypothetical edits exist) */}
           {activeBook.before_after.length > 0 ? (
-            <div className="result-card" style={{ marginBottom: 12 }}>
+            <div className="result-card">
               <h4>
                 {isJa
                   ? "仮想変更のテール損失インパクト（保存保有は変更なし）"
@@ -1416,131 +1360,160 @@ export function AdminPredictiveStressTab({
               </TableScroll>
             </div>
           ) : null}
+        </div>
+      ) : (
+        <section className="result-card">
+          <h4 style={{ marginTop: 0 }}>
+            {isJa ? "ワンクリックで1週間VaRとAI最有力リスクを試算" : "One-Click 1-Week VaR & AI Risk Scenarios"}
+          </h4>
+          <p className="muted" style={{ fontSize: "0.84rem", marginTop: 0 }}>
+            {isJa
+              ? "上の「AI最有力リスク生成 & 実行」を押すと、Geminiが今日の市場環境から最有力リスク3件を提案し、そのままモンテカルロVaR/ESと銘柄・タグ別のテールリスク分解を表示します。"
+              : "Click Generate AI Scenarios & Run above to have Gemini identify today's 3 most likely 1-week market stresses and immediately simulate VaR 95%/99%, Expected Shortfall, and position/tag tail drivers — or run $0 statistical FHS baseline VaR."}
+          </p>
+          {selectedSet && selectedSet.scenarios.length > 0 ? (
+            <div className="ps-scenario-preview">
+              {selectedSet.scenarios.map((sc) => (
+                <div key={sc.scenario_id} className="ps-scenario-card">
+                  <strong>{sc.title}</strong>
+                  {sc.market_hypothesis ? (
+                    <span className="muted" style={{ lineHeight: 1.35 }}>
+                      {sc.market_hypothesis.slice(0, 140)}
+                      {sc.market_hypothesis.length > 140 ? "…" : ""}
+                    </span>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </section>
+      )}
 
-          {/* Data Quality & Conditioning Diagnostics */}
-          <div className="result-card" style={{ marginBottom: 12 }}>
-            <h4>{isJa ? "データ品質・条件付け手法・除外エクスポージャー" : "Data Quality, Conditioning Method & Excluded Exposure"}</h4>
-            <div className="wm-inline-row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+      {/* Collapsible Diagnostics, Walk-Forward Ledger & Past Runs */}
+      <details className="advanced-diagnostics">
+        <summary>
+          <ShieldAlert size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
+          {isJa
+            ? `モデル診断・ウォークフォワード検証 (${forecasts?.summary.evaluated_sample_size ?? 0}/${forecasts?.summary.min_required_samples ?? 52})・実行履歴 (${runs.length})`
+            : `Model Diagnostics, Walk-Forward Ledger (${forecasts?.summary.evaluated_sample_size ?? 0}/${forecasts?.summary.min_required_samples ?? 52}) & Past Runs (${runs.length})`}
+        </summary>
+        <div style={{ display: "grid", gap: 12, marginTop: 10 }}>
+          <p className="muted" style={{ fontSize: "0.76rem", margin: 0 }}>
+            {status?.disclaimer ??
+              "Experimental stress simulation for research only. Conditional loss quantiles and scenario-weighted mixtures are NOT calibrated predictive portfolio VaR and are excluded from automated optimization."}
+          </p>
+
+          {activeBook && activeMetric ? (
+            <div className="wm-inline-row" style={{ gap: 6 }}>
               <span className="meta-pill">As-of: {activeBook.data_quality.as_of_date}</span>
               <span className="meta-pill">History: {activeBook.data_quality.factor_history_weeks}w</span>
               <span className="meta-pill">Modeled: {fmtPct(activeBook.data_quality.modeled_exposure_pct, 1)}</span>
-              <span className="meta-pill">Excluded: {fmtPct(activeBook.data_quality.excluded_exposure_pct, 1)}</span>
               <span className="meta-pill">Method: {activeMetric.conditioning.method}</span>
               <span className="meta-pill">LW δ: {activeMetric.conditioning.shrinkage_delta.toFixed(3)}</span>
               <span className="meta-pill">κ: {activeMetric.conditioning.condition_number.toFixed(1)}</span>
-              <span className="meta-pill">Fallback: {activeMetric.conditioning.fallback_used ? "Yes" : "No"}</span>
+              {activeRun ? (
+                <span className="meta-pill">
+                  Peak batch: {(activeRun.peak_batch_memory_bytes / (1024 * 1024)).toFixed(1)} MiB · Seed {activeRun.seed}
+                </span>
+              ) : null}
             </div>
-            {activeBook.data_quality.warnings.map((w, i) => (
-              <p key={i} className="muted" style={{ fontSize: "0.76rem", margin: "2px 0" }}>
-                • {w}
-              </p>
-            ))}
-          </div>
-        </div>
-      ) : null}
-
-      {/* Walk-Forward Forecast & Realized Outcome Ledger */}
-      {forecasts ? (
-        <section className="result-card" style={{ marginTop: 12 }}>
-          <h4>{isJa ? "ウォークフォワード検証台帳（予測日 vs 実績）" : "Walk-Forward Forecast Validation Ledger"}</h4>
-          <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
-            {forecasts.summary.status_message}
-          </p>
-          <div className="wm-inline-row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
-            <span className="meta-pill">
-              Evaluated: <strong>{forecasts.summary.evaluated_sample_size}</strong> / {forecasts.summary.min_required_samples}
-            </span>
-            <span className="meta-pill">
-              95% breaches: {forecasts.summary.breach_count_95} (max streak {forecasts.summary.clustering_95.max_consecutive_breaches})
-            </span>
-            <span className="meta-pill">
-              99% breaches: {forecasts.summary.breach_count_99} (max streak {forecasts.summary.clustering_99.max_consecutive_breaches})
-            </span>
-            <span className="meta-pill">
-              Calibration gate: <strong>{forecasts.summary.calibration_gate_passed ? "PASS" : "NOT MET"}</strong>
-            </span>
-          </div>
-          {forecasts.forecasts.length > 0 ? (
-            <TableScroll>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Forecast → Target</th>
-                    <th>Book</th>
-                    <th className="num">VaR95 / VaR99</th>
-                    <th className="num">Realized 1W Loss</th>
-                    <th>Record Outcome (%)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {forecasts.forecasts.slice(0, 10).map((f) => (
-                    <tr key={f.id}>
-                      <td><code>{f.forecast_date} → {f.target_end_date}</code></td>
-                      <td>{f.book_name}</td>
-                      <td className="num">{fmtPct(f.baseline_var_95_pct, 2)} / {fmtPct(f.baseline_var_99_pct, 2)}</td>
-                      <td className="num">
-                        {f.realized_loss_pct != null ? (
-                          <strong className={f.breach_99 ? "down" : ""}>
-                            {fmtPct(f.realized_loss_pct, 2)}
-                            {f.breach_99 ? " [99% BREACH]" : f.breach_95 ? " [95% BREACH]" : ""}
-                          </strong>
-                        ) : (
-                          "Pending"
-                        )}
-                      </td>
-                      <td>
-                        <div className="wm-inline-row">
-                          <input
-                            type="number"
-                            step="0.1"
-                            style={{ width: 70 }}
-                            placeholder="e.g. 3.2"
-                            value={outcomeInputs[f.id] ?? ""}
-                            onChange={(e) =>
-                              setOutcomeInputs((p) => ({ ...p, [f.id]: e.target.value }))
-                            }
-                          />
-                          <button
-                            type="button"
-                            className="ghost-button"
-                            disabled={busyAction !== null || !(outcomeInputs[f.id] ?? "").trim()}
-                            onClick={() => void handleRecordOutcome(f.id)}
-                          >
-                            Save
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </TableScroll>
           ) : null}
-        </section>
-      ) : null}
 
-      {/* Recent Runs History Switcher (Read-Only, $0 AI) */}
-      {runs.length > 1 ? (
-        <section className="result-card" style={{ marginTop: 12 }}>
-          <h4>{isJa ? "保存済みシミュレーション履歴（$0）" : "Saved Simulation Runs ($0 Read)"}</h4>
-          <div className="wm-inline-row" style={{ flexWrap: "wrap", gap: 6 }}>
-            {runs.slice(0, 8).map((r) => (
-              <button
-                key={r.id}
-                type="button"
-                className={`wm-tab${activeRun?.id === r.id ? " is-active" : ""}`}
-                onClick={() => {
-                  setActiveRun(r);
-                  setActiveBookIdx(0);
-                  setActiveMetricKey("baseline");
-                }}
-              >
-                {r.market_as_of_date} · {r.mode} · seed {r.seed} ({r.settings.num_paths / 1000}k)
-              </button>
-            ))}
-          </div>
-        </section>
-      ) : null}
+          {runs.length > 1 ? (
+            <div>
+              <strong style={{ fontSize: "0.78rem", display: "block", marginBottom: 6 }}>
+                {isJa ? "過去のシミュレーション ($0 読込)" : "Saved Simulation Runs ($0 Read)"}
+              </strong>
+              <div className="wm-inline-row" style={{ gap: 6 }}>
+                {runs.slice(0, 8).map((r) => {
+                  const bName = r.books[0]?.book_name ?? "Book";
+                  const scCount = r.books[0]?.conditional_scenarios.length ?? 0;
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      className={`wm-tab${activeRun?.id === r.id ? " is-active" : ""}`}
+                      onClick={() => {
+                        setActiveRun(r);
+                        setActiveBookIdx(0);
+                        setActiveMetricKey(r.books[0]?.conditional_scenarios[0]?.scenario_id ?? "baseline");
+                      }}
+                    >
+                      {bName} · {scCount > 0 ? `${scCount} AI scenarios` : "Baseline"} · {r.market_as_of_date} ({r.settings.num_paths / 1000}k)
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          {forecasts ? (
+            <div>
+              <strong style={{ fontSize: "0.78rem", display: "block", marginBottom: 4 }}>
+                {isJa ? "ウォークフォワード検証台帳" : "Walk-Forward Forecast Validation Ledger"}
+              </strong>
+              <p className="muted" style={{ fontSize: "0.75rem", margin: "0 0 6px" }}>
+                {forecasts.summary.status_message} · Calibration gate:{" "}
+                <strong>{forecasts.summary.calibration_gate_passed ? "PASS" : "NOT MET"}</strong>
+              </p>
+              {forecasts.forecasts.length > 0 ? (
+                <TableScroll>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Forecast → Target</th>
+                        <th>Book</th>
+                        <th className="num">VaR95 / VaR99</th>
+                        <th className="num">Realized 1W Loss</th>
+                        <th>Record (%)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {forecasts.forecasts.slice(0, 10).map((f) => (
+                        <tr key={f.id}>
+                          <td><code>{f.forecast_date} → {f.target_end_date}</code></td>
+                          <td>{f.book_name}</td>
+                          <td className="num">{fmtPct(f.baseline_var_95_pct, 2)} / {fmtPct(f.baseline_var_99_pct, 2)}</td>
+                          <td className="num">
+                            {f.realized_loss_pct != null ? (
+                              <strong className={f.breach_99 ? "down" : ""}>
+                                {fmtPct(f.realized_loss_pct, 2)}
+                                {f.breach_99 ? " [99% BREACH]" : f.breach_95 ? " [95% BREACH]" : ""}
+                              </strong>
+                            ) : (
+                              "Pending"
+                            )}
+                          </td>
+                          <td>
+                            <div className="wm-inline-row">
+                              <input
+                                type="number"
+                                step="0.1"
+                                style={{ width: 68 }}
+                                placeholder="3.2"
+                                value={outcomeInputs[f.id] ?? ""}
+                                onChange={(e) => setOutcomeInputs((p) => ({ ...p, [f.id]: e.target.value }))}
+                              />
+                              <button
+                                type="button"
+                                className="ghost-button"
+                                disabled={busyAction !== null || !(outcomeInputs[f.id] ?? "").trim()}
+                                onClick={() => void handleRecordOutcome(f.id)}
+                              >
+                                Save
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </TableScroll>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </details>
     </div>
   );
 }
@@ -1573,12 +1546,7 @@ function LossDistributionSvg({
   const es99Overlap = Math.abs(xEs99 - x95) < 58;
 
   return (
-    <svg
-      className="wm-svg"
-      viewBox={`0 0 ${W} ${H}`}
-      role="img"
-      aria-label={`Loss distribution for ${metric.label}`}
-    >
+    <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Loss distribution for ${metric.label}`}>
       <line x1={pad.l} y1={H - pad.b} x2={W - pad.r} y2={H - pad.b} stroke="var(--line-strong)" />
       {ticks.map((tk) => (
         <g key={tk}>
@@ -1612,7 +1580,6 @@ function LossDistributionSvg({
           </rect>
         );
       })}
-      {/* Baseline ES99 reference line when inspecting conditional stress */}
       {showBaseRef ? (
         <line
           x1={sx(baseline.es_99_pct)}
@@ -1624,38 +1591,12 @@ function LossDistributionSvg({
           strokeWidth={1.1}
         />
       ) : null}
-      {/* VaR 95 marker */}
-      <line
-        x1={x95}
-        y1={pad.t}
-        x2={x95}
-        y2={H - pad.b}
-        stroke="var(--warn)"
-        strokeDasharray="3 3"
-        strokeWidth={1.3}
-      />
+      <line x1={x95} y1={pad.t} x2={x95} y2={H - pad.b} stroke="var(--warn)" strokeDasharray="3 3" strokeWidth={1.3} />
       <text x={x95} y={13} fontSize={8.5} fill="var(--warn)" textAnchor="middle">
         VaR95 {fmtPct(metric.var_95_pct, 1)}
       </text>
-      {/* VaR 99 marker */}
-      <line
-        x1={x99}
-        y1={pad.t}
-        x2={x99}
-        y2={H - pad.b}
-        stroke="var(--accent-2)"
-        strokeDasharray="2 2"
-        strokeWidth={1.2}
-      />
-      {/* ES 99 marker */}
-      <line
-        x1={xEs99}
-        y1={pad.t}
-        x2={xEs99}
-        y2={H - pad.b}
-        stroke="var(--down)"
-        strokeWidth={1.7}
-      />
+      <line x1={x99} y1={pad.t} x2={x99} y2={H - pad.b} stroke="var(--accent-2)" strokeDasharray="2 2" strokeWidth={1.2} />
+      <line x1={xEs99} y1={pad.t} x2={xEs99} y2={H - pad.b} stroke="var(--down)" strokeWidth={1.7} />
       <text
         x={Math.min(W - pad.r - 4, Math.max(pad.l + 24, xEs99))}
         y={es99Overlap ? 24 : 13}
@@ -1673,7 +1614,6 @@ function LossDistributionSvg({
   );
 }
 
-/** Side-by-side 1W VaR 95% and ES 99% horizontal comparison bars across Baseline & Conditional scenarios. */
 function ScenarioTailComparisonSvg({
   metrics,
   activeKey,
@@ -1710,24 +1650,8 @@ function ScenarioTailComparisonSvg({
         const shortLbl = m.label.length > 26 ? `${m.label.slice(0, 25)}…` : m.label;
         return (
           <g key={mKey} style={{ cursor: "pointer" }} onClick={() => onSelect(mKey)}>
-            {selected ? (
-              <rect
-                x={4}
-                y={y - 2}
-                width={W - 8}
-                height={rowH - 2}
-                rx={5}
-                fill="var(--accent-soft)"
-              />
-            ) : null}
-            <text
-              x={pad.l - 8}
-              y={y + 15}
-              fontSize={10}
-              fontWeight={selected ? 600 : 400}
-              fill="var(--text)"
-              textAnchor="end"
-            >
+            {selected ? <rect x={4} y={y - 2} width={W - 8} height={rowH - 2} rx={5} fill="var(--accent-soft)" /> : null}
+            <text x={pad.l - 8} y={y + 15} fontSize={10} fontWeight={selected ? 600 : 400} fill="var(--text)" textAnchor="end">
               {shortLbl}
             </text>
             <rect x={pad.l} y={y + 3} width={w95} height={9} rx={2} fill="var(--warn)" opacity={0.82}>
@@ -1746,7 +1670,6 @@ function ScenarioTailComparisonSvg({
   );
 }
 
-/** Dual horizontal bar chart comparing Capital Weight % vs Share of Worst-1% Tail Risk (ES99) for Positions, Tags, or Currencies. */
 function TailRiskComparisonSvg({
   title,
   rows,
@@ -1784,27 +1707,10 @@ function TailRiskComparisonSvg({
             <rect x={pad.l} y={y + 3} width={wCap} height={7} rx={2} fill="var(--muted)" opacity={0.48}>
               <title>{r.label} Capital Weight: {fmtPct(r.capitalPct, 1)}</title>
             </rect>
-            <rect
-              x={pad.l}
-              y={y + 12}
-              width={wTail}
-              height={9}
-              rx={2}
-              fill={hot ? "var(--down)" : "var(--accent)"}
-              opacity={0.85}
-            >
-              <title>
-                {r.label} ES99 Share: {fmtPct(r.tailSharePct, 1)} ({fmtMoney(r.lossAmt, currency)})
-              </title>
+            <rect x={pad.l} y={y + 12} width={wTail} height={9} rx={2} fill={hot ? "var(--down)" : "var(--accent)"} opacity={0.85}>
+              <title>{r.label} ES99 Share: {fmtPct(r.tailSharePct, 1)} ({fmtMoney(r.lossAmt, currency)})</title>
             </rect>
-            <text
-              x={W - 8}
-              y={y + 16}
-              fontSize={9.5}
-              fill={hot ? "var(--down)" : "var(--text-2)"}
-              fontWeight={hot ? 600 : 400}
-              textAnchor="end"
-            >
+            <text x={W - 8} y={y + 16} fontSize={9.5} fill={hot ? "var(--down)" : "var(--text-2)"} fontWeight={hot ? 600 : 400} textAnchor="end">
               {fmtPct(r.tailSharePct, 1)} · {fmtMoney(r.lossAmt, currency, true)}
               {ratio != null ? ` (${ratio.toFixed(1)}×)` : ""}
             </text>
@@ -1815,7 +1721,6 @@ function TailRiskComparisonSvg({
   );
 }
 
-/** Ranked horizontal bar chart for Factor + Residual + FX ES99 tail loss attribution. */
 function FactorTailBarSvg({
   rows,
   currency
@@ -1858,13 +1763,7 @@ function FactorTailBarSvg({
             >
               <title>{r.label}: {fmtMoney(r.lossAmt, currency)} ({fmtPct(r.sharePct, 1)} of ES99)</title>
             </rect>
-            <text
-              x={W - 8}
-              y={y + 14}
-              fontSize={9.5}
-              fill={isLoss ? "var(--down)" : "var(--up)"}
-              textAnchor="end"
-            >
+            <text x={W - 8} y={y + 14} fontSize={9.5} fill={isLoss ? "var(--down)" : "var(--up)"} textAnchor="end">
               {fmtMoney(r.lossAmt, currency, true)} ({fmtPct(r.sharePct, 1)})
             </text>
           </g>

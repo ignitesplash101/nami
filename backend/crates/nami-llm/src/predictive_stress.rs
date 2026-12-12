@@ -201,9 +201,11 @@ REQUESTED SCENARIO COUNT: {} coherent, distinct multi-factor market stress scena
         msg.push_str(&format!("\nFOCUS MACRO THEME(S) TO INCLUDE:\n{theme}\n"));
     } else {
         msg.push_str(
-            "\nInclude realistic cross-asset stress combinations relevant to the current regime \
-(for example: semiconductor/tech earnings shock with yen appreciation, hawkish rate spike \
-with credit spread widening, and energy/geopolitical supply shock).\n",
+            "\nAUTONOMOUS REGIME SELECTION (DEFAULT): Independently determine the most likely \
+and highest-impact 1-week cross-asset stress scenarios given today's starting levels in the \
+market snapshot above (VIX level and term structure, 10Y yield, USD/JPY, and current 1-week \
+factor volatilities). Prioritize catalysts implied by the current regime rather than generic \
+boilerplate.\n",
         );
     }
 

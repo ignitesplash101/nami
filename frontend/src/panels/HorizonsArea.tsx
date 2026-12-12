@@ -1,3 +1,4 @@
+import { AUTO_HORIZON_PROMPT_EN, AUTO_HORIZON_PROMPT_JA } from "../holdings";
 import { scenarioLength } from "../scenarioInput";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -454,12 +455,9 @@ export function HorizonsArea({
   );
   const [presetGrid, setPresetGrid] = useState<HorizonPresetKey>("tactical");
   const [weightMode, setWeightMode] = useState<HorizonWeightMode>("buy_and_hold");
-  const [promptText, setPromptText] = useState(
-    () =>
-      scenarios.find((s) => s.key === "yen_carry_unwind")?.text ??
-      "BoJ surprise rate hike narrows US-Japan rate differentials, triggering a sharp yen carry-trade unwind at 1W–1M followed by earnings pressure at 3M–6M and gradual normalization by 1Y."
-  );
-  const [selectedSampleKey, setSelectedSampleKey] = useState<string>("yen_carry_unwind");
+  const [promptMode, setPromptMode] = useState<"auto" | "custom">("auto");
+  const [promptText, setPromptText] = useState("");
+  const [selectedSampleKey, setSelectedSampleKey] = useState<string>("");
   const [pathResult, setPathResult] = useState<HorizonPathResponse | null>(initialPath ?? null);
   const [activePresetKey, setActivePresetKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -665,7 +663,8 @@ export function HorizonsArea({
     }
   }
 
-  const validPrompt = scenarioLength(promptText).valid;
+  const isAutoPrompt = promptMode === "auto";
+  const validPrompt = isAutoPrompt || scenarioLength(promptText).valid;
   async function handleRunLlmHorizons() {
     lastActionRef.current = handleRunLlmHorizons;
     if (!validPrompt) {
@@ -694,11 +693,20 @@ export function HorizonsArea({
       lang === "ja" ? "キャッシュ・市場データを確認中…" : "Checking cache & loading market curves…"
     );
 
+    const effectivePrompt = isAutoPrompt
+      ? (() => {
+          const base = lang === "ja" ? AUTO_HORIZON_PROMPT_JA : AUTO_HORIZON_PROMPT_EN;
+          const hint = promptText.trim();
+          if (!hint) return base;
+          return lang === "ja" ? `${base} 特に着目するテーマ: ${hint}` : `${base} Focus angle: ${hint}`;
+        })()
+      : promptText.trim();
+
     try {
       const resp = await runHorizonPathStream(
         {
-          scenario_text: promptText.trim(),
-          sample_scenario_key: selectedSampleKey || undefined,
+          scenario_text: effectivePrompt,
+          sample_scenario_key: !isAutoPrompt && selectedSampleKey ? selectedSampleKey : undefined,
           horizons: HORIZON_GRID_PRESETS[presetGrid],
           weight_mode: weightMode,
           ...portfolioPayload(),
@@ -1214,14 +1222,26 @@ export function HorizonsArea({
         {builderMode === "llm" ? (
           <div className="horizons-llm-box">
             <div className="horizon-sample-chips">
+              <button
+                type="button"
+                className={`chip${isAutoPrompt ? " active" : ""}`}
+                onClick={() => {
+                  setPromptMode("auto");
+                  setSelectedSampleKey("");
+                  setPromptText("");
+                }}
+              >
+                {lang === "ja" ? "✨ AIおまかせ (最有力推移)" : "✨ Auto (AI most likely path)"}
+              </button>
               {scenarios.map((sc) => {
                 const jaSample = lang === "ja" ? ja?.samples[sc.key] : undefined;
                 return (
                   <button
                     key={sc.key}
                     type="button"
-                    className={`chip${selectedSampleKey === sc.key ? " active" : ""}`}
+                    className={`chip${!isAutoPrompt && selectedSampleKey === sc.key ? " active" : ""}`}
                     onClick={() => {
+                      setPromptMode("custom");
                       setSelectedSampleKey(sc.key);
                       setPromptText(jaSample?.text ?? sc.text);
                     }}
@@ -1231,15 +1251,39 @@ export function HorizonsArea({
                 );
               })}
             </div>
+            {isAutoPrompt ? (
+              <div className="wm-mtm-bar" style={{ marginBottom: 8 }}>
+                <span>
+                  <strong>
+                    {lang === "ja"
+                      ? "AIが足元の市場環境から最も蓋然性の高い推移を自動構築します"
+                      : "AI will build today's most likely multi-horizon macro path"}
+                  </strong>{" "}
+                  <span className="muted">
+                    {lang === "ja"
+                      ? "— 最新ニュース・日米金利カーブ・為替から全期間を一括生成します（下の欄は任意）。"
+                      : "— Grounded in live news, US & Japan yield curves, and FX. Leave blank or add an optional focus below."}
+                  </span>
+                </span>
+              </div>
+            ) : null}
             <label className="horizons-prompt-label">
-              <span>{lang === "ja" ? "マクロストレス・ナラティブ" : "Macro stress narrative"}</span>
+              <span>
+                {isAutoPrompt
+                  ? lang === "ja"
+                    ? "任意の着目ポイント（空欄なら完全AIおまかせ）"
+                    : "Optional focus angle (leave blank for full AI auto)"
+                  : lang === "ja"
+                    ? "マクロストレス・ナラティブ"
+                    : "Macro stress narrative"}
+              </span>
               <textarea
-                rows={3}
+                rows={isAutoPrompt ? 2 : 3}
                 value={promptText}
                 aria-invalid={!validPrompt}
                 onChange={(e) => {
                   setPromptText(e.target.value);
-                  setSelectedSampleKey("");
+                  if (!isAutoPrompt) setSelectedSampleKey("");
                 }}
                 onKeyDown={(e) => {
                   if (!e.nativeEvent.isComposing && (e.metaKey || e.ctrlKey) && e.key === "Enter" && !busy && validPrompt) {
@@ -1248,9 +1292,13 @@ export function HorizonsArea({
                   }
                 }}
                 placeholder={
-                  lang === "ja"
-                    ? "例：日銀が6ヶ月で+75bps利上げし、米景気減速と重なって円キャリー巻き戻しが進行。1W〜1Mで急落し、1Yにかけて正常化するシナリオ…"
-                    : "e.g. BoJ hikes 75 bps over 6 months while US growth slows into recession; acute yen carry unwind at 1W–1M, earnings pressure at 3M–6M, normalization by 1Y…"
+                  isAutoPrompt
+                    ? lang === "ja"
+                      ? "空欄のまま実行するか、気になるテーマ（例：米金利・日銀・AI投資）だけ入力…"
+                      : "Leave blank to let AI pick today's most likely trajectory, or add an optional focus…"
+                    : lang === "ja"
+                      ? "例：日銀が6ヶ月で+75bps利上げし、米景気減速と重なって円キャリー巻き戻しが進行。1W〜1Mで急落し、1Yにかけて正常化するシナリオ…"
+                      : "e.g. BoJ hikes 75 bps over 6 months while US growth slows into recession; acute yen carry unwind at 1W–1M, earnings pressure at 3M–6M, normalization by 1Y…"
                 }
               />
               {!validPrompt && <span className="field-note" role="status">
@@ -1269,9 +1317,13 @@ export function HorizonsArea({
                   ? lang === "ja"
                     ? "推移を生成中…"
                     : "Generating trajectory…"
-                  : lang === "ja"
-                    ? "マルチホライズン推移を生成"
-                    : "Generate trajectory"}
+                  : isAutoPrompt
+                    ? lang === "ja"
+                      ? "AIおまかせ推移を生成"
+                      : "Generate AI-suggested trajectory"
+                    : lang === "ja"
+                      ? "マルチホライズン推移を生成"
+                      : "Generate trajectory"}
               </button>
               <span className="field-note">
                 {lang === "ja"

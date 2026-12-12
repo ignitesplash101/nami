@@ -29,6 +29,7 @@ import {
 } from "../wealthApi";
 import {
   ADMIN_CURRENCIES,
+  filterDisplayTags,
   fmtMoney,
   fmtPct,
   fmtShares,
@@ -157,6 +158,7 @@ export function AdminWealthDashboard({
   const [allocBarMode, setAllocBarMode] = useState<AllocBarMode>("liquidity");
   const [tableGroupMode, setTableGroupMode] = useState<TableGroupMode>("flat");
   const [showVarCols, setShowVarCols] = useState(false);
+  const [showImportTags, setShowImportTags] = useState(false);
   const [varHorizonWeeks, setVarHorizonWeeks] = useState<1 | 4>(1);
   const [holdingsRisk, setHoldingsRisk] = useState<RiskAnalyticsResponse | null>(null);
   const [holdingsRiskBusy, setHoldingsRiskBusy] = useState(false);
@@ -250,7 +252,8 @@ export function AdminWealthDashboard({
       const mv = Math.abs(p.reporting_market_value ?? 0);
       if (mv <= 0) continue;
       if (groupBy === "tag") {
-        const tagKeys = p.tags.length > 0 ? p.tags : ["Untagged"];
+        const cleanTags = filterDisplayTags(p.tags, showImportTags);
+        const tagKeys = cleanTags.length > 0 ? cleanTags : ["Untagged"];
         const share = 1 / tagKeys.length;
         for (const tk of tagKeys) {
           const cur = buckets.get(tk) ?? { val: 0, daily: 0, unrl: 0 };
@@ -290,7 +293,7 @@ export function AdminWealthDashboard({
             ? v.unrl / Math.max(1, v.val)
             : v.val / nav
     }));
-  }, [positions, groupBy, colorMode, ccy, valuation?.nav]);
+  }, [positions, groupBy, colorMode, ccy, valuation?.nav, showImportTags]);
 
   const treemapRects = useMemo(() => layoutTreemap(treemapItems, 640, 230), [treemapItems]);
 
@@ -381,10 +384,11 @@ export function AdminWealthDashboard({
       const lotFrac = tTotal > 1e-6 ? absMv / tTotal : 1;
       const rk = riskByTicker.get(tKey);
 
+      const cleanTags = filterDisplayTags(p.tags, showImportTags);
       const keys =
         tableGroupMode === "tag"
-          ? p.tags.length > 0
-            ? p.tags
+          ? cleanTags.length > 0
+            ? cleanTags
             : ["Untagged"]
           : [
               tableGroupMode === "sector"
@@ -443,7 +447,7 @@ export function AdminWealthDashboard({
         };
       })
       .sort((a, b) => Math.abs(b.mtm) - Math.abs(a.mtm));
-  }, [tableGroupMode, positions, valuation?.nav, riskByTicker]);
+  }, [tableGroupMode, positions, valuation?.nav, riskByTicker, showImportTags]);
 
   // Compact stacked allocation & liquidity bar segments
   const allocBarSegments = useMemo(() => {
@@ -1457,6 +1461,14 @@ export function AdminWealthDashboard({
                   ? lang === "ja" ? "VaR算出中…" : "Loading VaR…"
                   : lang === "ja" ? "VaR & リスク列を表示" : "Show VaR & Risk cols"}
               </label>
+              <label className="wm-check-label" style={{ fontSize: "0.74rem" }}>
+                <input
+                  type="checkbox"
+                  checked={showImportTags}
+                  onChange={(e) => setShowImportTags(e.target.checked)}
+                />
+                {lang === "ja" ? "取込タグ表示" : "Show import tags"}
+              </label>
               {showVarCols ? (
                 <select
                   aria-label="VaR horizon"
@@ -1868,7 +1880,7 @@ export function AdminWealthDashboard({
                     </td>
                     <td>
                       <strong>{p.ticker}</strong>
-                      {p.instrument_name && p.instrument_name !== p.ticker ? (
+                      {p.instrument_name && p.instrument_name.trim().toUpperCase() !== p.ticker.trim().toUpperCase() ? (
                         <div className="muted" style={{ fontSize: "0.73rem" }}>
                           {p.instrument_name}
                         </div>
@@ -1931,7 +1943,7 @@ export function AdminWealthDashboard({
                         {p.tax_wrapper ? ` · ${p.tax_wrapper}` : ""}
                       </div>
                       <div className="wm-inline-row" style={{ gap: 3, marginTop: 2 }} onClick={(e) => e.stopPropagation()}>
-                        {p.tags.slice(0, 4).map((tag) => (
+                        {filterDisplayTags(p.tags, showImportTags).slice(0, 3).map((tag) => (
                           <button
                             key={tag}
                             type="button"

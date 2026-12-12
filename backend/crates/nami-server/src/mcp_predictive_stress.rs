@@ -145,7 +145,7 @@ pub fn predictive_stress_tool_definitions(enabled: bool) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "horizon_weeks": { "type": "number", "default": 1.0 },
-                    "theme_prompt": { "type": "string", "description": "Macro theme prompt (must NOT contain personal holdings or PII)." },
+                    "theme_prompt": { "type": "string", "description": "Optional macro theme prompt. Omit to let AI autonomously select today's most likely 1-week cross-asset stress scenarios from the live market snapshot (default). Must NOT contain personal holdings or PII." },
                     "enable_search": { "type": "boolean", "default": false },
                     "use_fallback_no_ai": { "type": "boolean", "default": false },
                     "scenario_count_target": { "type": "integer", "default": 3 },

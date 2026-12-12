@@ -478,7 +478,7 @@ describe("AdminPredictiveStressTab", () => {
     expect(calledUrls.some((u) => u.endsWith("/replay"))).toBe(false);
 
     // Pre-dispatch estimate is visible before any refresh button is clicked.
-    expect(screen.getByText(/\$0\.0477/)).toBeInTheDocument();
+    expect(screen.getAllByText(/\$0\.0477/).length).toBeGreaterThan(0);
 
     // Trigger explicit No-AI Replay of the saved scenario set.
     const replayBtn = screen.getByRole("button", { name: /Replay Saved Set/i });
@@ -502,5 +502,60 @@ describe("AdminPredictiveStressTab", () => {
     await waitFor(() => {
       expect(screen.getByText(/tag tail contributions overlap/i)).toBeInTheDocument();
     });
+  });
+
+  it("defaults to Auto AI (no fixed theme_prompt) and immediately replays freshly generated scenarios in one click", async () => {
+    let refreshBody: Record<string, unknown> | null = null;
+    let replayCalled = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/predictive-stress/status")) {
+        return new Response(JSON.stringify(MOCK_STATUS), { status: 200 });
+      }
+      if (url.endsWith("/api/predictive-stress/estimate")) {
+        return new Response(JSON.stringify(MOCK_ESTIMATE), { status: 200 });
+      }
+      if (url.includes("/api/predictive-stress/scenario-sets?")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/api/predictive-stress/runs?")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/api/predictive-stress/forecasts?")) {
+        return new Response(JSON.stringify(MOCK_FORECASTS), { status: 200 });
+      }
+      if (url.endsWith("/api/predictive-stress/scenario-sets/refresh")) {
+        refreshBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(JSON.stringify({ scenario_set: MOCK_SCENARIO_SET }), { status: 200 });
+      }
+      if (url.endsWith("/api/predictive-stress/replay")) {
+        replayCalled = true;
+        return new Response(JSON.stringify(MOCK_REPLAY_RUN), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    render(
+      <LanguageProvider>
+        <AdminPredictiveStressTab
+          selector={{ portfolio_id: "pf_1", reporting_currency: "USD", include_proxies: true }}
+          currency="USD"
+          savedPortfolios={[]}
+          groups={[]}
+        />
+      </LanguageProvider>
+    );
+
+    const genBtn = await screen.findByRole("button", { name: /Generate AI Scenarios & Run/i });
+    fireEvent.click(genBtn);
+
+    await waitFor(() => {
+      expect(replayCalled).toBe(true);
+      expect(
+        screen.getAllByText(/Semiconductor Earnings Shock \+ Yen Surge/).length
+      ).toBeGreaterThan(0);
+    });
+    expect(refreshBody).not.toBeNull();
+    expect(refreshBody?.["theme_prompt"]).toBeUndefined();
   });
 });

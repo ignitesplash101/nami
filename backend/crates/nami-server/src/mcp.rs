@@ -1173,14 +1173,14 @@ fn tool_definitions() -> Vec<Value> {
         "scenario_text".to_string(),
         json!({
             "type": "string",
-            "description": "Natural-language description of the hypothetical market stress (10-2000 characters). Either scenario_text or sample_scenario_key is required."
+            "description": "Optional natural-language description of the hypothetical market stress (10-2000 characters). Omit both scenario_text and sample_scenario_key to let AI autonomously select today's single most likely near-term macro/market risk (default)."
         }),
     );
     run_scenario_props.insert(
         "sample_scenario_key".to_string(),
         json!({
             "type": "string",
-            "description": "Curated sample scenario key (from list_factors_and_samples) when scenario_text is omitted."
+            "description": "Optional curated sample scenario key (from list_factors_and_samples) when scenario_text is omitted."
         }),
     );
     run_scenario_props.insert(
@@ -1218,7 +1218,7 @@ fn tool_definitions() -> Vec<Value> {
         "scenario_text".to_string(),
         json!({
             "type": "string",
-            "description": "Natural-language multi-horizon macro thesis (10-2000 characters)."
+            "description": "Optional natural-language multi-horizon macro thesis (10-2000 characters). Omit both scenario_text and sample_scenario_key to let AI autonomously select today's most likely multi-horizon cross-asset trajectory (default)."
         }),
     );
     horizon_llm_props.insert(
@@ -3427,8 +3427,15 @@ async fn tool_optimize_portfolio(
 // Tool Implementations — Metered LLM Scenarios & Trajectories
 // ---------------------------------------------------------------------------
 
+const AUTO_MCP_SCENARIO_PROMPT_EN: &str = "Identify and model the single most likely, highest-impact near-term macro or market risk event facing global markets today based on live market news, VIX, sovereign yields, credit spreads, and FX. Explain why it is the leading current risk and calibrate coherent cross-asset factor shocks.";
+const AUTO_MCP_SCENARIO_PROMPT_JA: &str = "最新の市場ニュース、VIX、金利、クレジットスプレッド、為替を踏まえ、足元のグローバル市場で最も起こりやすく影響が大きい短期マクロ・市場リスクをAIが自動特定し、その根拠と首尾一貫したクロスアセットのファクターショックをモデル化してください。";
+const AUTO_MCP_HORIZON_PROMPT_EN: &str = "Identify and model the single most likely multi-horizon cross-asset macro trajectory from today's live market regime (yield curves, central-bank policy paths, VIX, FX, and earnings/growth momentum) across each requested horizon checkpoint, calibrating cumulative shocks coherently over time.";
+const AUTO_MCP_HORIZON_PROMPT_JA: &str = "足元の金利カーブ、中央銀行の金融政策見通し、VIX、為替、景気・業績モメンタムおよび最新ニュースを踏まえ、今後最も蓋然性の高いマルチホライズンのクロスアセット市場推移をAIが自動構築し、各時点の累積ショックを整合的にモデル化してください。";
+
 fn resolve_mcp_scenario_text(
     args: &Map<String, Value>,
+    language: SupportedLanguage,
+    is_horizon: bool,
 ) -> Result<(String, Option<String>), String> {
     if let Some(raw) = opt_str(args, "scenario_text") {
         let len = raw.chars().count();
@@ -3447,7 +3454,18 @@ fn resolve_mcp_scenario_text(
         };
         return Ok((sample.text.to_string(), Some(key.to_string())));
     }
-    Err("Provide either 'scenario_text' or 'sample_scenario_key'.".to_string())
+    let prompt = match (is_horizon, language) {
+        (false, SupportedLanguage::En) => AUTO_MCP_SCENARIO_PROMPT_EN,
+        (false, SupportedLanguage::Ja) => AUTO_MCP_SCENARIO_PROMPT_JA,
+        (true, SupportedLanguage::En) => AUTO_MCP_HORIZON_PROMPT_EN,
+        (true, SupportedLanguage::Ja) => AUTO_MCP_HORIZON_PROMPT_JA,
+    };
+    let tag = if is_horizon {
+        "mcp_auto_horizon"
+    } else {
+        "mcp_auto_scenario"
+    };
+    Ok((prompt.to_string(), Some(tag.to_string())))
 }
 
 fn format_scenario_summary(resp: &ScenarioRunResponse) -> String {
@@ -3596,14 +3614,14 @@ async fn tool_run_stress_scenario(
     args: &Map<String, Value>,
 ) -> Result<ToolOutcome, String> {
     state.check_llm_limit(ctx).map_err(api_error_text)?;
-    let (scenario_text, sample_tag) = resolve_mcp_scenario_text(args)?;
+    let language = parse_language(args)?;
+    let (scenario_text, sample_tag) = resolve_mcp_scenario_text(args, language, false)?;
     let as_of = opt_date(args, "as_of_date")?;
     if let Some(d) = as_of {
         if d > latest_market_date() {
             return Err("as_of_date cannot be after the latest NYSE close.".to_string());
         }
     }
-    let language = parse_language(args)?;
     let resolved = resolve_mcp_portfolio_full(state, args).await?;
 
     let nav = if resolved.quantities.is_some() {
@@ -3828,7 +3846,8 @@ async fn tool_run_horizon_scenario(
     args: &Map<String, Value>,
 ) -> Result<ToolOutcome, String> {
     state.check_llm_limit(ctx).map_err(api_error_text)?;
-    let (scenario_text, sample_tag) = resolve_mcp_scenario_text(args)?;
+    let language = parse_language(args)?;
+    let (scenario_text, sample_tag) = resolve_mcp_scenario_text(args, language, true)?;
     let as_of = opt_date(args, "as_of_date")?;
     if let Some(d) = as_of {
         if d > latest_market_date() {
@@ -3836,7 +3855,6 @@ async fn tool_run_horizon_scenario(
         }
     }
     let weight_mode = parse_weight_mode(args)?;
-    let language = parse_language(args)?;
     let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, as_of).await?;
     let benchmark = opt_str(args, "benchmark")
         .map(|s| s.to_ascii_uppercase())
@@ -4561,7 +4579,7 @@ fn handle_prompts_get(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("the stress scenario described by the user");
+                .unwrap_or("the stress scenario described by the user (or omit scenario_text to let AI autonomously select today's most likely near-term risk)");
             let book_clause = portfolio_hint
                 .map(|p| format!("portfolio '{p}'"))
                 .unwrap_or_else(|| {
@@ -4699,5 +4717,19 @@ mod tests {
         let mut json_only = HeaderMap::new();
         json_only.insert(ACCEPT, HeaderValue::from_static("application/json"));
         assert!(!request_wants_sse(&json_only, &long_msg));
+    }
+
+    #[test]
+    fn resolve_mcp_scenario_text_defaults_to_auto_ai_when_omitted() {
+        let empty = Map::new();
+        let (scen_en, tag_en) =
+            resolve_mcp_scenario_text(&empty, SupportedLanguage::En, false).unwrap();
+        assert_eq!(scen_en, AUTO_MCP_SCENARIO_PROMPT_EN);
+        assert_eq!(tag_en.as_deref(), Some("mcp_auto_scenario"));
+
+        let (hor_ja, tag_ja) =
+            resolve_mcp_scenario_text(&empty, SupportedLanguage::Ja, true).unwrap();
+        assert_eq!(hor_ja, AUTO_MCP_HORIZON_PROMPT_JA);
+        assert_eq!(tag_ja.as_deref(), Some("mcp_auto_horizon"));
     }
 }

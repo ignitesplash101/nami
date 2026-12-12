@@ -15,6 +15,7 @@ export const ScenarioPanel = memo(function ScenarioPanel({
   scenarioKey,
   scenarioDraftMode,
   onSelectScenario,
+  onSetAutoMode,
   onSetCustomMode,
   scenarioText,
   setScenarioText,
@@ -31,6 +32,7 @@ export const ScenarioPanel = memo(function ScenarioPanel({
   scenarioKey: string;
   scenarioDraftMode: ScenarioDraftMode;
   onSelectScenario: (key: string) => void;
+  onSetAutoMode?: () => void;
   onSetCustomMode: () => void;
   scenarioText: string;
   setScenarioText: (text: string) => void;
@@ -57,10 +59,16 @@ export const ScenarioPanel = memo(function ScenarioPanel({
       : selectedScenario?.name;
   const seededFrom = scenarioDraftMode === "custom" && seededName ? seededName : null;
   const { length, valid } = scenarioLength(scenarioText);
+  const isAuto = scenarioDraftMode === "auto";
   const invalid = scenarioDraftMode === "custom" && !valid;
-  const runDisabled = isRunning || invalid || !scenarioText.trim();
+  const runDisabled = isRunning || (!isAuto && (invalid || !scenarioText.trim()));
+  const autoChoice = "__auto__";
   const customChoice = "__custom__";
-  const scenarioChoice = scenarioDraftMode === "custom" ? customChoice : scenarioKey;
+  const scenarioChoice = isAuto
+    ? autoChoice
+    : scenarioDraftMode === "custom"
+      ? customChoice
+      : scenarioKey;
   return (
     <section className="scenario-card">
       <div className="composer-heading">
@@ -82,7 +90,7 @@ export const ScenarioPanel = memo(function ScenarioPanel({
             textareaRef?.current?.focus();
           }} />
       </Suspense>}
-      {chipScenarios.length && !browse ? (
+      {(chipScenarios.length > 0 || onSetAutoMode) && !browse ? (
         <div className="scenario-chips-wrap">
           <ChoiceGroup
             ariaLabel={lang === "ja" ? "サンプルシナリオ一覧" : "Example scenarios"}
@@ -90,10 +98,23 @@ export const ScenarioPanel = memo(function ScenarioPanel({
             optionClassName="chip"
             value={scenarioChoice}
             onChange={(choice) => {
-              if (choice === customChoice) onSetCustomMode();
+              if (choice === autoChoice) onSetAutoMode?.();
+              else if (choice === customChoice) onSetCustomMode();
               else onSelectScenario(choice);
             }}
             options={[
+              ...(onSetAutoMode
+                ? [
+                    {
+                      key: autoChoice,
+                      label: lang === "ja" ? "✨ AIおまかせ (最有力リスク)" : "✨ Auto (AI most likely)",
+                      title:
+                        lang === "ja"
+                          ? "最新ニュースと市場環境からAIが足元で最も起こりやすいリスクを自動選定"
+                          : "Let Gemini identify today's most likely near-term market risk from live news & market data"
+                    }
+                  ]
+                : []),
               ...chipScenarios.map((scenario) => {
                 const localized = lang === "ja" ? ja?.samples[scenario.key] : undefined;
                 return {
@@ -109,14 +130,34 @@ export const ScenarioPanel = memo(function ScenarioPanel({
       ) : null}
       <div className="scenario-grid visitor-scenario-grid">
         <div className="scenario-text">
+          {isAuto ? (
+            <div className="wm-mtm-bar" style={{ marginBottom: 8 }}>
+              <span>
+                <strong>
+                  {lang === "ja"
+                    ? "AIが今日の最有力リスクを自動特定します"
+                    : "AI will pick today's most likely market risk"}
+                </strong>{" "}
+                <span className="muted">
+                  {lang === "ja"
+                    ? "— 最新ニュース・VIX・金利・為替から最も蓋然性の高いリスクを抽出して試算します（下の欄は任意です）。"
+                    : "— Gemini checks live headlines, VIX, yields, and FX to model the leading catalyst today. Leave blank or add an optional angle below."}
+                </span>
+              </span>
+            </div>
+          ) : null}
           <div className="scenario-text-head">
             <label htmlFor="scenario-text-input" className="scenario-text-label">
-              {t("Scenario text")}{" "}
+              {isAuto
+                ? lang === "ja"
+                  ? "任意の着目ポイント（空欄なら完全AIおまかせ）"
+                  : "Optional focus angle (leave blank for full AI auto)"
+                : t("Scenario text")}{" "}
               {seededFrom ? (
                 <span className="field-note">{t("Seeded from {name}", { name: seededFrom })}</span>
               ) : null}
             </label>
-            {scenarioDraftMode === "custom" && scenarioText.trim() ? (
+            {(scenarioDraftMode === "custom" || isAuto) && scenarioText.trim() ? (
               <button
                 type="button"
                 className="scenario-clear-btn"
@@ -135,6 +176,7 @@ export const ScenarioPanel = memo(function ScenarioPanel({
             aria-describedby={scenarioDraftMode === "custom" ? "draft-length" : undefined}
             ref={textareaRef}
             className="scenario-text-input"
+            rows={isAuto ? 2 : undefined}
             value={scenarioText}
             onChange={(event) => setScenarioText(event.target.value)}
             onKeyDown={(event) => {
@@ -145,7 +187,13 @@ export const ScenarioPanel = memo(function ScenarioPanel({
             }}
             enterKeyHint="go"
             disabled={!canEditText}
-            placeholder={t("Describe a market shock in plain English.")}
+            placeholder={
+              isAuto
+                ? lang === "ja"
+                  ? "空欄のまま「AIおまかせストレス実行」を押すか、気になるテーマ（例：円高・半導体）だけ入力…"
+                  : "Leave blank to let AI decide completely, or add a brief focus (e.g. rates, JPY, tech earnings)…"
+                : t("Describe a market shock in plain English.")
+            }
           />
           {scenarioDraftMode === "custom" && (
             <small id="draft-length" className="field-note" role="status">
@@ -165,7 +213,13 @@ export const ScenarioPanel = memo(function ScenarioPanel({
           />
         ) : null}
         <button className="primary-button" onClick={onRun} disabled={runDisabled}>
-          {isRunning ? t("Running pipeline...") : t("Run hypothetical stress")}
+          {isRunning
+            ? t("Running pipeline...")
+            : isAuto
+              ? lang === "ja"
+                ? "AIおまかせストレス実行"
+                : "Run AI-suggested stress"
+              : t("Run hypothetical stress")}
         </button>
         <span className="scenario-shortcut-hint" aria-hidden="true">
           <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd>

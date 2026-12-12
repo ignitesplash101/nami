@@ -119,3 +119,24 @@ export function layoutTreemap(
   split(valid, 0, 0, width, height);
   return out;
 }
+
+const IMPORT_META_TAGS = new Set([
+  "partial",
+  "actual-units",
+  "actual_units",
+  "imported",
+  "migrated",
+  "auto-migrated"
+]);
+
+/** Identifies import/migration provenance tags (dates, 'partial', 'actual-units') so tables highlight real investment tags first. */
+export function isSystemImportTag(tag: string): boolean {
+  const clean = tag.trim().toLowerCase();
+  if (!clean) return true;
+  if (IMPORT_META_TAGS.has(clean)) return true;
+  return /^\d{4}-\d{2}-\d{2}$/.test(clean);
+}
+
+export function filterDisplayTags(tags: string[], includeSystem = false): string[] {
+  return includeSystem ? tags : tags.filter((t) => !isSystemImportTag(t));
+}
