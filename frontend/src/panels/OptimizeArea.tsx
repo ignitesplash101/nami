@@ -4,6 +4,8 @@ import { useLanguage } from "../i18n";
 import OptimizePortfolioBody from "./OptimizePortfolioBody";
 import type {
   FactorMetadataMap,
+  PortfolioGroupRecord,
+  PortfolioValuationResponse,
   SamplePortfolio,
   SavedPortfolioRecord
 } from "../types";
@@ -11,6 +13,8 @@ import type {
 export interface OptimizeAreaProps {
   selectedPortfolio?: SamplePortfolio;
   savedPortfolio?: SavedPortfolioRecord | null;
+  activeGroup?: PortfolioGroupRecord | null;
+  liveMtmValuation?: PortfolioValuationResponse | null;
   isCustomBook: boolean;
   customName: string;
   customBenchmark?: string;
@@ -37,6 +41,8 @@ export interface OptimizeAreaProps {
 export function OptimizeArea({
   selectedPortfolio,
   savedPortfolio,
+  activeGroup = null,
+  liveMtmValuation = null,
   isCustomBook,
   customName,
   customBenchmark,
@@ -52,39 +58,57 @@ export function OptimizeArea({
   onOpenBook
 }: OptimizeAreaProps) {
   const { lang, ja, t } = useLanguage();
-  const isSavedBook = Boolean(savedPortfolio);
+  const isGroupBook = Boolean(activeGroup);
+  const isSavedBook = !isGroupBook && Boolean(savedPortfolio);
   const jaPort =
-    !isCustomBook && !isSavedBook && selectedPortfolio && lang === "ja"
+    !isGroupBook && !isCustomBook && !isSavedBook && selectedPortfolio && lang === "ja"
       ? ja?.portfolios[selectedPortfolio.key]
       : undefined;
-  const bookName = isSavedBook
-    ? savedPortfolio?.name ?? "—"
-    : isCustomBook
-      ? customName || (lang === "ja" ? "カスタム・ポートフォリオ" : "Custom book")
-      : jaPort?.name ?? selectedPortfolio?.name ?? "—";
-  const description = isSavedBook
-    ? savedPortfolio?.description ||
+  const bookName = isGroupBook
+    ? activeGroup?.name ?? "—"
+    : isSavedBook
+      ? savedPortfolio?.name ?? "—"
+      : isCustomBook
+        ? customName || (lang === "ja" ? "カスタム・ポートフォリオ" : "Custom book")
+        : jaPort?.name ?? selectedPortfolio?.name ?? "—";
+  const description = isGroupBook
+    ? activeGroup?.description ||
       (lang === "ja"
-        ? "保存済みの管理者ポートフォリオを最適化します（MTM株数ブックも自動で時価評価）。"
-        : "Optimizing your saved admin portfolio (MTM share books mark to market automatically).")
-    : isCustomBook
-      ? lang === "ja"
-        ? "カスタム保有銘柄を最適化します。サイドバーから保有銘柄を編集できます。"
-        : "Optimizing your custom holdings — adjust weights anytime in the portfolio rail."
-      : jaPort?.description ?? selectedPortfolio?.description ?? "";
-  const benchmark = isSavedBook
-    ? savedPortfolio?.benchmark ?? null
-    : isCustomBook
-      ? customBenchmark?.trim() || null
-      : selectedPortfolio?.benchmark ?? null;
-  const holdingsCount = isSavedBook
-    ? savedPortfolio?.holdings_mode === "shares"
-      ? Object.keys(savedPortfolio.position_quantities ?? {}).length
-      : Object.keys(savedPortfolio?.holdings ?? {}).length
-    : isCustomBook
-      ? Object.keys(customHoldings ?? {}).length
-      : Object.keys(selectedPortfolio?.holdings ?? {}).length;
-  const displayNav = navUsd != null && Number.isFinite(navUsd) ? navUsd * fxScale : null;
+        ? "ポートフォリオ・グループ全体を統合MTM評価し、売買すべき株数を算出します。"
+        : "Optimizing your consolidated portfolio group using live MTM valuations and executable share counts.")
+    : isSavedBook
+      ? savedPortfolio?.description ||
+        (lang === "ja"
+          ? "保存済みの管理者ポートフォリオを最適化します（MTM株数ブックも自動で時価評価）。"
+          : "Optimizing your saved admin portfolio (MTM share books mark to market automatically).")
+      : isCustomBook
+        ? lang === "ja"
+          ? "カスタム保有銘柄を最適化します。サイドバーから保有銘柄を編集できます。"
+          : "Optimizing your custom holdings — adjust weights anytime in the portfolio rail."
+        : jaPort?.description ?? selectedPortfolio?.description ?? "";
+  const benchmark = isGroupBook
+    ? activeGroup?.benchmark ?? null
+    : isSavedBook
+      ? savedPortfolio?.benchmark ?? null
+      : isCustomBook
+        ? customBenchmark?.trim() || null
+        : selectedPortfolio?.benchmark ?? null;
+  const holdingsCount = liveMtmValuation
+    ? liveMtmValuation.positions.length
+    : isSavedBook
+      ? savedPortfolio?.holdings_mode === "shares"
+        ? Object.keys(savedPortfolio.position_quantities ?? {}).length
+        : Object.keys(savedPortfolio?.holdings ?? {}).length
+      : isCustomBook
+        ? Object.keys(customHoldings ?? {}).length
+        : Object.keys(selectedPortfolio?.holdings ?? {}).length;
+  const effectiveCcy = liveMtmValuation?.reporting_currency || currency;
+  const displayNav =
+    liveMtmValuation != null && Number.isFinite(liveMtmValuation.nav) && liveMtmValuation.nav > 0
+      ? liveMtmValuation.nav
+      : navUsd != null && Number.isFinite(navUsd)
+        ? navUsd * fxScale
+        : null;
 
   return (
     <section
@@ -112,8 +136,14 @@ export function OptimizeArea({
               {displayNav != null ? (
                 <>
                   {" · "}
-                  {lang === "ja" ? "想定NAV" : "Notional"}{" "}
-                  <code>{formatCurrency(displayNav, currency)}</code>
+                  {liveMtmValuation
+                    ? lang === "ja"
+                      ? "時価MTM NAV"
+                      : "Live MTM NAV"
+                    : lang === "ja"
+                      ? "想定NAV"
+                      : "Notional"}{" "}
+                  <code>{formatCurrency(displayNav, effectiveCcy)}</code>
                 </>
               ) : null}
             </span>
@@ -152,10 +182,18 @@ export function OptimizeArea({
         </div>
 
         <OptimizePortfolioBody
-          key={savedPortfolio ? JSON.stringify([savedPortfolio.id, savedPortfolio.updated_at, savedPortfolio.holdings, savedPortfolio.position_quantities]) : "editor"}
+          key={
+            activeGroup
+              ? `group:${activeGroup.id}:${activeGroup.updated_at}`
+              : savedPortfolio
+                ? JSON.stringify([savedPortfolio.id, savedPortfolio.updated_at, savedPortfolio.holdings, savedPortfolio.position_quantities])
+                : "editor"
+          }
           bookName={bookName}
           benchmark={benchmark}
-          savedPortfolioId={savedPortfolio?.id ?? null}
+          savedPortfolioId={isGroupBook ? null : savedPortfolio?.id ?? null}
+          groupId={activeGroup?.id ?? null}
+          liveMtmValuation={liveMtmValuation}
           portfolioKey={selectedPortfolio?.key ?? null}
           customHoldings={customHoldings}
           isCustomBook={isCustomBook}
@@ -163,7 +201,7 @@ export function OptimizeArea({
           factorMeta={factorMeta}
           navUsd={navUsd}
           fxScale={fxScale}
-          currency={currency}
+          currency={effectiveCcy}
           onApplyOptimizedHoldings={onApplyOptimizedHoldings}
           onPortfoliosChanged={onPortfoliosChanged}
           onForbidden={onForbidden}

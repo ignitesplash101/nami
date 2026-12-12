@@ -406,6 +406,9 @@ interface MergeCandidate {
 export function HorizonsArea({
   portfolioKey,
   savedPortfolioId,
+  activeGroupId,
+  liveMtmNav,
+  liveMtmCurrency,
   portfolioName,
   isCustomBook,
   customHoldings,
@@ -425,6 +428,9 @@ export function HorizonsArea({
 }: {
   portfolioKey: string;
   savedPortfolioId?: string | null;
+  activeGroupId?: string | null;
+  liveMtmNav?: number | null;
+  liveMtmCurrency?: string | null;
   portfolioName: string;
   isCustomBook: boolean;
   customHoldings: Record<string, number>;
@@ -557,17 +563,36 @@ export function HorizonsArea({
   }, [localScenarios, runHistory]);
 
   function portfolioPayload() {
+    const adminMtmExtras =
+      isAdmin && (liveMtmCurrency || currency)
+        ? {
+            reporting_currency: liveMtmCurrency || currency,
+            portfolio_nav:
+              liveMtmNav != null && Number.isFinite(liveMtmNav) && liveMtmNav > 0
+                ? liveMtmNav
+                : undefined
+          }
+        : {};
+    if (activeGroupId && isAdmin) {
+      return {
+        group_id: activeGroupId,
+        benchmark: benchmark?.trim() || undefined,
+        ...adminMtmExtras
+      };
+    }
     if (savedPortfolioId && isAdmin) {
       return {
         saved_portfolio_id: savedPortfolioId,
-        benchmark: benchmark?.trim() || undefined
+        benchmark: benchmark?.trim() || undefined,
+        ...adminMtmExtras
       };
     }
     if (isCustomBook) {
       return {
         portfolio_name: portfolioName || "Custom Book",
         portfolio_holdings: customHoldings,
-        benchmark: benchmark?.trim() || undefined
+        benchmark: benchmark?.trim() || undefined,
+        ...adminMtmExtras
       };
     }
     return {
@@ -1107,6 +1132,21 @@ export function HorizonsArea({
                 ? "複数ホライズン（1W〜3Y）のマクロショック推移を1画面に統合。LLM生成・$0決定論プリセット・保存済みシナリオ統合の3経路から複利パス損益と寄与変化を分析します。"
                 : "Merge multiple future horizons (1W–3Y) into one trajectory view — via one-shot LLM macro staging, $0 deterministic presets, or merging saved browser scenarios."}
             </p>
+            {isAdmin && liveMtmNav != null && liveMtmNav > 0 ? (
+              <div className="wm-mtm-bar" style={{ marginTop: 10, marginBottom: 0 }}>
+                <span>
+                  {lang === "ja" ? "現在MTM純資産 (NAV):" : "Live MTM NAV:"}{" "}
+                  <strong>
+                    {formatCurrency(liveMtmNav, liveMtmCurrency ?? currency ?? "USD")}
+                  </strong>
+                </span>
+                <span className="muted">
+                  {lang === "ja"
+                    ? "各ホライズンの損益とストレス後時価に自動反映されます"
+                    : "Automatically applied to starting, trough, and terminal horizon MTM"}
+                </span>
+              </div>
+            ) : null}
           </div>
           <ChoiceGroup<HorizonBuilderMode>
             ariaLabel={lang === "ja" ? "マルチホライズン入力モード" : "Multi-horizon mode"}
@@ -1487,6 +1527,40 @@ export function HorizonsArea({
                   : "Saved multi-horizon trajectory to browser library."}
               </p>
             ) : null}
+
+            {isAdmin &&
+            ((pathResult.portfolio_nav != null && pathResult.portfolio_nav > 0) ||
+              (liveMtmNav != null && liveMtmNav > 0)) ? (() => {
+              const baseNav =
+                pathResult.portfolio_nav != null && pathResult.portfolio_nav > 0
+                  ? pathResult.portfolio_nav
+                  : liveMtmNav ?? 0;
+              const mtmCcy = pathResult.reporting_currency || liveMtmCurrency || currency;
+              const troughNav = baseNav * (1 + pathResult.summary.trough_pnl);
+              const termNav = baseNav * (1 + pathResult.summary.terminal_pnl);
+              return (
+                <div className="wm-mtm-bar" aria-label="Horizons MTM trajectory summary">
+                  <span>
+                    {lang === "ja" ? "開始時価 (MTM NAV)" : "Starting MTM NAV"}:{" "}
+                    <strong>{formatCurrency(baseNav, mtmCcy)}</strong>
+                  </span>
+                  <span>
+                    {lang === "ja" ? `底 (${pathResult.summary.trough_horizon})` : `Trough (${pathResult.summary.trough_horizon})`}:{" "}
+                    <strong className={pathResult.summary.trough_pnl < 0 ? "down" : "up"}>
+                      {formatCurrency(troughNav, mtmCcy)} (
+                      {formatSignedCurrency(troughNav - baseNav, mtmCcy)})
+                    </strong>
+                  </span>
+                  <span>
+                    {lang === "ja" ? "最終時価" : "Terminal MTM"}:{" "}
+                    <strong className={pathResult.summary.terminal_pnl < 0 ? "down" : "up"}>
+                      {formatCurrency(termNav, mtmCcy)} (
+                      {formatSignedCurrency(termNav - baseNav, mtmCcy)})
+                    </strong>
+                  </span>
+                </div>
+              );
+            })() : null}
 
             <div className="horizons-kpi-grid">
               <div className="horizons-kpi">

@@ -40,6 +40,7 @@ import { useMarketMetadata } from "./state/useMarketMetadata";
 import { defaultCustomRows, holdingsFromRows } from "./holdings";
 import type { HoldingRow, PortfolioMode, ScenarioDraftMode } from "./holdings";
 import { RailContent } from "./panels/RailContent";
+import { NAMI_GITHUB_URL, trackSelfHostClick } from "./panels/OpenSourceInterest";
 import { scenarioLength } from "./scenarioInput";
 import { ScenarioPanel } from "./panels/ScenarioPanel";
 import { ScenarioWorkspace } from "./panels/ScenarioWorkspace";
@@ -70,17 +71,21 @@ import { retryBootGet, settleActiveBootEffect } from "./boot";
 import { useBootRecovery } from "./useBootRecovery";
 import type {
   AccessResponse,
+  AdminReportingCurrency,
   DisplayCurrency,
   DisplayUnits,
   EventReplayRow,
   HorizonPathResponse,
+  PortfolioGroupRecord,
+  PortfolioValuationResponse,
   SamplePortfolio,
   SampleScenario,
   SavedPortfolioRecord,
   ScenarioResult,
   ScenarioRunResponse,
   StressPackScenarioRow,
-  SupportedLanguage
+  SupportedLanguage,
+  UnifiedPortfolioSelector
 } from "./types";
 import type { LocalSavedHorizonPath, LocalSavedScenario } from "./localLibrary";
 import { comparisonEntries } from "./state/compareHistory";
@@ -127,6 +132,9 @@ const PortfolioHistoryPanel = lazy(() =>
 const SaveScenarioDialog = lazy(() =>
   import("./SaveScenarioDialog").then((m) => ({ default: m.SaveScenarioDialog }))
 );
+const AdminPortfolioManager = lazy(() =>
+  import("./panels/AdminPortfolioManager").then((m) => ({ default: m.AdminPortfolioManager }))
+);
 
 /** Top-level workbench areas. Persistent chrome (topbar, disclaimer, banners,
  * rail, footer) stays OUTSIDE the tabs; each area owns one job. */
@@ -171,11 +179,23 @@ export default function App() {
   const [customUnits, setCustomUnits] = useState<"weights" | "shares">("weights");
   // Optional benchmark ticker for a custom book (sample books carry their own).
   const [customBenchmark, setCustomBenchmark] = useState("");
-  // Admin-only saved portfolios persisted in the document store (strictly empty for visitors).
+  // Admin-only saved portfolios & portfolio groups persisted in the document store (strictly empty for visitors).
   const [savedPortfolios, setSavedPortfolios] = useState<SavedPortfolioRecord[]>([]);
   const [savedPortfolioId, setSavedPortfolioId] = useState<string | null>(null);
   const [editingSavedPortfolioId, setEditingSavedPortfolioId] = useState<string | null>(null);
   const [savedPortfoliosEpoch, setSavedPortfoliosEpoch] = useState(0);
+  const [portfolioGroups, setPortfolioGroups] = useState<PortfolioGroupRecord[]>([]);
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const [groupsEpoch, setGroupsEpoch] = useState(0);
+  const [adminCurrency, setAdminCurrency] = useState<AdminReportingCurrency>(
+    () => readPersistedCurrency() as AdminReportingCurrency
+  );
+  const [activeMtmValuation, setActiveMtmValuation] = useState<PortfolioValuationResponse | null>(
+    null
+  );
+  const [mtmBusy, setMtmBusy] = useState(false);
+  const [mtmError, setMtmError] = useState<string | null>(null);
+  const [mtmRefreshEpoch, setMtmRefreshEpoch] = useState(0);
   // Default every book to a $100k notional value so the dollar view (P&L,
   // stressed values, position table) is populated out-of-the-box for everyone,
   // incl. visitors. Pure client-side notional scaling — NOT mark-to-market.
@@ -294,6 +314,13 @@ export default function App() {
     clearError: () => setError(null)
   });
 
+  const activeGroup = useMemo(
+    () =>
+      isAdmin && portfolioMode === "saved" && activeGroupId
+        ? portfolioGroups.find((g) => g.id === activeGroupId) ?? null
+        : null,
+    [isAdmin, portfolioMode, activeGroupId, portfolioGroups]
+  );
   const selectedSavedPortfolio = useMemo(
     () =>
       savedPortfolios.find((portfolio) => portfolio.id === savedPortfolioId) ??
@@ -302,7 +329,25 @@ export default function App() {
     [savedPortfolioId, savedPortfolios]
   );
   const activeSavedPortfolio =
-    isAdmin && portfolioMode === "saved" ? selectedSavedPortfolio : null;
+    isAdmin && portfolioMode === "saved" && !activeGroup ? selectedSavedPortfolio : null;
+  const activeWealthSelector = useMemo<UnifiedPortfolioSelector | null>(() => {
+    if (!isAdmin || portfolioMode !== "saved") return null;
+    if (activeGroup) {
+      return {
+        group_id: activeGroup.id,
+        reporting_currency: adminCurrency,
+        include_proxies: true
+      };
+    }
+    if (activeSavedPortfolio) {
+      return {
+        portfolio_id: activeSavedPortfolio.id,
+        reporting_currency: adminCurrency,
+        include_proxies: true
+      };
+    }
+    return null;
+  }, [isAdmin, portfolioMode, activeGroup, activeSavedPortfolio, adminCurrency]);
   const editingSavedPortfolio = useMemo(
     () => savedPortfolios.find((portfolio) => portfolio.id === editingSavedPortfolioId) ?? null,
     [editingSavedPortfolioId, savedPortfolios]
@@ -670,6 +715,10 @@ export default function App() {
       setSavedPortfolios([]);
       setSavedPortfolioId(null);
       setEditingSavedPortfolioId(null);
+      setPortfolioGroups([]);
+      setActiveGroupId(null);
+      setActiveMtmValuation(null);
+      setMtmError(null);
       setPortfolioMode((mode) => (mode === "sample" ? mode : "sample"));
       return;
     }
@@ -687,10 +736,46 @@ export default function App() {
       .catch(() => {
         // Non-fatal: Sample & Custom editors remain usable.
       });
+    void import("./wealthApi")
+      .then((m) => m.listPortfolioGroups())
+      .then((groups) => {
+        if (!active) return;
+        setPortfolioGroups(groups);
+        setActiveGroupId((prev) => (prev && groups.some((g) => g.id === prev) ? prev : null));
+      })
+      .catch(() => undefined);
     return () => {
       active = false;
     };
-  }, [isAdmin, adminDataEpoch, savedPortfoliosEpoch]);
+  }, [isAdmin, adminDataEpoch, savedPortfoliosEpoch, groupsEpoch]);
+
+  // Hydrate live multicurrency MTM for admin saved portfolios and groups across Book, Horizons & Optimize.
+  useEffect(() => {
+    if (!isAdmin || !activeWealthSelector) {
+      setActiveMtmValuation(null);
+      setMtmError(null);
+      return;
+    }
+    let active = true;
+    setMtmBusy(true);
+    setMtmError(null);
+    void import("./wealthApi")
+      .then((m) => m.evaluateMtmValuation(activeWealthSelector))
+      .then((val) => {
+        if (active) setActiveMtmValuation(val);
+      })
+      .catch((exc: unknown) => {
+        if (active) {
+          setMtmError(exc instanceof Error ? exc.message : "Could not load MTM valuation.");
+        }
+      })
+      .finally(() => {
+        if (active) setMtmBusy(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAdmin, activeWealthSelector, mtmRefreshEpoch, savedPortfoliosEpoch, groupsEpoch]);
 
   const selectedPortfolio = useMemo(
     () => portfolios.find((portfolio) => portfolio.key === portfolioKey) ?? portfolios[0],
@@ -924,7 +1009,7 @@ export default function App() {
       scenarioTextareaRef.current?.focus();
       return null;
     }
-    if (portfolioMode === "saved" && !activeSavedPortfolio) {
+    if (portfolioMode === "saved" && !activeSavedPortfolio && !activeGroup) {
       setError(lang === "ja" ? "保存済みポートフォリオを選択してください。" : "Select a saved portfolio before running.");
       return null;
     }
@@ -937,10 +1022,20 @@ export default function App() {
       scenarioDraftMode === "sample" && selectedScenario
         ? { sample_scenario_key: scenarioKey }
         : { scenario_text: scenarioText.trim() };
-    const baseAdmin = activeSavedPortfolio
+    const baseAdmin = activeGroup
+      ? {
+          ...adminScenarioFields,
+          group_id: activeGroup.id,
+          reporting_currency: adminCurrency,
+          as_of_date:
+            asOfDate && asOfDate !== access.latest_market_date ? asOfDate : undefined,
+          ...langField
+        }
+      : activeSavedPortfolio
       ? {
           ...adminScenarioFields,
           saved_portfolio_id: activeSavedPortfolio.id,
+          reporting_currency: adminCurrency,
           as_of_date:
             asOfDate && asOfDate !== access.latest_market_date ? asOfDate : undefined,
           ...langField
@@ -1276,6 +1371,7 @@ export default function App() {
 
   const handleSelectSavedPortfolio = useCallback(
     (id: string) => {
+      setActiveGroupId(null);
       setSavedPortfolioId(id);
       setPortfolioMode("saved");
       const matched = savedPortfolios.find((p) => p.id === id);
@@ -1285,6 +1381,19 @@ export default function App() {
       if (railDrawer.isOpen) railDrawer.close();
     },
     [savedPortfolios, railDrawer]
+  );
+
+  const handleSelectGroup = useCallback(
+    (id: string) => {
+      setActiveGroupId(id);
+      setPortfolioMode("saved");
+      const matched = portfolioGroups.find((g) => g.id === id);
+      if (matched?.reporting_currency) {
+        setAdminCurrency(matched.reporting_currency as AdminReportingCurrency);
+      }
+      if (railDrawer.isOpen) railDrawer.close();
+    },
+    [portfolioGroups, railDrawer]
   );
 
   const handleEditSavedPortfolio = useCallback(
@@ -1382,7 +1491,10 @@ export default function App() {
       setCustomBenchmark={setCustomBenchmark}
       savedPortfolios={savedPortfolios}
       savedPortfolioId={savedPortfolioId}
+      portfolioGroups={portfolioGroups}
+      activeGroupId={activeGroupId}
       onSelectSavedPortfolio={handleSelectSavedPortfolio}
+      onSelectGroup={handleSelectGroup}
       onEditSavedPortfolio={handleEditSavedPortfolio}
       onCreateNewPortfolio={handleCreateNewPortfolio}
       onManageLibrary={handleManageLibrary}
@@ -1399,11 +1511,13 @@ export default function App() {
     selectedPortfolio && lang === "ja"
       ? ja?.portfolios[selectedPortfolio.key]?.name ?? selectedPortfolio.name
       : selectedPortfolio?.name;
-  const activePortfolioDisplayName = activeSavedPortfolio
-    ? activeSavedPortfolio.name
-    : portfolioMode === "custom"
-      ? customName.trim() || (lang === "ja" ? "カスタムブック" : "Custom Book")
-      : localizedPortfolioName ?? t("No portfolio");
+  const activePortfolioDisplayName = activeGroup
+    ? activeGroup.name
+    : activeSavedPortfolio
+      ? activeSavedPortfolio.name
+      : portfolioMode === "custom"
+        ? customName.trim() || (lang === "ja" ? "カスタムブック" : "Custom Book")
+        : localizedPortfolioName ?? t("No portfolio");
 
   const recentRuns = useMemo(() => {
     if (runHistory.length < 2) return [];
@@ -1691,7 +1805,7 @@ export default function App() {
     setActiveArea("optimize");
   }, [prepareProgrammaticNavigation]);
 
-  const missingBook = (portfolioMode === "saved" && !activeSavedPortfolio) ||
+  const missingBook = (portfolioMode === "saved" && !activeSavedPortfolio && !activeGroup) ||
     (portfolioMode === "custom" && !Object.keys(customHoldingsMemo).length);
   const bookArea = bookMounted ? (
     <Suspense fallback={null}>
@@ -1720,13 +1834,48 @@ export default function App() {
             : null
         }
         factorMeta={factorMeta}
-        nav={activeNotionalNav}
-        currency={activeCurrency}
+        nav={isAdmin && activeMtmValuation ? activeMtmValuation.nav : activeNotionalNav}
+        currency={isAdmin && activeMtmValuation ? activeMtmValuation.reporting_currency : activeCurrency}
         canCustomPortfolio={isAdmin}
         customHoldings={customHoldingsMemo}
         onSeedFromEvent={handleSeedFromEvent}
         onSeedFromStressPack={handleSeedFromStressPack}
         onOpenOptimize={isAdmin ? openOptimizeArea : undefined}
+        adminWealth={
+          isAdmin && activeWealthSelector
+            ? {
+                selector: activeWealthSelector,
+                valuation: activeMtmValuation,
+                valuationBusy: mtmBusy,
+                valuationError: mtmError,
+                reportingCurrency: adminCurrency,
+                onChangeCurrency: setAdminCurrency,
+                onRefreshValuation: () => setMtmRefreshEpoch((e) => e + 1),
+                activeSavedPortfolio,
+                activeGroup,
+                savedPortfolios,
+                groups: portfolioGroups,
+                onPortfoliosChanged: () => setSavedPortfoliosEpoch((e) => e + 1),
+                onForbidden: handleForbidden,
+                predictiveStressEnabled: Boolean(access?.predictive_stress_enabled)
+              }
+            : null
+        }
+        predictiveStressStandalone={
+          isAdmin && Boolean(access?.predictive_stress_enabled) && !activeWealthSelector
+            ? {
+                selector: {
+                  portfolio_id: savedPortfolios[0]?.id,
+                  reporting_currency: adminCurrency,
+                  include_proxies: true
+                },
+                currency: adminCurrency,
+                savedPortfolios,
+                groups: portfolioGroups,
+                onForbidden: handleForbidden
+              }
+            : null
+        }
       />
     </Suspense>
   ) : null;
@@ -1737,6 +1886,8 @@ export default function App() {
         key={`optimize-${sessionIsolationEpoch}`}
         selectedPortfolio={selectedPortfolio}
         savedPortfolio={activeSavedPortfolio}
+        activeGroup={activeGroup}
+        liveMtmValuation={activeMtmValuation}
         isCustomBook={portfolioMode === "custom"}
         customName={customName}
         customBenchmark={customBenchmark}
@@ -1752,7 +1903,7 @@ export default function App() {
         factorMeta={factorMeta}
         navUsd={activeNavUsd}
         fxScale={activeFxScale}
-        currency={activeCurrency}
+        currency={activeMtmValuation?.reporting_currency ?? activeCurrency}
         onApplyOptimizedHoldings={loadWeightBook}
         onPortfoliosChanged={() => setSavedPortfoliosEpoch((e) => e + 1)}
         onForbidden={handleForbidden}
@@ -1776,15 +1927,20 @@ export default function App() {
         key={`horizons-${sessionIsolationEpoch}`}
         portfolioKey={portfolioKey}
         savedPortfolioId={activeSavedPortfolio?.id ?? null}
+        activeGroupId={isAdmin ? activeGroup?.id ?? null : null}
+        liveMtmNav={isAdmin ? activeMtmValuation?.nav ?? null : null}
+        liveMtmCurrency={isAdmin ? activeMtmValuation?.reporting_currency ?? adminCurrency : null}
         portfolioName={activePortfolioDisplayName}
         isCustomBook={portfolioMode === "custom"}
         customHoldings={customHoldingsMemo}
         benchmark={
-          activeSavedPortfolio
-            ? activeSavedPortfolio.benchmark
-            : portfolioMode === "custom"
-              ? customBenchmark
-              : selectedPortfolio?.benchmark
+          activeGroup
+            ? activeGroup.benchmark
+            : activeSavedPortfolio
+              ? activeSavedPortfolio.benchmark
+              : portfolioMode === "custom"
+                ? customBenchmark
+                : selectedPortfolio?.benchmark
         }
         asOfDate={asOfDate && asOfDate !== access?.latest_market_date ? asOfDate : undefined}
         isAdmin={isAdmin}
@@ -1941,6 +2097,32 @@ export default function App() {
           />
         </Suspense>
       </CollapsibleCard>
+
+      {isAdmin ? (
+        <CollapsibleCard
+          className="panel-shell"
+          title={lang === "ja" ? "グループ・タグ・リスクプロキシ・データ照合" : "Portfolio groups, tags, proxies & sync"}
+          summary={lang === "ja" ? "統合グループ · 動的ルール · 照合取込" : "nested groups · tag rules · CSV/broker sync"}
+        >
+          <Suspense fallback={null}>
+            <AdminPortfolioManager
+              key={`wealth-mgr-${adminDataEpoch}-${savedPortfoliosEpoch}-${groupsEpoch}`}
+              savedPortfolios={savedPortfolios}
+              groups={portfolioGroups}
+              reportingCurrency={adminCurrency}
+              onSelectGroup={(gid) => {
+                handleSelectGroup(gid);
+                setBookMounted(true);
+                prepareProgrammaticNavigation("book");
+                setActiveArea("book");
+              }}
+              onGroupsChanged={() => setGroupsEpoch((e) => e + 1)}
+              onPortfoliosChanged={() => setSavedPortfoliosEpoch((e) => e + 1)}
+              onForbidden={handleForbidden}
+            />
+          </Suspense>
+        </CollapsibleCard>
+      ) : null}
     </section>
   ) : null;
 
@@ -2189,7 +2371,18 @@ export default function App() {
         />
 
         <footer className="app-footer">
-          {t("nami — scenario explorer · educational/research use only")}
+          <span>{t("nami — scenario explorer · educational/research use only")}</span>
+          {!isAdmin ? (
+            <a
+              className="footer-repo-link"
+              href={NAMI_GITHUB_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={trackSelfHostClick}
+            >
+              {t("Self-host on GitHub")} ↗
+            </a>
+          ) : null}
         </footer>
       </section>
 

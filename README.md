@@ -28,7 +28,8 @@ The name *nami* (波) is Japanese for "wave" — markets move in waves, factor s
 - **[Completion study](docs/completion-study.md)** — what a scenario's unnamed factors should do, measured on 85 historical pairs with no language model
 - **[Shock calibration](docs/shock-calibration.md)** — the model's shock sizes against history, backdated and leave-one-out
 - **[Feature tour](docs/feature-tour.md)** — portfolio analytics, evidence surfaces, workflow, accessibility, and operations
-- **[Remote MCP server](docs/mcp-server.md)** — admin-only Streamable HTTP `/mcp` endpoint, built-in OAuth 2.1 + PKCE + DCR, and 20-tool catalog
+- **[Remote MCP server](docs/mcp-server.md)** — admin-only Streamable HTTP `/mcp` endpoint, built-in OAuth 2.1 + PKCE + DCR, and tool catalog
+- **[Predictive Stress Testing (Experimental)](docs/predictive-stress-testing.md)** — disabled-by-default admin 1-week FHS + Conditional Student-$t_5$ Monte Carlo VaR/ES engine, spend controls, and rollback runbook
 
 ---
 

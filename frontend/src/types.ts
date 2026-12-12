@@ -10,6 +10,8 @@ export interface Permissions {
 export interface AccessResponse {
   access_mode: AccessMode;
   admin_available: boolean;
+  mfa_required?: boolean;
+  predictive_stress_enabled?: boolean;
   permissions: Permissions;
   // Latest NYSE regular-close date (YYYY-MM-DD); seeds the as-of picker default.
   latest_market_date: string;
@@ -328,11 +330,17 @@ export interface SavedPortfolioRecord {
   holdings_mode?: PortfolioHoldingsMode;
   holdings?: Record<string, number>;
   position_quantities?: Record<string, number> | null;
+  positions?: PositionRecord[];
   benchmark?: string | null;
   default_nav?: number | null;
   reporting_currency?: string | null;
   tags?: string[];
   is_default?: boolean;
+  archived?: boolean;
+  account?: string | null;
+  brokerage?: string | null;
+  tax_wrapper?: string | null;
+  sort_order?: number;
 }
 
 export interface SavePortfolioPayload {
@@ -504,6 +512,19 @@ export interface UsageSummary {
   run_cap: number;
 }
 
+export type InterestFeature =
+  | "custom_portfolios"
+  | "portfolio_optimizer"
+  | "multi_horizon"
+  | "mcp_integration"
+  | "self_host_repo";
+
+export interface MetricsInterestCount {
+  feature: string;
+  clicks: number;
+  unique_visitors: number;
+}
+
 export interface MetricsResponse {
   days: number;
   entries_scanned: number;
@@ -519,6 +540,7 @@ export interface MetricsResponse {
   top_paths: { path: string; requests: number }[];
   scenario_runs: { key: string; runs: number }[];
   portfolio_runs: { key: string; runs: number }[];
+  interest_signals?: MetricsInterestCount[];
   status_counts: Record<string, number>;
   top_errors: { path: string; status: number; count: number }[];
   totals: Record<string, number | string[] | null>;
@@ -800,6 +822,8 @@ export interface HorizonPathResponse {
   source_mode: "llm" | "sandbox" | "merged" | string;
   language: SupportedLanguage;
   cache_key: string | null;
+  portfolio_nav?: number | null;
+  reporting_currency?: string | null;
   disclaimer: string;
 }
 
@@ -830,11 +854,17 @@ export interface OptimizerView {
 
 export interface PortfolioOptimizePayload {
   saved_portfolio_id?: string | null;
+  group_id?: string | null;
+  portfolio_ids?: string[];
+  tag_filter?: TagFilterExpr | null;
   portfolio_key?: string | null;
   portfolio_holdings?: Record<string, number> | null;
   portfolio_name?: string | null;
   benchmark?: string | null;
   portfolio_nav?: number | null;
+  reporting_currency?: string | null;
+  share_rounding_mode?: ShareRoundingMode;
+  household_constraints?: HouseholdOptimizerConstraints | null;
   as_of_date?: string | null;
   goal: OptimizationGoal;
   book_mode: OptimizationBookMode;
@@ -945,5 +975,738 @@ export interface PortfolioOptimizeResponse {
   estimated_cost_usd: number | null;
   stress_comparison: OptimizerStressComparisonRow[];
   frontier: OptimizerFrontierPoint[];
+  reporting_currency?: string | null;
+  portfolio_group_id?: string | null;
+  executable_plan?: ExecutableTradePlan | null;
   disclaimer: string;
+}
+
+// --- Admin-only Wealth Management & Multi-Asset Platform Types ---
+
+export type AdminReportingCurrency =
+  | "USD"
+  | "JPY"
+  | "SGD"
+  | "HKD"
+  | "EUR"
+  | "GBP"
+  | "CAD"
+  | "AUD"
+  | "CHF";
+
+export type AssetClass =
+  | "us_equity"
+  | "jp_equity"
+  | "sg_equity"
+  | "hk_equity"
+  | "etf"
+  | "jp_mutual_fund"
+  | "intl_mutual_fund"
+  | "money_market_fund"
+  | "govt_bond"
+  | "corp_bond"
+  | "dc_pension"
+  | "retirement_account"
+  | "crypto_btc"
+  | "crypto_eth"
+  | "crypto_lst"
+  | "crypto_other"
+  | "cash"
+  | "bank_deposit"
+  | "manual_asset"
+  | "liability";
+
+export type PositionInputMode =
+  | "shares"
+  | "fund_units"
+  | "crypto_quantity"
+  | "monetary_balance"
+  | "manual_valuation"
+  | "weight";
+
+export type ValuationMethod =
+  | "direct_market"
+  | "manual_price"
+  | "manual_total"
+  | "imported_nav"
+  | "cash_par"
+  | "hypothetical_weight";
+
+export type LiquidityTier = "immediate" | "short_term" | "liquid" | "restricted" | "retirement";
+
+export type RiskProxyMode =
+  | "direct_market"
+  | "etf_proxy"
+  | "composite_proxy"
+  | "currency_hedged_proxy"
+  | "custom_factors"
+  | "lookthrough"
+  | "unmodeled";
+
+export interface RiskProxyConfig {
+  mode: RiskProxyMode;
+  proxy_weights: Record<string, number>;
+  currency_hedged: boolean;
+  hedge_currency?: string | null;
+  benchmark?: string | null;
+  custom_factor_betas?: Record<string, number>;
+  confidence: string;
+  provenance: string;
+  tracking_diff_bps?: number | null;
+}
+
+export interface PositionRecord {
+  position_id: string;
+  instrument_id?: string | null;
+  instrument_name: string;
+  ticker: string;
+  isin?: string | null;
+  exchange?: string | null;
+  asset_class: AssetClass;
+  input_mode: PositionInputMode;
+  quantity: number;
+  unit_multiplier: number;
+  quotation_convention?: string | null;
+  currency: string;
+  avg_acquisition_price?: number | null;
+  original_investment_amount?: number | null;
+  acquisition_date?: string | null;
+  manual_price?: number | null;
+  manual_market_value?: number | null;
+  manual_valuation_date?: string | null;
+  account?: string | null;
+  brokerage?: string | null;
+  owner_label?: string | null;
+  tax_wrapper?: string | null;
+  liquidity_tier?: LiquidityTier | null;
+  tags: string[];
+  notes: string;
+  data_source?: string | null;
+  valuation_method: ValuationMethod;
+  risk_proxy?: RiskProxyConfig | null;
+  is_liability?: boolean;
+  updated_at?: string;
+}
+
+export type TagFilterExpr =
+  | { op: "and"; clauses: TagFilterExpr[] }
+  | { op: "or"; clauses: TagFilterExpr[] }
+  | { op: "not"; clause: TagFilterExpr }
+  | { op: "has_tag"; category?: string | null; tag: string }
+  | { op: "asset_class_in"; values: AssetClass[] }
+  | { op: "currency_in"; values: string[] }
+  | { op: "account_in"; values: string[] }
+  | { op: "owner_in"; values: string[] }
+  | { op: "tax_wrapper_in"; values: string[] }
+  | { op: "liquidity_in"; values: LiquidityTier[] }
+  | { op: "portfolio_in"; values: string[] }
+  | { op: "ticker_in"; values: string[] }
+  | { op: "untagged" };
+
+export interface UnifiedPortfolioSelector {
+  portfolio_id?: string | null;
+  group_id?: string | null;
+  portfolio_ids?: string[];
+  dynamic_group_id?: string | null;
+  tag_filter?: TagFilterExpr | null;
+  position_ids?: string[];
+  snapshot_id?: string | null;
+  portfolio_key?: string | null;
+  portfolio_holdings?: Record<string, number> | null;
+  portfolio_name?: string | null;
+  reporting_currency?: string | null;
+  as_of_date?: string | null;
+  include_proxies?: boolean;
+}
+
+export interface PortfolioGroupRecord {
+  id: string;
+  name: string;
+  description: string;
+  kind: "static" | "dynamic";
+  member_portfolio_ids: string[];
+  member_group_ids: string[];
+  excluded_portfolio_ids: string[];
+  dynamic_rule?: TagFilterExpr | null;
+  benchmark?: string | null;
+  reporting_currency: string;
+  objectives: string;
+  risk_limits: Record<string, number>;
+  tags: string[];
+  is_default: boolean;
+  sort_order: number;
+  archived: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GroupSnapshotRecord {
+  id: string;
+  group_id: string;
+  as_of_date: string;
+  reporting_currency: string;
+  nav: number;
+  gross_assets: number;
+  total_liabilities: number;
+  cash_balance: number;
+  holdings_weights: Record<string, number>;
+  position_count: number;
+  member_portfolio_ids: string[];
+  notes: string;
+  created_at: string;
+}
+
+export interface TagDefinition {
+  id: string;
+  name: string;
+  category: string;
+  color: string;
+  parent_id?: string | null;
+  description: string;
+  created_at?: string;
+}
+
+export interface TagRuleRecord {
+  id: string;
+  name: string;
+  filter: TagFilterExpr;
+  assign_tags: string[];
+  enabled: boolean;
+  created_at?: string;
+}
+
+export type TagOverlapMode =
+  | "unique_consolidated"
+  | "overlapping_thematic"
+  | "mutually_exclusive"
+  | "fractional";
+
+export interface TagAnalyticsRow {
+  tag: string;
+  mode: TagOverlapMode;
+  position_count: number;
+  value_reporting: number;
+  weight_of_nav: number;
+  daily_pnl_reporting: number;
+  unrealized_pnl_reporting: number;
+}
+
+export interface TagAnalyticsResponse {
+  scope_label: string;
+  reporting_currency: string;
+  mode: TagOverlapMode;
+  consolidated_nav: number;
+  sum_of_tag_weights: number;
+  untagged_position_count: number;
+  untagged_value_reporting: number;
+  explanation: string;
+  rows: TagAnalyticsRow[];
+}
+
+export interface ValuedPosition {
+  position_id: string;
+  portfolio_id: string;
+  portfolio_name: string;
+  instrument_id?: string | null;
+  instrument_name: string;
+  ticker: string;
+  isin?: string | null;
+  asset_class: AssetClass;
+  input_mode: PositionInputMode;
+  quantity: number;
+  unit_multiplier: number;
+  original_currency: string;
+  avg_acquisition_price?: number | null;
+  cost_basis_local?: number | null;
+  cost_basis_reporting?: number | null;
+  current_price_local?: number | null;
+  prev_price_local?: number | null;
+  price_source: string;
+  valuation_date?: string | null;
+  fx_rate_to_reporting?: number | null;
+  fx_date?: string | null;
+  local_market_value?: number | null;
+  reporting_market_value?: number | null;
+  weight_nav?: number | null;
+  weight_gross?: number | null;
+  daily_pnl_reporting?: number | null;
+  daily_return_pct?: number | null;
+  local_return_pct?: number | null;
+  fx_return_pct?: number | null;
+  unrealized_pnl_local?: number | null;
+  unrealized_pnl_reporting?: number | null;
+  unrealized_return_pct?: number | null;
+  realized_pnl_reporting: number;
+  income_reporting: number;
+  account?: string | null;
+  brokerage?: string | null;
+  owner_label?: string | null;
+  tax_wrapper?: string | null;
+  liquidity_tier: LiquidityTier;
+  tags: string[];
+  sector?: string | null;
+  country?: string | null;
+  is_liability: boolean;
+  pricing_status: "priced" | "manual" | "stale" | "missing" | "cash_par" | "weight_only";
+  risk_coverage_status: "direct_modeled" | "proxy_modeled" | "unmodeled";
+  risk_proxy_summary?: string | null;
+  notes: string;
+  updated_at: string;
+}
+
+export interface CoverageSummary {
+  directly_priced_count: number;
+  directly_priced_weight: number;
+  manually_valued_count: number;
+  manually_valued_weight: number;
+  cash_par_count: number;
+  cash_par_weight: number;
+  stale_price_count: number;
+  missing_price_count: number;
+  direct_modeled_weight: number;
+  proxy_modeled_weight: number;
+  unmodeled_weight: number;
+}
+
+export interface LiquidityBreakdown {
+  immediate_cash: number;
+  cash_equivalents: number;
+  liquid_investments: number;
+  restricted_investments: number;
+  retirement_assets: number;
+  total_liabilities: number;
+  net_immediately_available: number;
+}
+
+export interface AllocationBucket {
+  key: string;
+  label: string;
+  value_reporting: number;
+  weight: number;
+  daily_pnl_reporting: number;
+  position_count: number;
+}
+
+export interface PortfolioValuationResponse {
+  scope_label: string;
+  scope_kind: string;
+  reporting_currency: string;
+  as_of_date: string;
+  valuation_timestamp: string;
+  nav: number;
+  gross_assets: number;
+  net_financial_assets: number;
+  total_liabilities: number;
+  gross_exposure: number;
+  net_exposure: number;
+  cash_balance: number;
+  invested_balance: number;
+  daily_pnl?: number | null;
+  daily_return_pct?: number | null;
+  daily_local_pnl?: number | null;
+  daily_fx_pnl?: number | null;
+  total_cost_basis?: number | null;
+  unrealized_pnl?: number | null;
+  unrealized_return_pct?: number | null;
+  realized_pnl: number;
+  income_total: number;
+  total_return_reporting?: number | null;
+  fx_rates_to_reporting: Record<string, number>;
+  fx_dates_by_currency: Record<string, string>;
+  member_portfolio_ids: string[];
+  coverage: CoverageSummary;
+  liquidity: LiquidityBreakdown;
+  by_asset_class: AllocationBucket[];
+  by_currency: AllocationBucket[];
+  by_sector: AllocationBucket[];
+  by_country: AllocationBucket[];
+  by_account: AllocationBucket[];
+  by_owner: AllocationBucket[];
+  by_tax_wrapper: AllocationBucket[];
+  by_tag_overlapping: AllocationBucket[];
+  tag_overlap_note?: string | null;
+  warnings: string[];
+  positions: ValuedPosition[];
+  risk_weights: Record<string, number>;
+}
+
+export interface InstrumentRecord {
+  instrument_id: string;
+  name: string;
+  aliases?: string[];
+  ticker: string;
+  isin?: string | null;
+  exchange?: string | null;
+  asset_class: AssetClass;
+  currency: string;
+  unit_multiplier: number;
+  quotation_convention: string;
+  benchmark?: string | null;
+  hedged_currency?: string | null;
+  default_liquidity?: LiquidityTier;
+  default_tags?: string[];
+  risk_proxy: RiskProxyConfig;
+  sector?: string | null;
+  country?: string | null;
+  custom?: boolean;
+  notes: string;
+  updated_at?: string;
+}
+
+export type TransactionKind =
+  | "buy"
+  | "sell"
+  | "deposit"
+  | "withdrawal"
+  | "transfer"
+  | "dividend"
+  | "interest"
+  | "fee"
+  | "tax"
+  | "split"
+  | "corporate_action"
+  | "fx_conversion";
+
+export interface TransactionRecord {
+  id: string;
+  portfolio_id: string;
+  position_id?: string | null;
+  instrument_id?: string | null;
+  ticker: string;
+  kind: TransactionKind;
+  trade_date: string;
+  quantity: number;
+  price?: number | null;
+  gross_amount: number;
+  fee: number;
+  tax: number;
+  currency: string;
+  fx_rate_to_usd?: number | null;
+  account?: string | null;
+  notes: string;
+  source?: string | null;
+  idempotency_key?: string | null;
+  created_at?: string;
+}
+
+export interface PerformanceAnalyticsResponse {
+  scope_label: string;
+  reporting_currency: string;
+  as_of_date: string;
+  data_basis: "actual_transactions" | "snapshot_reconstructed" | "insufficient_history" | string;
+  data_basis_note: string;
+  twr_total?: number | null;
+  twr_annualized?: number | null;
+  mwr_xirr?: number | null;
+  mtd_return?: number | null;
+  ytd_return?: number | null;
+  sharpe_ratio?: number | null;
+  sortino_ratio?: number | null;
+  annualized_vol?: number | null;
+  max_drawdown?: number | null;
+  recovery_days?: number | null;
+  benchmark_return?: number | null;
+  active_return?: number | null;
+  tracking_error?: number | null;
+  information_ratio?: number | null;
+  realized_pnl: number;
+  unrealized_pnl?: number | null;
+  dividend_income: number;
+  interest_income: number;
+  total_fees: number;
+  total_taxes: number;
+  net_external_cashflows: number;
+  fx_attribution_reporting?: number | null;
+  nav_history: Array<{
+    date: string;
+    nav: number;
+    cumulative_contributions: number;
+    cumulative_withdrawals: number;
+    cumulative_gains: number;
+    cumulative_income: number;
+    drawdown: number;
+    benchmark_indexed?: number | null;
+  }>;
+  monthly_returns: Array<{ year: number; month: number; return_pct: number }>;
+  attribution: Array<{
+    dimension: string;
+    key: string;
+    contribution_reporting: number;
+    contribution_pct: number;
+    income_reporting: number;
+    realized_pnl_reporting: number;
+    unrealized_pnl_reporting: number;
+  }>;
+}
+
+export interface RiskVsCapitalPoint {
+  ticker: string;
+  label: string;
+  weight: number;
+  risk_contribution_share: number;
+  marginal_risk: number;
+  component_risk: number;
+  risk_to_capital_ratio: number;
+  mtm_reporting?: number | null;
+  sector?: string | null;
+  owner?: string | null;
+  account?: string | null;
+  tags: string[];
+}
+
+export interface RiskAnalyticsResponse {
+  scope_label: string;
+  reporting_currency: string;
+  as_of_date: string;
+  nav_reporting?: number | null;
+  annualized_vol: number;
+  factor_vol: number;
+  specific_vol: number;
+  systematic_variance_share: number;
+  idiosyncratic_variance_share: number;
+  diversification_ratio: number;
+  factor_exposures: Record<string, number>;
+  factor_risk_by_group: Record<string, number>;
+  risk_vs_capital: RiskVsCapitalPoint[];
+  correlation: {
+    tickers: string[];
+    matrix: number[][];
+    cluster_order: string[];
+    avg_pairwise_correlation: number;
+  };
+  concentration: {
+    top_1_weight: number;
+    top_5_weight: number;
+    top_10_weight: number;
+    effective_n_weights: number;
+    effective_n_risk: number;
+    hhi_weights: number;
+    largest_sector?: [string, number] | null;
+    largest_currency?: [string, number] | null;
+    largest_theme?: [string, number] | null;
+  };
+  var_es: {
+    horizon_weeks: number;
+    var_95_pct: number;
+    es_95_pct: number;
+    var_99_pct: number;
+    es_99_pct: number;
+    var_95_reporting?: number | null;
+    es_95_reporting?: number | null;
+    var_99_reporting?: number | null;
+    es_99_reporting?: number | null;
+    sample_weeks: number;
+  };
+  overlapping_exposures: Array<{
+    ticker: string;
+    accounts: string[];
+    portfolios: string[];
+    total_weight: number;
+    total_mtm_reporting?: number | null;
+    note: string;
+  }>;
+  liquidity?: LiquidityBreakdown | null;
+  coverage: CoverageSummary;
+  model_notes: string[];
+}
+
+export interface ReverseStressResponse {
+  scope_label: string;
+  reporting_currency: string;
+  nav_reporting?: number | null;
+  target_loss_pct: number;
+  target_loss_reporting?: number | null;
+  achieved_loss_pct: number;
+  achieved_loss_reporting?: number | null;
+  horizon_weeks: number;
+  mahalanobis_distance: number;
+  plausibility_label: string;
+  factor_shocks: Record<string, number>;
+  factor_pnl_contributions: Record<string, number>;
+  top_drivers: Array<[string, number]>;
+  remaining_liquid_assets?: number | null;
+  explanation: string;
+}
+
+export interface StressMatrixRow {
+  scope_label: string;
+  reporting_currency: string;
+  starting_nav: number;
+  remaining_liquid_worst: number;
+  worst_pnl_pct: number;
+  cells: Array<{
+    scenario_key: string;
+    scenario_name: string;
+    pnl_pct: number;
+    pnl_reporting: number;
+    stressed_nav_reporting: number;
+  }>;
+}
+
+export type ShareRoundingMode = "integer" | "exchange_lot" | "fractional";
+
+export interface HouseholdOptimizerConstraints {
+  tag_bounds?: Record<string, [number | null, number | null]>;
+  sector_bounds?: Record<string, [number | null, number | null]>;
+  asset_class_bounds?: Record<string, [number | null, number | null]>;
+  currency_bounds?: Record<string, [number | null, number | null]>;
+  preserve_wrappers?: string[];
+  optimize_only_tags?: string[];
+  owner_isolation?: boolean;
+  available_cash_only?: boolean;
+  share_rounding_mode?: ShareRoundingMode;
+  min_trade_amount_usd?: number | null;
+}
+
+export interface ExecutableTradePlanRow {
+  ticker: string;
+  instrument_name: string;
+  currency: string;
+  mark_price_local?: number | null;
+  fx_rate_to_reporting?: number | null;
+  lot_size: number;
+  current_shares?: number | null;
+  target_shares_exact?: number | null;
+  target_shares_rounded?: number | null;
+  delta_shares?: number | null;
+  current_mtm_reporting?: number | null;
+  target_mtm_reporting?: number | null;
+  trade_amount_reporting?: number | null;
+  estimated_cost_reporting?: number | null;
+  current_weight: number;
+  target_weight_exact: number;
+  rounded_weight: number;
+  action: string;
+  account_scope?: string | null;
+  binding_constraints: string[];
+  reason: string;
+}
+
+export interface ExecutableTradePlan {
+  reporting_currency: string;
+  rounding_mode: ShareRoundingMode;
+  current_nav_reporting: number;
+  target_nav_after_costs_reporting: number;
+  total_buy_reporting: number;
+  total_sell_reporting: number;
+  estimated_trading_cost_reporting: number;
+  residual_cash_reporting: number;
+  post_rounding_vol?: number | null;
+  post_rounding_worst_stress?: number | null;
+  trade_count: number;
+  rows: ExecutableTradePlanRow[];
+  household_notes: string[];
+}
+
+export interface SavedOptimizationRecord {
+  id: string;
+  name: string;
+  notes: string;
+  tags: string[];
+  selector_label: string;
+  portfolio_id?: string | null;
+  group_id?: string | null;
+  reporting_currency: string;
+  target_weights: Record<string, number>;
+  response: PortfolioOptimizeResponse;
+  executable_plan?: ExecutableTradePlan | null;
+  created_at: string;
+}
+
+export interface AllocationDriftResponse {
+  optimization_id: string;
+  optimization_name: string;
+  reporting_currency: string;
+  current_nav_reporting?: number | null;
+  max_abs_drift: number;
+  one_way_rebalance_turnover: number;
+  rows: Array<{
+    ticker: string;
+    target_weight: number;
+    current_weight: number;
+    drift_weight: number;
+    drift_reporting?: number | null;
+    rebalance_shares?: number | null;
+    action: string;
+  }>;
+}
+
+export type WhatIfAction =
+  | { type: "buy_shares"; ticker: string; shares: number; price_local?: number | null; currency?: string | null }
+  | { type: "sell_shares"; ticker: string; shares: number; price_local?: number | null }
+  | { type: "set_weight"; ticker: string; weight: number }
+  | { type: "cashflow"; amount_reporting: number; currency?: string | null }
+  | { type: "fx_override"; currency: string; rate_to_reporting: number }
+  | { type: "price_shock"; ticker: string; pct_change: number };
+
+export interface WhatIfSimulationResponse {
+  scope_label: string;
+  reporting_currency: string;
+  before: PortfolioValuationResponse;
+  after: PortfolioValuationResponse;
+  nav_delta: number;
+  cash_delta: number;
+  risk_before_vol?: number | null;
+  risk_after_vol?: number | null;
+  worst_stress_before?: number | null;
+  worst_stress_after?: number | null;
+  applied_actions: number;
+}
+
+export interface WhatIfScenarioRecord {
+  id: string;
+  name: string;
+  notes: string;
+  tags?: string[];
+  base_selector: UnifiedPortfolioSelector;
+  actions: WhatIfAction[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type SyncProviderKind =
+  | "csv"
+  | "tsv"
+  | "rakuten"
+  | "fsm_one"
+  | "money_forward"
+  | "crypto_balance"
+  | "manual_proposal";
+
+export interface ReconciliationReport {
+  portfolio_id: string;
+  portfolio_name: string;
+  provider: SyncProviderKind;
+  dry_run: boolean;
+  added_count: number;
+  removed_count: number;
+  changed_count: number;
+  unchanged_count: number;
+  duplicate_skipped_count: number;
+  warnings: string[];
+  diffs: Array<{
+    change_kind: string;
+    match_key: string;
+    existing_position_id?: string | null;
+    ticker: string;
+    instrument_name: string;
+    old_quantity?: number | null;
+    new_quantity?: number | null;
+    quantity_delta?: number | null;
+    old_manual_value?: number | null;
+    new_manual_value?: number | null;
+    currency: string;
+    note: string;
+  }>;
+  proposed_positions: PositionRecord[];
+}
+
+export interface HouseholdReportResponse {
+  summary: string;
+  valuation: PortfolioValuationResponse;
+  performance?: PerformanceAnalyticsResponse | null;
+  risk?: RiskAnalyticsResponse | null;
+  stress_pack?: StressPackResponse | null;
+  generated_at: string;
+  model_version: string;
 }

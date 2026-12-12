@@ -116,6 +116,10 @@ function metricsFixture(): MetricsResponse {
     top_paths: [{ path: "/api/access", requests: 20 }],
     scenario_runs: [{ key: "covid_pandemic", runs: 3 }],
     portfolio_runs: [{ key: "msci_world", runs: 3 }],
+    interest_signals: [
+      { feature: "portfolio_optimizer", unique_visitors: 4, clicks: 6 },
+      { feature: "self_host_repo", unique_visitors: 2, clicks: 2 }
+    ],
     status_counts: { "200": 39, "429": 1 },
     top_errors: [{ path: "/api/scenarios/run", status: 429, count: 1 }],
     totals: {
@@ -127,7 +131,9 @@ function metricsFixture(): MetricsResponse {
       admin_runs: 1,
       cache_hit_rate: 0.5,
       latency_p50_ms: 20,
-      latency_p95_ms: 90
+      latency_p95_ms: 90,
+      interest_unique_visitors: 5,
+      interest_total_clicks: 8
     },
     cost_daily: [
       { day: "2026-07-26", runs: 3, calls: 9, spent_usd: 0.24, tokens_in: 100, tokens_out: 50 }
@@ -173,6 +179,11 @@ describe("OpsDrawer", () => {
     expect(screen.getByText("covid_pandemic")).toBeInTheDocument();
     expect(screen.getByText(/16 pre-warm request\(s\) excluded/)).toBeInTheDocument();
     expect(screen.getByText("2 / 1")).toBeInTheDocument();
+    expect(screen.getByText("Feature interest (anonymous)")).toBeInTheDocument();
+    expect(screen.getByText("5 (8)")).toBeInTheDocument();
+    expect(screen.getByText("Portfolio optimizer")).toBeInTheDocument();
+    expect(screen.getByText("4 (6)")).toBeInTheDocument();
+    expect(screen.getByText("Self-host on GitHub")).toBeInTheDocument();
   });
 
   it("keeps the console usable when only the metrics fetch fails", async () => {

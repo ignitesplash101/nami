@@ -384,7 +384,7 @@ a {
   height: 40px;
   border-radius: 10px;
   background-color: var(--accent);
-  background-image: url("./assets/brand-seal.webp"), var(--seal-bg);
+  background-image: url("/brand-seal.webp"), var(--seal-bg);
   background-size: cover;
   background-position: center;
   box-shadow:
@@ -638,6 +638,11 @@ p {
 }
 
 .app-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 14px;
   margin-top: 28px;
   padding-top: 14px;
   border-top: 1px solid var(--line);
@@ -7049,9 +7054,88 @@ th.sortable.num button {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+.interest-card { margin: 12px 0 6px; padding: 12px 0 8px; border-top: 1px solid var(--line); }
+.interest-title { margin: 0 0 4px; font-size: 0.875rem; font-weight: 600; color: var(--text); }
+.interest-prompt { margin: 8px 0 6px; font-size: 0.75rem; color: var(--text-2); }
+.interest-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.interest-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+.interest-chip:hover { border-color: var(--line-strong); color: var(--text); }
+.interest-chip.is-selected {
+  border-color: var(--accent-2-line);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.interest-thanks { margin: 6px 0 0; font-size: 0.75rem; color: var(--up-text); }
+.interest-repo-link, .footer-repo-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent-ink);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+.interest-repo-link { margin-top: 10px; }
+.interest-repo-link:hover, .footer-repo-link:hover { text-decoration: underline; }
+@media (max-width: 1079.98px) {
+  .interest-chip, .interest-repo-link, .footer-repo-link { min-height: 44px; }
+}
 .run-receipt { padding: .75rem 0; border-bottom: 1px solid var(--line-strong); font-size: .875rem; overflow-wrap: anywhere; }
 .run-receipt span { flex-basis: 100%; color: var(--text-2); max-height: 5.5em; overflow: auto; }
 @media (max-width: 640px) {
   .area-tabs > .tablist-bar .tablist { flex-wrap: wrap; column-gap: .85rem; }
   .browse-presets { min-height: 44px; white-space: nowrap; }
+}
+/* Admin wealth management, MTM, treemap, waterfall, scatter & executable shares */
+.wm-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.wm-kpi { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; }
+.wm-kpi-label { font-size: .72rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.wm-kpi-val { font-size: 1.15rem; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+.wm-kpi-sub { font-size: .74rem; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.wm-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.wm-tab { padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--text-2); font-size: .8rem; font-weight: 500; cursor: pointer; }
+.wm-tab.is-active { background: var(--accent-soft); border-color: var(--accent-2-line); color: var(--accent-ink); }
+.wm-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 14px; margin-bottom: 14px; }
+.wm-grid-2 > *, .wm-strip > *, .wm-form-grid > * { min-width: 0; }
+.wm-svg { width: 100%; height: auto; display: block; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); }
+.wm-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr)); gap: 8px; margin-bottom: 10px; }
+.wm-form-grid label { display: flex; flex-direction: column; gap: 3px; font-size: .76rem; color: var(--text-2); }
+.wm-form-grid input, .wm-form-grid select, .wm-form-grid textarea { width: 100%; }
+.wm-share-badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-weight: 600; font-variant-numeric: tabular-nums; font-size: .8rem; background: var(--surface-2); border: 1px solid var(--line); }
+.wm-share-badge.up { color: var(--up-text); border-color: var(--up-line); background: var(--up-soft); }
+.wm-share-badge.down { color: var(--down-text); border-color: var(--down-line); background: var(--down-soft); }
+.wm-mtm-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 9px 12px; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); font-size: .82rem; font-variant-numeric: tabular-nums; }
+.wm-mtm-bar label.wm-inline-row { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; width: auto; margin: 0; white-space: nowrap; }
+.wm-mtm-bar input[type="checkbox"] { width: 15px; height: 15px; min-height: 0; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.wm-mtm-bar select { width: auto; }
+.wm-tag-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: .72rem; border: 1px solid var(--line); background: var(--surface-2); color: var(--text-2); }
+.wm-inline-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wm-heat-cell { font-size: .75rem; text-align: center; font-variant-numeric: tabular-nums; border-radius: 4px; padding: 4px 6px; }
+.wm-drawer-box { padding: 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface-2); margin-top: 10px; }
+.wm-check-label { display: inline-flex; align-items: center; gap: 6px; font-size: .8rem; color: var(--text-2); cursor: pointer; }
+.wm-check-label input[type="checkbox"] { width: 15px; height: 15px; min-height: 0; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.data-table td.num { white-space: nowrap; }
+/* Admin experimental Predictive Stress workbench (lazy-loaded only when flag enabled) */
+.ps-workbench { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; }
+.ps-workbench > *, .ps-workbench .result-card { min-width: 0; max-width: 100%; }
+.ps-banner { border-left: 3px solid var(--accent-2); background: var(--inset); }
+.ps-budget-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ps-actions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; min-width: 0; }
+.ps-actions-grid > * { min-width: 0; }
+.ps-estimate-box, .ps-weights-box { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; font-size: .8rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+@media (max-width: 1079.98px) {
+  .wm-tab, .ps-workbench button { min-height: 44px; }
 }

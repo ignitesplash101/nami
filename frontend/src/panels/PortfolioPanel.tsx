@@ -7,7 +7,12 @@ import { formatPercent, normalizeTicker } from "../charts";
 import { holdingsFromRows, parseCsv } from "../holdings";
 import type { HoldingRow, HoldingUnits, PortfolioMode } from "../holdings";
 import { useLanguage } from "../i18n";
-import type { AccessResponse, SamplePortfolio, SavedPortfolioRecord } from "../types";
+import type {
+  AccessResponse,
+  PortfolioGroupRecord,
+  SamplePortfolio,
+  SavedPortfolioRecord
+} from "../types";
 
 const AdminSavedPortfolioView = lazy(() =>
   import("./AdminPortfolioControls").then((m) => ({ default: m.AdminSavedPortfolioView }))
@@ -34,7 +39,10 @@ export function PortfolioPanel({
   setCustomBenchmark,
   savedPortfolios = [],
   savedPortfolioId = null,
+  portfolioGroups = [],
+  activeGroupId = null,
   onSelectSavedPortfolio,
+  onSelectGroup,
   onEditSavedPortfolio,
   onCreateNewPortfolio,
   onManageLibrary,
@@ -61,7 +69,10 @@ export function PortfolioPanel({
   setCustomBenchmark: (ticker: string) => void;
   savedPortfolios?: SavedPortfolioRecord[];
   savedPortfolioId?: string | null;
+  portfolioGroups?: PortfolioGroupRecord[];
+  activeGroupId?: string | null;
   onSelectSavedPortfolio?: (id: string) => void;
+  onSelectGroup?: (id: string) => void;
   onEditSavedPortfolio?: (rec: SavedPortfolioRecord) => void;
   onCreateNewPortfolio?: () => void;
   onManageLibrary?: () => void;
@@ -218,7 +229,10 @@ export function PortfolioPanel({
             portfolioSelectRef={portfolioSelectRef}
             savedPortfolios={savedPortfolios}
             savedPortfolioId={savedPortfolioId}
+            portfolioGroups={portfolioGroups}
+            activeGroupId={activeGroupId}
             onSelectSavedPortfolio={(id) => onSelectSavedPortfolio?.(id)}
+            onSelectGroup={(id) => onSelectGroup?.(id)}
             onEditSavedPortfolio={(rec) => onEditSavedPortfolio?.(rec)}
             onCreateNewPortfolio={() =>
               onCreateNewPortfolio ? onCreateNewPortfolio() : setPortfolioMode("custom")

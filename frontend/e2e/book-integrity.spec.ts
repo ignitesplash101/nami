@@ -138,4 +138,32 @@ for (const theme of ["dark", "light"] as const) {
       )).toBeLessThanOrEqual(1);
     }
   });
+
+  test(`visitor anonymous feature interest and self-host CTA work cleanly in ${theme} theme`, async ({ page }) => {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await installApiMocks(page, { admin: false });
+    await setPersistedTheme(page, theme);
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await page.goto("/");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(page.getByText("Open-source self-hosting")).toBeVisible();
+    const signalReq = page.waitForRequest("**/api/interest");
+    const chip = page.getByRole("button", { name: "Optimizer", exact: true });
+    await chip.click();
+    expect((await signalReq).postDataJSON()).toEqual({ feature: "portfolio_optimizer" });
+    await expect(chip).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByText("Thanks — counted anonymously.")).toBeVisible();
+    await expect(page.locator(".interest-repo-link")).toHaveAttribute(
+      "href",
+      "https://github.com/ignitesplash101/nami"
+    );
+    await expect(page.locator(".footer-repo-link")).toHaveAttribute(
+      "href",
+      "https://github.com/ignitesplash101/nami"
+    );
+    await page.setViewportSize({ width: 360, height: 780 });
+    await expect.poll(() => page.evaluate(() =>
+      document.documentElement.scrollWidth - document.documentElement.clientWidth
+    )).toBeLessThanOrEqual(1);
+  });
 }

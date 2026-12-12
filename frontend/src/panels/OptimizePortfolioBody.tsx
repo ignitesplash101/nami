@@ -22,15 +22,28 @@ import { FALLBACK_FACTORS, factorDisplayName } from "../factors";
 import { useLanguage } from "../i18n";
 import { optimizePortfolioStream } from "../optimizerApi";
 import { TableScroll } from "../TableScroll";
+import {
+  computeAllocationDrift,
+  deleteSavedOptimization,
+  listSavedOptimizations,
+  saveOptimizationRun,
+  saveOptimizationTargetPortfolio
+} from "../wealthApi";
+import { fmtMoney, fmtPct, fmtShares, fmtSignedMoney } from "../wealthFormat";
 import type {
+  AllocationDriftResponse,
   FactorMetadataMap,
+  HouseholdOptimizerConstraints,
   OptimizationBookMode,
   OptimizationGoal,
   OptimizerBound,
   OptimizerFrontierPoint,
   OptimizerView,
   PortfolioOptimizePayload,
-  PortfolioOptimizeResponse
+  PortfolioOptimizeResponse,
+  PortfolioValuationResponse,
+  SavedOptimizationRecord,
+  ShareRoundingMode
 } from "../types";
 
 const HEDGE_CANDIDATES = [
@@ -341,6 +354,8 @@ export interface OptimizePortfolioBodyProps {
   bookName: string;
   benchmark?: string | null;
   savedPortfolioId?: string | null;
+  groupId?: string | null;
+  liveMtmValuation?: PortfolioValuationResponse | null;
   portfolioKey?: string | null;
   customHoldings?: Record<string, number> | null;
   isCustomBook: boolean;
@@ -385,6 +400,8 @@ export default function OptimizePortfolioBody({
   bookName,
   benchmark,
   savedPortfolioId,
+  groupId = null,
+  liveMtmValuation = null,
   portfolioKey,
   customHoldings,
   isCustomBook,
@@ -413,6 +430,20 @@ export default function OptimizePortfolioBody({
   const [factorLimits, setFactorLimits] = useState<FactorLimitDraft[]>([]);
   const [views, setViews] = useState<ViewDraft[]>([]);
 
+  // Phase 11 household & executable share controls
+  const [roundingMode, setRoundingMode] = useState<ShareRoundingMode>("integer");
+  const [preserveNisa, setPreserveNisa] = useState(false);
+  const [preserveRetirement, setPreserveRetirement] = useState(false);
+  const [ownerIsolation, setOwnerIsolation] = useState(false);
+  const [availableCashOnly, setAvailableCashOnly] = useState(false);
+  const [tagCapName, setTagCapName] = useState("");
+  const [tagCapMaxPct, setTagCapMaxPct] = useState("");
+  const [savedRuns, setSavedRuns] = useState<SavedOptimizationRecord[]>([]);
+  const [savedRunsOpen, setSavedRunsOpen] = useState(false);
+  const [loadingSavedRuns, setLoadingSavedRuns] = useState(false);
+  const [driftReport, setDriftReport] = useState<AllocationDriftResponse | null>(null);
+  const [savingRun, setSavingRun] = useState(false);
+
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
@@ -426,6 +457,22 @@ export default function OptimizePortfolioBody({
 
   const abortRef = useRef<AbortController | null>(null);
 
+  async function toggleSavedRunsDrawer() {
+    const next = !savedRunsOpen;
+    setSavedRunsOpen(next);
+    if (next) {
+      setLoadingSavedRuns(true);
+      try {
+        const list = await listSavedOptimizations();
+        setSavedRuns(list);
+      } catch {
+        // Non-blocking: empty list fallback
+      } finally {
+        setLoadingSavedRuns(false);
+      }
+    }
+  }
+
   const customHoldingsSig = useMemo(
     () =>
       isCustomBook
@@ -436,15 +483,19 @@ export default function OptimizePortfolioBody({
         : "",
     [isCustomBook, customHoldings]
   );
-  const bookSig = savedPortfolioId
-    ? `saved:${savedPortfolioId}`
-    : isCustomBook
-      ? `custom:${bookName}:${customHoldingsSig}`
-      : `sample:${portfolioKey ?? ""}`;
+  const bookSig = groupId
+    ? `group:${groupId}`
+    : savedPortfolioId
+      ? `saved:${savedPortfolioId}`
+      : isCustomBook
+        ? `custom:${bookName}:${customHoldingsSig}`
+        : `sample:${portfolioKey ?? ""}`;
   const inputSignature = JSON.stringify([
     bookSig, benchmark, navUsd, unavailableReason, goal, bookMode, selectedHedges,
     customCandidates, maxWeightPct, maxTurnoverPct, maxGrossPct, maxStressLossPct,
-    tcBps, dustPct, lockedInput, excludedInput, factorLimits, views
+    tcBps, dustPct, lockedInput, excludedInput, factorLimits, views,
+    roundingMode, preserveNisa, preserveRetirement, ownerIsolation, availableCashOnly,
+    tagCapName, tagCapMaxPct, currency
   ]);
   const prevBookSigRef = useRef(inputSignature);
   const [inputsChanged, setInputsChanged] = useState(false);
@@ -546,6 +597,26 @@ export default function OptimizePortfolioBody({
       const tc = tcBps.trim() && Number.isFinite(Number(tcBps)) ? Number(tcBps) : 10;
       const dust = dustPct.trim() && Number.isFinite(Number(dustPct)) ? Number(dustPct) / 100 : 0.005;
 
+      const preserveWrappers: string[] = [];
+      if (preserveNisa) preserveWrappers.push("NISA");
+      if (preserveRetirement) preserveWrappers.push("Retirement");
+      const tagBounds: Record<string, [number | null, number | null]> = {};
+      if (tagCapName.trim() && tagCapMaxPct.trim() && Number.isFinite(Number(tagCapMaxPct))) {
+        tagBounds[tagCapName.trim()] = [null, Math.max(0.01, Math.min(1, Number(tagCapMaxPct) / 100))];
+      }
+      const householdConstraints: HouseholdOptimizerConstraints = {
+        preserve_wrappers: preserveWrappers,
+        tag_bounds: tagBounds,
+        owner_isolation: ownerIsolation,
+        available_cash_only: availableCashOnly,
+        share_rounding_mode: roundingMode
+      };
+      const effectiveNavReporting =
+        liveMtmValuation != null && liveMtmValuation.nav > 0
+          ? liveMtmValuation.nav
+          : navUsd ?? null;
+      const effectiveReportingCcy = liveMtmValuation?.reporting_currency ?? "USD";
+
       const payload: PortfolioOptimizePayload = {
         goal,
         book_mode: bookMode,
@@ -567,11 +638,16 @@ export default function OptimizePortfolioBody({
         max_stress_loss: maxLoss != null && Number.isFinite(maxLoss) && maxLoss > 0 ? maxLoss : null,
         views: parsedViews,
         benchmark: benchmark || null,
-        portfolio_nav: navUsd ?? null,
+        portfolio_nav: effectiveNavReporting,
+        reporting_currency: effectiveReportingCcy,
+        share_rounding_mode: roundingMode,
+        household_constraints: householdConstraints,
         include_frontier: true
       };
 
-      if (savedPortfolioId) {
+      if (groupId) {
+        payload.group_id = groupId;
+      } else if (savedPortfolioId) {
         payload.saved_portfolio_id = savedPortfolioId;
       } else if (isCustomBook) {
         if (!customHoldings || !Object.keys(customHoldings).length) {
@@ -749,36 +825,68 @@ export default function OptimizePortfolioBody({
 
   function handleExportTradesCsv() {
     if (!result) return;
+    const planRows = new Map((result.executable_plan?.rows ?? []).map((r) => [r.ticker, r]));
     const headers = [
       "Ticker",
       "Action",
+      "CurrentShares",
+      "TargetSharesRounded",
+      "BuySellShares",
+      "LotSize",
       "CurrentWeight",
       isFrontierPreview ? "TargetWeight" : "OptimizedWeight",
       "DeltaWeight",
-      "CurrentRiskShare",
-      isFrontierPreview ? "TargetRiskShare" : "OptimizedRiskShare",
-      "MarginalRisk",
-      "ImpliedReturnAnnual",
-      "NotionalDeltaUSD"
+      "TradeAmount",
+      "Reason"
     ];
     const round6 = (v: number) => Math.round(v * 1_000_000) / 1_000_000;
-    const rows = displayTrades.map((row) => [
-      row.ticker,
-      row.action,
-      round6(row.current_weight),
-      round6(row.optimized_weight),
-      round6(row.delta_weight),
-      hasTradeDetail ? round6(row.current_risk_share) : null,
-      hasTradeDetail ? round6(row.optimized_risk_share) : null,
-      hasTradeDetail ? round6(row.marginal_risk) : null,
-      hasTradeDetail ? round6(row.implied_return_annual) : null,
-      row.notional_delta_usd != null ? Math.round(row.notional_delta_usd * 100) / 100 : null
-    ]);
+    const rows = displayTrades.map((row) => {
+      const ex = planRows.get(row.ticker);
+      return [
+        row.ticker,
+        row.action,
+        ex?.current_shares ?? null,
+        ex?.target_shares_rounded ?? null,
+        ex?.delta_shares ?? null,
+        ex?.lot_size ?? null,
+        round6(row.current_weight),
+        round6(row.optimized_weight),
+        round6(row.delta_weight),
+        ex?.trade_amount_reporting ?? (row.notional_delta_usd != null ? Math.round(row.notional_delta_usd * 100) / 100 : null),
+        ex?.reason ?? ""
+      ];
+    });
     downloadCsv(
       csvFilename(result.portfolio_name, `optimize-${result.goal}`, result.as_of, "trades"),
       headers,
       rows
     );
+  }
+
+  async function handleSaveOptimizationProposal() {
+    if (!result || !saveName.trim()) return;
+    setSavingRun(true);
+    setError(null);
+    try {
+      const rec = await saveOptimizationRun({
+        name: saveName.trim(),
+        tags: [result.goal, roundingMode],
+        portfolio_id: savedPortfolioId ?? null,
+        group_id: groupId ?? null,
+        response: result
+      });
+      setSavedRuns((prev) => [rec, ...prev]);
+      setSavedRunsOpen(true);
+      setSaveNotice(
+        lang === "ja"
+          ? `最適化提案「${rec.name}」を保存しました（実保有は変更されていません）。`
+          : `Saved optimization run "${rec.name}" for drift tracking (actual holdings untouched).`
+      );
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "Could not save optimization run.");
+    } finally {
+      setSavingRun(false);
+    }
   }
 
   return (
@@ -912,6 +1020,63 @@ export default function OptimizePortfolioBody({
             );
           })}
         </div>
+      </div>
+
+      <div className="wm-mtm-bar" style={{ marginTop: 10 }}>
+        <label className="wm-inline-row" style={{ fontSize: "0.78rem" }}>
+          <span>{lang === "ja" ? "株数丸め単位:" : "Share rounding:"}</span>
+          <select
+            aria-label="Share rounding mode"
+            value={roundingMode}
+            onChange={(e) => setRoundingMode(e.target.value as ShareRoundingMode)}
+          >
+            <option value="integer">{lang === "ja" ? "1株単位 (整数株)" : "Integer shares (1 sh)"}</option>
+            <option value="exchange_lot">{lang === "ja" ? "売買単位 (日本/SG/HK 100株)" : "Exchange lots (100sh JP/SG/HK)"}</option>
+            <option value="fractional">{lang === "ja" ? "端株・暗号資産 (小数可)" : "Fractional shares / Crypto"}</option>
+          </select>
+        </label>
+        <label className="wm-inline-row" style={{ fontSize: "0.78rem" }}>
+          <input type="checkbox" checked={preserveNisa} onChange={(e) => setPreserveNisa(e.target.checked)} />
+          {lang === "ja" ? "NISA口座を売却しない" : "Preserve NISA"}
+        </label>
+        <label className="wm-inline-row" style={{ fontSize: "0.78rem" }}>
+          <input
+            type="checkbox"
+            checked={preserveRetirement}
+            onChange={(e) => setPreserveRetirement(e.target.checked)}
+          />
+          {lang === "ja" ? "年金・退職資産を保護" : "Preserve Retirement"}
+        </label>
+        <label className="wm-inline-row" style={{ fontSize: "0.78rem" }}>
+          <input type="checkbox" checked={ownerIsolation} onChange={(e) => setOwnerIsolation(e.target.checked)} />
+          {lang === "ja" ? "名義間の資金移動禁止" : "No cross-owner transfers"}
+        </label>
+        <label className="wm-inline-row" style={{ fontSize: "0.78rem" }}>
+          <input
+            type="checkbox"
+            checked={availableCashOnly}
+            onChange={(e) => setAvailableCashOnly(e.target.checked)}
+          />
+          {lang === "ja" ? "手元現金のみで買い付け" : "Available cash only"}
+        </label>
+        <label className="wm-inline-row" style={{ fontSize: "0.78rem" }}>
+          <span>{lang === "ja" ? "タグ上限:" : "Tag cap:"}</span>
+          <input
+            value={tagCapName}
+            onChange={(e) => setTagCapName(e.target.value)}
+            placeholder="Semiconductors"
+            style={{ width: 110 }}
+          />
+          <input
+            type="number"
+            min="1"
+            max="100"
+            value={tagCapMaxPct}
+            onChange={(e) => setTagCapMaxPct(e.target.value)}
+            placeholder="30%"
+            style={{ width: 62 }}
+          />
+        </label>
       </div>
 
       <details className="opt-advanced" open={goal === "factor_target" || goal === "max_sharpe"}>
@@ -1441,6 +1606,21 @@ export default function OptimizePortfolioBody({
               <button
                 type="button"
                 className="ghost-button"
+                disabled={savingRun || !saveName.trim()}
+                onClick={() => void handleSaveOptimizationProposal()}
+              >
+                <BookmarkPlus size={14} />
+                <span>
+                  {savingRun
+                    ? t("Saving…")
+                    : lang === "ja"
+                      ? "最適化案を保存 (ドリフト監視)"
+                      : "Save optimization & track drift"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="ghost-button"
                 disabled={saving || !saveName.trim()}
                 onClick={() => void handleSaveNewPortfolio()}
               >
@@ -1486,70 +1666,167 @@ export default function OptimizePortfolioBody({
               {lang === "ja" ? "銘柄" : "positions"}
             </span>
           </div>
+          {result.executable_plan && !isFrontierPreview ? (
+            <div className="wm-mtm-bar" aria-label="Executable share plan summary">
+              <span>
+                {lang === "ja" ? "現在時価NAV" : "Starting MTM"}:{" "}
+                <strong>
+                  {fmtMoney(
+                    result.executable_plan.current_nav_reporting,
+                    result.executable_plan.reporting_currency
+                  )}
+                </strong>
+              </span>
+              <span className="up">
+                {lang === "ja" ? "買付合計" : "Total Buy"}:{" "}
+                <strong>
+                  {fmtMoney(
+                    result.executable_plan.total_buy_reporting,
+                    result.executable_plan.reporting_currency
+                  )}
+                </strong>
+              </span>
+              <span className="down">
+                {lang === "ja" ? "売却合計" : "Total Sell"}:{" "}
+                <strong>
+                  {fmtMoney(
+                    result.executable_plan.total_sell_reporting,
+                    result.executable_plan.reporting_currency
+                  )}
+                </strong>
+              </span>
+              <span>
+                {lang === "ja" ? "残余現金" : "Residual Cash"}:{" "}
+                <strong>
+                  {fmtMoney(
+                    result.executable_plan.residual_cash_reporting,
+                    result.executable_plan.reporting_currency
+                  )}
+                </strong>
+              </span>
+              {result.executable_plan.post_rounding_vol != null ? (
+                <span>
+                  {lang === "ja" ? "丸め後ボラ" : "Post-rounding Vol"}:{" "}
+                  <strong>{fmtPct(result.executable_plan.post_rounding_vol, 1)}</strong>
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
           <TableScroll>
-            <table className="data-table opt-trade-table">
-              <thead>
-                <tr>
-                  <th>{t("Ticker")}</th>
-                  <th>{lang === "ja" ? "アクション" : "Action"}</th>
-                  <th className="num">{lang === "ja" ? "現在" : "Current"}</th>
-                  <th className="num">
-                    {isFrontierPreview
-                      ? lang === "ja"
-                        ? "試算"
-                        : "Target"
-                      : lang === "ja"
-                        ? "最適"
-                        : "Optimized"}
-                  </th>
-                  <th className="num">{lang === "ja" ? "差分" : "Delta"}</th>
-                  {hasTradeDetail ? (
-                    <th className="num">{lang === "ja" ? "リスク寄与" : "Risk share"}</th>
-                  ) : null}
-                  {result.portfolio_nav != null ? (
-                    <th className="num">{lang === "ja" ? "売買金額" : "Trade amount"}</th>
-                  ) : null}
-                </tr>
-              </thead>
-              <tbody>
-                {displayTrades.map((row) => (
-                  <tr key={row.ticker}>
-                    <td>
-                      <code>{row.ticker}</code>
-                    </td>
-                    <td>
-                      <span className={`opt-action-pill is-${row.action}`}>
-                        {actionLabel(row.action, lang)}
-                      </span>
-                    </td>
-                    <td className="num">{formatPercent(row.current_weight, 1)}</td>
-                    <td className="num">
-                      <strong>{formatPercent(row.optimized_weight, 1)}</strong>
-                    </td>
-                    <td
-                      className={`num ${
-                        row.delta_weight > 1e-4 ? "up" : row.delta_weight < -1e-4 ? "down" : ""
-                      }`}
-                    >
-                      {signedPct(row.delta_weight, 1)}
-                    </td>
-                    {hasTradeDetail ? (
-                      <td className="num muted">
-                        {formatPercent(row.current_risk_share, 0)} →{" "}
-                        {formatPercent(row.optimized_risk_share, 0)}
-                      </td>
-                    ) : null}
-                    {result.portfolio_nav != null ? (
-                      <td className="num">
-                        {row.notional_delta_usd != null
-                          ? formatSignedCurrency(row.notional_delta_usd * fxScale, currency)
-                          : "—"}
-                      </td>
-                    ) : null}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            {(() => {
+              const plan = !isFrontierPreview ? result.executable_plan ?? null : null;
+              const planCcy = plan?.reporting_currency || result.reporting_currency || currency;
+              const planMap = new Map((plan?.rows ?? []).map((r) => [r.ticker, r]));
+              return (
+                <table className="data-table opt-trade-table">
+                  <thead>
+                    <tr>
+                      <th>{t("Ticker")}</th>
+                      <th>{lang === "ja" ? "アクション" : "Action"}</th>
+                      {plan ? (
+                        <>
+                          <th className="num">{lang === "ja" ? "保有株数" : "Current Sh"}</th>
+                          <th className="num">{lang === "ja" ? "目標株数" : "Target Sh"}</th>
+                          <th className="num">{lang === "ja" ? "売買株数" : "Buy / Sell Shares"}</th>
+                        </>
+                      ) : null}
+                      <th className="num">{lang === "ja" ? "現在" : "Current"}</th>
+                      <th className="num">
+                        {isFrontierPreview
+                          ? lang === "ja"
+                            ? "試算"
+                            : "Target"
+                          : lang === "ja"
+                            ? "最適"
+                            : "Optimized"}
+                      </th>
+                      <th className="num">{lang === "ja" ? "差分" : "Delta"}</th>
+                      {hasTradeDetail ? (
+                        <th className="num">{lang === "ja" ? "リスク寄与" : "Risk share"}</th>
+                      ) : null}
+                      {plan || result.portfolio_nav != null ? (
+                        <th className="num">{lang === "ja" ? "売買金額" : "Trade amount"}</th>
+                      ) : null}
+                      {plan ? <th>{lang === "ja" ? "提案理由" : "Reason"}</th> : null}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {displayTrades.map((row) => {
+                      const ex = planMap.get(row.ticker);
+                      const dSh = ex?.delta_shares ?? null;
+                      return (
+                        <tr key={row.ticker}>
+                          <td>
+                            <code>{row.ticker}</code>
+                          </td>
+                          <td>
+                            <span className={`opt-action-pill is-${row.action}`}>
+                              {actionLabel(row.action, lang)}
+                            </span>
+                          </td>
+                          {plan ? (
+                            <>
+                              <td className="num">{fmtShares(ex?.current_shares)}</td>
+                              <td className="num">
+                                <strong>{fmtShares(ex?.target_shares_rounded)}</strong>
+                                {ex && ex.lot_size > 1 ? (
+                                  <div className="muted" style={{ fontSize: "0.68rem" }}>
+                                    lot {ex.lot_size}
+                                  </div>
+                                ) : null}
+                              </td>
+                              <td className="num">
+                                {dSh != null && Math.abs(dSh) > 1e-6 ? (
+                                  <span className={`wm-share-badge ${dSh > 0 ? "up" : "down"}`}>
+                                    {dSh > 0
+                                      ? `${lang === "ja" ? "買" : "Buy"} ${fmtShares(dSh, true)} sh`
+                                      : `${lang === "ja" ? "売" : "Sell"} ${fmtShares(dSh, true)} sh`}
+                                  </span>
+                                ) : (
+                                  <span className="muted">0 sh</span>
+                                )}
+                              </td>
+                            </>
+                          ) : null}
+                          <td className="num">{formatPercent(row.current_weight, 1)}</td>
+                          <td className="num">
+                            <strong>{formatPercent(ex?.rounded_weight ?? row.optimized_weight, 1)}</strong>
+                          </td>
+                          <td
+                            className={`num ${
+                              row.delta_weight > 1e-4 ? "up" : row.delta_weight < -1e-4 ? "down" : ""
+                            }`}
+                          >
+                            {signedPct(row.delta_weight, 1)}
+                          </td>
+                          {hasTradeDetail ? (
+                            <td className="num muted">
+                              {formatPercent(row.current_risk_share, 0)} →{" "}
+                              {formatPercent(row.optimized_risk_share, 0)}
+                            </td>
+                          ) : null}
+                          {plan || result.portfolio_nav != null ? (
+                            <td className="num">
+                              {ex?.trade_amount_reporting != null
+                                ? fmtSignedMoney(ex.trade_amount_reporting, planCcy)
+                                : row.notional_delta_usd != null
+                                  ? formatSignedCurrency(row.notional_delta_usd * fxScale, currency)
+                                  : "—"}
+                            </td>
+                          ) : null}
+                          {plan ? (
+                            <td className="muted" style={{ fontSize: "0.75rem", maxWidth: 220 }}>
+                              {ex?.reason || "—"}
+                            </td>
+                          ) : null}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              );
+            })()}
           </TableScroll>
 
           {comparisons.length > 0 ? (
@@ -1586,6 +1863,132 @@ export default function OptimizePortfolioBody({
           <p className="muted opt-disclaimer">{result.disclaimer}</p>
         </div>
       ) : null}
+
+      <div className="wm-drawer-box" style={{ marginTop: 14 }}>
+        <div className="wm-inline-row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+          <strong>
+            {lang === "ja" ? "保存済み最適化案 & リアルタイム乖離（ドリフト）追跡" : "Saved Optimization Runs & Live Allocation Drift"}
+          </strong>
+          <button
+            type="button"
+            className="ghost-button"
+            onClick={() => void toggleSavedRunsDrawer()}
+            disabled={loadingSavedRuns}
+          >
+            {loadingSavedRuns
+              ? lang === "ja" ? "読込中…" : "Loading…"
+              : savedRunsOpen
+                ? lang === "ja" ? "閉じる" : "Hide"
+                : lang === "ja" ? "保存済み案を開く" : "Load saved runs"}
+          </button>
+        </div>
+        {savedRunsOpen ? (
+          <>
+            {savedRuns.length === 0 ? (
+              <p className="muted" style={{ margin: "8px 0 0" }}>
+                {lang === "ja"
+                  ? "保存済みの最適化案はまだありません。最適化実行後に「案を保存」でドリフト追跡を開始できます。"
+                  : "No saved optimization runs yet. Run an optimization and click Save proposal to track live allocation drift."}
+              </p>
+            ) : (
+              <div className="wm-inline-row" style={{ marginTop: 8, marginBottom: 8 }}>
+                {savedRuns.map((run) => (
+                  <span key={run.id} className="wm-tag-pill">
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      style={{ padding: "2px 6px" }}
+                      onClick={() => {
+                        setResult(run.response);
+                        setFrontierIdx(run.response.frontier.length > 0 ? run.response.frontier.length - 1 : null);
+                      }}
+                    >
+                      {run.name}
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      style={{ padding: "2px 6px" }}
+                      onClick={async () => {
+                        try {
+                          const d = await computeAllocationDrift(run.id, roundingMode);
+                          setDriftReport(d);
+                        } catch (exc) {
+                          setError(exc instanceof Error ? exc.message : "Drift check failed.");
+                        }
+                      }}
+                    >
+                      {lang === "ja" ? "乖離確認" : "Drift"}
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      style={{ padding: "2px 6px" }}
+                      onClick={async () => {
+                        await saveOptimizationTargetPortfolio(run.id);
+                        onPortfoliosChanged?.();
+                        setSaveNotice(`Saved target proposal from "${run.name}" as a separate portfolio.`);
+                      }}
+                    >
+                      {lang === "ja" ? "目標保存" : "Save target"}
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      style={{ padding: "2px 4px" }}
+                      aria-label={`Delete ${run.name}`}
+                      onClick={async () => {
+                        await deleteSavedOptimization(run.id);
+                        setSavedRuns((prev) => prev.filter((x) => x.id !== run.id));
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            {driftReport ? (
+              <TableScroll>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Ticker</th>
+                      <th className="num">Target</th>
+                      <th className="num">Current</th>
+                      <th className="num">Drift</th>
+                      <th className="num">{lang === "ja" ? "リバランス株数" : "Rebalance Shares"}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {driftReport.rows.map((r) => (
+                      <tr key={r.ticker}>
+                        <td>
+                          <code>{r.ticker}</code>
+                        </td>
+                        <td className="num">{fmtPct(r.target_weight, 1)}</td>
+                        <td className="num">{fmtPct(r.current_weight, 1)}</td>
+                        <td className={`num ${r.drift_weight > 0.005 ? "down" : r.drift_weight < -0.005 ? "up" : ""}`}>
+                          {fmtPct(r.drift_weight, 1, true)}
+                        </td>
+                        <td className="num">
+                          {r.rebalance_shares != null ? (
+                            <span className={`wm-share-badge ${r.rebalance_shares > 0 ? "up" : "down"}`}>
+                              {fmtShares(r.rebalance_shares, true)} sh
+                            </span>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </TableScroll>
+            ) : null}
+          </>
+        ) : null}
+      </div>
     </div>
   );
 }

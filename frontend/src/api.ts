@@ -10,6 +10,7 @@ import type {
   HorizonPathResponse,
   HorizonSlotInput,
   HorizonWeightMode,
+  InterestFeature,
   MetricsResponse,
   PortfolioSnapshotRecord,
   PortfolioValidationResponse,
@@ -296,10 +297,14 @@ export function getAccess(): Promise<AccessResponse> {
   return requestJson<AccessResponse>("/api/access");
 }
 
-export function unlock(passcode: string): Promise<AccessResponse> {
+export function unlock(passcode: string, totpCode?: string): Promise<AccessResponse> {
+  const payload: Record<string, string> = { passcode };
+  if (totpCode && totpCode.trim()) {
+    payload.totp_code = totpCode.trim();
+  }
   return requestJson<AccessResponse>("/api/auth/unlock", {
     method: "POST",
-    body: JSON.stringify({ passcode })
+    body: JSON.stringify(payload)
   });
 }
 
@@ -440,8 +445,10 @@ export interface RunScenarioPayload {
   scenario_text?: string;
   portfolio_key?: string;
   saved_portfolio_id?: string;
+  group_id?: string;
   portfolio_name?: string;
   portfolio_holdings?: Record<string, number>;
+  privacy_mode?: boolean;
   // Backdated runs (admin-only): YYYY-MM-DD. Server resolves to the last NYSE
   // trading day on or before this date.
   as_of_date?: string;
@@ -814,10 +821,13 @@ export interface CompleteHorizonPathPayload {
   weight_mode?: HorizonWeightMode;
   portfolio_key?: string;
   saved_portfolio_id?: string;
+  group_id?: string;
   portfolio_name?: string;
   portfolio_holdings?: Record<string, number>;
   benchmark?: string;
   as_of_date?: string;
+  reporting_currency?: string;
+  portfolio_nav?: number;
   source_mode?: "sandbox" | "merged" | "llm";
   narrative?: string;
   macro_assumptions?: string[];
@@ -845,10 +855,14 @@ export interface RunHorizonScenarioPayload {
   weight_mode?: HorizonWeightMode;
   portfolio_key?: string;
   saved_portfolio_id?: string;
+  group_id?: string;
   portfolio_name?: string;
   portfolio_holdings?: Record<string, number>;
   benchmark?: string;
   as_of_date?: string;
+  reporting_currency?: string;
+  portfolio_nav?: number;
+  privacy_mode?: boolean;
   language?: SupportedLanguage;
 }
 
@@ -1005,6 +1019,21 @@ export function getMetrics(days = 7, includeSynthetic = false): Promise<MetricsR
     undefined,
     { retries: 2 }
   );
+}
+
+/** Fire-and-forget anonymous, zero-PII feature-interest signal (allowlisted enum only). */
+export async function recordInterest(feature: InterestFeature): Promise<void> {
+  try {
+    await fetch("/api/interest", {
+      method: "POST",
+      credentials: "same-origin",
+      keepalive: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ feature })
+    });
+  } catch {
+    // Non-critical anonymous telemetry must never interrupt the workbench.
+  }
 }
 
 export function getAuditLog(limit = 100): Promise<AuditEntry[]> {

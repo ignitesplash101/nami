@@ -6,6 +6,10 @@ fluid scale, motion, breakpoints, InfoTip/glossary). Change a contract here
 
 ## Gotchas
 
+- **(Phase 71, 2026-12-12) Token-only Predictive Stress styles (`.ps-*`) & grid overflow guard.** `.ps-workbench`, `.ps-banner`, `.ps-budget-pills`, `.ps-actions-grid`, `.ps-estimate-box`, and `.ps-weights-box` use Kuroshio/Washi CSS custom properties exclusively (zero literal hex/rgba), enforce `grid-template-columns: minmax(0, 1fr)` + `min-width: 0` on `.ps-workbench` and `.wm-grid-2` so `<TableScroll>` tables never widen desktop or `390px` mobile viewports, and apply `min-height: 44px` touch targets at `≤1079.98px`.
+
+- **Phase 69 (2026-12-12).** `.interest-*` and `.footer-repo-link` use only Kuroshio/Washi theme tokens (`--surface`, `--line`, `--line-strong`, `--accent-soft`, `--accent-2-line`, `--accent-ink`, `--up-text`), wrap cleanly inside `.access-panel` and `.app-footer`, and enforce 44px touch targets at `≤1079.98px`.
+
 - **Phase 68 (2026-12-12).** The six currency options wrap in the toolbar and use a three-column grid on phones. Keep their full currency codes visible in both languages.
 
 - **Phase 66 (2026-12-12).** The composer keeps a short preset strip and a searchable, keyboard-accessible browser. Area tabs wrap on phones, the result receipt follows the submitted run, and visitor login expands on demand. Both themes use shared tokens.

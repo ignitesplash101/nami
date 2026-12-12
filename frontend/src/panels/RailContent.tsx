@@ -5,7 +5,12 @@ import { AccessPanel } from "./AccessPanel";
 import { PortfolioPanel } from "./PortfolioPanel";
 import type { HoldingRow, HoldingUnits, PortfolioMode } from "../holdings";
 import { useLanguage } from "../i18n";
-import type { AccessResponse, SamplePortfolio, SavedPortfolioRecord } from "../types";
+import type {
+  AccessResponse,
+  PortfolioGroupRecord,
+  SamplePortfolio,
+  SavedPortfolioRecord
+} from "../types";
 
 export const RailContent = memo(function RailContent({
   access,
@@ -27,7 +32,10 @@ export const RailContent = memo(function RailContent({
   setCustomBenchmark,
   savedPortfolios,
   savedPortfolioId,
+  portfolioGroups,
+  activeGroupId,
   onSelectSavedPortfolio,
+  onSelectGroup,
   onEditSavedPortfolio,
   onCreateNewPortfolio,
   onManageLibrary,
@@ -57,7 +65,10 @@ export const RailContent = memo(function RailContent({
   setCustomBenchmark: (ticker: string) => void;
   savedPortfolios?: SavedPortfolioRecord[];
   savedPortfolioId?: string | null;
+  portfolioGroups?: PortfolioGroupRecord[];
+  activeGroupId?: string | null;
   onSelectSavedPortfolio?: (id: string) => void;
+  onSelectGroup?: (id: string) => void;
   onEditSavedPortfolio?: (rec: SavedPortfolioRecord) => void;
   onCreateNewPortfolio?: () => void;
   onManageLibrary?: () => void;
@@ -106,7 +117,10 @@ export const RailContent = memo(function RailContent({
         setCustomBenchmark={setCustomBenchmark}
         savedPortfolios={savedPortfolios}
         savedPortfolioId={savedPortfolioId}
+        portfolioGroups={portfolioGroups}
+        activeGroupId={activeGroupId}
         onSelectSavedPortfolio={onSelectSavedPortfolio}
+        onSelectGroup={onSelectGroup}
         onEditSavedPortfolio={onEditSavedPortfolio}
         onCreateNewPortfolio={onCreateNewPortfolio}
         onManageLibrary={onManageLibrary}

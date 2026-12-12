@@ -73,6 +73,14 @@ function formatGeneratedAgo(generatedAt: string | null): string | null {
   return relativeTime(generatedAt);
 }
 
+const INTEREST_LABELS: Record<string, string> = {
+  custom_portfolios: "Custom portfolios",
+  portfolio_optimizer: "Portfolio optimizer",
+  multi_horizon: "Multi-horizon",
+  mcp_integration: "MCP integration",
+  self_host_repo: "Self-host on GitHub"
+};
+
 export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsDrawerProps) {
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [status, setStatus] = useState<StatusResponse | null>(null);
@@ -276,6 +284,49 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
                   <p className="muted">
                     No scenario runs recorded yet in this window. Dimensions are attached to new
                     requests only.
+                  </p>
+                )}
+
+                <p className="eyebrow ops-subhead">Feature interest (anonymous)</p>
+                <div className="ops-metric">
+                  <span>Interested visitors (signals)</span>
+                  <strong>
+                    {Number(metrics.totals.interest_unique_visitors ?? 0).toLocaleString("en-US")} (
+                    {Number(metrics.totals.interest_total_clicks ?? 0).toLocaleString("en-US")})
+                  </strong>
+                </div>
+                {metrics.interest_signals && metrics.interest_signals.length > 0 ? (
+                  (() => {
+                    const maxInterest = Math.max(
+                      1,
+                      ...metrics.interest_signals.map((r) => r.unique_visitors)
+                    );
+                    return (
+                      <div className="exposure-bars">
+                        {metrics.interest_signals.map((row) => (
+                          <div className="exposure-bar-row" key={row.feature}>
+                            <span className="exposure-bar-label">
+                              {INTEREST_LABELS[row.feature] ?? row.feature}
+                            </span>
+                            <span className="exposure-bar-track">
+                              <span
+                                className="exposure-bar-fill pos"
+                                style={{
+                                  width: `${(row.unique_visitors / maxInterest) * 100}%`
+                                }}
+                              />
+                            </span>
+                            <span className="exposure-bar-value">
+                              {row.unique_visitors} ({row.clicks})
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <p className="muted">
+                    No anonymous feature-interest signals recorded yet in this window.
                   </p>
                 )}
 

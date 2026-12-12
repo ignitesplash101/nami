@@ -712,6 +712,9 @@ export async function installApiMocks(page: Page, options: MockOptions = {}) {
       }));
     }
     if (key === "GET /api/audit") return void (await json(route, []));
+    if (key === "POST /api/interest") {
+      return void (await json(route, { recorded: true }));
+    }
     if (key === "GET /api/metrics")
       return void (await json(route, {
         days: 7,
@@ -726,6 +729,7 @@ export async function installApiMocks(page: Page, options: MockOptions = {}) {
         top_paths: [],
         scenario_runs: [],
         portfolio_runs: [],
+        interest_signals: [],
         status_counts: {},
         top_errors: [],
         totals: {},

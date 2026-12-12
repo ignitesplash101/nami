@@ -317,6 +317,18 @@ export const JA_BUNDLE: JaBundle = {
       "ビジターモードではサンプル・ポートフォリオに対して任意シナリオを実行できます。",
     "Return to visitor mode": "ビジターモードに戻る",
     "Admin passcode": "管理者パスコード",
+    "Open-source self-hosting": "オープンソースでセルフホスト",
+    "Private portfolios, optimizer, and MCP are available when you self-host nami (MIT).":
+      "独自ポートフォリオ・最適化・MCP は MIT ライセンスでセルフホスト利用できます。",
+    "Most useful to you? (anonymous, no info collected)":
+      "関心のある機能（匿名・個人情報収集なし）",
+    "Anonymous feature interest": "匿名の機能アンケート",
+    "Custom portfolios": "独自ポートフォリオ",
+    "Optimizer": "最適化",
+    "Multi-horizon": "複数期間",
+    "MCP server": "MCP 連携",
+    "Thanks — counted anonymously.": "ありがとうございます（匿名集計済み）。",
+    "Self-host on GitHub": "GitHub でセルフホスト",
 
     // Scenario Composer
     "Author or seed a stress narrative": "ストレスシナリオを作成・選択",

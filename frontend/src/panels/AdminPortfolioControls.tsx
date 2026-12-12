@@ -10,13 +10,16 @@ import { holdingsFromRows, parseCsv } from "../holdings";
 import type { HoldingRow, HoldingUnits } from "../holdings";
 import { useLanguage } from "../i18n";
 import { useToasts } from "../toast";
-import type { SavedPortfolioRecord } from "../types";
+import type { PortfolioGroupRecord, SavedPortfolioRecord } from "../types";
 
 export interface AdminSavedPortfolioViewProps {
   portfolioSelectRef?: RefObject<HTMLSelectElement>;
   savedPortfolios: SavedPortfolioRecord[];
   savedPortfolioId: string | null;
+  portfolioGroups?: PortfolioGroupRecord[];
+  activeGroupId?: string | null;
   onSelectSavedPortfolio: (id: string) => void;
+  onSelectGroup?: (id: string) => void;
   onEditSavedPortfolio: (rec: SavedPortfolioRecord) => void;
   onCreateNewPortfolio: () => void;
   onManageLibrary?: () => void;
@@ -26,7 +29,10 @@ export function AdminSavedPortfolioView({
   portfolioSelectRef,
   savedPortfolios,
   savedPortfolioId,
+  portfolioGroups = [],
+  activeGroupId = null,
   onSelectSavedPortfolio,
+  onSelectGroup,
   onEditSavedPortfolio,
   onCreateNewPortfolio,
   onManageLibrary
@@ -34,10 +40,14 @@ export function AdminSavedPortfolioView({
   const { lang, t } = useLanguage();
   const [expanded, setExpanded] = useState(false);
 
-  const selected =
-    savedPortfolios.find((p) => p.id === savedPortfolioId) ?? savedPortfolios[0] ?? null;
+  const selectedGroup = activeGroupId
+    ? portfolioGroups.find((g) => g.id === activeGroupId) ?? null
+    : null;
+  const selected = selectedGroup
+    ? null
+    : savedPortfolios.find((p) => p.id === savedPortfolioId) ?? savedPortfolios[0] ?? null;
 
-  if (savedPortfolios.length === 0) {
+  if (savedPortfolios.length === 0 && portfolioGroups.length === 0) {
     return (
       <div className="saved-portfolio-empty">
         <p className="muted">
@@ -66,33 +76,110 @@ export function AdminSavedPortfolioView({
   const visible = expanded ? entries : entries.slice(0, 8);
   const remaining = Math.max(0, entries.length - visible.length);
 
+  const activeSelectValue = selectedGroup
+    ? `group:${selectedGroup.id}`
+    : selected
+      ? selected.id
+      : "";
+
   return (
     <div className="saved-portfolio-view">
       <label>
         {t("My portfolios")}
         <select
           ref={portfolioSelectRef}
-          value={selected?.id ?? ""}
+          value={activeSelectValue}
           onChange={(event) => {
             setExpanded(false);
-            onSelectSavedPortfolio(event.target.value);
+            const val = event.target.value;
+            if (val.startsWith("group:")) {
+              onSelectGroup?.(val.slice(6));
+            } else if (val) {
+              onSelectSavedPortfolio(val);
+            }
           }}
         >
-          {savedPortfolios.map((p) => {
-            const count =
-              p.holdings_mode === "shares"
-                ? Object.keys(p.position_quantities ?? {}).length
-                : Object.keys(p.holdings ?? {}).length;
-            const modeTag = p.holdings_mode === "shares" ? " · MTM" : "";
-            const star = p.is_default ? "★ " : "";
-            return (
-              <option key={p.id} value={p.id}>
-                {`${star}${p.name} (${count}${modeTag})`}
-              </option>
-            );
-          })}
+          {portfolioGroups.length > 0 ? (
+            <optgroup label={lang === "ja" ? "ポートフォリオ・グループ" : "Portfolio Groups"}>
+              {portfolioGroups.map((g) => (
+                <option key={`group:${g.id}`} value={`group:${g.id}`}>
+                  {`${g.kind === "dynamic" ? "⚡ " : "◈ "}${g.name} (${g.reporting_currency})`}
+                </option>
+              ))}
+            </optgroup>
+          ) : null}
+          {portfolioGroups.length > 0 ? (
+            <optgroup label={lang === "ja" ? "個別ポートフォリオ" : "Portfolios"}>
+              {savedPortfolios
+                .filter((p) => !p.archived)
+                .map((p) => {
+                  const count =
+                    p.positions && p.positions.length > 0
+                      ? p.positions.length
+                      : p.holdings_mode === "shares"
+                        ? Object.keys(p.position_quantities ?? {}).length
+                        : Object.keys(p.holdings ?? {}).length;
+                  const modeTag = p.holdings_mode === "shares" || (p.positions?.length ?? 0) > 0 ? " · MTM" : "";
+                  const star = p.is_default ? "★ " : "";
+                  return (
+                    <option key={p.id} value={p.id}>
+                      {`${star}${p.name} (${count}${modeTag})`}
+                    </option>
+                  );
+                })}
+            </optgroup>
+          ) : (
+            savedPortfolios
+              .filter((p) => !p.archived)
+              .map((p) => {
+                const count =
+                  p.positions && p.positions.length > 0
+                    ? p.positions.length
+                    : p.holdings_mode === "shares"
+                      ? Object.keys(p.position_quantities ?? {}).length
+                      : Object.keys(p.holdings ?? {}).length;
+                const modeTag = p.holdings_mode === "shares" || (p.positions?.length ?? 0) > 0 ? " · MTM" : "";
+                const star = p.is_default ? "★ " : "";
+                return (
+                  <option key={p.id} value={p.id}>
+                    {`${star}${p.name} (${count}${modeTag})`}
+                  </option>
+                );
+              })
+          )}
         </select>
       </label>
+
+      {selectedGroup ? (
+        <>
+          <div className="saved-portfolio-badges">
+            <span className="meta-pill meta-pill-accent">
+              {selectedGroup.kind === "dynamic"
+                ? lang === "ja"
+                  ? "動的グループ"
+                  : "Dynamic Group"
+                : lang === "ja"
+                  ? "統合グループ"
+                  : "Portfolio Group"}
+            </span>
+            <span className="meta-pill">{selectedGroup.reporting_currency}</span>
+            {selectedGroup.benchmark ? (
+              <span className="meta-pill">
+                {t("Benchmark:")} <code>{selectedGroup.benchmark}</code>
+              </span>
+            ) : null}
+          </div>
+          {selectedGroup.description ? <p className="muted">{selectedGroup.description}</p> : null}
+          <div className="button-row">
+            {onManageLibrary ? (
+              <button type="button" className="ghost-button" onClick={onManageLibrary}>
+                <FolderOpen size={13} aria-hidden="true" />{" "}
+                {lang === "ja" ? "グループ管理" : "Manage groups"}
+              </button>
+            ) : null}
+          </div>
+        </>
+      ) : null}
 
       {selected ? (
         <>

@@ -6,6 +6,8 @@ here → update this doc in the same commit.
 
 ## Gotchas
 
+- **(Phase 71, 2026-12-12) Experimental Predictive Stress Testing feature flag (`PREDICTIVE_STRESS_ENABLED=false` by default).** All 10 `PREDICTIVE_STRESS_*` env vars (`ENABLED`, `MAX_ATTEMPTS=3`, `MAX_REFRESH_USD=0.20`, `MONTHLY_CAP_USD=5.00`, `MAX_INPUT_TOKENS=12000`, `MAX_OUTPUT_TOKENS=6000`, `THINKING_LEVEL=LOW`, `ALLOW_SEARCH=false`, `BATCH_SIZE=2500`, `STALE_DAYS=3`) default safely off/bounded; enablement and zero-deploy rollback use `gcloud run services update nami --region=asia-northeast1 --update-env-vars="PREDICTIVE_STRESS_ENABLED=..."`. See [docs/predictive-stress-testing.md](../../docs/predictive-stress-testing.md) for operating instructions, benchmark numbers, and rollback steps.
+
 - After both deployments, `describe-release` writes only the service URL, revision names and traffic to `release-status.json` in the shared build workspace. The CLI image has no standalone interpreter. A separate `verify-release` step runs the probe in a dedicated interpreter image. It requires the newest ready revision to serve 100% of traffic and checks readiness, the source prompt version, both OAuth metadata documents and the unauthenticated MCP challenge at `_PUBLIC_ORIGIN`. Set that substitution to the connector's public origin when deploying another instance. The probe uses no application credentials. A failed probe marks the build failed after deployment and does not roll traffic back.
 
 - **(Phase 64, 2026-12-12) Hardened non-root container, safe build service env updates, and least-privilege repository workflows.**

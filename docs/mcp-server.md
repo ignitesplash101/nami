@@ -26,7 +26,8 @@
 
 - **Passcode-derived HMAC signing & real revocation:** OAuth access tokens (1h TTL) and refresh tokens (30d absolute session lifetime anchored at `auth_time`) are signed with domain-separated HMAC-SHA256 keys derived from `PASSCODE`. `POST /oauth/revoke` deletes the client registration in the document store and `/mcp` verifies client existence on every OAuth request, so revocation takes effect immediately. **Rotating `PASSCODE` immediately revokes every issued OAuth access token, refresh token, and browser admin cookie.**
 - **Strict origin & host binding:** Discovery endpoints ignore untrusted `X-Forwarded-Host` headers (using `PUBLIC_BASE_URL` when configured, or strictly validated `Host` + rightmost `X-Forwarded-Proto` with `Cache-Control: private` and `Vary: Host, X-Forwarded-Proto`), and `/mcp` rejects cross-origin browser `Origin` headers with `403` to prevent DNS-rebinding attacks.
-- **Strict scope enforcement:** Only the `nami:admin` scope (or empty default) is accepted; unknown scopes fail closed with `400 invalid_scope`.
+- **Strict granular scope enforcement:** Supports the backward-compatible `nami:admin` superset scope plus 9 granular scopes (`portfolio:read`, `portfolio:write`, `portfolio:admin`, `market:read`, `analytics:run`, `optimize:run`, `scenario:run`, `reports:read`, `ops:admin`); unknown scopes fail closed with `400 invalid_scope`. Every `/mcp` tool call verifies `McpCaller::has_scope(...)` before execution.
+- **Optional administrative MFA (RFC 6238 TOTP):** When `ADMIN_TOTP_SECRET` is configured, both web `/api/auth/unlock` and `/oauth/authorize` require a valid 6-digit authenticator code alongside `PASSCODE`.
 - **Fail closed:** If `PASSCODE` is unset or empty, `/oauth/*` returns `503` and `/mcp` rejects all OAuth requests with `401`.
 - **No cookie auth on `/mcp`:** `/mcp` strictly requires `Authorization: Bearer <token>` (never browser cookies), preventing cross-site request forgery.
 - **Optional static API key:** Set `MCP_API_KEY` to allow headless/CLI MCP clients to authenticate with `Authorization: Bearer <MCP_API_KEY>` (constant-time verified).
@@ -44,34 +45,50 @@
 
 ---
 
-## Tool Catalog (20 Tools)
+## Tool Catalog (34 Tools — 100% Feature Parity with Web App)
 
-### Portfolio Management (Admin-Only)
+Every analytical tool accepts the unified server-side selector (`portfolio_id`, `group_id`, `portfolio_ids`, `dynamic_group_id`, `tag_filter`, `position_ids`, `snapshot_id`, `portfolio_key`, `portfolio_holdings`, `reporting_currency`, `as_of_date`, `include_proxies`).
+
+### Portfolio Management & Multi-Asset Holdings (Admin-Only)
 | Tool | Purpose |
 | --- | --- |
-| `list_portfolios` | List all saved admin portfolios (weights & shares MTM) and curated sample books |
-| `get_portfolio` | Fetch full holdings/quantities, benchmark, default NAV, metadata, and dated snapshots |
-| `create_portfolio` | Create a saved admin portfolio (`weights` incl. L/S, or `shares` MTM in USD) |
-| `update_portfolio` | Partial/full update of holdings, quantities, benchmark, default NAV, tags, default flag, plus optional dated snapshot |
+| `list_portfolios` | List all saved admin portfolios (weights, shares, multi-asset mixed books) and curated sample books |
+| `get_portfolio` | Fetch full holdings, multi-asset positions, benchmark, default NAV, metadata, and dated snapshots |
+| `create_portfolio` | Create a saved admin portfolio (`weights`, `shares`, or mixed multi-asset `positions` across 9 currencies) |
+| `update_portfolio` | Partial/full update of holdings, quantities, multi-asset positions, benchmark, tags, account/tax wrapper, plus optional dated snapshot |
 | `delete_portfolio` | Permanently delete a saved portfolio and its snapshots (requires `confirm: true`) |
 | `save_portfolio_snapshot` | Record a dated point-in-time weight snapshot (`as_of_date <= latest NYSE close`) |
+| `manage_positions` | Multi-asset position CRUD (`upsert`, `bulk_upsert`, `update_quantity`, `update_valuation`, `remove`) + portfolio lifecycle (`duplicate_portfolio`, `archive_portfolio`, `restore_portfolio`) |
+| `manage_portfolio_groups` | Static nested & dynamic Boolean tag portfolio groups (`list`, `get`, `create`, `update`, `delete`, `preview`, `save_snapshot`, `list_snapshots`, `compare`) with cycle prevention and double-count elimination |
+| `manage_tags` | First-class tag catalog, merge, bulk assignment, and auto-classification rules (`list`, `upsert`, `delete`, `merge`, `bulk_assign`, `list_rules`, `upsert_rule`, `delete_rule`) |
+| `manage_instruments` | Persistent instrument registry & risk proxies (`list`, `search`, `get`, `upsert`, `delete`) including built-in Japanese mutual funds, DC pension, crypto, ETHx, and 9 cash sleeves |
 
-### Zero-LLM Quantitative Analytics
+### Multicurrency MTM, Performance, Risk & Zero-LLM Analytics
 | Tool | Purpose |
 | --- | --- |
-| `profile_portfolio` | 28-factor ridge exposures (`ridge-rel-v4`), per-name $R^2$, weekly $\pm 1\sigma$ idio band (auto-marks saved Shares books) |
+| `get_mtm_valuation` | Live multicurrency MTM valuation (`USD, JPY, SGD, HKD, EUR, GBP, CAD, AUD, CHF`), local+FX daily P&L split, liquidity tiers, pricing/risk coverage, and manual FX overrides |
+| `analyze_by_tags` | Tag exposure breakdown across `unique_consolidated`, `overlapping_thematic`, `mutually_exclusive`, and `fractional` modes without inflating consolidated NAV |
+| `manage_transactions` | Idempotent transaction ledger (`list`, `record`, `import`, `delete`) supporting buys, sells, deposits, withdrawals, dividends, interest, fees, taxes, splits, FX |
+| `get_performance_analytics` | Transaction-aware TWR, MWR/XIRR, realized/unrealized P&L, Sharpe/Sortino/MaxDD, monthly heatmap, and multi-dimensional attribution with honest `data_basis` labeling |
+| `get_risk_analytics` | 28-factor structural covariance, Euler MCTR/CCTR, risk-vs-capital scatter data, clustered correlation matrix, VaR/ES 95%/99%, HHI/Effective-N, and cross-account overlap |
+| `run_reverse_stress_test` | Closed-form minimum-Mahalanobis reverse stress solver finding the most plausible factor shocks causing a target % or monetary loss + remaining liquid assets |
+| `profile_portfolio` | 28-factor ridge exposures (`ridge-rel-v4`), per-name $R^2$, weekly $\pm 1\sigma$ idio band (supports portfolios & groups) |
 | `run_stress_pack` | 9-scenario macro vulnerability scorecard with benchmark active returns |
 | `replay_historical_events` | Replay current exposures across 31 curated historical crises (2000–2025) |
 | `complete_factor_shocks` | Ledoit–Wolf conditional shock completion, Student-$t_5$ plausibility, and leave-one-out tensions |
-| `compute_horizon_path` | Compounded multi-horizon (`1W–3Y`) Buy & Hold or Rebalanced trajectory |
-| `optimize_portfolio` | Factor-risk & stress-aware portfolio optimizer across 6 goal-first presets (`min_volatility`, `risk_parity`, `stress_hardened`, `factor_target`, `max_sharpe` with Black–Litterman views, `track_benchmark`), candidate hedge sleeves, turnover/factor/stress guardrails, 7-point frontier, trade sheet, and optional 1-step `save_as_portfolio_name` |
+| `compute_horizon_path` | Compounded multi-horizon (`1W–3Y`) Buy & Hold or Rebalanced trajectory with live MTM NAV hydration |
+| `optimize_portfolio` | Factor-risk & stress-aware portfolio optimizer across 6 goal-first presets, candidate hedge sleeves, household guardrails (`preserve_wrappers`, `tag_bounds`, `owner_isolation`, `available_cash_only`), executable share rounding (`integer`, `exchange_lot` 100-share JP/SG/HK lots, `fractional`), post-rounding vol/stress verification, 7-point frontier, and exact Buy/Sell share trade sheet |
+| `manage_optimizations` | Persist, inspect, compare, compute live allocation drift + rebalancing shares, and save separate target portfolios (`list`, `get`, `save`, `delete`, `drift`, `save_target`) |
+| `simulate_what_if` | Non-destructive What-If trade, cashflow, FX override, and price-shock simulator (`simulate`, `list`, `save`, `delete`) |
+| `reconcile_portfolio_data` | Dry-run-first multi-source import & reconciliation (`csv`, `tsv`, `rakuten`, `fsm_one`, `money_forward`, `crypto_balance`, `manual_proposal`) with cross-source duplicate prevention |
+| `generate_portfolio_report` | Consolidated household balance sheet & investment report (MTM, risk, performance, stress pack, summary) |
 
-### Grounded LLM Stress Analysis (Metered)
+### Grounded LLM Stress Analysis (Metered, Privacy-Mode Capable)
 | Tool | Purpose |
 | --- | --- |
-| `run_stress_scenario` | Full grounded stress run returning modeled P&L, severity ladder, Conditional Shapley attribution, diagnostics, citations, and `cache_key` |
+| `run_stress_scenario` | Full grounded stress run on portfolios or groups returning modeled P&L, severity ladder, Conditional Shapley attribution, diagnostics, citations, and `cache_key` (supports `privacy_mode`) |
 | `adjust_scenario_shocks` | Reprice a cached scenario (`cache_key`) via numeric `overrides` or natural-language `adjustment_text` |
-| `run_horizon_scenario` | Grounded LLM multi-horizon macro trajectory (`1W–3Y`) |
+| `run_horizon_scenario` | Grounded LLM multi-horizon macro trajectory (`1W–3Y`) with live MTM NAV (supports `group_id` & `privacy_mode`) |
 
 ### Discovery, History & Connector Search
 | Tool | Purpose |
@@ -79,12 +96,25 @@
 | `list_factors_and_samples` | 28-factor universe metadata, 9 sample scenarios, and 31 historical analog events |
 | `list_saved_scenarios` | List admin-saved scenarios from the document store (with optional `tag` filter) |
 | `get_saved_scenario` | Fetch full persisted scenario record and reproducibility metadata |
-| `search` | Keyword search across saved portfolios, sample books, saved/sample scenarios, and historical events |
-| `fetch` | Retrieve full JSON document by canonical `search` ID (`portfolio:<id>`, `saved_scenario:<id>`, `event:<id>`, etc.) |
+| `search` | Keyword search across saved portfolios, groups, sample books, saved/sample scenarios, and historical events |
+| `fetch` | Retrieve full JSON document by canonical `search` ID (`portfolio:<id>`, `group:<id>`, `saved_scenario:<id>`, `event:<id>`, etc.) |
 
 ### Resources & Prompts
-- **Resources:** `nami://portfolios`, `nami://portfolios/{portfolio_id}`, `nami://factors`, `nami://scenarios/samples`, `nami://methodology`
-- **Prompts:** `stress_test_portfolio`, `portfolio_risk_review`, `optimize_and_hedge_portfolio`
+- **Resources (9 static + 2 templates):** `nami://portfolios`, `nami://portfolios/{portfolio_id}`, `nami://groups`, `nami://groups/{group_id}`, `nami://tags`, `nami://instruments`, `nami://optimizations`, `nami://household/balance-sheet`, `nami://factors`, `nami://scenarios/samples`, `nami://methodology`
+- **Prompts (7 default; +1 when Predictive Stress is enabled):** `stress_test_portfolio`, `portfolio_risk_review`, `optimize_and_hedge_portfolio`, `household_daily_review`, `rebalance_and_tax_aware_optimize`, `reconcile_external_holdings`, `monthly_investment_report` (plus `predictive_stress_review` when `PREDICTIVE_STRESS_ENABLED=true`)
+
+### Experimental Predictive Stress Testing (Feature-Flagged: `PREDICTIVE_STRESS_ENABLED=true`, default `false`)
+Hidden from `tools/list` and blocked on direct calls whenever `PREDICTIVE_STRESS_ENABLED=false`. When enabled, adds 5 admin tools (+1 prompt) backed by `predictive_stress_service` with identical Web↔MCP calculations:
+
+| Tool | Scope | Paid AI? | Purpose |
+| --- | --- | --- | --- |
+| `predictive_stress_read` | `portfolio:read` | **No ($0)** | Read status/budget, pre-dispatch cost estimate, scenario sets, saved runs, CSV/JSON exports, job status, and walk-forward forecast stats |
+| `run_predictive_stress_baseline` | `analytics:run` | **No ($0)** | Run 1-week FHS statistical baseline across single/multi-book selectors and optional non-destructive Before/After edits |
+| `refresh_predictive_stress_scenarios` | `scenario:run` | **Yes** (or `$0` with `use_fallback_no_ai=true`) | Explicitly generate & validate a coherent macro scenario set (zero holdings/PII in prompt, fail-closed dual budget caps, concurrent dedup) |
+| `replay_predictive_stress` | `analytics:run` | **No ($0)** | Deterministically replay a saved scenario set on seeded shared paths (`10k`/`100k`), returning baseline + conditional quantiles + tail drivers |
+| `record_predictive_stress_outcome` | `analytics:run` | **No ($0)** | Record realized 1-week portfolio loss against a saved forecast to update walk-forward Wilson CIs & breach clustering |
+
+See [docs/predictive-stress-testing.md](predictive-stress-testing.md), [docs/feature-parity-matrix.md](feature-parity-matrix.md), and [docs/security-operations.md](security-operations.md) for the complete operating runbook, parity matrix, and security controls.
 
 ---
 
