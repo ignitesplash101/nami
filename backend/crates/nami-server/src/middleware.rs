@@ -21,6 +21,9 @@ use crate::logging::emit_access_log;
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 pub const SYNTHETIC_HEADER: &str = "x-nami-synthetic";
 pub const ERROR_CODE_HEADER: &str = "x-error-code";
+/// Internal header populated by `ApiError` and stripped by middleware after tagging
+/// the structured access log's `error_class` (`validation` / `auth` / `rate_limit` / `provider` / `model` / `server`).
+pub const ERROR_CLASS_HEADER: &str = "x-nami-internal-error-class";
 
 /// Minimum body size (bytes) eligible for gzip compression.
 pub const MIN_COMPRESSION_BYTES: u16 = 1024;
@@ -302,6 +305,16 @@ where
     {
         if !code.is_empty() {
             ctx.tag_error_code(code);
+        }
+    }
+
+    if let Some(cls) = parts
+        .headers
+        .remove(ERROR_CLASS_HEADER)
+        .and_then(|v| v.to_str().ok().map(str::to_string))
+    {
+        if !cls.is_empty() {
+            ctx.tag_error_class(cls);
         }
     }
 

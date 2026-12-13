@@ -13,7 +13,93 @@ use serde_json::Value;
 use crate::wealth::{CoverageSummary, PositionRecord, RunManifest, UnifiedPortfolioSelector};
 
 pub const ANALYSIS_CHART_SPEC_VERSION: &str = "nami-chart-v1";
-pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-13.phase73.v1";
+pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-13.phase74.v1";
+
+/// Typed interactive chart/mark selection passed across Nami Web, MCP Apps widget callbacks,
+/// suggested prompts, and direct MCP tool calls. Server resolves row/col and raw coordinates
+/// from stored run data so quoted numbers in prompt text are NEVER treated as shock edits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionContext {
+    #[serde(default)]
+    pub analysis_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub chart_id: Option<String>,
+    #[serde(default)]
+    pub chart_version: Option<u32>,
+    /// `"heatmap_cell" | "waterfall_bar" | "scatter_point" | "distribution_bin" | "frontier_point" | "comparison_row"`
+    #[serde(default)]
+    pub mark_type: Option<String>,
+    #[serde(default)]
+    pub mark_id: Option<String>,
+    #[serde(default)]
+    pub row_idx: Option<usize>,
+    #[serde(default)]
+    pub col_idx: Option<usize>,
+    #[serde(default)]
+    pub x_factor: Option<String>,
+    #[serde(default)]
+    pub x_shock_native: Option<f64>,
+    #[serde(default)]
+    pub y_factor: Option<String>,
+    #[serde(default)]
+    pub y_shock_native: Option<f64>,
+}
+
+/// Dated FX leg provenance resolved from the single authoritative FX resolver.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FxLegMetadata {
+    pub pair: String,
+    pub base_currency: String,
+    pub quote_currency: String,
+    pub rate: f64,
+    pub units: String,
+    pub source: String,
+    #[serde(default)]
+    pub observation_date: Option<String>,
+    #[serde(default)]
+    pub effective_close: Option<String>,
+    #[serde(default)]
+    pub is_fallback: bool,
+    #[serde(default)]
+    pub is_stale: bool,
+    #[serde(default)]
+    pub is_missing: bool,
+}
+
+/// Snapshot-level FX provenance pinned on every analysis run and presentation translation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FxSnapshotMetadata {
+    pub snapshot_id: String,
+    pub reporting_currency: String,
+    #[serde(default)]
+    pub requested_date: Option<String>,
+    #[serde(default)]
+    pub effective_date: Option<String>,
+    pub quote_convention: String,
+    #[serde(default = "default_fx_precision")]
+    pub precision: u8,
+    #[serde(default)]
+    pub verified_market_close: bool,
+    #[serde(default)]
+    pub has_mismatched_closes: bool,
+    #[serde(default)]
+    pub has_stale_or_missing_legs: bool,
+    #[serde(default)]
+    pub legs: Vec<FxLegMetadata>,
+}
+
+fn default_fx_precision() -> u8 {
+    6
+}
+
+fn default_chart_version() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,6 +223,16 @@ pub struct ChartProvenance {
     #[serde(default)]
     pub presentation_only_fx_translated: bool,
     #[serde(default)]
+    pub fx_verified: Option<bool>,
+    #[serde(default)]
+    pub fx_source: Option<String>,
+    #[serde(default)]
+    pub fx_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub data_complete: Option<bool>,
+    #[serde(default)]
+    pub excluded_balance_count: usize,
+    #[serde(default)]
     pub disclaimer: String,
 }
 
@@ -244,7 +340,13 @@ pub struct SensitivityHeatmapCell {
     #[serde(default)]
     pub top_driver_pnl_pct: Option<f64>,
     #[serde(default)]
+    pub holding_impacts_pct: IndexMap<String, f64>,
+    #[serde(default)]
     pub is_reference: bool,
+    #[serde(default)]
+    pub is_exact_parent: bool,
+    #[serde(default)]
+    pub is_nearest_parent: bool,
     #[serde(default)]
     pub is_worst: bool,
     #[serde(default)]
@@ -267,6 +369,22 @@ pub struct SensitivityHeatmapGrid {
     pub y_steps_native: Vec<f64>,
     pub cells: Vec<SensitivityHeatmapCell>,
     pub reference_cell: Option<(usize, usize)>,
+    #[serde(default)]
+    pub nearest_grid_cell: Option<(usize, usize)>,
+    #[serde(default)]
+    pub parent_exact_on_grid: bool,
+    #[serde(default)]
+    pub parent_baseline_pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub parent_baseline_pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub parent_x_shock_native: Option<f64>,
+    #[serde(default)]
+    pub parent_y_shock_native: Option<f64>,
+    #[serde(default)]
+    pub parent_x_label: Option<String>,
+    #[serde(default)]
+    pub parent_y_label: Option<String>,
     pub worst_cell: (usize, usize),
     pub best_cell: (usize, usize),
     pub worst_cell_explanation: String,
@@ -278,6 +396,8 @@ pub struct SensitivityHeatmapGrid {
 pub struct AnalysisChartSpec {
     pub spec_version: String,
     pub chart_id: String,
+    #[serde(default = "default_chart_version")]
+    pub chart_version: u32,
     pub run_id: String,
     #[serde(default)]
     pub compared_run_ids: Vec<String>,
@@ -308,6 +428,8 @@ pub struct AnalysisChartSpec {
     pub table_rows: Vec<Vec<String>>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub data_requirement: Option<String>,
     pub provenance: ChartProvenance,
     pub deep_link_path: String,
 }
@@ -431,7 +553,10 @@ pub enum AnalysisActionKind {
     UndoLastEdit,
     CompareRuns,
     EditShocks,
+    BranchFromCell,
+    EditPositionHypothetical,
     GenerateSensitivityHeatmap,
+    QuoteReviewCost,
     ReviewAssumptions,
     ReviewAndRerun,
     RunOptimization,
@@ -469,6 +594,14 @@ pub struct ParsedAnalysisAction {
     #[serde(default)]
     pub target_chart_type: Option<AnalysisChartType>,
     #[serde(default)]
+    pub target_chart_types: Vec<AnalysisChartType>,
+    #[serde(default)]
+    pub scenario_key: Option<String>,
+    #[serde(default)]
+    pub target_history_steps_back: Option<usize>,
+    #[serde(default)]
+    pub target_branch_hint: Option<String>,
+    #[serde(default)]
     pub presentation_currency: Option<String>,
     #[serde(default)]
     pub top_n: Option<usize>,
@@ -501,6 +634,16 @@ pub struct ParsedAnalysisAction {
     #[serde(default)]
     pub explain_fx_translation_vs_shock: bool,
     #[serde(default)]
+    pub position_edit_ticker: Option<String>,
+    #[serde(default)]
+    pub position_edit_unit: Option<String>,
+    #[serde(default)]
+    pub position_edit_amount: Option<f64>,
+    #[serde(default)]
+    pub quote_only: bool,
+    #[serde(default)]
+    pub parse_rejection_reason: Option<String>,
+    #[serde(default)]
     pub language: String,
     #[serde(default)]
     pub summary: String,
@@ -532,6 +675,14 @@ pub struct AnalysisRunRecord {
     pub reporting_currency: String,
     #[serde(default)]
     pub fx_rates_to_reporting: IndexMap<String, f64>,
+    #[serde(default)]
+    pub fx_snapshot: Option<FxSnapshotMetadata>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub data_complete: Option<bool>,
+    #[serde(default)]
+    pub excluded_balance_count: usize,
     #[serde(default)]
     pub requested_as_of_date: Option<String>,
     #[serde(default)]
@@ -697,6 +848,20 @@ pub struct AskAnalysisResponse {
     pub assumption_diff: Vec<AssumptionDiffRow>,
     #[serde(default)]
     pub chart: Option<AnalysisChartSpec>,
+    #[serde(default)]
+    pub charts: Vec<AnalysisChartSpec>,
+    #[serde(default)]
+    pub selection_context: Option<SelectionContext>,
+    #[serde(default)]
+    pub fx_snapshot: Option<FxSnapshotMetadata>,
+    #[serde(default)]
+    pub scope_label: Option<String>,
+    #[serde(default)]
+    pub reporting_currency: Option<String>,
+    #[serde(default)]
+    pub input_pin_hash: Option<String>,
+    #[serde(default)]
+    pub data_complete: Option<bool>,
     #[serde(default)]
     pub review: Option<AnalysisReviewRecord>,
     #[serde(default)]

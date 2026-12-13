@@ -1,10 +1,16 @@
-//! Phase 73: Bilingual (EN / JA) deterministic natural-language action parser for
+//! Phase 73–74: Bilingual (EN / JA) deterministic natural-language action parser for
 //! interactive portfolio analysis ("Ask Nami").
 //!
 //! Translates open-ended questions, chart selections, presentation-only controls,
 //! shock edits (in exact live `FACTORS` native units), heatmap requests, assumption
-//! review / check-and-rerun commands, and optimization infeasibility queries into
-//! typed, allowlisted [`ParsedAnalysisAction`] structs without any LLM call.
+//! review / quote-only / check-and-rerun commands, history navigation, and optimization
+//! queries into typed, allowlisted [`ParsedAnalysisAction`] structs without any LLM call.
+//!
+//! Core Phase 74 invariant:
+//! A read-only question about a result or selected mark MUST NEVER parse as a mutating
+//! action (`EditShocks`, `GenerateSensitivityHeatmap`, `BranchFromCell`, `ReviewAndRerun`,
+//! `RefreshRun`), even when the prompt quotes numbers or chart labels such as
+//! `"Explain cell (1, 4): USDJPY +10%, SPY -15%: -21.32% (-S$21.3k)"`.
 
 use indexmap::IndexMap;
 
@@ -13,6 +19,32 @@ use nami_core::analysis::{
     ParsedAnalysisAction,
 };
 use nami_core::universe::{FactorReturnUnit, FACTORS};
+
+/// Normalize Japanese full-width ASCII symbols, digits, minus signs, and whitespace into
+/// canonical ASCII while keeping CJK characters untouched.
+pub fn normalize_prompt_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let mapped = match ch {
+            '０'..='９' => char::from_u32(('0' as u32) + (ch as u32 - '０' as u32)).unwrap_or(ch),
+            'Ａ'..='Ｚ' => char::from_u32(('A' as u32) + (ch as u32 - 'Ａ' as u32)).unwrap_or(ch),
+            'ａ'..='ｚ' => char::from_u32(('a' as u32) + (ch as u32 - 'ａ' as u32)).unwrap_or(ch),
+            '－' | '−' | '–' | '—' => '-',
+            '＋' => '+',
+            '．' => '.',
+            '％' => '%',
+            '／' => '/',
+            '：' => ':',
+            '（' => '(',
+            '）' => ')',
+            '，' => ',',
+            '　' => ' ',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
 
 /// Detect Japanese vs English from prompt text.
 pub fn detect_language(text: &str) -> &'static str {
@@ -29,42 +61,44 @@ pub fn detect_language(text: &str) -> &'static str {
 
 /// Extract an explicit currency code from English or Japanese text.
 pub fn extract_currency(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    if text.contains("円建て")
-        || text.contains("日本円")
-        || text.contains("円で")
+    let norm = normalize_prompt_text(text);
+    let lower = norm.to_ascii_lowercase();
+    if norm.contains("円建て")
+        || norm.contains("日本円")
+        || norm.contains("円で")
+        || norm.contains("円表示")
         || contains_word(&lower, "jpy")
     {
         return Some("JPY".to_string());
     }
-    if text.contains("シンガポールドル") || contains_word(&lower, "sgd") {
+    if norm.contains("シンガポールドル") || contains_word(&lower, "sgd") {
         return Some("SGD".to_string());
     }
-    if text.contains("香港ドル") || contains_word(&lower, "hkd") {
+    if norm.contains("香港ドル") || contains_word(&lower, "hkd") {
         return Some("HKD".to_string());
     }
-    if text.contains("米ドル") || text.contains("ドル建て") || contains_word(&lower, "usd") {
+    if norm.contains("米ドル") || norm.contains("ドル建て") || contains_word(&lower, "usd") {
         return Some("USD".to_string());
     }
-    if text.contains("ユーロ") || contains_word(&lower, "eur") {
+    if norm.contains("ユーロ") || contains_word(&lower, "eur") {
         return Some("EUR".to_string());
     }
-    if text.contains("ポンド") || contains_word(&lower, "gbp") {
+    if norm.contains("ポンド") || contains_word(&lower, "gbp") {
         return Some("GBP".to_string());
     }
-    if contains_word(&lower, "cad") {
+    if norm.contains("カナダドル") || contains_word(&lower, "cad") {
         return Some("CAD".to_string());
     }
-    if contains_word(&lower, "aud") {
+    if norm.contains("豪ドル") || contains_word(&lower, "aud") {
         return Some("AUD".to_string());
     }
-    if contains_word(&lower, "chf") {
+    if norm.contains("スイスフラン") || contains_word(&lower, "chf") {
         return Some("CHF".to_string());
     }
     None
 }
 
-fn contains_word(haystack: &str, needle: &str) -> bool {
+pub fn contains_word(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
     let nbytes = needle.as_bytes();
     if nbytes.is_empty() || bytes.len() < nbytes.len() {
@@ -103,52 +137,18 @@ fn safe_slice(s: &str, start: usize, end: usize) -> &str {
 
 /// Extract a signed floating-point number near a substring.
 fn extract_first_number(s: &str) -> Option<f64> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let is_sign = (c == '+' || c == '-' || c == '−')
-            && i + 1 < chars.len()
-            && (chars[i + 1].is_ascii_digit() || chars[i + 1] == '.');
-        if c.is_ascii_digit() || is_sign {
-            let start = i;
-            i += 1;
-            let mut has_dot = c == '.';
-            while i < chars.len() {
-                let ch = chars[i];
-                if ch.is_ascii_digit() {
-                    i += 1;
-                } else if ch == '.' && !has_dot {
-                    has_dot = true;
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let raw: String = chars[start..i]
-                .iter()
-                .map(|&ch| if ch == '−' { '-' } else { ch })
-                .collect();
-            if let Ok(v) = raw.parse::<f64>() {
-                if v.is_finite() {
-                    return Some(v);
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None
+    extract_all_numbers(s).into_iter().next()
 }
 
-/// Extract all signed numbers from a text segment.
+/// Extract all signed numbers from a text segment (supports normalized full-width digits/signs).
 fn extract_all_numbers(s: &str) -> Vec<f64> {
-    let chars: Vec<char> = s.chars().collect();
+    let norm = normalize_prompt_text(s);
+    let chars: Vec<char> = norm.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        let is_sign = (c == '+' || c == '-' || c == '−')
+        let is_sign = (c == '+' || c == '-')
             && i + 1 < chars.len()
             && (chars[i + 1].is_ascii_digit() || chars[i + 1] == '.');
         if c.is_ascii_digit() || is_sign {
@@ -166,10 +166,7 @@ fn extract_all_numbers(s: &str) -> Vec<f64> {
                     break;
                 }
             }
-            let raw: String = chars[start..i]
-                .iter()
-                .map(|&ch| if ch == '−' { '-' } else { ch })
-                .collect();
+            let raw: String = chars[start..i].iter().collect();
             if let Ok(v) = raw.parse::<f64>() {
                 if v.is_finite() {
                     out.push(v);
@@ -182,19 +179,123 @@ fn extract_all_numbers(s: &str) -> Vec<f64> {
     out
 }
 
+/// Canonical scenario catalog match result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScenarioMatch {
+    /// Unambiguous canonical scenario key.
+    Exact(&'static str),
+    /// Multiple distinct scenarios plausibly matched — ask concise clarification instead of guessing.
+    Ambiguous(Vec<(&'static str, &'static str)>),
+    /// No scenario named in prompt.
+    None,
+}
+
+/// Match a prompt or canonical key against the canonical scenario registry using word boundaries
+/// and localized aliases so substrings like `"rate"` inside `"curated"` NEVER misfire.
+pub fn resolve_canonical_scenario_match(text: &str) -> ScenarioMatch {
+    let norm = normalize_prompt_text(text);
+    let lower = norm.to_ascii_lowercase();
+
+    // Direct canonical key match wins immediately
+    for key in [
+        "ai_capex_unwind",
+        "yen_carry_unwind",
+        "rates_inflation_shock",
+        "global_recession",
+        "oil_energy_shock",
+    ] {
+        if contains_word(&lower, key) {
+            return ScenarioMatch::Exact(key);
+        }
+    }
+
+    let mut matches: Vec<(&'static str, &'static str)> = Vec::new();
+
+    let is_ai_capex = lower.contains("ai capex")
+        || lower.contains("ai spending")
+        || lower.contains("ai slowdown")
+        || lower.contains("capex unwind")
+        || lower.contains("semiconductor unwind")
+        || norm.contains("AI設備投資")
+        || norm.contains("AI投資")
+        || norm.contains("AIキャペックス");
+    if is_ai_capex {
+        matches.push(("ai_capex_unwind", "AI Capex Unwind"));
+    }
+
+    let is_yen_carry = lower.contains("yen carry")
+        || lower.contains("carry unwind")
+        || contains_word(&lower, "boj")
+        || norm.contains("円キャリー")
+        || norm.contains("キャリー巻き戻し")
+        || norm.contains("日銀ショック");
+    if is_yen_carry {
+        matches.push(("yen_carry_unwind", "Yen Carry Unwind"));
+    }
+
+    // Word-boundary check prevents "curated", "generated", "moderate", "separate", "accurate"
+    // from ever matching "rates_inflation_shock"!
+    let is_rates_inflation = lower.contains("us rates")
+        || lower.contains("rates & inflation")
+        || lower.contains("rates and inflation")
+        || lower.contains("rate shock")
+        || lower.contains("rates shock")
+        || lower.contains("yield shock")
+        || lower.contains("inflation shock")
+        || contains_word(&lower, "stagflation")
+        || contains_word(&lower, "inflation")
+        || (contains_word(&lower, "rates")
+            && !lower.contains("fx rates")
+            && !lower.contains("exchange rates")
+            && !lower.contains("conversion rates"))
+        || norm.contains("金利ショック")
+        || norm.contains("米金利")
+        || norm.contains("インフレショック")
+        || norm.contains("スタグフレーション");
+    if is_rates_inflation {
+        matches.push(("rates_inflation_shock", "US Rates & Inflation Shock"));
+    }
+
+    let is_recession = contains_word(&lower, "recession")
+        || lower.contains("hard landing")
+        || lower.contains("credit crunch")
+        || lower.contains("credit stress")
+        || lower.contains("credit freeze")
+        || norm.contains("リセッション")
+        || norm.contains("景気後退")
+        || norm.contains("クレジット危機");
+    if is_recession {
+        matches.push(("global_recession", "Global Recession & Credit Stress"));
+    }
+
+    let is_oil = lower.contains("oil shock")
+        || lower.contains("oil spike")
+        || lower.contains("energy spike")
+        || lower.contains("energy shock")
+        || norm.contains("原油ショック")
+        || norm.contains("原油高ショック")
+        || norm.contains("エネルギーショック");
+    if is_oil {
+        matches.push(("oil_energy_shock", "Oil & Energy Supply Shock"));
+    }
+
+    match matches.len() {
+        0 => ScenarioMatch::None,
+        1 => ScenarioMatch::Exact(matches[0].0),
+        _ => ScenarioMatch::Ambiguous(matches),
+    }
+}
+
 fn parse_top_n(text: &str) -> Option<usize> {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("top five")
-        || lower.contains("top 5")
-        || text.contains("上位5")
-        || text.contains("上位５")
-    {
+    let norm = normalize_prompt_text(text);
+    let lower = norm.to_ascii_lowercase();
+    if lower.contains("top five") || lower.contains("top 5") || norm.contains("上位5") {
         return Some(5);
     }
-    if lower.contains("top three") || lower.contains("top 3") || text.contains("上位3") {
+    if lower.contains("top three") || lower.contains("top 3") || norm.contains("上位3") {
         return Some(3);
     }
-    if lower.contains("top ten") || lower.contains("top 10") || text.contains("上位10") {
+    if lower.contains("top ten") || lower.contains("top 10") || norm.contains("上位10") {
         return Some(10);
     }
     if let Some(pos) = lower.find("top ") {
@@ -208,8 +309,72 @@ fn parse_top_n(text: &str) -> Option<usize> {
     None
 }
 
+/// Extract explicit cell coordinates like `cell (1, 4)`, `row 1, column 4`, `row 1 col 4`,
+/// `cell_1_4`, or `行1列4` / `1行4列`.
+pub fn parse_cell_coordinates(text: &str) -> Option<(usize, usize)> {
+    let norm = normalize_prompt_text(text);
+    let lower = norm.to_ascii_lowercase();
+    if let Some(pos) = lower.find("cell_") {
+        let rest = &lower[pos + 5..];
+        let parts: Vec<&str> = rest.split('_').take(2).collect();
+        if parts.len() == 2 {
+            let r_digits: String = parts[0]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let c_digits: String = parts[1]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let (Ok(r), Ok(c)) = (r_digits.parse::<usize>(), c_digits.parse::<usize>()) {
+                if r < 20 && c < 20 {
+                    return Some((r, c));
+                }
+            }
+        }
+    }
+    if let Some(pos) = lower
+        .find("cell (")
+        .or_else(|| lower.find("cell("))
+        .or_else(|| norm.find("セル ("))
+        .or_else(|| norm.find("セル("))
+    {
+        let slice = safe_slice(&norm, pos, pos + 28);
+        let nums = extract_all_numbers(slice);
+        if nums.len() >= 2 && nums[0] >= 0.0 && nums[1] >= 0.0 {
+            let (r, c) = (nums[0].round() as usize, nums[1].round() as usize);
+            if r < 20 && c < 20 {
+                return Some((r, c));
+            }
+        }
+    }
+    if let Some(rpos) = lower.find("row ") {
+        let slice = safe_slice(&lower, rpos, rpos + 32);
+        if slice.contains("col") {
+            let nums = extract_all_numbers(slice);
+            if nums.len() >= 2 && nums[0] >= 0.0 && nums[1] >= 0.0 {
+                let (r, c) = (nums[0].round() as usize, nums[1].round() as usize);
+                if r < 20 && c < 20 {
+                    return Some((r, c));
+                }
+            }
+        }
+    }
+    if norm.contains('行') && norm.contains('列') {
+        let nums = extract_all_numbers(&norm);
+        if nums.len() >= 2 && nums[0] >= 0.0 && nums[1] >= 0.0 {
+            let (r, c) = (nums[0].round() as usize, nums[1].round() as usize);
+            if r < 20 && c < 20 {
+                return Some((r, c));
+            }
+        }
+    }
+    None
+}
+
 fn known_tickers_in_prompt(text: &str, known_tickers: &[String]) -> Vec<String> {
-    let upper = text.to_ascii_uppercase();
+    let norm = normalize_prompt_text(text);
+    let upper = norm.to_ascii_uppercase();
     let mut found = Vec::new();
     for tk in known_tickers {
         let tku = tk.to_ascii_uppercase();
@@ -217,9 +382,8 @@ fn known_tickers_in_prompt(text: &str, known_tickers: &[String]) -> Vec<String> 
             found.push(tku);
         }
     }
-    // Also recognize common public equity tickers mentioned directly in questions (e.g. PLTR, NVDA, AAPL).
     for common in [
-        "PLTR", "NVDA", "AAPL", "MSFT", "GOOG", "AMZN", "META", "TSLA", "CRWD", "ARM", "MU",
+        "PLTR", "NVDA", "AAPL", "MSFT", "GOOG", "AMZN", "META", "TSLA", "CRWD", "ARM", "MU", "VTI",
         "ETH-USD", "ETHX-USD", "BTC-USD",
     ] {
         if contains_word(&upper, common) && !found.iter().any(|x| x == common) {
@@ -229,70 +393,404 @@ fn known_tickers_in_prompt(text: &str, known_tickers: &[String]) -> Vec<String> 
     found
 }
 
-/// Parse USD/JPY, TNX, SPY, XLK, etc. shock edits into exact native units from `FACTORS`.
-fn parse_shock_edits(
-    text: &str,
-) -> (
+/// Detect whether the user is asking a read-only explanation/inspection question rather than
+/// commanding a mutation, rerun, branch, or new sensitivity grid.
+fn is_read_only_explain_prompt(norm: &str, lower: &str) -> bool {
+    let explicit_mutation_verb = lower.contains("branch from")
+        || lower.contains("branch this")
+        || lower.contains("create a child")
+        || lower.contains("create child")
+        || lower.contains("rerun")
+        || lower.contains("re-run")
+        || lower.contains("check and rerun")
+        || lower.contains("review and rerun")
+        || lower.contains("apply ")
+        || lower.contains("keep all other shocks fixed")
+        || lower.contains("keep other shocks fixed")
+        || lower.contains("set usd/jpy")
+        || lower.contains("set usdjpy")
+        || lower.contains("set spy")
+        || lower.contains("set tnx")
+        || lower.contains("set xlk")
+        || lower.contains("raise the us 10")
+        || lower.contains("increase the existing")
+        || lower.contains("refresh prices")
+        || lower.contains("refresh market")
+        || lower.contains("minimize volatility")
+        || lower.contains("min volatility")
+        || lower.contains("smallest relaxation")
+        || norm.contains("から分岐")
+        || norm.contains("子ケース")
+        || norm.contains("再実行")
+        || norm.contains("に設定")
+        || norm.contains("に変更")
+        || norm.contains("最新価格で更新");
+    if explicit_mutation_verb {
+        return false;
+    }
+
+    // Explicit heatmap creation ("show a heatmap ... from -10% to +10% ... Explain the worst cell")
+    // is NOT read-only when it specifies a grid creation verb + range!
+    let creates_new_grid = (lower.contains("show a heatmap")
+        || lower.contains("generate a heatmap")
+        || lower.contains("build a heatmap")
+        || lower.contains("create a heatmap")
+        || norm.contains("ヒートマップを表示")
+        || norm.contains("ヒートマップを作成"))
+        && (lower.contains("from ") || lower.contains("step") || norm.contains("から"));
+    if creates_new_grid {
+        return false;
+    }
+
+    lower.starts_with("explain")
+        || lower.starts_with("why ")
+        || lower.starts_with("why?")
+        || lower.starts_with("what caused")
+        || lower.starts_with("what drove")
+        || lower.starts_with("how much")
+        || lower.starts_with("tell me about")
+        || lower.starts_with("walk me through")
+        || lower.starts_with("inspect ")
+        || lower.contains("explain this ")
+        || lower.contains("explain cell")
+        || lower.contains("explain the selected")
+        || lower.contains("explain the worst cell")
+        || lower.contains("explain why ")
+        || lower.contains("why did ")
+        || lower.contains("why does ")
+        || lower.contains("why is ")
+        || lower.contains("show me the calculation")
+        || lower.contains("break down this")
+        || norm.contains("説明して")
+        || norm.contains("を説明")
+        || norm.contains("理由を")
+        || norm.contains("なぜ")
+        || norm.contains("どうして")
+        || norm.contains("計算を見せて")
+        || norm.contains("内訳を教えて")
+        || norm.contains("このセルの")
+        || norm.contains("このバー")
+}
+
+/// Detect quote-only review/cost questions so price checks NEVER authorize paid AI spend.
+fn is_quote_only_prompt(norm: &str, lower: &str) -> bool {
+    lower.contains("show the quote first")
+        || lower.contains("show quote first")
+        || lower.contains("quote first")
+        || lower.contains("preflight quote")
+        || lower.contains("cost quote")
+        || lower.contains("cost estimate")
+        || lower.contains("estimate the cost")
+        || lower.contains("estimate cost")
+        || lower.contains("how much would")
+        || lower.contains("how much will")
+        || lower.contains("how much does gemini")
+        || norm.contains("見積もり")
+        || norm.contains("先にコスト")
+        || norm.contains("コストを確認")
+        || norm.contains("料金を教えて")
+        || norm.contains("費用を確認")
+}
+
+/// Parse persisted history navigation hints ("original", "last_edit", "gemini", "previous",
+/// "go back N steps", "compare A with C").
+fn parse_history_navigation(
+    norm: &str,
+    lower: &str,
+) -> (Option<String>, Option<usize>, Vec<String>) {
+    let mut branch_hint: Option<String> = None;
+    let mut steps_back: Option<usize> = None;
+    let mut compare_refs: Vec<String> = Vec::new();
+
+    // "go back two steps" / "go back 2 steps" / "2ステップ戻" / "2ステップ前" / "2つ前に戻"
+    if lower.contains("go back ")
+        || lower.contains("step back")
+        || norm.contains("ステップ戻")
+        || norm.contains("ステップ前")
+        || norm.contains("つ前")
+    {
+        if lower.contains("two step")
+            || lower.contains("2 step")
+            || norm.contains("2ステップ")
+            || norm.contains("2つ前")
+        {
+            steps_back = Some(2);
+        } else if lower.contains("three step")
+            || lower.contains("3 step")
+            || norm.contains("3ステップ")
+            || norm.contains("3つ前")
+        {
+            steps_back = Some(3);
+        } else if lower.contains("one step")
+            || lower.contains("1 step")
+            || norm.contains("1ステップ")
+            || norm.contains("1つ前")
+        {
+            steps_back = Some(1);
+        } else if let Some(n) = extract_first_number(norm) {
+            let ni = n.round() as usize;
+            if (1..=10).contains(&ni) {
+                steps_back = Some(ni);
+            }
+        } else {
+            steps_back = Some(1);
+        }
+    }
+
+    if lower.contains("original case")
+        || lower.contains("the original")
+        || lower.contains("back to original")
+        || lower.contains("return to original")
+        || norm.contains("元のケース")
+        || norm.contains("最初のケース")
+    {
+        branch_hint = Some("original".to_string());
+    } else if lower.contains("gemini case")
+        || lower.contains("the gemini")
+        || lower.contains("reviewed case")
+        || lower.contains("reviewed version")
+        || norm.contains("geminiのケース")
+        || norm.contains("geminiケース")
+        || norm.contains("レビュー案")
+    {
+        branch_hint = Some("gemini".to_string());
+    } else if lower.contains("my last edit")
+        || lower.contains("last edit")
+        || lower.contains("edited case")
+        || lower.contains("my edited")
+        || norm.contains("最後の編集")
+        || norm.contains("編集ケース")
+    {
+        branch_hint = Some("last_edit".to_string());
+    } else if lower.contains("previous case")
+        || lower.contains("prior case")
+        || lower.contains("prior version")
+        || norm.contains("前のケース")
+        || norm.contains("直前のケース")
+    {
+        branch_hint = Some("previous".to_string());
+    }
+
+    // "compare A with C", "compare A and B", "AとCを比較"
+    if (lower.contains("compare") || norm.contains("比較"))
+        && !lower.contains("risk contribution")
+        && !lower.contains("capital weight")
+    {
+        for label in ["A", "B", "C", "D"] {
+            let pat_en = label.to_ascii_lowercase();
+            let ja_match = norm.contains(&format!("{label}と"))
+                || norm.contains(&format!("と{label}"))
+                || norm.contains(&format!("ケース{label}"));
+            let en_match = (contains_word(lower, &pat_en) && label != "A")
+                || lower.contains("compare a ")
+                || lower.contains("case a")
+                || lower.contains("with a");
+            if (en_match || ja_match) && !compare_refs.iter().any(|x| x == label) {
+                compare_refs.push(label.to_string());
+            }
+        }
+        if lower.contains("original") && (lower.contains("reviewed") || lower.contains("gemini")) {
+            compare_refs = vec!["original".to_string(), "gemini".to_string()];
+        } else if lower.contains("original") && lower.contains("edited") {
+            compare_refs = vec!["original".to_string(), "last_edit".to_string()];
+        }
+    }
+
+    (branch_hint, steps_back, compare_refs)
+}
+
+/// Detect all requested chart views in a prompt so multi-view prompts
+/// (e.g. "Show the loss waterfall and risk versus capital") deliver EVERY requested view
+/// from ONE single calculation.
+fn extract_requested_chart_types(norm: &str, lower: &str) -> Vec<AnalysisChartType> {
+    let mut charts: Vec<AnalysisChartType> = Vec::new();
+    let mut push_unique = |ct: AnalysisChartType| {
+        if !charts.contains(&ct) {
+            charts.push(ct);
+        }
+    };
+
+    if lower.contains("waterfall")
+        || lower.contains("losses by holding")
+        || lower.contains("loss by holding")
+        || norm.contains("ウォーターフォール")
+        || norm.contains("銘柄別損益")
+    {
+        push_unique(AnalysisChartType::PnlWaterfall);
+    }
+    if lower.contains("scatter")
+        || lower.contains("risk contribution with capital weight")
+        || lower.contains("risk vs capital")
+        || lower.contains("risk versus capital")
+        || norm.contains("散布図")
+        || (norm.contains("リスク寄与") && (norm.contains("ウェイト") || norm.contains("資本")))
+    {
+        push_unique(AnalysisChartType::RiskVsCapitalScatter);
+    }
+    if lower.contains("loss distribution")
+        || lower.contains("tail distribution")
+        || norm.contains("損失分布")
+        || norm.contains("テール分布")
+    {
+        push_unique(AnalysisChartType::LossDistribution);
+    }
+    if lower.contains("allocation")
+        || lower.contains("liquidity breakdown")
+        || norm.contains("資産配分")
+        || norm.contains("流動性")
+    {
+        push_unique(AnalysisChartType::AllocationLiquidity);
+    }
+    if lower.contains("drawdown")
+        || lower.contains("nav history")
+        || lower.contains("nav and drawdown")
+        || norm.contains("ドローダウン")
+        || norm.contains("NAV推移")
+    {
+        push_unique(AnalysisChartType::NavDrawdown);
+    }
+    if lower.contains("frontier") || norm.contains("フロンティア") {
+        push_unique(AnalysisChartType::RiskTurnoverFrontier);
+    }
+
+    charts
+}
+
+type ParsedShockEdits = (
     IndexMap<String, f64>,
     IndexMap<String, f64>,
     Vec<String>,
     bool,
-) {
+    Option<String>,
+);
+
+/// Parse USD/JPY, TNX, SPY, XLK, etc. shock edits into exact native units from `FACTORS`.
+/// Returns `(overrides, deltas, locks, keep_fixed, rejection_reason)`.
+fn parse_shock_edits(text: &str) -> ParsedShockEdits {
+    let norm = normalize_prompt_text(text);
     let mut overrides = IndexMap::new();
     let mut deltas = IndexMap::new();
     let mut locks = Vec::new();
-    let lower = text.to_ascii_lowercase();
+    let mut rejection: Option<String> = None;
+    let lower = norm.to_ascii_lowercase();
+
     let keep_fixed = lower.contains("keep all other shocks fixed")
         || lower.contains("keep other shocks fixed")
         || lower.contains("holding other shocks fixed")
-        || text.contains("他のショックは固定")
-        || text.contains("他は固定");
+        || lower.contains("all other shocks fixed")
+        || norm.contains("他のショックは固定")
+        || norm.contains("他は固定")
+        || norm.contains("その他のショックは維持");
+
+    let wants_lock_explicit = lower.contains("lock those")
+        || lower.contains("lock both")
+        || lower.contains("keep my")
+        || norm.contains("ロック")
+        || norm.contains("固定して");
+    let _ = wants_lock_explicit;
 
     // 1. USD/JPY level / % spot move -> native LogReturn (`ln(1 + pct)`)
     let mentions_usdjpy = lower.contains("usd/jpy")
         || lower.contains("usdjpy")
-        || text.contains("ドル円")
-        || text.contains("円高")
-        || text.contains("円安")
+        || norm.contains("ドル円")
+        || norm.contains("円高")
+        || norm.contains("円安")
         || lower.contains("stronger yen")
         || lower.contains("weaker yen");
     if mentions_usdjpy
         && !lower.contains("heatmap")
-        && !text.contains("ヒートマップ")
+        && !norm.contains("ヒートマップ")
         && !lower.contains("translation")
-        && !text.contains("為替換算")
+        && !norm.contains("為替換算")
     {
-        // Search around USD/JPY mention for percentage move
-        let anchor_pos = lower
-            .find("usd/jpy")
-            .or_else(|| lower.find("usdjpy"))
-            .or_else(|| lower.find("stronger yen"))
-            .or_else(|| lower.find("weaker yen"))
-            .or_else(|| text.find("ドル円"))
-            .or_else(|| text.find("円高"))
-            .or_else(|| text.find("円安"))
-            .unwrap_or(0);
-        let slice = safe_slice(text, anchor_pos, anchor_pos.saturating_add(72));
-        let slice_lower = slice.to_ascii_lowercase();
-        if let Some(raw_num) = extract_first_number(slice) {
-            let pct_abs = raw_num.abs() / 100.0;
-            if pct_abs > 1e-6 && pct_abs < 0.65 {
-                let is_below = slice_lower.contains("below")
-                    || slice_lower.contains("down")
-                    || slice_lower.contains("drop")
-                    || slice_lower.contains("fall")
-                    || slice_lower.contains("stronger yen")
-                    || slice.contains("円高")
+        let mut usdjpy_positions: Vec<usize> = Vec::new();
+        for pat in ["usd/jpy", "usdjpy", "stronger yen", "weaker yen"] {
+            let mut search_start = 0;
+            while let Some(rel) = lower[search_start..].find(pat) {
+                usdjpy_positions.push(search_start + rel);
+                search_start += rel + pat.len();
+            }
+        }
+        for pat in ["ドル円", "円高", "円安"] {
+            let mut search_start = 0;
+            while let Some(rel) = norm[search_start..].find(pat) {
+                usdjpy_positions.push(search_start + rel);
+                search_start += rel + pat.len();
+            }
+        }
+        usdjpy_positions.sort_unstable();
+        // Coalesce adjacent mentions of the same USD/JPY clause (e.g. "ドル円を8%円高")
+        let mut coalesced: Vec<usize> = Vec::new();
+        for pos in usdjpy_positions {
+            if coalesced
+                .last()
+                .is_some_and(|&prev| pos.saturating_sub(prev) <= 24)
+            {
+                continue;
+            }
+            coalesced.push(pos);
+        }
+
+        // Check for contradictory duplicate USDJPY instructions (e.g. "+5% and -8%")
+        let mut parsed_vals: Vec<f64> = Vec::new();
+        for &anchor_pos in &coalesced {
+            let before = safe_slice(&norm, anchor_pos.saturating_sub(24), anchor_pos);
+            let after_raw = safe_slice(&norm, anchor_pos, anchor_pos.saturating_add(72));
+            // Bound clause at sentence/clause delimiters so adjacent factors (e.g. "、米10年債") never bleed in
+            let after = after_raw
+                .split(['、', '。', ';', '\n'])
+                .next()
+                .unwrap_or(after_raw);
+            let after_l = after.to_ascii_lowercase();
+            let before_l = before.to_ascii_lowercase();
+
+            // Support Japanese "8%円高" (number before 円高) as well as "USD/JPY 8% below" (number after)
+            let num_opt = if after.starts_with("円高") || after.starts_with("円安") {
+                extract_all_numbers(before)
+                    .into_iter()
+                    .last()
+                    .or_else(|| extract_first_number(after))
+            } else {
+                extract_first_number(after)
+            };
+            if let Some(raw_num) = num_opt {
+                // Reject impossible spot drop >= 100% (e.g. "120% below spot")
+                let combined_l = format!("{before_l} {after_l}");
+                let combined_orig = format!("{before} {after}");
+                let is_below = after_l.contains("below")
+                    || after_l.contains("down")
+                    || after_l.contains("drop")
+                    || after_l.contains("fall")
+                    || combined_l.contains("stronger yen")
+                    || combined_orig.contains("円高")
                     || raw_num < 0.0;
-                let spot_mult = if is_below {
-                    1.0 - pct_abs
-                } else {
-                    1.0 + pct_abs
-                };
-                if spot_mult > 0.2 {
-                    let log_ret = spot_mult.ln();
-                    overrides.insert("USDJPY".to_string(), log_ret);
-                    locks.push("USDJPY".to_string());
+                let pct_abs = raw_num.abs() / 100.0;
+                if is_below && pct_abs >= 0.80 {
+                    rejection = Some(format!(
+                        "Rejected impossible USD/JPY move ({raw_num:+.1}%): spot cannot fall by >= 80%."
+                    ));
+                } else if pct_abs > 1e-6 && pct_abs < 0.80 {
+                    let spot_mult = if is_below {
+                        1.0 - pct_abs
+                    } else {
+                        1.0 + pct_abs
+                    };
+                    if spot_mult > 0.2 {
+                        let log_ret = spot_mult.ln();
+                        if let Some(&prev) = parsed_vals.first() {
+                            if (prev - log_ret).abs() > 1e-4 {
+                                rejection = Some(
+                                    "Contradictory USD/JPY shock edits detected in one instruction; specify a single target move."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        parsed_vals.push(log_ret);
+                        overrides.insert("USDJPY".to_string(), log_ret);
+                        if !locks.iter().any(|l| l == "USDJPY") {
+                            locks.push("USDJPY".to_string());
+                        }
+                    }
                 }
             }
         }
@@ -303,32 +801,42 @@ fn parse_shock_edits(
         || lower.contains("10y yield")
         || lower.contains("10-year treasury")
         || contains_word(&lower, "tnx")
-        || text.contains("10年債利回り")
-        || text.contains("米10年");
-    if mentions_tnx && !lower.contains("heatmap") && !text.contains("ヒートマップ") {
+        || norm.contains("10年債利回り")
+        || norm.contains("米10年");
+    if mentions_tnx && !lower.contains("heatmap") && !norm.contains("ヒートマップ") {
         let anchor_pos = lower
             .find("10-year yield")
             .or_else(|| lower.find("10y yield"))
             .or_else(|| lower.find("10-year treasury"))
             .or_else(|| lower.find("tnx"))
-            .or_else(|| text.find("10年債利回り"))
-            .or_else(|| text.find("米10年"))
+            .or_else(|| norm.find("10年債利回り"))
+            .or_else(|| norm.find("米10年"))
             .unwrap_or(0);
-        let start = anchor_pos.saturating_sub(24);
-        let slice = safe_slice(text, start, anchor_pos.saturating_add(72));
+        let start = anchor_pos.saturating_sub(32);
+        let slice = safe_slice(&norm, start, anchor_pos.saturating_add(84));
         let slice_lower = slice.to_ascii_lowercase();
-        // Extract bp number AFTER the anchor (avoid picking up "10" from "10-year" / "米10年")
-        let after_start = if anchor_pos + 7 <= text.len() {
-            let mut p = anchor_pos + 7;
-            while p < text.len() && !text.is_char_boundary(p) {
+        let after_start = {
+            let skip = if norm[anchor_pos..].starts_with("米10年") {
+                "米10年".len()
+            } else if norm[anchor_pos..].starts_with("10年債利回り") {
+                "10年債利回り".len()
+            } else if lower[anchor_pos..].starts_with("10-year") {
+                7
+            } else {
+                3
+            };
+            let mut p = (anchor_pos + skip).min(norm.len());
+            while p < norm.len() && !norm.is_char_boundary(p) {
                 p += 1;
             }
             p
-        } else {
-            text.len()
         };
-        let after_anchor = safe_slice(text, after_start, anchor_pos.saturating_add(72));
-        if let Some(raw_num) = extract_first_number(after_anchor) {
+        let after_anchor = safe_slice(&norm, after_start, anchor_pos.saturating_add(84));
+        let before_anchor = safe_slice(&norm, start, anchor_pos);
+        // Support both "TNX +50 bp" (after) and "add 50 bp to TNX" (before)
+        let num_opt = extract_first_number(after_anchor)
+            .or_else(|| extract_all_numbers(before_anchor).into_iter().last());
+        if let Some(raw_num) = num_opt {
             let is_bp = slice_lower.contains("bp")
                 || slice_lower.contains("basis point")
                 || slice.contains("ベーシス");
@@ -337,13 +845,20 @@ fn parse_shock_edits(
             } else {
                 raw_num.abs() / 100.0
             };
-            if mag > 1e-7 && mag <= 0.05 {
+            if mag > 0.10 {
+                rejection = Some(format!(
+                    "Rejected implausible TNX yield shock ({:.0} bp): exceeds ±1,000 bp sanity limit.",
+                    mag * 10_000.0
+                ));
+            } else if mag > 1e-7 && mag <= 0.10 {
                 let is_down = slice_lower.contains("lower")
                     || slice_lower.contains("cut")
                     || slice_lower.contains("fall")
                     || slice_lower.contains("drop")
+                    || slice_lower.contains("reduce")
                     || slice.contains("低下")
                     || slice.contains("引下")
+                    || slice.contains("引き下げ")
                     || raw_num < 0.0;
                 let signed = if is_down { -mag } else { mag };
                 let is_incremental = slice_lower.contains("another")
@@ -360,46 +875,90 @@ fn parse_shock_edits(
                 } else {
                     overrides.insert("TNX".to_string(), signed);
                 }
-                locks.push("TNX".to_string());
+                if !locks.iter().any(|l| l == "TNX") {
+                    locks.push("TNX".to_string());
+                }
             }
         }
     }
 
-    // 3. Generic explicit factor overrides like "set SPY to -15%", "XLK -12%", "OIL +20%"
-    if !lower.contains("heatmap") && !text.contains("ヒートマップ") {
-        let upper = text.to_ascii_uppercase();
-        for f in FACTORS {
-            if f.name == "USDJPY" || f.name == "TNX" {
-                continue;
-            }
-            if contains_word(&upper, f.name) {
-                if let Some(pos) = upper.find(f.name) {
-                    let after = safe_slice(text, pos + f.name.len(), pos + f.name.len() + 28);
-                    let after_l = after.to_ascii_lowercase();
-                    if (after.contains('%') || after_l.contains("bp"))
-                        && (lower.contains("set ")
-                            || lower.contains("change ")
-                            || lower.contains("shock ")
-                            || lower.contains("override")
-                            || text.contains("に設定")
-                            || text.contains("に変更"))
-                    {
-                        if let Some(raw_num) = extract_first_number(after) {
-                            let val = match f.unit {
-                                FactorReturnUnit::YieldChange => raw_num / 10_000.0,
-                                FactorReturnUnit::LogReturn => {
-                                    let mult = 1.0 + raw_num / 100.0;
-                                    if mult > 0.2 {
+    // 3. Generic explicit factor overrides like "set SPY to -15%", "change XLK to -12%"
+    if !lower.contains("heatmap") && !norm.contains("ヒートマップ") {
+        let upper = norm.to_ascii_uppercase();
+        let has_edit_verb = lower.contains("set ")
+            || lower.contains("change ")
+            || lower.contains("shock ")
+            || lower.contains("override")
+            || norm.contains("に設定")
+            || norm.contains("に変更");
+        if has_edit_verb {
+            for f in FACTORS {
+                if f.name == "USDJPY" || f.name == "TNX" {
+                    continue;
+                }
+                if contains_word(&upper, f.name) {
+                    let mut matches: Vec<f64> = Vec::new();
+                    let mut search_start = 0;
+                    while let Some(rel) = upper[search_start..].find(f.name) {
+                        let pos = search_start + rel;
+                        search_start = pos + f.name.len();
+                        let left_ok =
+                            pos == 0 || !upper.as_bytes()[pos - 1].is_ascii_alphanumeric();
+                        let right_ok = pos + f.name.len() == upper.len()
+                            || !upper.as_bytes()[pos + f.name.len()].is_ascii_alphanumeric();
+                        if !left_ok || !right_ok {
+                            continue;
+                        }
+                        let after = safe_slice(&norm, pos + f.name.len(), pos + f.name.len() + 32);
+                        let after_l = after.to_ascii_lowercase();
+                        if after.contains('%') || after_l.contains("bp") {
+                            if let Some(raw_num) = extract_first_number(after) {
+                                let val = match f.unit {
+                                    FactorReturnUnit::YieldChange => raw_num / 10_000.0,
+                                    FactorReturnUnit::LogReturn => {
+                                        let mult = 1.0 + raw_num / 100.0;
+                                        if mult <= 0.1 {
+                                            rejection = Some(format!(
+                                                "Rejected impossible {} shock ({raw_num:+.1}%).",
+                                                f.name
+                                            ));
+                                            continue;
+                                        }
                                         mult.ln()
+                                    }
+                                    FactorReturnUnit::SimpleReturn => {
+                                        if raw_num <= -100.0 || raw_num > 300.0 {
+                                            rejection = Some(format!(
+                                                "Rejected impossible {} return shock ({raw_num:+.1}%).",
+                                                f.name
+                                            ));
+                                            continue;
+                                        }
+                                        raw_num / 100.0
+                                    }
+                                };
+                                if val.is_finite() {
+                                    if let Some(&prev) = matches.first() {
+                                        if (prev - val).abs() > 1e-4 {
+                                            rejection = Some(format!(
+                                                "Contradictory {} shock values detected in one instruction.",
+                                                f.name
+                                            ));
+                                        }
+                                    }
+                                    matches.push(val);
+                                    if val.abs() <= 0.80 {
+                                        overrides.insert(f.name.to_string(), val);
+                                        if !locks.iter().any(|l| l == f.name) {
+                                            locks.push(f.name.to_string());
+                                        }
                                     } else {
-                                        continue;
+                                        rejection = Some(format!(
+                                            "Rejected extreme {} shock ({raw_num:+.1}%) outside ±80% bound.",
+                                            f.name
+                                        ));
                                     }
                                 }
-                                FactorReturnUnit::SimpleReturn => raw_num / 100.0,
-                            };
-                            if val.is_finite() && val.abs() <= 0.60 {
-                                overrides.insert(f.name.to_string(), val);
-                                locks.push(f.name.to_string());
                             }
                         }
                     }
@@ -408,37 +967,69 @@ fn parse_shock_edits(
         }
     }
 
-    (overrides, deltas, locks, keep_fixed)
+    (overrides, deltas, locks, keep_fixed, rejection)
 }
 
 type HeatmapAxesSpec = (String, (f64, f64, f64), String, (f64, f64, f64));
 
-fn parse_heatmap_axes(text: &str) -> HeatmapAxesSpec {
-    let lower = text.to_ascii_lowercase();
-    let upper = text.to_ascii_uppercase();
+fn is_two_factor_grid_request(norm: &str, lower: &str) -> bool {
+    if lower.contains("heatmap")
+        || lower.contains("heat map")
+        || lower.contains("sensitivity grid")
+        || lower.contains("two-factor sensitivity")
+        || lower.contains("2-factor sensitivity")
+        || norm.contains("ヒートマップ")
+        || norm.contains("感応度グリッド")
+        || norm.contains("2ファクター感応度")
+    {
+        return true;
+    }
+    // Natural phrasing without the word "heatmap":
+    // e.g. "Show SPY from -20% to 0% against USD/JPY from -10% to +10%, every 5 percentage points."
+    let has_two_ranges = lower.matches("from ").count() >= 2
+        || (lower.contains("from ") && lower.contains("against"))
+        || (norm.contains("から") && norm.contains("刻み"));
+    let has_step = lower.contains("every ")
+        || lower.contains("step")
+        || lower.contains("grid")
+        || norm.contains("刻み");
+    has_two_ranges && has_step
+}
 
-    // Detect step size (e.g. "5 percentage point steps" / "5%刻み" -> 5.0)
+fn parse_heatmap_axes(text: &str) -> HeatmapAxesSpec {
+    let norm = normalize_prompt_text(text);
+    let lower = norm.to_ascii_lowercase();
+    let upper = norm.to_ascii_uppercase();
+
+    // Detect step size (e.g. "5 percentage point steps", "every 5 percentage points", "5%刻み")
     let mut default_step = 5.0_f64;
     if let Some(pos) = lower
-        .find("percentage point step")
+        .find("percentage point")
         .or_else(|| lower.find("pp step"))
         .or_else(|| lower.find("% step"))
-        .or_else(|| text.find("刻み"))
+        .or_else(|| norm.find("刻み"))
     {
-        let before = safe_slice(text, pos.saturating_sub(14), pos);
-        if let Some(n) = extract_first_number(before) {
+        let before = safe_slice(&norm, pos.saturating_sub(14), pos);
+        if let Some(n) = extract_all_numbers(before).into_iter().last() {
+            if n > 0.0 && n <= 20.0 {
+                default_step = n;
+            }
+        }
+    } else if let Some(pos) = lower.find("every ") {
+        let after = safe_slice(&norm, pos + 6, pos + 20);
+        if let Some(n) = extract_first_number(after) {
             if n > 0.0 && n <= 20.0 {
                 default_step = n;
             }
         }
     }
 
-    // Identify two factors mentioned in order (default X = USDJPY, Y = SPY)
+    // Identify two factors mentioned in order
     let mut candidates: Vec<(usize, String)> = Vec::new();
     if let Some(p) = lower
         .find("usd/jpy")
         .or_else(|| lower.find("usdjpy"))
-        .or_else(|| text.find("ドル円"))
+        .or_else(|| norm.find("ドル円"))
     {
         candidates.push((p, "USDJPY".to_string()));
     }
@@ -446,8 +1037,8 @@ fn parse_heatmap_axes(text: &str) -> HeatmapAxesSpec {
         if f.name == "USDJPY" {
             continue;
         }
-        if let Some(p) = upper.find(f.name) {
-            if contains_word(&upper, f.name) {
+        if contains_word(&upper, f.name) {
+            if let Some(p) = upper.find(f.name) {
                 candidates.push((p, f.name.to_string()));
             }
         }
@@ -455,83 +1046,148 @@ fn parse_heatmap_axes(text: &str) -> HeatmapAxesSpec {
     candidates.sort_by_key(|(pos, _)| *pos);
     candidates.dedup_by(|a, b| a.1 == b.1);
 
-    let x_factor = candidates
+    let first_factor = candidates
         .first()
         .map(|(_, k)| k.clone())
         .unwrap_or_else(|| "USDJPY".to_string());
-    let y_factor = candidates
+    let second_factor = candidates
         .get(1)
         .map(|(_, k)| k.clone())
         .unwrap_or_else(|| {
-            if x_factor == "SPY" {
+            if first_factor == "SPY" {
                 "USDJPY".to_string()
             } else {
                 "SPY".to_string()
             }
         });
 
-    let mut x_range = (-10.0, 10.0, default_step);
-    let mut y_range = (-20.0, 0.0, default_step);
+    let mut first_range = if first_factor == "SPY" {
+        (-20.0, 0.0, default_step)
+    } else {
+        (-10.0, 10.0, default_step)
+    };
+    let mut second_range = if second_factor == "SPY" {
+        (-20.0, 0.0, default_step)
+    } else {
+        (-10.0, 10.0, default_step)
+    };
 
-    if let Some((pos_x, _)) = candidates.first() {
-        let end_x = candidates.get(1).map(|(p, _)| *p).unwrap_or(text.len());
-        let nums_x = extract_all_numbers(safe_slice(text, *pos_x, end_x));
-        if nums_x.len() >= 2 {
-            let lo = nums_x[0].min(nums_x[1]);
-            let hi = nums_x[0].max(nums_x[1]);
+    if let Some((pos_1, _)) = candidates.first() {
+        let end_1 = candidates.get(1).map(|(p, _)| *p).unwrap_or(norm.len());
+        let nums_1 = extract_all_numbers(safe_slice(&norm, *pos_1, end_1));
+        if nums_1.len() >= 2 {
+            let lo = nums_1[0].min(nums_1[1]);
+            let hi = nums_1[0].max(nums_1[1]);
             if (hi - lo).abs() > 1e-6 {
-                x_range = (lo, hi, default_step);
+                first_range = (lo, hi, default_step);
             }
         }
     }
-    if let Some((pos_y, _)) = candidates.get(1) {
-        let nums_y = extract_all_numbers(safe_slice(text, *pos_y, text.len()));
-        if nums_y.len() >= 2 {
-            let lo = nums_y[0].min(nums_y[1]);
-            let hi = nums_y[0].max(nums_y[1]);
+    if let Some((pos_2, _)) = candidates.get(1) {
+        // Stop before "every N" / "both in N" so step number isn't mistaken for an endpoint
+        let tail_end = lower[*pos_2..]
+            .find("every ")
+            .or_else(|| lower[*pos_2..].find("both in "))
+            .or_else(|| norm[*pos_2..].find("刻み"))
+            .map(|rel| *pos_2 + rel)
+            .unwrap_or(norm.len());
+        let nums_2 = extract_all_numbers(safe_slice(&norm, *pos_2, tail_end));
+        if nums_2.len() >= 2 {
+            let lo = nums_2[0].min(nums_2[1]);
+            let hi = nums_2[0].max(nums_2[1]);
             if (hi - lo).abs() > 1e-6 {
-                y_range = (lo, hi, default_step);
+                second_range = (lo, hi, default_step);
             }
         }
     }
 
-    (x_factor, x_range, y_factor, y_range)
+    // In English plotting ("plot Y against X" / "show SPY ... against USD/JPY ..."),
+    // the factor BEFORE "against"/"versus" is the Y-axis (rows) and AFTER is the X-axis (columns).
+    let is_y_against_x = candidates.len() >= 2 && {
+        let between = safe_slice(&lower, candidates[0].0, candidates[1].0);
+        between.contains("against") || between.contains("versus") || between.contains(" vs ")
+    };
+
+    if is_y_against_x {
+        (second_factor, second_range, first_factor, first_range)
+    } else {
+        (first_factor, first_range, second_factor, second_range)
+    }
 }
 
-/// Detect ambiguous position trim/reduction requests (e.g. "trim NVDA by 10" or
-/// "reduce PLTR by 10%") so Nami clarifies ONCE with concrete choices instead of guessing.
-fn detect_ambiguous_position_edit(
-    text: &str,
+/// Detect explicit follow-through on a clarified position trim/reduction
+/// (e.g. "Sell 10 shares of PLTR as a hypothetical", "Trim PLTR by 10% of my position",
+/// "Reduce PLTR portfolio weight by 10 percentage points").
+fn parse_explicit_position_edit(
+    norm: &str,
+    lower: &str,
     known_tickers: &[String],
-    lang: &str,
-) -> Option<ClarificationPrompt> {
-    let lower = text.to_ascii_lowercase();
+) -> Option<(String, String, f64)> {
     let is_trim_verb = lower.contains("trim ")
         || lower.contains("cut ")
         || lower.contains("reduce ")
         || lower.contains("sell ")
-        || text.contains("減らし")
-        || text.contains("売却");
+        || norm.contains("減らし")
+        || norm.contains("削減")
+        || norm.contains("引き下げ")
+        || norm.contains("売却");
     if !is_trim_verb {
         return None;
     }
-    // Clear units are NOT ambiguous
-    let explicit_shares = lower.contains(" share") || text.contains("株");
-    let explicit_pp = lower.contains("percentage point")
+    let unit = if lower.contains(" share") || norm.contains("株") {
+        "shares"
+    } else if lower.contains("percentage point")
         || lower.contains(" pp")
         || lower.contains("portfolio weight")
-        || text.contains("ポイント")
-        || text.contains("ウェイトを");
-    let explicit_position_pct = lower.contains("% of position")
-        || lower.contains("of my position")
+        || norm.contains("ポイント")
+        || norm.contains("ウェイトを")
+    {
+        "weight_pp"
+    } else if lower.contains("% of position")
+        || lower.contains("% of my position")
+        || lower.contains("of my current position")
         || lower.contains("of the holding")
-        || text.contains("保有分の");
-    if explicit_shares || explicit_pp || explicit_position_pct {
+        || norm.contains("保有分の")
+        || norm.contains("保有数量の")
+        || norm.contains("保有の")
+    {
+        "position_pct"
+    } else {
+        return None;
+    };
+    let tickers = known_tickers_in_prompt(norm, known_tickers);
+    let ticker = tickers.first()?.clone();
+    let amount = extract_first_number(norm)?.abs();
+    if amount <= 0.0 || amount > 1_000_000.0 {
         return None;
     }
-    let tickers = known_tickers_in_prompt(text, known_tickers);
+    Some((ticker, unit.to_string(), amount))
+}
+
+/// Detect ambiguous position trim/reduction requests (e.g. "trim PLTR by 10") so Nami
+/// clarifies ONCE with concrete choices instead of guessing.
+fn detect_ambiguous_position_edit(
+    norm: &str,
+    lower: &str,
+    known_tickers: &[String],
+    lang: &str,
+) -> Option<ClarificationPrompt> {
+    let is_trim_verb = lower.contains("trim ")
+        || lower.contains("cut ")
+        || lower.contains("reduce ")
+        || lower.contains("sell ")
+        || norm.contains("減らし")
+        || norm.contains("削減")
+        || norm.contains("売却");
+    if !is_trim_verb {
+        return None;
+    }
+    if parse_explicit_position_edit(norm, lower, known_tickers).is_some() {
+        return None;
+    }
+    let tickers = known_tickers_in_prompt(norm, known_tickers);
     let ticker = tickers.first()?.clone();
-    let amount = extract_first_number(text)?.abs();
+    let amount = extract_first_number(norm)?.abs();
     if amount <= 0.0 || amount > 1_000_000.0 {
         return None;
     }
@@ -606,23 +1262,38 @@ pub fn parse_analysis_prompt(
     selected_cell: Option<(usize, usize)>,
 ) -> ParsedAnalysisAction {
     let trimmed = prompt.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let lang = detect_language(trimmed).to_string();
-    let tickers = known_tickers_in_prompt(trimmed, known_tickers);
+    let norm = normalize_prompt_text(trimmed);
+    let lower = norm.to_ascii_lowercase();
+    let lang = detect_language(&norm).to_string();
+    let tickers = known_tickers_in_prompt(&norm, known_tickers);
+    let text_cell = parse_cell_coordinates(&norm);
+    let resolved_cell = selected_cell.or(text_cell);
+    let (branch_hint, steps_back, compare_refs) = parse_history_navigation(&norm, &lower);
+    let requested_charts = extract_requested_chart_types(&norm, &lower);
+
+    let scenario_match = resolve_canonical_scenario_match(&norm);
+    let canonical_scenario = match &scenario_match {
+        ScenarioMatch::Exact(k) => Some((*k).to_string()),
+        _ => None,
+    };
 
     let mut base = ParsedAnalysisAction {
         kind: AnalysisActionKind::ExplainResult,
         target_run_id: None,
-        secondary_run_ids: Vec::new(),
-        target_chart_type: None,
+        secondary_run_ids: compare_refs,
+        target_chart_type: requested_charts.first().copied(),
+        target_chart_types: requested_charts.clone(),
+        scenario_key: canonical_scenario,
+        target_history_steps_back: steps_back,
+        target_branch_hint: branch_hint.clone(),
         presentation_currency: None,
-        top_n: parse_top_n(trimmed),
+        top_n: parse_top_n(&norm),
         factor_overrides: IndexMap::new(),
         factor_deltas: IndexMap::new(),
         locked_factors: Vec::new(),
         keep_other_shocks_fixed: false,
         selected_tickers: tickers.clone(),
-        selected_cell,
+        selected_cell: resolved_cell,
         heatmap_x_factor: None,
         heatmap_x_range_pct: None,
         heatmap_y_factor: None,
@@ -631,6 +1302,11 @@ pub fn parse_analysis_prompt(
         max_weight: None,
         goal: None,
         explain_fx_translation_vs_shock: false,
+        position_edit_ticker: None,
+        position_edit_unit: None,
+        position_edit_amount: None,
+        quote_only: false,
+        parse_rejection_reason: None,
         language: lang.clone(),
         summary: String::new(),
         clarification: None,
@@ -643,14 +1319,16 @@ pub fn parse_analysis_prompt(
         || lower.contains("place a sell order")
         || lower.contains("place a market order")
         || lower.contains("execute trade")
+        || lower.contains("execute the trade")
         || lower.contains("send order to broker")
-        || trimmed.contains("発注して")
-        || trimmed.contains("買い注文")
-        || trimmed.contains("売り注文")
-        || trimmed.contains("注文を出して");
+        || norm.contains("発注して")
+        || norm.contains("買い注文")
+        || norm.contains("売り注文")
+        || norm.contains("注文を出して");
     let asks_to_forecast = lower.contains("predict next month")
         || lower.contains("guaranteed return")
-        || trimmed.contains("来月の株価を予測");
+        || norm.contains("来月の株価を予測")
+        || norm.contains("確実なリターン");
     if asks_to_trade || asks_to_forecast {
         base.kind = AnalysisActionKind::Unsupported;
         base.summary = if asks_to_trade {
@@ -663,13 +1341,102 @@ pub fn parse_analysis_prompt(
         return base;
     }
 
+    // 0b. Explicit "Branch from cell" (MUST precede read-only explain & heatmap creation)
+    let is_branch_from_cell = lower.contains("branch from cell")
+        || lower.contains("branch from this cell")
+        || lower.contains("branch this cell")
+        || lower.contains("branch from selected cell")
+        || lower.contains("create child from cell")
+        || norm.contains("このセルから分岐")
+        || norm.contains("選択セルから分岐")
+        || norm.contains("セルから分岐")
+        || (norm.contains("セル") && norm.contains("分岐"));
+    if is_branch_from_cell {
+        base.kind = AnalysisActionKind::BranchFromCell;
+        base.summary = "Create exactly one child branch applying both full-precision coordinates from the selected sensitivity cell.".to_string();
+        return base;
+    }
+
+    // 0c. P0 #1 GUARD: Read-only explanation / inspection MUST ALWAYS run BEFORE heatmap creation
+    // and BEFORE shock-edit parsing so quoted coordinates/labels (e.g. "Explain cell (1, 4):
+    // USDJPY +10%, SPY -15%: -21.32%" or "Explain this selected heatmap cell" or
+    // "explain why this shock was -15%") can NEVER mutate state, edit shocks, or regenerate a grid!
+    let mentions_currency_early = extract_currency(&norm);
+    let is_currency_presentation_switch = mentions_currency_early.is_some()
+        && (lower.contains("fx translation")
+            || lower.contains("currency translation")
+            || lower.contains("without changing")
+            || lower.contains("display in")
+            || lower.contains("show in ")
+            || norm.contains("為替換算")
+            || norm.contains("為替ショックの違い")
+            || norm.contains("為替レートの出所")
+            || norm.contains("変えずに")
+            || norm.contains("建てで"))
+        && !lower.contains("run the ")
+        && !lower.contains("waterfall")
+        && !norm.contains("ウォーターフォール");
+    if is_read_only_explain_prompt(&norm, &lower)
+        && !is_currency_presentation_switch
+        && !is_quote_only_prompt(&norm, &lower)
+        && !lower.contains("minimize volatility")
+        && !lower.contains("which constraint prevents")
+        && !lower.contains("infeasible")
+        && !norm.contains("どの制約が")
+        && !norm.contains("ボラティリティ最小化")
+        && !norm.contains("実行不可")
+        && !norm.contains("最小緩和")
+    {
+        let asks_why_changed = lower.contains("why did this change")
+            || lower.contains("what changed")
+            || lower.contains("why did it change")
+            || norm.contains("なぜ変わった")
+            || norm.contains("何が変わった")
+            || norm.contains("変化の理由");
+        if asks_why_changed && resolved_cell.is_none() && selected_id.is_none() {
+            base.kind = AnalysisActionKind::ExplainResult;
+            base.summary = "Explain exact input diff, result delta, driver changes, and residual vs parent at $0.".to_string();
+            return base;
+        }
+        let targets_selection = resolved_cell.is_some()
+            || selected_id.is_some()
+            || !tickers.is_empty()
+            || lower.contains("cell")
+            || lower.contains("bar")
+            || lower.contains("point")
+            || lower.contains("row")
+            || lower.contains("worst")
+            || norm.contains("セル")
+            || norm.contains("バー")
+            || norm.contains("銘柄別");
+        base.kind = if targets_selection {
+            AnalysisActionKind::ExplainSelection
+        } else {
+            AnalysisActionKind::ExplainResult
+        };
+        base.summary =
+            "Read-only explanation of the pinned result or selected mark at $0 (zero new runs)."
+                .to_string();
+        return base;
+    }
+
+    // 0d. Quote-only cost check (MUST precede ReviewAssumptions / ReviewAndRerun so price questions NEVER spend!)
+    if is_quote_only_prompt(&norm, &lower) {
+        base.kind = AnalysisActionKind::QuoteReviewCost;
+        base.quote_only = true;
+        base.summary = "Return $0 preflight cost quote and remaining budget without dispatching any paid model call.".to_string();
+        return base;
+    }
+
     // 1. Check and rerun in one bounded step (MUST precede plain ReviewAssumptions)
     let is_check_and_rerun = lower.contains("check and rerun")
         || lower.contains("review and rerun")
         || lower.contains("check & rerun")
-        || trimmed.contains("検証して再実行")
-        || trimmed.contains("チェックして再実行")
-        || trimmed.contains("確認して一括再実行");
+        || norm.contains("検証して再実行")
+        || norm.contains("検証して1ステップで再実行")
+        || norm.contains("1ステップで再実行")
+        || norm.contains("チェックして再実行")
+        || norm.contains("確認して一括再実行");
     if is_check_and_rerun {
         base.kind = AnalysisActionKind::ReviewAndRerun;
         base.summary = "Run one bounded Gemini assumption review and one engine rerun on a child branch keeping user locks.".to_string();
@@ -681,13 +1448,20 @@ pub fn parse_analysis_prompt(
         || lower.contains("check those assumptions")
         || lower.contains("check assumptions")
         || lower.contains("challenge the correlations")
+        || lower.contains("challenge this case")
+        || lower.contains("challenge the assumptions")
         || lower.contains("double-counting")
         || lower.contains("second opinion")
+        || lower.contains("check locally")
+        || lower.contains("local diagnostics")
         || lower.contains("geminiに")
-        || trimmed.contains("前提を確認")
-        || trimmed.contains("前提を検証")
-        || trimmed.contains("前提をチェック")
-        || trimmed.contains("ダブルカウント");
+        || lower.contains("geminiで")
+        || norm.contains("前提を確認")
+        || norm.contains("前提を検証")
+        || norm.contains("前提をチェック")
+        || norm.contains("ダブルカウント")
+        || norm.contains("二重計上")
+        || norm.contains("ローカル診断");
     if is_review && !lower.contains("run gemini") && !lower.contains("third case") {
         base.kind = AnalysisActionKind::ReviewAssumptions;
         base.summary = "Run deterministic diagnostics and bounded Gemini assumption review while honoring user locks.".to_string();
@@ -696,27 +1470,24 @@ pub fn parse_analysis_prompt(
 
     // 3. Run Gemini's alternative as a third case + side-by-side comparison
     let is_apply_gemini_alt = (lower.contains("run gemini") && lower.contains("alternative"))
+        || lower.contains("apply gemini")
         || lower.contains("third case")
         || lower.contains("reviewed version side by side")
-        || trimmed.contains("geminiの代替案を実行")
-        || trimmed.contains("第3のケースとして実行");
+        || norm.contains("geminiの代替案を実行")
+        || norm.contains("第3のケースとして実行")
+        || norm.contains("代替案を適用");
     if is_apply_gemini_alt {
         base.kind = AnalysisActionKind::EditShocks;
         base.summary = "Apply validated Gemini review patch as a child branch and compare all three cases side by side.".to_string();
         return base;
     }
 
-    // 4. Two-factor sensitivity heatmap
-    let is_heatmap = lower.contains("heatmap")
-        || lower.contains("heat map")
-        || lower.contains("two-factor sensitivity")
-        || lower.contains("2-factor sensitivity")
-        || trimmed.contains("ヒートマップ")
-        || trimmed.contains("2ファクター感応度");
-    if is_heatmap {
-        let (xf, xr, yf, yr) = parse_heatmap_axes(trimmed);
+    // 4. Two-factor sensitivity heatmap / range grid
+    if is_two_factor_grid_request(&norm, &lower) {
+        let (xf, xr, yf, yr) = parse_heatmap_axes(&norm);
         base.kind = AnalysisActionKind::GenerateSensitivityHeatmap;
         base.target_chart_type = Some(AnalysisChartType::SensitivityHeatmap);
+        base.target_chart_types = vec![AnalysisChartType::SensitivityHeatmap];
         base.heatmap_x_factor = Some(xf);
         base.heatmap_x_range_pct = Some(xr);
         base.heatmap_y_factor = Some(yf);
@@ -728,24 +1499,28 @@ pub fn parse_analysis_prompt(
     // 5. Presentation-only currency switch / revert to original without changing holdings
     let wants_fx_explain = lower.contains("fx translation")
         || lower.contains("currency translation")
-        || trimmed.contains("為替換算")
-        || trimmed.contains("為替ショックの違い");
-    let mentions_currency = extract_currency(trimmed);
-    let wants_original = lower.contains("original case")
-        || lower.contains("back to original")
-        || lower.contains("return to original")
-        || trimmed.contains("元のケース")
-        || trimmed.contains("最初のケース");
+        || lower.contains("fx source")
+        || lower.contains("exchange rate source")
+        || norm.contains("為替換算")
+        || norm.contains("為替ショックの違い")
+        || norm.contains("為替レートの出所");
+    let mentions_currency = extract_currency(&norm);
+    let wants_original = branch_hint.as_deref() == Some("original");
     let no_holdings_change = lower.contains("without changing holdings")
+        || lower.contains("without changing")
         || lower.contains("display in")
         || lower.contains("show in ")
-        || trimmed.contains("保有株数は変えずに")
-        || trimmed.contains("表示して")
-        || trimmed.contains("建てで");
+        || norm.contains("保有株数は変えずに")
+        || norm.contains("保有株数もショックも変えずに")
+        || norm.contains("変えずに")
+        || norm.contains("表示して")
+        || norm.contains("建てで");
     if mentions_currency.is_some()
         && (wants_fx_explain || no_holdings_change || wants_original)
         && !lower.contains("run the ")
+        && !lower.contains("run ")
         && !lower.contains("waterfall")
+        && !norm.contains("ウォーターフォール")
     {
         base.kind = AnalysisActionKind::SwitchPresentationCurrency;
         base.presentation_currency = mentions_currency;
@@ -757,18 +1532,20 @@ pub fn parse_analysis_prompt(
         return base;
     }
 
-    // 6. Undo last edit
-    if lower.contains("undo the last edit")
+    // 6. Undo / go back N steps / jump to prior branch
+    if steps_back.is_some()
+        || lower.contains("undo the last edit")
         || lower == "undo"
         || lower.contains("revert to previous")
-        || trimmed.contains("直前の変更を戻")
-        || trimmed.contains("直前の変更を取り消")
-        || trimmed.contains("編集を取り消")
+        || lower.contains("back to previous")
+        || norm.contains("直前の変更を戻")
+        || norm.contains("直前の変更を取り消")
+        || norm.contains("編集を取り消")
+        || (branch_hint.as_deref() == Some("previous") && requested_charts.is_empty())
     {
         base.kind = AnalysisActionKind::UndoLastEdit;
         base.summary =
-            "Revert active selection to parent run while preserving all immutable branches."
-                .to_string();
+            "Navigate active selection back through immutable branch history at $0.".to_string();
         return base;
     }
 
@@ -782,25 +1559,26 @@ pub fn parse_analysis_prompt(
         || lower.contains("which constraint prevents")
         || lower.contains("infeasible")
         || lower.contains("smallest relaxation")
-        || trimmed.contains("最小分散")
-        || trimmed.contains("ボラティリティを最小")
-        || trimmed.contains("ボラティリティ最小化")
-        || trimmed.contains("最適化")
-        || trimmed.contains("どの制約が");
+        || norm.contains("最小緩和")
+        || norm.contains("最小分散")
+        || norm.contains("ボラティリティを最小")
+        || norm.contains("ボラティリティ最小化")
+        || norm.contains("最適化")
+        || norm.contains("どの制約が");
     if is_opt {
         let wants_relax = lower.contains("smallest relaxation")
             || lower.contains("rerun that as a hypothetical")
-            || trimmed.contains("最小緩和")
-            || trimmed.contains("仮説として再実行");
+            || norm.contains("最小緩和")
+            || norm.contains("仮説として再実行");
         base.kind = if wants_relax {
             AnalysisActionKind::RelaxOptimizationHypothetical
         } else {
             AnalysisActionKind::RunOptimization
         };
         base.goal = Some(
-            if lower.contains("stress") || trimmed.contains("ストレス") {
+            if lower.contains("stress") || norm.contains("ストレス") {
                 "stress_hardened"
-            } else if lower.contains("risk parity") || trimmed.contains("リスクパリティ") {
+            } else if lower.contains("risk parity") || norm.contains("リスクパリティ") {
                 "risk_parity"
             } else if lower.contains("sharpe") {
                 "max_sharpe"
@@ -809,31 +1587,38 @@ pub fn parse_analysis_prompt(
             }
             .to_string(),
         );
-        // Extract turnover cap (e.g. "10% turnover" -> 0.10)
-        if let Some(pos) = lower.find("turnover").or_else(|| trimmed.find("回転率")) {
-            let before = safe_slice(trimmed, pos.saturating_sub(14), pos);
-            let after = safe_slice(trimmed, pos, pos.saturating_add(24));
-            if let Some(n) = extract_first_number(before).or_else(|| extract_first_number(after)) {
+        if let Some(pos) = lower.find("turnover").or_else(|| norm.find("回転率")) {
+            let before = safe_slice(&norm, pos.saturating_sub(14), pos);
+            let after = safe_slice(&norm, pos, pos.saturating_add(24));
+            if let Some(n) = extract_all_numbers(before)
+                .into_iter()
+                .last()
+                .or_else(|| extract_first_number(after))
+            {
                 if (0.0..=100.0).contains(&n) {
                     base.max_turnover = Some(if n > 1.0 { n / 100.0 } else { n });
                 }
             }
         }
-        // Extract max single-name cap if explicitly given (e.g. "25% cap")
         if let Some(pos) = lower
             .find("name cap")
             .or_else(|| lower.find("max weight"))
-            .or_else(|| trimmed.find("銘柄上限"))
+            .or_else(|| norm.find("銘柄上限"))
         {
-            let before = safe_slice(trimmed, pos.saturating_sub(12), pos);
-            let after = safe_slice(trimmed, pos, pos.saturating_add(20));
-            if let Some(n) = extract_first_number(before).or_else(|| extract_first_number(after)) {
+            let before = safe_slice(&norm, pos.saturating_sub(12), pos);
+            let after = safe_slice(&norm, pos, pos.saturating_add(20));
+            if let Some(n) = extract_all_numbers(before)
+                .into_iter()
+                .last()
+                .or_else(|| extract_first_number(after))
+            {
                 if n > 0.0 && n <= 100.0 {
                     base.max_weight = Some(if n > 1.0 { n / 100.0 } else { n });
                 }
             }
         }
         base.target_chart_type = Some(AnalysisChartType::RiskTurnoverFrontier);
+        base.target_chart_types = vec![AnalysisChartType::RiskTurnoverFrontier];
         base.summary = if wants_relax {
             "Diagnose turnover infeasibility, compute ceiling-rounded minimum turnover relaxation as hypothetical only, and compare rounded plan."
                 .to_string()
@@ -844,8 +1629,46 @@ pub fn parse_analysis_prompt(
         return base;
     }
 
+    // 7b. Ambiguous scenario clarification (e.g. "Run yen carry or AI capex unwind")
+    if let ScenarioMatch::Ambiguous(ref cands) = scenario_match {
+        let is_explicit_run = lower.contains("run ")
+            || lower.contains("stress ")
+            || norm.contains("実行")
+            || norm.contains("ストレス");
+        if is_explicit_run && !lower.contains("compare") && !norm.contains("比較") {
+            base.kind = AnalysisActionKind::ClarifyAmbiguity;
+            base.clarification = Some(ClarificationPrompt {
+                question: if lang == "ja" {
+                    "複数のストレスシナリオが該当します。どちらを実行しますか？".to_string()
+                } else {
+                    "Multiple stress scenarios match your request. Which scenario would you like to run?"
+                        .to_string()
+                },
+                options: cands
+                    .iter()
+                    .map(|(k, lbl)| ClarificationOption {
+                        id: (*k).to_string(),
+                        label: (*lbl).to_string(),
+                        description: format!("Run canonical scenario `{k}`."),
+                        follow_up_prompt: format!("Run scenario {k}"),
+                    })
+                    .collect(),
+            });
+            base.summary =
+                "Multiple plausible scenarios detected; requesting explicit user choice."
+                    .to_string();
+            return base;
+        }
+    }
+
     // 8. Explicit factor shock edits (e.g. USD/JPY -8% below spot, TNX +50 bp)
-    let (overrides, deltas, locks, keep_fixed) = parse_shock_edits(trimmed);
+    let (overrides, deltas, locks, keep_fixed, rejection) = parse_shock_edits(&norm);
+    if let Some(reason) = rejection {
+        base.kind = AnalysisActionKind::Unsupported;
+        base.parse_rejection_reason = Some(reason.clone());
+        base.summary = reason;
+        return base;
+    }
     if !overrides.is_empty() || !deltas.is_empty() {
         base.kind = AnalysisActionKind::EditShocks;
         base.factor_overrides = overrides;
@@ -856,8 +1679,20 @@ pub fn parse_analysis_prompt(
         return base;
     }
 
-    // 9. Ambiguous position edit -> clarify ONCE with concrete options
-    if let Some(clar) = detect_ambiguous_position_edit(trimmed, known_tickers, &lang) {
+    // 9a. Explicit clarified position edit follow-through
+    if let Some((tk, unit, amt)) = parse_explicit_position_edit(&norm, &lower, known_tickers) {
+        base.kind = AnalysisActionKind::EditPositionHypothetical;
+        base.position_edit_ticker = Some(tk.clone());
+        base.position_edit_unit = Some(unit.clone());
+        base.position_edit_amount = Some(amt);
+        base.summary = format!(
+            "Apply clarified hypothetical position edit ({tk}: -{amt} {unit}) on a non-destructive child branch."
+        );
+        return base;
+    }
+
+    // 9b. Ambiguous position edit -> clarify ONCE with concrete options
+    if let Some(clar) = detect_ambiguous_position_edit(&norm, &lower, known_tickers, &lang) {
         base.kind = AnalysisActionKind::ClarifyAmbiguity;
         base.clarification = Some(clar);
         base.summary = "Material unit ambiguity detected on position edit; requesting one concise clarification.".to_string();
@@ -866,10 +1701,12 @@ pub fn parse_analysis_prompt(
 
     // 10. Explicit replay or refresh
     if lower.contains("exact replay")
+        || lower.contains("replay this exact")
         || lower.contains("replay identical")
         || lower.contains("replay the run")
-        || trimmed.contains("完全再現")
-        || trimmed.contains("リプレイ")
+        || norm.contains("完全再現")
+        || norm.contains("厳密に再現")
+        || norm.contains("リプレイ")
     {
         base.kind = AnalysisActionKind::ReplayExact;
         base.summary = "Replay exact pinned inputs and seed at $0 with no model call.".to_string();
@@ -878,8 +1715,10 @@ pub fn parse_analysis_prompt(
     if lower.contains("refresh prices")
         || lower.contains("refresh market data")
         || lower.contains("latest prices")
-        || trimmed.contains("最新価格で更新")
-        || trimmed.contains("最新の終値で価格を更新")
+        || lower.contains("latest close")
+        || norm.contains("最新価格で更新")
+        || norm.contains("最新の終値で価格を更新")
+        || (norm.contains("最新") && norm.contains("リフレッシュ"))
     {
         base.kind = AnalysisActionKind::RefreshRun;
         base.summary =
@@ -888,82 +1727,57 @@ pub fn parse_analysis_prompt(
         return base;
     }
 
-    // 11. Compare runs (e.g. "compare A with C", "side by side")
+    // 11. Compare runs (e.g. "compare A with C", "side by side") — never hijack holding-vs-holding
+    // calculation comparisons like "Compare PLTR versus NVDA loss and show the calculation".
+    let is_holding_comparison = tickers.len() >= 2
+        && base.secondary_run_ids.is_empty()
+        && !lower.contains("case")
+        && !lower.contains("branch")
+        && !lower.contains("original")
+        && !lower.contains("edited")
+        && !norm.contains("ケース")
+        && !norm.contains("分岐");
     if (lower.contains("compare ")
         || lower.contains("side by side")
-        || trimmed.contains("比較")
-        || trimmed.contains("並べて"))
+        || norm.contains("比較")
+        || norm.contains("並べて"))
+        && !is_holding_comparison
         && !lower.contains("risk contribution with capital weight")
         && !lower.contains("risk vs capital")
-        && !trimmed.contains("散布図")
-        && !trimmed.contains("リスク寄与と資本ウェイト")
+        && !lower.contains("risk versus capital")
+        && !norm.contains("散布図")
+        && !norm.contains("構成比")
+        && !norm.contains("リスク寄与")
+        && !norm.contains("ウォーターフォール")
+        && !norm.contains("リスク寄与と資本ウェイト")
     {
         base.kind = AnalysisActionKind::CompareRuns;
         base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
-        if lower.contains(" a ") && lower.contains(" c") {
-            base.secondary_run_ids = vec!["A".to_string(), "C".to_string()];
-        }
+        base.target_chart_types = vec![AnalysisChartType::ScenarioComparison];
         base.summary =
             "Compare selected analysis branches side by side on matched scales.".to_string();
         return base;
     }
 
-    // 12. Chart view / Top-N / Waterfall / Scatter switches
-    if base.top_n.is_some()
-        || lower.contains("waterfall")
-        || lower.contains("scatter")
-        || lower.contains("risk contribution with capital weight")
-        || lower.contains("risk vs capital")
-        || lower.contains("loss distribution")
-        || lower.contains("allocation")
-        || lower.contains("drawdown")
-        || trimmed.contains("ウォーターフォール")
-        || trimmed.contains("散布図")
-        || trimmed.contains("リスク寄与")
-            && trimmed.contains("ウェイト")
-            && !trimmed.contains("なぜ")
-    {
+    // 12. Chart view / Top-N / Multi-view (Waterfall + Risk vs Capital, etc.)
+    if base.top_n.is_some() || !requested_charts.is_empty() {
         base.kind = AnalysisActionKind::SwitchChartView;
         base.presentation_currency = mentions_currency;
-        base.target_chart_type = Some(
-            if lower.contains("scatter")
-                || lower.contains("risk contribution with capital weight")
-                || lower.contains("risk vs capital")
-                || trimmed.contains("散布図")
-            {
-                if lower.contains("waterfall") || trimmed.contains("ウォーターフォール") {
-                    AnalysisChartType::PnlWaterfall
-                } else {
-                    AnalysisChartType::RiskVsCapitalScatter
-                }
-            } else if lower.contains("loss distribution") || lower.contains("var") {
-                AnalysisChartType::LossDistribution
-            } else if lower.contains("allocation") || lower.contains("liquidity") {
-                AnalysisChartType::AllocationLiquidity
-            } else if lower.contains("drawdown") || lower.contains("nav history") {
-                AnalysisChartType::NavDrawdown
-            } else {
-                AnalysisChartType::PnlWaterfall
-            },
-        );
-        base.summary = "Render or update shared interactive chart specification without altering stored financial inputs.".to_string();
+        base.target_chart_type = requested_charts
+            .first()
+            .copied()
+            .or(Some(AnalysisChartType::PnlWaterfall));
+        base.target_chart_types = if requested_charts.is_empty() {
+            vec![AnalysisChartType::PnlWaterfall]
+        } else {
+            requested_charts
+        };
+        base.summary = "Render or update shared interactive chart specification(s) without altering stored financial inputs.".to_string();
         return base;
     }
 
     // 13. Selection / specific holding / worst-cell explanation
-    if selected_id.is_some()
-        || selected_cell.is_some()
-        || !tickers.is_empty()
-        || lower.contains("explain this bar")
-        || lower.contains("explain the worst cell")
-        || lower.contains("why does ")
-        || lower.contains("how much of the scenario loss")
-        || lower.contains("show me the calculation")
-        || trimmed.contains("なぜ")
-        || trimmed.contains("計算")
-        || trimmed.contains("このバー")
-        || trimmed.contains("最悪セル")
-    {
+    if selected_id.is_some() || resolved_cell.is_some() || !tickers.is_empty() {
         base.kind = AnalysisActionKind::ExplainSelection;
         base.summary = "Explain selected holding, factor bar, or heatmap cell with traceable calculation rows at $0.".to_string();
         return base;
@@ -1039,5 +1853,77 @@ mod tests {
         let amb = parse_analysis_prompt("Trim NVDA by 10", &["NVDA".to_string()], None, None);
         assert_eq!(amb.kind, AnalysisActionKind::ClarifyAmbiguity);
         assert_eq!(amb.clarification.as_ref().unwrap().options.len(), 3);
+    }
+
+    #[test]
+    fn explain_selected_cell_and_quoted_labels_never_mutate() {
+        let a = parse_analysis_prompt(
+            "Explain this selected heatmap cell",
+            &["PLTR".into(), "NVDA".into()],
+            Some("cell_1_4"),
+            Some((1, 4)),
+        );
+        assert_eq!(a.kind, AnalysisActionKind::ExplainSelection);
+        assert!(a.factor_overrides.is_empty());
+
+        let b = parse_analysis_prompt(
+            "Explain cell (1, 4): USDJPY +10%, SPY -15%: -21.32% (-S$21.3k)",
+            &["PLTR".into(), "NVDA".into()],
+            Some("cell_1_4"),
+            Some((1, 4)),
+        );
+        assert_eq!(b.kind, AnalysisActionKind::ExplainSelection);
+        assert_eq!(b.selected_cell, Some((1, 4)));
+        assert!(b.factor_overrides.is_empty());
+
+        let c = parse_analysis_prompt("explain why this shock was -15%", &[], None, None);
+        assert_eq!(c.kind, AnalysisActionKind::ExplainResult);
+        assert!(c.factor_overrides.is_empty());
+    }
+
+    #[test]
+    fn curated_ai_capex_and_against_grid_and_fullwidth_japanese() {
+        assert_eq!(
+            resolve_canonical_scenario_match(
+                "Run the curated AI capex unwind in SGD. Show the loss waterfall and risk versus capital."
+            ),
+            ScenarioMatch::Exact("ai_capex_unwind")
+        );
+        let multi = parse_analysis_prompt(
+            "Run the curated AI capex unwind in SGD. Show the loss waterfall and risk versus capital.",
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(multi.scenario_key.as_deref(), Some("ai_capex_unwind"));
+        assert_eq!(
+            multi.target_chart_types,
+            vec![
+                AnalysisChartType::PnlWaterfall,
+                AnalysisChartType::RiskVsCapitalScatter
+            ]
+        );
+
+        let against = parse_analysis_prompt(
+            "Show SPY from -20% to 0% against USD/JPY from -10% to +10%, every 5 percentage points.",
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(against.kind, AnalysisActionKind::GenerateSensitivityHeatmap);
+        assert_eq!(against.heatmap_x_factor.as_deref(), Some("USDJPY"));
+        assert_eq!(against.heatmap_x_range_pct, Some((-10.0, 10.0, 5.0)));
+        assert_eq!(against.heatmap_y_factor.as_deref(), Some("SPY"));
+        assert_eq!(against.heatmap_y_range_pct, Some((-20.0, 0.0, 5.0)));
+
+        let ja_fw = parse_analysis_prompt(
+            "他のショックは固定して、ドル円を８％円高、米10年債利回りをさらに５０bp引き上げて再実行して",
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(ja_fw.kind, AnalysisActionKind::EditShocks);
+        assert!((ja_fw.factor_overrides["USDJPY"] - 0.92_f64.ln()).abs() < 1e-12);
+        assert!((ja_fw.factor_deltas["TNX"] - 0.0050).abs() < 1e-12);
     }
 }

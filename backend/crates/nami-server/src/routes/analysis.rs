@@ -22,10 +22,11 @@ use nami_llm::{
 };
 
 use crate::analysis_service::{
-    ask_analysis, branch_stress_run, build_chart_spec_for_run, compare_analysis_runs_impl,
-    create_analysis_run, execute_review_and_rerun, generate_sensitivity_heatmap_run,
-    refresh_analysis_run, replay_analysis_run, AskAnalysisInput, CreateAnalysisRunInput,
-    DEFAULT_ANALYSIS_OWNER,
+    ask_analysis, branch_from_heatmap_cell, branch_stress_run, build_chart_spec_for_run,
+    compare_analysis_runs_impl, create_analysis_run, execute_review_and_rerun,
+    generate_sensitivity_heatmap_run, get_cached_analysis_run, load_thread_runs,
+    refresh_analysis_run, replay_analysis_run, AskAnalysisInput, BranchCellOutcome,
+    CreateAnalysisRunInput, DEFAULT_ANALYSIS_OWNER,
 };
 use crate::context::RequestContext;
 use crate::errors::{map_run_error, map_store_error, ApiError, AppJson};
@@ -118,11 +119,15 @@ async fn get_thread_handler(
         .ok_or_else(|| {
             ApiError::not_found(format!("Analysis thread '{analysis_id}' not found."))
         })?;
-    let mut runs = state
-        .store
-        .list_analysis_runs(DEFAULT_ANALYSIS_OWNER, Some(&analysis_id))
-        .await
-        .map_err(map_store_error)?;
+    let mut runs = if !thread.run_ids.is_empty() {
+        load_thread_runs(&state, DEFAULT_ANALYSIS_OWNER, &thread.run_ids).await
+    } else {
+        state
+            .store
+            .list_analysis_runs(DEFAULT_ANALYSIS_OWNER, Some(&analysis_id))
+            .await
+            .map_err(map_store_error)?
+    };
     for r in &mut runs {
         let extra = state.get_run_reviews(&r.run_id);
         for rev in extra {
@@ -156,6 +161,9 @@ async fn delete_thread_handler(
             .delete_analysis_run(DEFAULT_ANALYSIS_OWNER, &r.run_id)
             .await
             .map_err(map_store_error)?;
+        state
+            .analysis_review_cache
+            .evict_run(DEFAULT_ANALYSIS_OWNER, &r.run_id);
     }
     state
         .store
@@ -175,11 +183,8 @@ async fn get_run_handler(
 ) -> std::result::Result<Json<AnalysisRunRecord>, ApiError> {
     let ctx = extract_context(ext);
     require_enabled_and_admin(&state, &headers, &ctx, "Read analysis run")?;
-    let mut run = state
-        .store
-        .get_analysis_run(DEFAULT_ANALYSIS_OWNER, &run_id)
-        .await
-        .map_err(map_store_error)?
+    let mut run = get_cached_analysis_run(&state, DEFAULT_ANALYSIS_OWNER, &run_id)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("Analysis run '{run_id}' not found.")))?;
     for rev in state.get_run_reviews(&run.run_id) {
         if !run.reviews.iter().any(|x| x.review_id == rev.review_id) {
@@ -202,6 +207,9 @@ async fn delete_run_handler(
         .delete_analysis_run(DEFAULT_ANALYSIS_OWNER, &run_id)
         .await
         .map_err(map_store_error)?;
+    state
+        .analysis_review_cache
+        .evict_run(DEFAULT_ANALYSIS_OWNER, &run_id);
     Ok(Json(json!({ "deleted": run_id })))
 }
 
@@ -267,16 +275,11 @@ async fn visualize_analysis_handler(
         lang,
     )
     .await?;
-    let mut compared = Vec::new();
-    for cid in &body.compare_run_ids {
-        if let Ok(Some(r)) = state
-            .store
-            .get_analysis_run(DEFAULT_ANALYSIS_OWNER, cid)
-            .await
-        {
-            compared.push(r);
-        }
-    }
+    let compared = if body.compare_run_ids.is_empty() {
+        Vec::new()
+    } else {
+        load_thread_runs(&state, DEFAULT_ANALYSIS_OWNER, &body.compare_run_ids).await
+    };
     let ctype = body.chart_type.unwrap_or(AnalysisChartType::PnlWaterfall);
     let spec = build_chart_spec_for_run(
         &run,
@@ -395,6 +398,14 @@ struct RerunBody {
     y_factor: Option<String>,
     #[serde(default)]
     y_range_pct: Option<(f64, f64, f64)>,
+    #[serde(default)]
+    row_idx: Option<usize>,
+    #[serde(default)]
+    col_idx: Option<usize>,
+    #[serde(default)]
+    scoped_unlock_factors: Vec<String>,
+    #[serde(default)]
+    request_id: Option<String>,
     #[serde(default)]
     focus_note: Option<String>,
     #[serde(default)]
@@ -519,6 +530,61 @@ async fn rerun_analysis_handler(
                 "comparison": cmp,
             })))
         }
+        "branch_from_cell" => {
+            let (Some(ri), Some(ci)) = (body.row_idx, body.col_idx) else {
+                return Err(ApiError::bad_request(
+                    "branch_from_cell requires both row_idx and col_idx.",
+                ));
+            };
+            match branch_from_heatmap_cell(
+                &state,
+                DEFAULT_ANALYSIS_OWNER,
+                &parent,
+                ri,
+                ci,
+                &body.scoped_unlock_factors,
+                body.request_id.as_deref(),
+                lang,
+            )
+            .await?
+            {
+                BranchCellOutcome::Branched {
+                    child,
+                    diff,
+                    idempotent_hit,
+                } => {
+                    let child = *child;
+                    if let Ok(Some(mut th)) = state
+                        .store
+                        .get_analysis_thread(DEFAULT_ANALYSIS_OWNER, &child.analysis_id)
+                        .await
+                    {
+                        if !th.run_ids.contains(&child.run_id) {
+                            th.run_ids.push(child.run_id.clone());
+                        }
+                        th.active_run_id = child.run_id.clone();
+                        th.active_chart_id = child.default_chart_id.clone();
+                        let _ = state.store.save_analysis_thread(&th, None).await;
+                    }
+                    let cmp = compare_analysis_runs_impl(&[parent, child.clone()], None, lang)?;
+                    Ok(Json(json!({
+                        "operation_kind": "branch",
+                        "idempotent_hit": idempotent_hit,
+                        "run": child,
+                        "assumption_diff": diff,
+                        "comparison": cmp,
+                        "actual_cost_usd": 0.0,
+                    })))
+                }
+                BranchCellOutcome::LockedAxes { locked_axes, cell } => Ok(Json(json!({
+                    "operation_kind": "explain_or_visualize",
+                    "locked_axes_blocked": locked_axes,
+                    "cell": cell,
+                    "requires_scoped_unlock": true,
+                    "actual_cost_usd": 0.0,
+                }))),
+            }
+        }
         "refresh" => {
             let (refreshed, diff) =
                 refresh_analysis_run(&state, DEFAULT_ANALYSIS_OWNER, &parent, lang).await?;
@@ -530,7 +596,7 @@ async fn rerun_analysis_handler(
             })))
         }
         other => Err(ApiError::unprocessable(format!(
-            "Unsupported rerun mode '{other}'. Valid modes: replay, branch, heatmap, review_and_rerun, refresh."
+            "Unsupported rerun mode '{other}'. Valid modes: replay, branch, branch_from_cell, heatmap, review_and_rerun, refresh."
         ))),
     }
 }
@@ -596,11 +662,8 @@ async fn resolve_target_run(
     lang: &str,
 ) -> std::result::Result<AnalysisRunRecord, ApiError> {
     if let Some(rid) = run_id {
-        return state
-            .store
-            .get_analysis_run(owner_id, rid)
-            .await
-            .map_err(map_store_error)?
+        return get_cached_analysis_run(state, owner_id, rid)
+            .await?
             .ok_or_else(|| ApiError::not_found(format!("Analysis run '{rid}' not found.")));
     }
     if let Some(aid) = analysis_id {
@@ -610,11 +673,8 @@ async fn resolve_target_run(
             .await
             .map_err(map_store_error)?
             .ok_or_else(|| ApiError::not_found(format!("Analysis thread '{aid}' not found.")))?;
-        return state
-            .store
-            .get_analysis_run(owner_id, &th.active_run_id)
-            .await
-            .map_err(map_store_error)?
+        return get_cached_analysis_run(state, owner_id, &th.active_run_id)
+            .await?
             .ok_or_else(|| {
                 ApiError::not_found(format!("Active run '{}' not found.", th.active_run_id))
             });

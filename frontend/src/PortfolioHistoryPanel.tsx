@@ -59,6 +59,9 @@ export function PortfolioHistoryPanel({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [snapDate, setSnapDate] = useState(todayIso());
   const [snapNotes, setSnapNotes] = useState("");
+  const [snapCorpActionBasis, setSnapCorpActionBasis] = useState("unadjusted_raw_units");
+  const [snapCashFlowKind, setSnapCashFlowKind] = useState<"none" | "deposit" | "withdrawal" | "dividend" | "fee">("none");
+  const [snapCashFlowAmt, setSnapCashFlowAmt] = useState("");
   const [error, setError] = useState<ApiError | string | null>(null);
   const [loading, setLoading] = useState(false);
   const { push } = useToasts();
@@ -218,11 +221,31 @@ export function PortfolioHistoryPanel({
       setError("Select a saved portfolio first.");
       return;
     }
-    const isShares = currentMode === "shares" && Object.keys(currentQuantities ?? {}).length > 0;
+    const targetPortfolio = portfolios.find((p) => p.id === targetPortfolioId) ?? null;
+    const isShares =
+      (currentMode === "shares" && Object.keys(currentQuantities ?? {}).length > 0) ||
+      targetPortfolio?.holdings_mode === "shares";
+    const resolvedQty =
+      currentMode === "shares" && Object.keys(currentQuantities ?? {}).length > 0
+        ? currentQuantities
+        : targetPortfolio?.position_quantities ?? null;
     if (!isShares && Object.keys(currentHoldings).length === 0) {
       setError("Active portfolio editor is empty; nothing to snapshot.");
       return;
     }
+    const cfAmt = Number(snapCashFlowAmt);
+    const cashFlows =
+      snapCashFlowKind !== "none" && Number.isFinite(cfAmt) && cfAmt > 0
+        ? [
+            {
+              date: snapDate,
+              kind: snapCashFlowKind,
+              amount: cfAmt,
+              currency: targetPortfolio?.reporting_currency || "USD",
+              notes: snapNotes.trim() || null
+            }
+          ]
+        : [];
     setError(null);
     setBusyId("snapshot");
     try {
@@ -230,7 +253,11 @@ export function PortfolioHistoryPanel({
         as_of_date: snapDate,
         holdings: isShares ? {} : currentHoldings,
         holdings_mode: isShares ? "shares" : "weights",
-        position_quantities: isShares ? currentQuantities : null,
+        position_quantities: isShares ? resolvedQty : null,
+        reporting_currency: targetPortfolio?.reporting_currency ?? null,
+        corporate_action_basis: isShares ? snapCorpActionBasis : null,
+        snapshot_provenance: "recorded_point_in_time",
+        cash_flows: cashFlows,
         notes: snapNotes,
         owner_label: null
       });
@@ -239,6 +266,8 @@ export function PortfolioHistoryPanel({
         setSnapshots((s) => [snap, ...s]);
       }
       setSnapNotes("");
+      setSnapCashFlowAmt("");
+      setSnapCashFlowKind("none");
       push({
         variant: "success",
         message: lang === "ja" ? "スナップショットを保存しました。" : "Snapshot saved."
@@ -482,6 +511,57 @@ export function PortfolioHistoryPanel({
                     placeholder="Pre-rebalance, etc."
                   />
                 </label>
+                {activePortfolio.holdings_mode === "shares" ? (
+                  <>
+                    <label>
+                      {lang === "ja" ? "コーポレートアクション基準" : "Corporate-action basis"}
+                      <select
+                        value={snapCorpActionBasis}
+                        onChange={(e) => setSnapCorpActionBasis(e.target.value)}
+                      >
+                        <option value="unadjusted_raw_units">
+                          {lang === "ja" ? "未調整（実保有口数）" : "Unadjusted raw units"}
+                        </option>
+                        <option value="split_adjusted">
+                          {lang === "ja" ? "分割調整済み" : "Split-adjusted"}
+                        </option>
+                        <option value="total_return_adjusted">
+                          {lang === "ja" ? "配当再投資調整" : "Total-return adjusted"}
+                        </option>
+                      </select>
+                    </label>
+                    <label>
+                      {lang === "ja" ? "外部キャッシュフロー (任意)" : "External cash flow (optional)"}
+                      <div className="wm-inline-row" style={{ gap: 4 }}>
+                        <select
+                          value={snapCashFlowKind}
+                          onChange={(e) =>
+                            setSnapCashFlowKind(
+                              e.target.value as "none" | "deposit" | "withdrawal" | "dividend" | "fee"
+                            )
+                          }
+                        >
+                          <option value="none">{lang === "ja" ? "なし" : "None"}</option>
+                          <option value="deposit">{lang === "ja" ? "入金" : "Deposit"}</option>
+                          <option value="withdrawal">{lang === "ja" ? "出金" : "Withdrawal"}</option>
+                          <option value="dividend">{lang === "ja" ? "配当" : "Dividend"}</option>
+                          <option value="fee">{lang === "ja" ? "手数料" : "Fee"}</option>
+                        </select>
+                        {snapCashFlowKind !== "none" ? (
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            value={snapCashFlowAmt}
+                            onChange={(e) => setSnapCashFlowAmt(e.target.value)}
+                            placeholder={activePortfolio.reporting_currency || "USD"}
+                            style={{ width: 96 }}
+                          />
+                        ) : null}
+                      </div>
+                    </label>
+                  </>
+                ) : null}
                 <button
                   type="button"
                   className="primary-button"
@@ -510,8 +590,22 @@ export function PortfolioHistoryPanel({
                             <code>{snap.as_of_date}</code>
                           </span>
                           <span className="muted">
-                            {Object.keys(snap.holdings).length}{" "}
-                            {lang === "ja" ? "銘柄" : "positions"}
+                            {snap.holdings_mode === "shares"
+                              ? `${snap.positions?.length || Object.keys(snap.position_quantities ?? {}).length || Object.keys(snap.holdings).length} ${lang === "ja" ? "保有(株数)" : "positions (shares)"}`
+                              : `${Object.keys(snap.holdings).length} ${lang === "ja" ? "銘柄(ウェイト)" : "positions (weights)"}`}
+                            {snap.nav != null && snap.reporting_currency
+                              ? ` · ${snap.reporting_currency} ${snap.nav.toLocaleString(undefined, { maximumFractionDigits: 2 })}`
+                              : ""}
+                            {snap.pricing_complete === false
+                              ? lang === "ja"
+                                ? " · 価格一部欠損"
+                                : " · Incomplete prices"
+                              : ""}
+                            {snap.snapshot_provenance === "backfilled_from_current"
+                              ? lang === "ja"
+                                ? " · 遡及試算"
+                                : " · Backfilled"
+                              : ""}
                           </span>
                           <div className="button-row">
                             <button

@@ -1459,8 +1459,33 @@ fn tool_definitions() -> Vec<Value> {
                     "holdings": {
                         "type": "object",
                         "additionalProperties": { "type": "number" },
-                        "description": "Optional weight holdings map; defaults to the saved portfolio's current weight holdings."
+                        "description": "Optional weight holdings map for weight-only portfolios."
                     },
+                    "position_quantities": {
+                        "type": "object",
+                        "additionalProperties": { "type": "number" },
+                        "description": "Actual share/unit quantities map for share-based portfolios."
+                    },
+                    "positions": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Rich multi-asset positions with units, instrument_id, currency, cash, and manual values."
+                    },
+                    "reporting_currency": { "type": "string", "enum": ["USD","JPY","SGD","HKD","EUR","GBP","CAD","AUD","CHF"] },
+                    "nav": { "type": "number" },
+                    "gross_assets": { "type": "number" },
+                    "total_liabilities": { "type": "number" },
+                    "mark_prices": { "type": "object", "additionalProperties": { "type": "number" } },
+                    "fx_rates": { "type": "object", "additionalProperties": { "type": "number" } },
+                    "cash_flows": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "External cash flows (deposit, withdrawal, dividend, interest, fee, tax, transfer)."
+                    },
+                    "corporate_action_basis": { "type": "string", "enum": ["split_adjusted_current", "unadjusted_as_of_date", "unspecified"] },
+                    "snapshot_provenance": { "type": "string", "enum": ["recorded_point_in_time", "backfilled_from_current", "hypothetical_backcast"] },
+                    "effective_pricing_date": { "type": "string" },
+                    "effective_fx_date": { "type": "string" },
                     "notes": { "type": "string" },
                     "owner_label": { "type": "string" }
                 }
@@ -2722,7 +2747,13 @@ async fn tool_update_portfolio(
         .map_err(api_error_text)?;
 
     let mut snapshot_record = None;
-    if opt_bool(args, "save_snapshot").unwrap_or(false) && !updated.holdings.is_empty() {
+    let has_snap_content = !updated.holdings.is_empty()
+        || !updated.positions.is_empty()
+        || updated
+            .position_quantities
+            .as_ref()
+            .is_some_and(|q| !q.is_empty());
+    if opt_bool(args, "save_snapshot").unwrap_or(false) && has_snap_content {
         let snap_date = opt_date(args, "snapshot_date")?.unwrap_or_else(latest_market_date);
         let snap_notes = opt_str(args, "snapshot_notes").unwrap_or("").to_string();
         let snap_req = PortfolioSnapshotRequest {
@@ -2738,6 +2769,10 @@ async fn tool_update_portfolio(
             mark_prices: None,
             fx_rates: None,
             cash_flows: Vec::new(),
+            corporate_action_basis: None,
+            snapshot_provenance: Some("recorded_point_in_time".to_string()),
+            effective_pricing_date: None,
+            effective_fx_date: None,
             notes: snap_notes,
             owner_label: updated.owner_label.clone(),
         };
@@ -2908,6 +2943,10 @@ async fn tool_save_portfolio_snapshot(
         mark_prices: opt_f64_map(args, "mark_prices")?,
         fx_rates: opt_f64_map(args, "fx_rates")?,
         cash_flows: explicit_cash_flows,
+        corporate_action_basis: opt_str(args, "corporate_action_basis").map(str::to_string),
+        snapshot_provenance: opt_str(args, "snapshot_provenance").map(str::to_string),
+        effective_pricing_date: opt_str(args, "effective_pricing_date").map(str::to_string),
+        effective_fx_date: opt_str(args, "effective_fx_date").map(str::to_string),
         notes: opt_str(args, "notes").unwrap_or("").to_string(),
         owner_label: opt_str(args, "owner_label").map(str::to_string),
     };

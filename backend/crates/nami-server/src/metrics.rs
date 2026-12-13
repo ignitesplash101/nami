@@ -81,8 +81,9 @@ fn classify_error_kind(entry: &LogEntry) -> Option<&'static str> {
         return match cls.as_str() {
             "validation" => Some("validation"),
             "auth" | "rate_limit" => Some("auth_rate_limit"),
-            "provider" => Some("provider"),
-            "server" => Some("server"),
+            "provider" | "upstream" => Some("provider"),
+            "model" | "llm" => Some("model"),
+            "server" | "service" => Some("server"),
             _ => None,
         };
     }
@@ -189,6 +190,7 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
         validation_errors: usize,
         auth_rate_limit_errors: usize,
         provider_errors: usize,
+        model_errors: usize,
         server_errors: usize,
         latencies: Vec<f64>,
         cache_hits: usize,
@@ -198,6 +200,7 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
     let mut validation_errors: usize = 0;
     let mut auth_rate_limit_errors: usize = 0;
     let mut provider_errors: usize = 0;
+    let mut model_errors: usize = 0;
     let mut server_errors: usize = 0;
 
     for entry in entries {
@@ -226,6 +229,10 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
                 "provider" => {
                     provider_errors += 1;
                     r_acc.provider_errors += 1;
+                }
+                "model" => {
+                    model_errors += 1;
+                    r_acc.model_errors += 1;
                 }
                 "server" => {
                     server_errors += 1;
@@ -403,6 +410,7 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
                 validation_errors: acc.validation_errors,
                 auth_rate_limit_errors: acc.auth_rate_limit_errors,
                 provider_errors: acc.provider_errors,
+                model_errors: acc.model_errors,
                 server_errors: acc.server_errors,
                 latency_p50_ms: percentile(&acc.latencies, 50.0),
                 latency_p95_ms: percentile(&acc.latencies, 95.0),
@@ -444,6 +452,7 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
             validation_errors,
             auth_rate_limit_errors,
             provider_errors,
+            model_errors,
             server_errors,
             visitor_runs,
             admin_runs,

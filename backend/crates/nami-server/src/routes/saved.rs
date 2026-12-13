@@ -801,12 +801,37 @@ pub async fn create_validated_snapshot(
     let mut mark_prices = body.mark_prices.clone();
     let mut fx_rates = body.fx_rates.clone();
     let mut valuation_manifest = None;
+    let mut effective_pricing_date = body.effective_pricing_date.clone();
+    let mut effective_fx_date = body.effective_fx_date.clone();
+    let mut pricing_complete: Option<bool> = None;
+    let mut missing_price_tickers: Vec<String> = Vec::new();
+    let mut used_current_fallback = false;
+
+    for cf in &body.cash_flows {
+        if !cf.amount.is_finite() || cf.amount < 0.0 {
+            return Err(ApiError::bad_request(format!(
+                "Invalid cash flow amount {} on {} (must be finite and >= 0).",
+                cf.amount, cf.date
+            )));
+        }
+        let kind_norm = cf.kind.trim().to_ascii_lowercase();
+        if !matches!(
+            kind_norm.as_str(),
+            "deposit" | "withdrawal" | "dividend" | "interest" | "fee" | "tax" | "transfer"
+        ) {
+            return Err(ApiError::bad_request(format!(
+                "Unsupported cash flow kind '{}'. Valid: deposit, withdrawal, dividend, interest, fee, tax, transfer.",
+                cf.kind
+            )));
+        }
+    }
 
     if has_share_or_pos_data {
         holdings_mode = PortfolioHoldingsMode::Shares;
         if positions.is_empty() && position_quantities.as_ref().is_none_or(|q| q.is_empty()) {
             positions = existing_pf.positions.clone();
             position_quantities = existing_pf.position_quantities.clone();
+            used_current_fallback = true;
         }
         if positions.is_empty() && position_quantities.as_ref().is_none_or(|q| q.is_empty()) {
             return Err(ApiError::bad_request(
@@ -820,9 +845,11 @@ pub async fn create_validated_snapshot(
             }
             position_quantities = Some(valid_qtys);
         }
-        // If explicit NAV / marks / FX were not provided, evaluate MTM strictly at `as_of_date`
-        // (point-in-time marks for the supplied actual holdings — never fabricating past holdings).
-        if nav.is_none() || mark_prices.is_none() || fx_rates.is_none() || holdings.is_empty() {
+        let needs_mtm = nav.is_none()
+            || mark_prices.is_none()
+            || fx_rates.is_none()
+            || body.holdings.is_empty();
+        if needs_mtm {
             let effective_rep_ccy = reporting_currency
                 .clone()
                 .or_else(|| existing_pf.reporting_currency.clone())
@@ -860,6 +887,13 @@ pub async fn create_validated_snapshot(
                 Vec::new()
             };
             let custom_instruments = state.store.list_instruments().await.unwrap_or_default();
+            let basis_str = if used_current_fallback
+                && body.as_of_date < nami_core::calendar::latest_market_date()
+            {
+                "current_units_revalued_historically"
+            } else {
+                "historical_snapshot_holdings"
+            };
             let opts = nami_data::valuation::MtmOptions {
                 reporting_currency: effective_rep_ccy,
                 as_of_date: body.as_of_date,
@@ -869,14 +903,14 @@ pub async fn create_validated_snapshot(
                 hypothetical_nav_reporting: None,
                 manual_fx_usd_per_unit: std::collections::HashMap::new(),
                 requested_as_of_date: Some(body.as_of_date),
-                holdings_basis: Some("historical_snapshot_holdings".to_string()),
+                holdings_basis: Some(basis_str.to_string()),
                 holdings_snapshot_id: None,
                 holdings_as_of_date: Some(body.as_of_date.format("%Y-%m-%d").to_string()),
                 curated_snapshot_as_of: None,
                 valuation_unresolved: false,
                 aggregation_conflicts: Vec::new(),
             };
-            if let Ok(val) = nami_data::valuation::evaluate_positions_mtm(
+            match nami_data::valuation::evaluate_positions_mtm(
                 &snap_items,
                 &custom_instruments,
                 &[],
@@ -885,43 +919,74 @@ pub async fn create_validated_snapshot(
             )
             .await
             {
-                if nav.is_none() {
-                    nav = Some(val.nav);
-                }
-                if gross_assets.is_none() {
-                    gross_assets = Some(val.gross_assets);
-                }
-                if total_liabilities.is_none() {
-                    total_liabilities = Some(val.total_liabilities);
-                }
-                if reporting_currency.is_none() {
-                    reporting_currency = Some(val.reporting_currency.clone());
-                }
-                if mark_prices.is_none() {
-                    let mut mp = IndexMap::new();
+                Ok(val) => {
                     for p in &val.positions {
-                        if let Some(px) = p.current_price_local {
-                            mp.insert(p.ticker.clone(), px);
+                        if p.reporting_market_value.is_none()
+                            || matches!(p.pricing_status, nami_core::wealth::PricingStatus::Missing)
+                        {
+                            missing_price_tickers.push(p.ticker.clone());
                         }
                     }
-                    if !mp.is_empty() {
-                        mark_prices = Some(mp);
+                    pricing_complete = Some(
+                        missing_price_tickers.is_empty()
+                            && val.coverage.missing_price_count == 0
+                            && val.coverage.unknown_value_count == 0,
+                    );
+                    if nav.is_none() {
+                        nav = Some(val.nav);
                     }
-                }
-                if fx_rates.is_none() && !val.fx_rates_to_reporting.is_empty() {
-                    fx_rates = Some(val.fx_rates_to_reporting.clone());
-                }
-                if body.holdings.is_empty() {
-                    for p in &val.positions {
-                        if let Some(w) = p.weight_nav {
-                            if w.is_finite() && w.abs() > 1e-9 {
-                                *holdings.entry(p.ticker.clone()).or_insert(0.0) += w;
+                    if gross_assets.is_none() {
+                        gross_assets = Some(val.gross_assets);
+                    }
+                    if total_liabilities.is_none() {
+                        total_liabilities = Some(val.total_liabilities);
+                    }
+                    if reporting_currency.is_none() {
+                        reporting_currency = Some(val.reporting_currency.clone());
+                    }
+                    if mark_prices.is_none() {
+                        let mut mp = IndexMap::new();
+                        for p in &val.positions {
+                            if let Some(px) = p.current_price_local {
+                                mp.insert(p.ticker.clone(), px);
+                            }
+                        }
+                        if !mp.is_empty() {
+                            mark_prices = Some(mp);
+                        }
+                    }
+                    if fx_rates.is_none() && !val.fx_rates_to_reporting.is_empty() {
+                        fx_rates = Some(val.fx_rates_to_reporting.clone());
+                    }
+                    if body.holdings.is_empty() {
+                        for p in &val.positions {
+                            if let Some(w) = p.weight_nav {
+                                if w.is_finite() && w.abs() > 1e-9 {
+                                    *holdings.entry(p.ticker.clone()).or_insert(0.0) += w;
+                                }
                             }
                         }
                     }
+                    if effective_pricing_date.is_none() {
+                        effective_pricing_date = val
+                            .run_manifest
+                            .as_ref()
+                            .and_then(|m| m.effective_pricing_date.clone());
+                    }
+                    if effective_fx_date.is_none() {
+                        effective_fx_date = val
+                            .run_manifest
+                            .as_ref()
+                            .and_then(|m| m.effective_fx_date.clone());
+                    }
+                    valuation_manifest = val.run_manifest;
                 }
-                valuation_manifest = val.run_manifest;
+                Err(_) => {
+                    pricing_complete = Some(false);
+                }
             }
+        } else {
+            pricing_complete = Some(true);
         }
         if !body.holdings.is_empty() {
             holdings = body.holdings.clone();
@@ -933,6 +998,18 @@ pub async fn create_validated_snapshot(
         }
         holdings = valid_holdings;
     }
+
+    let snapshot_provenance = body.snapshot_provenance.clone().or_else(|| {
+        if used_current_fallback && body.as_of_date < nami_core::calendar::latest_market_date() {
+            Some("backfilled_from_current".to_string())
+        } else {
+            Some("recorded_point_in_time".to_string())
+        }
+    });
+    let corporate_action_basis = body
+        .corporate_action_basis
+        .clone()
+        .or_else(|| Some("split_adjusted_current".to_string()));
 
     let mut snap = PortfolioSnapshotRecord {
         id: "pending".to_string(),
@@ -949,6 +1026,12 @@ pub async fn create_validated_snapshot(
         mark_prices,
         fx_rates,
         cash_flows: body.cash_flows,
+        corporate_action_basis,
+        snapshot_provenance,
+        effective_pricing_date,
+        effective_fx_date,
+        pricing_complete,
+        missing_price_tickers,
         valuation_manifest,
         notes: body.notes,
         created_at: Utc::now(),

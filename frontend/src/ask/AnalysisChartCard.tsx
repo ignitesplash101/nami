@@ -1,10 +1,10 @@
-/** Shared interactive SVG chart renderer for `nami-chart-v1` specs inside Nami Web. */
-import { Download, Table as TableIcon } from "lucide-react";
-import { useRef, useState } from "react";
+/** Shared interactive SVG chart renderer for `nami-chart-v1` specs inside Nami Web (Phase 74). */
+import { Download, GitBranch, Maximize2, MessageSquare, ShieldAlert, Table as TableIcon, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
 import { fmtCoveragePct, fmtSignedMoney } from "../wealthFormat";
-import type { AnalysisChartSpec, SensitivityHeatmapCell } from "./askApi";
+import type { AnalysisChartSpec, SelectionContext, SensitivityHeatmapCell } from "./askApi";
 import { exportChartSpecToCsv, exportChartSvgToPng } from "./exportChartPng";
 
 export interface ChartSelectionEvent {
@@ -13,22 +13,83 @@ export interface ChartSelectionEvent {
   label: string;
   summary: string;
   cell?: SensitivityHeatmapCell;
+  selectionContext: SelectionContext;
+}
+
+/** Adaptive AA-contrast heatmap palette: always pairs dark saturated fills with #ffffff text
+ * and light pastel fills with #0f172a text — never dark labels on dark red in either theme. */
+export function heatmapCellStyle(pnlPct: number, maxAbs: number): { fill: string; textColor: string; mutedColor: string } {
+  const ratio = Math.min(1, Math.abs(pnlPct) / Math.max(0.02, maxAbs));
+  if (pnlPct < 0) {
+    if (ratio >= 0.68) return { fill: "#991b1b", textColor: "#ffffff", mutedColor: "#fecaca" };
+    if (ratio >= 0.42) return { fill: "#b91c1c", textColor: "#ffffff", mutedColor: "#fee2e2" };
+    if (ratio >= 0.22) return { fill: "#dc2626", textColor: "#ffffff", mutedColor: "#fee2e2" };
+    if (ratio >= 0.08) return { fill: "#fecaca", textColor: "#0f172a", mutedColor: "#450a0a" };
+    return { fill: "#fee2e2", textColor: "#0f172a", mutedColor: "#450a0a" };
+  }
+  if (pnlPct > 0) {
+    if (ratio >= 0.68) return { fill: "#065f46", textColor: "#ffffff", mutedColor: "#d1fae5" };
+    if (ratio >= 0.42) return { fill: "#047857", textColor: "#ffffff", mutedColor: "#d1fae5" };
+    if (ratio >= 0.22) return { fill: "#059669", textColor: "#ffffff", mutedColor: "#ecfdf5" };
+    if (ratio >= 0.08) return { fill: "#bbf7d0", textColor: "#0f172a", mutedColor: "#064e3b" };
+    return { fill: "#dcfce7", textColor: "#0f172a", mutedColor: "#064e3b" };
+  }
+  return { fill: "#e2e8f0", textColor: "#0f172a", mutedColor: "#334155" };
 }
 
 export function AnalysisChartCard({
   spec,
+  analysisId,
+  compact = false,
+  selectedMarkId,
   onSelectMark,
-  onBranchFromCell
+  onExplainSelection,
+  onBranchFromCell,
+  onCompareSelection,
+  onReviewSelection
 }: {
   spec: AnalysisChartSpec;
+  analysisId?: string | null;
+  compact?: boolean;
+  selectedMarkId?: string | null;
   onSelectMark?: (sel: ChartSelectionEvent) => void;
-  onBranchFromCell?: (cell: SensitivityHeatmapCell) => void;
+  onExplainSelection?: (sel: ChartSelectionEvent) => void;
+  onBranchFromCell?: (cell: SensitivityHeatmapCell, ctx: SelectionContext) => void;
+  onCompareSelection?: (sel: ChartSelectionEvent) => void;
+  onReviewSelection?: (sel: ChartSelectionEvent) => void;
 }) {
   const { lang } = useLanguage();
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [showTable, setShowTable] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [selected, setSelected] = useState<ChartSelectionEvent | null>(null);
   const [exportErr, setExportErr] = useState<string | null>(null);
+
+  // Clear local selection when the chart or run changes so stale marks never bleed across runs.
+  useEffect(() => {
+    setSelected(null);
+  }, [spec.chart_id, spec.run_id]);
+
+  function makeContext(
+    markType: string,
+    markId: string,
+    cell?: SensitivityHeatmapCell
+  ): SelectionContext {
+    return {
+      analysis_id: analysisId ?? null,
+      run_id: spec.run_id,
+      chart_id: spec.chart_id,
+      chart_version: typeof spec.chart_version === "number" ? spec.chart_version : 1,
+      mark_type: markType,
+      mark_id: markId,
+      row_idx: cell ? cell.row_idx : null,
+      col_idx: cell ? cell.col_idx : null,
+      x_factor: cell ? cell.x_factor : null,
+      x_shock_native: cell ? cell.x_shock_native : null,
+      y_factor: cell ? cell.y_factor : null,
+      y_shock_native: cell ? cell.y_shock_native : null
+    };
+  }
 
   function pick(ev: ChartSelectionEvent) {
     setSelected(ev);
@@ -39,7 +100,7 @@ export function AnalysisChartCard({
     setExportErr(null);
     if (!svgRef.current) return;
     try {
-      await exportChartSvgToPng(svgRef.current, `${spec.run_id}-${spec.chart_type}`);
+      await exportChartSvgToPng(svgRef.current, `${spec.run_id}-${spec.chart_type}`, spec);
     } catch (e) {
       setExportErr(e instanceof Error ? e.message : "PNG export failed.");
     }
@@ -47,9 +108,481 @@ export function AnalysisChartCard({
 
   const p = spec.provenance;
   const ccy = spec.reporting_currency;
+  const activeSelId = selected?.id ?? selectedMarkId ?? null;
+
+  function renderChartVisual(isExpandedView: boolean) {
+    if (spec.data_requirement) {
+      return (
+        <div className="wm-alert" role="status" style={{ marginTop: 8, fontSize: "0.8rem" }}>
+          <strong>{lang === "ja" ? "データ要件" : "Data required"}:</strong> {spec.data_requirement}
+        </div>
+      );
+    }
+
+    if (spec.chart_type === "pnl_waterfall" && spec.waterfall_bars.length > 0) {
+      const bars = spec.waterfall_bars;
+      const W = 640;
+      const rowH = 27;
+      const H = Math.max(170, bars.length * rowH + 28);
+      const padL = 136;
+      const padR = 148;
+      const trackW = W - padL - padR;
+      const lo = Math.min(0, spec.value_domain[0] ?? -0.05);
+      const hi = Math.max(0.005, spec.value_domain[1] ?? 0.05);
+      const span = Math.max(1e-6, hi - lo);
+      const toX = (v: number) => padL + ((v - lo) / span) * trackW;
+      const zeroX = toX(0);
+      return (
+        <svg ref={isExpandedView ? undefined : svgRef} className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={spec.title}>
+          <line x1={zeroX} y1={8} x2={zeroX} y2={H - 10} stroke="var(--line-strong)" strokeDasharray="3 3" />
+          {bars.map((b, idx) => {
+            const y = 12 + idx * rowH;
+            const x1 = toX(Math.min(b.start_pct, b.end_pct));
+            const x2 = toX(Math.max(b.start_pct, b.end_pct));
+            const w = Math.max(3, x2 - x1);
+            const fill = b.is_total
+              ? "var(--accent)"
+              : b.is_residual
+                ? "var(--warn)"
+                : b.delta_pct < 0
+                  ? "var(--down)"
+                  : "var(--up)";
+            const pct = `${b.delta_pct >= 0 ? "+" : ""}${(b.delta_pct * 100).toFixed(2)}%`;
+            const valTxt =
+              b.delta_reporting != null ? `${pct} · ${fmtSignedMoney(b.delta_reporting, ccy, true)}` : pct;
+            const isSel = activeSelId === b.id;
+            const selectBar = () =>
+              pick({
+                kind: "bar",
+                id: b.id,
+                label: b.label,
+                summary: `${b.label}: ${valTxt}`,
+                selectionContext: makeContext("waterfall_bar", b.id)
+              });
+            return (
+              <g
+                key={b.id}
+                tabIndex={0}
+                role="button"
+                aria-pressed={isSel}
+                aria-label={`${b.label}: ${valTxt}`}
+                style={{ cursor: "pointer" }}
+                onClick={selectBar}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    selectBar();
+                  }
+                }}
+              >
+                <text x={padL - 8} y={y + 13} textAnchor="end" fill="var(--text)" fontSize={11} fontWeight={isSel ? 700 : 400}>
+                  {b.label.slice(0, 19)}
+                </text>
+                <rect
+                  x={x1}
+                  y={y}
+                  width={w}
+                  height={18}
+                  rx={3}
+                  fill={fill}
+                  stroke={isSel ? "var(--text)" : "none"}
+                  strokeWidth={isSel ? 2 : 0}
+                />
+                <text x={W - padR + 8} y={y + 13} textAnchor="start" fill="var(--muted)" fontSize={11}>
+                  {valTxt}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      );
+    }
+
+    if (spec.chart_type === "risk_vs_capital_scatter" && spec.scatter_points.length > 0) {
+      const pts = spec.scatter_points;
+      const W = 640;
+      const H = 285;
+      const padL = 56;
+      const padR = 24;
+      const padT = 18;
+      const padB = 38;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const maxV =
+        Math.max(0.05, ...pts.map((pt) => Math.max(Math.abs(pt.capital_weight), Math.abs(pt.risk_share)))) * 1.14;
+      const toX = (v: number) => padL + (Math.max(0, v) / maxV) * plotW;
+      const toY = (v: number) => padT + plotH - (Math.max(0, v) / maxV) * plotH;
+      return (
+        <svg ref={isExpandedView ? undefined : svgRef} className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={spec.title}>
+          <rect x={padL} y={padT} width={plotW} height={plotH} fill="none" stroke="var(--line)" />
+          <line
+            x1={toX(0)}
+            y1={toY(0)}
+            x2={toX(maxV)}
+            y2={toY(maxV)}
+            stroke="var(--line-strong)"
+            strokeDasharray="4 4"
+          />
+          <text x={padL + plotW / 2} y={H - 8} textAnchor="middle" fill="var(--muted)" fontSize={11}>
+            {lang === "ja" ? "構成比 (%)" : "Capital Weight (%)"}
+          </text>
+          <text
+            x={14}
+            y={padT + plotH / 2}
+            textAnchor="middle"
+            fill="var(--muted)"
+            fontSize={11}
+            transform={`rotate(-90 14 ${padT + plotH / 2})`}
+          >
+            {lang === "ja" ? "リスク寄与 (%)" : "Risk Share (%)"}
+          </text>
+          {pts.map((pt) => {
+            const cx = toX(pt.capital_weight);
+            const cy = toY(pt.risk_share);
+            const isSel = activeSelId === pt.ticker || activeSelId === pt.id;
+            const fill =
+              pt.risk_to_capital_ratio > 1.15
+                ? "var(--down)"
+                : pt.risk_to_capital_ratio < 0.85
+                  ? "var(--up)"
+                  : "var(--accent)";
+            const summary = `${pt.ticker}: ${(pt.capital_weight * 100).toFixed(2)}% wt → ${(pt.risk_share * 100).toFixed(2)}% risk (${pt.risk_to_capital_ratio.toFixed(2)}×)`;
+            const selectPt = () =>
+              pick({
+                kind: "ticker",
+                id: pt.ticker,
+                label: pt.ticker,
+                summary,
+                selectionContext: makeContext("scatter_point", pt.ticker)
+              });
+            return (
+              <g
+                key={pt.id}
+                tabIndex={0}
+                role="button"
+                aria-pressed={isSel}
+                aria-label={summary}
+                style={{ cursor: "pointer" }}
+                onClick={selectPt}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    selectPt();
+                  }
+                }}
+              >
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={isSel ? 8 : 6}
+                  fill={fill}
+                  stroke={isSel ? "var(--text)" : "var(--bg)"}
+                  strokeWidth={isSel ? 2.5 : 1.5}
+                />
+                <text x={cx + 9} y={cy + 4} fill="var(--text)" fontSize={10.5} fontWeight={isSel ? 700 : 500}>
+                  {pt.ticker}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      );
+    }
+
+    if (spec.chart_type === "sensitivity_heatmap" && spec.heatmap) {
+      const hm = spec.heatmap;
+      const cols = hm.x_steps_label.length;
+      const rows = hm.y_steps_label.length;
+      const narrow = compact && !isExpandedView;
+      const cellW = narrow ? 66 : 100;
+      const cellH = narrow ? 38 : 48;
+      const padL = narrow ? 72 : 96;
+      const padT = 44;
+      const W = padL + cols * cellW + 16;
+      const H = padT + rows * cellH + 22;
+      const maxAbs = Math.max(0.02, ...hm.cells.map((c) => Math.abs(c.pnl_pct)));
+
+      const selectCell = (c: SensitivityHeatmapCell) => {
+        const pct = `${c.pnl_pct >= 0 ? "+" : ""}${(c.pnl_pct * 100).toFixed(2)}%`;
+        const money = c.pnl_reporting != null ? fmtSignedMoney(c.pnl_reporting, ccy, true) : "";
+        const badges = [
+          c.is_worst ? "★ Worst" : "",
+          c.is_best ? "◆ Best" : "",
+          c.is_exact_parent ? "● Parent" : c.is_nearest_parent ? "◎ Nearest" : ""
+        ]
+          .filter(Boolean)
+          .join(" ");
+        const id = `cell_${c.row_idx}_${c.col_idx}`;
+        const label = `${c.x_factor} ${c.x_label} / ${c.y_factor} ${c.y_label}`;
+        pick({
+          kind: "heatmap_cell",
+          id,
+          label,
+          summary: `${label}: ${pct}${money ? ` (${money})` : ""}${badges ? ` [${badges}]` : ""}`,
+          cell: c,
+          selectionContext: makeContext("heatmap_cell", id, c)
+        });
+      };
+
+      const moveGridSelection = (r: number, c: number) => {
+        const nr = Math.max(0, Math.min(rows - 1, r));
+        const nc = Math.max(0, Math.min(cols - 1, c));
+        const target = hm.cells.find((cell) => cell.row_idx === nr && cell.col_idx === nc);
+        if (target) selectCell(target);
+      };
+
+      return (
+        <div>
+          {/* True parent baseline strip kept strictly distinct from nearest grid point */}
+          {hm.parent_baseline_pnl_pct != null ? (
+            <div className="wm-inline-row" style={{ gap: 8, flexWrap: "wrap", fontSize: "0.74rem", marginBottom: 6 }}>
+              <span className="meta-pill" style={{ whiteSpace: "normal", textAlign: "left" }}>
+                {lang === "ja" ? "親ベースライン:" : "True parent:"}{" "}
+                <strong>
+                  {hm.parent_x_label ? `${hm.x_factor} ${hm.parent_x_label}` : hm.x_factor} ·{" "}
+                  {hm.parent_y_label ? `${hm.y_factor} ${hm.parent_y_label}` : hm.y_factor} →{" "}
+                  {hm.parent_baseline_pnl_pct >= 0 ? "+" : ""}
+                  {(hm.parent_baseline_pnl_pct * 100).toFixed(2)}%
+                  {hm.parent_baseline_pnl_reporting != null
+                    ? ` (${fmtSignedMoney(hm.parent_baseline_pnl_reporting, ccy, true)})`
+                    : ""}
+                </strong>
+              </span>
+              {hm.parent_exact_on_grid === false ? (
+                <span className="muted">
+                  {lang === "ja"
+                    ? "◎ 印はグリッド上の最近傍セル（親の厳密座標とは異なります）"
+                    : "◎ marks nearest grid point (exact parent lies off-grid)"}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Scale & non-color indicator legend */}
+          <div className="wm-inline-row" style={{ gap: 10, flexWrap: "wrap", fontSize: "0.71rem", marginBottom: 6 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <span style={{ width: 10, height: 10, borderRadius: 2, background: "#991b1b", display: "inline-block" }} />
+              {lang === "ja" ? "大損失" : "Deep loss"}
+              <span style={{ width: 10, height: 10, borderRadius: 2, background: "#fee2e2", border: "1px solid var(--line)", display: "inline-block", marginLeft: 4 }} />
+              0%
+              <span style={{ width: 10, height: 10, borderRadius: 2, background: "#065f46", display: "inline-block", marginLeft: 4 }} />
+              {lang === "ja" ? "上昇" : "Gain"}
+            </span>
+            <span className="muted">
+              ★ {lang === "ja" ? "最悪" : "Worst"} · ◆ {lang === "ja" ? "最良" : "Best"} ·{" "}
+              {hm.parent_exact_on_grid === false
+                ? lang === "ja"
+                  ? "◎ 最近傍"
+                  : "◎ Nearest"
+                : lang === "ja"
+                  ? "● 親ケース"
+                  : "● Parent"}
+            </span>
+          </div>
+
+          <svg
+            ref={isExpandedView ? undefined : svgRef}
+            className="wm-svg"
+            viewBox={`0 0 ${W} ${H}`}
+            role="grid"
+            aria-label={spec.title}
+          >
+            <text x={padL + (cols * cellW) / 2} y={14} textAnchor="middle" fill="var(--muted)" fontSize={11.5} fontWeight={600}>
+              {hm.x_factor} ({hm.x_factor_label})
+            </text>
+            {hm.x_steps_label.map((lbl, ci) => (
+              <text key={lbl} x={padL + ci * cellW + cellW / 2} y={34} textAnchor="middle" fill="var(--text)" fontSize={11}>
+                {lbl}
+              </text>
+            ))}
+            {hm.y_steps_label.map((lbl, ri) => (
+              <text
+                key={lbl}
+                x={padL - 8}
+                y={padT + ri * cellH + cellH / 2 + 4}
+                textAnchor="end"
+                fill="var(--text)"
+                fontSize={11}
+              >
+                {hm.y_factor} {lbl}
+              </text>
+            ))}
+            {hm.cells.map((c) => {
+              const x = padL + c.col_idx * cellW + 2;
+              const y = padT + c.row_idx * cellH + 2;
+              const cellId = `cell_${c.row_idx}_${c.col_idx}`;
+              const isSel = activeSelId === cellId;
+              const style = heatmapCellStyle(c.pnl_pct, maxAbs);
+              const stroke = isSel
+                ? "var(--accent)"
+                : c.is_worst
+                  ? "#fbbf24"
+                  : c.is_exact_parent || c.is_nearest_parent
+                    ? "#38bdf8"
+                    : "var(--line)";
+              const pct = `${c.pnl_pct >= 0 ? "+" : ""}${(c.pnl_pct * 100).toFixed(2)}%`;
+              const sub =
+                c.pnl_reporting != null ? fmtSignedMoney(c.pnl_reporting, ccy, true) : c.top_driver_ticker ?? "";
+              const badge = c.is_worst
+                ? "★"
+                : c.is_best
+                  ? "◆"
+                  : c.is_exact_parent
+                    ? "●"
+                    : c.is_nearest_parent
+                      ? "◎"
+                      : "";
+              return (
+                <g
+                  key={cellId}
+                  tabIndex={0}
+                  role="gridcell"
+                  aria-selected={isSel}
+                  aria-label={`Row ${c.row_idx} Col ${c.col_idx}: ${c.x_factor} ${c.x_label}, ${c.y_factor} ${c.y_label}, ${pct}${sub ? ` (${sub})` : ""}`}
+                  style={{ cursor: "pointer" }}
+                  onClick={() => selectCell(c)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      selectCell(c);
+                    } else if (e.key === "ArrowRight") {
+                      e.preventDefault();
+                      moveGridSelection(c.row_idx, c.col_idx + 1);
+                    } else if (e.key === "ArrowLeft") {
+                      e.preventDefault();
+                      moveGridSelection(c.row_idx, c.col_idx - 1);
+                    } else if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      moveGridSelection(c.row_idx + 1, c.col_idx);
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      moveGridSelection(c.row_idx - 1, c.col_idx);
+                    }
+                  }}
+                >
+                  <rect
+                    x={x}
+                    y={y}
+                    width={cellW - 4}
+                    height={cellH - 4}
+                    rx={5}
+                    fill={style.fill}
+                    stroke={stroke}
+                    strokeWidth={isSel ? 3 : c.is_worst || c.is_exact_parent || c.is_nearest_parent ? 2.2 : 1}
+                    strokeDasharray={c.is_nearest_parent && !c.is_exact_parent && !isSel ? "4 2" : undefined}
+                  />
+                  <text
+                    x={x + (cellW - 4) / 2}
+                    y={narrow ? y + (cellH - 4) / 2 + 4 : y + 19}
+                    textAnchor="middle"
+                    fill={style.textColor}
+                    fontSize={narrow ? 11 : 11.5}
+                    fontWeight={700}
+                  >
+                    {pct}
+                    {narrow && badge ? ` ${badge}` : ""}
+                  </text>
+                  {!narrow ? (
+                    <text x={x + (cellW - 4) / 2} y={y + 34} textAnchor="middle" fill={style.mutedColor} fontSize={9.8} fontWeight={500}>
+                      {sub}
+                      {badge ? ` ${badge}` : ""}
+                    </text>
+                  ) : null}
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+      );
+    }
+
+    if (spec.series.length > 0 && spec.series[0].points.length > 0) {
+      const pts = spec.series[0].points;
+      const W = 640;
+      const rowH = 32;
+      const H = Math.max(140, pts.length * rowH + 24);
+      const padL = 160;
+      const padR = 148;
+      const trackW = W - padL - padR;
+      const lo = Math.min(0, ...pts.map((pt) => pt.value));
+      const hi = Math.max(0.01, ...pts.map((pt) => pt.value));
+      const span = Math.max(1e-6, hi - lo);
+      const toX = (v: number) => padL + ((v - lo) / span) * trackW;
+      const zeroX = toX(0);
+      return (
+        <svg ref={isExpandedView ? undefined : svgRef} className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={spec.title}>
+          <line x1={zeroX} y1={8} x2={zeroX} y2={H - 8} stroke="var(--line-strong)" />
+          {pts.map((pt, idx) => {
+            const y = 12 + idx * rowH;
+            const x1 = Math.min(zeroX, toX(pt.value));
+            const x2 = Math.max(zeroX, toX(pt.value));
+            const w = Math.max(4, x2 - x1);
+            const isSel = activeSelId === pt.id;
+            const fill = pt.infeasible
+              ? "var(--warn)"
+              : pt.color_role === "loss"
+                ? "var(--down)"
+                : pt.color_role === "gain"
+                  ? "var(--up)"
+                  : "var(--accent)";
+            const lbl = pt.detail || `${(pt.value * 100).toFixed(2)}%`;
+            const selectPt = () =>
+              pick({
+                kind: "series",
+                id: pt.id,
+                label: pt.label,
+                summary: `${pt.label}: ${lbl}`,
+                selectionContext: makeContext("comparison_row", pt.id)
+              });
+            return (
+              <g
+                key={pt.id}
+                tabIndex={0}
+                role="button"
+                aria-pressed={isSel}
+                aria-label={`${pt.label}: ${lbl}`}
+                style={{ cursor: "pointer" }}
+                onClick={selectPt}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    selectPt();
+                  }
+                }}
+              >
+                <text x={padL - 8} y={y + 15} textAnchor="end" fill="var(--text)" fontSize={11.5} fontWeight={isSel ? 700 : 400}>
+                  {pt.label.slice(0, 22)}
+                </text>
+                <rect
+                  x={x1}
+                  y={y}
+                  width={w}
+                  height={20}
+                  rx={4}
+                  fill={fill}
+                  stroke={isSel ? "var(--text)" : pt.infeasible ? "var(--down)" : "none"}
+                  strokeWidth={isSel ? 2 : 1}
+                  strokeDasharray={pt.infeasible ? "3 2" : undefined}
+                />
+                <text x={W - padR + 8} y={y + 15} textAnchor="start" fill="var(--muted)" fontSize={11}>
+                  {lbl}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      );
+    }
+
+    return (
+      <p className="muted" style={{ fontSize: "0.8rem" }}>
+        {lang === "ja" ? "このビューに表示できるデータがありません。" : "No chartable series available for this run."}
+      </p>
+    );
+  }
 
   return (
-    <div className="result-card" style={{ marginTop: 10 }}>
+    <div className="result-card" style={{ marginTop: 8 }}>
       <div className="wm-inline-row" style={{ justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
         <div>
           <h4 style={{ margin: 0 }}>{spec.title}</h4>
@@ -57,7 +590,16 @@ export function AnalysisChartCard({
             {spec.subtitle}
           </p>
         </div>
-        <div className="wm-inline-row" style={{ gap: 6 }}>
+        <div className="wm-inline-row" style={{ gap: 5 }}>
+          <button
+            type="button"
+            className="ghost-button"
+            onClick={() => setExpanded(true)}
+            title={lang === "ja" ? "チャートを拡大表示" : "Expand chart"}
+            aria-label={lang === "ja" ? "チャートを拡大表示" : "Expand chart"}
+          >
+            <Maximize2 size={13} aria-hidden="true" />
+          </button>
           <button
             type="button"
             className={`wm-tab${showTable ? " is-active" : ""}`}
@@ -74,301 +616,117 @@ export function AnalysisChartCard({
         </div>
       </div>
 
-      <div className="wm-inline-row" style={{ gap: 6, marginBottom: 8, flexWrap: "wrap", fontSize: "0.72rem" }}>
+      <div className="wm-inline-row" style={{ gap: 5, marginBottom: 8, flexWrap: "wrap", fontSize: "0.72rem" }}>
         <span className="meta-pill">{p.scope_label}</span>
         <span className="meta-pill">
           {ccy}
           {p.presentation_only_fx_translated ? (lang === "ja" ? " (為替換算)" : " (FX translated)") : ""}
         </span>
+        {p.horizon ? <span className="meta-pill">{p.horizon}</span> : null}
         {p.effective_pricing_date ? <span className="meta-pill">Px {p.effective_pricing_date}</span> : null}
+        {p.effective_fx_date ? <span className="meta-pill">FX {p.effective_fx_date}</span> : null}
         {p.effective_factor_date ? <span className="meta-pill">Factor {p.effective_factor_date}</span> : null}
         {p.proxy_coverage_pct != null && p.proxy_coverage_pct > 0 ? (
           <span className="meta-pill">Proxy {fmtCoveragePct(p.proxy_coverage_pct)}</span>
         ) : null}
-        {p.valuation_unresolved ? (
-          <span className="meta-pill down">{lang === "ja" ? "未解決重複あり" : "Unresolved overlap"}</span>
+        {p.data_complete === false || p.valuation_unresolved ? (
+          <span className="meta-pill down">
+            {p.excluded_balance_count
+              ? lang === "ja"
+                ? `未含残高 ${p.excluded_balance_count}件`
+                : `${p.excluded_balance_count} excluded balance(s)`
+              : lang === "ja"
+                ? "未解決重複あり"
+                : "Incomplete / Unresolved"}
+          </span>
+        ) : null}
+        {p.fx_verified === false ? (
+          <span className="meta-pill down">{lang === "ja" ? "未検証FX" : "Unverified FX"}</span>
         ) : null}
         {p.unknown_value_count > 0 ? (
           <span className="meta-pill down">{p.unknown_value_count} unknown-value</span>
         ) : null}
       </div>
 
-      {spec.chart_type === "pnl_waterfall" && spec.waterfall_bars.length > 0 ? (
-        (() => {
-          const bars = spec.waterfall_bars;
-          const W = 640;
-          const rowH = 26;
-          const H = Math.max(170, bars.length * rowH + 28);
-          const padL = 136;
-          const padR = 136;
-          const trackW = W - padL - padR;
-          const lo = Math.min(0, spec.value_domain[0] ?? -0.05);
-          const hi = Math.max(0.005, spec.value_domain[1] ?? 0.05);
-          const span = Math.max(1e-6, hi - lo);
-          const toX = (v: number) => padL + ((v - lo) / span) * trackW;
-          const zeroX = toX(0);
-          return (
-            <svg ref={svgRef} className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={spec.title}>
-              <line x1={zeroX} y1={8} x2={zeroX} y2={H - 10} stroke="var(--line-strong)" strokeDasharray="3 3" />
-              {bars.map((b, idx) => {
-                const y = 12 + idx * rowH;
-                const x1 = toX(Math.min(b.start_pct, b.end_pct));
-                const x2 = toX(Math.max(b.start_pct, b.end_pct));
-                const w = Math.max(3, x2 - x1);
-                const fill = b.is_total
-                  ? "var(--accent)"
-                  : b.is_residual
-                    ? "var(--warn)"
-                    : b.delta_pct < 0
-                      ? "var(--down)"
-                      : "var(--up)";
-                const pct = `${b.delta_pct >= 0 ? "+" : ""}${(b.delta_pct * 100).toFixed(2)}%`;
-                const valTxt =
-                  b.delta_reporting != null ? `${pct} · ${fmtSignedMoney(b.delta_reporting, ccy, true)}` : pct;
-                return (
-                  <g
-                    key={b.id}
-                    tabIndex={0}
-                    style={{ cursor: "pointer" }}
-                    onClick={() => pick({ kind: "bar", id: b.id, label: b.label, summary: `${b.label}: ${valTxt}` })}
-                  >
-                    <text x={padL - 8} y={y + 13} textAnchor="end" fill="var(--ink)" fontSize={11}>
-                      {b.label.slice(0, 19)}
-                    </text>
-                    <rect x={x1} y={y} width={w} height={18} rx={3} fill={fill} />
-                    <text x={W - padR + 8} y={y + 13} textAnchor="start" fill="var(--ink-muted)" fontSize={11}>
-                      {valTxt}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-          );
-        })()
-      ) : spec.chart_type === "risk_vs_capital_scatter" && spec.scatter_points.length > 0 ? (
-        (() => {
-          const pts = spec.scatter_points;
-          const W = 640;
-          const H = 280;
-          const padL = 52;
-          const padR = 24;
-          const padT = 16;
-          const padB = 34;
-          const plotW = W - padL - padR;
-          const plotH = H - padT - padB;
-          const maxV =
-            Math.max(0.05, ...pts.map((pt) => Math.max(Math.abs(pt.capital_weight), Math.abs(pt.risk_share)))) * 1.12;
-          const toX = (v: number) => padL + (Math.max(0, v) / maxV) * plotW;
-          const toY = (v: number) => padT + plotH - (Math.max(0, v) / maxV) * plotH;
-          return (
-            <svg ref={svgRef} className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={spec.title}>
-              <rect x={padL} y={padT} width={plotW} height={plotH} fill="none" stroke="var(--line)" />
-              <line
-                x1={toX(0)}
-                y1={toY(0)}
-                x2={toX(maxV)}
-                y2={toY(maxV)}
-                stroke="var(--line-strong)"
-                strokeDasharray="4 4"
-              />
-              <text x={padL + plotW / 2} y={H - 8} textAnchor="middle" fill="var(--ink-muted)" fontSize={11}>
-                {lang === "ja" ? "構成比 (%)" : "Capital Weight (%)"}
-              </text>
-              {pts.map((pt) => {
-                const cx = toX(pt.capital_weight);
-                const cy = toY(pt.risk_share);
-                const fill =
-                  pt.risk_to_capital_ratio > 1.15
-                    ? "var(--down)"
-                    : pt.risk_to_capital_ratio < 0.85
-                      ? "var(--up)"
-                      : "var(--accent)";
-                return (
-                  <g
-                    key={pt.id}
-                    tabIndex={0}
-                    style={{ cursor: "pointer" }}
-                    onClick={() =>
-                      pick({
-                        kind: "ticker",
-                        id: pt.ticker,
-                        label: pt.ticker,
-                        summary: `${pt.ticker}: ${(pt.capital_weight * 100).toFixed(2)}% wt → ${(pt.risk_share * 100).toFixed(2)}% risk (${pt.risk_to_capital_ratio.toFixed(2)}×)`
-                      })
-                    }
-                  >
-                    <circle cx={cx} cy={cy} r={6} fill={fill} stroke="var(--bg)" strokeWidth={1.5} />
-                    <text x={cx + 8} y={cy + 4} fill="var(--ink)" fontSize={10.5}>
-                      {pt.ticker}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-          );
-        })()
-      ) : spec.chart_type === "sensitivity_heatmap" && spec.heatmap ? (
-        (() => {
-          const hm = spec.heatmap;
-          const cols = hm.x_steps_label.length;
-          const rows = hm.y_steps_label.length;
-          const cellW = 92;
-          const cellH = 44;
-          const padL = 86;
-          const padT = 40;
-          const W = padL + cols * cellW + 14;
-          const H = padT + rows * cellH + 18;
-          const maxAbs = Math.max(0.02, ...hm.cells.map((c) => Math.abs(c.pnl_pct)));
-          return (
-            <svg ref={svgRef} className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={spec.title}>
-              <text x={padL + (cols * cellW) / 2} y={14} textAnchor="middle" fill="var(--ink-muted)" fontSize={11.5}>
-                {hm.x_factor} ({hm.x_factor_label})
-              </text>
-              {hm.x_steps_label.map((lbl, ci) => (
-                <text key={lbl} x={padL + ci * cellW + cellW / 2} y={32} textAnchor="middle" fill="var(--ink)" fontSize={11}>
-                  {lbl}
-                </text>
-              ))}
-              {hm.y_steps_label.map((lbl, ri) => (
-                <text
-                  key={lbl}
-                  x={padL - 8}
-                  y={padT + ri * cellH + cellH / 2 + 4}
-                  textAnchor="end"
-                  fill="var(--ink)"
-                  fontSize={11}
-                >
-                  {hm.y_factor} {lbl}
-                </text>
-              ))}
-              {hm.cells.map((c) => {
-                const x = padL + c.col_idx * cellW + 2;
-                const y = padT + c.row_idx * cellH + 2;
-                const intensity = Math.min(0.82, 0.14 + (Math.abs(c.pnl_pct) / maxAbs) * 0.65);
-                const fill =
-                  c.pnl_pct < 0
-                    ? `rgba(220, 38, 38, ${intensity.toFixed(2)})`
-                    : `rgba(5, 150, 105, ${intensity.toFixed(2)})`;
-                const stroke = c.is_worst ? "var(--down)" : c.is_reference ? "var(--accent)" : "var(--line)";
-                const pct = `${c.pnl_pct >= 0 ? "+" : ""}${(c.pnl_pct * 100).toFixed(2)}%`;
-                const sub =
-                  c.pnl_reporting != null ? fmtSignedMoney(c.pnl_reporting, ccy, true) : c.top_driver_ticker ?? "";
-                return (
-                  <g
-                    key={`${c.row_idx}_${c.col_idx}`}
-                    tabIndex={0}
-                    style={{ cursor: "pointer" }}
-                    onClick={() =>
-                      pick({
-                        kind: "heatmap_cell",
-                        id: `cell_${c.row_idx}_${c.col_idx}`,
-                        label: `${c.x_factor} ${c.x_label} / ${c.y_factor} ${c.y_label}`,
-                        summary: `${c.x_factor} ${c.x_label}, ${c.y_factor} ${c.y_label}: ${pct}${sub ? ` (${sub})` : ""}${c.is_worst ? " [WORST]" : c.is_reference ? " [REF]" : ""}`,
-                        cell: c
-                      })
-                    }
-                  >
-                    <rect
-                      x={x}
-                      y={y}
-                      width={cellW - 4}
-                      height={cellH - 4}
-                      rx={5}
-                      fill={fill}
-                      stroke={stroke}
-                      strokeWidth={c.is_worst || c.is_reference ? 2.2 : 1}
-                    />
-                    <text
-                      x={x + (cellW - 4) / 2}
-                      y={y + 18}
-                      textAnchor="middle"
-                      fill="var(--ink)"
-                      fontSize={11.5}
-                      fontWeight={600}
-                    >
-                      {pct}
-                    </text>
-                    <text x={x + (cellW - 4) / 2} y={y + 32} textAnchor="middle" fill="var(--ink)" fontSize={9.5}>
-                      {sub}
-                      {c.is_worst ? " ★" : c.is_reference ? " ●" : ""}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-          );
-        })()
-      ) : spec.series.length > 0 && spec.series[0].points.length > 0 ? (
-        (() => {
-          const pts = spec.series[0].points;
-          const W = 640;
-          const rowH = 32;
-          const H = Math.max(140, pts.length * rowH + 24);
-          const padL = 160;
-          const padR = 148;
-          const trackW = W - padL - padR;
-          const lo = Math.min(0, ...pts.map((pt) => pt.value));
-          const hi = Math.max(0.01, ...pts.map((pt) => pt.value));
-          const span = Math.max(1e-6, hi - lo);
-          const toX = (v: number) => padL + ((v - lo) / span) * trackW;
-          const zeroX = toX(0);
-          return (
-            <svg ref={svgRef} className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={spec.title}>
-              <line x1={zeroX} y1={8} x2={zeroX} y2={H - 8} stroke="var(--line-strong)" />
-              {pts.map((pt, idx) => {
-                const y = 12 + idx * rowH;
-                const x1 = Math.min(zeroX, toX(pt.value));
-                const x2 = Math.max(zeroX, toX(pt.value));
-                const w = Math.max(4, x2 - x1);
-                const fill = pt.infeasible
-                  ? "var(--warn)"
-                  : pt.color_role === "loss"
-                    ? "var(--down)"
-                    : pt.color_role === "gain"
-                      ? "var(--up)"
-                      : "var(--accent)";
-                const lbl = pt.detail || `${(pt.value * 100).toFixed(2)}%`;
-                return (
-                  <g
-                    key={pt.id}
-                    tabIndex={0}
-                    style={{ cursor: "pointer" }}
-                    onClick={() => pick({ kind: "series", id: pt.id, label: pt.label, summary: `${pt.label}: ${lbl}` })}
-                  >
-                    <text x={padL - 8} y={y + 15} textAnchor="end" fill="var(--ink)" fontSize={11.5}>
-                      {pt.label.slice(0, 22)}
-                    </text>
-                    <rect
-                      x={x1}
-                      y={y}
-                      width={w}
-                      height={20}
-                      rx={4}
-                      fill={fill}
-                      stroke={pt.infeasible ? "var(--down)" : "none"}
-                      strokeDasharray={pt.infeasible ? "3 2" : undefined}
-                    />
-                    <text x={W - padR + 8} y={y + 15} textAnchor="start" fill="var(--ink-muted)" fontSize={11}>
-                      {lbl}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-          );
-        })()
-      ) : null}
+      {renderChartVisual(false)}
 
+      {/* Selected mark details panel with explicit, non-mutating vs mutating controls */}
       {selected ? (
-        <div className="wm-mtm-bar" style={{ marginTop: 8, justifyContent: "space-between", fontSize: "0.78rem" }}>
-          <span>
-            <strong>{lang === "ja" ? "選択中:" : "Selected:"}</strong> {selected.summary}
-          </span>
-          {selected.cell && onBranchFromCell ? (
-            <button type="button" className="ghost-button" onClick={() => onBranchFromCell(selected.cell!)}>
-              {lang === "ja" ? "このセルで分岐作成" : "Branch from cell"}
+        <div
+          className="wm-mtm-bar"
+          style={{ marginTop: 8, flexDirection: "column", alignItems: "stretch", gap: 6, fontSize: "0.78rem" }}
+          role="region"
+          aria-label={lang === "ja" ? "選択マーク詳細" : "Selected mark details"}
+        >
+          <div className="wm-inline-row" style={{ justifyContent: "space-between", gap: 6 }}>
+            <span>
+              <strong>{lang === "ja" ? "選択中:" : "Selected:"}</strong> {selected.summary}
+            </span>
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => setSelected(null)}
+              aria-label={lang === "ja" ? "選択解除" : "Clear selection"}
+              style={{ padding: "2px 6px" }}
+            >
+              <X size={12} aria-hidden="true" />
             </button>
+          </div>
+          {selected.cell?.holding_impacts_pct && Object.keys(selected.cell.holding_impacts_pct).length > 0 ? (
+            <div className="muted" style={{ fontSize: "0.73rem" }}>
+              {lang === "ja" ? "主要銘柄寄与: " : "Top drivers: "}
+              {Object.entries(selected.cell.holding_impacts_pct)
+                .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+                .slice(0, 4)
+                .map(([tk, v]) => `${tk} ${v >= 0 ? "+" : ""}${(v * 100).toFixed(2)}pp`)
+                .join(" · ")}
+            </div>
           ) : null}
+          <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap" }}>
+            {onExplainSelection ? (
+              <button
+                type="button"
+                className="primary-button"
+                style={{ fontSize: "0.74rem", padding: "4px 9px" }}
+                onClick={() => onExplainSelection(selected)}
+              >
+                <MessageSquare size={12} aria-hidden="true" />{" "}
+                {lang === "ja" ? "説明 ($0・変更なし)" : "Explain ($0, read-only)"}
+              </button>
+            ) : null}
+            {selected.cell && onBranchFromCell ? (
+              <button
+                type="button"
+                className="ghost-button"
+                style={{ fontSize: "0.74rem", padding: "4px 9px" }}
+                onClick={() => onBranchFromCell(selected.cell!, selected.selectionContext)}
+              >
+                <GitBranch size={12} aria-hidden="true" />{" "}
+                {lang === "ja" ? "このセルで分岐作成" : "Branch from cell"}
+              </button>
+            ) : null}
+            {onCompareSelection ? (
+              <button
+                type="button"
+                className="ghost-button"
+                style={{ fontSize: "0.74rem", padding: "4px 9px" }}
+                onClick={() => onCompareSelection(selected)}
+              >
+                {lang === "ja" ? "比較" : "Compare"}
+              </button>
+            ) : null}
+            {onReviewSelection ? (
+              <button
+                type="button"
+                className="ghost-button"
+                style={{ fontSize: "0.74rem", padding: "4px 9px" }}
+                onClick={() => onReviewSelection(selected)}
+              >
+                <ShieldAlert size={12} aria-hidden="true" />{" "}
+                {lang === "ja" ? "前提チェック ($0)" : "Review ($0)"}
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
@@ -406,6 +764,42 @@ export function AnalysisChartCard({
       <p className="muted" style={{ margin: "8px 0 0", fontSize: "0.7rem" }}>
         {p.disclaimer} · <code>{spec.run_id}</code> ({spec.spec_version})
       </p>
+
+      {/* Expanded full-width chart modal */}
+      {expanded ? (
+        <div
+          className="drawer-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={spec.title}
+          onClick={() => setExpanded(false)}
+          style={{ display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+        >
+          <div
+            className="result-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: "min(980px, 96vw)", maxHeight: "90dvh", overflowY: "auto", padding: 16 }}
+          >
+            <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+              <div>
+                <h3 style={{ margin: 0 }}>{spec.title}</h3>
+                <p className="muted" style={{ margin: "2px 0 0", fontSize: "0.8rem" }}>
+                  {p.scope_label} · {ccy} · {p.effective_pricing_date ?? "n/a"} · <code>{spec.run_id}</code>
+                </p>
+              </div>
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => setExpanded(false)}
+                aria-label={lang === "ja" ? "閉じる" : "Close expanded chart"}
+              >
+                <X size={16} aria-hidden="true" /> {lang === "ja" ? "閉じる" : "Close"}
+              </button>
+            </div>
+            {renderChartVisual(true)}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

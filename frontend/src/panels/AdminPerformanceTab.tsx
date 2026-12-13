@@ -252,7 +252,30 @@ export function AdminPerformanceTab({
                   : "Insufficient history"}
           </span>
           {perf?.data_basis_note ? <span className="muted">{perf.data_basis_note}</span> : null}
+          {perf?.history_provenance ? (
+            <span className="meta-pill">
+              {perf.history_provenance === "recorded_point_in_time"
+                ? lang === "ja"
+                  ? "実測スナップショット"
+                  : "Recorded point-in-time"
+                : perf.history_provenance === "backfilled_from_current"
+                  ? lang === "ja"
+                    ? "遡及試算"
+                    : "Backfilled"
+                  : perf.history_provenance}
+            </span>
+          ) : null}
         </div>
+        {perf?.prerequisites && perf.prerequisites.length > 0 ? (
+          <div className="wm-alert" role="status" style={{ marginTop: 8, width: "100%", fontSize: "0.78rem" }}>
+            <strong>{lang === "ja" ? "指標算出の前提条件" : "Prerequisites for TWR / XIRR / Drawdown"}:</strong>
+            <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+              {perf.prerequisites.map((req, idx) => (
+                <li key={idx}>{req}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
         <div className="wm-inline-row">
           {portfolioId ? (
             <>

@@ -10,7 +10,8 @@ use indexmap::IndexMap;
 use serde_json::{json, Value};
 
 use nami_core::analysis::{
-    AnalysisChartSpec, AnalysisChartType, AnalysisOperationKind, ANALYSIS_CATALOG_VERSION,
+    AnalysisChartSpec, AnalysisChartType, AnalysisOperationKind, SelectionContext,
+    ANALYSIS_CATALOG_VERSION,
 };
 use nami_core::security::{SCOPE_ANALYTICS_RUN, SCOPE_PORTFOLIO_READ};
 use nami_core::wealth::UnifiedPortfolioSelector;
@@ -20,10 +21,12 @@ use nami_llm::{
 };
 
 use crate::analysis_service::{
-    ask_analysis, branch_stress_run, build_chart_spec_for_run, compare_analysis_runs_impl,
-    create_analysis_run, execute_review_and_rerun, format_deterministic_diagnostics_markdown,
-    format_review_markdown, generate_sensitivity_heatmap_run, refresh_analysis_run,
-    replay_analysis_run, AskAnalysisInput, CreateAnalysisRunInput, DEFAULT_ANALYSIS_OWNER,
+    ask_analysis, branch_from_heatmap_cell, branch_stress_run, build_chart_spec_for_run,
+    compare_analysis_runs_impl, create_analysis_run, execute_review_and_rerun,
+    format_deterministic_diagnostics_markdown, format_review_markdown,
+    generate_sensitivity_heatmap_run, get_cached_analysis_run, load_thread_runs,
+    refresh_analysis_run, replay_analysis_run, AskAnalysisInput, BranchCellOutcome,
+    CreateAnalysisRunInput, DEFAULT_ANALYSIS_OWNER,
 };
 use crate::errors::ApiError;
 use crate::state::AppState;
@@ -168,6 +171,22 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                     "as_of_date": { "type": "string" },
                     "selected_id": { "type": "string", "description": "Selected holding/bar ID from chart interaction." },
                     "selected_cell": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                    "selection_context": {
+                        "type": "object",
+                        "description": "Typed chart selection context resolved server-side (never alters financial inputs on explain).",
+                        "properties": {
+                            "analysis_id": { "type": "string" },
+                            "run_id": { "type": "string" },
+                            "chart_id": { "type": "string" },
+                            "chart_version": { "type": "integer" },
+                            "mark_type": { "type": "string" },
+                            "mark_id": { "type": "string" },
+                            "row_idx": { "type": "integer" },
+                            "col_idx": { "type": "integer" }
+                        }
+                    },
+                    "request_id": { "type": "string", "description": "Optional idempotency key for explicit branch actions." },
+                    "scoped_unlock_factors": { "type": "array", "items": { "type": "string" } },
                     "allow_paid_review": { "type": "boolean", "default": false },
                     "allow_search": { "type": "boolean", "default": false },
                     "max_approved_cost_usd": { "type": "number" }
@@ -238,10 +257,14 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "run_id": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["replay", "branch", "heatmap", "review_and_rerun", "refresh"] },
+                    "mode": { "type": "string", "enum": ["replay", "branch", "branch_from_cell", "heatmap", "review_and_rerun", "refresh"] },
                     "factor_overrides": { "type": "object", "additionalProperties": { "type": "number" } },
                     "factor_deltas": { "type": "object", "additionalProperties": { "type": "number" } },
                     "locked_factors": { "type": "array", "items": { "type": "string" } },
+                    "scoped_unlock_factors": { "type": "array", "items": { "type": "string" } },
+                    "request_id": { "type": "string" },
+                    "row_idx": { "type": "integer" },
+                    "col_idx": { "type": "integer" },
                     "complete_unspecified": { "type": "boolean", "default": false },
                     "apply_latest_review_patch": { "type": "boolean", "default": false },
                     "branch_label": { "type": "string" },
@@ -382,7 +405,7 @@ pub async fn dispatch_interactive_analysis_tool(
     }
 
     match tool_name {
-        "ask_analysis" => {
+        "ask_analysis" => Box::pin(async {
             let prompt = args
                 .get("prompt")
                 .and_then(Value::as_str)
@@ -416,6 +439,19 @@ pub async fn dispatch_interactive_analysis_tool(
                 .get("as_of_date")
                 .and_then(Value::as_str)
                 .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+            let selection_context: Option<SelectionContext> = args
+                .get("selection_context")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let scoped_unlock_factors: Vec<String> = args
+                .get("scoped_unlock_factors")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             let resp = Box::pin(ask_analysis(
                 state,
                 DEFAULT_ANALYSIS_OWNER,
@@ -449,6 +485,12 @@ pub async fn dispatch_interactive_analysis_tool(
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     selected_cell,
+                    selection_context,
+                    request_id: args
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    scoped_unlock_factors,
                     allow_paid_review: args
                         .get("allow_paid_review")
                         .and_then(Value::as_bool)
@@ -468,7 +510,12 @@ pub async fn dispatch_interactive_analysis_tool(
 
             let open_url = format!("{public_origin}{}", resp.deep_link_path);
             let mut text = resp.answer_markdown.clone();
-            if let Some(ref ch) = resp.chart {
+            if !resp.charts.is_empty() {
+                for ch in &resp.charts {
+                    text.push_str("\n\n");
+                    text.push_str(&format_chart_markdown_table(ch, &open_url));
+                }
+            } else if let Some(ref ch) = resp.chart {
                 text.push_str("\n\n");
                 text.push_str(&format_chart_markdown_table(ch, &open_url));
             } else {
@@ -478,13 +525,15 @@ pub async fn dispatch_interactive_analysis_tool(
             let meta = resp.chart.as_ref().map(|ch| {
                 json!({
                     "chart_spec": ch,
+                    "chart_specs": resp.charts,
+                    "selection_context": resp.selection_context,
                     "open_in_nami_url": open_url,
                 })
             });
             let reporting_currency = resp
-                .chart
-                .as_ref()
-                .map(|c| c.reporting_currency.clone())
+                .reporting_currency
+                .clone()
+                .or_else(|| resp.chart.as_ref().map(|c| c.reporting_currency.clone()))
                 .or_else(|| resp.facts.first().map(|f| f.currency.clone()))
                 .or_else(|| {
                     args.get("reporting_currency")
@@ -497,7 +546,14 @@ pub async fn dispatch_interactive_analysis_tool(
                 "run_id": resp.run_id,
                 "parent_run_id": resp.parent_run_id,
                 "chart_id": resp.chart_id,
+                "chart_ids": resp.charts.iter().map(|c| &c.chart_id).collect::<Vec<_>>(),
+                "chart_types": resp.charts.iter().map(|c| &c.chart_type).collect::<Vec<_>>(),
+                "scope_label": resp.scope_label,
                 "reporting_currency": reporting_currency,
+                "input_pin_hash": resp.input_pin_hash,
+                "data_complete": resp.data_complete,
+                "fx_snapshot": resp.fx_snapshot,
+                "selection_context": resp.selection_context,
                 "thread_version": resp.thread_version,
                 "operation_kind": resp.operation_kind,
                 "action_kind": resp.action.kind,
@@ -515,9 +571,10 @@ pub async fn dispatch_interactive_analysis_tool(
                 structured,
                 meta,
             })
-        }
+        })
+        .await,
 
-        "visualize_analysis" => {
+        "visualize_analysis" => Box::pin(async {
             let lang = args.get("language").and_then(Value::as_str).unwrap_or("en");
             let ctype: AnalysisChartType = args
                 .get("chart_type")
@@ -533,11 +590,9 @@ pub async fn dispatch_interactive_analysis_tool(
                 .unwrap_or(AnalysisChartType::PnlWaterfall);
 
             let run = if let Some(rid) = args.get("run_id").and_then(Value::as_str) {
-                state
-                    .store
-                    .get_analysis_run(DEFAULT_ANALYSIS_OWNER, rid)
+                get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, rid)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(map_api_err)?
                     .ok_or_else(|| format!("Analysis run '{rid}' not found."))?
             } else if let Some(aid) = args.get("analysis_id").and_then(Value::as_str) {
                 let th = state
@@ -546,11 +601,9 @@ pub async fn dispatch_interactive_analysis_tool(
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("Analysis thread '{aid}' not found."))?;
-                state
-                    .store
-                    .get_analysis_run(DEFAULT_ANALYSIS_OWNER, &th.active_run_id)
+                get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, &th.active_run_id)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(map_api_err)?
                     .ok_or_else(|| format!("Active run '{}' not found.", th.active_run_id))?
             } else {
                 create_analysis_run(
@@ -624,9 +677,10 @@ pub async fn dispatch_interactive_analysis_tool(
                 structured,
                 meta,
             })
-        }
+        })
+        .await,
 
-        "review_analysis" => {
+        "review_analysis" => Box::pin(async {
             let rid = args
                 .get("run_id")
                 .and_then(Value::as_str)
@@ -709,9 +763,10 @@ pub async fn dispatch_interactive_analysis_tool(
                     "Invalid review mode '{other}'. Valid modes: deterministic, estimate, gemini."
                 )),
             }
-        }
+        })
+        .await,
 
-        "rerun_analysis" => {
+        "rerun_analysis" => Box::pin(async {
             let rid = args
                 .get("run_id")
                 .and_then(Value::as_str)
@@ -796,7 +851,7 @@ pub async fn dispatch_interactive_analysis_tool(
                             return Err("No validated review patch found on parent run.".to_string());
                         }
                     }
-                    let (child, diff) = branch_stress_run(
+                    let (child, diff) = Box::pin(branch_stress_run(
                         state,
                         DEFAULT_ANALYSIS_OWNER,
                         &parent,
@@ -809,7 +864,7 @@ pub async fn dispatch_interactive_analysis_tool(
                         lbl,
                         AnalysisOperationKind::Branch,
                         lang,
-                    )
+                    ))
                     .await
                     .map_err(map_api_err)?;
                     let cmp = compare_analysis_runs_impl(&[parent, child.clone()], None, lang)
@@ -854,7 +909,7 @@ pub async fn dispatch_interactive_analysis_tool(
                             })
                             .unwrap_or(def)
                     };
-                    let (child, chart) = generate_sensitivity_heatmap_run(
+                    let (child, chart) = Box::pin(generate_sensitivity_heatmap_run(
                         state,
                         DEFAULT_ANALYSIS_OWNER,
                         &parent,
@@ -863,7 +918,7 @@ pub async fn dispatch_interactive_analysis_tool(
                         yf,
                         parse_rng("y_range_pct", (-20.0, 0.0, 5.0)),
                         lang,
-                    )
+                    ))
                     .await
                     .map_err(map_api_err)?;
                     let open_url = format!("{public_origin}{}", chart.deep_link_path);
@@ -897,7 +952,7 @@ pub async fn dispatch_interactive_analysis_tool(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let (rev, child_opt, cmp_opt) = execute_review_and_rerun(
+                    let (rev, child_opt, cmp_opt) = Box::pin(execute_review_and_rerun(
                         state,
                         DEFAULT_ANALYSIS_OWNER,
                         &parent,
@@ -908,7 +963,7 @@ pub async fn dispatch_interactive_analysis_tool(
                             .unwrap_or(false),
                         args.get("max_approved_cost_usd").and_then(Value::as_f64),
                         lang,
-                    )
+                    ))
                     .await
                     .map_err(map_api_err)?;
                     state.remember_run_review(&parent.run_id, rev.clone());
@@ -933,6 +988,110 @@ pub async fn dispatch_interactive_analysis_tool(
                         meta,
                     })
                 }
+                "branch_from_cell" => {
+                    let ri = args
+                        .get("row_idx")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "branch_from_cell requires integer 'row_idx'.".to_string())?
+                        as usize;
+                    let ci = args
+                        .get("col_idx")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "branch_from_cell requires integer 'col_idx'.".to_string())?
+                        as usize;
+                    let unlocks: Vec<String> = args
+                        .get("scoped_unlock_factors")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let req_id = args.get("request_id").and_then(Value::as_str);
+                    match Box::pin(branch_from_heatmap_cell(
+                        state,
+                        DEFAULT_ANALYSIS_OWNER,
+                        &parent,
+                        ri,
+                        ci,
+                        &unlocks,
+                        req_id,
+                        lang,
+                    ))
+                    .await
+                    .map_err(map_api_err)?
+                    {
+                        BranchCellOutcome::Branched {
+                            child,
+                            diff,
+                            idempotent_hit,
+                        } => {
+                            let child = *child;
+                            if let Ok(Some(mut th)) = state
+                                .store
+                                .get_analysis_thread(DEFAULT_ANALYSIS_OWNER, &child.analysis_id)
+                                .await
+                            {
+                                if !th.run_ids.contains(&child.run_id) {
+                                    th.run_ids.push(child.run_id.clone());
+                                }
+                                th.active_run_id = child.run_id.clone();
+                                th.active_chart_id = child.default_chart_id.clone();
+                                let _ = state.store.save_analysis_thread(&th, None).await;
+                            }
+                            let cmp =
+                                compare_analysis_runs_impl(&[parent, child.clone()], None, lang)
+                                    .map_err(map_api_err)?;
+                            let open_url = format!("{public_origin}{}", cmp.chart.deep_link_path);
+                            Ok(AnalysisMcpOutcome {
+                                text: format!(
+                                    "{} `{}` from cell ({ri}, {ci}):\n\n{}\n{}",
+                                    if idempotent_hit {
+                                        "Returned existing idempotent branch"
+                                    } else {
+                                        "Branched"
+                                    },
+                                    child.run_id,
+                                    cmp.summary_markdown,
+                                    format_chart_markdown_table(&cmp.chart, &open_url)
+                                ),
+                                structured: json!({
+                                    "operation_kind": "branch",
+                                    "idempotent_hit": idempotent_hit,
+                                    "analysis_id": child.analysis_id,
+                                    "run_id": child.run_id,
+                                    "parent_run_id": child.parent_run_id,
+                                    "assumption_diff": diff,
+                                    "comparison": cmp.runs,
+                                    "deep_link_url": open_url,
+                                    "actual_cost_usd": 0.0,
+                                }),
+                                meta: Some(json!({
+                                    "chart_spec": cmp.chart,
+                                    "open_in_nami_url": open_url,
+                                })),
+                            })
+                        }
+                        BranchCellOutcome::LockedAxes { locked_axes, cell } => {
+                            Ok(AnalysisMcpOutcome {
+                                text: format!(
+                                    "Branching from cell ({ri}, {ci}) requires an explicit scoped_unlock_factors override for locked axis: {}.",
+                                    locked_axes.join(", ")
+                                ),
+                                structured: json!({
+                                    "operation_kind": "explain_or_visualize",
+                                    "requires_scoped_unlock": true,
+                                    "locked_axes_blocked": locked_axes,
+                                    "cell": cell,
+                                    "actual_cost_usd": 0.0,
+                                }),
+                                meta: None,
+                            })
+                        }
+                    }
+                }
                 "refresh" => {
                     let (refreshed, diff) =
                         refresh_analysis_run(state, DEFAULT_ANALYSIS_OWNER, &parent, lang)
@@ -955,12 +1114,13 @@ pub async fn dispatch_interactive_analysis_tool(
                     })
                 }
                 other => Err(format!(
-                    "Unsupported rerun mode '{other}'. Valid modes: replay, branch, heatmap, review_and_rerun, refresh."
+                    "Unsupported rerun mode '{other}'. Valid modes: replay, branch, branch_from_cell, heatmap, review_and_rerun, refresh."
                 )),
             }
-        }
+        })
+        .await,
 
-        "get_analysis" => {
+        "get_analysis" => Box::pin(async {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
             if action == "diagnostics" {
                 let diag = json!({
@@ -1018,11 +1178,15 @@ pub async fn dispatch_interactive_analysis_tool(
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("Analysis thread '{aid}' not found."))?;
-                let runs = state
-                    .store
-                    .list_analysis_runs(DEFAULT_ANALYSIS_OWNER, Some(aid))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let runs = if !th.run_ids.is_empty() {
+                    load_thread_runs(state, DEFAULT_ANALYSIS_OWNER, &th.run_ids).await
+                } else {
+                    state
+                        .store
+                        .list_analysis_runs(DEFAULT_ANALYSIS_OWNER, Some(aid))
+                        .await
+                        .map_err(|e| e.to_string())?
+                };
                 return Ok(AnalysisMcpOutcome {
                     text: format!(
                         "Analysis thread `{}` (**{}**, v{}): {} run(s), {} turn(s), active run `{}`.",
@@ -1047,9 +1211,10 @@ pub async fn dispatch_interactive_analysis_tool(
                 structured: json!({ "threads": threads }),
                 meta: None,
             })
-        }
+        })
+        .await,
 
-        "compare_analyses" => {
+        "compare_analyses" => Box::pin(async {
             let lang = args.get("language").and_then(Value::as_str).unwrap_or("en");
             let mut runs = Vec::new();
             if let Some(arr) = args.get("run_ids").and_then(Value::as_array) {
@@ -1103,7 +1268,8 @@ pub async fn dispatch_interactive_analysis_tool(
                     "open_in_nami_url": open_url,
                 })),
             })
-        }
+        })
+        .await,
 
         other => Err(format!("Unknown interactive analysis tool '{other}'.")),
     }

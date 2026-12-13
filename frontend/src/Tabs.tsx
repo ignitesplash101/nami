@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { useScrollFade } from "./useScrollFade";
 
@@ -40,7 +40,14 @@ export function Tabs<K extends string>({
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef(new Map<K, HTMLButtonElement>());
-  const hasOverflow = useScrollFade(listRef);
+  const hasOverflow = useScrollFade(listRef, items.length);
+
+  useEffect(() => {
+    const activeNode = tabRefs.current.get(active);
+    if (activeNode && typeof activeNode.scrollIntoView === "function") {
+      activeNode.scrollIntoView({ inline: "nearest", block: "nearest" });
+    }
+  }, [active, items.length]);
 
   function select(key: K) {
     if (key === active) return;

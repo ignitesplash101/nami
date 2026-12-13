@@ -1016,22 +1016,33 @@ export function AdminWealthDashboard({
         </div>
       ) : null}
 
-      {/* Unresolved Valuation Conflicts MUST appear ABOVE any headline KPI they affect */}
+      {/* Unresolved Valuation Conflicts & Excluded Snapshot Balances MUST appear ABOVE headline KPIs */}
       {valuation?.valuation_unresolved ||
+      valuation?.data_complete === false ||
+      (valuation?.excluded_snapshot_balance_count ?? 0) > 0 ||
       (valuation?.aggregation_conflicts && valuation.aggregation_conflicts.length > 0) ? (
         <div className="wm-alert wm-alert-danger" role="alert" style={{ marginBottom: 12 }}>
           <strong>
             !{" "}
             {lang === "ja"
-              ? "未解決の資産重複コンフリクトが検出されました（下の合計額は暫定表示です）"
-              : "Unresolved aggregation conflict — review before relying on headline totals"}
+              ? "未解決の資産重複または除外残高があります（下の合計額は一部未反映の可能性があります）"
+              : "Unresolved aggregation conflict or excluded balance — review before relying on headline totals"}
           </strong>
-          {(valuation.aggregation_conflicts ?? []).map((c, idx) => (
+          {valuation?.excluded_snapshot_note ? (
+            <div style={{ marginTop: 4, fontSize: "0.82rem" }}>{valuation.excluded_snapshot_note}</div>
+          ) : null}
+          {(valuation?.aggregation_conflicts ?? []).map((c, idx) => (
             <div key={`${c.kind}-${idx}`} style={{ marginTop: 4, fontSize: "0.82rem" }}>
               <div>{c.detail}</div>
               <div className="muted">{c.recommended_action}</div>
             </div>
           ))}
+        </div>
+      ) : null}
+
+      {valuation?.display_rounding_note ? (
+        <div className="wm-alert" role="status" style={{ marginBottom: 10, fontSize: "0.78rem" }}>
+          {valuation.display_rounding_note}
         </div>
       ) : null}
 

@@ -386,6 +386,13 @@ export interface SnapshotCashFlow {
   amount: number;
   currency: string;
   notes?: string | null;
+  ticker?: string | null;
+  position_id?: string | null;
+  fee?: number | null;
+  tax?: number | null;
+  fx_rate_to_usd?: number | null;
+  reinvested?: boolean;
+  idempotency_key?: string | null;
 }
 
 export interface PortfolioSnapshotRecord {
@@ -404,6 +411,12 @@ export interface PortfolioSnapshotRecord {
   fx_rates?: Record<string, number> | null;
   cash_flows?: SnapshotCashFlow[];
   valuation_manifest?: RunManifest | null;
+  corporate_action_basis?: string | null;
+  snapshot_provenance?: string | null;
+  effective_pricing_date?: string | null;
+  effective_fx_date?: string | null;
+  pricing_complete?: boolean | null;
+  missing_price_tickers?: string[];
   notes: string;
   created_at: string;
   created_by: string;
@@ -734,7 +747,16 @@ export interface DisplayFxRatesResponse {
   source: string;
 }
 
-export type DisplayCurrency = "USD" | "JPY" | "EUR" | "GBP" | "SGD" | "HKD";
+export type DisplayCurrency =
+  | "USD"
+  | "JPY"
+  | "EUR"
+  | "GBP"
+  | "SGD"
+  | "HKD"
+  | "CAD"
+  | "AUD"
+  | "CHF";
 export type DisplayUnits = "pct" | Lowercase<DisplayCurrency>;
 
 // --- Multi-Horizon Macro Stress & Trajectory (Phase 59) ---
@@ -1472,6 +1494,11 @@ export interface PortfolioValuationResponse {
   risk_weights: Record<string, number>;
   run_manifest?: RunManifest | null;
   valuation_unresolved?: boolean;
+  data_complete?: boolean;
+  excluded_snapshot_balance_count?: number;
+  excluded_snapshot_note?: string | null;
+  display_rounding_residual?: number | null;
+  display_rounding_note?: string | null;
   aggregation_conflicts?: AggregationConflict[];
   legacy_reclassification_proposals?: LegacyReclassificationProposal[];
 }
@@ -1525,6 +1552,9 @@ export interface HouseholdMigrationReport {
   source_nav_reporting?: number | null;
   unique_snapshot_nav_reporting?: number | null;
   after_reconciled_nav_reporting?: number | null;
+  sum_of_rounded_components_reporting?: number | null;
+  display_rounding_residual?: number | null;
+  display_rounding_note?: string | null;
   uncertain_rows?: HouseholdMigrationChange[];
 }
 
@@ -1593,6 +1623,8 @@ export interface PerformanceAnalyticsResponse {
   as_of_date: string;
   data_basis: "actual_transactions" | "snapshot_reconstructed" | "insufficient_history" | string;
   data_basis_note: string;
+  history_provenance?: string | null;
+  prerequisites?: string[];
   twr_total?: number | null;
   twr_annualized?: number | null;
   mwr_xirr?: number | null;

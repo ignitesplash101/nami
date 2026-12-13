@@ -2115,6 +2115,26 @@ export function AdminPortfolioManager({
                       : "Already clean — no ambiguous snapshot overlaps or legacy FX cash rows found."
                     : `Duplicates: ${migReport.duplicate_positions_detected} · Unique retained: ${migReport.unique_snapshot_positions_preserved} · FX-cash proposals: ${migReport.legacy_fx_cash_proposals.length} · Changes: ${migReport.changes.length}`}
                 </p>
+                {migReport.after_reconciled_nav_reporting != null ? (
+                  <p style={{ margin: "0 0 6px" }}>
+                    {isJa ? "再集計後NAV:" : "Reconciled NAV:"}{" "}
+                    <strong>
+                      {migReport.reporting_currency || reportingCurrency}{" "}
+                      {migReport.after_reconciled_nav_reporting.toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2
+                      })}
+                    </strong>
+                    {migReport.source_nav_reporting != null && migReport.unique_snapshot_nav_reporting != null
+                      ? ` (${migReport.source_nav_reporting.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} + ${migReport.unique_snapshot_nav_reporting.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
+                      : ""}
+                  </p>
+                ) : null}
+                {migReport.display_rounding_note ? (
+                  <p className="muted" style={{ margin: "0 0 6px", fontSize: "0.76rem" }}>
+                    {migReport.display_rounding_note}
+                  </p>
+                ) : null}
                 {migReport.changes.map((c, idx) => (
                   <div key={`${c.portfolio_id}-${idx}`} className="muted">
                     • [{c.kind}] {c.portfolio_name}: {c.summary}

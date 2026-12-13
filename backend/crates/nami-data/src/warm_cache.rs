@@ -38,8 +38,10 @@ pub const CURATED_MANIFEST_TTL_STALE_SECONDS: u64 = 30;
 pub const CURATED_MANIFEST_TTL_ERROR_SECONDS: u64 = 15;
 
 pub const REGIME_INDICATOR_TICKERS: &[&str] = &["^VIX", "^VIX3M", "^TNX"];
-pub const DISPLAY_FX_CURRENCIES: &[&str] = &["JPY", "EUR", "GBP", "SGD", "HKD"];
-pub const DISPLAY_FX_SOURCE: &str = "FX closes (USDJPY=X, EURUSD=X, GBPUSD=X, USDSGD=X, USDHKD=X)";
+pub const DISPLAY_FX_CURRENCIES: &[&str] =
+    &["JPY", "EUR", "GBP", "SGD", "HKD", "CAD", "AUD", "CHF"];
+pub const DISPLAY_FX_SOURCE: &str =
+    "FX closes (USDJPY=X, EURUSD=X, GBPUSD=X, USDSGD=X, USDHKD=X, USDCAD=X, AUDUSD=X, USDCHF=X)";
 
 /// Fetch weekly factor changes for all factors in their configured units
 /// (`SimpleReturn` for ETFs, `YieldChange` for `TNX`, `LogReturn` for `VIX`/`OIL`/`DXY`/`USDJPY`),
@@ -1309,6 +1311,53 @@ impl WarmCache {
                                 guard.insert(cache_key, fx.clone());
                                 return fx;
                             }
+                            Ok(Some(mut fx))
+                                if ["JPY", "EUR", "GBP", "SGD", "HKD"].iter().all(|c| {
+                                    fx.rates.get(*c).is_some_and(|v| v.is_finite() && *v > 0.0)
+                                }) =>
+                            {
+                                // Legacy 5-currency curated nightly snapshot: backfill only missing
+                                // extended currencies (CAD/AUD/CHF) from live market without
+                                // throwing away the curated core rates.
+                                let missing: Vec<String> = DISPLAY_FX_CURRENCIES
+                                    .iter()
+                                    .filter(|c| {
+                                        !fx.rates
+                                            .get(**c)
+                                            .is_some_and(|v| v.is_finite() && *v > 0.0)
+                                    })
+                                    .map(|c| (*c).to_string())
+                                    .collect();
+                                if !missing.is_empty() {
+                                    if let Ok(extra) =
+                                        fetch_fx_to_usd(&missing, target_day, market).await
+                                    {
+                                        for ccy in &missing {
+                                            if let Some(&(usd_per_unit, fx_date)) = extra.get(ccy) {
+                                                if usd_per_unit > 0.0 && usd_per_unit.is_finite() {
+                                                    fx.rates.insert(
+                                                        ccy.clone(),
+                                                        round_4(1.0 / usd_per_unit),
+                                                    );
+                                                    fx.as_of.insert(
+                                                        ccy.clone(),
+                                                        fx_date.format("%Y-%m-%d").to_string(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut guard = self
+                                    .fx_display_cache
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if guard.len() >= 16 {
+                                    guard.clear();
+                                }
+                                guard.insert(cache_key, fx.clone());
+                                return fx;
+                            }
                             Ok(Some(_)) => {
                                 tracing::warn!(
                                     as_of = %manifest.as_of_date,
@@ -2181,6 +2230,9 @@ mod tests {
             fx_rates.insert("GBP".to_string(), 0.785);
             fx_rates.insert("SGD".to_string(), 1.315);
             fx_rates.insert("HKD".to_string(), 7.791);
+            fx_rates.insert("CAD".to_string(), 1.418);
+            fx_rates.insert("AUD".to_string(), 1.567);
+            fx_rates.insert("CHF".to_string(), 0.889);
         }
         let mut fx_as_of = IndexMap::new();
         for ccy in fx_rates.keys() {

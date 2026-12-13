@@ -17,7 +17,8 @@ use nami_core::analysis::{
     AnalysisActionKind, AnalysisChartSpec, AnalysisChartType, AnalysisComparisonResponse,
     AnalysisCostQuote, AnalysisKind, AnalysisOperationKind, AnalysisReviewRecord,
     AnalysisRunRecord, AnalysisRunSummary, AnalysisThreadRecord, AnalysisTurn, AskAnalysisResponse,
-    AssumptionDiffRow, ChartDataPoint, ChartProvenance, ChartSeries, ScatterPoint,
+    AssumptionDiffRow, ChartDataPoint, ChartProvenance, ChartSeries, ClarificationOption,
+    ClarificationPrompt, FxLegMetadata, FxSnapshotMetadata, ScatterPoint, SelectionContext,
     SensitivityHeatmapCell, SensitivityHeatmapGrid, TraceableCalculationRow, TraceableFact,
     WaterfallBarPoint, ANALYSIS_CHART_SPEC_VERSION,
 };
@@ -28,87 +29,106 @@ use nami_core::schemas::{OptimizationBookMode, OptimizationGoal, PortfolioOptimi
 use nami_core::universe::{factor_by_name, FactorReturnUnit};
 use nami_core::wealth::{RiskAnalyticsResponse, ShareRoundingMode, UnifiedPortfolioSelector};
 use nami_core::NAMI_ENGINE_VERSION;
+use nami_data::fetch_fx_to_usd;
+use nami_data::fx::SUPPORTED_CURRENCIES;
 use nami_llm::{
     build_redacted_review_context, compute_book_risk_analytics, estimate_review_cost,
     evaluate_shocks_for_portfolio, evaluate_two_factor_grid_for_portfolio,
     execute_gemini_assumption_review, run_deterministic_diagnostics, ExecuteReviewRequest,
 };
 
-use crate::analysis_nl::{detect_language, parse_analysis_prompt};
+use crate::analysis_nl::{
+    detect_language, parse_analysis_prompt, resolve_canonical_scenario_match, ScenarioMatch,
+};
 use crate::errors::{map_free_engine_error, map_run_error, map_store_error, ApiError};
 use crate::state::AppState;
 use crate::wealth_service::{
-    evaluate_selector_mtm, risk_portfolio_from_valuation, run_wealth_optimization_sync,
+    compute_selector_performance, evaluate_selector_mtm, risk_portfolio_from_valuation,
+    run_wealth_optimization_sync,
 };
 
 pub const DEFAULT_ANALYSIS_OWNER: &str = "admin";
 const ANALYSIS_RUN_TTL_DAYS: i64 = 90;
 
-/// Built-in deterministic macro stress presets strictly using canonical 28-factor registry keys.
+/// Built-in deterministic macro stress presets strictly using canonical 28-factor registry keys
+/// and word-boundary canonical scenario resolution so substrings (e.g. "rate" in "curated")
+/// can NEVER trigger the wrong scenario.
 pub fn preset_stress_shocks(
     key_or_text: &str,
 ) -> (&'static str, &'static str, IndexMap<String, f64>) {
-    let lower = key_or_text.to_ascii_lowercase();
+    let canonical = match resolve_canonical_scenario_match(key_or_text) {
+        ScenarioMatch::Exact(k) => k,
+        ScenarioMatch::Ambiguous(cands) => {
+            cands.first().map(|(k, _)| *k).unwrap_or("ai_capex_unwind")
+        }
+        ScenarioMatch::None => "ai_capex_unwind",
+    };
     let mut shocks = IndexMap::new();
-    if lower.contains("yen")
-        || lower.contains("carry")
-        || lower.contains("boj")
-        || key_or_text.contains("円キャリー")
-    {
-        shocks.insert("USDJPY".to_string(), (0.92_f64).ln());
-        shocks.insert("EWJ".to_string(), -0.09);
-        shocks.insert("EFA".to_string(), -0.055);
-        shocks.insert("SPY".to_string(), -0.05);
-        shocks.insert("XLK".to_string(), -0.08);
-        shocks.insert("MTUM".to_string(), -0.09);
-        shocks.insert("VIX".to_string(), (1.55_f64).ln());
-        shocks.insert("TNX".to_string(), -0.0020);
-        return ("yen_carry_unwind", "Yen Carry Unwind", shocks);
+    match canonical {
+        "yen_carry_unwind" => {
+            shocks.insert("USDJPY".to_string(), (0.92_f64).ln());
+            shocks.insert("EWJ".to_string(), -0.09);
+            shocks.insert("EFA".to_string(), -0.055);
+            shocks.insert("SPY".to_string(), -0.05);
+            shocks.insert("XLK".to_string(), -0.08);
+            shocks.insert("MTUM".to_string(), -0.09);
+            shocks.insert("VIX".to_string(), (1.55_f64).ln());
+            shocks.insert("TNX".to_string(), -0.0020);
+            ("yen_carry_unwind", "Yen Carry Unwind", shocks)
+        }
+        "rates_inflation_shock" => {
+            shocks.insert("TNX".to_string(), 0.0075);
+            shocks.insert("SHY".to_string(), -0.012);
+            shocks.insert("SPY".to_string(), -0.08);
+            shocks.insert("XLK".to_string(), -0.12);
+            shocks.insert("XLRE".to_string(), -0.11);
+            shocks.insert("HYG".to_string(), -0.055);
+            shocks.insert("OIL".to_string(), (1.15_f64).ln());
+            shocks.insert("VIX".to_string(), (1.45_f64).ln());
+            (
+                "rates_inflation_shock",
+                "US Rates & Inflation Shock",
+                shocks,
+            )
+        }
+        "global_recession" => {
+            shocks.insert("SPY".to_string(), -0.16);
+            shocks.insert("ACWI".to_string(), -0.15);
+            shocks.insert("HYG".to_string(), -0.09);
+            shocks.insert("XLF".to_string(), -0.18);
+            shocks.insert("XLI".to_string(), -0.16);
+            shocks.insert("OIL".to_string(), (0.78_f64).ln());
+            shocks.insert("TNX".to_string(), -0.0065);
+            shocks.insert("VIX".to_string(), (1.85_f64).ln());
+            (
+                "global_recession",
+                "Global Recession & Credit Stress",
+                shocks,
+            )
+        }
+        "oil_energy_shock" => {
+            shocks.insert("OIL".to_string(), (1.25_f64).ln());
+            shocks.insert("XLE".to_string(), 0.09);
+            shocks.insert("SPY".to_string(), -0.07);
+            shocks.insert("ACWI".to_string(), -0.075);
+            shocks.insert("XLY".to_string(), -0.10);
+            shocks.insert("XLI".to_string(), -0.085);
+            shocks.insert("TNX".to_string(), 0.0040);
+            shocks.insert("VIX".to_string(), (1.40_f64).ln());
+            ("oil_energy_shock", "Oil & Energy Supply Shock", shocks)
+        }
+        _ => {
+            shocks.insert("SPY".to_string(), -0.10);
+            shocks.insert("XLK".to_string(), -0.18);
+            shocks.insert("MTUM".to_string(), -0.15);
+            shocks.insert("XLC".to_string(), -0.11);
+            shocks.insert("ACWI".to_string(), -0.09);
+            shocks.insert("TNX".to_string(), -0.0020);
+            shocks.insert("USDJPY".to_string(), (0.98_f64).ln());
+            shocks.insert("VIX".to_string(), (1.50_f64).ln());
+            ("ai_capex_unwind", "AI Capex Unwind", shocks)
+        }
     }
-    if lower.contains("rate")
-        || lower.contains("yield")
-        || lower.contains("inflation")
-        || lower.contains("stagflation")
-    {
-        shocks.insert("TNX".to_string(), 0.0075);
-        shocks.insert("SHY".to_string(), -0.012);
-        shocks.insert("SPY".to_string(), -0.08);
-        shocks.insert("XLK".to_string(), -0.12);
-        shocks.insert("XLRE".to_string(), -0.11);
-        shocks.insert("HYG".to_string(), -0.055);
-        shocks.insert("OIL".to_string(), (1.15_f64).ln());
-        shocks.insert("VIX".to_string(), (1.45_f64).ln());
-        return (
-            "rates_inflation_shock",
-            "US Rates & Inflation Shock",
-            shocks,
-        );
-    }
-    if lower.contains("recession") || lower.contains("credit") || lower.contains("hard landing") {
-        shocks.insert("SPY".to_string(), -0.16);
-        shocks.insert("ACWI".to_string(), -0.15);
-        shocks.insert("HYG".to_string(), -0.09);
-        shocks.insert("XLF".to_string(), -0.18);
-        shocks.insert("XLI".to_string(), -0.16);
-        shocks.insert("OIL".to_string(), (0.78_f64).ln());
-        shocks.insert("TNX".to_string(), -0.0065);
-        shocks.insert("VIX".to_string(), (1.85_f64).ln());
-        return (
-            "global_recession",
-            "Global Recession & Credit Stress",
-            shocks,
-        );
-    }
-    // Default / AI Capex Unwind (Section 1 acceptance scenario)
-    shocks.insert("SPY".to_string(), -0.10);
-    shocks.insert("XLK".to_string(), -0.18);
-    shocks.insert("MTUM".to_string(), -0.15);
-    shocks.insert("XLC".to_string(), -0.11);
-    shocks.insert("ACWI".to_string(), -0.09);
-    shocks.insert("TNX".to_string(), -0.0020);
-    shocks.insert("USDJPY".to_string(), (0.98_f64).ln());
-    shocks.insert("VIX".to_string(), (1.50_f64).ln());
-    ("ai_capex_unwind", "AI Capex Unwind", shocks)
 }
 
 fn format_factor_val(factor: &str, value: f64) -> String {
@@ -240,41 +260,273 @@ pub fn translate_run_amount(
     None
 }
 
-fn default_fx_table_to_reporting(
+/// Single authoritative dated FX resolver for all 9 supported currencies (`USD/JPY/SGD/HKD/EUR/GBP/CAD/AUD/CHF`).
+///
+/// Resolves every leg from the exact same dated `MarketDataProvider` snapshot (matching MTM valuation),
+/// preserves full precision internally, records complete provenance (`FxSnapshotMetadata`), and NEVER
+/// silently substitutes hardcoded approximate sample rates (`150/1.35 = 111.1111`).
+pub async fn resolve_dated_fx_snapshot(
+    state: &AppState,
     rep_ccy: &str,
-    val_fx: Option<&IndexMap<String, f64>>,
-) -> IndexMap<String, f64> {
-    let mut out = val_fx.cloned().unwrap_or_default();
-    let rep = rep_ccy.to_ascii_uppercase();
-    out.entry(rep.clone()).or_insert(1.0);
-    // Ensure standard supported currencies are convertible if we have USD pivot from valuation.
-    let approx_per_usd = [
-        ("USD", 1.0_f64),
-        ("JPY", 150.0),
-        ("SGD", 1.35),
-        ("HKD", 7.80),
-        ("EUR", 0.92),
-        ("GBP", 0.79),
-        ("CAD", 1.38),
-        ("AUD", 1.52),
-        ("CHF", 0.88),
-    ];
-    let rep_per_usd = out
-        .get("USD")
+    as_of_date: Option<NaiveDate>,
+    val_fx_to_rep: Option<&IndexMap<String, f64>>,
+    val_fx_dates: Option<&IndexMap<String, String>>,
+) -> (IndexMap<String, f64>, FxSnapshotMetadata, Option<String>) {
+    let rep = rep_ccy.trim().to_ascii_uppercase();
+    let target_day = as_of_date.unwrap_or_else(latest_market_date);
+    let non_usd: Vec<String> = SUPPORTED_CURRENCIES
+        .iter()
         .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or_else(|| {
-            approx_per_usd
-                .iter()
-                .find(|(c, _)| *c == rep)
-                .map(|(_, r)| *r)
-                .unwrap_or(1.0)
-        });
-    for (ccy, per_usd) in approx_per_usd {
-        out.entry(ccy.to_string())
-            .or_insert_with(|| rep_per_usd / per_usd);
+        .filter(|c| *c != "USD")
+        .map(str::to_string)
+        .collect();
+
+    let fetched: IndexMap<String, (f64, NaiveDate)> =
+        match fetch_fx_to_usd(&non_usd, target_day, state.deps.market.as_ref()).await {
+            Ok(map) => map,
+            Err(_) => {
+                let mut partial = IndexMap::new();
+                for c in &non_usd {
+                    if let Ok(single) = fetch_fx_to_usd(
+                        std::slice::from_ref(c),
+                        target_day,
+                        state.deps.market.as_ref(),
+                    )
+                    .await
+                    {
+                        if let Some(&entry) = single.get(c) {
+                            partial.insert(c.clone(), entry);
+                        }
+                    }
+                }
+                partial
+            }
+        };
+
+    let mut usd_per: IndexMap<String, (f64, Option<String>, &'static str, bool, bool)> =
+        IndexMap::new();
+    usd_per.insert(
+        "USD".to_string(),
+        (
+            1.0,
+            Some(target_day.format("%Y-%m-%d").to_string()),
+            "usd_numeraire",
+            false,
+            false,
+        ),
+    );
+    let mut observed_dates: Vec<String> = Vec::new();
+    let mut has_stale_or_missing = false;
+
+    for &ccy in &SUPPORTED_CURRENCIES {
+        if ccy == "USD" {
+            continue;
+        }
+        if let Some(&(rate_usd_per_ccy, obs_date)) = fetched.get(ccy) {
+            if rate_usd_per_ccy.is_finite() && rate_usd_per_ccy > 0.0 {
+                let d_str = obs_date.format("%Y-%m-%d").to_string();
+                let stale = (target_day - obs_date).num_days() > 4;
+                if stale {
+                    has_stale_or_missing = true;
+                }
+                if !observed_dates.contains(&d_str) {
+                    observed_dates.push(d_str.clone());
+                }
+                usd_per.insert(
+                    ccy.to_string(),
+                    (
+                        rate_usd_per_ccy,
+                        Some(d_str),
+                        "market_daily_close",
+                        false,
+                        false,
+                    ),
+                );
+                continue;
+            }
+        }
+        has_stale_or_missing = true;
+        usd_per.insert(
+            ccy.to_string(),
+            (f64::NAN, None, "missing_fx_leg", true, true),
+        );
     }
-    out
+
+    let mut out_to_rep = val_fx_to_rep.cloned().unwrap_or_default();
+    out_to_rep.insert(rep.clone(), 1.0);
+
+    let rep_usd_per_unit = usd_per
+        .get(&rep)
+        .map(|x| x.0)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            out_to_rep
+                .get("USD")
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|rep_per_usd| 1.0 / rep_per_usd)
+        });
+
+    let mut legs: Vec<FxLegMetadata> = Vec::new();
+    let mut hash_seed = format!("fx|{}|{}", rep, target_day.format("%Y-%m-%d"));
+
+    for &ccy in &SUPPORTED_CURRENCIES {
+        let (usd_per_ccy, obs_d, src, is_fb, is_missing) =
+            usd_per
+                .get(ccy)
+                .cloned()
+                .unwrap_or((f64::NAN, None, "missing_fx_leg", true, true));
+        let eff_obs = obs_d
+            .clone()
+            .or_else(|| val_fx_dates.and_then(|m| m.get(ccy).cloned()));
+        let stale = eff_obs
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .is_some_and(|d| (target_day - d).num_days() > 4);
+
+        if ccy == rep {
+            out_to_rep.insert(ccy.to_string(), 1.0);
+            legs.push(FxLegMetadata {
+                pair: format!("{ccy}/{rep}"),
+                base_currency: ccy.to_string(),
+                quote_currency: rep.clone(),
+                rate: 1.0,
+                units: format!("{rep} per 1 {ccy}"),
+                source: "identity".to_string(),
+                observation_date: eff_obs.clone(),
+                effective_close: eff_obs,
+                is_fallback: false,
+                is_stale: false,
+                is_missing: false,
+            });
+            continue;
+        }
+
+        if let (Some(rep_usd), true) = (
+            rep_usd_per_unit,
+            usd_per_ccy.is_finite() && usd_per_ccy > 0.0,
+        ) {
+            let rep_per_ccy = usd_per_ccy / rep_usd;
+            out_to_rep.insert(ccy.to_string(), rep_per_ccy);
+            hash_seed.push_str(&format!("|{ccy}={rep_per_ccy:.10}"));
+            legs.push(FxLegMetadata {
+                pair: format!("{ccy}/{rep}"),
+                base_currency: ccy.to_string(),
+                quote_currency: rep.clone(),
+                rate: rep_per_ccy,
+                units: format!("{rep} per 1 {ccy}"),
+                source: src.to_string(),
+                observation_date: eff_obs.clone(),
+                effective_close: eff_obs,
+                is_fallback: is_fb,
+                is_stale: stale,
+                is_missing: false,
+            });
+        } else if let Some(&existing_rate) = out_to_rep.get(ccy) {
+            if existing_rate.is_finite() && existing_rate > 0.0 {
+                hash_seed.push_str(&format!("|{ccy}={existing_rate:.10}"));
+                legs.push(FxLegMetadata {
+                    pair: format!("{ccy}/{rep}"),
+                    base_currency: ccy.to_string(),
+                    quote_currency: rep.clone(),
+                    rate: existing_rate,
+                    units: format!("{rep} per 1 {ccy}"),
+                    source: "valuation_fx_table".to_string(),
+                    observation_date: eff_obs.clone(),
+                    effective_close: eff_obs,
+                    is_fallback: false,
+                    is_stale: stale,
+                    is_missing: false,
+                });
+            }
+        } else {
+            has_stale_or_missing = true;
+            legs.push(FxLegMetadata {
+                pair: format!("{ccy}/{rep}"),
+                base_currency: ccy.to_string(),
+                quote_currency: rep.clone(),
+                rate: 0.0,
+                units: format!("{rep} per 1 {ccy}"),
+                source: "missing_fx_leg".to_string(),
+                observation_date: None,
+                effective_close: None,
+                is_fallback: true,
+                is_stale: true,
+                is_missing: is_missing || true,
+            });
+        }
+    }
+
+    observed_dates.sort();
+    let effective_fx_date = observed_dates
+        .last()
+        .cloned()
+        .or_else(|| Some(target_day.format("%Y-%m-%d").to_string()));
+    let has_mismatched_closes = observed_dates.len() > 1;
+    let verified_market_close = !has_stale_or_missing && rep_usd_per_unit.is_some();
+    let snapshot = FxSnapshotMetadata {
+        snapshot_id: format!("fx_{}", nami_core::hashing::sha256_hex_16(&hash_seed)),
+        reporting_currency: rep,
+        requested_date: as_of_date.map(|d| d.format("%Y-%m-%d").to_string()),
+        effective_date: effective_fx_date.clone(),
+        quote_convention: "units_of_reporting_per_1_unit_of_currency (USD pivot)".to_string(),
+        precision: 6,
+        verified_market_close,
+        has_mismatched_closes,
+        has_stale_or_missing_legs: has_stale_or_missing,
+        legs,
+    };
+    (out_to_rep, snapshot, effective_fx_date)
+}
+
+/// Fast owner-scoped run lookup checking hot cache before falling back to store.
+pub async fn get_cached_analysis_run(
+    state: &AppState,
+    owner_id: &str,
+    run_id: &str,
+) -> std::result::Result<Option<AnalysisRunRecord>, ApiError> {
+    if let Some(hit) = state.analysis_review_cache.get_run(owner_id, run_id) {
+        return Ok(Some(hit));
+    }
+    let fetched = state
+        .store
+        .get_analysis_run(owner_id, run_id)
+        .await
+        .map_err(map_store_error)?;
+    if let Some(ref run) = fetched {
+        state.analysis_review_cache.put_run(run);
+    }
+    Ok(fetched)
+}
+
+/// Persist run to store and warm owner-scoped hot cache.
+async fn save_and_cache_run(
+    state: &AppState,
+    run: &AnalysisRunRecord,
+) -> std::result::Result<(), ApiError> {
+    state
+        .store
+        .save_analysis_run(run)
+        .await
+        .map_err(map_store_error)?;
+    state.analysis_review_cache.put_run(run);
+    Ok(())
+}
+
+/// Load thread runs via `thread.run_ids` in parallel (zero full-collection scan!).
+pub async fn load_thread_runs(
+    state: &AppState,
+    owner_id: &str,
+    run_ids: &[String],
+) -> Vec<AnalysisRunRecord> {
+    let futs = run_ids
+        .iter()
+        .map(|rid| get_cached_analysis_run(state, owner_id, rid));
+    let results = futures_util::future::join_all(futs).await;
+    results
+        .into_iter()
+        .filter_map(|r| r.ok().flatten())
+        .collect()
 }
 
 fn build_provenance(
@@ -316,6 +568,16 @@ fn build_provenance(
             .or_else(|| man.map(|m| m.affected_instruments.len()))
             .unwrap_or(0),
         presentation_only_fx_translated: translated,
+        fx_verified: run.fx_snapshot.as_ref().map(|f| f.verified_market_close),
+        fx_source: run.fx_snapshot.as_ref().and_then(|f| {
+            f.legs
+                .iter()
+                .find(|l| !l.is_missing && l.source != "identity")
+                .map(|l| l.source.clone())
+        }),
+        fx_snapshot_id: run.fx_snapshot.as_ref().map(|f| f.snapshot_id.clone()),
+        data_complete: run.data_complete,
+        excluded_balance_count: run.excluded_balance_count,
         disclaimer: DISCLAIMER_SHORT.to_string(),
     }
 }
@@ -393,7 +655,8 @@ pub fn build_chart_spec_for_run(
             {
                 let mut cloned = existing.clone();
                 cloned.chart_id = chart_id;
-                cloned.selected_id = selected_id.map(str::to_string);
+                cloned.chart_version = cloned.chart_version.max(1);
+                cloned.selected_id = selected_id.map(str::to_string).or(cloned.selected_id);
                 cloned.deep_link_path = deep_link_path;
                 cloned.reporting_currency = effective_ccy.clone();
                 cloned.provenance = prov;
@@ -401,21 +664,122 @@ pub fn build_chart_spec_for_run(
                     for cell in &mut hm.cells {
                         cell.pnl_reporting = Some(cell.pnl_pct * nav_val);
                     }
+                    if let Some(bp) = hm.parent_baseline_pnl_pct {
+                        hm.parent_baseline_pnl_reporting = Some(bp * nav_val);
+                    }
+                    if let Some(worst) = hm
+                        .cells
+                        .iter()
+                        .find(|c| (c.row_idx, c.col_idx) == hm.worst_cell)
+                    {
+                        let worst_money = worst
+                            .pnl_reporting
+                            .map(|v| format!(" ({})", format_signed_money(v, &effective_ccy)))
+                            .unwrap_or_default();
+                        let updated_exp = if lang == "ja" {
+                            format!(
+                                "最悪セルは {} = {}、{} = {} で損益 {:+.2}%{}（最大寄与銘柄: {} {:+.2}%）",
+                                hm.x_factor,
+                                worst.x_label,
+                                hm.y_factor,
+                                worst.y_label,
+                                worst.pnl_pct * 100.0,
+                                worst_money,
+                                worst.top_driver_ticker.as_deref().unwrap_or("—"),
+                                worst.top_driver_pnl_pct.unwrap_or(0.0) * 100.0
+                            )
+                        } else {
+                            format!(
+                                "Worst cell is {} = {} and {} = {} with P&L {:+.2}%{} (top drag: {} {:+.2}%).",
+                                hm.x_factor,
+                                worst.x_label,
+                                hm.y_factor,
+                                worst.y_label,
+                                worst.pnl_pct * 100.0,
+                                worst_money,
+                                worst.top_driver_ticker.as_deref().unwrap_or("—"),
+                                worst.top_driver_pnl_pct.unwrap_or(0.0) * 100.0
+                            )
+                        };
+                        hm.worst_cell_explanation = updated_exp.clone();
+                        cloned.subtitle = updated_exp;
+                    }
+                    let mut by_rc: HashMap<(usize, usize), &SensitivityHeatmapCell> =
+                        HashMap::with_capacity(hm.cells.len());
+                    for c in &hm.cells {
+                        by_rc.insert((c.row_idx, c.col_idx), c);
+                    }
+                    let mut rows = Vec::with_capacity(hm.y_steps_label.len());
+                    for (ri, ylbl) in hm.y_steps_label.iter().enumerate() {
+                        let mut r = vec![ylbl.clone()];
+                        for ci in 0..hm.x_steps_label.len() {
+                            let txt = by_rc
+                                .get(&(ri, ci))
+                                .map(|c| {
+                                    let mark = if c.is_worst {
+                                        " [WORST]"
+                                    } else if c.is_exact_parent {
+                                        " [PARENT]"
+                                    } else if c.is_nearest_parent {
+                                        " [NEAREST]"
+                                    } else {
+                                        ""
+                                    };
+                                    let m = c
+                                        .pnl_reporting
+                                        .map(|v| {
+                                            format!(" {}", format_signed_money(v, &effective_ccy))
+                                        })
+                                        .unwrap_or_default();
+                                    format!("{:+.2}%{m}{mark}", c.pnl_pct * 100.0)
+                                })
+                                .unwrap_or_else(|| "—".to_string());
+                            r.push(txt);
+                        }
+                        rows.push(r);
+                    }
+                    cloned.table_rows = rows;
                 }
                 cloned
             } else {
-                build_waterfall_chart_spec(
-                    run,
+                let req_msg = if lang == "ja" {
+                    "2ファクター感応度ヒートマップを表示するには、2つのファクター範囲を指定してグリッドを生成してください（例:「SPY -20%〜0% と USD/JPY -10%〜+10% の5%刻みヒートマップ」）。".to_string()
+                } else {
+                    "Generate a two-factor sensitivity grid (e.g. 'Show SPY from -20% to 0% against USD/JPY from -10% to +10%, every 5 percentage points') to populate this heatmap.".to_string()
+                };
+                AnalysisChartSpec {
+                    spec_version: ANALYSIS_CHART_SPEC_VERSION.to_string(),
                     chart_id,
-                    &effective_ccy,
-                    nav_disp,
-                    top_n,
-                    "holding",
-                    selected_id,
-                    lang,
-                    prov,
+                    chart_version: 1,
+                    run_id: run.run_id.clone(),
+                    compared_run_ids: Vec::new(),
+                    chart_type: AnalysisChartType::SensitivityHeatmap,
+                    title: if lang == "ja" {
+                        format!("2ファクター感応度ヒートマップ — {}", run.scope_label)
+                    } else {
+                        format!("Two-Factor Sensitivity Heatmap — {}", run.scope_label)
+                    },
+                    subtitle: req_msg.clone(),
+                    language: lang.to_string(),
+                    reporting_currency: effective_ccy,
+                    units: "pct_and_reporting".to_string(),
+                    value_domain: [0.0, 0.0],
+                    aggregation: "grid_not_computed".to_string(),
+                    precision: 2,
+                    ordering: "axis_ascending".to_string(),
+                    color_semantics: "diverging_pnl_heatmap".to_string(),
+                    selected_id: None,
+                    series: Vec::new(),
+                    waterfall_bars: Vec::new(),
+                    scatter_points: Vec::new(),
+                    heatmap: None,
+                    table_columns: Vec::new(),
+                    table_rows: Vec::new(),
+                    warnings: run.warnings.clone(),
+                    data_requirement: Some(req_msg),
+                    provenance: prov,
                     deep_link_path,
-                )
+                }
             }
         }
         AnalysisChartType::RiskTurnoverFrontier => {
@@ -430,17 +794,17 @@ pub fn build_chart_spec_for_run(
             prov,
             deep_link_path,
         ),
-        AnalysisChartType::LossDistribution | AnalysisChartType::NavDrawdown => {
-            build_generic_series_chart_spec(
-                run,
-                chart_type,
-                chart_id,
-                &effective_ccy,
-                nav_disp,
-                lang,
-                prov,
-                deep_link_path,
-            )
+        AnalysisChartType::LossDistribution => build_loss_distribution_chart_spec(
+            run,
+            chart_id,
+            &effective_ccy,
+            nav_disp,
+            lang,
+            prov,
+            deep_link_path,
+        ),
+        AnalysisChartType::NavDrawdown => {
+            build_nav_drawdown_chart_spec(run, chart_id, &effective_ccy, lang, prov, deep_link_path)
         }
     }
 }
@@ -459,6 +823,46 @@ fn build_waterfall_chart_spec(
     deep_link_path: String,
 ) -> AnalysisChartSpec {
     let pnl = run.payload.get("portfolio_pnl");
+    if pnl.is_none() || pnl == Some(&Value::Null) {
+        let req_msg = if lang == "ja" {
+            "損益ウォーターフォールを表示するには、先にストレスシナリオを実行してください（現在のランにはシナリオ損益がありません）。".to_string()
+        } else {
+            "Run a stress scenario first to view P&L waterfall attribution (this run does not contain scenario P&L output).".to_string()
+        };
+        return AnalysisChartSpec {
+            spec_version: ANALYSIS_CHART_SPEC_VERSION.to_string(),
+            chart_id,
+            chart_version: 1,
+            run_id: run.run_id.clone(),
+            compared_run_ids: Vec::new(),
+            chart_type: AnalysisChartType::PnlWaterfall,
+            title: if lang == "ja" {
+                format!("損益ウォーターフォール — {}", run.scope_label)
+            } else {
+                format!("P&L Waterfall — {}", run.scope_label)
+            },
+            subtitle: req_msg.clone(),
+            language: lang.to_string(),
+            reporting_currency: ccy.to_string(),
+            units: "pct_and_reporting".to_string(),
+            value_domain: [0.0, 0.0],
+            aggregation: "unavailable".to_string(),
+            precision: 2,
+            ordering: "abs_impact_desc".to_string(),
+            color_semantics: "gain_loss_total".to_string(),
+            selected_id: None,
+            series: Vec::new(),
+            waterfall_bars: Vec::new(),
+            scatter_points: Vec::new(),
+            heatmap: None,
+            table_columns: Vec::new(),
+            table_rows: Vec::new(),
+            warnings: run.warnings.clone(),
+            data_requirement: Some(req_msg),
+            provenance: prov,
+            deep_link_path,
+        };
+    }
     let total_pnl = pnl
         .and_then(|p| p.get("total_pnl"))
         .and_then(Value::as_f64)
@@ -691,6 +1095,7 @@ fn build_waterfall_chart_spec(
     AnalysisChartSpec {
         spec_version: ANALYSIS_CHART_SPEC_VERSION.to_string(),
         chart_id,
+        chart_version: 1,
         run_id: run.run_id.clone(),
         compared_run_ids: Vec::new(),
         chart_type: AnalysisChartType::PnlWaterfall,
@@ -712,6 +1117,7 @@ fn build_waterfall_chart_spec(
         table_columns,
         table_rows,
         warnings: run.warnings.clone(),
+        data_requirement: None,
         provenance: prov,
         deep_link_path,
     }
@@ -774,7 +1180,11 @@ fn build_risk_scatter_chart_spec(
                 risk_to_capital_ratio: ratio,
                 scenario_loss_pct: sc_loss,
                 scenario_loss_reporting: sc_loss.and_then(|l| nav_disp.map(|n| l * n)),
-                mtm_reporting: nav_disp.map(|n| w * n),
+                mtm_reporting: item
+                    .get("mtm_reporting")
+                    .and_then(Value::as_f64)
+                    .and_then(|v| translate_run_amount(run, v, ccy).map(|(tr, _, _)| tr))
+                    .or_else(|| nav_disp.map(|n| w * n)),
                 sector: item
                     .get("sector")
                     .and_then(Value::as_str)
@@ -882,9 +1292,20 @@ fn build_risk_scatter_chart_spec(
         })
         .collect();
 
+    let data_req = if points.is_empty() {
+        Some(if lang == "ja" {
+            "リスク寄与対資本ウェイト散布図を表示するには、共分散リスク分析が計算されたランを選択してください。".to_string()
+        } else {
+            "Select a run with computed covariance risk analytics to display the Risk vs. Capital Weight scatter.".to_string()
+        })
+    } else {
+        None
+    };
+
     AnalysisChartSpec {
         spec_version: ANALYSIS_CHART_SPEC_VERSION.to_string(),
         chart_id,
+        chart_version: 1,
         run_id: run.run_id.clone(),
         compared_run_ids: Vec::new(),
         chart_type: AnalysisChartType::RiskVsCapitalScatter,
@@ -914,6 +1335,7 @@ fn build_risk_scatter_chart_spec(
         table_columns,
         table_rows,
         warnings: run.warnings.clone(),
+        data_requirement: data_req,
         provenance: prov,
         deep_link_path,
     }
@@ -965,8 +1387,7 @@ fn build_comparison_chart_spec(
             .unwrap_or(0.0);
         let nav_c = r
             .nav_reporting
-            .and_then(|n| translate_run_amount(r, n, ccy).map(|(v, _, _)| v))
-            .or(r.nav_reporting);
+            .and_then(|n| translate_run_amount(r, n, ccy).map(|(v, _, _)| v));
         let amt = nav_c.map(|n| pnl * n);
         let delta_pp = (pnl - base_pnl) * 100.0;
         min_v = min_v.min(pnl);
@@ -1008,9 +1429,20 @@ fn build_comparison_chart_spec(
         ]);
     }
 
+    let cmp_req = if all.len() < 2 {
+        Some(if lang == "ja" {
+            "シナリオ比較を表示するには、少なくとも2つの分岐ラン（例: 元ケースと編集ケース）が必要です。".to_string()
+        } else {
+            "Create at least one branch or assumption edit so two or more cases can be compared side by side.".to_string()
+        })
+    } else {
+        None
+    };
+
     AnalysisChartSpec {
         spec_version: ANALYSIS_CHART_SPEC_VERSION.to_string(),
         chart_id,
+        chart_version: 1,
         run_id: primary.run_id.clone(),
         compared_run_ids: all.iter().map(|r| r.run_id.clone()).collect(),
         chart_type: AnalysisChartType::ScenarioComparison,
@@ -1068,6 +1500,7 @@ fn build_comparison_chart_spec(
         ],
         table_rows,
         warnings: primary.warnings.clone(),
+        data_requirement: cmp_req,
         provenance: prov,
         deep_link_path,
     }
@@ -1136,9 +1569,19 @@ fn build_frontier_chart_spec(
             ]);
         }
     }
+    let fr_req = if pts.is_empty() {
+        Some(if lang == "ja" {
+            "リスク対回転率フロンティアを表示するには、制約付きポートフォリオ最適化（例:「回転率10%上限でボラティリティを最小化」）を実行してください。".to_string()
+        } else {
+            "Run constrained portfolio optimization (e.g. 'Minimize volatility at 10% turnover') to generate a Risk vs. Turnover frontier.".to_string()
+        })
+    } else {
+        None
+    };
     AnalysisChartSpec {
         spec_version: ANALYSIS_CHART_SPEC_VERSION.to_string(),
         chart_id,
+        chart_version: 1,
         run_id: run.run_id.clone(),
         compared_run_ids: Vec::new(),
         chart_type: AnalysisChartType::RiskTurnoverFrontier,
@@ -1147,25 +1590,35 @@ fn build_frontier_chart_spec(
         } else {
             format!("Risk vs. Turnover Frontier — {}", run.scope_label)
         },
-        subtitle: req_cap
-            .map(|c| format!("Requested turnover cap: {:.2}%", c * 100.0))
-            .unwrap_or_else(|| "Constrained optimization frontier".to_string()),
+        subtitle: fr_req.clone().unwrap_or_else(|| {
+            req_cap
+                .map(|c| format!("Requested turnover cap: {:.2}%", c * 100.0))
+                .unwrap_or_else(|| "Constrained optimization frontier".to_string())
+        }),
         language: lang.to_string(),
         reporting_currency: ccy.to_string(),
         units: "pct".to_string(),
-        value_domain: [min_v, max_v * 1.1],
+        value_domain: if pts.is_empty() {
+            [0.0, 0.0]
+        } else {
+            [min_v, (max_v * 1.1).max(0.05)]
+        },
         aggregation: "frontier_points".to_string(),
         precision: 2,
         ordering: "turnover_asc".to_string(),
         color_semantics: "feasibility_frontier".to_string(),
         selected_id: None,
-        series: vec![ChartSeries {
-            id: "frontier".to_string(),
-            label: "Volatility vs Turnover".to_string(),
-            unit: "pct".to_string(),
-            color_role: "accent".to_string(),
-            points: pts,
-        }],
+        series: if pts.is_empty() {
+            Vec::new()
+        } else {
+            vec![ChartSeries {
+                id: "frontier".to_string(),
+                label: "Volatility vs Turnover".to_string(),
+                unit: "pct".to_string(),
+                color_role: "accent".to_string(),
+                points: pts,
+            }]
+        },
         waterfall_bars: Vec::new(),
         scatter_points: Vec::new(),
         heatmap: None,
@@ -1177,6 +1630,7 @@ fn build_frontier_chart_spec(
         ],
         table_rows: rows,
         warnings: run.warnings.clone(),
+        data_requirement: fr_req,
         provenance: prov,
         deep_link_path,
     }
@@ -1191,80 +1645,208 @@ fn build_allocation_chart_spec(
     prov: ChartProvenance,
     deep_link_path: String,
 ) -> AnalysisChartSpec {
-    let mut pts = Vec::new();
-    let mut rows = Vec::new();
-    for (tk, &w) in &run.holdings_weights {
-        let is_cash =
-            tk.eq_ignore_ascii_case("CASH") || tk.to_ascii_uppercase().starts_with("CASH-");
-        let amt = nav_disp.map(|n| w * n);
+    // Prefer real valued positions (preserving actual instruments, native cash per currency,
+    // and real liquidity tiers) over collapsed proxy-only risk weights!
+    struct AllocItem {
+        id: String,
+        label: String,
+        bucket: String,
+        liquidity: String,
+        weight: f64,
+        amt: Option<f64>,
+        is_cash: bool,
+    }
+    let mut items: Vec<AllocItem> = Vec::new();
+    if let Some(vpos) = run
+        .payload
+        .get("valuation_positions")
+        .and_then(Value::as_array)
+    {
+        for p in vpos {
+            let tk = p.get("ticker").and_then(Value::as_str).unwrap_or("");
+            let name = p
+                .get("instrument_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(tk);
+            let w = p.get("weight").and_then(Value::as_f64).unwrap_or(0.0);
+            let mv_base = p.get("reporting_market_value").and_then(Value::as_f64);
+            let mv_disp = mv_base
+                .and_then(|v| translate_run_amount(run, v, ccy).map(|(tr, _, _)| tr))
+                .or_else(|| nav_disp.map(|n| w * n));
+            let ac = p
+                .get("asset_class")
+                .and_then(Value::as_str)
+                .unwrap_or("security");
+            let liq = p
+                .get("liquidity_tier")
+                .and_then(Value::as_str)
+                .unwrap_or("liquid");
+            let is_cash = ac.contains("cash")
+                || ac.contains("deposit")
+                || ac.contains("money_market")
+                || tk.eq_ignore_ascii_case("CASH")
+                || tk.to_ascii_uppercase().starts_with("CASH-");
+            if !tk.is_empty() && (w.abs() > 1e-6 || mv_disp.is_some_and(|v| v.abs() > 1e-4)) {
+                items.push(AllocItem {
+                    id: p
+                        .get("position_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(tk)
+                        .to_string(),
+                    label: if name != tk && !name.is_empty() {
+                        format!("{tk} ({name})")
+                    } else {
+                        tk.to_string()
+                    },
+                    bucket: if is_cash {
+                        format!(
+                            "Native Cash ({})",
+                            p.get("currency").and_then(Value::as_str).unwrap_or(ccy)
+                        )
+                    } else {
+                        ac.replace('_', " ")
+                    },
+                    liquidity: liq.to_string(),
+                    weight: w,
+                    amt: mv_disp,
+                    is_cash,
+                });
+            }
+        }
+    }
+    if items.is_empty() {
+        for (tk, &w) in &run.holdings_weights {
+            let is_cash =
+                tk.eq_ignore_ascii_case("CASH") || tk.to_ascii_uppercase().starts_with("CASH-");
+            items.push(AllocItem {
+                id: tk.clone(),
+                label: tk.clone(),
+                bucket: if is_cash {
+                    "Native Cash".to_string()
+                } else {
+                    "Security".to_string()
+                },
+                liquidity: if is_cash {
+                    "immediate".to_string()
+                } else {
+                    "liquid".to_string()
+                },
+                weight: w,
+                amt: nav_disp.map(|n| w * n),
+                is_cash,
+            });
+        }
+    }
+    items.sort_by(|a, b| b.weight.abs().total_cmp(&a.weight.abs()));
+
+    let mut pts = Vec::with_capacity(items.len());
+    let mut rows = Vec::with_capacity(items.len());
+    for it in items {
         pts.push(ChartDataPoint {
-            id: tk.clone(),
-            label: tk.clone(),
-            value: w,
-            secondary_value: amt,
-            pct_value: Some(w),
-            category: Some(if is_cash { "native_cash" } else { "security" }.to_string()),
-            color_role: if is_cash { "gain" } else { "accent" }.to_string(),
-            detail: amt.map(|a| format_money(a, ccy)),
+            id: it.id,
+            label: it.label.clone(),
+            value: it.weight,
+            secondary_value: it.amt,
+            pct_value: Some(it.weight),
+            category: Some(if it.is_cash {
+                "native_cash".to_string()
+            } else {
+                it.liquidity.clone()
+            }),
+            color_role: if it.is_cash { "gain" } else { "accent" }.to_string(),
+            detail: Some(format!(
+                "{} · {}{}",
+                it.bucket,
+                it.liquidity,
+                it.amt
+                    .map(|a| format!(" · {}", format_money(a, ccy)))
+                    .unwrap_or_default()
+            )),
             infeasible: false,
             is_reference: false,
         });
         rows.push(vec![
-            tk.clone(),
-            if is_cash { "Native Cash" } else { "Security" }.to_string(),
-            format!("{:.2}%", w * 100.0),
-            amt.map(|a| format_money(a, ccy))
+            it.label,
+            it.bucket,
+            it.liquidity,
+            format!("{:.2}%", it.weight * 100.0),
+            it.amt
+                .map(|a| format_money(a, ccy))
                 .unwrap_or_else(|| "—".to_string()),
         ]);
     }
+    let alloc_req = if pts.is_empty() {
+        Some(if lang == "ja" {
+            "資産配分を表示できる保有明細がありません。".to_string()
+        } else {
+            "No valued holdings or weights are available on this run for allocation breakdown."
+                .to_string()
+        })
+    } else {
+        None
+    };
     AnalysisChartSpec {
         spec_version: ANALYSIS_CHART_SPEC_VERSION.to_string(),
         chart_id,
+        chart_version: 1,
         run_id: run.run_id.clone(),
         compared_run_ids: Vec::new(),
         chart_type: AnalysisChartType::AllocationLiquidity,
         title: if lang == "ja" {
-            format!("資産配分 & 現金分離 — {}", run.scope_label)
+            format!("資産配分 & 流動性・現金分離 — {}", run.scope_label)
         } else {
-            format!("Allocation & Native Cash Breakdown — {}", run.scope_label)
+            format!("Allocation, Liquidity & Native Cash — {}", run.scope_label)
         },
-        subtitle: format!("Reporting currency: {ccy}"),
+        subtitle: format!(
+            "Reporting currency: {ccy} · {}",
+            if run.resolved_positions.is_empty() {
+                "Modeled weights"
+            } else {
+                "Actual instruments & native cash"
+            }
+        ),
         language: lang.to_string(),
         reporting_currency: ccy.to_string(),
         units: "pct_and_reporting".to_string(),
         value_domain: [0.0, 1.0],
-        aggregation: "by_holding_cash_separate".to_string(),
+        aggregation: "by_instrument_liquidity_cash_separate".to_string(),
         precision: 2,
         ordering: "weight_desc".to_string(),
         color_semantics: "cash_vs_securities".to_string(),
         selected_id: None,
-        series: vec![ChartSeries {
-            id: "allocation".to_string(),
-            label: "Allocation".to_string(),
-            unit: "pct".to_string(),
-            color_role: "accent".to_string(),
-            points: pts,
-        }],
+        series: if pts.is_empty() {
+            Vec::new()
+        } else {
+            vec![ChartSeries {
+                id: "allocation".to_string(),
+                label: "Allocation".to_string(),
+                unit: "pct".to_string(),
+                color_role: "accent".to_string(),
+                points: pts,
+            }]
+        },
         waterfall_bars: Vec::new(),
         scatter_points: Vec::new(),
         heatmap: None,
         table_columns: vec![
             "Instrument".into(),
             "Bucket".into(),
+            "Liquidity".into(),
             "Weight".into(),
             format!("Value ({ccy})"),
         ],
         table_rows: rows,
         warnings: run.warnings.clone(),
+        data_requirement: alloc_req,
         provenance: prov,
         deep_link_path,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_generic_series_chart_spec(
+fn build_loss_distribution_chart_spec(
     run: &AnalysisRunRecord,
-    chart_type: AnalysisChartType,
     chart_id: String,
     ccy: &str,
     nav_disp: Option<f64>,
@@ -1274,26 +1856,46 @@ fn build_generic_series_chart_spec(
 ) -> AnalysisChartSpec {
     let mut pts = Vec::new();
     let mut rows = Vec::new();
-    if let Some(var_es) = run
+    let mut max_v = 0.0_f64;
+    let var_es = run
         .payload
         .get("risk_analytics")
         .or(Some(&run.payload))
         .and_then(|r| r.get("var_es"))
-    {
+        .or_else(|| {
+            run.payload
+                .get("distributions")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+        });
+    let horizon_lbl = var_es
+        .and_then(|v| v.get("horizon_weeks").and_then(Value::as_f64))
+        .map(|w| {
+            if (w - 1.0).abs() < 0.1 {
+                "1W".to_string()
+            } else {
+                format!("{:.0}W", w)
+            }
+        })
+        .unwrap_or_else(|| run.horizon_label.clone());
+
+    if let Some(ve) = var_es {
         for (k, lbl) in [
             ("var_95_pct", "VaR 95%"),
             ("es_95_pct", "ES 95%"),
             ("var_99_pct", "VaR 99%"),
             ("es_99_pct", "ES 99%"),
         ] {
-            if let Some(v) = var_es.get(k).and_then(Value::as_f64) {
-                let amt = nav_disp.map(|n| -v.abs() * n);
+            if let Some(v) = ve.get(k).and_then(Value::as_f64) {
+                let mag = v.abs();
+                max_v = max_v.max(mag);
+                let amt = nav_disp.map(|n| -mag * n);
                 pts.push(ChartDataPoint {
                     id: k.to_string(),
-                    label: lbl.to_string(),
-                    value: v.abs(),
+                    label: format!("{lbl} ({horizon_lbl})"),
+                    value: mag,
                     secondary_value: amt,
-                    pct_value: Some(v.abs()),
+                    pct_value: Some(mag),
                     category: Some("tail_risk".to_string()),
                     color_role: "loss".to_string(),
                     detail: amt.map(|a| format_signed_money(a, ccy)),
@@ -1301,48 +1903,220 @@ fn build_generic_series_chart_spec(
                     is_reference: false,
                 });
                 rows.push(vec![
-                    lbl.to_string(),
-                    format!("-{:.2}%", v.abs() * 100.0),
+                    format!("{lbl} ({horizon_lbl})"),
+                    format!("-{:.2}%", mag * 100.0),
                     amt.map(|a| format_signed_money(a, ccy))
                         .unwrap_or_else(|| "—".to_string()),
                 ]);
             }
         }
     }
+    let req = if pts.is_empty() {
+        Some(if lang == "ja" {
+            "損失分布（VaR / ES）を表示するには、リスク分析または1週間予測モンテカルロ実行済みのランが必要です。".to_string()
+        } else {
+            "Run covariance risk analytics or 1-week Monte Carlo VaR/ES to populate the loss distribution chart.".to_string()
+        })
+    } else {
+        None
+    };
     AnalysisChartSpec {
         spec_version: ANALYSIS_CHART_SPEC_VERSION.to_string(),
         chart_id,
+        chart_version: 1,
         run_id: run.run_id.clone(),
         compared_run_ids: Vec::new(),
-        chart_type,
-        title: if chart_type == AnalysisChartType::LossDistribution {
-            format!("Tail Loss Quantiles (VaR / ES) — {}", run.scope_label)
+        chart_type: AnalysisChartType::LossDistribution,
+        title: if lang == "ja" {
+            format!(
+                "損失分布 / テール分位（{horizon_lbl} VaR・ES）— {}",
+                run.scope_label
+            )
         } else {
-            format!("NAV & Drawdown History — {}", run.scope_label)
+            format!(
+                "Loss Distribution & Tail Quantiles ({horizon_lbl} VaR / ES) — {}",
+                run.scope_label
+            )
         },
-        subtitle: format!("Reporting currency: {ccy}"),
+        subtitle: req
+            .clone()
+            .unwrap_or_else(|| format!("Horizon: {horizon_lbl} · Reporting currency: {ccy}")),
         language: lang.to_string(),
         reporting_currency: ccy.to_string(),
         units: "pct_and_reporting".to_string(),
-        value_domain: [0.0, 0.40],
-        aggregation: "quantiles".to_string(),
+        value_domain: [0.0, (max_v * 1.2).max(0.05)],
+        aggregation: "tail_quantiles".to_string(),
         precision: 2,
         ordering: "severity_asc".to_string(),
         color_semantics: "tail_loss".to_string(),
         selected_id: None,
-        series: vec![ChartSeries {
-            id: "tail_quantiles".to_string(),
-            label: "Tail Quantiles".to_string(),
-            unit: "pct".to_string(),
-            color_role: "loss".to_string(),
-            points: pts,
-        }],
+        series: if pts.is_empty() {
+            Vec::new()
+        } else {
+            vec![ChartSeries {
+                id: "tail_quantiles".to_string(),
+                label: format!("Tail Quantiles ({horizon_lbl})"),
+                unit: "pct".to_string(),
+                color_role: "loss".to_string(),
+                points: pts,
+            }]
+        },
         waterfall_bars: Vec::new(),
         scatter_points: Vec::new(),
         heatmap: None,
         table_columns: vec!["Metric".into(), "Loss (%)".into(), format!("Loss ({ccy})")],
         table_rows: rows,
         warnings: run.warnings.clone(),
+        data_requirement: req,
+        provenance: prov,
+        deep_link_path,
+    }
+}
+
+/// Real NAV & Drawdown history chart strictly backed by recorded dated portfolio snapshots
+/// (`payload["performance"]["nav_history"]`). NEVER substitutes VaR/ES quantiles or synthetic backcasts!
+fn build_nav_drawdown_chart_spec(
+    run: &AnalysisRunRecord,
+    chart_id: String,
+    ccy: &str,
+    lang: &str,
+    prov: ChartProvenance,
+    deep_link_path: String,
+) -> AnalysisChartSpec {
+    let mut nav_pts = Vec::new();
+    let mut dd_pts = Vec::new();
+    let mut rows = Vec::new();
+    let mut min_dd = 0.0_f64;
+
+    if let Some(hist) = run
+        .payload
+        .get("performance")
+        .and_then(|p| p.get("nav_history"))
+        .and_then(Value::as_array)
+    {
+        if hist.len() >= 2 {
+            for pt in hist {
+                let d_str = pt.get("date").and_then(Value::as_str).unwrap_or("");
+                let nav_raw = pt.get("nav").and_then(Value::as_f64);
+                let dd = pt.get("drawdown").and_then(Value::as_f64).unwrap_or(0.0);
+                if d_str.is_empty() || nav_raw.is_none() {
+                    continue;
+                }
+                let nav_v = nav_raw
+                    .and_then(|v| translate_run_amount(run, v, ccy).map(|(tr, _, _)| tr))
+                    .or(nav_raw)
+                    .unwrap_or(0.0);
+                min_dd = min_dd.min(dd);
+                nav_pts.push(ChartDataPoint {
+                    id: d_str.to_string(),
+                    label: d_str.to_string(),
+                    value: nav_v,
+                    secondary_value: Some(dd),
+                    pct_value: Some(dd),
+                    category: Some("recorded_snapshot".to_string()),
+                    color_role: "accent".to_string(),
+                    detail: Some(format!(
+                        "{} · DD {:+.2}%",
+                        format_money(nav_v, ccy),
+                        dd * 100.0
+                    )),
+                    infeasible: false,
+                    is_reference: false,
+                });
+                dd_pts.push(ChartDataPoint {
+                    id: format!("dd_{d_str}"),
+                    label: d_str.to_string(),
+                    value: dd,
+                    secondary_value: Some(nav_v),
+                    pct_value: Some(dd),
+                    category: Some("drawdown".to_string()),
+                    color_role: "loss".to_string(),
+                    detail: Some(format!("{:+.2}%", dd * 100.0)),
+                    infeasible: false,
+                    is_reference: false,
+                });
+                rows.push(vec![
+                    d_str.to_string(),
+                    format_money(nav_v, ccy),
+                    format!("{:+.2}%", dd * 100.0),
+                ]);
+            }
+        }
+    }
+
+    let req = if nav_pts.len() < 2 {
+        Some(if lang == "ja" {
+            "実際のNAVおよびドローダウン推移を表示するには、保有数量・評価価格・為替レートを含む日付付きスナップショットが2時点以上必要です（現在の保有数からの合成バックキャストは生成しません）。".to_string()
+        } else {
+            "Save at least two dated portfolio snapshots (with units, prices, and FX) to display real NAV and drawdown history. Nami never fabricates synthetic backcast series from current units.".to_string()
+        })
+    } else {
+        None
+    };
+
+    AnalysisChartSpec {
+        spec_version: ANALYSIS_CHART_SPEC_VERSION.to_string(),
+        chart_id,
+        chart_version: 1,
+        run_id: run.run_id.clone(),
+        compared_run_ids: Vec::new(),
+        chart_type: AnalysisChartType::NavDrawdown,
+        title: if lang == "ja" {
+            format!("NAV & ドローダウン推移 — {}", run.scope_label)
+        } else {
+            format!("NAV & Drawdown History — {}", run.scope_label)
+        },
+        subtitle: req.clone().unwrap_or_else(|| {
+            format!(
+                "{} recorded snapshots · Max DD {:+.2}% · {ccy}",
+                nav_pts.len(),
+                min_dd * 100.0
+            )
+        }),
+        language: lang.to_string(),
+        reporting_currency: ccy.to_string(),
+        units: "reporting_and_pct".to_string(),
+        value_domain: if nav_pts.len() < 2 {
+            [0.0, 0.0]
+        } else {
+            [min_dd.min(-0.01), 0.0]
+        },
+        aggregation: if nav_pts.len() < 2 {
+            "insufficient_recorded_snapshots".to_string()
+        } else {
+            "recorded_snapshot_timeseries".to_string()
+        },
+        precision: 2,
+        ordering: "date_asc".to_string(),
+        color_semantics: "nav_and_drawdown".to_string(),
+        selected_id: None,
+        series: if nav_pts.len() < 2 {
+            Vec::new()
+        } else {
+            vec![
+                ChartSeries {
+                    id: "nav_history".to_string(),
+                    label: format!("NAV ({ccy})"),
+                    unit: ccy.to_string(),
+                    color_role: "accent".to_string(),
+                    points: nav_pts,
+                },
+                ChartSeries {
+                    id: "drawdown".to_string(),
+                    label: "Drawdown (%)".to_string(),
+                    unit: "pct".to_string(),
+                    color_role: "loss".to_string(),
+                    points: dd_pts,
+                },
+            ]
+        },
+        waterfall_bars: Vec::new(),
+        scatter_points: Vec::new(),
+        heatmap: None,
+        table_columns: vec!["Date".into(), format!("NAV ({ccy})"), "Drawdown (%)".into()],
+        table_rows: rows,
+        warnings: run.warnings.clone(),
+        data_requirement: req,
         provenance: prov,
         deep_link_path,
     }
@@ -1399,12 +2173,15 @@ pub async fn create_analysis_run(
         nav_reporting,
         reporting_currency,
         fx_rates_to_reporting,
+        fx_snapshot,
         effective_pricing_date,
         effective_fx_date,
         run_manifest,
         coverage,
         mut warnings,
         valuation_opt,
+        data_complete,
+        excluded_balance_count,
     ) = if let Some(ref sel) = input.selector {
         let mut eff_sel = sel.clone();
         if let Some(ref ccy) = input.reporting_currency {
@@ -1413,23 +2190,38 @@ pub async fn create_analysis_run(
         if eff_sel.as_of_date.is_none() {
             eff_sel.as_of_date = input.as_of_date;
         }
-        let (resolved, val) = evaluate_selector_mtm(state, &eff_sel, HashMap::new()).await?;
+        let (resolved, val) =
+            Box::pin(evaluate_selector_mtm(state, &eff_sel, HashMap::new())).await?;
         let risk_pf = risk_portfolio_from_valuation(&val, input.benchmark.clone())?;
-        let fx_tbl = default_fx_table_to_reporting(
+        let fx_target_date = eff_sel.as_of_date.or_else(|| {
+            val.run_manifest
+                .as_ref()
+                .and_then(|m| m.effective_fx_date.as_deref())
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        });
+        let (fx_tbl, fx_snap, resolved_fx_date) = Box::pin(resolve_dated_fx_snapshot(
+            state,
             &val.reporting_currency,
+            fx_target_date,
             Some(&val.fx_rates_to_reporting),
-        );
+            Some(&val.fx_dates_by_currency),
+        ))
+        .await;
         let px_date = val
             .run_manifest
             .as_ref()
             .and_then(|m| m.effective_pricing_date.clone())
             .or_else(|| Some(val.as_of_date.clone()));
-        let fx_date = val
-            .run_manifest
-            .as_ref()
-            .and_then(|m| m.effective_fx_date.clone())
+        let fx_date = resolved_fx_date
+            .or_else(|| {
+                val.run_manifest
+                    .as_ref()
+                    .and_then(|m| m.effective_fx_date.clone())
+            })
             .or_else(|| Some(val.as_of_date.clone()));
         let pos_vec = resolved.items.iter().map(|i| i.position.clone()).collect();
+        let complete = val.data_complete && !val.valuation_unresolved;
+        let excl_cnt = val.excluded_snapshot_balance_count;
         (
             resolved.scope_label,
             eff_sel,
@@ -1438,12 +2230,15 @@ pub async fn create_analysis_run(
             Some(val.nav),
             val.reporting_currency.clone(),
             fx_tbl,
+            Some(fx_snap),
             px_date,
             fx_date,
             val.run_manifest.clone(),
             Some(val.coverage.clone()),
             val.warnings.clone(),
             Some(val),
+            Some(complete),
+            excl_cnt,
         )
     } else if let Some(ref h) = input.portfolio_holdings {
         let name = input
@@ -1457,12 +2252,33 @@ pub async fn create_analysis_run(
             .clone()
             .unwrap_or_else(|| "USD".to_string())
             .to_ascii_uppercase();
-        let fx_tbl = default_fx_table_to_reporting(&ccy, None);
+        let (fx_tbl, fx_snap, resolved_fx_date) = Box::pin(resolve_dated_fx_snapshot(
+            state,
+            &ccy,
+            input.as_of_date,
+            None,
+            None,
+        ))
+        .await;
         let d_str = input
             .as_of_date
             .unwrap_or_else(latest_market_date)
             .format("%Y-%m-%d")
             .to_string();
+        let fx_date = resolved_fx_date.or_else(|| Some(d_str.clone()));
+        let mut init_warnings = Vec::new();
+        if fx_snap.has_mismatched_closes {
+            init_warnings.push(
+                "FX snapshot contains mismatched leg observation dates; inspect FX provenance before cross-currency comparison."
+                    .to_string(),
+            );
+        }
+        if fx_snap.has_stale_or_missing_legs {
+            init_warnings.push(
+                "One or more FX legs were stale or unavailable; missing legs fail closed rather than substituting sample rates."
+                    .to_string(),
+            );
+        }
         (
             name,
             UnifiedPortfolioSelector {
@@ -1475,12 +2291,15 @@ pub async fn create_analysis_run(
             input.portfolio_nav,
             ccy,
             fx_tbl,
-            Some(d_str.clone()),
+            Some(fx_snap),
             Some(d_str),
+            fx_date,
             None,
             None,
-            Vec::new(),
+            init_warnings,
             None,
+            Some(true),
+            0,
         )
     } else {
         return Err(ApiError::bad_request(
@@ -1512,7 +2331,9 @@ pub async fn create_analysis_run(
         };
 
     let eval_date = input.as_of_date;
-    let outcome = evaluate_shocks_for_portfolio(
+    // Compute stress P&L first so `ScenarioSingleFlight`'s bounded book-model cache warms once,
+    // then `compute_book_risk_analytics` hits the cached fitted betas directly without double regression!
+    let outcome = Box::pin(evaluate_shocks_for_portfolio(
         &state.deps,
         &risk_portfolio,
         &base_shocks,
@@ -1520,20 +2341,28 @@ pub async fn create_analysis_run(
         false,
         4.0,
         eval_date,
-    )
+    ))
     .await
     .map_err(map_free_engine_error)?;
 
-    let risk_analytics: Option<RiskAnalyticsResponse> = compute_book_risk_analytics(
+    let risk_analytics: Option<RiskAnalyticsResponse> = Box::pin(compute_book_risk_analytics(
         &state.deps,
         &risk_portfolio,
         &reporting_currency,
         eval_date,
         valuation_opt.as_ref(),
         4.0,
-    )
+    ))
     .await
     .ok();
+
+    let performance_opt = if input.selector.is_some() {
+        Box::pin(compute_selector_performance(state, &selector_used))
+            .await
+            .ok()
+    } else {
+        None
+    };
 
     let mut factor_units = IndexMap::new();
     for k in base_shocks.keys() {
@@ -1571,6 +2400,8 @@ pub async fn create_analysis_run(
         "ticker_betas_rel": outcome.ticker_betas_rel,
         "shrinkage_delta": outcome.shrinkage_delta,
         "risk_analytics": risk_analytics,
+        "valuation_positions": valuation_opt.as_ref().map(|v| &v.positions),
+        "performance": performance_opt,
         "valuation_unresolved": valuation_opt.as_ref().map(|v| v.valuation_unresolved).unwrap_or(false),
     });
 
@@ -1603,6 +2434,10 @@ pub async fn create_analysis_run(
         nav_reporting,
         reporting_currency: reporting_currency.clone(),
         fx_rates_to_reporting,
+        fx_snapshot,
+        request_id: None,
+        data_complete,
+        excluded_balance_count,
         requested_as_of_date: eval_date.map(|d| d.format("%Y-%m-%d").to_string()),
         effective_pricing_date,
         effective_fx_date,
@@ -1657,11 +2492,7 @@ pub async fn create_analysis_run(
     run.default_chart_id = Some(wf_chart.chart_id.clone());
     run.charts = vec![wf_chart, scatter_chart];
 
-    state
-        .store
-        .save_analysis_run(&run)
-        .await
-        .map_err(map_store_error)?;
+    save_and_cache_run(state, &run).await?;
 
     // Create or update durable cross-client thread
     let existing_thread = state
@@ -1720,6 +2551,36 @@ pub async fn branch_stress_run(
     branch_label: String,
     operation_kind: AnalysisOperationKind,
     lang: &str,
+) -> std::result::Result<(AnalysisRunRecord, Vec<AssumptionDiffRow>), ApiError> {
+    branch_stress_run_inner(
+        state,
+        owner_id,
+        parent,
+        factor_overrides,
+        factor_deltas,
+        new_locks,
+        complete_unspecified,
+        branch_label,
+        operation_kind,
+        lang,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn branch_stress_run_inner(
+    state: &AppState,
+    owner_id: &str,
+    parent: &AnalysisRunRecord,
+    factor_overrides: &IndexMap<String, f64>,
+    factor_deltas: &IndexMap<String, f64>,
+    new_locks: &[String],
+    complete_unspecified: bool,
+    branch_label: String,
+    operation_kind: AnalysisOperationKind,
+    lang: &str,
+    request_id: Option<&str>,
 ) -> std::result::Result<(AnalysisRunRecord, Vec<AssumptionDiffRow>), ApiError> {
     let mut next_shocks = parent.factor_shocks.clone();
     let mut locks = parent.locked_factors.clone();
@@ -1857,6 +2718,10 @@ pub async fn branch_stress_run(
         nav_reporting: parent.nav_reporting,
         reporting_currency: parent.reporting_currency.clone(),
         fx_rates_to_reporting: parent.fx_rates_to_reporting.clone(),
+        fx_snapshot: parent.fx_snapshot.clone(),
+        request_id: request_id.map(str::to_string),
+        data_complete: parent.data_complete,
+        excluded_balance_count: parent.excluded_balance_count,
         requested_as_of_date: parent.requested_as_of_date.clone(),
         effective_pricing_date: parent.effective_pricing_date.clone(),
         effective_fx_date: parent.effective_fx_date.clone(),
@@ -1911,11 +2776,7 @@ pub async fn branch_stress_run(
     child.default_chart_id = Some(cmp.chart_id.clone());
     child.charts = vec![cmp, wf];
 
-    state
-        .store
-        .save_analysis_run(&child)
-        .await
-        .map_err(map_store_error)?;
+    save_and_cache_run(state, &child).await?;
     Ok((child, diff_rows))
 }
 
@@ -2022,7 +2883,17 @@ pub async fn generate_sensitivity_heatmap_run(
         .enumerate()
         .min_by(|a, b| (a.1 - ref_y).abs().total_cmp(&(b.1 - ref_y).abs()))
         .map(|(i, _)| i);
-    let ref_cell = ref_row.zip(ref_col);
+    let nearest_cell = ref_row.zip(ref_col);
+    let parent_exact_on_grid = nearest_cell.is_some_and(|(rr, cc)| {
+        (x_native[cc] - ref_x).abs() <= 1e-4 && (y_native[rr] - ref_y).abs() <= 1e-4
+    });
+    let parent_baseline_pnl_pct = parent
+        .payload
+        .get("portfolio_pnl")
+        .and_then(|p| p.get("total_pnl"))
+        .and_then(Value::as_f64);
+    let parent_baseline_pnl_reporting =
+        parent_baseline_pnl_pct.and_then(|bp| parent.nav_reporting.map(|n| bp * n));
 
     let mut cells = Vec::with_capacity(grid_pnls.len());
     let mut worst_idx = 0_usize;
@@ -2045,6 +2916,8 @@ pub async fn generate_sensitivity_heatmap_run(
             .iter()
             .min_by(|a, b| a.1.total_cmp(b.1))
             .map(|(k, &v)| (k.clone(), v));
+        let is_near = nearest_cell == Some((ri, ci));
+        let is_exact = is_near && parent_exact_on_grid;
         cells.push(SensitivityHeatmapCell {
             row_idx: ri,
             col_idx: ci,
@@ -2058,7 +2931,10 @@ pub async fn generate_sensitivity_heatmap_run(
             pnl_reporting: parent.nav_reporting.map(|n| p_tot * n),
             top_driver_ticker: top_drv.as_ref().map(|(k, _)| k.clone()),
             top_driver_pnl_pct: top_drv.map(|(_, v)| v),
-            is_reference: ref_cell == Some((ri, ci)),
+            holding_impacts_pct: pnl.by_ticker_total,
+            is_reference: is_near,
+            is_exact_parent: is_exact,
+            is_nearest_parent: is_near && !is_exact,
             is_worst: false,
             is_best: false,
         });
@@ -2076,9 +2952,47 @@ pub async fn generate_sensitivity_heatmap_run(
         .pnl_reporting
         .map(|v| format!(" ({})", format_signed_money(v, &parent.reporting_currency)))
         .unwrap_or_default();
+    let baseline_note = if let Some(bp) = parent_baseline_pnl_pct {
+        let bp_money = parent_baseline_pnl_reporting
+            .map(|v| format!(" ({})", format_signed_money(v, &parent.reporting_currency)))
+            .unwrap_or_default();
+        if lang == "ja" {
+            format!(
+                " 親ベースライン（{} = {}, {} = {}）の実績損益は {:+.2}%{} です（グリッド上は{}）。",
+                xf,
+                format_factor_val(&xf, ref_x),
+                yf,
+                format_factor_val(&yf, ref_y),
+                bp * 100.0,
+                bp_money,
+                if parent_exact_on_grid {
+                    "厳密一致"
+                } else {
+                    "最近傍グリッド点のみ表示"
+                }
+            )
+        } else {
+            format!(
+                " True parent baseline ({} = {}, {} = {}) is {:+.2}%{} ({}).",
+                xf,
+                format_factor_val(&xf, ref_x),
+                yf,
+                format_factor_val(&yf, ref_y),
+                bp * 100.0,
+                bp_money,
+                if parent_exact_on_grid {
+                    "exact grid match"
+                } else {
+                    "nearest grid point marked separately"
+                }
+            )
+        }
+    } else {
+        String::new()
+    };
     let worst_explanation = if lang == "ja" {
         format!(
-            "最悪セルは {} = {}、{} = {} でポートフォリオ損益 {:+.2}%{} です（最大寄与銘柄: {} {:+.2}%）。その他ショックは {} から固定されています。",
+            "最悪セルは {} = {}、{} = {} でポートフォリオ損益 {:+.2}%{} です（最大寄与銘柄: {} {:+.2}%）。その他ショックは {} から固定されています。{}",
             xf,
             worst.x_label,
             yf,
@@ -2087,11 +3001,12 @@ pub async fn generate_sensitivity_heatmap_run(
             worst_money,
             worst.top_driver_ticker.as_deref().unwrap_or("—"),
             worst.top_driver_pnl_pct.unwrap_or(0.0) * 100.0,
-            parent.branch_label
+            parent.branch_label,
+            baseline_note
         )
     } else {
         format!(
-            "Worst cell is {} = {} and {} = {} with portfolio P&L {:+.2}%{} (largest single-holding drag: {} {:+.2}%). All other shocks remain fixed from {}.",
+            "Worst cell is {} = {} and {} = {} with portfolio P&L {:+.2}%{} (largest single-holding drag: {} {:+.2}%). All other shocks remain fixed from {}.{}",
             xf,
             worst.x_label,
             yf,
@@ -2100,7 +3015,8 @@ pub async fn generate_sensitivity_heatmap_run(
             worst_money,
             worst.top_driver_ticker.as_deref().unwrap_or("—"),
             worst.top_driver_pnl_pct.unwrap_or(0.0) * 100.0,
-            parent.branch_label
+            parent.branch_label,
+            baseline_note
         )
     };
 
@@ -2117,7 +3033,19 @@ pub async fn generate_sensitivity_heatmap_run(
         y_steps_label: y_labels.clone(),
         y_steps_native: y_native,
         cells: cells.clone(),
-        reference_cell: ref_cell,
+        reference_cell: if parent_exact_on_grid {
+            nearest_cell
+        } else {
+            None
+        },
+        nearest_grid_cell: nearest_cell,
+        parent_exact_on_grid,
+        parent_baseline_pnl_pct,
+        parent_baseline_pnl_reporting,
+        parent_x_shock_native: Some(ref_x),
+        parent_y_shock_native: Some(ref_y),
+        parent_x_label: Some(format_factor_val(&xf, ref_x)),
+        parent_y_label: Some(format_factor_val(&yf, ref_y)),
         worst_cell: (worst.row_idx, worst.col_idx),
         best_cell: (best.row_idx, best.col_idx),
         worst_cell_explanation: worst_explanation.clone(),
@@ -2131,19 +3059,26 @@ pub async fn generate_sensitivity_heatmap_run(
         parent.analysis_id, run_id, chart_id
     );
 
+    let mut cell_lookup: HashMap<(usize, usize), &SensitivityHeatmapCell> =
+        HashMap::with_capacity(cells.len());
+    for c in &cells {
+        cell_lookup.insert((c.row_idx, c.col_idx), c);
+    }
     let mut table_columns = vec![format!("{yf} \\ {xf}")];
     table_columns.extend(x_labels.clone());
-    let mut table_rows = Vec::new();
+    let mut table_rows = Vec::with_capacity(y_labels.len());
     for (ri, ylbl) in y_labels.iter().enumerate() {
         let mut r = vec![ylbl.clone()];
         for ci in 0..x_labels.len() {
-            let cell = cells.iter().find(|c| c.row_idx == ri && c.col_idx == ci);
-            let txt = cell
+            let txt = cell_lookup
+                .get(&(ri, ci))
                 .map(|c| {
                     let mark = if c.is_worst {
                         " [WORST]"
-                    } else if c.is_reference {
-                        " [REF]"
+                    } else if c.is_exact_parent {
+                        " [PARENT]"
+                    } else if c.is_nearest_parent {
+                        " [NEAREST]"
                     } else {
                         ""
                     };
@@ -2171,6 +3106,10 @@ pub async fn generate_sensitivity_heatmap_run(
         nav_reporting: parent.nav_reporting,
         reporting_currency: parent.reporting_currency.clone(),
         fx_rates_to_reporting: parent.fx_rates_to_reporting.clone(),
+        fx_snapshot: parent.fx_snapshot.clone(),
+        request_id: None,
+        data_complete: parent.data_complete,
+        excluded_balance_count: parent.excluded_balance_count,
         requested_as_of_date: parent.requested_as_of_date.clone(),
         effective_pricing_date: parent.effective_pricing_date.clone(),
         effective_fx_date: parent.effective_fx_date.clone(),
@@ -2212,6 +3151,9 @@ pub async fn generate_sensitivity_heatmap_run(
             "worst_cell": worst,
             "best_cell": best,
             "portfolio_pnl": parent.payload.get("portfolio_pnl"),
+            "risk_analytics": parent.payload.get("risk_analytics"),
+            "valuation_positions": parent.payload.get("valuation_positions"),
+            "performance": parent.payload.get("performance"),
         }),
         default_chart_id: Some(chart_id.clone()),
         charts: Vec::new(),
@@ -2223,6 +3165,7 @@ pub async fn generate_sensitivity_heatmap_run(
     let chart = AnalysisChartSpec {
         spec_version: ANALYSIS_CHART_SPEC_VERSION.to_string(),
         chart_id,
+        chart_version: 1,
         run_id: child.run_id.clone(),
         compared_run_ids: vec![parent.run_id.clone()],
         chart_type: AnalysisChartType::SensitivityHeatmap,
@@ -2248,16 +3191,155 @@ pub async fn generate_sensitivity_heatmap_run(
         table_columns,
         table_rows,
         warnings: child.warnings.clone(),
+        data_requirement: None,
         provenance: build_provenance(&child, &child.reporting_currency, false),
         deep_link_path,
     };
     child.charts = vec![chart.clone()];
-    state
-        .store
-        .save_analysis_run(&child)
-        .await
-        .map_err(map_store_error)?;
+    save_and_cache_run(state, &child).await?;
     Ok((child, chart))
+}
+
+/// Outcome of an explicit "Branch from cell" action on a sensitivity heatmap.
+pub enum BranchCellOutcome {
+    /// Created (or returned idempotently via `request_id`) exact child stress run.
+    Branched {
+        child: Box<AnalysisRunRecord>,
+        diff: Vec<AssumptionDiffRow>,
+        idempotent_hit: bool,
+    },
+    /// One or both grid axes are locked on the parent run and were not explicitly listed in `scoped_unlock_factors`.
+    LockedAxes {
+        locked_axes: Vec<String>,
+        cell: Box<SensitivityHeatmapCell>,
+    },
+}
+
+/// Explicitly branch a single child Stress run from a stored sensitivity heatmap cell `(row_idx, col_idx)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn branch_from_heatmap_cell(
+    state: &AppState,
+    owner_id: &str,
+    heatmap_run: &AnalysisRunRecord,
+    row_idx: usize,
+    col_idx: usize,
+    scoped_unlock_factors: &[String],
+    request_id: Option<&str>,
+    lang: &str,
+) -> std::result::Result<BranchCellOutcome, ApiError> {
+    if let Some(req_id) = request_id.filter(|s| !s.trim().is_empty()) {
+        if let Some(existing_id) = state
+            .analysis_review_cache
+            .get_run_id_for_request(owner_id, req_id)
+        {
+            if let Some(existing) = get_cached_analysis_run(state, owner_id, &existing_id).await? {
+                let diff = existing.assumption_diff.clone();
+                return Ok(BranchCellOutcome::Branched {
+                    child: Box::new(existing),
+                    diff,
+                    idempotent_hit: true,
+                });
+            }
+        }
+    }
+
+    let hm = heatmap_run
+        .charts
+        .iter()
+        .find_map(|c| c.heatmap.as_ref())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "Selected run does not contain a sensitivity heatmap grid to branch from.",
+            )
+        })?;
+    let cell = hm
+        .cells
+        .iter()
+        .find(|c| c.row_idx == row_idx && c.col_idx == col_idx)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "Cell ({row_idx}, {col_idx}) is out of range for this {}x{} heatmap.",
+                hm.y_steps_label.len(),
+                hm.x_steps_label.len()
+            ))
+        })?;
+
+    let unlock_upper: Vec<String> = scoped_unlock_factors
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .collect();
+    let mut blocked_locks: Vec<String> = Vec::new();
+    for axis_fac in [&cell.x_factor, &cell.y_factor] {
+        let is_locked = heatmap_run
+            .locked_factors
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(axis_fac));
+        let axis_changed = heatmap_run
+            .factor_shocks
+            .get(axis_fac)
+            .map(|&v| {
+                let target = if axis_fac == &cell.x_factor {
+                    cell.x_shock_native
+                } else {
+                    cell.y_shock_native
+                };
+                (v - target).abs() > 1e-6
+            })
+            .unwrap_or(true);
+        if is_locked
+            && axis_changed
+            && !unlock_upper
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(axis_fac) || u == "ALL" || u == "*")
+        {
+            blocked_locks.push(axis_fac.clone());
+        }
+    }
+    if !blocked_locks.is_empty() {
+        return Ok(BranchCellOutcome::LockedAxes {
+            locked_axes: blocked_locks,
+            cell: Box::new(cell),
+        });
+    }
+
+    let mut overrides = IndexMap::new();
+    overrides.insert(cell.x_factor.clone(), cell.x_shock_native);
+    overrides.insert(cell.y_factor.clone(), cell.y_shock_native);
+
+    let mut base_parent = heatmap_run.clone();
+    base_parent.analysis_kind = AnalysisKind::Stress;
+    let label = if lang == "ja" {
+        format!(
+            "セル分岐 ({}, {}): {} {}, {} {}",
+            row_idx, col_idx, cell.x_factor, cell.x_label, cell.y_factor, cell.y_label
+        )
+    } else {
+        format!(
+            "Cell Branch ({}, {}): {} {}, {} {}",
+            row_idx, col_idx, cell.x_factor, cell.x_label, cell.y_factor, cell.y_label
+        )
+    };
+    let (child, diff) = Box::pin(branch_stress_run_inner(
+        state,
+        owner_id,
+        &base_parent,
+        &overrides,
+        &IndexMap::new(),
+        &[],
+        false,
+        label,
+        AnalysisOperationKind::Branch,
+        lang,
+        request_id,
+    ))
+    .await?;
+
+    Ok(BranchCellOutcome::Branched {
+        child: Box::new(child),
+        diff,
+        idempotent_hit: false,
+    })
 }
 
 /// Compare 2–4 pinned runs side by side on matched scales with reporting losses, percentages,
@@ -2287,8 +3369,7 @@ pub fn compare_analysis_runs_impl(
             .and_then(Value::as_f64);
         let nav_c = r
             .nav_reporting
-            .and_then(|n| translate_run_amount(r, n, &ccy).map(|(v, _, _)| v))
-            .or(r.nav_reporting);
+            .and_then(|n| translate_run_amount(r, n, &ccy).map(|(v, _, _)| v));
         summaries.push(AnalysisRunSummary {
             run_id: r.run_id.clone(),
             analysis_id: r.analysis_id.clone(),
@@ -2438,8 +3519,7 @@ fn build_explain_tickers_answer(
 ) -> (String, Vec<TraceableFact>) {
     let nav_c = run
         .nav_reporting
-        .and_then(|n| translate_run_amount(run, n, ccy).map(|(v, _, _)| v))
-        .or(run.nav_reporting);
+        .and_then(|n| translate_run_amount(run, n, ccy).map(|(v, _, _)| v));
     let pnl = run.payload.get("portfolio_pnl");
     let total_pnl = pnl
         .and_then(|p| p.get("total_pnl"))
@@ -2663,6 +3743,12 @@ pub struct AskAnalysisInput {
     #[serde(default)]
     pub selected_cell: Option<(usize, usize)>,
     #[serde(default)]
+    pub selection_context: Option<SelectionContext>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub scoped_unlock_factors: Vec<String>,
+    #[serde(default)]
     pub allow_paid_review: bool,
     #[serde(default)]
     pub allow_search: bool,
@@ -2672,8 +3758,198 @@ pub struct AskAnalysisInput {
     pub client_surface: Option<String>,
 }
 
+/// Build detailed "Why did this change?" explanation comparing `child` against its `parent` run:
+/// exact input diff, result delta in money and percentage points, leading holding driver changes,
+/// and explicit interaction/residual explanation separating scenario P&L from structural risk.
+fn build_why_changed_explanation(
+    child: &AnalysisRunRecord,
+    parent: &AnalysisRunRecord,
+    ccy: &str,
+    lang: &str,
+) -> (String, Vec<TraceableFact>) {
+    let p_pnl = parent
+        .payload
+        .get("portfolio_pnl")
+        .and_then(|p| p.get("total_pnl"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let c_pnl = child
+        .payload
+        .get("portfolio_pnl")
+        .and_then(|p| p.get("total_pnl"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let delta_pct = c_pnl - p_pnl;
+    let delta_pp = delta_pct * 100.0;
+    let nav_c = child
+        .nav_reporting
+        .and_then(|n| translate_run_amount(child, n, ccy).map(|(v, _, _)| v));
+    let delta_money = nav_c.map(|n| delta_pct * n);
+
+    let p_by_tk = parent
+        .payload
+        .get("portfolio_pnl")
+        .and_then(|p| p.get("by_ticker_total"))
+        .and_then(Value::as_object);
+    let c_by_tk = child
+        .payload
+        .get("portfolio_pnl")
+        .and_then(|p| p.get("by_ticker_total"))
+        .and_then(Value::as_object);
+
+    let mut driver_deltas: Vec<(String, f64, f64, f64)> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(m) = c_by_tk {
+        for k in m.keys() {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    }
+    if let Some(m) = p_by_tk {
+        for k in m.keys() {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    }
+    let mut sum_driver_deltas = 0.0_f64;
+    for k in keys {
+        let pv = p_by_tk
+            .and_then(|m| m.get(&k))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let cv = c_by_tk
+            .and_then(|m| m.get(&k))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let d = cv - pv;
+        sum_driver_deltas += d;
+        if d.abs() > 1e-6 {
+            driver_deltas.push((k, pv, cv, d));
+        }
+    }
+    driver_deltas.sort_by(|a, b| b.3.abs().total_cmp(&a.3.abs()));
+    let residual = delta_pct - sum_driver_deltas;
+
+    let mut md = String::new();
+    if lang == "ja" {
+        md.push_str(&format!(
+            "### 変化の要因分析: {} (`{}`) vs 親ラン {} (`{}`)\n",
+            child.branch_label, child.run_id, parent.branch_label, parent.run_id
+        ));
+        md.push_str(&format!(
+            "- **ポートフォリオ損益の変化:** {:+.2}% → **{:+.2}%**（差分 **{delta_pp:+.2} pp**{}）\n",
+            p_pnl * 100.0,
+            c_pnl * 100.0,
+            delta_money
+                .map(|m| format!(" / {}", format_signed_money(m, ccy)))
+                .unwrap_or_default()
+        ));
+    } else {
+        md.push_str(&format!(
+            "### Why Did This Change? {} (`{}`) vs. Parent {} (`{}`)\n",
+            child.branch_label, child.run_id, parent.branch_label, parent.run_id
+        ));
+        md.push_str(&format!(
+            "- **Result Delta:** {:+.2}% → **{:+.2}%** (**{delta_pp:+.2} pp**{})\n",
+            p_pnl * 100.0,
+            c_pnl * 100.0,
+            delta_money
+                .map(|m| format!(" / {}", format_signed_money(m, ccy)))
+                .unwrap_or_default()
+        ));
+    }
+
+    if !child.assumption_diff.is_empty() {
+        md.push_str(if lang == "ja" {
+            "\n**変更された前提（差分）:**\n"
+        } else {
+            "\n**Exact Input Diff:**\n"
+        });
+        for d in &child.assumption_diff {
+            md.push_str(&format!(
+                "- `{}` ({}): {} → {}{}\n",
+                d.key,
+                d.unit,
+                d.before_display,
+                d.after_display,
+                if d.locked { " [LOCKED]" } else { "" }
+            ));
+        }
+    }
+
+    let mut rows = Vec::new();
+    if !driver_deltas.is_empty() {
+        md.push_str(if lang == "ja" {
+            "\n**主要銘柄の寄与変化:**\n"
+        } else {
+            "\n**Leading Holding Driver Changes (Scenario Loss Contribution):**\n"
+        });
+        for (tk, pv, cv, d) in driver_deltas.iter().take(6) {
+            let m_str = nav_c
+                .map(|n| format!(" ({})", format_signed_money(d * n, ccy)))
+                .unwrap_or_default();
+            md.push_str(&format!(
+                "- `{tk}`: {:+.2}% → {:+.2}% (**{:+.2} pp**{m_str})\n",
+                pv * 100.0,
+                cv * 100.0,
+                d * 100.0
+            ));
+            rows.push(TraceableCalculationRow {
+                item: tk.clone(),
+                value: *d,
+                display: format!("{:+.2} pp{m_str}", d * 100.0),
+                detail: format!("Parent {:+.2}% -> Child {:+.2}%", pv * 100.0, cv * 100.0),
+            });
+        }
+    }
+    if residual.abs() > 1e-6 {
+        md.push_str(&format!(
+            "- **Residual / Interaction:** {:+.4} pp (cross-factor compounding & rounding; standalone factor deltas do not necessarily add linearly to the total).\n",
+            residual * 100.0
+        ));
+    } else {
+        md.push_str(if lang == "ja" {
+            "\n> *注: 個別ファクターの単独効果は複合・相互作用により必ずしも単純合計とは一致しません。シナリオ損益寄与は共分散ベースの構造リスク寄与（Euler CCTR）とは区別されています。*\n"
+        } else {
+            "\n> *Note: Cross-factor interactions and nonlinear transformations (such as log-return FX moves) mean standalone factor impacts need not sum linearly to the total. Scenario P&L attribution is separate from structural risk share (Euler CCTR).*\n"
+        });
+    }
+
+    let facts = vec![TraceableFact {
+        label: format!("Delta vs parent ({})", parent.run_id),
+        value_display: format!(
+            "{delta_pp:+.2} pp{}",
+            delta_money
+                .map(|m| format!(" ({})", format_signed_money(m, ccy)))
+                .unwrap_or_default()
+        ),
+        run_id: child.run_id.clone(),
+        metric: "branch_delta_attribution".to_string(),
+        formula: "Delta = Child_PnL - Parent_PnL = Sum_i(Child_i - Parent_i) + Residual"
+            .to_string(),
+        denominator: nav_c.map(|n| format!("Pinned NAV {}", format_money(n, ccy))),
+        sign_convention: "Negative pp = deeper loss vs parent".to_string(),
+        currency: ccy.to_string(),
+        horizon: child.horizon_label.clone(),
+        exclusions: child.warnings.clone(),
+        rows,
+    }];
+    (md, facts)
+}
+
 /// Unified bilingual "Ask Nami" dispatcher shared by HTTP `/api/analysis/ask` and MCP `ask_analysis`.
+/// Heap-boxed at the outer boundary to keep async stack frames compact in debug and release builds.
 pub async fn ask_analysis(
+    state: &AppState,
+    owner_id: &str,
+    input: AskAnalysisInput,
+) -> std::result::Result<AskAnalysisResponse, ApiError> {
+    Box::pin(ask_analysis_inner(state, owner_id, input)).await
+}
+
+async fn ask_analysis_inner(
     state: &AppState,
     owner_id: &str,
     input: AskAnalysisInput,
@@ -2688,13 +3964,41 @@ pub async fn ask_analysis(
         .clone()
         .unwrap_or_else(|| "api".to_string());
 
+    // Merge typed SelectionContext with legacy `run_id`, `analysis_id`, `selected_id`, `selected_cell`.
+    let eff_run_id = input.run_id.clone().or_else(|| {
+        input
+            .selection_context
+            .as_ref()
+            .and_then(|sc| sc.run_id.clone())
+    });
+    let eff_analysis_id = input.analysis_id.clone().or_else(|| {
+        input
+            .selection_context
+            .as_ref()
+            .and_then(|sc| sc.analysis_id.clone())
+    });
+    let eff_selected_id = input.selected_id.clone().or_else(|| {
+        input
+            .selection_context
+            .as_ref()
+            .and_then(|sc| sc.mark_id.clone())
+    });
+    let eff_selected_cell = input.selected_cell.or_else(|| {
+        input
+            .selection_context
+            .as_ref()
+            .and_then(|sc| sc.row_idx.zip(sc.col_idx))
+    });
+
+    // Pre-parse before creating any new fresh run so ambiguous scenarios or unsupported
+    // requests clarify/refuse WITHOUT creating phantom runs!
+    let pre_parsed =
+        parse_analysis_prompt(prompt, &[], eff_selected_id.as_deref(), eff_selected_cell);
+
     // 1. Resolve explicit parent run / thread OR bootstrap a fresh pinned origin run
-    let (mut thread, active_run) = if let Some(ref rid) = input.run_id {
-        let run = state
-            .store
-            .get_analysis_run(owner_id, rid)
-            .await
-            .map_err(map_store_error)?
+    let (mut thread, active_run, bootstrapped_fresh) = if let Some(ref rid) = eff_run_id {
+        let run = get_cached_analysis_run(state, owner_id, rid)
+            .await?
             .ok_or_else(|| {
                 ApiError::not_found(format!("Analysis run '{rid}' not found or expired."))
             })?;
@@ -2717,28 +4021,68 @@ pub async fn ask_analysis(
                 created_at: run.created_at,
                 updated_at: Utc::now(),
             });
-        (th, run)
-    } else if let Some(ref aid) = input.analysis_id {
+        (th, run, false)
+    } else if let Some(ref aid) = eff_analysis_id {
         let th = state
             .store
             .get_analysis_thread(owner_id, aid)
             .await
             .map_err(map_store_error)?
             .ok_or_else(|| ApiError::not_found(format!("Analysis thread '{aid}' not found.")))?;
-        let run = state
-            .store
-            .get_analysis_run(owner_id, &th.active_run_id)
-            .await
-            .map_err(map_store_error)?
+        let run = get_cached_analysis_run(state, owner_id, &th.active_run_id)
+            .await?
             .ok_or_else(|| {
                 ApiError::not_found(format!(
                     "Active run '{}' for analysis '{aid}' expired or deleted.",
                     th.active_run_id
                 ))
             })?;
-        (th, run)
+        (th, run, false)
     } else {
-        // Fresh investigation from selector or inline holdings
+        // Fresh investigation: if scenario is ambiguous or request is unsupported, return BEFORE creating a run!
+        if pre_parsed.kind == AnalysisActionKind::ClarifyAmbiguity
+            || pre_parsed.kind == AnalysisActionKind::Unsupported
+        {
+            let answer_md = if pre_parsed.kind == AnalysisActionKind::ClarifyAmbiguity {
+                pre_parsed
+                    .clarification
+                    .as_ref()
+                    .map(|c| c.question.clone())
+                    .unwrap_or_else(|| pre_parsed.summary.clone())
+            } else if lang == "ja" {
+                format!("実行不可: {}", pre_parsed.summary)
+            } else {
+                format!("Unsupported request: {}", pre_parsed.summary)
+            };
+            return Ok(AskAnalysisResponse {
+                analysis_id: String::new(),
+                run_id: String::new(),
+                parent_run_id: None,
+                chart_id: None,
+                thread_version: 0,
+                operation_kind: AnalysisOperationKind::ExplainOrVisualize,
+                clarification: pre_parsed.clarification.clone(),
+                action: pre_parsed,
+                answer_markdown: answer_md,
+                facts: Vec::new(),
+                assumption_diff: Vec::new(),
+                chart: None,
+                charts: Vec::new(),
+                selection_context: None,
+                fx_snapshot: None,
+                scope_label: input.portfolio_name.clone(),
+                reporting_currency: input.reporting_currency.clone(),
+                input_pin_hash: None,
+                data_complete: None,
+                review: None,
+                comparison: None,
+                cost_quote: None,
+                actual_cost_usd: 0.0,
+                deep_link_path: "/".to_string(),
+                warnings: Vec::new(),
+                disclaimer: DISCLAIMER_SHORT.to_string(),
+            });
+        }
         let ccy = input
             .reporting_currency
             .clone()
@@ -2754,7 +4098,7 @@ pub async fn ask_analysis(
                 portfolio_nav: input.portfolio_nav,
                 reporting_currency: ccy,
                 as_of_date: input.as_of_date,
-                scenario_key: None,
+                scenario_key: pre_parsed.scenario_key.clone(),
                 scenario_text: Some(prompt.to_string()),
                 factor_shocks: None,
                 locked_factors: Vec::new(),
@@ -2771,7 +4115,7 @@ pub async fn ask_analysis(
             .await
             .map_err(map_store_error)?
             .unwrap();
-        (th, origin)
+        (th, origin, true)
     };
 
     // Multi-tab / stale-version guard
@@ -2784,25 +4128,56 @@ pub async fn ask_analysis(
         }
     }
 
-    // Allow natural-language targeting of a named prior branch when run_id was omitted
-    // (e.g., "Using my edited case, show a heatmap...").
+    // Resolve natural-language branch references when `run_id` was NOT explicitly passed
+    // (explicit `run_id` ALWAYS takes priority over sidebar or NL branch hints!).
     let mut active_run = active_run;
-    if input.run_id.is_none() {
-        let lower_p = prompt.to_ascii_lowercase();
-        let wants_edited = lower_p.contains("edited case")
-            || lower_p.contains("my edited")
-            || prompt.contains("編集ケース");
-        if wants_edited {
-            for rid in thread.run_ids.iter().rev() {
-                if let Ok(Some(cand)) = state.store.get_analysis_run(owner_id, rid).await {
-                    let lbl = cand.branch_label.to_ascii_lowercase();
-                    if cand.analysis_kind == AnalysisKind::Stress
-                        && (lbl.contains("edit") || cand.branch_label.contains("編集"))
-                    {
-                        active_run = cand;
-                        break;
+    if eff_run_id.is_none() {
+        if let Some(ref hint) = pre_parsed.target_branch_hint {
+            let thread_runs = load_thread_runs(state, owner_id, &thread.run_ids).await;
+            match hint.as_str() {
+                "original" => {
+                    if let Some(first) = thread_runs.first() {
+                        active_run = first.clone();
                     }
                 }
+                "last_edit" => {
+                    let is_reviewed = |cand: &AnalysisRunRecord| {
+                        let lbl = cand.branch_label.to_ascii_lowercase();
+                        lbl.contains("review")
+                            || lbl.contains("gemini")
+                            || cand.operation_kind == AnalysisOperationKind::ReviewAndRerun
+                    };
+                    let found = thread_runs
+                        .iter()
+                        .rev()
+                        .find(|cand| {
+                            let lbl = cand.branch_label.to_ascii_lowercase();
+                            cand.analysis_kind == AnalysisKind::Stress
+                                && !is_reviewed(cand)
+                                && (lbl.contains("edit") || cand.branch_label.contains("編集"))
+                        })
+                        .or_else(|| {
+                            thread_runs.iter().rev().find(|cand| {
+                                cand.analysis_kind == AnalysisKind::Stress
+                                    && !is_reviewed(cand)
+                                    && cand.operation_kind == AnalysisOperationKind::Branch
+                            })
+                        });
+                    if let Some(found) = found {
+                        active_run = found.clone();
+                    }
+                }
+                "gemini" => {
+                    if let Some(found) = thread_runs.iter().rev().find(|cand| {
+                        let lbl = cand.branch_label.to_ascii_lowercase();
+                        lbl.contains("gemini")
+                            || lbl.contains("review")
+                            || cand.operation_kind == AnalysisOperationKind::ReviewAndRerun
+                    }) {
+                        active_run = found.clone();
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2811,21 +4186,27 @@ pub async fn ask_analysis(
     let parsed = parse_analysis_prompt(
         prompt,
         &known_tickers,
-        input.selected_id.as_deref(),
-        input.selected_cell,
+        eff_selected_id.as_deref(),
+        eff_selected_cell,
     );
 
     let mut result_run = active_run.clone();
-    let mut op_kind = AnalysisOperationKind::ExplainOrVisualize;
+    let mut op_kind = if bootstrapped_fresh {
+        AnalysisOperationKind::Origin
+    } else {
+        AnalysisOperationKind::ExplainOrVisualize
+    };
     let mut answer_md = String::new();
     let mut facts: Vec<TraceableFact> = Vec::new();
     let mut assumption_diff: Vec<AssumptionDiffRow> = Vec::new();
     let mut chart_out: Option<AnalysisChartSpec> = None;
+    let mut charts_out: Vec<AnalysisChartSpec> = Vec::new();
     let mut review_out: Option<AnalysisReviewRecord> = None;
     let mut comparison_out: Option<AnalysisComparisonResponse> = None;
-    let clarification_out = parsed.clarification.clone();
+    let mut clarification_out = parsed.clarification.clone();
     let mut cost_quote_out: Option<AnalysisCostQuote> = None;
     let mut actual_cost_usd = 0.0_f64;
+    let mut resolved_selection_ctx: Option<SelectionContext> = input.selection_context.clone();
 
     match parsed.kind {
         AnalysisActionKind::Unsupported => {
@@ -2843,15 +4224,38 @@ pub async fn ask_analysis(
                     "Please clarify the unit before modifying holdings.".to_string()
                 });
         }
-        AnalysisActionKind::SwitchPresentationCurrency => {
+        AnalysisActionKind::QuoteReviewCost => {
+            // Strictly $0 preflight cost quote + deterministic diagnostics — NEVER dispatches paid model call!
+            let diags = run_deterministic_diagnostics(&active_run);
+            let ctx = build_redacted_review_context(&active_run, Some(prompt), &diags);
+            let quote = estimate_review_cost(
+                state.store.as_ref(),
+                &state.config,
+                &ctx,
+                input.allow_search,
+            )
+            .await;
+            cost_quote_out = Some(quote.clone());
+            answer_md = format_deterministic_diagnostics_markdown(&diags, &quote, &lang);
+            if lang == "ja" {
+                answer_md.push_str(
+                    "\n*※ 見積もり表示のみ実行しました（有料AI呼び出し 0 回・実費 $0.00）。実行するには明示的に「Ask Gemini」または「Check and rerun」を承認してください。*\n",
+                );
+            } else {
+                answer_md.push_str(
+                    "\n*Quote only — zero paid model calls dispatched ($0.00 spend). Confirm 'Ask Gemini' (review-only) or 'Check and rerun' explicitly to authorize spend.*\n",
+                );
+            }
+            chart_out = active_run.charts.first().cloned();
+        }
+        AnalysisActionKind::SwitchPresentationCurrency => Box::pin(async {
             // Presentation-only switch: NEVER alter holdings, quantities, or shocks!
-            let target_run = if parsed.target_run_id.as_deref() == Some("__ORIGINAL__") {
+            let target_run = if parsed.target_run_id.as_deref() == Some("__ORIGINAL__")
+                || parsed.target_branch_hint.as_deref() == Some("original")
+            {
                 if let Some(root_id) = thread.run_ids.first() {
-                    state
-                        .store
-                        .get_analysis_run(owner_id, root_id)
-                        .await
-                        .map_err(map_store_error)?
+                    get_cached_analysis_run(state, owner_id, root_id)
+                        .await?
                         .unwrap_or_else(|| active_run.clone())
                 } else {
                     active_run.clone()
@@ -2882,86 +4286,187 @@ pub async fn ask_analysis(
             let translated_nav = target_run
                 .nav_reporting
                 .and_then(|n| translate_run_amount(&target_run, n, &new_ccy));
+            let base_ccy = target_run.reporting_currency.clone();
+            let fx_leg_rate = target_run
+                .fx_rates_to_reporting
+                .get(&new_ccy)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let cross_display_per_base = fx_leg_rate.map(|base_per_new| 1.0 / base_per_new);
+            let fx_snap = target_run.fx_snapshot.as_ref();
+            let fx_leg_meta = fx_snap.and_then(|s| {
+                s.legs
+                    .iter()
+                    .find(|l| l.base_currency.eq_ignore_ascii_case(&new_ccy))
+            });
+            let fx_verified = fx_snap.is_some_and(|s| s.verified_market_close);
+            let fx_source_str = fx_leg_meta
+                .map(|l| l.source.as_str())
+                .unwrap_or(if fx_verified {
+                    "market_daily_close"
+                } else {
+                    "unverified_legacy_fx"
+                });
+            let fx_date_str = fx_leg_meta
+                .and_then(|l| l.observation_date.as_deref())
+                .or(target_run.effective_fx_date.as_deref())
+                .unwrap_or("—");
+            let fx_snap_id = fx_snap.map(|s| s.snapshot_id.as_str()).unwrap_or("legacy");
+
             let (nav_str, pnl_str) = match translated_nav {
                 Some((n_tr, c_eff, _)) => (
                     format_money(n_tr, &c_eff),
                     format_signed_money(pnl_pct * n_tr, &c_eff),
                 ),
-                None => ("NAV unavailable".to_string(), "—".to_string()),
+                None => (
+                    if lang == "ja" {
+                        format!("NAV 換算不可（{new_ccy} レート欠損）")
+                    } else {
+                        format!("NAV unavailable (missing verified {new_ccy} FX leg)")
+                    },
+                    "—".to_string(),
+                ),
             };
+            let fx_formula_str = match (target_run.nav_reporting, cross_display_per_base) {
+                (Some(n_base), Some(cross)) => format!(
+                    "{} × {:.6} {new_ccy}/{base_ccy} = {nav_str}",
+                    format_money(n_base, &base_ccy),
+                    cross
+                ),
+                _ => format!("NAV_{new_ccy} = NAV_{base_ccy} / FX({base_ccy} per 1 {new_ccy})"),
+            };
+
             if lang == "ja" {
                 answer_md = format!(
-                    "元のケース **{}**（`{}`）を、保有株数・ファクターショックを一切変更せずに **{new_ccy}建て** で再表示しました。\n\n- **表示基準NAV:** {nav_str} · **シナリオ損益:** **{:+.2}%**（{pnl_str}）\n- **変更なし:** 保有株数・ファクターショック・基準日（`{}`）はすべて固定のままです。\n",
+                    "元のケース **{}**（`{}`）を、保有株数・ファクターショックを一切変更せずに **{new_ccy}建て** で再表示しました。\n\n\
+                    - **表示基準NAV:** {nav_str} · **シナリオ損益:** **{:+.2}%**（{pnl_str}）\n\
+                    - **為替レート出所・計算式:** `{fx_source_str}`（観測日 `{fx_date_str}` · スナップショット `{fx_snap_id}` · 市場終値検証: `{fx_verified}`）\n  `{fx_formula_str}`\n\
+                    - **変更なし:** 保有株数・ファクターショック・基準日（`{}`）はすべて固定のままです。\n",
                     target_run.branch_label,
                     target_run.run_id,
                     pnl_pct * 100.0,
                     target_run.effective_pricing_date.as_deref().unwrap_or("—"),
                 );
-                if parsed.explain_fx_translation_vs_shock {
+                if !fx_verified {
                     answer_md.push_str(
-                        "\n### 為替換算（FX Translation）と為替ショック（FX Shock）の違い\n\
-                        1. **為替換算（表示通貨の切替）:** 同じポートフォリオ評価額と損益率（例: {:+.2}%）を、基準日の固定為替レート（T-1 スポット）で円（JPY）に割り戻して表示する**表示上の単位変換**です。保有株数・リスク特性・損益率（%）は一切変わりません。\n\
-                        2. **為替ショック（シナリオ内の USDJPY 変動）:** シナリオ内で `USDJPY` ファクター自体が変動したときに、各銘柄の対数為替ベータ（β）や外貨建て資産を通じて**ポートフォリオの経済的損益率（%）そのものが変化するストレス要因**です。\n",
+                        "- **注意（レガシーFX）:** この保存済みランは検証済み日付FXメタデータを持たないため、最新の検証済み終値で再計算した新規分岐の作成を推奨します。\n",
                     );
+                }
+                if parsed.explain_fx_translation_vs_shock {
+                    answer_md.push_str(&format!(
+                        "\n### 為替換算（FX Translation）と為替ショック（FX Shock）の違い\n\
+                        1. **為替換算（表示通貨の切替）:** 同じポートフォリオ評価額と損益率（{:+.2}%）を、基準日（`{fx_date_str}`）の固定為替レート（`{fx_source_str}`）で **{new_ccy}** に換算して表示する**表示上の単位変換**です。保有株数・リスク特性・損益率（%）は一切変わりません。\n\
+                        2. **為替ショック（シナリオ内の USDJPY 変動）:** シナリオ内で `USDJPY` ファクター自体が変動したときに、各銘柄の対数為替ベータ（β）や外貨建て資産を通じて**ポートフォリオの経済的損益率（%）そのものが変化するストレス要因**です。\n",
+                        pnl_pct * 100.0
+                    ));
                 }
             } else {
                 answer_md = format!(
-                    "Switched presentation of **{}** (`{}`) to **{new_ccy}** without modifying any holdings, share quantities, or scenario shocks.\n\n- **Translated NAV:** {nav_str} · **Scenario P&L:** **{:+.2}%** ({pnl_str})\n",
+                    "Switched presentation of **{}** (`{}`) to **{new_ccy}** without modifying any holdings, share quantities, or scenario shocks.\n\n\
+                    - **Translated NAV:** {nav_str} · **Scenario P&L:** **{:+.2}%** ({pnl_str})\n\
+                    - **FX Provenance & Formula:** `{fx_source_str}` (observation date `{fx_date_str}` · snapshot `{fx_snap_id}` · verified close: `{fx_verified}`)\n  `{fx_formula_str}`\n",
                     target_run.branch_label,
                     target_run.run_id,
                     pnl_pct * 100.0,
                 );
-                if parsed.explain_fx_translation_vs_shock {
+                if !fx_verified {
                     answer_md.push_str(
-                        "\n### FX Translation vs. Modeled FX Shock\n\
-                        1. **FX Translation (presentation-only):** Converts the same pinned NAV and percentage return into the display currency using the pinned static T-1 spot rate. Holdings, weights, and percentage P&L do NOT change.\n\
-                        2. **Modeled FX Shock (economic stress):** Shocks the `USDJPY` log-return factor inside the scenario, changing percentage portfolio P&L through each holding's FX sensitivity and factor betas.\n",
+                        "- **Legacy FX Notice:** This stored run lacks verified dated FX provenance; original evidence is preserved, and you may explicitly create a refreshed branch to compute verified closes.\n",
                     );
+                }
+                if parsed.explain_fx_translation_vs_shock {
+                    answer_md.push_str(&format!(
+                        "\n### FX Translation vs. Modeled FX Shock\n\
+                        1. **FX Translation (presentation-only):** Converts the same pinned NAV and percentage return ({:+.2}%) into **{new_ccy}** using the pinned `{fx_date_str}` close (`{fx_source_str}`). Holdings, weights, and percentage P&L do NOT change.\n\
+                        2. **Modeled FX Shock (economic stress):** Shocks the `USDJPY` log-return factor inside the scenario, changing percentage portfolio P&L through each holding's FX sensitivity and factor betas.\n",
+                        pnl_pct * 100.0
+                    ));
                 }
             }
             facts.push(TraceableFact {
-                label: format!("Presentation-only currency translation ({new_ccy})"),
+                label: format!("Presentation-only currency translation ({base_ccy} -> {new_ccy})"),
                 value_display: format!("{:+.2}% ({pnl_str})", pnl_pct * 100.0),
                 run_id: target_run.run_id.clone(),
                 metric: "presentation_currency_translation".to_string(),
-                formula: "P&L_display = P&L_pct * (NAV_base / FX_base_per_display); holdings & shocks immutable".to_string(),
+                formula: fx_formula_str,
                 denominator: Some(nav_str),
-                sign_convention: "Negative = loss; percentage return invariant under translation".to_string(),
+                sign_convention: "Negative = loss; percentage return invariant under translation"
+                    .to_string(),
                 currency: new_ccy.clone(),
                 horizon: target_run.horizon_label.clone(),
-                exclusions: Vec::new(),
-                rows: Vec::new(),
+                exclusions: if !fx_verified {
+                    vec!["unverified_legacy_fx".to_string()]
+                } else {
+                    Vec::new()
+                },
+                rows: vec![TraceableCalculationRow {
+                    item: format!("{base_ccy}/{new_ccy} FX Leg"),
+                    value: cross_display_per_base.unwrap_or(0.0),
+                    display: cross_display_per_base
+                        .map(|r| format!("{r:.6} {new_ccy} per 1 {base_ccy}"))
+                        .unwrap_or_else(|| "missing".to_string()),
+                    detail: format!(
+                        "source={fx_source_str}, date={fx_date_str}, snapshot={fx_snap_id}, verified={fx_verified}"
+                    ),
+                }],
             });
             thread.active_currency = new_ccy;
             result_run = target_run;
             chart_out = Some(ch);
-        }
+            Ok::<(), ApiError>(())
+        })
+        .await?,
         AnalysisActionKind::UndoLastEdit => {
-            if let Some(ref pid) = active_run.parent_run_id {
-                if let Some(parent) = state
-                    .store
-                    .get_analysis_run(owner_id, pid)
-                    .await
-                    .map_err(map_store_error)?
-                {
-                    result_run = parent.clone();
-                    let ch = build_chart_spec_for_run(
-                        &parent,
-                        AnalysisChartType::PnlWaterfall,
-                        Some(&thread.active_currency),
-                        None,
-                        Some("holding"),
-                        None,
-                        &lang,
-                        &[],
-                    );
-                    chart_out = Some(ch);
-                    answer_md = if lang == "ja" {
-                        format!("直前の変更を取り消し、親ラン **{}**（`{}`）へ戻しました（分岐履歴は不変のまま保持されています）。", parent.branch_label, parent.run_id)
-                    } else {
-                        format!("Reverted active view to parent run **{}** (`{}`). Previous branch remains preserved immutably.", parent.branch_label, parent.run_id)
-                    };
+            let steps = parsed.target_history_steps_back.unwrap_or(1).max(1);
+            let mut cursor_run = active_run.clone();
+            let mut moved = 0_usize;
+            for _ in 0..steps {
+                if let Some(ref pid) = cursor_run.parent_run_id {
+                    if let Some(parent) = get_cached_analysis_run(state, owner_id, pid).await? {
+                        cursor_run = parent;
+                        moved += 1;
+                        continue;
+                    }
                 }
+                // Fallback to chronological position in thread.run_ids
+                if let Some(pos) = thread.run_ids.iter().position(|id| id == &cursor_run.run_id) {
+                    if pos > 0 {
+                        if let Some(prev) =
+                            get_cached_analysis_run(state, owner_id, &thread.run_ids[pos - 1])
+                                .await?
+                        {
+                            cursor_run = prev;
+                            moved += 1;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+            if moved > 0 {
+                result_run = cursor_run.clone();
+                let ch = build_chart_spec_for_run(
+                    &cursor_run,
+                    AnalysisChartType::PnlWaterfall,
+                    Some(&thread.active_currency),
+                    None,
+                    Some("holding"),
+                    None,
+                    &lang,
+                    &[],
+                );
+                chart_out = Some(ch);
+                answer_md = if lang == "ja" {
+                    format!(
+                        "{moved}ステップ前のラン **{}**（`{}`）へ戻しました（分岐履歴は不変のまま保持されています）。",
+                        cursor_run.branch_label, cursor_run.run_id
+                    )
+                } else {
+                    format!(
+                        "Navigated back {moved} step(s) to **{}** (`{}`). All immutable branches remain preserved.",
+                        cursor_run.branch_label, cursor_run.run_id
+                    )
+                };
             } else {
                 answer_md = if lang == "ja" {
                     "現在のランは元のルートランのため、これ以上戻せる親ランがありません。"
@@ -2972,35 +4477,462 @@ pub async fn ask_analysis(
             }
         }
         AnalysisActionKind::SwitchChartView => {
-            let ctype = parsed
-                .target_chart_type
-                .unwrap_or(AnalysisChartType::PnlWaterfall);
             let disp_ccy = parsed
                 .presentation_currency
                 .as_deref()
-                .unwrap_or(&thread.active_currency);
-            let ch = build_chart_spec_for_run(
-                &active_run,
-                ctype,
-                Some(disp_ccy),
-                parsed.top_n,
-                Some("holding"),
-                input.selected_id.as_deref(),
-                &lang,
-                &[],
-            );
-            answer_md = format!(
-                "Updated chart view to **{}** (`{}`) using pinned run `{}` ($0, no repricing).",
-                ch.title, ch.chart_id, active_run.run_id
-            );
-            chart_out = Some(ch);
+                .or(input.reporting_currency.as_deref())
+                .unwrap_or(&thread.active_currency)
+                .to_string();
+            let requested_types = if !parsed.target_chart_types.is_empty() {
+                parsed.target_chart_types.clone()
+            } else {
+                vec![parsed
+                    .target_chart_type
+                    .unwrap_or(AnalysisChartType::PnlWaterfall)]
+            };
+            let mut built_charts: Vec<AnalysisChartSpec> = Vec::with_capacity(requested_types.len());
+            for ctype in &requested_types {
+                let cmp_runs = if *ctype == AnalysisChartType::ScenarioComparison {
+                    load_thread_runs(state, owner_id, &thread.run_ids)
+                        .await
+                        .into_iter()
+                        .filter(|r| r.analysis_kind == AnalysisKind::Stress)
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                built_charts.push(build_chart_spec_for_run(
+                    &active_run,
+                    *ctype,
+                    Some(&disp_ccy),
+                    parsed.top_n,
+                    Some("holding"),
+                    eff_selected_id.as_deref(),
+                    &lang,
+                    &cmp_runs,
+                ));
+            }
+            let titles: Vec<String> = built_charts
+                .iter()
+                .map(|c| format!("**{}** (`{}`)", c.title, c.chart_id))
+                .collect();
+            let pnl_pct = active_run
+                .payload
+                .get("portfolio_pnl")
+                .and_then(|p| p.get("total_pnl"))
+                .and_then(Value::as_f64);
+            let pnl_note = pnl_pct
+                .map(|p| {
+                    let m = active_run
+                        .nav_reporting
+                        .and_then(|n| translate_run_amount(&active_run, n, &disp_ccy))
+                        .map(|(n_tr, c, _)| format!(" ({})", format_signed_money(p * n_tr, &c)))
+                        .unwrap_or_default();
+                    format!(" · Scenario P&L **{:+.2}%**{m}", p * 100.0)
+                })
+                .unwrap_or_default();
+            answer_md = if lang == "ja" {
+                format!(
+                    "固定ラン `{}`（{}）から {} を生成しました（$0・再計算なし）{}。",
+                    active_run.run_id,
+                    active_run.branch_label,
+                    titles.join(" / "),
+                    pnl_note
+                )
+            } else {
+                format!(
+                    "Rendered {} on pinned run `{}` ({}, $0, single calculation){}.",
+                    titles.join(" and "),
+                    active_run.run_id,
+                    active_run.branch_label,
+                    pnl_note
+                )
+            };
+            chart_out = built_charts.first().cloned();
+            charts_out = built_charts;
         }
-        AnalysisActionKind::ExplainSelection | AnalysisActionKind::ExplainResult => {
-            // If explaining a heatmap cell (or worst cell on a heatmap run)
-            if active_run.analysis_kind == AnalysisKind::SensitivityHeatmap
-                || parsed.selected_cell.is_some()
-                || prompt.to_ascii_lowercase().contains("worst cell")
-                || prompt.contains("最悪セル")
+        AnalysisActionKind::BranchFromCell => {
+            op_kind = AnalysisOperationKind::Branch;
+            let hm_opt = active_run
+                .charts
+                .iter()
+                .find_map(|c| c.heatmap.as_ref());
+            let Some(hm) = hm_opt else {
+                return Err(ApiError::bad_request(
+                    "Active run does not contain a sensitivity heatmap; select a heatmap run and cell first.",
+                ));
+            };
+            let Some((ri, ci)) = parsed.selected_cell else {
+                return Err(ApiError::bad_request(
+                    "Select a valid heatmap cell (row_idx, col_idx) before branching.",
+                ));
+            };
+            // Allow prompt to explicitly confirm scoped lock override (e.g. "override lock USDJPY")
+            let mut unlocks = input.scoped_unlock_factors.clone();
+            let lower_p = prompt.to_ascii_lowercase();
+            if lower_p.contains("override lock")
+                || lower_p.contains("unlock ")
+                || prompt.contains("ロックを解除")
+                || prompt.contains("ロック上書き")
+            {
+                for fac in [&hm.x_factor, &hm.y_factor] {
+                    if lower_p.contains(&fac.to_ascii_lowercase()) || lower_p.contains("all") {
+                        unlocks.push(fac.clone());
+                    }
+                }
+            }
+            match Box::pin(branch_from_heatmap_cell(
+                state,
+                owner_id,
+                &active_run,
+                ri,
+                ci,
+                &unlocks,
+                input.request_id.as_deref(),
+                &lang,
+            ))
+            .await?
+            {
+                BranchCellOutcome::Branched {
+                    child,
+                    diff,
+                    idempotent_hit,
+                } => {
+                    let child = *child;
+                    assumption_diff = diff;
+                    result_run = child.clone();
+                    let cmp = compare_analysis_runs_impl(
+                        &[active_run.clone(), child.clone()],
+                        Some(&thread.active_currency),
+                        &lang,
+                    )?;
+                    answer_md = if lang == "ja" {
+                        format!(
+                            "選択セル ({ri}, {ci}) から不変の子分岐 **{}**（`{}`）を{}しました。\n\n{}",
+                            child.branch_label,
+                            child.run_id,
+                            if idempotent_hit {
+                                "重複リクエスト検出により既存返却"
+                            } else {
+                                "作成"
+                            },
+                            cmp.summary_markdown
+                        )
+                    } else {
+                        format!(
+                            "{} child branch **{}** (`{}`) from selected cell ({ri}, {ci}) preserving all other parent assumptions and locks.\n\n{}",
+                            if idempotent_hit {
+                                "Returned existing idempotent"
+                            } else {
+                                "Created single immutable"
+                            },
+                            child.branch_label,
+                            child.run_id,
+                            cmp.summary_markdown
+                        )
+                    };
+                    facts = cmp.facts.clone();
+                    chart_out = child.charts.first().cloned().or(Some(cmp.chart.clone()));
+                    comparison_out = Some(cmp);
+                }
+                BranchCellOutcome::LockedAxes { locked_axes, cell } => {
+                    op_kind = AnalysisOperationKind::ExplainOrVisualize;
+                    let locked_list = locked_axes.join(", ");
+                    let q = if lang == "ja" {
+                        format!(
+                            "セル ({ri}, {ci})（{} = {}, {} = {}）への分岐には、親ランでロック中の軸（{locked_list}）に対する明示的なスコープ付き解除が必要です。親ロックを維持したままこのセルだけ上書きして分岐しますか？",
+                            cell.x_factor, cell.x_label, cell.y_factor, cell.y_label
+                        )
+                    } else {
+                        format!(
+                            "Branching from cell ({ri}, {ci}) ({} = {}, {} = {}) changes parent-locked axis `{locked_list}`. Confirm an explicit scoped override for `{locked_list}` (parent locks remain preserved on the child)?",
+                            cell.x_factor, cell.x_label, cell.y_factor, cell.y_label
+                        )
+                    };
+                    clarification_out = Some(ClarificationPrompt {
+                        question: q.clone(),
+                        options: vec![ClarificationOption {
+                            id: format!("scoped_override_{ri}_{ci}"),
+                            label: if lang == "ja" {
+                                format!("{locked_list} のみスコープ解除してセル ({ri}, {ci}) から分岐")
+                            } else {
+                                format!("Branch from cell ({ri}, {ci}) with scoped override for {locked_list}")
+                            },
+                            description: format!(
+                                "Applies {} = {} and {} = {}; keeps all other shocks and locks intact.",
+                                cell.x_factor, cell.x_label, cell.y_factor, cell.y_label
+                            ),
+                            follow_up_prompt: format!(
+                                "Branch from cell ({ri}, {ci}) and override lock {locked_list}"
+                            ),
+                        }],
+                    });
+                    answer_md = q;
+                    chart_out = active_run.charts.first().cloned();
+                }
+            }
+        }
+        AnalysisActionKind::EditPositionHypothetical => Box::pin(async {
+            let tk = parsed
+                .position_edit_ticker
+                .clone()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let unit = parsed
+                .position_edit_unit
+                .clone()
+                .unwrap_or_else(|| "position_pct".to_string());
+            let amt = parsed.position_edit_amount.unwrap_or(0.0);
+            let is_weights_only = active_run.holdings_basis == "hypothetical_weights"
+                || active_run.resolved_positions.is_empty();
+
+            if unit == "shares" && is_weights_only {
+                // NEVER fabricate share counts when only weights are known!
+                op_kind = AnalysisOperationKind::ExplainOrVisualize;
+                answer_md = if lang == "ja" {
+                    format!(
+                        "現在のラン（`{}`）は構成比（ウェイト）ベースのため、`{tk}` の実保有株数が存在せず、{amt} 株の売却数量を捏造できません。代わりに保有分の%削減、またはポートフォリオウェイトのポイント調整を指定してください。",
+                        active_run.run_id
+                    )
+                } else {
+                    format!(
+                        "Cannot sell {amt} shares of `{tk}` on run `{}` because only portfolio weights are known (`holdings_basis = {}`); Nami never fabricates share counts. Choose a percentage reduction of the position or a percentage-point weight shift instead.",
+                        active_run.run_id, active_run.holdings_basis
+                    )
+                };
+                clarification_out = Some(ClarificationPrompt {
+                    question: answer_md.clone(),
+                    options: vec![
+                        ClarificationOption {
+                            id: "position_pct".to_string(),
+                            label: format!("Trim {tk} by {amt}% of current weight"),
+                            description: "Proportional hypothetical weight reduction.".to_string(),
+                            follow_up_prompt: format!("Trim {tk} by {amt}% of my position as a hypothetical"),
+                        },
+                        ClarificationOption {
+                            id: "weight_pp".to_string(),
+                            label: format!("Reduce {tk} weight by {amt} percentage points"),
+                            description: "Direct weight shift with residual allocated to CASH.".to_string(),
+                            follow_up_prompt: format!("Reduce {tk} portfolio weight by {amt} percentage points as a hypothetical"),
+                        },
+                    ],
+                });
+                chart_out = active_run.charts.first().cloned();
+            } else {
+                op_kind = AnalysisOperationKind::Branch;
+                let mut next_weights = active_run.holdings_weights.clone();
+                let before_w = next_weights.get(&tk).copied().unwrap_or(0.0);
+                if before_w <= 0.0 {
+                    return Err(ApiError::bad_request(format!(
+                        "Holding '{tk}' is not present in run '{}'.",
+                        active_run.run_id
+                    )));
+                }
+                let after_w = match unit.as_str() {
+                    "weight_pp" => (before_w - amt / 100.0).max(0.0),
+                    "position_pct" => (before_w * (1.0 - (amt / 100.0).clamp(0.0, 1.0))).max(0.0),
+                    "shares" => {
+                        let total_shares: f64 = active_run
+                            .resolved_positions
+                            .iter()
+                            .filter(|p| p.ticker.eq_ignore_ascii_case(&tk))
+                            .map(|p| p.quantity.abs())
+                            .sum();
+                        if total_shares <= 0.0 {
+                            return Err(ApiError::bad_request(format!(
+                                "No recorded share quantity for '{tk}' to subtract {amt} shares."
+                            )));
+                        }
+                        let frac = (amt / total_shares).clamp(0.0, 1.0);
+                        (before_w * (1.0 - frac)).max(0.0)
+                    }
+                    _ => before_w,
+                };
+                let freed = (before_w - after_w).max(0.0);
+                if after_w <= 1e-6 {
+                    next_weights.shift_remove(&tk);
+                } else {
+                    next_weights.insert(tk.clone(), after_w);
+                }
+                if freed > 1e-6 {
+                    *next_weights.entry("CASH".to_string()).or_insert(0.0) += freed;
+                }
+                let pf = Portfolio::new(
+                    &active_run.run_id,
+                    &active_run.scope_label,
+                    next_weights.clone(),
+                    active_run.benchmark_ticker.clone(),
+                )
+                .map_err(map_free_engine_error)?;
+                let pinned_date = active_run
+                    .requested_as_of_date
+                    .as_deref()
+                    .or(active_run.effective_factor_date.as_deref())
+                    .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+                let outcome = Box::pin(evaluate_shocks_for_portfolio(
+                    &state.deps,
+                    &pf,
+                    &active_run.factor_shocks,
+                    None,
+                    false,
+                    4.0,
+                    pinned_date,
+                ))
+                .await
+                .map_err(map_free_engine_error)?;
+
+                let diff_row = AssumptionDiffRow {
+                    key: tk.clone(),
+                    label: format!("{tk} weight (hypothetical)"),
+                    unit: "weight".to_string(),
+                    before: Some(before_w),
+                    after: Some(after_w),
+                    delta: Some(after_w - before_w),
+                    before_display: format!("{:.2}%", before_w * 100.0),
+                    after_display: format!("{:.2}% (+{:.2}% CASH)", after_w * 100.0, freed * 100.0),
+                    locked: false,
+                    source: format!("hypothetical_position_edit:{unit}"),
+                };
+                let run_id = make_opaque_id("anrun", &format!("{}:pos:{tk}", active_run.run_id));
+                let mut next_payload = active_run.payload.clone();
+                if let Some(obj) = next_payload.as_object_mut() {
+                    obj.insert("portfolio_pnl".to_string(), json!(outcome.pnl));
+                    obj.insert("ticker_betas_rel".to_string(), json!(outcome.ticker_betas_rel));
+                }
+                let mut child = AnalysisRunRecord {
+                    run_id,
+                    analysis_id: active_run.analysis_id.clone(),
+                    parent_run_id: Some(active_run.run_id.clone()),
+                    owner_id: owner_id.to_string(),
+                    branch_label: format!("Hypothetical Trim {tk} (-{amt} {unit})"),
+                    operation_kind: AnalysisOperationKind::Branch,
+                    analysis_kind: AnalysisKind::WhatIf,
+                    scope_label: active_run.scope_label.clone(),
+                    selector: active_run.selector.clone(),
+                    resolved_positions: active_run.resolved_positions.clone(),
+                    holdings_weights: next_weights.clone(),
+                    holdings_basis: "hypothetical_what_if".to_string(),
+                    nav_reporting: active_run.nav_reporting,
+                    reporting_currency: active_run.reporting_currency.clone(),
+                    fx_rates_to_reporting: active_run.fx_rates_to_reporting.clone(),
+                    fx_snapshot: active_run.fx_snapshot.clone(),
+                    request_id: input.request_id.clone(),
+                    data_complete: active_run.data_complete,
+                    excluded_balance_count: active_run.excluded_balance_count,
+                    requested_as_of_date: active_run.requested_as_of_date.clone(),
+                    effective_pricing_date: active_run.effective_pricing_date.clone(),
+                    effective_fx_date: active_run.effective_fx_date.clone(),
+                    effective_factor_date: Some(outcome.factor_date),
+                    horizon_label: active_run.horizon_label.clone(),
+                    benchmark_ticker: active_run.benchmark_ticker.clone(),
+                    factor_shocks: active_run.factor_shocks.clone(),
+                    factor_units: active_run.factor_units.clone(),
+                    locked_factors: active_run.locked_factors.clone(),
+                    assumptions_summary: vec![format!(
+                        "Hypothetical holding trim: {tk} {:.2}% -> {:.2}% (proceeds to CASH)",
+                        before_w * 100.0,
+                        after_w * 100.0
+                    )],
+                    assumption_diff: vec![diff_row.clone()],
+                    model_version: NAMI_ENGINE_VERSION.to_string(),
+                    seed: None,
+                    sampler_version: None,
+                    seed_exact: true,
+                    cache_key: None,
+                    input_pin_hash: compute_input_pin_hash(
+                        &next_weights,
+                        &active_run.factor_shocks,
+                        active_run.effective_pricing_date.as_deref(),
+                        active_run.effective_factor_date.as_deref(),
+                        &active_run.reporting_currency,
+                        AnalysisKind::WhatIf,
+                    ),
+                    run_manifest: active_run.run_manifest.clone(),
+                    coverage: active_run.coverage.clone(),
+                    warnings: active_run.warnings.clone(),
+                    payload: next_payload,
+                    default_chart_id: None,
+                    charts: Vec::new(),
+                    reviews: Vec::new(),
+                    created_at: Utc::now(),
+                    expires_at: Some(Utc::now() + ChronoDuration::days(ANALYSIS_RUN_TTL_DAYS)),
+                };
+                let cmp = compare_analysis_runs_impl(
+                    &[active_run.clone(), child.clone()],
+                    Some(&thread.active_currency),
+                    &lang,
+                )?;
+                let wf = build_chart_spec_for_run(
+                    &child,
+                    AnalysisChartType::PnlWaterfall,
+                    Some(&thread.active_currency),
+                    Some(8),
+                    Some("holding"),
+                    None,
+                    &lang,
+                    &[],
+                );
+                child.default_chart_id = Some(cmp.chart.chart_id.clone());
+                child.charts = vec![cmp.chart.clone(), wf];
+                save_and_cache_run(state, &child).await?;
+                assumption_diff = vec![diff_row];
+                result_run = child;
+                answer_md = format!(
+                    "Created non-destructive hypothetical branch trimming `{tk}` ({:.2}% → {:.2}%, proceeds held in CASH).\n\n{}",
+                    before_w * 100.0,
+                    after_w * 100.0,
+                    cmp.summary_markdown
+                );
+                facts = cmp.facts.clone();
+                chart_out = Some(cmp.chart.clone());
+                comparison_out = Some(cmp);
+            }
+            Ok::<(), ApiError>(())
+        })
+        .await?,
+        AnalysisActionKind::ExplainSelection | AnalysisActionKind::ExplainResult => Box::pin(async {
+            // STRICTLY READ-ONLY: zero new runs, zero pricing jobs, zero financial edits, $0 cost!
+            let disp_ccy = thread.active_currency.clone();
+            let lower_p = prompt.to_ascii_lowercase();
+            let asks_why_changed = lower_p.contains("why did this change")
+                || lower_p.contains("what changed")
+                || lower_p.contains("why did it change")
+                || prompt.contains("なぜ変わった")
+                || prompt.contains("何が変わった")
+                || prompt.contains("変化の理由");
+
+            // 1. Validate stale chart_id in selection_context if supplied
+            if let Some(ref sc) = input.selection_context {
+                if let Some(ref sc_cid) = sc.chart_id {
+                    let known_cid = active_run.charts.iter().any(|c| &c.chart_id == sc_cid)
+                        || thread.active_chart_id.as_deref() == Some(sc_cid.as_str());
+                    if !known_cid && !active_run.charts.is_empty() && parsed.selected_cell.is_none()
+                    {
+                        answer_md = if lang == "ja" {
+                            format!(
+                                "選択されたチャート参照（`{sc_cid}`）は現在のラン（`{}`）では最新ではありません。チャート上の有効なセルまたはバーを再選択してください（$0・変更なし）。",
+                                active_run.run_id
+                            )
+                        } else {
+                            format!(
+                                "The referenced chart selection (`{sc_cid}`) is stale for active run `{}`. Please select a valid mark on the current chart ($0, no state changed).",
+                                active_run.run_id
+                            )
+                        };
+                        chart_out = active_run.charts.first().cloned();
+                    }
+                }
+            }
+
+            // 2. Heatmap cell explanation (from stored grid ONLY — zero recomputation!)
+            if answer_md.is_empty()
+                && (active_run.analysis_kind == AnalysisKind::SensitivityHeatmap
+                    || parsed.selected_cell.is_some()
+                    || lower_p.contains("worst cell")
+                    || lower_p.contains("heatmap cell")
+                    || lower_p.contains("this cell")
+                    || prompt.contains("最悪セル")
+                    || prompt.contains("このセル"))
             {
                 if let Some(hm_chart) = active_run
                     .charts
@@ -3008,49 +4940,287 @@ pub async fn ask_analysis(
                     .find(|c| c.chart_type == AnalysisChartType::SensitivityHeatmap)
                 {
                     if let Some(ref hm) = hm_chart.heatmap {
-                        let (ri, ci) = parsed.selected_cell.unwrap_or(hm.worst_cell);
-                        if let Some(cell) =
-                            hm.cells.iter().find(|c| c.row_idx == ri && c.col_idx == ci)
-                        {
-                            let rep = cell
-                                .pnl_reporting
-                                .map(|v| {
+                        let req_rc = parsed.selected_cell.or_else(|| {
+                            if lower_p.contains("worst") || prompt.contains("最悪") {
+                                Some(hm.worst_cell)
+                            } else {
+                                None
+                            }
+                        });
+                        match req_rc {
+                            None => {
+                                answer_md = if lang == "ja" {
                                     format!(
-                                        " ({})",
-                                        format_signed_money(v, &active_run.reporting_currency)
+                                        "説明するセルが選択されていません。{}×{} グリッド上のセル（例: 行 1, 列 4）を選択してから再度「Explain」を押してください。",
+                                        hm.y_steps_label.len(),
+                                        hm.x_steps_label.len()
                                     )
-                                })
-                                .unwrap_or_default();
+                                } else {
+                                    format!(
+                                        "No heatmap cell is currently selected. Select a valid cell on the {}×{} grid (e.g. row 1, col 4) and try again.",
+                                        hm.y_steps_label.len(),
+                                        hm.x_steps_label.len()
+                                    )
+                                };
+                                chart_out = Some(hm_chart.clone());
+                            }
+                            Some((ri, ci)) => {
+                                if let Some(cell) =
+                                    hm.cells.iter().find(|c| c.row_idx == ri && c.col_idx == ci)
+                                {
+                                    let nav_c = active_run
+                                        .nav_reporting
+                                        .and_then(|n| translate_run_amount(&active_run, n, &disp_ccy))
+                                        .map(|(v, _, _)| v);
+                                    let cell_money_val = nav_c.map(|n| cell.pnl_pct * n);
+                                    let rep = cell_money_val
+                                        .map(|v| format!(" ({})", format_signed_money(v, &disp_ccy)))
+                                        .unwrap_or_default();
+
+                                    let mut sorted_drivers: Vec<(&String, f64)> = cell
+                                        .holding_impacts_pct
+                                        .iter()
+                                        .map(|(k, &v)| (k, v))
+                                        .collect();
+                                    sorted_drivers
+                                        .sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+
+                                    let mut driver_rows: Vec<TraceableCalculationRow> = Vec::new();
+                                    let mut driver_lines = String::new();
+                                    if !sorted_drivers.is_empty() {
+                                        for (tk, imp) in sorted_drivers.iter().take(8) {
+                                            let dm = nav_c
+                                                .map(|n| {
+                                                    format!(" ({})", format_signed_money(imp * n, &disp_ccy))
+                                                })
+                                                .unwrap_or_default();
+                                            let share = if cell.pnl_pct.abs() > 1e-9 {
+                                                (*imp / cell.pnl_pct) * 100.0
+                                            } else {
+                                                0.0
+                                            };
+                                            driver_lines.push_str(&format!(
+                                                "- `{tk}`: **{:+.2} pp**{dm} ({share:.1}% of cell P&L)\n",
+                                                imp * 100.0
+                                            ));
+                                            driver_rows.push(TraceableCalculationRow {
+                                                item: (*tk).clone(),
+                                                value: *imp,
+                                                display: format!("{:+.2} pp{dm}", imp * 100.0),
+                                                detail: format!("{share:.1}% share of cell P&L"),
+                                            });
+                                        }
+                                    } else if let (Some(ref td), Some(tv)) =
+                                        (&cell.top_driver_ticker, cell.top_driver_pnl_pct)
+                                    {
+                                        driver_lines.push_str(&format!(
+                                            "- Top stored driver: `{td}` ({:+.2} pp). *Full per-holding attribution was not stored on this legacy grid cell; branch from this cell to compute a full waterfall.*\n",
+                                            tv * 100.0
+                                        ));
+                                        driver_rows.push(TraceableCalculationRow {
+                                            item: td.clone(),
+                                            value: tv,
+                                            display: format!("{:+.2} pp", tv * 100.0),
+                                            detail: "Top stored driver (legacy cell)".to_string(),
+                                        });
+                                    } else {
+                                        driver_lines.push_str(
+                                            "- *Per-holding attribution is unavailable on this stored cell; use 'Branch from cell' to compute a full standalone attribution run.*\n",
+                                        );
+                                    }
+
+                                    let baseline_ref_line = if let Some(bp) = hm.parent_baseline_pnl_pct
+                                    {
+                                        let bp_m = nav_c
+                                            .map(|n| format!(" ({})", format_signed_money(bp * n, &disp_ccy)))
+                                            .unwrap_or_default();
+                                        let delta_vs_parent = (cell.pnl_pct - bp) * 100.0;
+                                        if lang == "ja" {
+                                            format!(
+                                                "- **親基準ケース（`{}`）:** {:+.2}%{}（親比 **{delta_vs_parent:+.2} pp**；親座標 {} = {}, {} = {}、グリッド上は{}）\n",
+                                                hm.parent_run_id,
+                                                bp * 100.0,
+                                                bp_m,
+                                                hm.x_factor,
+                                                hm.parent_x_label.as_deref().unwrap_or("—"),
+                                                hm.y_factor,
+                                                hm.parent_y_label.as_deref().unwrap_or("—"),
+                                                if hm.parent_exact_on_grid { "厳密一致" } else { "最近傍グリッド点のみ" }
+                                            )
+                                        } else {
+                                            format!(
+                                                "- **True Parent Baseline (`{}`):** {:+.2}%{} (**{delta_vs_parent:+.2} pp** vs parent; parent {} = {}, {} = {}; {})\n",
+                                                hm.parent_run_id,
+                                                bp * 100.0,
+                                                bp_m,
+                                                hm.x_factor,
+                                                hm.parent_x_label.as_deref().unwrap_or("—"),
+                                                hm.y_factor,
+                                                hm.parent_y_label.as_deref().unwrap_or("—"),
+                                                if hm.parent_exact_on_grid {
+                                                    "exact match on grid"
+                                                } else {
+                                                    "parent sits off-grid; nearest grid point labeled separately"
+                                                }
+                                            )
+                                        }
+                                    } else {
+                                        String::new()
+                                    };
+
+                                    let excl_str = if active_run.warnings.is_empty() {
+                                        if lang == "ja" {
+                                            "除外・警告なし".to_string()
+                                        } else {
+                                            "None".to_string()
+                                        }
+                                    } else {
+                                        active_run.warnings.join("; ")
+                                    };
+                                    let calc_link = format!(
+                                        "/?analysis={}&run={}&chart={}",
+                                        active_run.analysis_id, active_run.run_id, hm_chart.chart_id
+                                    );
+
+                                    if lang == "ja" {
+                                        answer_md = format!(
+                                            "### 選択セル ({ri}, {ci}) の内訳（読み取り専用 · $0 · 新規ラン作成なし）\n\
+                                            - **適用ショック:** `{}` = **{}**（native `{:+.6}`）、`{}` = **{}**（native `{:+.6}`） · **期間:** {}\n\
+                                            - **ポートフォリオ損益:** **{:+.2}%**{rep}\n\
+                                            {baseline_ref_line}\
+                                            - **銘柄別寄与:**\n{driver_lines}\
+                                            - **除外・データ注記:** {excl_str}\n\
+                                            - **根拠データ:** [計算結果を開く]({calc_link})\n",
+                                            cell.x_factor,
+                                            cell.x_label,
+                                            cell.x_shock_native,
+                                            cell.y_factor,
+                                            cell.y_label,
+                                            cell.y_shock_native,
+                                            active_run.horizon_label,
+                                            cell.pnl_pct * 100.0,
+                                        );
+                                    } else {
+                                        answer_md = format!(
+                                            "### Selected Heatmap Cell ({ri}, {ci}) — Read-Only Explanation ($0 · Zero New Runs)\n\
+                                            - **Cell Shocks:** `{}` = **{}** (native `{:+.6}`), `{}` = **{}** (native `{:+.6}`) · **Horizon:** {}\n\
+                                            - **Portfolio P&L:** **{:+.2}%**{rep}\n\
+                                            {baseline_ref_line}\
+                                            - **Holding-Level Drivers:**\n{driver_lines}\
+                                            - **Exclusions / Warnings:** {excl_str}\n\
+                                            - **Underlying Calculation:** [Open pinned heatmap]({calc_link})\n",
+                                            cell.x_factor,
+                                            cell.x_label,
+                                            cell.x_shock_native,
+                                            cell.y_factor,
+                                            cell.y_label,
+                                            cell.y_shock_native,
+                                            active_run.horizon_label,
+                                            cell.pnl_pct * 100.0,
+                                        );
+                                    }
+                                    resolved_selection_ctx = Some(SelectionContext {
+                                        analysis_id: Some(active_run.analysis_id.clone()),
+                                        run_id: Some(active_run.run_id.clone()),
+                                        chart_id: Some(hm_chart.chart_id.clone()),
+                                        chart_version: Some(hm_chart.chart_version),
+                                        mark_type: Some("heatmap_cell".to_string()),
+                                        mark_id: Some(format!("cell_{ri}_{ci}")),
+                                        row_idx: Some(ri),
+                                        col_idx: Some(ci),
+                                        x_factor: Some(cell.x_factor.clone()),
+                                        x_shock_native: Some(cell.x_shock_native),
+                                        y_factor: Some(cell.y_factor.clone()),
+                                        y_shock_native: Some(cell.y_shock_native),
+                                    });
+                                    facts.push(TraceableFact {
+                                        label: format!(
+                                            "Heatmap cell ({ri}, {ci}): {} {}, {} {}",
+                                            cell.x_factor, cell.x_label, cell.y_factor, cell.y_label
+                                        ),
+                                        value_display: format!("{:+.2}%{rep}", cell.pnl_pct * 100.0),
+                                        run_id: active_run.run_id.clone(),
+                                        metric: "sensitivity_heatmap_cell".to_string(),
+                                        formula: format!(
+                                            "Stored exact reprice with {}={:+.6} ({}) and {}={:+.6} ({}), other parent shocks fixed",
+                                            cell.x_factor,
+                                            cell.x_shock_native,
+                                            cell.x_label,
+                                            cell.y_factor,
+                                            cell.y_shock_native,
+                                            cell.y_label
+                                        ),
+                                        denominator: nav_c.map(|n| format_money(n, &disp_ccy)),
+                                        sign_convention: "Negative = portfolio loss".to_string(),
+                                        currency: disp_ccy.clone(),
+                                        horizon: active_run.horizon_label.clone(),
+                                        exclusions: active_run.warnings.clone(),
+                                        rows: driver_rows,
+                                    });
+                                    let mut out_hm = hm_chart.clone();
+                                    out_hm.selected_id = Some(format!("cell_{ri}_{ci}"));
+                                    chart_out = Some(out_hm);
+                                } else {
+                                    answer_md = if lang == "ja" {
+                                        format!(
+                                            "指定されたセル ({ri}, {ci}) はこの {}×{} グリッドの範囲外です。有効なセルを選択してください（変更なし）。",
+                                            hm.y_steps_label.len(),
+                                            hm.x_steps_label.len()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Cell ({ri}, {ci}) is out of range for this {}×{} heatmap. Please select a valid cell (zero state changed).",
+                                            hm.y_steps_label.len(),
+                                            hm.x_steps_label.len()
+                                        )
+                                    };
+                                    chart_out = Some(hm_chart.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. "Why did this change?" parent-vs-child diff & driver attribution
+            if answer_md.is_empty() && asks_why_changed {
+                if let Some(ref pid) = active_run.parent_run_id {
+                    if let Some(parent) = get_cached_analysis_run(state, owner_id, pid).await? {
+                        let (md, f) =
+                            build_why_changed_explanation(&active_run, &parent, &disp_ccy, &lang);
+                        answer_md = md;
+                        facts = f;
+                        chart_out = active_run.charts.first().cloned();
+                    }
+                }
+            }
+
+            // 4. Holding / waterfall / scatter / frontier / distribution / comparison mark explanation
+            if answer_md.is_empty() {
+                // Check if selection is a frontier point or distribution bin on non-stress runs
+                if let Some(ref sel_id) = eff_selected_id {
+                    if let Some(pt) = active_run
+                        .charts
+                        .iter()
+                        .flat_map(|c| c.series.iter())
+                        .flat_map(|s| s.points.iter())
+                        .find(|p| p.id.eq_ignore_ascii_case(sel_id) || p.label.eq_ignore_ascii_case(sel_id))
+                    {
+                        if active_run.analysis_kind == AnalysisKind::Optimization
+                            || pt.category.as_deref() == Some("tail_risk")
+                            || pt.category.as_deref() == Some("feasible")
+                            || pt.category.as_deref() == Some("infeasible")
+                        {
                             answer_md = format!(
-                                "**Cell ({}, {}) — {} = {}, {} = {}:** Portfolio P&L **{:+.2}%**{rep}. Top single-holding driver: `{}` ({:+.2}%).\n\n{}",
-                                ri,
-                                ci,
-                                cell.x_factor,
-                                cell.x_label,
-                                cell.y_factor,
-                                cell.y_label,
-                                cell.pnl_pct * 100.0,
-                                cell.top_driver_ticker.as_deref().unwrap_or("—"),
-                                cell.top_driver_pnl_pct.unwrap_or(0.0) * 100.0,
-                                hm.worst_cell_explanation
+                                "### Selected Mark `{}` (Read-Only · $0 · Zero New Runs)\n- **Value:** {:.2}%{}\n- **Status / Detail:** {}\n",
+                                pt.label,
+                                pt.value * 100.0,
+                                pt.secondary_value
+                                    .map(|sv| format!(" (secondary: {:.4})", sv))
+                                    .unwrap_or_default(),
+                                pt.detail.as_deref().unwrap_or("Stored chart point")
                             );
-                            facts.push(TraceableFact {
-                                label: format!("Heatmap cell ({}, {})", cell.x_label, cell.y_label),
-                                value_display: format!("{:+.2}%{rep}", cell.pnl_pct * 100.0),
-                                run_id: active_run.run_id.clone(),
-                                metric: "sensitivity_heatmap_cell".to_string(),
-                                formula: format!(
-                                    "Exact reprice with {}={:+.4} ({}) and {}={:+.4} ({}), other shocks fixed",
-                                    cell.x_factor, cell.x_shock_native, cell.x_label, cell.y_factor, cell.y_shock_native, cell.y_label
-                                ),
-                                denominator: active_run.nav_reporting.map(|n| format_money(n, &active_run.reporting_currency)),
-                                sign_convention: "Negative = portfolio loss".to_string(),
-                                currency: active_run.reporting_currency.clone(),
-                                horizon: active_run.horizon_label.clone(),
-                                exclusions: Vec::new(),
-                                rows: Vec::new(),
-                            });
-                            chart_out = Some(hm_chart.clone());
+                            chart_out = active_run.charts.first().cloned();
                         }
                     }
                 }
@@ -3059,18 +5229,19 @@ pub async fn ask_analysis(
                 let (md, f) = build_explain_tickers_answer(
                     &active_run,
                     &parsed.selected_tickers,
-                    input.selected_id.as_deref(),
-                    &thread.active_currency,
+                    eff_selected_id.as_deref(),
+                    &disp_ccy,
                     &lang,
                 );
                 answer_md = md;
                 facts = f;
                 chart_out = active_run.charts.first().cloned();
             }
-        }
+            Ok::<(), ApiError>(())
+        })
+        .await?,
         AnalysisActionKind::EditShocks => {
             op_kind = AnalysisOperationKind::Branch;
-            // Check if applying latest validated Gemini review patch ("Run Gemini's alternative as a third case")
             let mut overrides = parsed.factor_overrides.clone();
             let deltas = parsed.factor_deltas.clone();
             let mut locks = parsed.locked_factors.clone();
@@ -3082,12 +5253,8 @@ pub async fn ask_analysis(
             let mut compare_all_three = false;
 
             if overrides.is_empty() && deltas.is_empty() {
-                // Find the most recent review with a validated suggested_patch across thread runs
-                let thread_runs = state
-                    .store
-                    .list_analysis_runs(owner_id, Some(&thread.analysis_id))
-                    .await
-                    .map_err(map_store_error)?;
+                // Fast thread-scoped lookup (ZERO full-collection scan!)
+                let thread_runs = load_thread_runs(state, owner_id, &thread.run_ids).await;
                 let latest_patch = state
                     .get_run_reviews(&active_run.run_id)
                     .into_iter()
@@ -3135,14 +5302,12 @@ pub async fn ask_analysis(
             assumption_diff = diff;
             result_run = child.clone();
 
-            // Build side-by-side comparison across Original + Parent + Child (or Parent + Child)
             let mut cmp_runs = Vec::new();
             if compare_all_three {
-                for rid in &thread.run_ids {
-                    if let Ok(Some(r)) = state.store.get_analysis_run(owner_id, rid).await {
-                        if r.analysis_kind == AnalysisKind::Stress {
-                            cmp_runs.push(r);
-                        }
+                let all_runs = load_thread_runs(state, owner_id, &thread.run_ids).await;
+                for r in all_runs {
+                    if r.analysis_kind == AnalysisKind::Stress {
+                        cmp_runs.push(r);
                     }
                 }
             } else {
@@ -3154,9 +5319,30 @@ pub async fn ask_analysis(
             if cmp_runs.len() >= 2 {
                 let cmp =
                     compare_analysis_runs_impl(&cmp_runs, Some(&thread.active_currency), &lang)?;
+                let diff_summary: Vec<String> = assumption_diff
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "`{}`: {} → {}{}",
+                            d.key,
+                            d.before_display,
+                            d.after_display,
+                            if d.locked { " [LOCKED]" } else { "" }
+                        )
+                    })
+                    .collect();
+                let fixed_count = child
+                    .factor_shocks
+                    .len()
+                    .saturating_sub(assumption_diff.len());
                 answer_md = format!(
-                    "Created immutable child branch **{}** (`{}` from parent `{}`).\n\n{}",
-                    child.branch_label, child.run_id, active_run.run_id, cmp.summary_markdown
+                    "Created immutable child branch **{}** (`{}` from parent `{}`; {} other shocks kept fixed; cost $0.00).\n- **Applied Diff:** {}\n\n{}",
+                    child.branch_label,
+                    child.run_id,
+                    active_run.run_id,
+                    fixed_count,
+                    diff_summary.join(" · "),
+                    cmp.summary_markdown
                 );
                 facts = cmp.facts.clone();
                 chart_out = Some(cmp.chart.clone());
@@ -3189,29 +5375,54 @@ pub async fn ask_analysis(
                 .map(|g| g.worst_cell_explanation.clone())
                 .unwrap_or_default();
             answer_md = format!(
-                "Generated exact **{}** sensitivity heatmap (`{}`) from pinned parent `{}` (all cells repriced with Nami's factor engine; zero AI calls).\n\n{}",
+                "Generated exact **{}** sensitivity heatmap (`{}`) from pinned parent `{}` (all cells repriced with Nami's factor engine; zero AI calls; original locks preserved).\n\n{}",
                 hm_chart.aggregation, child.run_id, active_run.run_id, worst_exp
             );
             result_run = child;
             chart_out = Some(hm_chart);
         }
         AnalysisActionKind::CompareRuns => {
-            let mut cmp_runs = Vec::new();
-            for rid in &thread.run_ids {
-                if let Ok(Some(r)) = state.store.get_analysis_run(owner_id, rid).await {
-                    if r.analysis_kind == AnalysisKind::Stress {
-                        cmp_runs.push(r);
+            let all_stress: Vec<AnalysisRunRecord> =
+                load_thread_runs(state, owner_id, &thread.run_ids)
+                    .await
+                    .into_iter()
+                    .filter(|r| r.analysis_kind == AnalysisKind::Stress)
+                    .collect();
+            let mut cmp_runs: Vec<AnalysisRunRecord> = Vec::new();
+            if !parsed.secondary_run_ids.is_empty() {
+                for label in &parsed.secondary_run_ids {
+                    let picked = match label.as_str() {
+                        "A" | "original" => all_stress.first().cloned(),
+                        "B" | "last_edit" => all_stress.get(1).cloned(),
+                        "C" | "gemini" => all_stress
+                            .iter()
+                            .rev()
+                            .find(|r| {
+                                let l = r.branch_label.to_ascii_lowercase();
+                                l.contains("gemini") || l.contains("review")
+                            })
+                            .cloned()
+                            .or_else(|| all_stress.get(2).cloned()),
+                        "D" => all_stress.get(3).cloned(),
+                        _ => all_stress.iter().find(|r| &r.run_id == label).cloned(),
+                    };
+                    if let Some(r) = picked {
+                        if !cmp_runs.iter().any(|x| x.run_id == r.run_id) {
+                            cmp_runs.push(r);
+                        }
                     }
                 }
             }
-            if parsed.secondary_run_ids == vec!["A".to_string(), "C".to_string()]
-                && cmp_runs.len() >= 3
-            {
-                cmp_runs = vec![cmp_runs[0].clone(), cmp_runs[2].clone()];
+            if cmp_runs.len() < 2 {
+                cmp_runs = all_stress;
             }
             if cmp_runs.len() < 2 {
-                answer_md = "At least two stress branches are needed for side-by-side comparison."
-                    .to_string();
+                answer_md = if lang == "ja" {
+                    "比較するには少なくとも2つのストレス分岐ランが必要です。".to_string()
+                } else {
+                    "At least two stress branches are needed for side-by-side comparison."
+                        .to_string()
+                };
             } else {
                 let cmp =
                     compare_analysis_runs_impl(&cmp_runs, Some(&thread.active_currency), &lang)?;
@@ -3294,7 +5505,7 @@ pub async fn ask_analysis(
             }
             review_out = Some(rev);
         }
-        AnalysisActionKind::RunOptimization | AnalysisActionKind::RelaxOptimizationHypothetical => {
+        AnalysisActionKind::RunOptimization | AnalysisActionKind::RelaxOptimizationHypothetical => Box::pin(async {
             op_kind = AnalysisOperationKind::Branch;
             let goal = match parsed.goal.as_deref().unwrap_or("min_volatility") {
                 "stress_hardened" => OptimizationGoal::StressHardened,
@@ -3443,6 +5654,10 @@ pub async fn ask_analysis(
                     .clone()
                     .unwrap_or_else(|| active_run.reporting_currency.clone()),
                 fx_rates_to_reporting: active_run.fx_rates_to_reporting.clone(),
+                fx_snapshot: active_run.fx_snapshot.clone(),
+                request_id: input.request_id.clone(),
+                data_complete: active_run.data_complete,
+                excluded_balance_count: active_run.excluded_balance_count,
                 requested_as_of_date: active_run.requested_as_of_date.clone(),
                 effective_pricing_date: active_run.effective_pricing_date.clone(),
                 effective_fx_date: active_run.effective_fx_date.clone(),
@@ -3489,15 +5704,13 @@ pub async fn ask_analysis(
             );
             opt_child.default_chart_id = Some(fr_chart.chart_id.clone());
             opt_child.charts = vec![fr_chart.clone()];
-            state
-                .store
-                .save_analysis_run(&opt_child)
-                .await
-                .map_err(map_store_error)?;
+            save_and_cache_run(state, &opt_child).await?;
             answer_md = md_lines.join("\n");
             result_run = opt_child;
             chart_out = Some(fr_chart);
-        }
+            Ok::<(), ApiError>(())
+        })
+        .await?,
         AnalysisActionKind::ReplayExact => {
             op_kind = AnalysisOperationKind::Replay;
             let (replayed, replay_md) =
@@ -3545,13 +5758,23 @@ pub async fn ask_analysis(
         cost_usd: actual_cost_usd,
         client_surface: surface,
     };
+    // Bound persisted thread turns so single Firestore thread doc stays well under 1 MiB
     thread.turns.push(turn);
+    if thread.turns.len() > 80 {
+        let drop_n = thread.turns.len() - 80;
+        thread.turns.drain(0..drop_n);
+    }
     let saved_thread = state
         .store
         .save_analysis_thread(&thread, input.expected_thread_version)
         .await
         .map_err(map_store_error)?;
 
+    if charts_out.is_empty() {
+        if let Some(ref c) = chart_out {
+            charts_out.push(c.clone());
+        }
+    }
     let chart_id = chart_out
         .as_ref()
         .map(|c| c.chart_id.clone())
@@ -3579,6 +5802,13 @@ pub async fn ask_analysis(
         facts,
         assumption_diff,
         chart: chart_out,
+        charts: charts_out,
+        selection_context: resolved_selection_ctx,
+        fx_snapshot: result_run.fx_snapshot,
+        scope_label: Some(result_run.scope_label),
+        reporting_currency: Some(saved_thread.active_currency),
+        input_pin_hash: Some(result_run.input_pin_hash),
+        data_complete: result_run.data_complete,
         review: review_out,
         comparison: comparison_out,
         clarification: clarification_out,
@@ -3659,7 +5889,7 @@ pub async fn refresh_analysis_run(
     lang: &str,
 ) -> std::result::Result<(AnalysisRunRecord, Vec<AssumptionDiffRow>), ApiError> {
     let latest = latest_market_date();
-    let refreshed = create_analysis_run(
+    let mut refreshed = Box::pin(create_analysis_run(
         state,
         owner_id,
         CreateAnalysisRunInput {
@@ -3695,8 +5925,11 @@ pub async fn refresh_analysis_run(
             language: Some(lang.to_string()),
             benchmark: parent.benchmark_ticker.clone(),
         },
-    )
+    ))
     .await?;
+    refreshed.parent_run_id = Some(parent.run_id.clone());
+    refreshed.operation_kind = AnalysisOperationKind::Refresh;
+    save_and_cache_run(state, &refreshed).await?;
 
     let diff = vec![AssumptionDiffRow {
         key: "effective_pricing_date".to_string(),
@@ -3738,7 +5971,7 @@ pub async fn execute_review_and_rerun(
     ),
     ApiError,
 > {
-    let rev = execute_gemini_assumption_review(ExecuteReviewRequest {
+    let rev = Box::pin(execute_gemini_assumption_review(ExecuteReviewRequest {
         run: parent,
         focus_note,
         extra_locked_factors: extra_locks,
@@ -3748,14 +5981,14 @@ pub async fn execute_review_and_rerun(
         store: state.store.clone(),
         transport: state.gemini_transport.clone(),
         config: &state.config,
-    })
+    }))
     .await
     .map_err(map_run_error)?;
 
     if rev.has_defensible_alternative {
         if let Some(ref patch) = rev.suggested_patch {
             if !patch.factor_overrides.is_empty() {
-                let (child, _diff) = branch_stress_run(
+                let (child, _diff) = Box::pin(branch_stress_run(
                     state,
                     owner_id,
                     parent,
@@ -3766,7 +5999,7 @@ pub async fn execute_review_and_rerun(
                     format!("Reviewed ({})", patch.label),
                     AnalysisOperationKind::ReviewAndRerun,
                     lang,
-                )
+                ))
                 .await?;
                 let cmp = compare_analysis_runs_impl(&[parent.clone(), child.clone()], None, lang)?;
                 return Ok((rev, Some(child), Some(cmp)));

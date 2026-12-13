@@ -21,6 +21,7 @@ import { ChoiceGroup } from "./ChoiceGroup";
 import {
   CURRENCY_META,
   DISPLAY_CURRENCIES,
+  PRIMARY_DISPLAY_CURRENCIES,
   displayModeForCurrency,
   formatFxProvenance,
   formatMarketFxQuote,
@@ -833,6 +834,11 @@ export default function App() {
     if (wasAdminRef.current) {
       wasAdminRef.current = false;
       adminDefaultResolvedRef.current = false;
+      try {
+        window.localStorage.removeItem("nami-admin-start-scope");
+      } catch {
+        // ignore
+      }
       handleCancelRun();
       handleCancelDecompose();
       cancelAllFreeAnalytics();
@@ -923,9 +929,20 @@ export default function App() {
       // (or the sole saved portfolio) once per admin session so deep links (?view=var, ?view=library)
       // carry the user's real default scope; switch to Overview when no explicit ?view= was provided.
       if (!adminDefaultResolvedRef.current) {
-        const defaultGroup = groups.find((g) => g.is_default) ?? null;
+        let savedPref: { kind?: string; id?: string } | null = null;
+        try {
+          const raw = window.localStorage.getItem("nami-admin-start-scope");
+          if (raw) savedPref = JSON.parse(raw) as { kind?: string; id?: string };
+        } catch {
+          savedPref = null;
+        }
+        const defaultGroup =
+          groups.find((g) => g.is_default) ??
+          (savedPref?.kind === "group" ? groups.find((g) => g.id === savedPref?.id) ?? null : null);
         const defaultSaved =
-          list.find((p) => p.is_default) ?? (list.length === 1 && groups.length === 0 ? list[0] : null);
+          list.find((p) => p.is_default) ??
+          (savedPref?.kind === "saved" ? list.find((p) => p.id === savedPref?.id) ?? null : null) ??
+          (list.length === 1 && groups.length === 0 ? list[0] : null);
         if (defaultGroup) {
           adminDefaultResolvedRef.current = true;
           setActiveGroupId(defaultGroup.id);
@@ -945,6 +962,10 @@ export default function App() {
           setActiveGroupId(null);
           setSavedPortfolioId(defaultSaved.id);
           setPortfolioMode("saved");
+          if (defaultSaved.reporting_currency && (DISPLAY_CURRENCIES as readonly string[]).includes(defaultSaved.reporting_currency)) {
+            setAdminCurrency(defaultSaved.reporting_currency as AdminReportingCurrency);
+            setSelectedCurrency(defaultSaved.reporting_currency as DisplayCurrency);
+          }
           if (defaultSaved.holdings_mode !== "shares" && defaultSaved.default_nav != null) {
             setNavInput(String(defaultSaved.default_nav));
           }
@@ -1500,13 +1521,21 @@ export default function App() {
     },
     [resultEnvelope, navInput]
   );
-  const handleAdminCurrencyChange = useCallback((next: AdminReportingCurrency) => {
-    setAdminCurrency(next);
-    if ((DISPLAY_CURRENCIES as readonly string[]).includes(next)) {
-      setSelectedCurrency(next as DisplayCurrency);
-      persistCurrency(next as DisplayCurrency);
-    }
-  }, []);
+  const handleAdminCurrencyChange = useCallback(
+    (next: AdminReportingCurrency) => {
+      setAdminCurrency(next);
+      if ((DISPLAY_CURRENCIES as readonly string[]).includes(next)) {
+        const c = next as DisplayCurrency;
+        setSelectedCurrency(c);
+        persistCurrency(c);
+        if (resultEnvelope) {
+          const hasVal = resultEnvelope.result.portfolio_nav != null || parseNav(navInput) != null;
+          if (hasVal) setDisplayMode(displayModeForCurrency(c));
+        }
+      }
+    },
+    [resultEnvelope, navInput]
+  );
   const commandActions = useMemo<CommandAction[]>(() => {
     if (!paletteMounted) return [];
     const availableCurrencies = DISPLAY_CURRENCIES.filter(
@@ -1677,6 +1706,11 @@ export default function App() {
       if (matched && matched.holdings_mode !== "shares" && matched.default_nav != null) {
         setNavInput(String(matched.default_nav));
       }
+      try {
+        window.localStorage.setItem("nami-admin-start-scope", JSON.stringify({ kind: "saved", id }));
+      } catch {
+        // ignore
+      }
       if (railDrawer.isOpen) railDrawer.close();
     },
     [savedPortfolios, railDrawer]
@@ -1688,7 +1722,17 @@ export default function App() {
       setPortfolioMode("saved");
       const matched = portfolioGroups.find((g) => g.id === id);
       if (matched?.reporting_currency) {
-        setAdminCurrency(matched.reporting_currency as AdminReportingCurrency);
+        const ccy = matched.reporting_currency as AdminReportingCurrency;
+        setAdminCurrency(ccy);
+        if ((DISPLAY_CURRENCIES as readonly string[]).includes(ccy)) {
+          setSelectedCurrency(ccy as DisplayCurrency);
+          persistCurrency(ccy as DisplayCurrency);
+        }
+      }
+      try {
+        window.localStorage.setItem("nami-admin-start-scope", JSON.stringify({ kind: "group", id }));
+      } catch {
+        // ignore
       }
       if (railDrawer.isOpen) railDrawer.close();
     },
@@ -2047,7 +2091,10 @@ export default function App() {
   const emptyBookSummary = useMemo<EmptyBookSummary | null>(() => {
     if (activeGroup || activeSavedPortfolio) {
       if (activeMtmValuation) {
-        const topHoldings = [...activeMtmValuation.positions]
+        const safePositions = Array.isArray(activeMtmValuation.positions)
+          ? activeMtmValuation.positions
+          : [];
+        const topHoldings = [...safePositions]
           .sort((a, b) => (b.weight_gross ?? 0) - (a.weight_gross ?? 0))
           .slice(0, 4)
           .map((p) => ({ ticker: p.ticker, weight: p.weight_gross ?? 0 }));
@@ -2063,7 +2110,7 @@ export default function App() {
           isPrivate: true,
           currency: activeMtmValuation.reporting_currency,
           nav: activeMtmValuation.nav,
-          holdingsCount: activeMtmValuation.positions.length,
+          holdingsCount: safePositions.length,
           topHoldings,
           asOfDate: activeMtmValuation.run_manifest?.effective_pricing_date || activeMtmValuation.as_of_date,
           benchmark: activeGroup?.benchmark ?? activeSavedPortfolio?.benchmark ?? null
@@ -2693,17 +2740,18 @@ export default function App() {
             currentQuantities={
               portfolioMode === "custom" && customUnits === "shares"
                 ? holdingsFromRows(customRows)
-                : null
-            }
-            currentMode={customUnits}
-            currentBenchmark={customBenchmark}
-            snapshotDisabledReason={
-              portfolioMode === "custom" && customUnits === "shares"
-                ? "Snapshots store weights — switch the editor to Weights mode to snapshot this book."
                 : activeSavedPortfolio?.holdings_mode === "shares"
-                  ? "Snapshots store weights — switch to a weights book to save a dated snapshot."
-                  : undefined
+                  ? activeSavedPortfolio.position_quantities ?? {}
+                  : null
             }
+            currentMode={
+              portfolioMode === "custom"
+                ? customUnits
+                : activeSavedPortfolio?.holdings_mode === "shares"
+                  ? "shares"
+                  : "weights"
+            }
+            currentBenchmark={customBenchmark}
             onLoadPortfolio={(rec) => {
               handleSelectSavedPortfolio(rec.id);
               prepareProgrammaticNavigation("book");
@@ -2714,10 +2762,12 @@ export default function App() {
             onLoadSnapshot={(snap) => {
               setEditingSavedPortfolioId(null);
               setPortfolioMode("custom");
-              setCustomUnits("weights");
+              const isShareSnap = snap.holdings_mode === "shares" && snap.position_quantities && Object.keys(snap.position_quantities).length > 0;
+              setCustomUnits(isShareSnap ? "shares" : "weights");
               setCustomName(`Snapshot ${snap.as_of_date}`);
+              const srcMap = isShareSnap ? snap.position_quantities! : snap.holdings;
               setCustomRows(
-                Object.entries(snap.holdings).map(([ticker, weight], i) => ({
+                Object.entries(srcMap).map(([ticker, weight], i) => ({
                   id: `snap-${snap.id}-${i}`,
                   ticker,
                   weight: String(weight)
@@ -2876,6 +2926,12 @@ export default function App() {
       resultsRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: "start" })
   });
 
+  const topbarCurrencies: readonly DisplayCurrency[] = PRIMARY_DISPLAY_CURRENCIES.includes(
+    effectiveCurrency
+  )
+    ? PRIMARY_DISPLAY_CURRENCIES
+    : [...PRIMARY_DISPLAY_CURRENCIES, effectiveCurrency];
+
   const currencySelectorTab = (
     <div className="currency-selector">
       <ChoiceGroup<DisplayCurrency>
@@ -2883,7 +2939,7 @@ export default function App() {
         className="currency-tabs"
         value={effectiveCurrency}
         onChange={handleSelectCurrency}
-        options={DISPLAY_CURRENCIES.map((code) => {
+        options={topbarCurrencies.map((code) => {
           const meta = CURRENCY_META[code];
           const fx = resolveFxRate(code, fxRates);
           const disabled = code !== "USD" && fx == null;

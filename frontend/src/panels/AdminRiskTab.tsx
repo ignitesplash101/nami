@@ -22,6 +22,8 @@ export function AdminRiskTab({
   currency,
   savedPortfolios,
   groups,
+  horizonWeeks,
+  onChangeHorizonWeeks,
   onForbidden,
   onDrillToTicker,
   onOpenVarStudio
@@ -30,6 +32,8 @@ export function AdminRiskTab({
   currency: string;
   savedPortfolios: SavedPortfolioRecord[];
   groups: PortfolioGroupRecord[];
+  horizonWeeks?: number;
+  onChangeHorizonWeeks?: (weeks: number) => void;
   onForbidden?: () => void;
   onDrillToTicker?: (ticker: string) => void;
   onOpenVarStudio?: () => void;
@@ -38,7 +42,12 @@ export function AdminRiskTab({
   const [risk, setRisk] = useState<RiskAnalyticsResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [varHorizonWeeks, setVarHorizonWeeks] = useState<number>(4);
+  const [localHorizonWeeks, setLocalHorizonWeeks] = useState<number>(horizonWeeks ?? 4);
+  const varHorizonWeeks = horizonWeeks ?? localHorizonWeeks;
+  const setVarHorizonWeeks = (w: number) => {
+    setLocalHorizonWeeks(w);
+    onChangeHorizonWeeks?.(w);
+  };
   const [breakdownMode, setBreakdownMode] = useState<"position" | "tag">("position");
   const [breakdownUnit, setBreakdownUnit] = useState<"amt" | "pct">("amt");
   const [showImportTags, setShowImportTags] = useState(false);

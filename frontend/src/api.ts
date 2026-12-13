@@ -990,6 +990,17 @@ export function createPortfolioSnapshot(
     nav?: number | null;
     mark_prices?: Record<string, number> | null;
     fx_rates?: Record<string, number> | null;
+    corporate_action_basis?: string | null;
+    snapshot_provenance?: string | null;
+    cash_flows?: Array<{
+      date: string;
+      kind: string;
+      amount: number;
+      currency: string;
+      notes?: string | null;
+      fee?: number | null;
+      tax?: number | null;
+    }>;
     notes: string;
     owner_label: string | null;
   }

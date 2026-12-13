@@ -160,10 +160,14 @@ impl SingleFlightGuard {
 ///
 /// Cancellation-safe: if a waiter is dropped while awaiting the per-key mutex,
 /// its [`SlotRefGuard`] still decrements the refcount and prunes the slot.
+type BookModelCacheEntry = (std::time::Instant, FittedBookModel, String);
+type BookModelCacheMap = Arc<StdMutex<IndexMap<String, BookModelCacheEntry>>>;
+
 #[derive(Debug)]
 pub struct ScenarioSingleFlight {
     inflight: Arc<StdMutex<HashMap<String, SingleFlightSlot>>>,
     max_keys: usize,
+    book_model_cache: BookModelCacheMap,
 }
 
 impl Default for ScenarioSingleFlight {
@@ -181,7 +185,33 @@ impl ScenarioSingleFlight {
         Self {
             inflight: Arc::new(StdMutex::new(HashMap::new())),
             max_keys,
+            book_model_cache: Arc::new(StdMutex::new(IndexMap::new())),
         }
+    }
+
+    pub(crate) fn get_cached_book_model(&self, key: &str) -> Option<(FittedBookModel, String)> {
+        let mut guard = self
+            .book_model_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, model, as_of)) = guard.get(key) {
+            if at.elapsed() < std::time::Duration::from_secs(600) {
+                return Some((model.clone(), as_of.clone()));
+            }
+            guard.shift_remove(key);
+        }
+        None
+    }
+
+    pub(crate) fn put_cached_book_model(&self, key: String, model: FittedBookModel, as_of: String) {
+        let mut guard = self
+            .book_model_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= 32 {
+            guard.shift_remove_index(0);
+        }
+        guard.insert(key, (std::time::Instant::now(), model, as_of));
     }
 
     pub fn inflight_count(&self) -> usize {
@@ -478,7 +508,8 @@ async fn apply_mtm(
     Ok(result)
 }
 
-struct FittedBookModel {
+#[derive(Debug, Clone)]
+pub(crate) struct FittedBookModel {
     basis: RelativeBasis,
     betas_rel: BetaMatrix,
     stats: IndexMap<String, TickerRegressionStats>,
@@ -2007,6 +2038,26 @@ async fn book_betas_as_of(
     };
 
     let market_tickers = book.market_tickers();
+    let cache_key = {
+        let mut raw = format!(
+            "book_model|{}|{}|{:x}",
+            yf_end
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| live_as_of.format("%Y-%m-%d").to_string()),
+            deps.config.beta_lookback_weeks,
+            deps.config.ridge_alpha.to_bits(),
+        );
+        let mut sorted: Vec<(&String, &f64)> = book.holdings.iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        for (tk, w) in sorted {
+            raw.push_str(&format!("|{tk}={:.8}", w));
+        }
+        nami_core::hashing::sha256_hex_16(&raw)
+    };
+    if let Some(hit) = deps.single_flight.get_cached_book_model(&cache_key) {
+        return Ok(hit);
+    }
+
     let (prices_res, factors_res) = tokio::join!(
         deps.market.fetch_weekly_prices(
             &market_tickers,
@@ -2063,6 +2114,8 @@ async fn book_betas_as_of(
     .await
     .map_err(|e| NamiError::Internal(format!("Book betas task failed: {e}")))??;
 
+    deps.single_flight
+        .put_cached_book_model(cache_key, model.clone(), as_of.clone());
     Ok((model, as_of))
 }
 

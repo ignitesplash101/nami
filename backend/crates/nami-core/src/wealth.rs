@@ -1570,6 +1570,17 @@ pub struct PortfolioValuationResponse {
     pub aggregation_conflicts: Vec<AggregationConflict>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub legacy_reclassification_proposals: Vec<LegacyReclassificationProposal>,
+    /// `true` ONLY when all eligible accounts are included without unresolved conflicts or unknown values.
+    #[serde(default)]
+    pub data_complete: bool,
+    #[serde(default)]
+    pub excluded_snapshot_balance_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_snapshot_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_rounding_residual: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_rounding_note: Option<String>,
 }
 
 /// Structured conflict raised when legacy accounts/snapshots overlap without explicit lineage.
@@ -1704,6 +1715,12 @@ pub struct HouseholdMigrationReport {
     pub reporting_currency: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncertain_rows: Vec<HouseholdMigrationChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum_of_rounded_components_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_rounding_residual: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_rounding_note: Option<String>,
 }
 
 /// Persisted reversible backup saved before applying a household aggregation/FX-cash migration.
@@ -1819,6 +1836,12 @@ pub struct PerformanceAnalyticsResponse {
     /// `"actual_transactions" | "snapshot_reconstructed" | "insufficient_history"`
     pub data_basis: String,
     pub data_basis_note: String,
+    /// `"recorded_point_in_time" | "backfilled_from_current" | "hypothetical_backcast" | "insufficient_history"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_provenance: Option<String>,
+    /// Explicit actionable prerequisites explaining why TWR/XIRR/drawdown are available or missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerequisites: Vec<String>,
     pub twr_total: Option<f64>,
     pub twr_annualized: Option<f64>,
     pub mwr_xirr: Option<f64>,

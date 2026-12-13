@@ -36,11 +36,14 @@ use crate::metering::{cost_usd, today_key, MeteredGeminiTransport, RunTelemetry}
 pub const REVIEW_MAX_OUTPUT_TOKENS: u64 = 2_400;
 pub const REVIEW_MAX_COST_USD_CAP: f64 = 0.08;
 
-/// Thread-safe deduplication cache so identical review requests (double-click, MCP retry)
-/// return the cached review at $0 without double-charging.
+/// Thread-safe deduplication & owner-scoped hot run cache so identical review requests
+/// (double-click, MCP retry) never double-charge and repeat explain / chart-switch / branch
+/// calls avoid redundant Firestore reads while enforcing strict owner isolation.
 #[derive(Debug, Default)]
 pub struct AnalysisReviewCache {
     entries: Mutex<HashMap<String, AnalysisReviewRecord>>,
+    hot_runs: Mutex<HashMap<(String, String), AnalysisRunRecord>>,
+    request_ids: Mutex<HashMap<(String, String), String>>,
 }
 
 impl AnalysisReviewCache {
@@ -62,6 +65,42 @@ impl AnalysisReviewCache {
             guard.clear();
         }
         guard.insert(key, rec);
+    }
+
+    pub fn get_run(&self, owner_id: &str, run_id: &str) -> Option<AnalysisRunRecord> {
+        self.hot_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(owner_id.to_string(), run_id.to_string()))
+            .cloned()
+    }
+
+    pub fn put_run(&self, run: &AnalysisRunRecord) {
+        let mut guard = self.hot_runs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert((run.owner_id.clone(), run.run_id.clone()), run.clone());
+        if let Some(ref req_id) = run.request_id {
+            let mut rguard = self.request_ids.lock().unwrap_or_else(|e| e.into_inner());
+            if rguard.len() >= 512 {
+                rguard.clear();
+            }
+            rguard.insert((run.owner_id.clone(), req_id.clone()), run.run_id.clone());
+        }
+    }
+
+    pub fn evict_run(&self, owner_id: &str, run_id: &str) {
+        let mut guard = self.hot_runs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&(owner_id.to_string(), run_id.to_string()));
+    }
+
+    pub fn get_run_id_for_request(&self, owner_id: &str, request_id: &str) -> Option<String> {
+        self.request_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(owner_id.to_string(), request_id.to_string()))
+            .cloned()
     }
 }
 
@@ -918,6 +957,7 @@ mod tests {
             nav_reporting: Some(385_806.90),
             reporting_currency: "SGD".to_string(),
             fx_rates_to_reporting: IndexMap::new(),
+            fx_snapshot: None,
             requested_as_of_date: Some("2026-12-11".to_string()),
             effective_pricing_date: Some("2026-12-11".to_string()),
             effective_fx_date: Some("2026-12-11".to_string()),
@@ -944,6 +984,9 @@ mod tests {
             reviews: Vec::new(),
             created_at: Utc::now(),
             expires_at: None,
+            request_id: None,
+            data_complete: Some(true),
+            excluded_balance_count: 0,
         }
     }
 

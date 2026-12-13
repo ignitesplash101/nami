@@ -5,13 +5,25 @@ import type {
   SupportedLanguage
 } from "./types";
 
-export const DISPLAY_CURRENCIES: readonly DisplayCurrency[] = [
+export const PRIMARY_DISPLAY_CURRENCIES: readonly DisplayCurrency[] = [
   "USD",
   "JPY",
   "EUR",
   "GBP",
   "SGD",
   "HKD"
+] as const;
+
+export const DISPLAY_CURRENCIES: readonly DisplayCurrency[] = [
+  "USD",
+  "JPY",
+  "EUR",
+  "GBP",
+  "SGD",
+  "HKD",
+  "CAD",
+  "AUD",
+  "CHF"
 ] as const;
 
 const STORAGE_KEY = "nami-currency";
@@ -32,7 +44,10 @@ export const CURRENCY_META: Record<
   EUR: { symbol: "€", nameEn: "Euro", nameJa: "ユーロ", pairKind: "inverse" },
   GBP: { symbol: "£", nameEn: "British Pound", nameJa: "英ポンド", pairKind: "inverse" },
   SGD: { symbol: "S$", nameEn: "Singapore Dollar", nameJa: "シンガポールドル", pairKind: "direct" },
-  HKD: { symbol: "HK$", nameEn: "Hong Kong Dollar", nameJa: "香港ドル", pairKind: "direct" }
+  HKD: { symbol: "HK$", nameEn: "Hong Kong Dollar", nameJa: "香港ドル", pairKind: "direct" },
+  CAD: { symbol: "C$", nameEn: "Canadian Dollar", nameJa: "カナダドル", pairKind: "direct" },
+  AUD: { symbol: "A$", nameEn: "Australian Dollar", nameJa: "豪ドル", pairKind: "inverse" },
+  CHF: { symbol: "CHF", nameEn: "Swiss Franc", nameJa: "スイスフラン", pairKind: "direct" }
 };
 
 export function isDisplayCurrency(value: unknown): value is DisplayCurrency {
@@ -76,6 +91,12 @@ export function displayModeForCurrency(
       return "sgd";
     case "HKD":
       return "hkd";
+    case "CAD":
+      return "cad";
+    case "AUD":
+      return "aud";
+    case "CHF":
+      return "chf";
     default:
       return "usd";
   }
@@ -95,6 +116,12 @@ export function currencyFromDisplayMode(mode: DisplayUnits): DisplayCurrency | n
       return "SGD";
     case "hkd":
       return "HKD";
+    case "cad":
+      return "CAD";
+    case "aud":
+      return "AUD";
+    case "chf":
+      return "CHF";
     default:
       return null;
   }
@@ -121,7 +148,9 @@ export function formatMarketFxQuote(
   if (meta.pairKind === "inverse") {
     return `${currency}/USD ${(1 / scale).toFixed(3)}`;
   }
-  return `USD/${currency} ${scale.toFixed(currency === "SGD" || currency === "HKD" ? 4 : 2)}`;
+  return `USD/${currency} ${scale.toFixed(
+    currency === "SGD" || currency === "HKD" || currency === "CAD" || currency === "CHF" ? 4 : 2
+  )}`;
 }
 
 /** Full provenance badge text for toolbars, tearsheets, and copied briefs. */

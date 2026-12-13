@@ -1365,6 +1365,30 @@ pub async fn evaluate_positions_mtm(
         assumptions,
     };
 
+    let data_complete = !opts.valuation_unresolved
+        && opts.aggregation_conflicts.is_empty()
+        && coverage.unknown_value_count == 0
+        && coverage.missing_price_count == 0;
+    let minor_scale = if reporting_ccy == "JPY" { 1.0 } else { 100.0 };
+    let sum_rounded_pos: f64 = valued_positions
+        .iter()
+        .filter_map(|p| p.reporting_market_value)
+        .map(|v| (v * minor_scale).round() / minor_scale)
+        .sum();
+    let nav_rounded = (nav * minor_scale).round() / minor_scale;
+    let rounding_res = nav_rounded - sum_rounded_pos;
+    let (display_rounding_residual, display_rounding_note) = if rounding_res.abs() > 1e-6 {
+        (
+                Some(rounding_res),
+                Some(format!(
+                    "Full-precision NAV ({:.2}) differs from sum of displayed rounded rows ({:.2}) by {:+.2} due to display rounding.",
+                    nav_rounded, sum_rounded_pos, rounding_res
+                )),
+            )
+    } else {
+        (None, None)
+    };
+
     Ok(PortfolioValuationResponse {
         scope_label: opts.scope_label.clone(),
         scope_kind: opts.scope_kind.clone(),
@@ -1423,6 +1447,11 @@ pub async fn evaluate_positions_mtm(
         valuation_unresolved: opts.valuation_unresolved,
         aggregation_conflicts: opts.aggregation_conflicts.clone(),
         legacy_reclassification_proposals,
+        data_complete,
+        excluded_snapshot_balance_count: 0,
+        excluded_snapshot_note: None,
+        display_rounding_residual,
+        display_rounding_note,
     })
 }
 

@@ -1127,6 +1127,20 @@ pub struct SnapshotCashFlow {
     #[serde(default = "default_usd_currency")]
     pub currency: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_rate_to_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinvested: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
 
@@ -1160,6 +1174,16 @@ pub struct PortfolioSnapshotRequest {
     pub fx_rates: Option<IndexMap<String, f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cash_flows: Vec<SnapshotCashFlow>,
+    /// `"split_adjusted_current" | "unadjusted_as_of_date" | "unspecified"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corporate_action_basis: Option<String>,
+    /// `"recorded_point_in_time" | "backfilled_from_current" | "hypothetical_backcast"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_provenance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_pricing_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_fx_date: Option<String>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -1194,6 +1218,18 @@ pub struct PortfolioSnapshotRecord {
     pub fx_rates: Option<IndexMap<String, f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cash_flows: Vec<SnapshotCashFlow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corporate_action_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_provenance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_pricing_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_fx_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_price_tickers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valuation_manifest: Option<crate::wealth::RunManifest>,
     #[serde(default)]
@@ -1403,6 +1439,8 @@ pub struct MetricsRouteStats {
     pub validation_errors: usize,
     pub auth_rate_limit_errors: usize,
     pub provider_errors: usize,
+    #[serde(default)]
+    pub model_errors: usize,
     pub server_errors: usize,
     pub latency_p50_ms: Option<f64>,
     pub latency_p95_ms: Option<f64>,
@@ -1424,6 +1462,8 @@ pub struct MetricsTotals {
     pub auth_rate_limit_errors: usize,
     #[serde(default)]
     pub provider_errors: usize,
+    #[serde(default)]
+    pub model_errors: usize,
     #[serde(default)]
     pub server_errors: usize,
     pub visitor_runs: usize,

@@ -634,8 +634,17 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
         for p in &val.positions {
             let tk = p.ticker.trim().to_ascii_uppercase();
             let u = p.unrealized_pnl_reporting.unwrap_or(0.0);
-            let r = p.realized_pnl_reporting + realized_by_ticker.get(&tk).copied().unwrap_or(0.0);
-            let inc = p.income_reporting + income_by_ticker.get(&tk).copied().unwrap_or(0.0);
+            let r = if p.realized_pnl_reporting.abs() > 1e-9 {
+                p.realized_pnl_reporting
+            } else {
+                realized_by_ticker.get(&tk).copied().unwrap_or(0.0)
+            };
+            // Avoid 2x double counting when `val.positions` already folded Dividend/Interest txs
+            let inc = if p.income_reporting.abs() > 1e-9 {
+                p.income_reporting
+            } else {
+                income_by_ticker.get(&tk).copied().unwrap_or(0.0)
+            };
             add_triplet(&mut by_sec, p.ticker.clone(), u, r, inc);
             add_triplet(
                 &mut by_sector,
@@ -698,6 +707,8 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
         as_of_date: input.as_of_date.to_string(),
         data_basis,
         data_basis_note,
+        history_provenance: None,
+        prerequisites: Vec::new(),
         twr_total,
         twr_annualized,
         mwr_xirr,

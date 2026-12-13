@@ -1,6 +1,45 @@
 /** Lazy-only typed & runtime-validated API client for Phase 73 Interactive Analysis (`/api/analysis/*`). */
 import type { UnifiedPortfolioSelector } from "../types";
 
+export interface SelectionContext {
+  analysis_id?: string | null;
+  run_id?: string | null;
+  chart_id?: string | null;
+  chart_version?: number | null;
+  mark_type?: string | null;
+  mark_id?: string | null;
+  row_idx?: number | null;
+  col_idx?: number | null;
+  x_factor?: string | null;
+  x_shock_native?: number | null;
+  y_factor?: string | null;
+  y_shock_native?: number | null;
+}
+
+export interface FxLegMetadata {
+  pair: string;
+  rate: number;
+  source: string;
+  observation_date?: string | null;
+  fallback_used: boolean;
+}
+
+export interface FxSnapshotMetadata {
+  snapshot_id: string;
+  base_currency: string;
+  quote_currency: string;
+  effective_rate: number;
+  quote_convention: string;
+  source: string;
+  observation_date?: string | null;
+  effective_close?: string | null;
+  verified: boolean;
+  fallback_used: boolean;
+  mismatched_closes: boolean;
+  legs: FxLegMetadata[];
+  note?: string | null;
+}
+
 export interface AssumptionDiffRow {
   key: string;
   label: string;
@@ -73,7 +112,10 @@ export interface SensitivityHeatmapCell {
   pnl_reporting?: number | null;
   top_driver_ticker?: string | null;
   top_driver_pnl_pct?: number | null;
+  holding_impacts_pct?: Record<string, number>;
   is_reference: boolean;
+  is_exact_parent?: boolean;
+  is_nearest_parent?: boolean;
   is_worst: boolean;
   is_best: boolean;
 }
@@ -92,6 +134,14 @@ export interface SensitivityHeatmapGrid {
   y_steps_native: number[];
   cells: SensitivityHeatmapCell[];
   reference_cell?: [number, number] | null;
+  nearest_grid_cell?: [number, number] | null;
+  parent_exact_on_grid?: boolean;
+  parent_baseline_pnl_pct?: number | null;
+  parent_baseline_pnl_reporting?: number | null;
+  parent_x_shock_native?: number | null;
+  parent_x_label?: string | null;
+  parent_y_shock_native?: number | null;
+  parent_y_label?: string | null;
   worst_cell: [number, number];
   best_cell: [number, number];
   worst_cell_explanation: string;
@@ -133,11 +183,17 @@ export interface ChartProvenance {
   unknown_value_count: number;
   stale_or_missing_count: number;
   presentation_only_fx_translated: boolean;
+  fx_verified?: boolean;
+  fx_source?: string | null;
+  fx_snapshot_id?: string | null;
+  data_complete?: boolean;
+  excluded_balance_count?: number;
   disclaimer: string;
 }
 
 export interface AnalysisChartSpec {
   spec_version: string;
+  chart_version?: number;
   chart_id: string;
   run_id: string;
   compared_run_ids: string[];
@@ -167,6 +223,7 @@ export interface AnalysisChartSpec {
   heatmap?: SensitivityHeatmapGrid | null;
   table_columns: string[];
   table_rows: string[][];
+  data_requirement?: string | null;
   warnings: string[];
   provenance: ChartProvenance;
   deep_link_path: string;
@@ -243,7 +300,13 @@ export interface AnalysisRunRecord {
   reporting_currency: string;
   nav_reporting?: number | null;
   effective_pricing_date?: string | null;
+  effective_fx_date?: string | null;
   effective_factor_date?: string | null;
+  horizon_label?: string;
+  input_pin_hash?: string;
+  fx_snapshot?: FxSnapshotMetadata | null;
+  data_complete?: boolean;
+  excluded_balance_count?: number;
   locked_factors: string[];
   assumption_diff: AssumptionDiffRow[];
   charts: AnalysisChartSpec[];
@@ -291,6 +354,13 @@ export interface AskAnalysisResponse {
   facts: TraceableFact[];
   assumption_diff: AssumptionDiffRow[];
   chart?: AnalysisChartSpec | null;
+  charts?: AnalysisChartSpec[];
+  selection_context?: SelectionContext | null;
+  fx_snapshot?: FxSnapshotMetadata | null;
+  scope_label?: string | null;
+  reporting_currency?: string | null;
+  input_pin_hash?: string | null;
+  data_complete?: boolean;
   review?: AnalysisReviewRecord | null;
   clarification?: ClarificationPrompt | null;
   cost_quote?: AnalysisCostQuote | null;
@@ -337,12 +407,16 @@ export async function listAnalyses(): Promise<{
   };
 }
 
-export async function getAnalysisThread(analysisId: string): Promise<{
+export async function getAnalysisThread(
+  analysisId: string,
+  signal?: AbortSignal
+): Promise<{
   thread: AnalysisThreadRecord;
   runs: AnalysisRunRecord[];
 }> {
   const data = await reqJson<{ thread: AnalysisThreadRecord; runs?: unknown }>(
-    `/api/analysis/threads/${encodeURIComponent(analysisId)}`
+    `/api/analysis/threads/${encodeURIComponent(analysisId)}`,
+    { signal }
   );
   return {
     thread: data.thread,
@@ -350,52 +424,66 @@ export async function getAnalysisThread(analysisId: string): Promise<{
   };
 }
 
-export async function askAnalysisApi(payload: {
-  prompt: string;
-  analysis_id?: string | null;
-  run_id?: string | null;
-  expected_thread_version?: number | null;
-  selector?: UnifiedPortfolioSelector | null;
-  portfolio_holdings?: Record<string, number> | null;
-  portfolio_name?: string | null;
-  portfolio_nav?: number | null;
-  reporting_currency?: string | null;
-  selected_id?: string | null;
-  selected_cell?: [number, number] | null;
-  allow_paid_review?: boolean;
-  allow_search?: boolean;
-  max_approved_cost_usd?: number | null;
-}): Promise<AskAnalysisResponse> {
+export async function askAnalysisApi(
+  payload: {
+    prompt: string;
+    analysis_id?: string | null;
+    run_id?: string | null;
+    expected_thread_version?: number | null;
+    selector?: UnifiedPortfolioSelector | null;
+    portfolio_holdings?: Record<string, number> | null;
+    portfolio_name?: string | null;
+    portfolio_nav?: number | null;
+    reporting_currency?: string | null;
+    selected_id?: string | null;
+    selected_cell?: [number, number] | null;
+    selection_context?: SelectionContext | null;
+    request_id?: string | null;
+    scoped_unlock_factors?: string[];
+    allow_paid_review?: boolean;
+    allow_search?: boolean;
+    max_approved_cost_usd?: number | null;
+  },
+  signal?: AbortSignal
+): Promise<AskAnalysisResponse> {
   return reqJson<AskAnalysisResponse>("/api/analysis/ask", {
     method: "POST",
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal
   });
 }
 
-export async function visualizeAnalysisApi(payload: {
-  run_id?: string | null;
-  analysis_id?: string | null;
-  chart_type?: AnalysisChartSpec["chart_type"];
-  reporting_currency?: string | null;
-  top_n?: number | null;
-  group_by?: "holding" | "factor" | "account";
-  selected_id?: string | null;
-  language?: "en" | "ja";
-}): Promise<AnalysisChartSpec> {
+export async function visualizeAnalysisApi(
+  payload: {
+    run_id?: string | null;
+    analysis_id?: string | null;
+    chart_type?: AnalysisChartSpec["chart_type"];
+    reporting_currency?: string | null;
+    top_n?: number | null;
+    group_by?: "holding" | "factor" | "account";
+    selected_id?: string | null;
+    language?: "en" | "ja";
+  },
+  signal?: AbortSignal
+): Promise<AnalysisChartSpec> {
   return reqJson<AnalysisChartSpec>("/api/analysis/visualize", {
     method: "POST",
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal
   });
 }
 
-export async function reviewAnalysisApi(payload: {
-  run_id: string;
-  mode: "deterministic" | "estimate" | "gemini";
-  focus_note?: string | null;
-  locked_factors?: string[];
-  allow_search?: boolean;
-  max_approved_cost_usd?: number | null;
-}): Promise<{
+export async function reviewAnalysisApi(
+  payload: {
+    run_id: string;
+    mode: "deterministic" | "estimate" | "gemini";
+    focus_note?: string | null;
+    locked_factors?: string[];
+    allow_search?: boolean;
+    max_approved_cost_usd?: number | null;
+  },
+  signal?: AbortSignal
+): Promise<{
   mode: string;
   run_id: string;
   deterministic_diagnostics?: DeterministicDiagnostic[];
@@ -404,36 +492,48 @@ export async function reviewAnalysisApi(payload: {
 }> {
   return reqJson("/api/analysis/review", {
     method: "POST",
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal
   });
 }
 
-export async function rerunAnalysisApi(payload: {
-  run_id: string;
-  mode: "replay" | "branch" | "heatmap" | "review_and_rerun" | "refresh";
-  factor_overrides?: Record<string, number>;
-  factor_deltas?: Record<string, number>;
-  locked_factors?: string[];
-  apply_latest_review_patch?: boolean;
-  branch_label?: string;
-  x_factor?: string;
-  x_range_pct?: [number, number, number];
-  y_factor?: string;
-  y_range_pct?: [number, number, number];
-  focus_note?: string;
-  allow_search?: boolean;
-  max_approved_cost_usd?: number | null;
-  language?: "en" | "ja";
-}): Promise<{
+export async function rerunAnalysisApi(
+  payload: {
+    run_id: string;
+    mode: "replay" | "branch" | "branch_from_cell" | "heatmap" | "review_and_rerun" | "refresh";
+    factor_overrides?: Record<string, number>;
+    factor_deltas?: Record<string, number>;
+    locked_factors?: string[];
+    scoped_unlock_factors?: string[];
+    row_idx?: number | null;
+    col_idx?: number | null;
+    request_id?: string | null;
+    apply_latest_review_patch?: boolean;
+    branch_label?: string;
+    x_factor?: string;
+    x_range_pct?: [number, number, number];
+    y_factor?: string;
+    y_range_pct?: [number, number, number];
+    focus_note?: string;
+    allow_search?: boolean;
+    max_approved_cost_usd?: number | null;
+    language?: "en" | "ja";
+  },
+  signal?: AbortSignal
+): Promise<{
   operation_kind: string;
   run?: AnalysisRunRecord | null;
   chart?: AnalysisChartSpec | null;
   review?: AnalysisReviewRecord | null;
   summary_markdown?: string | null;
   actual_cost_usd?: number;
+  idempotent_hit?: boolean;
+  requires_scoped_unlock?: boolean;
+  locked_axes_blocked?: string[];
 }> {
   return reqJson("/api/analysis/rerun", {
     method: "POST",
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal
   });
 }

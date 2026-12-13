@@ -38,15 +38,49 @@ export function resolveSvgTokens(svgElement: SVGSVGElement): { xml: string; widt
   return { xml, width, height, bgColor };
 }
 
-export async function exportChartSvgToPng(svgElement: SVGSVGElement, filenameBase: string): Promise<void> {
+/** Build a provenance-enriched CSV string containing scope, run_id, dates, currency, units, and warnings. */
+export function buildChartCsvContent(spec: AnalysisChartSpec): string {
+  if (!spec.table_columns.length) return "";
+  const p = spec.provenance;
+  const esc = (cell: string) => `"${String(cell).replace(/"/g, '""')}"`;
+  const meta: string[] = [
+    `# Title: ${spec.title}`,
+    `# Scope: ${p.scope_label}`,
+    `# Run: ${spec.run_id} (${spec.spec_version})`,
+    `# Currency: ${spec.reporting_currency} | Units: ${spec.units} | Horizon: ${p.horizon}`,
+    `# Pricing Date: ${p.effective_pricing_date ?? "n/a"} | FX Date: ${p.effective_fx_date ?? "n/a"} | Factor Date: ${p.effective_factor_date ?? "n/a"}`,
+    `# FX Source: ${p.fx_source ?? "n/a"} | Data Complete: ${p.data_complete === false ? "NO" : "YES"}`
+  ];
+  if (spec.warnings.length > 0) {
+    meta.push(`# Warnings: ${spec.warnings.join(" | ")}`);
+  }
+  const lines = [
+    ...meta,
+    spec.table_columns.map(esc).join(","),
+    ...spec.table_rows.map((r) => r.map(esc).join(","))
+  ];
+  return lines.join("\n");
+}
+
+export async function exportChartSvgToPng(
+  svgElement: SVGSVGElement,
+  filenameBase: string,
+  spec?: AnalysisChartSpec
+): Promise<void> {
   const { xml, width, height, bgColor } = resolveSvgTokens(svgElement);
+  const cs = getComputedStyle(document.documentElement);
+  const inkColor = cs.getPropertyValue("--ink").trim() || cs.getPropertyValue("--text").trim() || "#e5e7eb";
+  const mutedColor = cs.getPropertyValue("--ink-muted").trim() || cs.getPropertyValue("--muted").trim() || "#94a3b8";
+  const headerH = spec ? 44 : 0;
+  const footerH = spec ? 24 : 0;
+  const totalH = height + headerH + footerH;
   const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
   await new Promise<void>((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
       const canvas = document.createElement("canvas");
       canvas.width = Math.round(width * 2);
-      canvas.height = Math.round(height * 2);
+      canvas.height = Math.round(totalH * 2);
       const ctx = canvas.getContext("2d");
       if (!ctx) {
         reject(new Error("Canvas 2D context unavailable."));
@@ -55,7 +89,23 @@ export async function exportChartSvgToPng(svgElement: SVGSVGElement, filenameBas
       ctx.fillStyle = bgColor;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.scale(2, 2);
-      ctx.drawImage(img, 0, 0, width, height);
+      if (spec) {
+        const p = spec.provenance;
+        ctx.fillStyle = inkColor;
+        ctx.font = "600 13px system-ui, -apple-system, sans-serif";
+        ctx.fillText(spec.title, 12, 18, width - 24);
+        ctx.fillStyle = mutedColor;
+        ctx.font = "400 10px system-ui, -apple-system, sans-serif";
+        const metaLine = `${p.scope_label} · ${spec.reporting_currency} · Px ${p.effective_pricing_date ?? "n/a"} · FX ${p.effective_fx_date ?? "n/a"} · Factor ${p.effective_factor_date ?? "n/a"} · ${spec.run_id}`;
+        ctx.fillText(metaLine, 12, 34, width - 24);
+      }
+      ctx.drawImage(img, 0, headerH, width, height);
+      if (spec) {
+        ctx.fillStyle = mutedColor;
+        ctx.font = "400 9px system-ui, -apple-system, sans-serif";
+        const warnPrefix = spec.warnings.length > 0 ? `[!] ${spec.warnings[0]} · ` : "";
+        ctx.fillText(`${warnPrefix}${spec.provenance.disclaimer}`, 12, height + headerH + 15, width - 24);
+      }
       const a = document.createElement("a");
       a.href = canvas.toDataURL("image/png");
       a.download = `${filenameBase}.png`;
@@ -70,13 +120,9 @@ export async function exportChartSvgToPng(svgElement: SVGSVGElement, filenameBas
 }
 
 export function exportChartSpecToCsv(spec: AnalysisChartSpec): void {
-  if (!spec.table_columns.length) return;
-  const esc = (cell: string) => `"${String(cell).replace(/"/g, '""')}"`;
-  const lines = [
-    spec.table_columns.map(esc).join(","),
-    ...spec.table_rows.map((r) => r.map(esc).join(","))
-  ];
-  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
+  const csv = buildChartCsvContent(spec);
+  if (!csv) return;
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

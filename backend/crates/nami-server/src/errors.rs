@@ -9,7 +9,7 @@ use nami_core::errors::NamiError;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
-use crate::middleware::ERROR_CODE_HEADER;
+use crate::middleware::{ERROR_CLASS_HEADER, ERROR_CODE_HEADER};
 
 /// Structured HTTP API error emitting JSON `{"detail": ...}` and an optional
 /// machine-readable `X-Error-Code` response header.
@@ -17,6 +17,7 @@ use crate::middleware::ERROR_CODE_HEADER;
 pub struct ApiError {
     pub status: StatusCode,
     pub code: Option<&'static str>,
+    pub error_class: Option<&'static str>,
     pub body: Value,
 }
 
@@ -25,6 +26,7 @@ impl ApiError {
         Self {
             status,
             code: None,
+            error_class: None,
             body: json!({ "detail": detail.into() }),
         }
     }
@@ -33,6 +35,7 @@ impl ApiError {
         Self {
             status,
             code: None,
+            error_class: None,
             body: json!({ "detail": detail }),
         }
     }
@@ -41,8 +44,14 @@ impl ApiError {
         Self {
             status,
             code: Some(code),
+            error_class: None,
             body: json!({ "detail": detail.into() }),
         }
+    }
+
+    pub fn with_class(mut self, cls: &'static str) -> Self {
+        self.error_class = Some(cls);
+        self
     }
 
     pub fn bad_request(detail: impl Into<String>) -> Self {
@@ -135,6 +144,13 @@ impl IntoResponse for ApiError {
                     .insert(HeaderName::from_static(ERROR_CODE_HEADER), val);
             }
         }
+        if let Some(cls) = self.error_class {
+            if let Ok(val) = HeaderValue::from_str(cls) {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static(ERROR_CLASS_HEADER), val);
+            }
+        }
         response
     }
 }
@@ -209,10 +225,10 @@ pub fn map_run_error(err: NamiError) -> ApiError {
         NamiError::InsufficientHistory(msg) => ApiError::unprocessable(msg),
         NamiError::Validation(msg) => ApiError::unprocessable(msg),
         NamiError::ValidationList(errs) => ApiError::unprocessable_errors(errs),
+        NamiError::GeminiTransient(msg) => ApiError::unavailable(msg).with_class("model"),
         NamiError::ScenarioCacheUnavailable(msg)
-        | NamiError::GeminiTransient(msg)
         | NamiError::StoreUnavailable(msg)
-        | NamiError::Unavailable(msg) => ApiError::unavailable(msg),
+        | NamiError::Unavailable(msg) => ApiError::unavailable(msg).with_class("provider"),
         NamiError::RateLimited(msg) => ApiError::rate_limited(msg),
         NamiError::Forbidden(msg) => ApiError::forbidden(msg),
         NamiError::Unauthorized(msg) => ApiError::unauthorized(msg),
@@ -234,8 +250,9 @@ pub fn map_adjust_error(err: NamiError) -> ApiError {
         NamiError::RunCapExceeded(msg) => ApiError::run_cap(msg),
         NamiError::BudgetExceeded(msg) => ApiError::budget_exhausted(msg),
         NamiError::Expired(msg) => ApiError::gone(msg),
-        NamiError::ScenarioCacheUnavailable(msg) | NamiError::GeminiTransient(msg) => {
-            ApiError::unavailable(msg)
+        NamiError::GeminiTransient(msg) => ApiError::unavailable(msg).with_class("model"),
+        NamiError::ScenarioCacheUnavailable(msg) => {
+            ApiError::unavailable(msg).with_class("provider")
         }
         NamiError::MarkingUnavailable(msg) => ApiError::marking_unavailable(msg),
         NamiError::InsufficientHistory(msg) => ApiError::unprocessable(msg),
@@ -257,10 +274,10 @@ pub fn map_free_engine_error(err: NamiError) -> ApiError {
         NamiError::InsufficientHistory(msg) => ApiError::unprocessable(msg),
         NamiError::Validation(msg) => ApiError::bad_request(msg),
         NamiError::ValidationList(errs) => ApiError::bad_request_errors(errs),
+        NamiError::GeminiTransient(msg) => ApiError::unavailable(msg).with_class("model"),
         NamiError::ScenarioCacheUnavailable(msg)
-        | NamiError::GeminiTransient(msg)
         | NamiError::StoreUnavailable(msg)
-        | NamiError::Unavailable(msg) => ApiError::unavailable(msg),
+        | NamiError::Unavailable(msg) => ApiError::unavailable(msg).with_class("provider"),
         other => map_run_error(other),
     }
 }

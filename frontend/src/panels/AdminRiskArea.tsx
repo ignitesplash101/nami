@@ -62,6 +62,7 @@ export function AdminRiskArea({
   const defaultTab: RiskSubTab =
     initialSubTab ?? (predictiveStressEnabled ? "var" : "drivers");
   const [subTab, setSubTab] = useState<RiskSubTab>(defaultTab);
+  const [driversHorizonWeeks, setDriversHorizonWeeks] = useState<number>(4);
 
   useEffect(() => {
     if (initialSubTab) {
@@ -73,6 +74,30 @@ export function AdminRiskArea({
 
   const effectiveTab: RiskSubTab =
     subTab === "var" && !predictiveStressEnabled ? "drivers" : subTab;
+
+  const driversHorizonHeading =
+    driversHorizonWeeks === 1
+      ? lang === "ja"
+        ? "1週間 (1W) リスク分析・VaR"
+        : "Risk Drivers & 1-Week (1W) VaR"
+      : driversHorizonWeeks === 13
+        ? lang === "ja"
+          ? "3ヶ月 (13W) リスク分析・VaR"
+          : "Risk Drivers & 3-Month (13W) VaR"
+        : lang === "ja"
+          ? "1ヶ月 (4W) リスク分析・VaR"
+          : "Risk Drivers & 1-Month (4W) VaR";
+
+  const activeHeading =
+    effectiveTab === "var"
+      ? lang === "ja"
+        ? "1週間 予測VaR・テール試算"
+        : "1-Week Predictive VaR & Tail Stress"
+      : effectiveTab === "whatif"
+        ? lang === "ja"
+          ? "What-If 取引リスク検証"
+          : "What-If Risk Sandbox"
+        : driversHorizonHeading;
 
   const renderScopeSwitchCta = (reason: string) => (
     <div className="result-card" role="status">
@@ -122,7 +147,7 @@ export function AdminRiskArea({
       <div className="wm-inline-row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 12, gap: 8 }}>
         <div>
           <h2 className="area-heading" style={{ marginBottom: 2 }}>
-            {lang === "ja" ? "リスク分析・1週間 VaR" : "Risk Drivers & 1-Week VaR"}
+            {activeHeading}
           </h2>
           <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
             {lang === "ja" ? "対象スコープ" : "Active scope"}:{" "}
@@ -202,6 +227,8 @@ export function AdminRiskArea({
               currency={currency}
               savedPortfolios={savedPortfolios}
               groups={groups}
+              horizonWeeks={driversHorizonWeeks}
+              onChangeHorizonWeeks={setDriversHorizonWeeks}
               onForbidden={onForbidden}
               onOpenVarStudio={predictiveStressEnabled ? () => setSubTab("var") : undefined}
             />

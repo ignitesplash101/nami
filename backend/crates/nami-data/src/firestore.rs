@@ -5359,6 +5359,12 @@ mod tests {
                     created_at: Utc::now(),
                     created_by: "admin".to_string(),
                     owner_label: None,
+                    corporate_action_basis: None,
+                    snapshot_provenance: None,
+                    effective_pricing_date: None,
+                    effective_fx_date: None,
+                    pricing_complete: None,
+                    missing_price_tickers: Vec::new(),
                 },
             )
             .await
