@@ -322,6 +322,92 @@ pub fn builtin_instruments() -> Vec<InstrumentRecord> {
     items
 }
 
+/// Authoritative classification entry for listed equities, ETFs, and commodities with provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedClassification {
+    pub sector: &'static str,
+    pub country: &'static str,
+    pub asset_class: AssetClass,
+    pub source: &'static str,
+    pub verified_date: &'static str,
+}
+
+/// Verified equity / ETF / commodity classification registry used ahead of sample-portfolio
+/// fallback metadata while still allowing custom instrument overrides and preserving genuine
+/// unknowns as `"Unclassified"`.
+pub fn lookup_verified_classification(ticker: &str) -> Option<VerifiedClassification> {
+    let up = ticker.trim().to_ascii_uppercase();
+    let (sector, country, asset_class) = match up.as_str() {
+        // Explicit review tickers & major tech / semiconductor / software equities
+        "PLTR" => ("Technology", "United States", AssetClass::UsEquity),
+        "GOOG" | "GOOGL" => (
+            "Communication Services",
+            "United States",
+            AssetClass::UsEquity,
+        ),
+        "CRWD" => ("Technology", "United States", AssetClass::UsEquity),
+        "ARM" => ("Technology", "United Kingdom", AssetClass::UsEquity),
+        "MU" => ("Technology", "United States", AssetClass::UsEquity),
+        "NVDA" | "AMD" | "AVGO" | "INTC" | "QCOM" | "TXN" | "AMAT" | "LRCX" | "KLAC" | "SMCI"
+        | "MSFT" | "AAPL" | "ORCL" | "CRM" | "ADBE" | "PANW" | "NOW" | "SNOW" | "DDOG" | "NET"
+        | "APP" | "MDB" | "ZS" | "FTNT" => ("Technology", "United States", AssetClass::UsEquity),
+        "TSM" => ("Technology", "Taiwan", AssetClass::UsEquity),
+        "ASML" => ("Technology", "Netherlands", AssetClass::UsEquity),
+        "AMZN" | "TSLA" | "HD" | "MCD" | "NKE" | "BKNG" => (
+            "Consumer Discretionary",
+            "United States",
+            AssetClass::UsEquity,
+        ),
+        "META" | "NFLX" | "DIS" | "TMUS" => (
+            "Communication Services",
+            "United States",
+            AssetClass::UsEquity,
+        ),
+        "VRT" | "GE" | "CAT" | "RTX" | "HON" | "UBER" | "BA" => {
+            ("Industrials", "United States", AssetClass::UsEquity)
+        }
+        "SOFI" | "JPM" | "BAC" | "GS" | "MS" | "V" | "MA" | "BRK-B" | "SCHW" | "COIN" => {
+            ("Financials", "United States", AssetClass::UsEquity)
+        }
+        "UNH" | "LLY" | "JNJ" | "ABBV" | "MRK" | "TMO" | "ISRG" | "HIMS" => {
+            ("Health Care", "United States", AssetClass::UsEquity)
+        }
+        "NVO" => ("Health Care", "Denmark", AssetClass::UsEquity),
+        "XOM" | "CVX" => ("Energy", "United States", AssetClass::UsEquity),
+        "WMT" | "COST" | "PG" | "KO" | "PEP" => {
+            ("Consumer Staples", "United States", AssetClass::UsEquity)
+        }
+        // Japan / Singapore / Hong Kong major listings
+        "7203.T" | "6758.T" => ("Consumer Discretionary", "Japan", AssetClass::JpEquity),
+        "8035.T" | "6857.T" | "6861.T" | "9984.T" => ("Technology", "Japan", AssetClass::JpEquity),
+        "8306.T" | "8316.T" | "8411.T" => ("Financials", "Japan", AssetClass::JpEquity),
+        "D05.SI" | "O39.SI" | "U11.SI" => ("Financials", "Singapore", AssetClass::SgEquity),
+        "0700.HK" | "9988.HK" => ("Communication Services", "China", AssetClass::HkEquity),
+        // Broad ETFs, fixed income ETFs, and commodities
+        "SPY" | "VOO" | "VTI" | "QQQ" | "USMV" | "QUAL" | "MTUM" | "VLUE" | "SIZE" => {
+            ("Broad Market ETF", "United States", AssetClass::Etf)
+        }
+        "ACWI" | "VT" | "URTH" | "EFA" => ("Global Equity ETF", "Global", AssetClass::Etf),
+        "EWJ" => ("Country Equity ETF", "Japan", AssetClass::Etf),
+        "EWY" => ("Country Equity ETF", "South Korea", AssetClass::Etf),
+        "SMH" | "XLK" => ("Technology ETF", "United States", AssetClass::Etf),
+        "TLT" | "SHY" | "IEF" | "SGOV" | "BIL" => {
+            ("Government Bond ETF", "United States", AssetClass::GovtBond)
+        }
+        "HYG" | "LQD" => ("Corporate Bond ETF", "United States", AssetClass::CorpBond),
+        "GLD" | "IAU" | "SLV" | "USO" | "DBC" => ("Commodities", "Global", AssetClass::Commodity),
+        "UUP" => ("Currency / FX", "United States", AssetClass::Fx),
+        _ => return None,
+    };
+    Some(VerifiedClassification {
+        sector,
+        country,
+        asset_class,
+        source: "verified_registry",
+        verified_date: "2026-12-13",
+    })
+}
+
 /// Find an instrument matching an explicit `instrument_id`, ticker, ISIN, or case-insensitive name/alias.
 pub fn resolve_instrument<'a>(
     query_id: Option<&str>,

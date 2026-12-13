@@ -52,10 +52,11 @@ Predictive Stress Testing separates **scenario generation** from **portfolio sim
   4. Non-USD equity regressions are estimated in USD returns; terminal USD values convert to `reporting_currency` once via $\exp(g_{\text{rep}}(\omega))$. `JPY` cash and `JPY` reporting bind directly to factor `USDJPY` (`r_cash = exp(g_rep - g_c) - 1`), so `JPY` cash in a `JPY` book has exact `0.0` P&L and `JPY` cash in a `USD` book gains `exp(-s_USDJPY) - 1` on yen appreciation.
 
 ### Seeded Sampler, Shared Paths & Bounded Memory
-- Sampler: deterministic `StdRng` (`ChaCha12`, `sampler_version = "fhs-mc-v1"`), isolated per-regime sub-seeds via SHA-256 `(sampler_version | seed | regime_tag)`.
-- Tiers: **10,000 paths** (preview) and **100,000 paths** (detailed).
-- **Shared outcomes:** All selected books and Before/After hypothetical edits share the exact same market outcomes per path, processed in bounded batches (`PREDICTIVE_STRESS_BATCH_SIZE=2500` default) via two-pass deterministic tail attribution so peak memory stays well below Cloud Run's `512 MiB` limit with **zero network requests inside the path loop**.
+- Sampler: deterministic `StdRng` (`ChaCha12`, `sampler_version = "fhs-mc-v1"`), with **isolated market RNG (`market_rng`) vs per-ticker SHA-256-seeded residual RNG streams (`resid_rngs`)** so shared instruments receive identical residual draws regardless of book ordering, ticker additions, or batch size.
+- Tiers: **10,000 paths** (preview) and **100,000 paths** (detailed), with Manistre–Hancock ES standard errors, paired influence-function `delta_es_99_pct_se`, exact `div_ceil` tail rank, `median == p50`, and explicit `methodology_conventions` disclosure.
+- **Shared outcomes:** All selected books and Before/After hypothetical edits share the exact same market outcomes per path, processed in bounded batches (`PREDICTIVE_STRESS_BATCH_SIZE=2500` default) via two-pass deterministic tail attribution (including genuine Pass-2 tail attribution for `weighted_mixture` regimes and duplicate-factor rejection) so peak memory stays well below Cloud Run's `512 MiB` limit with **zero network requests inside the path loop**.
 - **No double-summing books:** Every selected book is revalued independently; duplicate books or overlapping consolidated groups + component portfolios emit `books_overlap = true` + `overlap_warning` and provide a position-deduplicated consolidated summary.
+- **Retry, single-flight & walk-forward safety:** Scenario-set refreshes invoke `generate_content_single_attempt` so `PREDICTIVE_STRESS_MAX_ATTEMPTS = 3` strictly bounds total upstream paid attempts (`<= 3`, never nested `3×3`), `SingleFlightLeaderGuard` prevents waiter deadlocks on leader cancellation, corrupt Firestore monthly usage records fail closed, and walk-forward forecasts deduplicate by `(book_id, forecast_date)` while rejecting premature outcomes (`422` before `target_date`) and duplicate overwrites (`409`).
 
 ### Scenario Separation, Judgmental Mixtures & Calibration
 - Scenarios are kept strictly separate unless the caller explicitly provides `scenario_weights` summing to `1.0`.
@@ -117,14 +118,26 @@ gcloud run services update nami \
 
 ---
 
-## 5. Measured Performance & Memory Benchmarks (`--release`, 1 vCPU)
+## 5. Measured Performance & Memory Benchmarks (`--release` vs Debug)
 
-Measured via `taskset -c 0` (pinned to 1 CPU core) on the `--release` Linux binary (`nami-server` + in-memory store, 28 factors, consolidated multi-currency book, baseline + 2 conditional stress regimes = 3 full path distributions, `PREDICTIVE_STRESS_BATCH_SIZE=2500`):
+Latest local `--release` measurement (`cargo test --release -p nami-server --test predictive_stress_integration --locked -- --nocapture`, synthetic multi-currency book, 28 factors, baseline + conditional stress regimes, `PREDICTIVE_STRESS_BATCH_SIZE=2500`, CRN-isolated streams + Manistre–Hancock ES SE):
 
-| Tier | Paths / Regime | Total Request Latency | Simulation Engine Time | Peak Batch Buffer | Process Peak RSS (`/usr/bin/time -v`) | Cloud Run Limit (`512 MiB` / `1 vCPU`) |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **Preview** | `10,000` | `203 ms` | `152 ms` | `0.76 MiB` | `56.62 MiB` (combined run) | **11.1% RAM**, well inside request timeout |
-| **Detailed** | `100,000` | `1,575 ms` | `1,548 ms` | `1.45 MiB` | `56.62 MiB` (combined run) | **11.1% RAM**, ~1.6s on 1 vCPU |
+| Tier | Paths / Regime | Release Elapsed | Release Engine Time | Debug Elapsed | Peak Batch Buffer | VaR99 SE / ES99 SE | Cloud Run Limit (`512 MiB`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **Preview** | `10,000` | `84 ms` | `70 ms` | `2,950 ms` | `0.76 MiB` | `±0.0276%` / `±0.0085%` | **< 0.2% RAM** batch buffer |
+| **Detailed** | `100,000` | `746 ms` | `728 ms` | `29,186 ms` | `1.45 MiB` | `±0.0000%` / `±0.0027%` | **< 0.3% RAM** batch buffer |
+
+Prior 1-vCPU pinned (`taskset -c 0`) `--release` baseline measured `203 ms` (`10k`) / `1,575 ms` (`100k`) with `56.62 MiB` process peak RSS (`11.1%` of `512 MiB`). End-to-end HTTP measurements against the local synthetic demo server (`nami-server`, 5-account multicurrency household book) recorded `184 ms` / `0.93 MiB` peak batch buffer (`10k`, ES99 SE `±0.057%`) and `1,483 ms` / `1.54 MiB` peak batch buffer (`100k`, ES99 SE `±0.016%`).
+
+---
+
+## 5b. Lossless `u64` Seed Persistence & Corrupt-Record Recovery (`storage_version = 2`)
+
+Representative tail path seeds and RNG seeds are unsigned 64-bit integers (`u64`) that can exceed both JavaScript's `Number.MAX_SAFE_INTEGER` (`2^53 - 1`) and Firestore REST's signed 64-bit `integerValue` ceiling (`i64::MAX`), previously causing Firestore REST to serialize large path seeds as lossy IEEE-754 `doubleValue`s (e.g., `1.6953916012712e+19`) and breaking `list_runs` with HTTP `503`.
+
+- **Lossless v2 wire & storage contract:** New runs persist `storage_version = 2` with exact decimal string representations (`seed_str`, `path_seed_str`) alongside Firestore `__nami_u64` tagged values, preserving exact equality across `2^53 ± 1`, `i64::MAX`, `u64::MAX`, JSON/CSV exports, and browser JavaScript boundaries while remaining backward-compatible with valid v1 integers.
+- **Fail-safe history listing (no HTTP 503):** `GET /api/predictive-stress/runs` and `GET /api/predictive-stress/runs/history` (and MCP `predictive_stress_read(action="list_runs")`) isolate any damaged legacy record into `damaged_runs` (reporting `run_id`, `field`, `raw_value`, `recoverable`, and `replay_available = false`) rather than aborting the list or silently casting a rounded float back to `u64`.
+- **Reversible offline repair:** `POST /api/predictive-stress/runs/repair` (default `dry_run = true`) previews and repairs demonstrably lossless records (or quarantines unrecoverable rounded floats while preserving original bytes in a revert snapshot); `POST /api/predictive-stress/runs/revert` restores the pre-repair records idempotently.
 
 ---
 

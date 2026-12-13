@@ -246,4 +246,208 @@ describe("OptimizePortfolioBody", () => {
     expect(screen.queryByRole("button", { name: /Save as portfolio/i })).toBeNull();
     expect(screen.getByText(/Inputs changed/)).toBeInTheDocument();
   });
+
+  it("blocks save and CSV export on proven infeasible runs, shows min required turnover, and disables infeasible frontier points", async () => {
+    const infeasibleResp = {
+      ...MOCK_RESPONSE,
+      feasible: false,
+      solver_status: "proven_infeasible",
+      feasibility_status: "proven_infeasible",
+      trade_ready: false,
+      is_relaxed_illustration: true,
+      min_required_turnover: 0.12,
+      conflicting_constraints: [
+        "max_weight <= 25.00% requires at least 12.00% one-way turnover, exceeding max_turnover 10.00%."
+      ],
+      requested_constraints: {
+        max_weight: 0.25,
+        max_turnover: 0.10,
+        min_position_weight: 0.0,
+        transaction_cost_bps: 10,
+        net_exposure_target: 1.0,
+        default_max_weight_applied: false,
+        default_min_weight_applied: true,
+        turnover_definition: "0.5 * sum(|w - w0|)"
+      },
+      effective_constraints: {
+        max_weight: 0.25,
+        max_turnover: 0.10,
+        min_position_weight: 0.0,
+        transaction_cost_bps: 10,
+        net_exposure_target: 1.0,
+        default_max_weight_applied: false,
+        default_min_weight_applied: true,
+        turnover_definition: "0.5 * sum(|w - w0|)"
+      },
+      frontier: [
+        {
+          ...MOCK_RESPONSE.frontier[0],
+          feasible: false,
+          eligible: false,
+          infeasibility_reason: "Starting portfolio exceeds 25% cap"
+        },
+        {
+          ...MOCK_RESPONSE.frontier[1],
+          label: "10% TO",
+          turnover: 0.12,
+          feasible: false,
+          eligible: false,
+          infeasibility_reason: "Exceeds 10% turnover cap"
+        }
+      ]
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify(infeasibleResp), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      })
+    );
+
+    render(
+      <OptimizePortfolioBody
+        bookName="Concentrated Test"
+        benchmark="SPY"
+        savedPortfolioId="pf-2"
+        portfolioKey={null}
+        isCustomBook={false}
+        unavailableReason={null}
+        factorMeta={{}}
+      />
+    );
+
+    // 10% turnover preset is directly available
+    expect(screen.getByRole("button", { name: "10%" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "10%" }));
+    fireEvent.click(screen.getByRole("button", { name: /Optimize portfolio/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/\[BLOCKED · PROVEN INFEASIBLE\]/i)).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(/The 25\.0% single-name limit requires at least 12\.00% one-way turnover \(gap: \+2\.00 pp above the 10\.00% cap\)/i)
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Save as portfolio/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Trade sheet CSV/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Diagnostic report \(JSON\)/i })).toBeEnabled();
+    const blockedNode = screen.getByRole("button", { name: /10% TO \(infeasible/i });
+    expect(blockedNode).toHaveAttribute("aria-disabled", "true");
+
+    // Clicking the manual adjustment button updates turnover cap WITHOUT auto-running
+    const fixBtn = screen.getByRole("button", { name: /Set turnover cap to 12\.00%/i });
+    fireEvent.click(fixBtn);
+    expect(screen.getByText(/Inputs changed\. Optimize again/i)).toBeInTheDocument();
+  });
+
+  it("clears stale success results and trade controls after a failed rerun, and distinguishes valid continuous vs blocked rounded plans", async () => {
+    let callCount = 0;
+    const roundedBlockedResp: PortfolioOptimizeResponse = {
+      ...MOCK_RESPONSE,
+      feasible: true,
+      solver_status: "optimal",
+      feasibility_status: "rounded_plan_infeasible",
+      trade_ready: false,
+      is_relaxed_illustration: false,
+      turnover_one_way: 0.10,
+      requested_constraints: {
+        max_weight: 0.50,
+        max_turnover: 0.10,
+        min_position_weight: 0.0,
+        transaction_cost_bps: 0,
+        net_exposure_target: 1.0,
+        default_max_weight_applied: false,
+        default_min_weight_applied: false,
+        turnover_definition: "0.5 * sum(|w - w0|)"
+      },
+      executable_plan: {
+        reporting_currency: "USD",
+        rounding_mode: "integer",
+        current_nav_reporting: 1000,
+        target_nav_after_costs_reporting: 1000,
+        total_buy_reporting: 80,
+        total_sell_reporting: 120,
+        estimated_trading_cost_reporting: 0,
+        residual_cash_reporting: 40,
+        post_rounding_vol: 0.15,
+        post_rounding_worst_stress: -0.11,
+        trade_count: 2,
+        rows: [],
+        household_notes: [],
+        rounded_feasible: false,
+        rounded_turnover_one_way: 0.12,
+        rounding_diagnostics: [
+          {
+            constraint: "max_turnover",
+            status: "violated",
+            target: "<= 10.00%",
+            achieved: "12.0000%",
+            message: "Rounded share plan one-way turnover 12.0000% exceeds requested turnover cap 10.00%."
+          }
+        ],
+        account_funding_checks: [],
+        proxy_mappings: []
+      }
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Response(JSON.stringify(MOCK_RESPONSE), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (callCount === 2) {
+        return new Response(JSON.stringify({ detail: "Invalid turnover cap parameter." }), {
+          status: 422,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response(JSON.stringify(roundedBlockedResp), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    });
+
+    const onApply = vi.fn();
+    render(
+      <OptimizePortfolioBody
+        bookName="Rounding Check"
+        benchmark="SPY"
+        savedPortfolioId="pf-3"
+        portfolioKey={null}
+        isCustomBook={false}
+        unavailableReason={null}
+        factorMeta={{}}
+        onApplyOptimizedHoldings={onApply}
+      />
+    );
+
+    // 1. Successful run shows validated trade-ready controls
+    fireEvent.click(screen.getByRole("button", { name: /Optimize portfolio/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/VALIDATED · TRADE-READY/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /Save as portfolio/i })).toBeEnabled();
+
+    // 2. Failed rerun clears ALL stale success KPIs & trade/save controls
+    fireEvent.click(screen.getByRole("button", { name: /Optimize portfolio/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/VALIDATED · TRADE-READY/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Save as portfolio/i })).not.toBeInTheDocument();
+
+    // 3. Valid continuous + blocked integer plan distinguishes continuous vs rounded status
+    fireEvent.click(screen.getByRole("button", { name: /Optimize portfolio/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/ROUNDED PLAN INFEASIBLE/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Continuous: VALIDATED/i)).toBeInTheDocument();
+    expect(screen.getByText(/Rounded plan: BLOCKED/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Save as portfolio/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Trade sheet CSV/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Load continuous target \(analysis only\)/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Switch to fractional shares/i })).toBeEnabled();
+  });
 });

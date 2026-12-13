@@ -1,11 +1,30 @@
 import type { RefObject } from "react";
 import { BarChart3 } from "lucide-react";
+import { formatCurrency, formatPercent } from "../charts";
 import { useLanguage } from "../i18n";
 
-export function EmptyResults({ isRunning, scrollRef, onOpenBook }: {
+export interface EmptyBookSummary {
+  name: string;
+  scopeKindLabel: string;
+  isPrivate: boolean;
+  currency: string;
+  nav: number | null;
+  holdingsCount: number;
+  topHoldings: Array<{ ticker: string; weight: number }>;
+  asOfDate?: string;
+  benchmark?: string | null;
+}
+
+export function EmptyResults({
+  isRunning,
+  scrollRef,
+  onOpenBook,
+  bookSummary
+}: {
   isRunning: boolean;
   scrollRef?: RefObject<HTMLElement>;
   onOpenBook?: () => void;
+  bookSummary?: EmptyBookSummary | null;
 }) {
   const { lang, t } = useLanguage();
   if (isRunning) {
@@ -28,11 +47,44 @@ export function EmptyResults({ isRunning, scrollRef, onOpenBook }: {
   return (
     <section ref={scrollRef} className="empty-results onboarding-empty" aria-label={t("Scenario results")}>
       <BarChart3 size={18} aria-hidden="true" />
-      <div>
+      <div className="empty-results-main">
         <h3>{lang === "ja" ? "結果の見方" : "What will move this portfolio?"}</h3>
         <p className="empty-invite">
           {lang === "ja" ? "実行すると、損益の試算、主な要因、過去の類似事例を確認できます。" : "Run a scenario to see modeled gains or losses, the main drivers and comparable events."}
         </p>
+        {bookSummary ? (
+          <div className="empty-book-preview" aria-label={lang === "ja" ? "選択中ポートフォリオ概要" : "Selected portfolio preview"}>
+            <div className="empty-book-preview-head">
+              <span className="meta-pill">
+                {bookSummary.isPrivate
+                  ? lang === "ja"
+                    ? `プライベート · ${bookSummary.scopeKindLabel}`
+                    : `Private · ${bookSummary.scopeKindLabel}`
+                  : lang === "ja"
+                    ? `サンプル · ${bookSummary.scopeKindLabel}`
+                    : `Sample · ${bookSummary.scopeKindLabel}`}
+              </span>
+              <strong>{bookSummary.name}</strong>
+              {bookSummary.nav != null ? (
+                <span className="num">{formatCurrency(bookSummary.nav, bookSummary.currency)}</span>
+              ) : null}
+              <span className="muted">
+                {bookSummary.holdingsCount} {lang === "ja" ? "銘柄" : "holdings"}
+                {bookSummary.benchmark ? ` · vs ${bookSummary.benchmark}` : ""}
+                {bookSummary.asOfDate ? ` · ${bookSummary.asOfDate}` : ""}
+              </span>
+            </div>
+            {bookSummary.topHoldings.length > 0 ? (
+              <div className="empty-book-top-chips">
+                {bookSummary.topHoldings.map((h) => (
+                  <span key={h.ticker} className="wm-tag-pill">
+                    <code>{h.ticker}</code> {formatPercent(h.weight, 1)}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         {onOpenBook ? (
           <button type="button" className="ghost-button empty-book-cta" onClick={onOpenBook}>
             {lang === "ja" ? "保有銘柄と過去の危機を調べる →" : "Explore holdings and past crises →"}

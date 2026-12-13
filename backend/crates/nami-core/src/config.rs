@@ -68,6 +68,10 @@ pub struct Config {
     pub predictive_stress_batch_size: usize,
     /// Staleness threshold in calendar days for market snapshots & scenario sets (default 3).
     pub predictive_stress_stale_days: i64,
+    /// Feature flag for admin-only Nami Wealth personal financial planning (disabled by default).
+    pub personal_wealth_enabled: bool,
+    /// Optional local JSON file path for disposable dev/verification restart persistence (unset in prod).
+    pub personal_wealth_local_store_path: Option<String>,
 }
 
 impl fmt::Debug for Config {
@@ -170,6 +174,14 @@ impl fmt::Debug for Config {
                 "predictive_stress_stale_days",
                 &self.predictive_stress_stale_days,
             )
+            .field("personal_wealth_enabled", &self.personal_wealth_enabled)
+            .field(
+                "personal_wealth_local_store_path",
+                &self
+                    .personal_wealth_local_store_path
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -220,6 +232,8 @@ impl Default for Config {
             predictive_stress_allow_search: false,
             predictive_stress_batch_size: 2_500,
             predictive_stress_stale_days: 3,
+            personal_wealth_enabled: false,
+            personal_wealth_local_store_path: None,
         }
     }
 }
@@ -405,5 +419,7 @@ pub fn load_config() -> Result<Config> {
         predictive_stress_batch_size: parse_usize("PREDICTIVE_STRESS_BATCH_SIZE", 2_500)?
             .clamp(250, 10_000),
         predictive_stress_stale_days: parse_i64("PREDICTIVE_STRESS_STALE_DAYS", 3)?.clamp(1, 30),
+        personal_wealth_enabled: parse_bool("PERSONAL_WEALTH_ENABLED", false),
+        personal_wealth_local_store_path: non_empty_env("PERSONAL_WEALTH_LOCAL_STORE_PATH"),
     })
 }

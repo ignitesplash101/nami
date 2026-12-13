@@ -312,16 +312,33 @@ export function lock(): Promise<AccessResponse> {
   return requestJson<AccessResponse>("/api/auth/lock", { method: "POST", body: "{}" });
 }
 
+function ensureArray<T>(raw: unknown, path: string): T[] {
+  if (!Array.isArray(raw)) {
+    throw new ApiError({
+      status: 502,
+      detail: `Unexpected response from ${path}: expected JSON array.`,
+      kind: "unavailable"
+    });
+  }
+  return raw as T[];
+}
+
 export function getSamplePortfolios(): Promise<SamplePortfolio[]> {
-  return requestJson<SamplePortfolio[]>("/api/portfolios/samples");
+  return requestJson<unknown>("/api/portfolios/samples").then((r) =>
+    ensureArray<SamplePortfolio>(r, "/api/portfolios/samples")
+  );
 }
 
 export function getSampleScenarios(): Promise<SampleScenario[]> {
-  return requestJson<SampleScenario[]>("/api/scenarios/samples");
+  return requestJson<unknown>("/api/scenarios/samples").then((r) =>
+    ensureArray<SampleScenario>(r, "/api/scenarios/samples")
+  );
 }
 
 export function getFactors(): Promise<FactorMetadata[]> {
-  return requestJson<FactorMetadata[]>("/api/factors");
+  return requestJson<unknown>("/api/factors").then((r) =>
+    ensureArray<FactorMetadata>(r, "/api/factors")
+  );
 }
 
 export function getDisplayFxRates(): Promise<DisplayFxRatesResponse> {
@@ -342,6 +359,7 @@ export function profileBook(
   payload: {
     portfolio_key?: string;
     saved_portfolio_id?: string;
+    group_id?: string;
     portfolio_name?: string;
     portfolio_holdings?: Record<string, number>;
   },
@@ -358,6 +376,7 @@ export function replayEvents(
   payload: {
     portfolio_key?: string;
     saved_portfolio_id?: string;
+    group_id?: string;
     portfolio_name?: string;
     portfolio_holdings?: Record<string, number>;
   },
@@ -374,6 +393,7 @@ export function runStressPack(
   payload: {
     portfolio_key?: string;
     saved_portfolio_id?: string;
+    group_id?: string;
     portfolio_name?: string;
     portfolio_holdings?: Record<string, number>;
     benchmark?: string | null;
@@ -907,9 +927,10 @@ export function saveScenario(
 
 export function listSavedScenarios(tag?: string): Promise<SavedScenarioListItem[]> {
   const query = tag ? `?tag=${encodeURIComponent(tag)}` : "";
-  return requestJson<SavedScenarioListItem[]>(`/api/saved-scenarios${query}`, undefined, {
+  const path = `/api/saved-scenarios${query}`;
+  return requestJson<unknown>(path, undefined, {
     retries: 2
-  });
+  }).then((r) => ensureArray<SavedScenarioListItem>(r, path));
 }
 
 export function getSavedScenario(id: string): Promise<SavedScenarioRecord> {
@@ -953,7 +974,9 @@ export function createPortfolio(payload: {
 }
 
 export function listSavedPortfolios(): Promise<SavedPortfolioRecord[]> {
-  return requestJson<SavedPortfolioRecord[]>("/api/portfolios", undefined, { retries: 2 });
+  return requestJson<unknown>("/api/portfolios", undefined, { retries: 2 }).then((r) =>
+    ensureArray<SavedPortfolioRecord>(r, "/api/portfolios")
+  );
 }
 
 export function createPortfolioSnapshot(
@@ -974,10 +997,9 @@ export function createPortfolioSnapshot(
 export function listPortfolioSnapshots(
   portfolioId: string
 ): Promise<PortfolioSnapshotRecord[]> {
-  return requestJson<PortfolioSnapshotRecord[]>(
-    `/api/portfolios/${encodeURIComponent(portfolioId)}/snapshots`,
-    undefined,
-    { retries: 2 }
+  const path = `/api/portfolios/${encodeURIComponent(portfolioId)}/snapshots`;
+  return requestJson<unknown>(path, undefined, { retries: 2 }).then((r) =>
+    ensureArray<PortfolioSnapshotRecord>(r, path)
   );
 }
 

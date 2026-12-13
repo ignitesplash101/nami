@@ -184,10 +184,12 @@ export function OptimizeArea({
         <OptimizePortfolioBody
           key={
             activeGroup
-              ? `group:${activeGroup.id}:${activeGroup.updated_at}`
+              ? `group:${activeGroup.id}:${activeGroup.updated_at}:${effectiveCcy}`
               : savedPortfolio
-                ? JSON.stringify([savedPortfolio.id, savedPortfolio.updated_at, savedPortfolio.holdings, savedPortfolio.position_quantities])
-                : "editor"
+                ? JSON.stringify([savedPortfolio.id, savedPortfolio.updated_at, savedPortfolio.holdings, savedPortfolio.position_quantities, effectiveCcy])
+                : isCustomBook
+                  ? JSON.stringify(["custom", customName, customHoldings ?? {}, effectiveCcy])
+                  : `sample:${selectedPortfolio?.key ?? ""}:${effectiveCcy}`
           }
           bookName={bookName}
           benchmark={benchmark}

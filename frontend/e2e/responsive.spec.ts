@@ -48,7 +48,7 @@ for (const theme of ["dark", "light"] as const) {
     }
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+    await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
     // A fresh result lands on the move → effect chart (Phase 43).
     await expect(
       page.getByRole("group", { name: "How the scenario reaches this portfolio" })
@@ -96,7 +96,7 @@ test("200% text scaling proxy keeps the page within the phone viewport", async (
   await page.setViewportSize({ width: 390, height: 844 });
   const api = await installApiMocks(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+  await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
   await expect(
     page.getByRole("group", { name: "How the scenario reaches this portfolio" })
   ).toBeVisible();
@@ -113,7 +113,7 @@ test("phone evidence and driver rows keep every value inside its card", async ({
   await page.setViewportSize({ width: 320, height: 740 });
   const api = await installApiMocks(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+  await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
   await expect(
     page.getByRole("group", { name: "How the scenario reaches this portfolio" })
   ).toBeVisible();
@@ -203,7 +203,7 @@ test("phone chart keeps its maximum-width tooltip inside the plot", async ({ pag
   const api = await installApiMocks(page);
   await page.goto("/");
   await page.addStyleTag({ content: ".waterfall-tooltip { width: 240px !important; }" });
-  await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+  await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
   await page.getByRole("radio", { name: "Waterfall" }).click();
 
   const chart = page.getByTestId("waterfall-chart");
@@ -231,7 +231,7 @@ test("the selected result tab persists across viewport and theme changes", async
   await setPersistedTheme(page, "dark");
   const api = await installApiMocks(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+  await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
   await page.getByRole("tab", { name: "Positions" }).click();
   await expect(page.getByRole("tab", { name: "Positions" })).toHaveAttribute(
     "aria-selected",
@@ -258,7 +258,7 @@ test("@smoke run, chart, theme, fullscreen, and keyboard exit", async ({ page })
   await page.goto("/");
 
   await expect(page.getByText("Demo mode")).toBeVisible();
-  const runButton = page.getByRole("button", { name: "Run hypothetical stress" });
+  const runButton = page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ });
   await expect(runButton).toBeEnabled();
   await runButton.focus();
   await expect(runButton).toBeFocused();
@@ -345,7 +345,7 @@ test("completed run lands on Drivers and fallback fullscreen exits before palett
   const api = await installApiMocks(page, { admin: true });
   await page.goto("/");
 
-  await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+  await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
   await expect(page.getByRole("tab", { name: "Drivers" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("heading", { name: "What drove the P&L" })).toBeVisible();
 
@@ -357,9 +357,9 @@ test("completed run lands on Drivers and fallback fullscreen exits before palett
   await expect(page.getByRole("dialog", { name: "attribution chart" })).toHaveCount(0);
   await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
   await expect(page.locator("body")).toHaveCSS("overflow", "hidden");
-  await page.getByRole("combobox", { name: "Command search" }).fill("Go to Your book");
-  await page.getByRole("option", { name: "Go to Your book" }).click();
-  await expect(page.getByRole("tab", { name: "Your book" })).toHaveAttribute(
+  await page.getByRole("combobox", { name: "Command search" }).fill("Go to Overview");
+  await page.getByRole("option", { name: "Go to Overview" }).click();
+  await expect(page.getByRole("tab", { name: "Overview" })).toHaveAttribute(
     "aria-selected",
     "true"
   );
@@ -372,14 +372,14 @@ test("results keep one export and expose Edit & re-run only for saved origins", 
   const api = await installApiMocks(page, { admin: true, savedScenario: true });
   await page.goto("/");
 
-  await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+  await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
   await expect(page.getByRole("button", { name: "Export all results" })).toHaveCount(1);
   await expect(page.getByRole("button", { name: "Edit & re-run" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Pin to compare" })).toHaveCount(0);
 
-  await page.getByRole("tab", { name: "Library" }).click();
+  await page.getByRole("tab", { name: "Portfolios" }).click();
   await page.getByRole("button", { name: "Quarterly stress", exact: true }).click();
-  await expect(page.getByRole("tab", { name: "Scenario" })).toHaveAttribute(
+  await expect(page.getByRole("tab", { name: "Stress" })).toHaveAttribute(
     "aria-selected",
     "true"
   );
@@ -392,7 +392,7 @@ test("save and purge confirmations yield to the command palette", async ({ page 
   await page.setViewportSize({ width: 1440, height: 900 });
   const api = await installApiMocks(page, { admin: true });
   await page.goto("/");
-  await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+  await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
 
   await page.getByRole("button", { name: "Save scenario" }).click();
   await expect(page.getByRole("dialog", { name: "Save scenario" })).toBeVisible();
@@ -460,7 +460,7 @@ test("bilingual EN/JA switch, What-If overlay, and Compare studio stay accessibl
   // Switch back to English and exercise Currency Selector Tab + What-If + Compare tab
   await page.getByRole("button", { name: "英語に切り替え" }).click();
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
-  await page.getByRole("button", { name: "Run hypothetical stress" }).click();
+  await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
 
   // Switch currency via global Currency Selector Tab: JPY -> EUR -> USD
   await page.getByRole("radio", { name: "JPY" }).click();
@@ -513,7 +513,11 @@ for (const theme of ["dark", "light"] as const) {
     await expect(page.getByRole("tab", { name: "Optimize" })).toBeVisible();
     await page.getByRole("radio", { name: "My portfolios" }).click();
     await expect(page.getByRole("combobox", { name: "My portfolios" })).toHaveValue("pf-1");
-    await expect(page.getByText("Admin core equity holdings")).toBeVisible();
+    await expect(page.locator("aside.rail").getByText("Admin core equity holdings")).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Overview" })).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
     await expectNoSeriousAccessibilityViolations(page);
 
     await page
@@ -523,8 +527,8 @@ for (const theme of ["dark", "light"] as const) {
     await expect(page.getByRole("button", { name: /Paste CSV/i })).toBeVisible();
     await expectNoSeriousAccessibilityViolations(page);
 
-    // Bridge from Your book -> top-level Optimize studio, run optimization, click frontier point, and verify a11y + zero overflow.
-    await page.getByRole("tab", { name: "Your book" }).click();
+    // Bridge from Overview -> top-level Optimize studio, run optimization, click frontier point, and verify a11y + zero overflow.
+    await page.getByRole("tab", { name: "Overview" }).click();
     await page.getByRole("button", { name: /Optimize this book/i }).click();
     await expect(page.getByRole("tab", { name: "Optimize" })).toHaveAttribute(
       "aria-selected",
@@ -555,9 +559,9 @@ for (const theme of ["dark", "light"] as const) {
       ).toBeLessThanOrEqual(overflow.clientWidth + 1);
     }
 
-    // Open Library -> Saved portfolios & snapshots manager (open by default on desktop) and check desktop + phone layout
+    // Open Portfolios (Library) -> Saved portfolios & snapshots manager and check desktop + phone layout
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.getByRole("tab", { name: "Library" }).click();
+    await page.getByRole("tab", { name: "Portfolios" }).click();
     await expect(page.getByRole("textbox", { name: "New portfolio name" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Use Personal Core" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Edit Personal Core" })).toBeVisible();
@@ -580,7 +584,50 @@ for (const theme of ["dark", "light"] as const) {
     await page.getByRole("button", { name: "Return to visitor mode" }).click();
     await expect(page.getByText("Demo mode")).toBeVisible();
     await expect(page.getByRole("tab", { name: "Optimize" })).toHaveCount(0);
-    await expect(page.getByRole("tab", { name: "Library" })).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "Portfolios" })).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "Risk" })).toHaveCount(0);
     expectCleanNetworkPolicy(adminApi);
   });
 }
+
+test("mobile 390x844 persistent chrome stays <= 180px and ?view=library reloads + Back/Forward work cleanly", async ({
+  page
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const api = await installApiMocks(page, { admin: true, savedPortfolios: true });
+  await page.goto("/?view=library");
+  await expect(page.getByRole("tab", { name: "Portfolios" })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
+
+  // Measure vertical pixels spent on persistent navigation & chrome above the active panel.
+  const panelTop = await page.locator(".area-tabs [role=tabpanel]:visible").first().evaluate(
+    (el) => Math.round(el.getBoundingClientRect().top)
+  );
+  expect(panelTop, `390x844 persistent chrome height (${panelTop}px) exceeded 180px`).toBeLessThanOrEqual(180);
+
+  // Reloading ?view=library must NOT crash on GET /api/tags { tags, categories } envelope.
+  await page.reload();
+  await expect(page.getByRole("tab", { name: "Portfolios" })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
+
+  // Navigate forward to Overview and back via browser Back/Forward.
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expect(page.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
+  await page.goBack();
+  await expect(page.getByRole("tab", { name: "Portfolios" })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
+  await page.goForward();
+  await expect(page.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
+
+  expect(pageErrors).toEqual([]);
+  expectCleanNetworkPolicy(api);
+});

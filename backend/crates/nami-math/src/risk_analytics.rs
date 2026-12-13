@@ -1,7 +1,7 @@
 //! Portfolio risk decomposition, clustered correlation matrices, VaR / Expected Shortfall,
 //! concentration & overlap analysis, and closed-form Mahalanobis reverse stress testing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
@@ -252,66 +252,210 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
         *factor_risk_by_group.entry(group_name).or_insert(0.0) += contrib_share;
     }
 
-    type TickerMetaTuple = (
-        String,
-        f64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Vec<String>,
-    );
-    // Lookup metadata from valuation if present.
-    let mut meta_by_ticker: HashMap<String, TickerMetaTuple> = HashMap::new();
+    // Build risk-vs-capital points. When an actual valuation is supplied, preserve distinct
+    // instrument identities even when multiple positions map to the same analytical risk proxy
+    // (splitting the proxy's Euler CCTR proportionally to each instrument's mapped proxy capital).
+    let nav_reporting = input.valuation.map(|v| v.nav);
+    let mut risk_vs_capital: Vec<RiskVsCapitalPoint> = Vec::with_capacity(n);
+
     if let Some(val) = input.valuation {
+        // Parse proxy mapping for each valued position (direct ticker or "Proxy (A 73% + B 27%)").
+        let parse_proxy_weights = |p: &nami_core::wealth::ValuedPosition| -> Vec<(String, f64)> {
+            let tk = p.ticker.trim().to_ascii_uppercase();
+            if p.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::DirectModeled {
+                if p.asset_class.is_cash_like() {
+                    return vec![("CASH".to_string(), 1.0)];
+                }
+                return vec![(tk, 1.0)];
+            }
+            if p.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::ProxyModeled {
+                if let Some(summary) = p.risk_proxy_summary.as_deref() {
+                    if let (Some(l), Some(r)) = (summary.find('('), summary.rfind(')')) {
+                        let inner = &summary[l + 1..r];
+                        let body = inner.split(';').next().unwrap_or(inner);
+                        let mut out = Vec::new();
+                        for part in body.split('+') {
+                            let toks: Vec<&str> = part.split_whitespace().collect();
+                            if toks.len() >= 2 {
+                                let ptk = toks[0].trim().to_ascii_uppercase();
+                                let pct_str = toks[1].trim().trim_end_matches('%');
+                                if let Ok(pct) = pct_str.parse::<f64>() {
+                                    if pct.is_finite() && pct > 0.0 {
+                                        out.push((ptk, pct / 100.0));
+                                    }
+                                }
+                            }
+                        }
+                        if !out.is_empty() {
+                            return out;
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        };
+
+        let proxy_idx_by_tk: HashMap<String, usize> = tickers
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (t.to_ascii_uppercase(), idx))
+            .collect();
+
+        // Accumulate total mapped capital per proxy ticker so we can apportion proxy CCTR exactly.
+        let mut total_mapped_mv_by_proxy: HashMap<String, f64> = HashMap::new();
+        struct InstAgg {
+            ticker: String,
+            label: String,
+            mtm: f64,
+            sector: Option<String>,
+            owner: Option<String>,
+            account: Option<String>,
+            tags: Vec<String>,
+            proxy_mv: HashMap<String, f64>,
+        }
+        let mut by_inst: IndexMap<String, InstAgg> = IndexMap::new();
         for p in &val.positions {
-            let key = p.ticker.trim().to_ascii_uppercase();
-            let entry = meta_by_ticker.entry(key).or_insert_with(|| {
-                (
-                    p.instrument_name.clone(),
-                    0.0,
-                    p.sector.clone(),
-                    p.owner_label.clone(),
-                    p.account.clone(),
-                    Vec::new(),
-                )
+            if p.is_liability {
+                continue;
+            }
+            let Some(mv) = p.reporting_market_value else {
+                continue;
+            };
+            if !mv.is_finite() || mv.abs() <= 1e-12 {
+                continue;
+            }
+            let inst_key = p
+                .instrument_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| p.ticker.trim().to_ascii_uppercase());
+            let entry = by_inst.entry(inst_key).or_insert_with(|| InstAgg {
+                ticker: p.ticker.trim().to_ascii_uppercase(),
+                label: p.instrument_name.clone(),
+                mtm: 0.0,
+                sector: p.sector.clone(),
+                owner: p.owner_label.clone(),
+                account: p.account.clone(),
+                tags: Vec::new(),
+                proxy_mv: HashMap::new(),
             });
-            entry.1 += p.reporting_market_value.unwrap_or(0.0);
+            entry.mtm += mv;
             for t in &p.tags {
-                if !entry.5.contains(t) {
-                    entry.5.push(t.clone());
+                if !entry.tags.contains(t) {
+                    entry.tags.push(t.clone());
+                }
+            }
+            for (ptk, frac) in parse_proxy_weights(p) {
+                if proxy_idx_by_tk.contains_key(&ptk) {
+                    let mapped = mv * frac;
+                    *entry.proxy_mv.entry(ptk.clone()).or_insert(0.0) += mapped;
+                    *total_mapped_mv_by_proxy.entry(ptk).or_insert(0.0) += mapped;
                 }
             }
         }
-    }
 
-    let nav_reporting = input.valuation.map(|v| v.nav);
-    let mut risk_vs_capital: Vec<RiskVsCapitalPoint> = Vec::with_capacity(n);
-    for i in 0..n {
-        let tk = &tickers[i];
-        let key = tk.to_ascii_uppercase();
-        let meta = meta_by_ticker.get(&key);
-        let mtm = meta
-            .map(|m| m.1)
-            .or_else(|| nav_reporting.map(|nav| nav * w[i]));
-        let ratio = if w[i].abs() > 1e-6 {
-            risk_shares[i] / w[i].abs()
-        } else {
-            0.0
-        };
-        risk_vs_capital.push(RiskVsCapitalPoint {
-            ticker: tk.clone(),
-            label: meta.map(|m| m.0.clone()).unwrap_or_else(|| tk.clone()),
-            weight: w[i],
-            risk_contribution_share: risk_shares[i],
-            marginal_risk: mctrs[i],
-            component_risk: cctrs[i],
-            risk_to_capital_ratio: ratio,
-            mtm_reporting: mtm,
-            sector: meta.and_then(|m| m.2.clone()),
-            owner: meta.and_then(|m| m.3.clone()),
-            account: meta.and_then(|m| m.4.clone()),
-            tags: meta.map(|m| m.5.clone()).unwrap_or_default(),
-        });
+        let gross_denom = val.gross_assets.max(1e-12);
+        let mut mapped_proxies_covered: HashSet<String> = HashSet::new();
+        for (_, agg) in &by_inst {
+            if agg.proxy_mv.is_empty() {
+                continue;
+            }
+            let mut rc_share = 0.0_f64;
+            let mut cctr_sum = 0.0_f64;
+            let mut mctr_weighted = 0.0_f64;
+            let mut mapped_abs_sum = 0.0_f64;
+            for (ptk, &pmv) in &agg.proxy_mv {
+                if let Some(&idx) = proxy_idx_by_tk.get(ptk) {
+                    let denom = total_mapped_mv_by_proxy.get(ptk).copied().unwrap_or(0.0);
+                    let frac_of_proxy = if denom.abs() > 1e-12 {
+                        pmv / denom
+                    } else {
+                        0.0
+                    };
+                    rc_share += risk_shares[idx] * frac_of_proxy;
+                    cctr_sum += cctrs[idx] * frac_of_proxy;
+                    mctr_weighted += mctrs[idx] * pmv.abs();
+                    mapped_abs_sum += pmv.abs();
+                    mapped_proxies_covered.insert(ptk.clone());
+                }
+            }
+            let wt = agg.mtm / gross_denom;
+            let mctr_eff = if mapped_abs_sum > 1e-12 {
+                mctr_weighted / mapped_abs_sum
+            } else {
+                0.0
+            };
+            let ratio = if wt.abs() > 1e-6 {
+                rc_share / wt.abs()
+            } else {
+                0.0
+            };
+            risk_vs_capital.push(RiskVsCapitalPoint {
+                ticker: agg.ticker.clone(),
+                label: agg.label.clone(),
+                weight: wt,
+                risk_contribution_share: rc_share,
+                marginal_risk: mctr_eff,
+                component_risk: cctr_sum,
+                risk_to_capital_ratio: ratio,
+                mtm_reporting: Some(agg.mtm),
+                sector: agg.sector.clone(),
+                owner: agg.owner.clone(),
+                account: agg.account.clone(),
+                tags: agg.tags.clone(),
+            });
+        }
+        // Any remaining risk-book proxy tickers not attributed back to valuation positions
+        // (e.g. synthetic or custom proxy allocations) remain represented cleanly.
+        for i in 0..n {
+            let key = tickers[i].to_ascii_uppercase();
+            if mapped_proxies_covered.contains(&key) {
+                continue;
+            }
+            let ratio = if w[i].abs() > 1e-6 {
+                risk_shares[i] / w[i].abs()
+            } else {
+                0.0
+            };
+            risk_vs_capital.push(RiskVsCapitalPoint {
+                ticker: tickers[i].clone(),
+                label: tickers[i].clone(),
+                weight: w[i],
+                risk_contribution_share: risk_shares[i],
+                marginal_risk: mctrs[i],
+                component_risk: cctrs[i],
+                risk_to_capital_ratio: ratio,
+                mtm_reporting: nav_reporting.map(|nav| nav * w[i]),
+                sector: None,
+                owner: None,
+                account: None,
+                tags: Vec::new(),
+            });
+        }
+    } else {
+        for i in 0..n {
+            let tk = &tickers[i];
+            let ratio = if w[i].abs() > 1e-6 {
+                risk_shares[i] / w[i].abs()
+            } else {
+                0.0
+            };
+            risk_vs_capital.push(RiskVsCapitalPoint {
+                ticker: tk.clone(),
+                label: tk.clone(),
+                weight: w[i],
+                risk_contribution_share: risk_shares[i],
+                marginal_risk: mctrs[i],
+                component_risk: cctrs[i],
+                risk_to_capital_ratio: ratio,
+                mtm_reporting: None,
+                sector: None,
+                owner: None,
+                account: None,
+                tags: Vec::new(),
+            });
+        }
     }
     risk_vs_capital.sort_by(|a, b| {
         b.risk_contribution_share
@@ -511,6 +655,7 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
             .map(|v| v.coverage.clone())
             .unwrap_or_default(),
         model_notes,
+        run_manifest: None,
     })
 }
 
@@ -735,6 +880,7 @@ pub fn compute_reverse_stress(
         top_drivers,
         remaining_liquid_assets,
         explanation,
+        run_manifest: None,
     })
 }
 

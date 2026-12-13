@@ -26,13 +26,14 @@ use nami_core::matrix::{BetaMatrix, CovarianceMatrix, TickerRegressionStats};
 use nami_core::portfolio::{Portfolio, CASH_TICKER};
 use nami_core::schemas::{
     OptimizationBookMode, OptimizationGoal, OptimizerBound, OptimizerConstraintDiagnostic,
-    OptimizerFrontierDetail, OptimizerFrontierPoint, OptimizerPortfolioSummary,
-    OptimizerStressComparisonRow, OptimizerTradeRow, OptimizerView, PortfolioOptimizeResponse,
+    OptimizerConstraintSummary, OptimizerFrontierDetail, OptimizerFrontierPoint,
+    OptimizerPortfolioSummary, OptimizerStressComparisonRow, OptimizerTradeRow, OptimizerView,
+    PortfolioOptimizeResponse,
 };
 use nami_core::universe::factor_by_name;
 use nami_core::wealth::{
-    AllocationDriftResponse, AllocationDriftRow, ExecutableTradePlan, ExecutableTradePlanRow,
-    ShareRoundingMode,
+    AccountFundingCheck, AllocationDriftResponse, AllocationDriftRow, ExecutableTradePlan,
+    ExecutableTradePlanRow, ProxyTradeMapping, ShareRoundingMode,
 };
 
 use crate::completion::RelativeBasis;
@@ -45,8 +46,17 @@ const LSE_BETA: f64 = 40.0;
 const STRESS_VOL_REG: f64 = 0.25;
 const MIN_EIG_FLOOR: f64 = 1e-10;
 const HUBER_EPS: f64 = 1e-4;
-const FEASIBILITY_TOL: f64 = 2e-3;
 const MIN_TICKER_IDIO_WEEKLY: f64 = 1e-4;
+
+/// Documented numerical constraint tolerances (decimal units).
+pub const TOL_TURNOVER: f64 = 1e-8;
+pub const TOL_BOX: f64 = 1e-7;
+pub const TOL_NET_SUM: f64 = 1e-7;
+pub const TOL_GROSS: f64 = 1e-7;
+pub const TOL_GROUP_WEIGHT: f64 = 1e-5;
+pub const TOL_FACTOR: f64 = 1e-4;
+pub const TOL_STRESS: f64 = 1e-5;
+const TURNOVER_DEFINITION: &str = "0.5 * sum(|target_weight - original_weight|) across the union of universe instruments including CASH (zero for entries/exits, before external flows; transaction costs deducted post-trade in executable share plans; long/short books sum absolute signed weight deltas).";
 
 /// A single linear stress scenario evaluated against the asset universe.
 #[derive(Debug, Clone)]
@@ -146,6 +156,9 @@ struct LinearInequality {
     /// Sign for reporting achieved value: `achieved = report_scale * (coeffs . w)`.
     report_scale: f64,
     is_percent: bool,
+    tol: f64,
+    units: &'static str,
+    requested_limit: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -163,8 +176,18 @@ struct BoxConstraints {
 struct SolveOutcome {
     weights: DVector<f64>,
     feasible: bool,
+    converged: bool,
     iterations: usize,
     max_ineq_violation: f64,
+}
+
+#[derive(Debug, Clone)]
+struct IndependentValidation {
+    feasible: bool,
+    max_violation: f64,
+    turnover_one_way: f64,
+    diagnostics: Vec<OptimizerConstraintDiagnostic>,
+    conflicting: Vec<String>,
 }
 
 fn symmetrize_psd(m: &DMatrix<f64>, min_eig: f64) -> DMatrix<f64> {
@@ -587,82 +610,282 @@ fn project_box_sum(
     })
 }
 
-/// Exact Euclidean projection of `v` onto the L1 ball `{x : ||x||_1 <= radius}`.
-fn project_l1_ball(v: &DVector<f64>, radius: f64) -> DVector<f64> {
-    let radius = radius.max(0.0);
-    let norm1: f64 = v.iter().map(|x| x.abs()).sum();
-    if norm1 <= radius + 1e-12 {
-        return v.clone();
+/// Exact minimum L1 distance `||w - center||_1` over `{w : lower <= w <= upper, sum(w) == net_sum}`.
+/// Returns `None` iff the box+sum set itself is empty.
+fn min_box_sum_l1(
+    center: &DVector<f64>,
+    lower: &DVector<f64>,
+    upper: &DVector<f64>,
+    net_sum: f64,
+) -> Option<f64> {
+    let n = center.len();
+    if n == 0 || !net_sum.is_finite() {
+        return None;
     }
-    if radius <= 1e-14 {
-        return DVector::zeros(v.len());
+    let mut sum_l = 0.0_f64;
+    let mut sum_u = 0.0_f64;
+    let mut sum_c = 0.0_f64;
+    let mut d_up = 0.0_f64;
+    let mut d_down = 0.0_f64;
+    for i in 0..n {
+        let li = lower[i];
+        let ui = upper[i];
+        let ci = center[i];
+        if !li.is_finite() || !ui.is_finite() || !ci.is_finite() || li > ui + 1e-12 {
+            return None;
+        }
+        sum_l += li;
+        sum_u += ui;
+        sum_c += ci;
+        if ci < li {
+            d_up += li - ci;
+        } else if ci > ui {
+            d_down += ci - ui;
+        }
     }
-    let max_abs = v.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-    let mut lo = 0.0_f64;
-    let mut hi = max_abs;
-    for _ in 0..60 {
-        let mid = 0.5 * (lo + hi);
-        let s: f64 = v.iter().map(|x| (x.abs() - mid).max(0.0)).sum();
-        if s > radius {
+    if net_sum < sum_l - 1e-9 || net_sum > sum_u + 1e-9 {
+        return None;
+    }
+    let delta_net = net_sum - sum_c;
+    // Exact achievable L1 lower bound:
+    // sum((w - c)+) - sum((c - w)+) = delta_net, with sum((w - c)+) >= d_up and sum((c - w)+) >= d_down.
+    Some(
+        (2.0 * d_up - delta_net)
+            .max(2.0 * d_down + delta_net)
+            .max(0.0),
+    )
+}
+
+/// Exact minimum one-way turnover `0.5 * ||w - w0||_1` required to enter `{lower <= w <= upper, sum(w) == net_sum}`.
+fn min_box_sum_turnover(
+    w0: &DVector<f64>,
+    lower: &DVector<f64>,
+    upper: &DVector<f64>,
+    net_sum: f64,
+) -> Option<f64> {
+    min_box_sum_l1(w0, lower, upper, net_sum).map(|l1| 0.5 * l1)
+}
+
+#[inline]
+fn soft_threshold(z: f64, mu: f64) -> f64 {
+    if z > mu {
+        z - mu
+    } else if z < -mu {
+        z + mu
+    } else {
+        0.0
+    }
+}
+
+/// Evaluate exact coordinate-wise minimizer `w*(mu, lam*(mu))` of
+/// `0.5 * ||w - v||_2^2 + mu * ||w - center||_1` subject to `lower <= w <= upper, sum(w) == net_sum`.
+fn eval_box_sum_l1_dual(
+    v: &DVector<f64>,
+    lower: &DVector<f64>,
+    upper: &DVector<f64>,
+    net_sum: f64,
+    center: &DVector<f64>,
+    mu: f64,
+) -> DVector<f64> {
+    let n = v.len();
+    let sum_l: f64 = lower.iter().sum();
+    let sum_u: f64 = upper.iter().sum();
+    if net_sum <= sum_l + 1e-13 {
+        return lower.clone();
+    }
+    if net_sum >= sum_u - 1e-13 {
+        return upper.clone();
+    }
+
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for i in 0..n {
+        let vi = if v[i].is_finite() { v[i] } else { center[i] };
+        let hi_ref = upper[i].max(center[i]);
+        let lo_ref = lower[i].min(center[i]);
+        lo = lo.min(vi - hi_ref - mu);
+        hi = hi.max(vi - lo_ref + mu);
+    }
+    lo -= 1.0;
+    hi += 1.0;
+
+    for _ in 0..72 {
+        let mid = lo + 0.5 * (hi - lo);
+        if !mid.is_finite() {
+            break;
+        }
+        let mut s = 0.0_f64;
+        for i in 0..n {
+            let vi = if v[i].is_finite() { v[i] } else { center[i] };
+            let z = vi - mid - center[i];
+            let wi = (center[i] + soft_threshold(z, mu)).clamp(lower[i], upper[i]);
+            s += wi;
+        }
+        if s > net_sum {
             lo = mid;
         } else {
             hi = mid;
         }
-        if (hi - lo).abs() <= 1e-14 {
+        if (hi - lo).abs() <= 1e-15 * (1.0 + lo.abs().max(hi.abs())) {
             break;
         }
     }
-    let theta = 0.5 * (lo + hi);
-    DVector::from_fn(v.len(), |i, _| {
-        v[i].signum() * (v[i].abs() - theta).max(0.0)
+    let lam = lo + 0.5 * (hi - lo);
+    DVector::from_fn(n, |i, _| {
+        let vi = if v[i].is_finite() { v[i] } else { center[i] };
+        let z = vi - lam - center[i];
+        (center[i] + soft_threshold(z, mu)).clamp(lower[i], upper[i])
     })
 }
 
-/// Dykstra's alternating projection onto `Box+NetSum ∩ Turnover ∩ MaxGross`.
-fn project_box_constraints(v: &DVector<f64>, c: &BoxConstraints) -> DVector<f64> {
-    let has_turnover = c.max_turnover.is_some();
-    let has_gross = c.max_gross.is_some();
-    if !has_turnover && !has_gross {
-        return project_box_sum(v, &c.lower, &c.upper, c.net_sum);
+/// Exact Euclidean projection of `v` onto `{w : lower <= w <= upper, sum(w) == net_sum, ||w - center||_1 <= radius}`.
+/// Uses nested 1D monotone dual bisection on `(mu, lam)` so every coordinate bound, the net sum,
+/// and the L1 constraint are simultaneously satisfied to machine precision (`~1e-13`).
+fn project_box_sum_l1(
+    v: &DVector<f64>,
+    lower: &DVector<f64>,
+    upper: &DVector<f64>,
+    net_sum: f64,
+    center: &DVector<f64>,
+    radius: f64,
+) -> DVector<f64> {
+    let radius = radius.max(0.0);
+    let x0 = project_box_sum(v, lower, upper, net_sum);
+    let l1_0: f64 = (&x0 - center).iter().map(|d| d.abs()).sum();
+    if l1_0 <= radius + 1e-13 {
+        return x0;
     }
 
-    let n = v.len();
-    let mut x = v.clone();
-    let mut p_box = DVector::<f64>::zeros(n);
-    let mut p_to = DVector::<f64>::zeros(n);
-    let mut p_gr = DVector::<f64>::zeros(n);
+    let min_l1 = min_box_sum_l1(center, lower, upper, net_sum).unwrap_or(f64::INFINITY);
+    if radius <= 1e-14 && min_l1 <= 1e-12 {
+        return DVector::from_fn(center.len(), |i, _| center[i].clamp(lower[i], upper[i]));
+    }
 
-    for _ in 0..40 {
-        let prev = x.clone();
+    let mut min_diff = f64::INFINITY;
+    let mut max_diff = f64::NEG_INFINITY;
+    for i in 0..v.len() {
+        let vi = if v[i].is_finite() { v[i] } else { center[i] };
+        let d = vi - center[i];
+        min_diff = min_diff.min(d);
+        max_diff = max_diff.max(d);
+    }
+    let span = (max_diff - min_diff).abs();
 
-        // 1. Box + net sum
-        let y_box = &x + &p_box;
-        x = project_box_sum(&y_box, &c.lower, &c.upper, c.net_sum);
-        p_box = y_box - &x;
+    // If the intersection is empty (radius < min_l1), return the minimum-L1 projection in Box ∩ NetSum.
+    if !min_l1.is_finite() || radius <= min_l1 + 1e-13 {
+        let mu_min_face = (span + 2.0).max(2.0);
+        return eval_box_sum_l1_dual(v, lower, upper, net_sum, center, mu_min_face);
+    }
 
-        // 2. Turnover L1 ball: ||w - w0||_1 <= 2 * max_turnover
-        if let Some(max_to) = c.max_turnover {
-            let y_to = &x + &p_to;
-            let diff = &y_to - &c.w0;
-            let proj_diff = project_l1_ball(&diff, 2.0 * max_to);
-            x = &c.w0 + proj_diff;
-            p_to = y_to - &x;
+    let mut mu_lo = 0.0_f64;
+    let mut mu_hi = (span + 1.0).max(1.0);
+    let mut x_hi = eval_box_sum_l1_dual(v, lower, upper, net_sum, center, mu_hi);
+    for _ in 0..48 {
+        let l1_hi: f64 = (&x_hi - center).iter().map(|d| d.abs()).sum();
+        if l1_hi <= radius + 1e-13 {
+            break;
         }
+        mu_hi *= 2.0;
+        x_hi = eval_box_sum_l1_dual(v, lower, upper, net_sum, center, mu_hi);
+    }
 
-        // 3. Gross L1 ball: ||w||_1 <= max_gross
-        if let Some(max_g) = c.max_gross {
-            let y_gr = &x + &p_gr;
-            x = project_l1_ball(&y_gr, max_g);
-            p_gr = y_gr - &x;
+    for _ in 0..64 {
+        let mid = 0.5 * (mu_lo + mu_hi);
+        let x_mid = eval_box_sum_l1_dual(v, lower, upper, net_sum, center, mid);
+        let l1_mid: f64 = (&x_mid - center).iter().map(|d| d.abs()).sum();
+        if l1_mid > radius {
+            mu_lo = mid;
+        } else {
+            mu_hi = mid;
+            x_hi = x_mid;
         }
-
-        if (&x - &prev).norm() < 1e-10 {
+        if (mu_hi - mu_lo) <= 1e-14 * (1.0 + mu_hi) {
             break;
         }
     }
+    // Return the strictly feasible upper-bracket point (l1 <= radius).
+    x_hi
+}
 
-    // Final exact box + net-sum pass so weights strictly obey box bounds and sum exactly.
-    project_box_sum(&x, &c.lower, &c.upper, c.net_sum)
+fn box_constraint_max_violation(w: &DVector<f64>, c: &BoxConstraints) -> f64 {
+    let mut max_v = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+    let mut gross_w = 0.0_f64;
+    let mut l1_to = 0.0_f64;
+    for i in 0..w.len() {
+        let wi = w[i];
+        if !wi.is_finite() {
+            return f64::INFINITY;
+        }
+        max_v = max_v.max(c.lower[i] - wi).max(wi - c.upper[i]);
+        sum_w += wi;
+        gross_w += wi.abs();
+        l1_to += (wi - c.w0[i]).abs();
+    }
+    max_v = max_v.max((sum_w - c.net_sum).abs());
+    if let Some(max_to) = c.max_turnover {
+        max_v = max_v.max(0.5 * l1_to - max_to);
+    }
+    if let Some(max_g) = c.max_gross {
+        max_v = max_v.max(gross_w - max_g);
+    }
+    max_v
+}
+
+/// Exact projection onto `Box ∩ NetSum ∩ Turnover ∩ MaxGross`.
+/// Uses exact dual projection when at most one L1 constraint is active (100% of LongOnly runs
+/// and L/S runs without both caps), and Dykstra between the two exact convex sets when both
+/// `max_turnover` and `max_gross` are active — NEVER clobbering the L1 balls with a trailing
+/// unguarded `project_box_sum`.
+fn project_box_constraints(v: &DVector<f64>, c: &BoxConstraints) -> DVector<f64> {
+    match (c.max_turnover, c.max_gross) {
+        (None, None) => project_box_sum(v, &c.lower, &c.upper, c.net_sum),
+        (Some(max_to), None) => {
+            project_box_sum_l1(v, &c.lower, &c.upper, c.net_sum, &c.w0, 2.0 * max_to)
+        }
+        (None, Some(max_g)) => {
+            let zeros = DVector::<f64>::zeros(v.len());
+            project_box_sum_l1(v, &c.lower, &c.upper, c.net_sum, &zeros, max_g)
+        }
+        (Some(max_to), Some(max_g)) => {
+            let n = v.len();
+            let zeros = DVector::<f64>::zeros(n);
+            let mut x = v.clone();
+            let mut p_to = DVector::<f64>::zeros(n);
+            let mut p_gr = DVector::<f64>::zeros(n);
+            let mut best_x =
+                project_box_sum_l1(v, &c.lower, &c.upper, c.net_sum, &c.w0, 2.0 * max_to);
+            let mut best_v = box_constraint_max_violation(&best_x, c);
+            if best_v <= 1e-11 {
+                return best_x;
+            }
+            for _ in 0..240 {
+                let prev = x.clone();
+                let y_to = &x + &p_to;
+                x = project_box_sum_l1(&y_to, &c.lower, &c.upper, c.net_sum, &c.w0, 2.0 * max_to);
+                p_to = y_to - &x;
+                let v1 = box_constraint_max_violation(&x, c);
+                if v1 < best_v {
+                    best_v = v1;
+                    best_x = x.clone();
+                }
+
+                let y_gr = &x + &p_gr;
+                x = project_box_sum_l1(&y_gr, &c.lower, &c.upper, c.net_sum, &zeros, max_g);
+                p_gr = y_gr - &x;
+                let v2 = box_constraint_max_violation(&x, c);
+                if v2 < best_v {
+                    best_v = v2;
+                    best_x = x.clone();
+                }
+
+                if v2 <= 1e-10 && (&x - &prev).norm() <= 1e-10 {
+                    return x;
+                }
+            }
+            best_x
+        }
+    }
 }
 
 /// Smooth Huber-L1 turnover penalty approximating `tc_rate * 0.5 * sum(|w - w0|)`.
@@ -834,13 +1057,14 @@ fn eval_goal_objective(
 }
 
 /// Spectral Projected Gradient (Barzilai–Borwein + non-monotone Armijo) inner solver.
+/// Returns `(weights, iterations, converged)`.
 fn solve_spg<F>(
     w_init: &DVector<f64>,
     box_c: &BoxConstraints,
     max_iters: usize,
     tol: f64,
     eval_fg: F,
-) -> (DVector<f64>, usize)
+) -> (DVector<f64>, usize, bool)
 where
     F: Fn(&DVector<f64>) -> (f64, DVector<f64>),
 {
@@ -851,6 +1075,7 @@ where
     history.push(f);
 
     let mut iters_done = 0;
+    let mut converged = false;
     for iter in 0..max_iters {
         iters_done = iter + 1;
 
@@ -859,9 +1084,14 @@ where
         let w_proj = project_box_constraints(&step_cand, box_c);
         let d = &w_proj - &w;
 
-        // Convergence check on unit-step projected gradient norm
+        // Convergence check on unit-step projected gradient norm (never mistake tiny BB alpha for convergence)
         let pg_unit = project_box_constraints(&(&w - &g), box_c) - &w;
-        if pg_unit.norm() < tol || d.norm() < 1e-12 {
+        if pg_unit.norm() < tol {
+            converged = true;
+            break;
+        }
+        if d.norm() < 1e-13 {
+            converged = pg_unit.norm() < tol * 10.0;
             break;
         }
 
@@ -872,6 +1102,7 @@ where
             let fallback_proj = project_box_constraints(&(&w - &g * alpha), box_c);
             let d_fb = &fallback_proj - &w;
             if d_fb.norm() < 1e-12 || g.dot(&d_fb) >= 0.0 {
+                converged = pg_unit.norm() < tol * 10.0 || d_fb.norm() < 1e-11;
                 break;
             }
             let (f_try, g_try) = eval_fg(&fallback_proj);
@@ -884,6 +1115,7 @@ where
                     history.remove(0);
                 }
             } else {
+                converged = pg_unit.norm() < tol * 10.0;
                 break;
             }
             continue;
@@ -909,6 +1141,7 @@ where
         }
 
         if !accepted {
+            converged = pg_unit.norm() < tol * 10.0;
             break;
         }
 
@@ -931,7 +1164,382 @@ where
         }
     }
 
-    (w, iters_done)
+    (w, iters_done, converged)
+}
+
+/// Shared independent constraint validator for ANY candidate weight vector `w` against
+/// the original box, net/gross exposure, locks/exclusions, turnover cap, and linear inequalities.
+#[allow(clippy::too_many_arguments)]
+fn validate_weights_independently(
+    w: &DVector<f64>,
+    tickers: &[String],
+    orig_box: &BoxConstraints,
+    ineqs: &[LinearInequality],
+    locked_set: &HashSet<String>,
+    excluded_set: &HashSet<String>,
+    stage: &'static str,
+    requested_max_weight: Option<f64>,
+    effective_max_weight: f64,
+    requested_min_weight: Option<f64>,
+    effective_min_weight: f64,
+) -> IndependentValidation {
+    let n = w.len();
+    let mut feasible = true;
+    let mut max_violation = 0.0_f64;
+    let mut diagnostics: Vec<OptimizerConstraintDiagnostic> = Vec::new();
+    let mut conflicting: Vec<String> = Vec::new();
+
+    // 1. Finite check
+    for i in 0..n {
+        if !w[i].is_finite() {
+            feasible = false;
+            max_violation = f64::INFINITY;
+            diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: format!("finite:{}", tickers[i]),
+                status: "violated".to_string(),
+                target: "finite weight".to_string(),
+                achieved: "NaN/Inf".to_string(),
+                message: format!("Non-finite weight produced for {}.", tickers[i]),
+                requested_limit: None,
+                effective_limit: None,
+                achieved_value: None,
+                slack: None,
+                units: Some("weight_decimal".to_string()),
+                stage: Some(stage.to_string()),
+                reason: Some("non_finite_weight".to_string()),
+            });
+            conflicting.push(format!("Non-finite weight for {}", tickers[i]));
+        }
+    }
+    if !feasible {
+        return IndependentValidation {
+            feasible: false,
+            max_violation,
+            turnover_one_way: f64::NAN,
+            diagnostics,
+            conflicting,
+        };
+    }
+
+    // 2. Net exposure sum check
+    let net: f64 = w.iter().sum();
+    let net_err = (net - orig_box.net_sum).abs();
+    if net_err > TOL_NET_SUM {
+        feasible = false;
+        max_violation = max_violation.max(net_err);
+        diagnostics.push(OptimizerConstraintDiagnostic {
+            constraint: "net_exposure".to_string(),
+            status: "violated".to_string(),
+            target: format!("= {:.2}%", orig_box.net_sum * 100.0),
+            achieved: format!("{:.4}%", net * 100.0),
+            message: format!(
+                "Net exposure {:.4}% violates required {:.2}% (error {:.4}%).",
+                net * 100.0,
+                orig_box.net_sum * 100.0,
+                net_err * 100.0
+            ),
+            requested_limit: Some(orig_box.net_sum),
+            effective_limit: Some(orig_box.net_sum),
+            achieved_value: Some(net),
+            slack: Some(-net_err),
+            units: Some("weight_decimal".to_string()),
+            stage: Some(stage.to_string()),
+            reason: Some("net_sum_violation".to_string()),
+        });
+        conflicting.push(format!(
+            "net_exposure ({:.2}% vs target {:.2}%)",
+            net * 100.0,
+            orig_box.net_sum * 100.0
+        ));
+    }
+
+    // 3. Gross exposure check
+    let gross: f64 = w.iter().map(|x| x.abs()).sum();
+    if let Some(max_g) = orig_box.max_gross {
+        let viol = gross - max_g;
+        if viol > TOL_GROSS {
+            feasible = false;
+            max_violation = max_violation.max(viol);
+            diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: "max_gross_exposure".to_string(),
+                status: "violated".to_string(),
+                target: format!("<= {:.2}%", max_g * 100.0),
+                achieved: format!("{:.4}%", gross * 100.0),
+                message: format!(
+                    "Gross exposure {:.2}% exceeds max_gross_exposure cap {:.2}%.",
+                    gross * 100.0,
+                    max_g * 100.0
+                ),
+                requested_limit: Some(max_g),
+                effective_limit: Some(max_g),
+                achieved_value: Some(gross),
+                slack: Some(max_g - gross),
+                units: Some("weight_decimal".to_string()),
+                stage: Some(stage.to_string()),
+                reason: Some("max_gross_violation".to_string()),
+            });
+            conflicting.push(format!(
+                "max_gross_exposure ({:.2}% > {:.2}%)",
+                gross * 100.0,
+                max_g * 100.0
+            ));
+        }
+    }
+
+    // 4. Per-position box, lock, and exclusion checks
+    let mut worst_upper_viol = 0.0_f64;
+    let mut worst_upper_ticker: Option<(String, f64, f64)> = None;
+    let mut worst_lower_viol = 0.0_f64;
+    let mut worst_lower_ticker: Option<(String, f64, f64)> = None;
+    for i in 0..n {
+        let tk = &tickers[i];
+        let up = tk.to_ascii_uppercase();
+        if excluded_set.contains(&up) && w[i].abs() > TOL_BOX {
+            feasible = false;
+            max_violation = max_violation.max(w[i].abs());
+            diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: format!("excluded:{tk}"),
+                status: "violated".to_string(),
+                target: "= 0.0%".to_string(),
+                achieved: format!("{:.4}%", w[i] * 100.0),
+                message: format!(
+                    "Excluded ticker {tk} has non-zero weight {:.4}%.",
+                    w[i] * 100.0
+                ),
+                requested_limit: Some(0.0),
+                effective_limit: Some(0.0),
+                achieved_value: Some(w[i]),
+                slack: Some(-w[i].abs()),
+                units: Some("weight_decimal".to_string()),
+                stage: Some(stage.to_string()),
+                reason: Some("excluded_position_violation".to_string()),
+            });
+            conflicting.push(format!("excluded:{tk}"));
+            continue;
+        }
+        if locked_set.contains(&up) {
+            let err = (w[i] - orig_box.w0[i]).abs();
+            if err > TOL_BOX {
+                feasible = false;
+                max_violation = max_violation.max(err);
+                diagnostics.push(OptimizerConstraintDiagnostic {
+                    constraint: format!("locked:{tk}"),
+                    status: "violated".to_string(),
+                    target: format!("= {:.2}%", orig_box.w0[i] * 100.0),
+                    achieved: format!("{:.4}%", w[i] * 100.0),
+                    message: format!(
+                        "Locked ticker {tk} moved from {:.2}% to {:.4}%.",
+                        orig_box.w0[i] * 100.0,
+                        w[i] * 100.0
+                    ),
+                    requested_limit: Some(orig_box.w0[i]),
+                    effective_limit: Some(orig_box.w0[i]),
+                    achieved_value: Some(w[i]),
+                    slack: Some(-err),
+                    units: Some("weight_decimal".to_string()),
+                    stage: Some(stage.to_string()),
+                    reason: Some("locked_position_violation".to_string()),
+                });
+                conflicting.push(format!("locked:{tk}"));
+            }
+            continue;
+        }
+        let u_viol = w[i] - orig_box.upper[i];
+        if u_viol > TOL_BOX {
+            feasible = false;
+            max_violation = max_violation.max(u_viol);
+            if u_viol > worst_upper_viol {
+                worst_upper_viol = u_viol;
+                worst_upper_ticker = Some((tk.clone(), w[i], orig_box.upper[i]));
+            }
+        }
+        let l_viol = orig_box.lower[i] - w[i];
+        if l_viol > TOL_BOX {
+            feasible = false;
+            max_violation = max_violation.max(l_viol);
+            if l_viol > worst_lower_viol {
+                worst_lower_viol = l_viol;
+                worst_lower_ticker = Some((tk.clone(), w[i], orig_box.lower[i]));
+            }
+        }
+    }
+    if let Some((tk, wi, ui)) = worst_upper_ticker {
+        diagnostics.push(OptimizerConstraintDiagnostic {
+            constraint: "max_weight".to_string(),
+            status: "violated".to_string(),
+            target: format!("<= {:.2}%", ui * 100.0),
+            achieved: format!("{tk} at {:.4}%", wi * 100.0),
+            message: format!(
+                "Position {tk} ({:.4}%) exceeds upper weight limit {:.2}%.",
+                wi * 100.0,
+                ui * 100.0
+            ),
+            requested_limit: requested_max_weight,
+            effective_limit: Some(ui.min(effective_max_weight)),
+            achieved_value: Some(wi),
+            slack: Some(ui - wi),
+            units: Some("weight_decimal".to_string()),
+            stage: Some(stage.to_string()),
+            reason: Some("max_weight_violation".to_string()),
+        });
+        conflicting.push(format!(
+            "max_weight ({tk} {:.2}% > {:.2}%)",
+            wi * 100.0,
+            ui * 100.0
+        ));
+    }
+    if let Some((tk, wi, li)) = worst_lower_ticker {
+        diagnostics.push(OptimizerConstraintDiagnostic {
+            constraint: "min_weight".to_string(),
+            status: "violated".to_string(),
+            target: format!(">= {:.2}%", li * 100.0),
+            achieved: format!("{tk} at {:.4}%", wi * 100.0),
+            message: format!(
+                "Position {tk} ({:.4}%) falls below lower weight limit {:.2}%.",
+                wi * 100.0,
+                li * 100.0
+            ),
+            requested_limit: requested_min_weight,
+            effective_limit: Some(li.max(effective_min_weight)),
+            achieved_value: Some(wi),
+            slack: Some(wi - li),
+            units: Some("weight_decimal".to_string()),
+            stage: Some(stage.to_string()),
+            reason: Some("min_weight_violation".to_string()),
+        });
+        conflicting.push(format!(
+            "min_weight ({tk} {:.2}% < {:.2}%)",
+            wi * 100.0,
+            li * 100.0
+        ));
+    }
+
+    // 5. Continuous one-way turnover check: 0.5 * sum(|w - w0|) <= max_turnover + TOL_TURNOVER (1e-8)
+    let turnover_one_way: f64 = 0.5 * (w - &orig_box.w0).iter().map(|d| d.abs()).sum::<f64>();
+    if let Some(max_to) = orig_box.max_turnover {
+        let to_viol = turnover_one_way - max_to;
+        if to_viol > TOL_TURNOVER {
+            feasible = false;
+            max_violation = max_violation.max(to_viol);
+            diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: "max_turnover".to_string(),
+                status: "violated".to_string(),
+                target: format!("<= {:.2}%", max_to * 100.0),
+                achieved: format!("{:.4}%", turnover_one_way * 100.0),
+                message: format!(
+                    "One-way turnover {:.4}% exceeds requested cap {:.2}% by {:.4}%.",
+                    turnover_one_way * 100.0,
+                    max_to * 100.0,
+                    to_viol * 100.0
+                ),
+                requested_limit: Some(max_to),
+                effective_limit: Some(max_to),
+                achieved_value: Some(turnover_one_way),
+                slack: Some(max_to - turnover_one_way),
+                units: Some("weight_decimal".to_string()),
+                stage: Some(stage.to_string()),
+                reason: Some("turnover_cap_exceeded".to_string()),
+            });
+            conflicting.push(format!(
+                "max_turnover ({:.4}% > cap {:.2}%)",
+                turnover_one_way * 100.0,
+                max_to * 100.0
+            ));
+        } else if to_viol > -1e-4 {
+            diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: "max_turnover".to_string(),
+                status: "binding".to_string(),
+                target: format!("<= {:.2}%", max_to * 100.0),
+                achieved: format!("{:.4}%", turnover_one_way * 100.0),
+                message: format!(
+                    "One-way turnover cap is active at {:.4}% (limit {:.2}%).",
+                    turnover_one_way * 100.0,
+                    max_to * 100.0
+                ),
+                requested_limit: Some(max_to),
+                effective_limit: Some(max_to),
+                achieved_value: Some(turnover_one_way),
+                slack: Some(max_to - turnover_one_way),
+                units: Some("weight_decimal".to_string()),
+                stage: Some(stage.to_string()),
+                reason: None,
+            });
+        }
+    }
+
+    // 6. Linear inequalities: factor bounds, group/tag/sector/currency/owner bounds, stress floors.
+    for iq in ineqs {
+        let viol = iq.coeffs.dot(w) - iq.rhs;
+        let achieved_val = iq.report_scale * iq.coeffs.dot(w);
+        let achieved_str = if iq.is_percent {
+            format!("{:+.2}%", achieved_val * 100.0)
+        } else {
+            format!("{achieved_val:+.3}")
+        };
+        if viol > iq.tol {
+            feasible = false;
+            max_violation = max_violation.max(viol);
+            diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: iq.label.clone(),
+                status: "violated".to_string(),
+                target: iq.target_desc.clone(),
+                achieved: achieved_str.clone(),
+                message: format!(
+                    "{} violated under current weight/turnover limits (target {}, achieved {}).",
+                    iq.label, iq.target_desc, achieved_str
+                ),
+                requested_limit: Some(iq.requested_limit),
+                effective_limit: Some(iq.requested_limit),
+                achieved_value: Some(achieved_val),
+                slack: Some(-viol),
+                units: Some(iq.units.to_string()),
+                stage: Some(stage.to_string()),
+                reason: Some("linear_constraint_violated".to_string()),
+            });
+            conflicting.push(format!(
+                "{} (target {}, achieved {})",
+                iq.label, iq.target_desc, achieved_str
+            ));
+        } else if viol > -0.005 {
+            diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: iq.label.clone(),
+                status: "binding".to_string(),
+                target: iq.target_desc.clone(),
+                achieved: achieved_str.clone(),
+                message: format!("{} is active at {}.", iq.label, achieved_str),
+                requested_limit: Some(iq.requested_limit),
+                effective_limit: Some(iq.requested_limit),
+                achieved_value: Some(achieved_val),
+                slack: Some(-viol),
+                units: Some(iq.units.to_string()),
+                stage: Some(stage.to_string()),
+                reason: None,
+            });
+        } else {
+            diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: iq.label.clone(),
+                status: "satisfied".to_string(),
+                target: iq.target_desc.clone(),
+                achieved: achieved_str.clone(),
+                message: format!("{} satisfied ({}).", iq.label, achieved_str),
+                requested_limit: Some(iq.requested_limit),
+                effective_limit: Some(iq.requested_limit),
+                achieved_value: Some(achieved_val),
+                slack: Some(-viol),
+                units: Some(iq.units.to_string()),
+                stage: Some(stage.to_string()),
+                reason: None,
+            });
+        }
+    }
+
+    IndependentValidation {
+        feasible,
+        max_violation,
+        turnover_one_way,
+        diagnostics,
+        conflicting,
+    }
 }
 
 /// Solve the constrained optimization problem with Augmented Lagrangian for linear inequalities.
@@ -947,7 +1555,7 @@ fn solve_constrained_problem(
     objective_scenario_indices: &[usize],
 ) -> SolveOutcome {
     if ineqs.is_empty() {
-        let (w, iters) = solve_spg(w_init, box_c, 280, 1e-7, |w_try| {
+        let (w, iters, converged) = solve_spg(w_init, box_c, 400, 1e-8, |w_try| {
             eval_goal_objective(
                 goal,
                 model,
@@ -959,11 +1567,14 @@ fn solve_constrained_problem(
                 box_c.min_gross,
             )
         });
+        let box_viol = box_constraint_max_violation(&w, box_c);
+        let ok = box_viol <= TOL_TURNOVER;
         return SolveOutcome {
             weights: w,
-            feasible: true,
+            feasible: ok,
+            converged: converged && ok,
             iterations: iters,
-            max_ineq_violation: 0.0,
+            max_ineq_violation: box_viol.max(0.0),
         };
     }
 
@@ -972,10 +1583,11 @@ fn solve_constrained_problem(
     let mut rho = 25.0_f64;
     let mut w = project_box_constraints(w_init, box_c);
     let mut total_iters = 0usize;
+    let mut last_converged = false;
 
-    for outer in 0..16 {
-        let inner_tol = if outer < 4 { 1e-5 } else { 1e-7 };
-        let (w_new, iters) = solve_spg(&w, box_c, 160, inner_tol, |w_try| {
+    for outer in 0..24 {
+        let inner_tol = if outer < 4 { 1e-6 } else { 1e-8 };
+        let (w_new, iters, conv) = solve_spg(&w, box_c, 220, inner_tol, |w_try| {
             let (mut f, mut g) = eval_goal_objective(
                 goal,
                 model,
@@ -1000,36 +1612,148 @@ fn solve_constrained_problem(
         });
         w = w_new;
         total_iters += iters;
+        last_converged = conv;
 
         let mut max_viol = 0.0_f64;
+        let mut all_within_tol = true;
         for (j, ineq) in ineqs.iter().enumerate() {
             let viol = ineq.coeffs.dot(&w) - ineq.rhs;
             nu[j] = (nu[j] + rho * viol).max(0.0);
             if viol > max_viol {
                 max_viol = viol;
             }
+            if viol > ineq.tol {
+                all_within_tol = false;
+            }
         }
-        if max_viol <= 1e-4 {
+        let box_viol = box_constraint_max_violation(&w, box_c);
+        if all_within_tol && box_viol <= TOL_TURNOVER && (conv || outer >= 4) {
             return SolveOutcome {
                 weights: w,
                 feasible: true,
+                converged: conv,
                 iterations: total_iters,
-                max_ineq_violation: max_viol.max(0.0),
+                max_ineq_violation: max_viol.max(box_viol).max(0.0),
             };
         }
-        rho = (rho * 2.2).min(50_000.0);
+        rho = (rho * 2.4).min(1_000_000.0);
     }
 
-    let max_viol = ineqs
+    let mut all_ineqs_ok = ineqs.iter().all(|iq| iq.coeffs.dot(&w) - iq.rhs <= iq.tol);
+    let mut box_viol = box_constraint_max_violation(&w, box_c);
+
+    // Phase-I feasibility fallback: if objective-weighted AL did not reach the feasible set,
+    // minimize pure squared inequality violation over `box_c` to locate a feasible point and
+    // warm-start a polish pass if one exists.
+    if !all_ineqs_ok || box_viol > TOL_TURNOVER {
+        let (w_feas, f_iters, _) = solve_spg(w_init, box_c, 260, 1e-8, |w_try| {
+            let mut fv = 0.0_f64;
+            let mut gv = DVector::<f64>::zeros(w_try.len());
+            for iq in ineqs {
+                let v = (iq.coeffs.dot(w_try) - iq.rhs).max(0.0);
+                if v > 0.0 {
+                    fv += 0.5 * v * v;
+                    gv += &iq.coeffs * v;
+                }
+            }
+            (fv, gv)
+        });
+        total_iters += f_iters;
+        let p1_ineqs_ok = ineqs
+            .iter()
+            .all(|iq| iq.coeffs.dot(&w_feas) - iq.rhs <= iq.tol);
+        let p1_box_viol = box_constraint_max_violation(&w_feas, box_c);
+        if p1_ineqs_ok && p1_box_viol <= TOL_TURNOVER {
+            // Warm-start a short AL polish from the Phase-I feasible point, keeping the
+            // Phase-I feasible witness if polish drifts outside tolerance.
+            let mut nu_p = vec![0.0_f64; m];
+            let mut rho_p = 100.0_f64;
+            let mut w_pol = w_feas.clone();
+            let mut pol_conv = false;
+            for _ in 0..8 {
+                let (w_new, iters, conv) = solve_spg(&w_pol, box_c, 160, 1e-8, |w_try| {
+                    let (mut f, mut g) = eval_goal_objective(
+                        goal,
+                        model,
+                        w_try,
+                        &box_c.w0,
+                        tc_rate,
+                        risk_aversion,
+                        objective_scenario_indices,
+                        box_c.min_gross,
+                    );
+                    for (j, ineq) in ineqs.iter().enumerate() {
+                        let viol = ineq.coeffs.dot(w_try) - ineq.rhs;
+                        let shifted = nu_p[j] + rho_p * viol;
+                        if shifted > 0.0 {
+                            f += (shifted * shifted - nu_p[j] * nu_p[j]) / (2.0 * rho_p);
+                            g += &ineq.coeffs * shifted;
+                        } else {
+                            f -= (nu_p[j] * nu_p[j]) / (2.0 * rho_p);
+                        }
+                    }
+                    (f, g)
+                });
+                total_iters += iters;
+                w_pol = w_new;
+                pol_conv = conv;
+                for (j, ineq) in ineqs.iter().enumerate() {
+                    let viol = ineq.coeffs.dot(&w_pol) - ineq.rhs;
+                    nu_p[j] = (nu_p[j] + rho_p * viol).max(0.0);
+                }
+                let ok_p = ineqs
+                    .iter()
+                    .all(|iq| iq.coeffs.dot(&w_pol) - iq.rhs <= iq.tol)
+                    && box_constraint_max_violation(&w_pol, box_c) <= TOL_TURNOVER;
+                if ok_p && conv {
+                    break;
+                }
+                rho_p = (rho_p * 3.0).min(1_000_000.0);
+            }
+            let pol_ok = ineqs
+                .iter()
+                .all(|iq| iq.coeffs.dot(&w_pol) - iq.rhs <= iq.tol)
+                && box_constraint_max_violation(&w_pol, box_c) <= TOL_TURNOVER;
+            if pol_ok {
+                w = w_pol;
+                last_converged = pol_conv;
+            } else {
+                w = w_feas;
+                last_converged = false;
+            }
+            all_ineqs_ok = true;
+            box_viol = box_constraint_max_violation(&w, box_c);
+        } else {
+            let p1_max = ineqs
+                .iter()
+                .map(|iq| (iq.coeffs.dot(&w_feas) - iq.rhs).max(0.0))
+                .fold(0.0_f64, f64::max)
+                .max(p1_box_viol);
+            let cur_max = ineqs
+                .iter()
+                .map(|iq| (iq.coeffs.dot(&w) - iq.rhs).max(0.0))
+                .fold(0.0_f64, f64::max)
+                .max(box_viol);
+            if p1_max < cur_max {
+                w = w_feas;
+                all_ineqs_ok = p1_ineqs_ok;
+                box_viol = p1_box_viol;
+                last_converged = false;
+            }
+        }
+    }
+
+    let max_ineq = ineqs
         .iter()
         .map(|iq| (iq.coeffs.dot(&w) - iq.rhs).max(0.0))
         .fold(0.0_f64, f64::max);
 
     SolveOutcome {
         weights: w,
-        feasible: max_viol <= FEASIBILITY_TOL,
+        feasible: all_ineqs_ok && box_viol <= TOL_TURNOVER,
+        converged: last_converged && all_ineqs_ok && box_viol <= TOL_TURNOVER,
         iterations: total_iters,
-        max_ineq_violation: max_viol,
+        max_ineq_violation: max_ineq.max(box_viol).max(0.0),
     }
 }
 
@@ -1169,34 +1893,57 @@ fn solve_for_goal(
 }
 
 /// Remove tiny dust positions (`0 < |w_i| < min_position_weight`, never touching locked tickers)
-/// and re-solve cleanly on the active subset; keeps the pre-cleanup solution if cleanup hurts feasibility.
+/// and re-solve cleanly on the active subset; keeps the pre-cleanup solution if cleanup hurts
+/// feasibility against the ORIGINAL constraints.
 #[allow(clippy::too_many_arguments)]
 fn cleanup_dust_positions(
     outcome: SolveOutcome,
     goal: OptimizationGoal,
     book_mode: OptimizationBookMode,
     model: &RiskModel,
-    box_c: &BoxConstraints,
+    orig_box: &BoxConstraints,
+    solve_box: &BoxConstraints,
     ineqs: &[LinearInequality],
     tc_rate: f64,
     explicit_risk_aversion: Option<f64>,
     objective_scenario_indices: &[usize],
     min_position_weight: f64,
     locked_set: &HashSet<String>,
+    excluded_set: &HashSet<String>,
+    requested_max_w: Option<f64>,
+    effective_max_w: f64,
+    requested_min_w: Option<f64>,
+    effective_min_w: f64,
+    warnings: &mut Vec<String>,
 ) -> SolveOutcome {
     if min_position_weight <= 1e-6 {
         return outcome;
     }
+    let pre_val = validate_weights_independently(
+        &outcome.weights,
+        &model.tickers,
+        orig_box,
+        ineqs,
+        locked_set,
+        excluded_set,
+        "continuous_solve",
+        requested_max_w,
+        effective_max_w,
+        requested_min_w,
+        effective_min_w,
+    );
     let n = model.tickers.len();
     let mut pruned_any = false;
-    let mut new_lower = box_c.lower.clone();
-    let mut new_upper = box_c.upper.clone();
+    let mut new_lower = solve_box.lower.clone();
+    let mut new_upper = solve_box.upper.clone();
 
     for i in 0..n {
         let w_i = outcome.weights[i];
+        let up = model.tickers[i].to_ascii_uppercase();
         if w_i.abs() > 1e-6
             && w_i.abs() < min_position_weight
-            && !locked_set.contains(&model.tickers[i])
+            && !locked_set.contains(&up)
+            && !excluded_set.contains(&up)
             && new_lower[i] <= 0.0
             && new_upper[i] >= 0.0
         {
@@ -1209,16 +1956,28 @@ fn cleanup_dust_positions(
         return outcome;
     }
 
-    let sum_l: f64 = new_lower.iter().sum();
-    let sum_u: f64 = new_upper.iter().sum();
-    if box_c.net_sum < sum_l - 1e-9 || box_c.net_sum > sum_u + 1e-9 {
+    // Check box-sum AND turnover lower bound BEFORE re-solving on the pruned support.
+    let Some(pruned_min_to) =
+        min_box_sum_turnover(&orig_box.w0, &new_lower, &new_upper, solve_box.net_sum)
+    else {
         return outcome;
+    };
+    if let Some(max_to) = orig_box.max_turnover {
+        if pre_val.feasible && pruned_min_to > max_to + TOL_TURNOVER {
+            warnings.push(format!(
+                "Skipped dust cleanup (min_position_weight={:.2}%): pruning tiny holdings would require at least {:.2}% turnover, exceeding the {:.2}% cap.",
+                min_position_weight * 100.0,
+                pruned_min_to * 100.0,
+                max_to * 100.0
+            ));
+            return outcome;
+        }
     }
 
     let cleaned_box = BoxConstraints {
         lower: new_lower,
         upper: new_upper,
-        ..box_c.clone()
+        ..solve_box.clone()
     };
     let mut re = solve_for_goal(
         goal,
@@ -1232,11 +1991,32 @@ fn cleanup_dust_positions(
     );
     re.iterations += outcome.iterations;
 
-    if (outcome.feasible && !re.feasible)
-        || (!outcome.feasible && re.max_ineq_violation > outcome.max_ineq_violation + 1e-3)
+    let post_val = validate_weights_independently(
+        &re.weights,
+        &model.tickers,
+        orig_box,
+        ineqs,
+        locked_set,
+        excluded_set,
+        "dust_cleanup",
+        requested_max_w,
+        effective_max_w,
+        requested_min_w,
+        effective_min_w,
+    );
+
+    if (pre_val.feasible && !post_val.feasible)
+        || (!pre_val.feasible && post_val.max_violation > pre_val.max_violation + 1e-6)
     {
+        if pre_val.feasible {
+            warnings.push(
+                "Skipped dust cleanup because pruning tiny positions would violate hard portfolio constraints."
+                    .to_string(),
+            );
+        }
         outcome
     } else {
+        re.feasible = post_val.feasible;
         re
     }
 }
@@ -1374,7 +2154,7 @@ fn summarize_portfolio(
 
     let mut holdings = IndexMap::new();
     for (i, t) in model.tickers.iter().enumerate() {
-        if w[i].abs() > 1e-6 {
+        if w[i].abs() > 1e-12 {
             holdings.insert(t.clone(), w[i]);
         }
     }
@@ -1459,7 +2239,17 @@ pub struct ExecutablePositionQuote {
     pub current_shares: Option<f64>,
     pub current_mtm_reporting: Option<f64>,
     pub account_scope: Option<String>,
+    pub owner_scope: Option<String>,
     pub binding_constraints: Vec<String>,
+}
+
+/// Per-account starting cash entry for independent account-level funding verification.
+#[derive(Debug, Clone)]
+pub struct AccountCashSeed {
+    pub account: String,
+    pub owner: Option<String>,
+    pub currency: String,
+    pub available_cash_reporting: f64,
 }
 
 /// Inputs for computing an executable share-quantity trade plan + post-rounding risk verification.
@@ -1471,22 +2261,31 @@ pub struct ExecutablePlanInput {
     pub min_trade_amount_reporting: f64,
     pub quotes: IndexMap<String, ExecutablePositionQuote>,
     pub household_notes: Vec<String>,
+    pub account_cash_seeds: Vec<AccountCashSeed>,
+    pub available_cash_only: bool,
+    pub owner_isolation: bool,
+    pub proxy_mappings: Vec<ProxyTradeMapping>,
+    /// True when the input book is weights-only (no actual recorded share/unit quantities).
+    pub is_hypothetical_weights: bool,
+    /// True when an explicit NAV was supplied (or actual holdings exist); when `false` on a
+    /// weights-only book, only hypothetical notionals are emitted without inventing share counts.
+    pub has_declared_nav: bool,
 }
 
 /// Default exchange lot size for executable share rounding.
 pub fn default_lot_size_for_ticker(ticker: &str, mode: ShareRoundingMode) -> f64 {
     let up = ticker.trim().to_ascii_uppercase();
-    if up == CASH_TICKER || up.starts_with("CASH:") {
+    if up == CASH_TICKER || up.starts_with("CASH:") || up.starts_with("CASH-") {
         return 1.0;
     }
     if up.ends_with("-USD") || up == "BTC" || up == "ETH" || up == "ETHX" {
         return match mode {
-            ShareRoundingMode::Integer => 0.0001,
-            ShareRoundingMode::ExchangeLot | ShareRoundingMode::Fractional => 0.0001,
+            ShareRoundingMode::Fractional => 1e-8,
+            ShareRoundingMode::Integer | ShareRoundingMode::ExchangeLot => 0.0001,
         };
     }
     match mode {
-        ShareRoundingMode::Fractional => 0.0001,
+        ShareRoundingMode::Fractional => 1e-8,
         ShareRoundingMode::Integer => 1.0,
         ShareRoundingMode::ExchangeLot => {
             if up.ends_with(".T") || up.ends_with(".SI") || up.ends_with(".HK") {
@@ -1514,7 +2313,7 @@ pub fn optimize_portfolio_math(
 
 /// Extended optimization entry point supporting arbitrary linear group constraints
 /// (tags, sectors, asset classes, currencies) and exact executable share-quantity plans
-/// with post-rounding volatility & stress recalculation.
+/// with independent post-solve, frontier, and post-rounding verification.
 pub fn optimize_portfolio_math_extended(
     input: &OptimizePortfolioInput<'_>,
     extra_group_bounds: &[GroupWeightBound],
@@ -1553,25 +2352,99 @@ pub fn optimize_portfolio_math_extended(
         )));
     }
 
+    // Strict input validation — reject malformed parameters instead of silently dropping/clamping.
+    if let Some(ra) = input.risk_aversion {
+        if !ra.is_finite() || ra <= 0.0 || ra > 100.0 {
+            return Err(NamiError::Validation(format!(
+                "risk_aversion must be finite and in (0, 100] (got {ra})."
+            )));
+        }
+    }
+    if !input.transaction_cost_bps.is_finite()
+        || input.transaction_cost_bps < 0.0
+        || input.transaction_cost_bps > 500.0
+    {
+        return Err(NamiError::Validation(format!(
+            "transaction_cost_bps must be finite and in [0, 500] (got {}).",
+            input.transaction_cost_bps
+        )));
+    }
+    if !input.min_position_weight.is_finite()
+        || input.min_position_weight < 0.0
+        || input.min_position_weight > 1.0
+    {
+        return Err(NamiError::Validation(format!(
+            "min_position_weight must be finite and in [0, 1] (got {}).",
+            input.min_position_weight
+        )));
+    }
+    if let Some(mw) = input.max_weight {
+        if !mw.is_finite() || mw <= 0.0 || mw > MAX_WEIGHT_BOUND_ABS {
+            return Err(NamiError::Validation(format!(
+                "max_weight must be finite and in (0, {MAX_WEIGHT_BOUND_ABS}] (got {mw})."
+            )));
+        }
+    }
+    if let Some(mn) = input.min_weight {
+        if !mn.is_finite() || mn.abs() > MAX_WEIGHT_BOUND_ABS {
+            return Err(NamiError::Validation(format!(
+                "min_weight must be finite and within ±{MAX_WEIGHT_BOUND_ABS} (got {mn})."
+            )));
+        }
+        if input.book_mode == OptimizationBookMode::LongOnly && mn < 0.0 {
+            return Err(NamiError::Validation(format!(
+                "min_weight ({:.2}%) cannot be negative in Long-only mode.",
+                mn * 100.0
+            )));
+        }
+    }
+    if let Some(to) = input.max_turnover {
+        if !to.is_finite() || to < 0.0 || to > 5.0 {
+            return Err(NamiError::Validation(format!(
+                "max_turnover must be finite and in [0, 5] (got {to})."
+            )));
+        }
+    }
+    if let Some(mg) = input.max_gross_exposure {
+        if !mg.is_finite() || mg <= 0.0 || mg > 5.0 {
+            return Err(NamiError::Validation(format!(
+                "max_gross_exposure must be finite and in (0, 5] (got {mg})."
+            )));
+        }
+        if input.book_mode == OptimizationBookMode::FundedLongShort && mg < 1.0 - 1e-9 {
+            return Err(NamiError::Validation(format!(
+                "max_gross_exposure ({:.1}%) must be at least 100% in Funded Long/Short mode.",
+                mg * 100.0
+            )));
+        }
+    }
+    if let Some(ml) = input.max_stress_loss {
+        if !ml.is_finite() || ml <= 0.0 || ml >= 1.0 {
+            return Err(NamiError::Validation(format!(
+                "max_stress_loss must be a positive decimal in (0, 1) (e.g. 0.15 for -15% floor; got {ml})."
+            )));
+        }
+    }
+
     // Build starting weight vector w0 aligned with universe_tickers.
     let mut w0 = DVector::<f64>::zeros(n);
     for (i, t) in input.universe_tickers.iter().enumerate() {
-        w0[i] = input.current_holdings.get(t).copied().unwrap_or(0.0);
+        let val = input.current_holdings.get(t).copied().unwrap_or(0.0);
+        if !val.is_finite() {
+            return Err(NamiError::Validation(format!(
+                "Starting weight for ticker '{t}' is not finite."
+            )));
+        }
+        w0[i] = val;
     }
 
-    let risk_aversion = input
-        .risk_aversion
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(DEFAULT_RISK_AVERSION);
-    let tc_bps = if input.transaction_cost_bps.is_finite() {
-        input.transaction_cost_bps.clamp(0.0, 500.0)
-    } else {
-        10.0
-    };
+    let risk_aversion = input.risk_aversion.unwrap_or(DEFAULT_RISK_AVERSION);
+    let tc_bps = input.transaction_cost_bps;
     let tc_rate = tc_bps / 10_000.0;
 
     let mut warnings: Vec<String> = Vec::new();
-    let mut diagnostics: Vec<OptimizerConstraintDiagnostic> = Vec::new();
+    let mut pre_diagnostics: Vec<OptimizerConstraintDiagnostic> = Vec::new();
+    let mut conflicting_constraints: Vec<String> = Vec::new();
 
     let model = build_risk_model(input, &w0, risk_aversion, &mut warnings)?;
 
@@ -1588,7 +2461,7 @@ pub fn optimize_portfolio_math_extended(
         .filter(|t| !t.is_empty())
         .collect();
 
-    // Default single-name bounds that never trap small portfolios into accidental infeasibility.
+    // Resolved default bounds — always disclosed separately from caller's requested bounds.
     let active_non_excluded = input
         .universe_tickers
         .iter()
@@ -1606,23 +2479,18 @@ pub fn optimize_portfolio_math_extended(
         OptimizationBookMode::FundedLongShort | OptimizationBookMode::DollarNeutral => -0.20,
     };
 
-    let global_max_w = input
-        .max_weight
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(default_max_w)
-        .clamp(0.01, 2.0);
-    let global_min_w = input
-        .min_weight
-        .filter(|v| v.is_finite())
-        .unwrap_or(default_min_w);
-    let global_min_w = if input.book_mode == OptimizationBookMode::LongOnly {
-        global_min_w.clamp(0.0, global_max_w)
-    } else {
-        global_min_w.clamp(-2.0, global_max_w)
-    };
+    let global_max_w = input.max_weight.unwrap_or(default_max_w);
+    let global_min_w = input.min_weight.unwrap_or(default_min_w);
+    if global_min_w > global_max_w {
+        return Err(NamiError::Validation(format!(
+            "min_weight ({:.2}%) exceeds effective max_weight ({:.2}%).",
+            global_min_w * 100.0,
+            global_max_w * 100.0
+        )));
+    }
 
-    let mut lower = DVector::<f64>::from_element(n, global_min_w);
-    let mut upper = DVector::<f64>::from_element(n, global_max_w);
+    let mut orig_lower = DVector::<f64>::from_element(n, global_min_w);
+    let mut orig_upper = DVector::<f64>::from_element(n, global_max_w);
 
     // Apply per-ticker bounds, exclusions, and locks.
     let ticker_bounds_upper: IndexMap<String, &OptimizerBound> = input
@@ -1631,68 +2499,207 @@ pub fn optimize_portfolio_math_extended(
         .map(|(k, v)| (k.trim().to_ascii_uppercase(), v))
         .collect();
 
+    let mut proven_infeasible = false;
     for (i, t) in input.universe_tickers.iter().enumerate() {
         let up = t.to_ascii_uppercase();
+        let tb_opt = ticker_bounds_upper.get(&up).copied();
+        let check_bound = |val: f64, kind: &str| -> Result<f64> {
+            if !val.is_finite() || val.abs() > MAX_WEIGHT_BOUND_ABS {
+                return Err(NamiError::Validation(format!(
+                    "Ticker '{up}' {kind} bound must be finite and within ±{:.0}%.",
+                    MAX_WEIGHT_BOUND_ABS * 100.0
+                )));
+            }
+            if input.book_mode == OptimizationBookMode::LongOnly && val < 0.0 {
+                return Err(NamiError::Validation(format!(
+                    "Ticker '{up}' {kind} bound ({:.1}%) cannot be negative in Long-only mode.",
+                    val * 100.0
+                )));
+            }
+            Ok(val)
+        };
+        // Validate explicit per-ticker bounds BEFORE checking locks/exclusions so conflicts are never overwritten.
+        let parsed_tb: Option<(Option<f64>, Option<f64>, Option<f64>)> = if let Some(b) = tb_opt {
+            let mn = match b.min {
+                Some(v) => Some(check_bound(v, "min")?),
+                None => None,
+            };
+            let mx = match b.max {
+                Some(v) => Some(check_bound(v, "max")?),
+                None => None,
+            };
+            let tg = match b.target {
+                Some(v) => Some(check_bound(v, "target")?),
+                None => None,
+            };
+            if let (Some(a), Some(c)) = (mn, mx) {
+                if a > c + 1e-12 {
+                    return Err(NamiError::Validation(format!(
+                        "Ticker '{up}' min bound ({:.2}%) exceeds max bound ({:.2}%).",
+                        a * 100.0,
+                        c * 100.0
+                    )));
+                }
+            }
+            if let Some(tv) = tg {
+                if let Some(a) = mn {
+                    if tv < a - TOL_BOX {
+                        return Err(NamiError::Validation(format!(
+                            "Ticker '{up}' target ({:.2}%) conflicts with min bound ({:.2}%).",
+                            tv * 100.0,
+                            a * 100.0
+                        )));
+                    }
+                }
+                if let Some(c) = mx {
+                    if tv > c + TOL_BOX {
+                        return Err(NamiError::Validation(format!(
+                            "Ticker '{up}' target ({:.2}%) conflicts with max bound ({:.2}%).",
+                            tv * 100.0,
+                            c * 100.0
+                        )));
+                    }
+                }
+            }
+            Some((mn, mx, tg))
+        } else {
+            None
+        };
+
         if locked_set.contains(&up) && excluded_set.contains(&up) {
-            warnings.push(format!(
-                "Ticker '{up}' was both locked and excluded; exclusion takes precedence."
-            ));
+            if w0[i].abs() > TOL_BOX {
+                proven_infeasible = true;
+                let msg = format!(
+                    "Ticker '{up}' is both locked at {:.2}% and excluded (0.0%).",
+                    w0[i] * 100.0
+                );
+                conflicting_constraints.push(format!("locked:{up} vs excluded:{up}"));
+                pre_diagnostics.push(OptimizerConstraintDiagnostic {
+                    constraint: format!("lock_vs_exclude:{up}"),
+                    status: "infeasible".to_string(),
+                    target: format!("locked {:.2}% and excluded 0.0%", w0[i] * 100.0),
+                    achieved: "conflict".to_string(),
+                    message: msg,
+                    requested_limit: Some(0.0),
+                    effective_limit: Some(0.0),
+                    achieved_value: Some(w0[i]),
+                    slack: Some(-w0[i].abs()),
+                    units: Some("weight_decimal".to_string()),
+                    stage: Some("pre_check".to_string()),
+                    reason: Some("locked_and_excluded_conflict".to_string()),
+                });
+            }
+            orig_lower[i] = 0.0;
+            orig_upper[i] = 0.0;
+            continue;
         }
         if excluded_set.contains(&up) {
-            lower[i] = 0.0;
-            upper[i] = 0.0;
+            if let Some((mn, mx, tg)) = parsed_tb {
+                let conflict = tg.is_some_and(|tv| tv.abs() > TOL_BOX)
+                    || mn.is_some_and(|a| a > TOL_BOX)
+                    || mx.is_some_and(|c| c < -TOL_BOX);
+                if conflict {
+                    proven_infeasible = true;
+                    let req = tg.or(mn).or(mx).unwrap_or(0.0);
+                    let msg = format!(
+                        "Proven infeasible: ticker '{up}' is excluded (0.0%) but ticker_bounds requires {:.2}%.",
+                        req * 100.0
+                    );
+                    conflicting_constraints.push(format!("excluded:{up} vs ticker_bounds:{up}"));
+                    pre_diagnostics.push(OptimizerConstraintDiagnostic {
+                        constraint: format!("exclude_vs_bound:{up}"),
+                        status: "infeasible".to_string(),
+                        target: format!("excluded 0.0% and ticker_bounds {:.2}%", req * 100.0),
+                        achieved: "conflict".to_string(),
+                        message: msg,
+                        requested_limit: Some(req),
+                        effective_limit: Some(0.0),
+                        achieved_value: Some(0.0),
+                        slack: Some(-req.abs()),
+                        units: Some("weight_decimal".to_string()),
+                        stage: Some("pre_check".to_string()),
+                        reason: Some("excluded_and_ticker_bound_conflict".to_string()),
+                    });
+                }
+            }
+            orig_lower[i] = 0.0;
+            orig_upper[i] = 0.0;
             continue;
         }
         if locked_set.contains(&up) {
-            lower[i] = w0[i];
-            upper[i] = w0[i];
+            if let Some((mn, mx, tg)) = parsed_tb {
+                let conflict_reason = if let Some(tv) = tg {
+                    if (tv - w0[i]).abs() > TOL_BOX {
+                        Some((tv, format!("target {:.2}%", tv * 100.0)))
+                    } else {
+                        None
+                    }
+                } else if let Some(a) = mn {
+                    if w0[i] < a - TOL_BOX {
+                        Some((a, format!("min {:.2}%", a * 100.0)))
+                    } else {
+                        None
+                    }
+                } else if let Some(c) = mx {
+                    if w0[i] > c + TOL_BOX {
+                        Some((c, format!("max {:.2}%", c * 100.0)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((lim, desc)) = conflict_reason {
+                    proven_infeasible = true;
+                    let msg = format!(
+                        "Proven infeasible: ticker '{up}' is locked at {:.2}% which conflicts with ticker_bounds {desc}.",
+                        w0[i] * 100.0
+                    );
+                    conflicting_constraints
+                        .push(format!("locked:{up} vs ticker_bounds:{up} ({desc})"));
+                    pre_diagnostics.push(OptimizerConstraintDiagnostic {
+                        constraint: format!("lock_vs_bound:{up}"),
+                        status: "infeasible".to_string(),
+                        target: format!("locked {:.2}% and {desc}", w0[i] * 100.0),
+                        achieved: format!("{:.2}%", w0[i] * 100.0),
+                        message: msg,
+                        requested_limit: Some(lim),
+                        effective_limit: Some(w0[i]),
+                        achieved_value: Some(w0[i]),
+                        slack: Some(-(w0[i] - lim).abs()),
+                        units: Some("weight_decimal".to_string()),
+                        stage: Some("pre_check".to_string()),
+                        reason: Some("locked_and_ticker_bound_conflict".to_string()),
+                    });
+                }
+            }
+            orig_lower[i] = w0[i];
+            orig_upper[i] = w0[i];
             continue;
         }
-        if let Some(b) = ticker_bounds_upper.get(&up) {
-            let check_bound = |val: f64, kind: &str| -> Result<f64> {
-                if !val.is_finite() || val.abs() > MAX_WEIGHT_BOUND_ABS {
-                    return Err(NamiError::Validation(format!(
-                        "Ticker '{up}' {kind} bound must be finite and within ±{:.0}%.",
-                        MAX_WEIGHT_BOUND_ABS * 100.0
-                    )));
-                }
-                if input.book_mode == OptimizationBookMode::LongOnly && val < 0.0 {
-                    return Err(NamiError::Validation(format!(
-                        "Ticker '{up}' {kind} bound ({:.1}%) cannot be negative in Long-only mode.",
-                        val * 100.0
-                    )));
-                }
-                Ok(val)
-            };
-            if let Some(t_val) = b.target {
-                let tv = check_bound(t_val, "target")?;
-                lower[i] = tv;
-                upper[i] = tv;
+        if let Some((mn, mx, tg)) = parsed_tb {
+            if let Some(tv) = tg {
+                orig_lower[i] = tv;
+                orig_upper[i] = tv;
             } else {
-                if let Some(mn) = b.min {
-                    let mv = check_bound(mn, "min")?;
-                    lower[i] = if input.book_mode == OptimizationBookMode::LongOnly {
-                        mv.max(0.0)
-                    } else {
-                        mv
-                    };
+                if let Some(a) = mn {
+                    orig_lower[i] = a;
                 }
-                if let Some(mx) = b.max {
-                    upper[i] = check_bound(mx, "max")?;
+                if let Some(c) = mx {
+                    orig_upper[i] = c;
                 }
-                if lower[i] > upper[i] {
+                if orig_lower[i] > orig_upper[i] + 1e-12 {
                     return Err(NamiError::Validation(format!(
-                        "Ticker '{up}' min bound ({:.1}%) exceeds max bound ({:.1}%).",
-                        lower[i] * 100.0,
-                        upper[i] * 100.0
+                        "Ticker '{up}' effective min bound ({:.2}%) exceeds max bound ({:.2}%).",
+                        orig_lower[i] * 100.0,
+                        orig_upper[i] * 100.0
                     )));
                 }
             }
         }
-        // CASH cannot be shorted in LongOnly or unintentionally leveraged above 100%.
         if model.is_cash[i] && input.book_mode == OptimizationBookMode::LongOnly {
-            lower[i] = lower[i].max(0.0);
-            upper[i] = upper[i].max(lower[i]);
+            orig_lower[i] = orig_lower[i].max(0.0);
+            orig_upper[i] = orig_upper[i].max(orig_lower[i]);
         }
     }
 
@@ -1701,94 +2708,291 @@ pub fn optimize_portfolio_math_extended(
         OptimizationBookMode::DollarNeutral => 0.0,
     };
 
-    // Pre-solve box-sum feasibility check with clear human-readable diagnosis & soft relaxation!
-    let mut pre_feasible = true;
-    let sum_l: f64 = lower.iter().sum();
-    let sum_u: f64 = upper.iter().sum();
-    if sum_u < net_sum - 1e-6 {
-        pre_feasible = false;
-        let min_needed = if active_non_excluded > 0 {
-            net_sum / (active_non_excluded as f64)
-        } else {
-            1.0
-        };
-        diagnostics.push(OptimizerConstraintDiagnostic {
-            constraint: "max_weight".to_string(),
-            status: "relaxed".to_string(),
-            target: format!("<= {:.1}% per holding", global_max_w * 100.0),
-            achieved: format!("Relaxed to {:.1}% so weights can sum to {:.0}%", min_needed * 100.0, net_sum * 100.0),
-            message: format!(
-                "Maximum single-position weight ({:.1}%) across {} eligible holdings can sum to at most {:.1}%, below the {:.0}% target. Raise max_weight to at least {:.1}% or add candidate tickers.",
-                global_max_w * 100.0,
-                active_non_excluded,
-                sum_u * 100.0,
-                net_sum * 100.0,
-                (min_needed * 100.0).ceil()
-            ),
-        });
-        // Soft-relax unlocked, non-excluded upper bounds proportionally so solver returns closest feasible book.
-        for i in 0..n {
-            let up = input.universe_tickers[i].to_ascii_uppercase();
-            if !locked_set.contains(&up) && !excluded_set.contains(&up) {
-                upper[i] = upper[i].max(min_needed + 0.02);
-            }
-        }
-    } else if sum_l > net_sum + 1e-6 {
-        pre_feasible = false;
-        diagnostics.push(OptimizerConstraintDiagnostic {
-            constraint: "min_weight".to_string(),
-            status: "relaxed".to_string(),
-            target: format!("sum(min_weight) = {:.1}%", sum_l * 100.0),
-            achieved: format!("Relaxed lower bounds so weights can sum to {:.0}%", net_sum * 100.0),
-            message: format!(
-                "Minimum position weights sum to {:.1}%, exceeding the {:.0}% net-exposure target. Lower min_weight or unlock holdings.",
-                sum_l * 100.0,
-                net_sum * 100.0
-            ),
-        });
-        for i in 0..n {
-            let up = input.universe_tickers[i].to_ascii_uppercase();
-            if !locked_set.contains(&up) && !excluded_set.contains(&up) {
-                lower[i] = if input.book_mode == OptimizationBookMode::LongOnly {
-                    0.0
-                } else {
-                    lower[i].min(-0.25)
-                };
-                upper[i] = upper[i].max(lower[i]);
-            }
-        }
-    }
-
     let current_gross: f64 = w0.iter().map(|x| x.abs()).sum();
     let max_gross = match input.book_mode {
         OptimizationBookMode::LongOnly => None,
-        OptimizationBookMode::FundedLongShort => {
-            Some(input.max_gross_exposure.unwrap_or(1.6).clamp(1.0, 5.0))
-        }
+        OptimizationBookMode::FundedLongShort => Some(input.max_gross_exposure.unwrap_or(1.6)),
         OptimizationBookMode::DollarNeutral => Some(
             input
                 .max_gross_exposure
-                .unwrap_or_else(|| current_gross.clamp(1.0, 2.0))
-                .clamp(0.20, 5.0),
+                .unwrap_or_else(|| current_gross.clamp(1.0, 2.0)),
         ),
     };
     let min_gross = match input.book_mode {
         OptimizationBookMode::DollarNeutral => Some(max_gross.unwrap_or(1.0) * 0.95),
         _ => None,
     };
+    let max_turnover = input.max_turnover;
 
-    let max_turnover = input
-        .max_turnover
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|v| v.clamp(0.0, 5.0));
+    let requested_constraints = OptimizerConstraintSummary {
+        max_weight: input.max_weight,
+        min_weight: input.min_weight,
+        max_gross_exposure: input.max_gross_exposure,
+        max_turnover: input.max_turnover,
+        min_position_weight: input.min_position_weight,
+        transaction_cost_bps: input.transaction_cost_bps,
+        max_stress_loss: input.max_stress_loss,
+        net_exposure_target: net_sum,
+        default_max_weight_applied: false,
+        default_min_weight_applied: false,
+        turnover_definition: TURNOVER_DEFINITION.to_string(),
+    };
+    let effective_constraints = OptimizerConstraintSummary {
+        max_weight: Some(global_max_w),
+        min_weight: Some(global_min_w),
+        max_gross_exposure: max_gross,
+        max_turnover,
+        min_position_weight: input.min_position_weight,
+        transaction_cost_bps: tc_bps,
+        max_stress_loss: input.max_stress_loss,
+        net_exposure_target: net_sum,
+        default_max_weight_applied: input.max_weight.is_none(),
+        default_min_weight_applied: input.min_weight.is_none(),
+        turnover_definition: TURNOVER_DEFINITION.to_string(),
+    };
 
-    let box_c = BoxConstraints {
-        lower,
-        upper,
+    // Keep ORIGINAL constraints untouched for independent validation; build a separate
+    // relaxed `solve_box` ONLY if proven infeasible so we can return a clearly labeled
+    // relaxed illustration without ever claiming feasibility or hiding violations.
+    let orig_box = BoxConstraints {
+        lower: orig_lower.clone(),
+        upper: orig_upper.clone(),
         net_sum,
         max_gross,
         min_gross,
         max_turnover,
+        w0: w0.clone(),
+    };
+    let mut solve_lower = orig_lower.clone();
+    let mut solve_upper = orig_upper.clone();
+    let mut solve_max_turnover = max_turnover;
+
+    // Pre-solve exact mathematical feasibility certificates.
+    let sum_l: f64 = orig_lower.iter().sum();
+    let sum_u: f64 = orig_upper.iter().sum();
+    if sum_u < net_sum - TOL_NET_SUM {
+        proven_infeasible = true;
+        let min_needed = if active_non_excluded > 0 {
+            net_sum / (active_non_excluded as f64)
+        } else {
+            1.0
+        };
+        conflicting_constraints.push(format!(
+            "max_weight ({:.2}% across {} active names sums to {:.2}% < {:.2}% net target)",
+            global_max_w * 100.0,
+            active_non_excluded,
+            sum_u * 100.0,
+            net_sum * 100.0
+        ));
+        pre_diagnostics.push(OptimizerConstraintDiagnostic {
+            constraint: "max_weight".to_string(),
+            status: "infeasible".to_string(),
+            target: format!("<= {:.2}% per holding", global_max_w * 100.0),
+            achieved: format!(
+                "Sum of upper bounds = {:.2}% (need {:.2}%)",
+                sum_u * 100.0,
+                net_sum * 100.0
+            ),
+            message: format!(
+                "Proven infeasible: single-position cap ({:.2}%{}) across {} eligible holdings can sum to at most {:.2}%, below the {:.0}% net target. Raise max_weight to at least {:.2}% or add candidate tickers.",
+                global_max_w * 100.0,
+                if input.max_weight.is_none() { " default" } else { "" },
+                active_non_excluded,
+                sum_u * 100.0,
+                net_sum * 100.0,
+                min_needed * 100.0
+            ),
+            requested_limit: input.max_weight,
+            effective_limit: Some(global_max_w),
+            achieved_value: Some(sum_u),
+            slack: Some(sum_u - net_sum),
+            units: Some("weight_decimal".to_string()),
+            stage: Some("pre_check".to_string()),
+            reason: Some("sum_upper_below_net_target".to_string()),
+        });
+        for i in 0..n {
+            let up = input.universe_tickers[i].to_ascii_uppercase();
+            if !locked_set.contains(&up) && !excluded_set.contains(&up) {
+                solve_upper[i] = solve_upper[i].max(min_needed + 0.02);
+            }
+        }
+    } else if sum_l > net_sum + TOL_NET_SUM {
+        proven_infeasible = true;
+        conflicting_constraints.push(format!(
+            "min_weight (sum of lower bounds {:.2}% > {:.2}% net target)",
+            sum_l * 100.0,
+            net_sum * 100.0
+        ));
+        pre_diagnostics.push(OptimizerConstraintDiagnostic {
+            constraint: "min_weight".to_string(),
+            status: "infeasible".to_string(),
+            target: format!("sum(lower) <= {:.2}%", net_sum * 100.0),
+            achieved: format!("{:.2}%", sum_l * 100.0),
+            message: format!(
+                "Proven infeasible: minimum position weights sum to {:.2}%, exceeding the {:.0}% net-exposure target. Lower min_weight or unlock holdings.",
+                sum_l * 100.0,
+                net_sum * 100.0
+            ),
+            requested_limit: input.min_weight,
+            effective_limit: Some(global_min_w),
+            achieved_value: Some(sum_l),
+            slack: Some(net_sum - sum_l),
+            units: Some("weight_decimal".to_string()),
+            stage: Some("pre_check".to_string()),
+            reason: Some("sum_lower_above_net_target".to_string()),
+        });
+        for i in 0..n {
+            let up = input.universe_tickers[i].to_ascii_uppercase();
+            if !locked_set.contains(&up) && !excluded_set.contains(&up) {
+                solve_lower[i] = if input.book_mode == OptimizationBookMode::LongOnly {
+                    0.0
+                } else {
+                    solve_lower[i].min(-0.25)
+                };
+                solve_upper[i] = solve_upper[i].max(solve_lower[i]);
+            }
+        }
+    }
+
+    // Exact analytical minimum one-way turnover for Box ∩ NetSum (and valid lower bound when
+    // additional linear factor/group/stress or gross constraints are present).
+    let has_extra_constraints = !input.factor_bounds.is_empty()
+        || !extra_group_bounds.is_empty()
+        || input.max_stress_loss.is_some()
+        || max_gross.is_some();
+    let min_required_turnover = min_box_sum_turnover(&w0, &orig_lower, &orig_upper, net_sum);
+    if let (Some(req_to), Some(min_to)) = (max_turnover, min_required_turnover) {
+        if min_to > req_to + TOL_TURNOVER {
+            proven_infeasible = true;
+            let gap_pp = (min_to - req_to) * 100.0;
+            let bound_kind = if has_extra_constraints {
+                "lower bound on required one-way turnover"
+            } else {
+                "exact minimum required one-way turnover"
+            };
+            let mut offenders: Vec<String> = Vec::new();
+            for i in 0..n {
+                if w0[i] > orig_upper[i] + TOL_BOX {
+                    offenders.push(format!(
+                        "{} ({:.2}% > {:.2}% cap)",
+                        model.tickers[i],
+                        w0[i] * 100.0,
+                        orig_upper[i] * 100.0
+                    ));
+                } else if w0[i] < orig_lower[i] - TOL_BOX {
+                    offenders.push(format!(
+                        "{} ({:.2}% < {:.2}% floor)",
+                        model.tickers[i],
+                        w0[i] * 100.0,
+                        orig_lower[i] * 100.0
+                    ));
+                }
+            }
+            let cap_source = if input.max_weight.is_none() {
+                format!("default max_weight ({:.2}%)", global_max_w * 100.0)
+            } else {
+                format!("max_weight ({:.2}%)", global_max_w * 100.0)
+            };
+            conflicting_constraints.push(format!(
+                "max_turnover <= {:.2}% conflicts with {} ({}: {:.2}%, gap: {:.2} percentage points{})",
+                req_to * 100.0,
+                cap_source,
+                bound_kind,
+                min_to * 100.0,
+                gap_pp,
+                if offenders.is_empty() {
+                    String::new()
+                } else {
+                    format!("; positions outside bounds: {}", offenders.join(", "))
+                }
+            ));
+            pre_diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: "max_turnover_vs_bounds".to_string(),
+                status: "infeasible".to_string(),
+                target: format!("max_turnover <= {:.2}%", req_to * 100.0),
+                achieved: format!(
+                    "{} = {:.2}% (gap +{:.2} pp)",
+                    if has_extra_constraints {
+                        "minimum turnover lower bound"
+                    } else {
+                        "exact minimum required turnover"
+                    },
+                    min_to * 100.0,
+                    gap_pp
+                ),
+                message: format!(
+                    "Proven infeasible: satisfying {} requires at least {:.2}% one-way turnover ({}, {}), which exceeds the requested {:.2}% turnover cap by {:.2} percentage points. Raise max_turnover to at least {:.2}% or widen position bounds.",
+                    cap_source,
+                    min_to * 100.0,
+                    if has_extra_constraints {
+                        "box/net lower bound"
+                    } else {
+                        "exact box/net minimum"
+                    },
+                    if offenders.is_empty() {
+                        "net exposure adjustment".to_string()
+                    } else {
+                        offenders.join(", ")
+                    },
+                    req_to * 100.0,
+                    gap_pp,
+                    min_to * 100.0
+                ),
+                requested_limit: Some(req_to),
+                effective_limit: Some(min_to),
+                achieved_value: Some(min_to),
+                slack: Some(req_to - min_to),
+                units: Some("weight_decimal".to_string()),
+                stage: Some("pre_check".to_string()),
+                reason: Some("min_turnover_exceeds_cap".to_string()),
+            });
+            // For the explicitly labeled relaxed illustration only, solve at `min_to` so the
+            // user can see the closest box-valid portfolio while `feasible = false` & `trade_ready = false`.
+            solve_max_turnover = Some(min_to);
+        }
+    }
+
+    // Check max_gross lower bound against Box ∩ NetSum.
+    if let Some(mg) = max_gross {
+        let zeros = DVector::<f64>::zeros(n);
+        if let Some(min_gross_possible) = min_box_sum_l1(&zeros, &orig_lower, &orig_upper, net_sum)
+        {
+            if min_gross_possible > mg + TOL_GROSS {
+                proven_infeasible = true;
+                conflicting_constraints.push(format!(
+                    "max_gross_exposure <= {:.2}% conflicts with bounds (minimum possible gross = {:.2}%)",
+                    mg * 100.0,
+                    min_gross_possible * 100.0
+                ));
+                pre_diagnostics.push(OptimizerConstraintDiagnostic {
+                    constraint: "max_gross_exposure".to_string(),
+                    status: "infeasible".to_string(),
+                    target: format!("<= {:.2}%", mg * 100.0),
+                    achieved: format!("minimum possible gross = {:.2}%", min_gross_possible * 100.0),
+                    message: format!(
+                        "Proven infeasible: bounds require gross exposure >= {:.2}%, exceeding max_gross_exposure {:.2}%.",
+                        min_gross_possible * 100.0,
+                        mg * 100.0
+                    ),
+                    requested_limit: input.max_gross_exposure,
+                    effective_limit: Some(mg),
+                    achieved_value: Some(min_gross_possible),
+                    slack: Some(mg - min_gross_possible),
+                    units: Some("weight_decimal".to_string()),
+                    stage: Some("pre_check".to_string()),
+                    reason: Some("min_gross_exceeds_cap".to_string()),
+                });
+            }
+        }
+    }
+
+    let solve_box = BoxConstraints {
+        lower: solve_lower,
+        upper: solve_upper,
+        net_sum,
+        max_gross,
+        min_gross,
+        max_turnover: solve_max_turnover,
         w0: w0.clone(),
     };
 
@@ -1801,7 +3005,7 @@ pub fn optimize_portfolio_math_extended(
         .map(|(i, _)| i)
         .collect();
 
-    // Build linear inequalities: factor bounds + stress loss floor.
+    // Build linear inequalities: factor bounds, group/tag/sector/currency/owner bounds, stress floors.
     let mut ineqs: Vec<LinearInequality> = Vec::new();
     let factor_idx: IndexMap<String, usize> = model
         .factors
@@ -1817,45 +3021,58 @@ pub fn optimize_portfolio_math_extended(
             continue;
         };
         let row = DVector::from_fn(n, |j, _| model.b_abs[(fi, j)]);
-        if let Some(target) = bound
-            .target
-            .filter(|v| v.is_finite())
-            .map(|v| v.clamp(-MAX_FACTOR_BOUND_ABS, MAX_FACTOR_BOUND_ABS))
-        {
-            let tol = 0.005;
+        if let Some(target) = bound.target {
+            if !target.is_finite() || target.abs() > MAX_FACTOR_BOUND_ABS {
+                return Err(NamiError::Validation(format!(
+                    "Factor '{fk}' target ({target}) must be finite and within ±{MAX_FACTOR_BOUND_ABS}."
+                )));
+            }
+            let tol_band = 0.005;
             ineqs.push(LinearInequality {
-                label: format!("Factor {fk} target"),
+                label: format!("Factor {fk} target (upper)"),
                 target_desc: format!("{target:+.2}"),
                 coeffs: row.clone(),
-                rhs: target + tol,
+                rhs: target + tol_band,
                 report_scale: 1.0,
                 is_percent: false,
+                tol: TOL_FACTOR,
+                units: "factor_beta",
+                requested_limit: target,
             });
             ineqs.push(LinearInequality {
-                label: format!("Factor {fk} target"),
+                label: format!("Factor {fk} target (lower)"),
                 target_desc: format!("{target:+.2}"),
                 coeffs: -row.clone(),
-                rhs: -(target - tol),
+                rhs: -(target - tol_band),
                 report_scale: -1.0,
                 is_percent: false,
+                tol: TOL_FACTOR,
+                units: "factor_beta",
+                requested_limit: target,
             });
         } else {
-            let clamped_mn = bound
-                .min
-                .filter(|v| v.is_finite())
-                .map(|v| v.clamp(-MAX_FACTOR_BOUND_ABS, MAX_FACTOR_BOUND_ABS));
-            let clamped_mx = bound
-                .max
-                .filter(|v| v.is_finite())
-                .map(|v| v.clamp(-MAX_FACTOR_BOUND_ABS, MAX_FACTOR_BOUND_ABS));
-            if let (Some(mn), Some(mx)) = (clamped_mn, clamped_mx) {
+            if let Some(mn) = bound.min {
+                if !mn.is_finite() || mn.abs() > MAX_FACTOR_BOUND_ABS {
+                    return Err(NamiError::Validation(format!(
+                        "Factor '{fk}' min bound ({mn}) must be finite and within ±{MAX_FACTOR_BOUND_ABS}."
+                    )));
+                }
+            }
+            if let Some(mx) = bound.max {
+                if !mx.is_finite() || mx.abs() > MAX_FACTOR_BOUND_ABS {
+                    return Err(NamiError::Validation(format!(
+                        "Factor '{fk}' max bound ({mx}) must be finite and within ±{MAX_FACTOR_BOUND_ABS}."
+                    )));
+                }
+            }
+            if let (Some(mn), Some(mx)) = (bound.min, bound.max) {
                 if mn > mx {
                     return Err(NamiError::Validation(format!(
                         "Factor '{fk}' min bound ({mn:+.2}) exceeds max bound ({mx:+.2})."
                     )));
                 }
             }
-            if let Some(mx) = clamped_mx {
+            if let Some(mx) = bound.max {
                 ineqs.push(LinearInequality {
                     label: format!("Factor {fk} max"),
                     target_desc: format!("<= {mx:+.2}"),
@@ -1863,9 +3080,12 @@ pub fn optimize_portfolio_math_extended(
                     rhs: mx,
                     report_scale: 1.0,
                     is_percent: false,
+                    tol: TOL_FACTOR,
+                    units: "factor_beta",
+                    requested_limit: mx,
                 });
             }
-            if let Some(mn) = clamped_mn {
+            if let Some(mn) = bound.min {
                 ineqs.push(LinearInequality {
                     label: format!("Factor {fk} min"),
                     target_desc: format!(">= {mn:+.2}"),
@@ -1873,13 +3093,15 @@ pub fn optimize_portfolio_math_extended(
                     rhs: -mn,
                     report_scale: -1.0,
                     is_percent: false,
+                    tol: TOL_FACTOR,
+                    units: "factor_beta",
+                    requested_limit: mn,
                 });
             }
         }
     }
 
-    // Apply arbitrary group linear bounds (tags, sectors, asset classes, currencies).
-    // Overlapping tags are handled cleanly because each group is an independent linear row.
+    // Apply arbitrary group linear bounds (tags, sectors, asset classes, currencies, owners).
     let ticker_idx_upper: IndexMap<String, usize> = model
         .tickers
         .iter()
@@ -1898,30 +3120,45 @@ pub fn optimize_portfolio_math_extended(
         if matched == 0 {
             continue;
         }
+        if let (Some(mn), Some(mx)) = (gb.min_weight, gb.max_weight) {
+            if mn > mx + 1e-12 {
+                return Err(NamiError::Validation(format!(
+                    "Group bound '{}' min ({:.2}%) exceeds max ({:.2}%).",
+                    gb.label,
+                    mn * 100.0,
+                    mx * 100.0
+                )));
+            }
+        }
         if let Some(mx) = gb.max_weight.filter(|v| v.is_finite()) {
             ineqs.push(LinearInequality {
                 label: format!("{} max", gb.label),
-                target_desc: format!("<= {:.1}%", mx * 100.0),
+                target_desc: format!("<= {:.2}%", mx * 100.0),
                 coeffs: row.clone(),
                 rhs: mx,
                 report_scale: 1.0,
                 is_percent: true,
+                tol: TOL_GROUP_WEIGHT,
+                units: "weight_decimal",
+                requested_limit: mx,
             });
         }
         if let Some(mn) = gb.min_weight.filter(|v| v.is_finite()) {
             ineqs.push(LinearInequality {
                 label: format!("{} min", gb.label),
-                target_desc: format!(">= {:.1}%", mn * 100.0),
+                target_desc: format!(">= {:.2}%", mn * 100.0),
                 coeffs: -row,
                 rhs: -mn,
                 report_scale: -1.0,
                 is_percent: true,
+                tol: TOL_GROUP_WEIGHT,
+                units: "weight_decimal",
+                requested_limit: mn,
             });
         }
     }
 
-    if let Some(max_loss) = input.max_stress_loss.filter(|v| v.is_finite() && *v > 0.0) {
-        let loss_cap = max_loss.abs().clamp(0.01, 0.95);
+    if let Some(max_loss) = input.max_stress_loss {
         let floor_indices: Vec<usize> = if objective_scenario_indices.is_empty() {
             (0..input.scenarios.len()).collect()
         } else {
@@ -1929,14 +3166,16 @@ pub fn optimize_portfolio_math_extended(
         };
         for idx in floor_indices {
             let sc = &input.scenarios[idx];
-            // -r_m^T w <= loss_cap  <=>  pnl_m(w) >= -loss_cap
             ineqs.push(LinearInequality {
                 label: format!("Stress floor ({})", sc.name),
-                target_desc: format!(">= -{:.1}%", loss_cap * 100.0),
+                target_desc: format!(">= -{:.2}%", max_loss * 100.0),
                 coeffs: -model.scenario_returns[idx].clone(),
-                rhs: loss_cap,
+                rhs: max_loss,
                 report_scale: -1.0,
                 is_percent: true,
+                tol: TOL_STRESS,
+                units: "return_decimal",
+                requested_limit: -max_loss,
             });
         }
     }
@@ -1954,12 +3193,12 @@ pub fn optimize_portfolio_math_extended(
         );
     }
 
-    // Solve primary optimization problem + optional dust cleanup.
+    // Solve primary optimization problem + feasibility-preserving dust cleanup.
     let raw_outcome = solve_for_goal(
         input.goal,
         input.book_mode,
         &model,
-        &box_c,
+        &solve_box,
         &ineqs,
         tc_rate,
         input.risk_aversion,
@@ -1970,61 +3209,59 @@ pub fn optimize_portfolio_math_extended(
         input.goal,
         input.book_mode,
         &model,
-        &box_c,
+        &orig_box,
+        &solve_box,
         &ineqs,
         tc_rate,
         input.risk_aversion,
         &objective_scenario_indices,
         input.min_position_weight,
         &locked_set,
+        &excluded_set,
+        input.max_weight,
+        global_max_w,
+        input.min_weight,
+        global_min_w,
+        &mut warnings,
     );
 
-    let feasible = pre_feasible && outcome.feasible;
     let w_opt = &outcome.weights;
 
-    // Record human-readable diagnostics for every linear constraint.
-    for iq in &ineqs {
-        let viol = iq.coeffs.dot(w_opt) - iq.rhs;
-        let achieved_val = iq.report_scale * iq.coeffs.dot(w_opt);
-        let achieved_str = if iq.is_percent {
-            format!("{:+.1}%", achieved_val * 100.0)
-        } else {
-            format!("{achieved_val:+.2}")
-        };
-        if viol > FEASIBILITY_TOL {
-            diagnostics.push(OptimizerConstraintDiagnostic {
-                constraint: iq.label.clone(),
-                status: "relaxed".to_string(),
-                target: iq.target_desc.clone(),
-                achieved: achieved_str.clone(),
-                message: format!(
-                    "{} could not be fully satisfied under current weight/turnover limits (target {}, closest feasible {}). Consider increasing max_turnover, widening max_weight, or adding liquid hedges.",
-                    iq.label, iq.target_desc, achieved_str
-                ),
-            });
-        } else if viol > -0.01 {
-            diagnostics.push(OptimizerConstraintDiagnostic {
-                constraint: iq.label.clone(),
-                status: "binding".to_string(),
-                target: iq.target_desc.clone(),
-                achieved: achieved_str.clone(),
-                message: format!("{} is active at {}.", iq.label, achieved_str),
-            });
-        } else {
-            diagnostics.push(OptimizerConstraintDiagnostic {
-                constraint: iq.label.clone(),
-                status: "satisfied".to_string(),
-                target: iq.target_desc.clone(),
-                achieved: achieved_str.clone(),
-                message: format!("{} satisfied ({}).", iq.label, achieved_str),
-            });
+    // Shared independent final validation against ORIGINAL requested/effective hard constraints!
+    let final_val = validate_weights_independently(
+        w_opt,
+        &model.tickers,
+        &orig_box,
+        &ineqs,
+        &locked_set,
+        &excluded_set,
+        "continuous_solve",
+        input.max_weight,
+        global_max_w,
+        input.min_weight,
+        global_min_w,
+    );
+
+    let feasible = !proven_infeasible && final_val.feasible;
+    let converged = outcome.converged && feasible;
+    let mut diagnostics = pre_diagnostics;
+    diagnostics.extend(final_val.diagnostics);
+    for c in final_val.conflicting {
+        if !conflicting_constraints.contains(&c) {
+            conflicting_constraints.push(c);
         }
+    }
+    if !feasible {
+        warnings.push(
+            "Returned weights are a RELAXED ILLUSTRATION ONLY because the requested hard constraints could not all be satisfied; blocked from trade-ready export and save-as-target."
+                .to_string(),
+        );
     }
 
     let (current_summary, cur_mrc, cur_pcr) = summarize_portfolio(&model, &w0, input.scenarios);
     let (opt_summary, opt_mrc, opt_pcr) = summarize_portfolio(&model, w_opt, input.scenarios);
 
-    let turnover_one_way: f64 = 0.5 * (w_opt - &w0).iter().map(|x| x.abs()).sum::<f64>();
+    let turnover_one_way = final_val.turnover_one_way;
     let estimated_cost_bps = turnover_one_way * tc_bps;
     let estimated_cost_usd = input
         .portfolio_nav
@@ -2032,17 +3269,16 @@ pub fn optimize_portfolio_math_extended(
         .map(|nav| nav * (estimated_cost_bps / 10_000.0));
 
     // Price each frontier selection against the same starting portfolio.
-    let point_detail = |w_opt: &DVector<f64>,
+    let point_detail = |w_pt: &DVector<f64>,
                         summary: OptimizerPortfolioSummary,
-                        opt_mrc: &DVector<f64>,
-                        opt_pcr: &DVector<f64>| {
+                        pt_mrc: &DVector<f64>,
+                        pt_pcr: &DVector<f64>| {
         let mut trades: Vec<OptimizerTradeRow> = Vec::with_capacity(n);
         for i in 0..n {
             let cw = w0[i];
-            let ow = if w_opt[i].abs() < 1e-6 { 0.0 } else { w_opt[i] };
+            let ow = if w_pt[i].abs() < 1e-12 { 0.0 } else { w_pt[i] };
             let dw = ow - cw;
             let is_cand = input.candidate_tickers.contains(&model.tickers[i]);
-            // Omit unused candidates that stayed at 0%.
             if is_cand && cw.abs() < 1e-6 && ow.abs() < 1e-6 {
                 continue;
             }
@@ -2072,8 +3308,8 @@ pub fn optimize_portfolio_math_extended(
                 optimized_weight: ow,
                 delta_weight: dw,
                 current_risk_share: cur_pcr[i],
-                optimized_risk_share: opt_pcr[i],
-                marginal_risk: opt_mrc[i],
+                optimized_risk_share: pt_pcr[i],
+                marginal_risk: pt_mrc[i],
                 implied_return_annual: model.expected_returns[i],
                 notional_delta_usd,
                 action: action.to_string(),
@@ -2091,14 +3327,13 @@ pub fn optimize_portfolio_math_extended(
                 })
         });
 
-        // Stress Pack + custom scenario before/after comparison.
         let mut stress_comparison: Vec<OptimizerStressComparisonRow> = Vec::new();
         for (idx, sc) in input.scenarios.iter().enumerate() {
             if !sc.include_in_comparison {
                 continue;
             }
             let c_pnl = model.scenario_returns[idx].dot(&w0);
-            let o_pnl = model.scenario_returns[idx].dot(w_opt);
+            let o_pnl = model.scenario_returns[idx].dot(w_pt);
             stress_comparison.push(OptimizerStressComparisonRow {
                 key: sc.key.clone(),
                 name: sc.name.clone(),
@@ -2121,11 +3356,67 @@ pub fn optimize_portfolio_math_extended(
         stress_comparison,
     } = point_detail(w_opt, opt_summary, &opt_mrc, &opt_pcr);
 
-    // The last point reuses the top-level solution.
+    // Build exact executable share-quantity trade plan + repair + post-rounding validation BEFORE
+    // finalizing frontier labels so a blocked rounded endpoint is never labeled "Optimal".
+    let cash_explicit_max = input.max_weight.is_some()
+        || ticker_bounds_upper
+            .get(CASH_TICKER)
+            .is_some_and(|b| b.max.is_some() || b.target.is_some());
+    let (reporting_currency, executable_plan) = if let Some(exec) = executable_input {
+        let plan = build_executable_trade_plan_internal(
+            &model,
+            &w0,
+            w_opt,
+            &trades,
+            input.scenarios,
+            tc_bps,
+            exec,
+            &orig_box,
+            &ineqs,
+            &locked_set,
+            &excluded_set,
+            input.book_mode,
+            feasible,
+            input.max_weight,
+            global_max_w,
+            input.min_weight,
+            global_min_w,
+            cash_explicit_max,
+        );
+        (Some(exec.reporting_currency.clone()), Some(plan))
+    } else {
+        (None, None)
+    };
+
+    let rounded_ok = executable_plan
+        .as_ref()
+        .and_then(|p| p.rounded_feasible)
+        .unwrap_or(true);
+    let trade_ready = feasible && rounded_ok;
+
+    // Every frontier point is validated independently; infeasible candidates are explicitly
+    // marked `feasible: false, eligible: false` and blocked from selection.
     let mut frontier: Vec<OptimizerFrontierPoint> = Vec::new();
     if input.include_frontier {
+        let cur_val = validate_weights_independently(
+            &w0,
+            &model.tickers,
+            &orig_box,
+            &ineqs,
+            &locked_set,
+            &excluded_set,
+            "frontier_current",
+            input.max_weight,
+            global_max_w,
+            input.min_weight,
+            global_min_w,
+        );
         frontier.push(OptimizerFrontierPoint {
-            label: "Current".to_string(),
+            label: if cur_val.feasible {
+                "Current".to_string()
+            } else {
+                "Current (reference)".to_string()
+            },
             turnover: 0.0,
             annualized_vol: current_summary.annualized_vol,
             expected_return_annual: current_summary.expected_return_annual,
@@ -2138,6 +3429,17 @@ pub fn optimize_portfolio_math_extended(
                 &cur_mrc,
                 &cur_pcr,
             )),
+            feasible: cur_val.feasible,
+            eligible: cur_val.feasible,
+            target_turnover_cap: Some(0.0),
+            infeasibility_reason: if cur_val.feasible {
+                None
+            } else {
+                Some(format!(
+                    "Current portfolio is shown as a reference only (violates target constraints: {}).",
+                    cur_val.conflicting.join("; ")
+                ))
+            },
         });
 
         let opt_to = turnover_one_way;
@@ -2152,72 +3454,184 @@ pub fn optimize_portfolio_math_extended(
                     break;
                 }
                 let cap = (opt_to * frac).max(0.005);
-                let step_box = BoxConstraints {
+                let step_orig_box = BoxConstraints {
                     max_turnover: Some(cap),
-                    ..box_c.clone()
+                    ..orig_box.clone()
                 };
+                let step_solve_box = BoxConstraints {
+                    max_turnover: Some(cap),
+                    ..solve_box.clone()
+                };
+                let step_min_to =
+                    min_box_sum_turnover(&w0, &orig_box.lower, &orig_box.upper, orig_box.net_sum);
+                if step_min_to.is_some_and(|mt| cap < mt - TOL_TURNOVER) {
+                    let mt = step_min_to.unwrap_or(0.0);
+                    frontier.push(OptimizerFrontierPoint {
+                        label: format!("{:.0}% TO (infeasible)", cap * 100.0),
+                        turnover: cap,
+                        annualized_vol: current_summary.annualized_vol,
+                        expected_return_annual: current_summary.expected_return_annual,
+                        worst_stress_pnl: current_summary.worst_stress_pnl,
+                        tracking_error: current_summary.tracking_error,
+                        holdings: IndexMap::new(),
+                        detail: None,
+                        feasible: false,
+                        eligible: false,
+                        target_turnover_cap: Some(cap),
+                        infeasibility_reason: Some(format!(
+                            "Turnover cap {:.2}% is below minimum required {:.2}%.",
+                            cap * 100.0,
+                            mt * 100.0
+                        )),
+                    });
+                    continue;
+                }
                 let step_out = solve_for_goal(
                     input.goal,
                     input.book_mode,
                     &model,
-                    &step_box,
+                    &step_solve_box,
                     &ineqs,
                     tc_rate,
                     input.risk_aversion,
                     &objective_scenario_indices,
                 );
+                let step_val = validate_weights_independently(
+                    &step_out.weights,
+                    &model.tickers,
+                    &step_orig_box,
+                    &ineqs,
+                    &locked_set,
+                    &excluded_set,
+                    "frontier_step",
+                    input.max_weight,
+                    global_max_w,
+                    input.min_weight,
+                    global_min_w,
+                );
+                let within_req_cap = max_turnover
+                    .is_none_or(|req_cap| step_val.turnover_one_way <= req_cap + TOL_TURNOVER);
+                let pt_feasible = !proven_infeasible && step_val.feasible;
+                let pt_eligible = pt_feasible && within_req_cap;
                 let (pt_sum, pt_mrc, pt_pcr) =
                     summarize_portfolio(&model, &step_out.weights, input.scenarios);
-                let pt_to = 0.5
-                    * (&step_out.weights - &w0)
-                        .iter()
-                        .map(|x| x.abs())
-                        .sum::<f64>();
+                let pt_to = step_val.turnover_one_way;
                 frontier.push(OptimizerFrontierPoint {
-                    label: format!("{:.0}% TO", pt_to * 100.0),
+                    label: if pt_eligible {
+                        format!("{:.1}% TO", pt_to * 100.0)
+                    } else {
+                        format!("{:.1}% TO (infeasible)", pt_to * 100.0)
+                    },
                     turnover: pt_to,
                     annualized_vol: pt_sum.annualized_vol,
                     expected_return_annual: pt_sum.expected_return_annual,
                     worst_stress_pnl: pt_sum.worst_stress_pnl,
                     tracking_error: pt_sum.tracking_error,
-                    holdings: pt_sum.holdings.clone(),
-                    detail: Some(point_detail(&step_out.weights, pt_sum, &pt_mrc, &pt_pcr)),
+                    holdings: if pt_eligible {
+                        pt_sum.holdings.clone()
+                    } else {
+                        IndexMap::new()
+                    },
+                    detail: if pt_eligible {
+                        Some(point_detail(&step_out.weights, pt_sum, &pt_mrc, &pt_pcr))
+                    } else {
+                        None
+                    },
+                    feasible: pt_feasible,
+                    eligible: pt_eligible,
+                    target_turnover_cap: Some(cap),
+                    infeasibility_reason: if pt_eligible {
+                        None
+                    } else if !step_val.conflicting.is_empty() {
+                        Some(step_val.conflicting.join("; "))
+                    } else {
+                        Some("Exceeds requested hard constraint limits.".to_string())
+                    },
                 });
             }
         }
 
+        let terminal_label = if feasible && converged && rounded_ok {
+            "Optimal".to_string()
+        } else if feasible && !rounded_ok {
+            "Continuous target (rounding blocked)".to_string()
+        } else if feasible {
+            "Feasible (not converged)".to_string()
+        } else {
+            "Relaxed illustration".to_string()
+        };
+        let terminal_reason = if trade_ready {
+            None
+        } else if !feasible {
+            Some(conflicting_constraints.join("; "))
+        } else {
+            executable_plan.as_ref().and_then(|p| {
+                p.rounding_diagnostics
+                    .first()
+                    .map(|d| d.message.clone())
+                    .or_else(|| {
+                        Some("Rounded share plan violated hard execution constraints.".to_string())
+                    })
+            })
+        };
         frontier.push(OptimizerFrontierPoint {
-            label: "Optimal".to_string(),
+            label: terminal_label,
             turnover: turnover_one_way,
             annualized_vol: opt_summary.annualized_vol,
             expected_return_annual: opt_summary.expected_return_annual,
             worst_stress_pnl: opt_summary.worst_stress_pnl,
             tracking_error: opt_summary.tracking_error,
-            holdings: opt_summary.holdings.clone(),
+            holdings: if trade_ready {
+                opt_summary.holdings.clone()
+            } else {
+                IndexMap::new()
+            },
             detail: None,
+            feasible,
+            eligible: trade_ready,
+            target_turnover_cap: max_turnover,
+            infeasibility_reason: terminal_reason,
         });
     }
 
-    let solver_status = if feasible {
-        "optimal".to_string()
+    let (solver_status, optimality_status, feasibility_status) = if proven_infeasible {
+        (
+            "proven_infeasible".to_string(),
+            "infeasible".to_string(),
+            "proven_infeasible".to_string(),
+        )
+    } else if !feasible {
+        (
+            "infeasible_or_unconverged".to_string(),
+            "infeasible".to_string(),
+            "solver_non_converged".to_string(),
+        )
+    } else if !rounded_ok {
+        (
+            if converged {
+                "optimal".to_string()
+            } else {
+                "feasible_not_converged".to_string()
+            },
+            if converged {
+                "optimal".to_string()
+            } else {
+                "suboptimal_not_converged".to_string()
+            },
+            "rounded_plan_infeasible".to_string(),
+        )
+    } else if converged {
+        (
+            "optimal".to_string(),
+            "optimal".to_string(),
+            "validated_feasible".to_string(),
+        )
     } else {
-        "relaxed_closest_feasible".to_string()
-    };
-
-    // Build exact executable share-quantity trade plan + post-rounding risk/stress verification!
-    let (reporting_currency, executable_plan) = if let Some(exec) = executable_input {
-        let plan = build_executable_trade_plan_internal(
-            &model,
-            &w0,
-            w_opt,
-            &trades,
-            input.scenarios,
-            tc_bps,
-            exec,
-        );
-        (Some(exec.reporting_currency.clone()), Some(plan))
-    } else {
-        (None, None)
+        (
+            "feasible_not_converged".to_string(),
+            "suboptimal_not_converged".to_string(),
+            "validated_feasible".to_string(),
+        )
     };
 
     Ok(PortfolioOptimizeResponse {
@@ -2242,10 +3656,21 @@ pub fn optimize_portfolio_math_extended(
         stress_comparison,
         frontier,
         executable_plan,
+        converged: Some(converged),
+        optimality_status: Some(optimality_status),
+        feasibility_status: Some(feasibility_status),
+        trade_ready: Some(trade_ready),
+        is_relaxed_illustration: Some(!feasible),
+        min_required_turnover,
+        conflicting_constraints,
+        requested_constraints: Some(requested_constraints),
+        effective_constraints: Some(effective_constraints),
+        run_manifest: None,
         disclaimer: DISCLAIMER_SHORT.to_string(),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_executable_trade_plan_internal(
     model: &RiskModel,
     w0: &DVector<f64>,
@@ -2254,6 +3679,17 @@ fn build_executable_trade_plan_internal(
     scenarios: &[OptimizerScenarioInput],
     tc_bps: f64,
     exec: &ExecutablePlanInput,
+    orig_box: &BoxConstraints,
+    ineqs: &[LinearInequality],
+    locked_set: &HashSet<String>,
+    excluded_set: &HashSet<String>,
+    book_mode: OptimizationBookMode,
+    continuous_feasible: bool,
+    requested_max_w: Option<f64>,
+    effective_max_w: f64,
+    requested_min_w: Option<f64>,
+    effective_min_w: f64,
+    cash_explicit_max: bool,
 ) -> ExecutableTradePlan {
     let nav = exec.current_nav_reporting.max(1.0);
     let trade_by_ticker: IndexMap<String, &OptimizerTradeRow> = trades
@@ -2261,13 +3697,33 @@ fn build_executable_trade_plan_internal(
         .map(|t| (t.ticker.to_ascii_uppercase(), t))
         .collect();
 
-    let mut rows: Vec<ExecutableTradePlanRow> = Vec::with_capacity(model.tickers.len());
-    let mut w_rounded = DVector::<f64>::zeros(model.tickers.len());
-    let mut total_buy = 0.0_f64;
-    let mut total_sell = 0.0_f64;
-    let mut total_cost = 0.0_f64;
-    let mut trade_count = 0_usize;
-    let mut allocated_non_cash = 0.0_f64;
+    struct DraftRow {
+        idx: usize,
+        ticker: String,
+        up: String,
+        cw: f64,
+        ow: f64,
+        price_local: Option<f64>,
+        fx: f64,
+        price_per_unit_rep: Option<f64>,
+        lot: f64,
+        cur_mtm: f64,
+        current_shares: Option<f64>,
+        target_shares_exact: Option<f64>,
+        target_shares_rounded: Option<f64>,
+        delta_shares: Option<f64>,
+        target_mtm_rounded: f64,
+        trade_amt: f64,
+        locked: bool,
+        excluded: bool,
+        account_scope: Option<String>,
+        owner_scope: Option<String>,
+        currency: String,
+        instrument_name: String,
+        binding: Vec<String>,
+    }
+
+    let mut drafts: Vec<DraftRow> = Vec::with_capacity(model.tickers.len());
     let mut cash_idx: Option<usize> = None;
 
     for (i, tk) in model.tickers.iter().enumerate() {
@@ -2280,18 +3736,24 @@ fn build_executable_trade_plan_internal(
             cash_idx = Some(i);
             continue;
         }
-        // Skip unused zero-weight candidates.
         if cw.abs() < 1e-6 && ow.abs() < 1e-6 {
             continue;
         }
 
+        let is_locked = locked_set.contains(&up);
+        let is_excluded = excluded_set.contains(&up);
+        let currency = quote
+            .map(|q| q.currency.clone())
+            .unwrap_or_else(|| exec.reporting_currency.clone());
         let price_local = quote
             .and_then(|q| q.mark_price_local)
             .filter(|p| p.is_finite() && *p > 0.0);
-        let fx = quote
+        let fx_opt = quote
             .and_then(|q| q.fx_rate_to_reporting)
-            .filter(|r| r.is_finite() && *r > 0.0)
-            .unwrap_or(1.0);
+            .filter(|r| r.is_finite() && *r > 0.0);
+        let needs_fx = !currency.eq_ignore_ascii_case(&exec.reporting_currency);
+        let missing_fx = needs_fx && fx_opt.is_none();
+        let fx = fx_opt.unwrap_or(1.0);
         let unit_mult = quote
             .map(|q| q.unit_multiplier)
             .filter(|m| m.is_finite() && *m > 0.0)
@@ -2303,20 +3765,65 @@ fn build_executable_trade_plan_internal(
             .unwrap_or(nav * cw);
         let target_mtm_exact = nav * ow;
 
-        let price_per_unit_rep = price_local.map(|p| (p / unit_mult) * fx);
-        let current_shares = quote.and_then(|q| q.current_shares).or_else(|| {
+        // Exact unit-multiplier convention: Japanese funds quoted per 10,000 units carry
+        // unit_multiplier = 0.0001, so price_per_unit = price_local * unit_mult * fx.
+        let price_per_unit_rep = if missing_fx {
+            None
+        } else {
+            price_local.map(|p| (p * unit_mult) * fx)
+        };
+        let emit_hypothetical_notional_only =
+            exec.is_hypothetical_weights && !exec.has_declared_nav;
+        let current_shares = if emit_hypothetical_notional_only {
+            None
+        } else {
+            quote.and_then(|q| q.current_shares).or_else(|| {
+                price_per_unit_rep
+                    .filter(|v| *v > 1e-12)
+                    .map(|p| cur_mtm / p)
+            })
+        };
+        let target_shares_exact = if emit_hypothetical_notional_only {
+            None
+        } else {
             price_per_unit_rep
                 .filter(|v| *v > 1e-12)
-                .map(|p| cur_mtm / p)
-        });
-        let target_shares_exact = price_per_unit_rep
-            .filter(|v| *v > 1e-12)
-            .map(|p| target_mtm_exact / p);
+                .map(|p| target_mtm_exact / p)
+        };
 
-        let (target_shares_rounded, delta_shares, target_mtm_rounded, trade_amt) =
+        let (target_shares_rounded, delta_shares, target_mtm_rounded, trade_amt) = if is_locked {
+            (current_shares, current_shares.map(|_| 0.0), cur_mtm, 0.0)
+        } else if is_excluded {
+            match (current_shares, price_per_unit_rep) {
+                (Some(cs), Some(p_rep)) => (Some(0.0), Some(-cs), 0.0, -cs * p_rep),
+                _ => (None, None, 0.0, -cur_mtm),
+            }
+        } else if exec.is_hypothetical_weights && (ow - cw).abs() < 1e-8 {
+            // Unchanged weight on a hypothetical weights-only book must never generate phantom
+            // lot-rounding turnover against synthesized fractional starting shares.
+            (current_shares, current_shares.map(|_| 0.0), cur_mtm, 0.0)
+        } else {
             match (current_shares, target_shares_exact, price_per_unit_rep) {
                 (Some(cs), Some(ts), Some(p_rep)) => {
-                    let mut tr = round_to_lot(ts, lot);
+                    let mut tr = if exec.is_hypothetical_weights {
+                        let raw_delta = round_to_lot(ts - cs, lot);
+                        let cand = cs + raw_delta;
+                        if ow <= 1e-9 || (book_mode == OptimizationBookMode::LongOnly && cand < 0.0)
+                        {
+                            0.0
+                        } else {
+                            cand
+                        }
+                    } else {
+                        let mut r = round_to_lot(ts, lot);
+                        if book_mode == OptimizationBookMode::LongOnly && r < 0.0 {
+                            r = 0.0;
+                        }
+                        r
+                    };
+                    if book_mode == OptimizationBookMode::LongOnly && tr < 0.0 {
+                        tr = 0.0;
+                    }
                     let mut ds = tr - cs;
                     let mut amt = ds * p_rep;
                     if amt.abs() < exec.min_trade_amount_reporting {
@@ -2330,40 +3837,327 @@ fn build_executable_trade_plan_internal(
                     let amt = target_mtm_exact - cur_mtm;
                     (None, None, target_mtm_exact, amt)
                 }
-            };
+            }
+        };
 
-        let est_cost = trade_amt.abs() * (tc_bps / 10_000.0);
-        if trade_amt > 1e-6 {
-            total_buy += trade_amt;
-            total_cost += est_cost;
-            trade_count += 1;
-        } else if trade_amt < -1e-6 {
-            total_sell += -trade_amt;
-            total_cost += est_cost;
+        drafts.push(DraftRow {
+            idx: i,
+            ticker: tk.clone(),
+            up,
+            cw,
+            ow,
+            price_local,
+            fx,
+            price_per_unit_rep,
+            lot,
+            cur_mtm,
+            current_shares,
+            target_shares_exact,
+            target_shares_rounded,
+            delta_shares,
+            target_mtm_rounded,
+            trade_amt,
+            locked: is_locked,
+            excluded: is_excluded,
+            account_scope: quote.and_then(|q| q.account_scope.clone()),
+            owner_scope: quote.and_then(|q| q.owner_scope.clone()),
+            currency,
+            instrument_name: quote
+                .map(|q| q.instrument_name.clone())
+                .unwrap_or_else(|| tk.clone()),
+            binding: quote
+                .map(|q| q.binding_constraints.clone())
+                .unwrap_or_default(),
+        });
+    }
+
+    // Lot-preserving repair pass: if rounding pushed LongOnly cash negative, a position above
+    // its upper weight cap, or one-way turnover above `max_turnover`, trim 1 lot at a time from
+    // non-locked buys / overshoots and re-check.
+    // Note: when `CASH` is not in the universe, positive/negative residual cash starts at 0.0
+    // and changes to `res_cash / nav`, so true one-way turnover across the union of instruments
+    // including cash MUST include `|res_cash / nav|`.
+    let recompute_state = |drafts: &[DraftRow]| -> (DVector<f64>, f64, f64, f64, f64, f64) {
+        let mut w_r = DVector::<f64>::zeros(model.tickers.len());
+        let mut alloc = 0.0_f64;
+        let mut cost = 0.0_f64;
+        let mut buys = 0.0_f64;
+        let mut sells = 0.0_f64;
+        for d in drafts {
+            alloc += d.target_mtm_rounded;
+            w_r[d.idx] = d.target_mtm_rounded / nav;
+            let c = d.trade_amt.abs() * (tc_bps / 10_000.0);
+            if d.trade_amt > 1e-6 {
+                buys += d.trade_amt;
+                cost += c;
+            } else if d.trade_amt < -1e-6 {
+                sells += -d.trade_amt;
+                cost += c;
+            }
+        }
+        let res_cash = nav - alloc - cost;
+        let cash_delta_w = if let Some(ci) = cash_idx {
+            w_r[ci] = res_cash / nav;
+            0.0
+        } else {
+            (res_cash / nav).abs()
+        };
+        let to = 0.5 * ((&w_r - w0).iter().map(|x| x.abs()).sum::<f64>() + cash_delta_w);
+        (w_r, res_cash, to, buys, sells, cost)
+    };
+
+    if continuous_feasible {
+        for _ in 0..256 {
+            let (w_r, res_cash, to, _, _, _) = recompute_state(&drafts);
+            let mut repaired = false;
+
+            // 1. Trim any non-locked position whose rounded weight exceeds its upper cap.
+            for d in drafts.iter_mut() {
+                if d.locked || d.excluded {
+                    continue;
+                }
+                if w_r[d.idx] > orig_box.upper[d.idx] + TOL_BOX {
+                    if let (Some(tr), Some(cs), Some(p_rep)) = (
+                        d.target_shares_rounded,
+                        d.current_shares,
+                        d.price_per_unit_rep,
+                    ) {
+                        let next_tr = (tr - d.lot).max(0.0);
+                        if (next_tr - tr).abs() > 1e-12 {
+                            d.target_shares_rounded = Some(next_tr);
+                            d.delta_shares = Some(next_tr - cs);
+                            d.target_mtm_rounded = next_tr * p_rep;
+                            d.trade_amt = (next_tr - cs) * p_rep;
+                            repaired = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if repaired {
+                continue;
+            }
+
+            // 2. If LongOnly residual cash went negative (over-allocated after rounding + costs),
+            //    trim 1 lot from the buy with largest rounding overshoot above target_shares_exact.
+            if book_mode == OptimizationBookMode::LongOnly && res_cash < -1e-2 {
+                let mut best_pos: Option<(usize, f64)> = None;
+                for (di, d) in drafts.iter().enumerate() {
+                    if d.locked || d.excluded || d.trade_amt <= 1e-6 {
+                        continue;
+                    }
+                    if let (Some(tr), Some(ts), Some(cs), Some(p_rep)) = (
+                        d.target_shares_rounded,
+                        d.target_shares_exact,
+                        d.current_shares,
+                        d.price_per_unit_rep,
+                    ) {
+                        if tr - d.lot >= cs - 1e-9 && tr - d.lot >= 0.0 {
+                            let overshoot = (tr - ts) * p_rep;
+                            if best_pos.is_none_or(|(_, b)| overshoot > b) {
+                                best_pos = Some((di, overshoot));
+                            }
+                        }
+                    }
+                }
+                if let Some((di, _)) = best_pos {
+                    let d = &mut drafts[di];
+                    if let (Some(tr), Some(cs), Some(p_rep)) = (
+                        d.target_shares_rounded,
+                        d.current_shares,
+                        d.price_per_unit_rep,
+                    ) {
+                        let next_tr = (tr - d.lot).max(0.0);
+                        d.target_shares_rounded = Some(next_tr);
+                        d.delta_shares = Some(next_tr - cs);
+                        d.target_mtm_rounded = next_tr * p_rep;
+                        d.trade_amt = (next_tr - cs) * p_rep;
+                        repaired = true;
+                    }
+                }
+            }
+            if repaired {
+                continue;
+            }
+
+            // 3. If rounded turnover exceeds max_turnover, step 1 lot closer to current_shares ONLY
+            //    when doing so stays within box bounds AND strictly reduces total turnover (incl. cash).
+            if let Some(max_to) = orig_box.max_turnover {
+                if to > max_to + TOL_TURNOVER {
+                    let mut best_step: Option<(usize, f64, f64)> = None;
+                    for (di, d) in drafts.iter().enumerate() {
+                        if d.locked || d.excluded || d.trade_amt.abs() <= 1e-6 {
+                            continue;
+                        }
+                        if let (Some(tr), Some(cs), Some(p_rep)) = (
+                            d.target_shares_rounded,
+                            d.current_shares,
+                            d.price_per_unit_rep,
+                        ) {
+                            let cand_tr = if tr > cs + 1e-9 {
+                                (tr - d.lot).max(cs)
+                            } else if tr < cs - 1e-9 {
+                                (tr + d.lot).min(cs)
+                            } else {
+                                continue;
+                            };
+                            let next_w = (cand_tr * p_rep) / nav;
+                            if next_w <= orig_box.upper[d.idx] + TOL_BOX
+                                && next_w >= orig_box.lower[d.idx] - TOL_BOX
+                            {
+                                // Recompute candidate turnover including residual cash change.
+                                let delta_mtm = (cand_tr - tr) * p_rep;
+                                let old_fee = d.trade_amt.abs() * (tc_bps / 10_000.0);
+                                let new_fee = ((cand_tr - cs) * p_rep).abs() * (tc_bps / 10_000.0);
+                                let cand_res_cash = res_cash - delta_mtm - (new_fee - old_fee);
+                                let mut cand_w = w_r.clone();
+                                cand_w[d.idx] = next_w;
+                                let cand_cash_w = if let Some(ci) = cash_idx {
+                                    cand_w[ci] = cand_res_cash / nav;
+                                    0.0
+                                } else {
+                                    (cand_res_cash / nav).abs()
+                                };
+                                let cand_to = 0.5
+                                    * ((&cand_w - w0).iter().map(|x| x.abs()).sum::<f64>()
+                                        + cand_cash_w);
+                                let improvement = to - cand_to;
+                                if improvement > 1e-9
+                                    && best_step.is_none_or(|(_, b, _)| improvement > b)
+                                {
+                                    best_step = Some((di, improvement, cand_tr));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((di, _, next_tr)) = best_step {
+                        let d = &mut drafts[di];
+                        if let (Some(cs), Some(p_rep)) = (d.current_shares, d.price_per_unit_rep) {
+                            d.target_shares_rounded = Some(next_tr);
+                            d.delta_shares = Some(next_tr - cs);
+                            d.target_mtm_rounded = next_tr * p_rep;
+                            d.trade_amt = (next_tr - cs) * p_rep;
+                            repaired = true;
+                        }
+                    }
+                }
+            }
+            if !repaired {
+                break;
+            }
+        }
+
+        // Per-account single-lot fee/rounding repair: when an account's continuous target was
+        // self-funded but lot rounding or trading fees push its ending cash slightly negative
+        // (by at most one lot of an existing buy inside that account), trim that buy by 1 lot.
+        // Genuine cross-account deficits (shortfall > 1 lot) are NEVER papered over and remain
+        // flagged as `account_funding` shortfalls.
+        if exec.account_cash_seeds.len() > 1 || exec.available_cash_only || exec.owner_isolation {
+            let mut seed_cash: IndexMap<String, f64> = IndexMap::new();
+            for s in &exec.account_cash_seeds {
+                *seed_cash.entry(s.account.trim().to_string()).or_insert(0.0) +=
+                    s.available_cash_reporting;
+            }
+            for _ in 0..8 {
+                let mut acct_net: IndexMap<String, f64> = seed_cash.clone();
+                for d in &drafts {
+                    if let Some(ref acct) = d.account_scope {
+                        let e = acct_net.entry(acct.clone()).or_insert(0.0);
+                        let fee = d.trade_amt.abs() * (tc_bps / 10_000.0);
+                        if d.trade_amt > 1e-6 {
+                            *e -= d.trade_amt + fee;
+                        } else if d.trade_amt < -1e-6 {
+                            let avail_sell = if exec.available_cash_only {
+                                0.0
+                            } else {
+                                -d.trade_amt
+                            };
+                            *e += avail_sell - fee;
+                        }
+                    }
+                }
+                let mut fixed_any = false;
+                for (acct, ending) in acct_net {
+                    if ending >= -1e-2 {
+                        continue;
+                    }
+                    let shortfall = -ending;
+                    // Find a buy row in this account where trimming 1 lot covers the rounding/fee gap.
+                    let candidate_idx = drafts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| {
+                            d.account_scope.as_deref() == Some(acct.as_str())
+                                && !d.locked
+                                && !d.excluded
+                                && d.trade_amt > 1e-6
+                                && d.target_shares_rounded.is_some()
+                                && d.price_per_unit_rep.is_some()
+                                && d.current_shares.is_some()
+                        })
+                        .find_map(|(idx, d)| {
+                            let tr = d.target_shares_rounded?;
+                            let cs = d.current_shares?;
+                            let p_rep = d.price_per_unit_rep?;
+                            let step_cost = d.lot * p_rep * (1.0 + tc_bps / 10_000.0);
+                            if tr - d.lot >= cs - 1e-9
+                                && tr - d.lot >= 0.0
+                                && step_cost + 1e-2 >= shortfall
+                            {
+                                Some(idx)
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(idx) = candidate_idx {
+                        let d = &mut drafts[idx];
+                        if let (Some(tr), Some(cs), Some(p_rep)) = (
+                            d.target_shares_rounded,
+                            d.current_shares,
+                            d.price_per_unit_rep,
+                        ) {
+                            let next_tr = (tr - d.lot).max(0.0);
+                            d.target_shares_rounded = Some(next_tr);
+                            d.delta_shares = Some(next_tr - cs);
+                            d.target_mtm_rounded = next_tr * p_rep;
+                            d.trade_amt = (next_tr - cs) * p_rep;
+                            fixed_any = true;
+                        }
+                    }
+                }
+                if !fixed_any {
+                    break;
+                }
+            }
+        }
+    }
+
+    let (w_rounded, residual_cash, rounded_turnover, total_buy, total_sell, total_cost) =
+        recompute_state(&drafts);
+
+    let mut rows: Vec<ExecutableTradePlanRow> = Vec::with_capacity(drafts.len() + 1);
+    let mut trade_count = 0_usize;
+    for d in &drafts {
+        let est_cost = d.trade_amt.abs() * (tc_bps / 10_000.0);
+        if d.trade_amt.abs() > 1e-6 {
             trade_count += 1;
         }
-        allocated_non_cash += target_mtm_rounded;
-        let rw = target_mtm_rounded / nav;
-        w_rounded[i] = rw;
-
-        let action = if trade_amt.abs() < 1e-6 {
+        let rw = d.target_mtm_rounded / nav;
+        let action = if d.trade_amt.abs() < 1e-6 {
             "hold"
-        } else if cur_mtm.abs() < 1e-6 && target_mtm_rounded > 0.0 {
+        } else if d.cur_mtm.abs() < 1e-6 && d.target_mtm_rounded > 0.0 {
             "add_hedge"
-        } else if cur_mtm > 1e-6 && target_mtm_rounded.abs() < 1e-6 {
+        } else if d.cur_mtm > 1e-6 && d.target_mtm_rounded.abs() < 1e-6 {
             "exit"
-        } else if trade_amt > 0.0 {
+        } else if d.trade_amt > 0.0 {
             "buy"
         } else {
             "sell"
         };
 
-        let binding = quote
-            .map(|q| q.binding_constraints.clone())
-            .unwrap_or_default();
-        let reason = if !binding.is_empty() && action == "hold" {
-            format!("Held unchanged ({})", binding.join(", "))
-        } else if let Some(tr) = trade_by_ticker.get(&up) {
+        let reason = if !d.binding.is_empty() && action == "hold" {
+            format!("Held unchanged ({})", d.binding.join(", "))
+        } else if let Some(tr) = trade_by_ticker.get(&d.up) {
             let dr_pp = (tr.optimized_risk_share - tr.current_risk_share) * 100.0;
             if action == "add_hedge" {
                 format!(
@@ -2389,7 +4183,7 @@ fn build_executable_trade_plan_internal(
             } else {
                 format!(
                     "Rebalances weight from {:.1}% to {:.1}% to satisfy objective & constraints.",
-                    cw * 100.0,
+                    d.cw * 100.0,
                     rw * 100.0
                 )
             }
@@ -2398,40 +4192,34 @@ fn build_executable_trade_plan_internal(
         };
 
         rows.push(ExecutableTradePlanRow {
-            ticker: tk.clone(),
-            instrument_name: quote
-                .map(|q| q.instrument_name.clone())
-                .unwrap_or_else(|| tk.clone()),
-            currency: quote
-                .map(|q| q.currency.clone())
-                .unwrap_or_else(|| exec.reporting_currency.clone()),
-            mark_price_local: price_local,
-            fx_rate_to_reporting: Some(fx),
-            lot_size: lot,
-            current_shares,
-            target_shares_exact,
-            target_shares_rounded,
-            delta_shares,
-            current_mtm_reporting: Some(cur_mtm),
-            target_mtm_reporting: Some(target_mtm_rounded),
-            trade_amount_reporting: Some(trade_amt),
+            ticker: d.ticker.clone(),
+            instrument_name: d.instrument_name.clone(),
+            currency: d.currency.clone(),
+            mark_price_local: d.price_local,
+            fx_rate_to_reporting: Some(d.fx),
+            lot_size: d.lot,
+            current_shares: d.current_shares,
+            target_shares_exact: d.target_shares_exact,
+            target_shares_rounded: d.target_shares_rounded,
+            delta_shares: d.delta_shares,
+            current_mtm_reporting: Some(d.cur_mtm),
+            target_mtm_reporting: Some(d.target_mtm_rounded),
+            trade_amount_reporting: Some(d.trade_amt),
             estimated_cost_reporting: Some(est_cost),
-            current_weight: cw,
-            target_weight_exact: ow,
+            current_weight: d.cw,
+            target_weight_exact: d.ow,
             rounded_weight: rw,
             action: action.to_string(),
-            account_scope: quote.and_then(|q| q.account_scope.clone()),
-            binding_constraints: binding,
+            account_scope: d.account_scope.clone(),
+            binding_constraints: d.binding.clone(),
             reason,
         });
     }
 
-    let residual_cash = nav - allocated_non_cash - total_cost;
     if let Some(ci) = cash_idx {
         let cur_cash = nav * w0[ci];
         let target_cash = residual_cash;
         let delta_cash = target_cash - cur_cash;
-        w_rounded[ci] = target_cash / nav;
         rows.push(ExecutableTradePlanRow {
             ticker: model.tickers[ci].clone(),
             instrument_name: format!("Cash ({})", exec.reporting_currency),
@@ -2439,10 +4227,11 @@ fn build_executable_trade_plan_internal(
             mark_price_local: Some(1.0),
             fx_rate_to_reporting: Some(1.0),
             lot_size: 1.0,
-            current_shares: Some(cur_cash),
-            target_shares_exact: Some(nav * w_opt[ci]),
-            target_shares_rounded: Some(target_cash),
-            delta_shares: Some(delta_cash),
+            // Cash is strictly a monetary balance — never report cash movements as share counts.
+            current_shares: None,
+            target_shares_exact: None,
+            target_shares_rounded: None,
+            delta_shares: None,
             current_mtm_reporting: Some(cur_cash),
             target_mtm_reporting: Some(target_cash),
             trade_amount_reporting: Some(delta_cash),
@@ -2470,7 +4259,395 @@ fn build_executable_trade_plan_internal(
             .total_cmp(&a.trade_amount_reporting.unwrap_or(0.0).abs())
     });
 
-    // Re-evaluate post-rounding volatility & worst stress scenario directly on w_rounded!
+    // Independent post-rounding constraint validation (checking residual cash, bounds,
+    // turnover, linear inequalities, AND per-account cash/FX funding without cross-account netting).
+    let mut rounding_diagnostics: Vec<OptimizerConstraintDiagnostic> = Vec::new();
+    let mut rounded_ok = continuous_feasible;
+
+    // For rounded validation, budget check accounts for explicit trading costs deducted from NAV.
+    let mut rounded_box = orig_box.clone();
+    if let Some(ci) = cash_idx {
+        rounded_box.net_sum = (nav - total_cost) / nav;
+        if !cash_explicit_max && residual_cash > nav * w_opt[ci] {
+            // Unspent lot-rounding dust sits in the residual CASH buffer; don't let the default
+            // equity single-name cap falsely reject residual cash when no explicit cash cap was set.
+            let lot_dust_w = ((residual_cash - nav * w_opt[ci]) / nav).max(0.0);
+            rounded_box.upper[ci] = (rounded_box.upper[ci] + lot_dust_w).min(1.0);
+        }
+    } else {
+        // Without a CASH sleeve in the universe, residual cash sits outside w_rounded, so
+        // non-cash weights sum to (nav - residual_cash - total_cost) / nav; check cash >= 0 directly.
+        rounded_box.net_sum = w_rounded.iter().sum();
+    }
+    let post_val = validate_weights_independently(
+        &w_rounded,
+        &model.tickers,
+        &rounded_box,
+        ineqs,
+        locked_set,
+        excluded_set,
+        "share_rounding",
+        requested_max_w,
+        effective_max_w,
+        requested_min_w,
+        effective_min_w,
+    );
+    if !post_val.feasible {
+        rounded_ok = false;
+    }
+    for d in post_val.diagnostics {
+        if d.status == "violated" || d.status == "infeasible" {
+            rounding_diagnostics.push(d);
+        }
+    }
+
+    // Missing mark price or required FX rate on any traded non-cash position MUST block execution.
+    // Exception: validly valued manual-total / composite-proxy assets (e.g., a DC pension reported
+    // as a lump-sum balance mapped via `proxy_mappings` with `current_shares == None` and positive
+    // `current_mtm_reporting`) intentionally trade by monetary amount without fabricating ETF shares;
+    // required FX rates are still strictly enforced for them.
+    for d in &drafts {
+        let needs_trade =
+            !d.locked && ((d.ow - d.cw).abs() > 1e-6 || (d.excluded && d.cw.abs() > 1e-6));
+        if !needs_trade {
+            continue;
+        }
+        let quote = exec.quotes.get(&d.up);
+        let has_fx = d.currency.eq_ignore_ascii_case(&exec.reporting_currency)
+            || quote
+                .and_then(|q| q.fx_rate_to_reporting)
+                .is_some_and(|r| r.is_finite() && r > 0.0);
+        let is_valid_monetary_proxy = quote.is_some_and(|q| {
+            q.current_shares.is_none()
+                && q.current_mtm_reporting
+                    .is_some_and(|v| v.is_finite() && v > 0.0)
+                && exec
+                    .proxy_mappings
+                    .iter()
+                    .any(|m| m.proxy_ticker.eq_ignore_ascii_case(&d.up))
+        });
+        let missing_price = d.price_local.is_none() && !is_valid_monetary_proxy;
+        if missing_price || !has_fx {
+            rounded_ok = false;
+            let kind = if missing_price && !has_fx {
+                "missing mark price and required FX rate"
+            } else if missing_price {
+                "missing mark price"
+            } else {
+                "missing required FX rate"
+            };
+            rounding_diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: format!("missing_mark_or_fx:{}", d.ticker),
+                status: "violated".to_string(),
+                target: "valid mark price & FX rate".to_string(),
+                achieved: kind.to_string(),
+                message: format!(
+                    "Cannot build executable share order for {} ({} -> {}): {kind}.",
+                    d.ticker, d.currency, exec.reporting_currency
+                ),
+                requested_limit: None,
+                effective_limit: None,
+                achieved_value: None,
+                slack: None,
+                units: Some("quote".to_string()),
+                stage: Some("share_rounding".to_string()),
+                reason: Some("missing_price_or_fx".to_string()),
+            });
+        }
+    }
+
+    // When `CASH` is not in the universe, `w_rounded` omits residual cash so `post_val.turnover_one_way`
+    // would undercount one-way turnover; verify `rounded_turnover` (including residual cash) explicitly!
+    if cash_idx.is_none() {
+        if let Some(max_to) = orig_box.max_turnover {
+            let to_viol = rounded_turnover - max_to;
+            if to_viol > TOL_TURNOVER {
+                rounded_ok = false;
+                let already_reported = rounding_diagnostics
+                    .iter()
+                    .any(|d| d.constraint == "max_turnover");
+                if !already_reported {
+                    rounding_diagnostics.push(OptimizerConstraintDiagnostic {
+                        constraint: "max_turnover".to_string(),
+                        status: "violated".to_string(),
+                        target: format!("<= {:.2}%", max_to * 100.0),
+                        achieved: format!("{:.4}%", rounded_turnover * 100.0),
+                        message: format!(
+                            "Rounded share plan one-way turnover {:.4}% (including {:.2} {} residual cash) exceeds requested turnover cap {:.2}% by {:.4}%.",
+                            rounded_turnover * 100.0,
+                            residual_cash,
+                            exec.reporting_currency,
+                            max_to * 100.0,
+                            to_viol * 100.0
+                        ),
+                        requested_limit: Some(max_to),
+                        effective_limit: Some(max_to),
+                        achieved_value: Some(rounded_turnover),
+                        slack: Some(max_to - rounded_turnover),
+                        units: Some("weight_decimal".to_string()),
+                        stage: Some("share_rounding".to_string()),
+                        reason: Some("rounded_turnover_exceeds_cap".to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    if book_mode == OptimizationBookMode::LongOnly && residual_cash < -1e-2 {
+        rounded_ok = false;
+        rounding_diagnostics.push(OptimizerConstraintDiagnostic {
+            constraint: "rounded_residual_cash".to_string(),
+            status: "violated".to_string(),
+            target: ">= 0.00".to_string(),
+            achieved: format!("{residual_cash:.2} {}", exec.reporting_currency),
+            message: format!(
+                "Rounded share quantities + trading costs exceed portfolio NAV by {:.2} {} (negative residual cash).",
+                -residual_cash, exec.reporting_currency
+            ),
+            requested_limit: Some(0.0),
+            effective_limit: Some(0.0),
+            achieved_value: Some(residual_cash),
+            slack: Some(residual_cash),
+            units: Some("currency".to_string()),
+            stage: Some("share_rounding".to_string()),
+            reason: Some("negative_residual_cash_after_rounding".to_string()),
+        });
+    }
+
+    // Per-account cash & FX funding verification (NEVER net buys in Account A with sells in Account B).
+    struct AccountFundingAccum {
+        owner: Option<String>,
+        currency: String,
+        start_cash: f64,
+        sells: f64,
+        buys: f64,
+        fees: f64,
+    }
+    let mut account_map: IndexMap<String, AccountFundingAccum> = IndexMap::new();
+    for seed in &exec.account_cash_seeds {
+        let key = seed.account.trim().to_string();
+        let entry = account_map
+            .entry(key)
+            .or_insert_with(|| AccountFundingAccum {
+                owner: seed.owner.clone(),
+                currency: seed.currency.clone(),
+                start_cash: 0.0,
+                sells: 0.0,
+                buys: 0.0,
+                fees: 0.0,
+            });
+        entry.start_cash += seed.available_cash_reporting;
+    }
+    let mut unassigned_candidate_buys: Vec<(f64, f64, String, Option<String>)> = Vec::new();
+    for d in &drafts {
+        let fee = d.trade_amt.abs() * (tc_bps / 10_000.0);
+        if let Some(ref acct) = d.account_scope {
+            let entry = account_map
+                .entry(acct.clone())
+                .or_insert_with(|| AccountFundingAccum {
+                    owner: d.owner_scope.clone(),
+                    currency: d.currency.clone(),
+                    start_cash: 0.0,
+                    sells: 0.0,
+                    buys: 0.0,
+                    fees: 0.0,
+                });
+            if entry.owner.is_none() && d.owner_scope.is_some() {
+                entry.owner = d.owner_scope.clone();
+            }
+            if d.trade_amt > 1e-6 {
+                entry.buys += d.trade_amt;
+                entry.fees += fee;
+            } else if d.trade_amt < -1e-6 {
+                entry.sells += -d.trade_amt;
+                entry.fees += fee;
+            }
+        } else if d.trade_amt > 1e-6 {
+            // New candidate sleeves (e.g., SHY/GLD hedges not yet held in any account) are funded
+            // from existing accounts with positive remaining cash/proceeds (never crossing owners
+            // when `owner_isolation` is enabled). Any unfunded remainder falls into
+            // "Unassigned / New Sleeve" and triggers a shortfall diagnostic.
+            unassigned_candidate_buys.push((
+                d.trade_amt,
+                fee,
+                d.currency.clone(),
+                d.owner_scope.clone(),
+            ));
+        } else if d.trade_amt < -1e-6 {
+            let entry = account_map
+                .entry("Unassigned / New Sleeve".to_string())
+                .or_insert_with(|| AccountFundingAccum {
+                    owner: d.owner_scope.clone(),
+                    currency: d.currency.clone(),
+                    start_cash: 0.0,
+                    sells: 0.0,
+                    buys: 0.0,
+                    fees: 0.0,
+                });
+            entry.sells += -d.trade_amt;
+            entry.fees += fee;
+        }
+    }
+
+    // Route new candidate sleeve buys to existing accounts with positive remaining surplus.
+    // Under `owner_isolation`, lock routing to the single owner with the largest funding surplus
+    // so new candidate purchases never implicitly transfer capital across owners.
+    let isolated_owner: Option<String> = if exec.owner_isolation {
+        let mut by_owner: IndexMap<String, f64> = IndexMap::new();
+        for acc in account_map.values() {
+            let avail_sells = if exec.available_cash_only {
+                0.0
+            } else {
+                acc.sells
+            };
+            let surp = (acc.start_cash + avail_sells - acc.buys - acc.fees).max(0.0);
+            let owner_k = acc
+                .owner
+                .clone()
+                .unwrap_or_else(|| "__default__".to_string());
+            *by_owner.entry(owner_k).or_insert(0.0) += surp;
+        }
+        by_owner
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(k, _)| k)
+    } else {
+        None
+    };
+
+    for (mut rem_buy, mut rem_fee, ccy, owner_scope) in unassigned_candidate_buys {
+        // Prefer accounts matching the candidate currency and with largest positive surplus.
+        let mut cand_accts: Vec<(String, f64, bool)> = account_map
+            .iter()
+            .filter_map(|(name, acc)| {
+                if let Some(ref iso) = isolated_owner {
+                    let ak = acc
+                        .owner
+                        .clone()
+                        .unwrap_or_else(|| "__default__".to_string());
+                    if &ak != iso {
+                        return None;
+                    }
+                }
+                let avail_sells = if exec.available_cash_only {
+                    0.0
+                } else {
+                    acc.sells
+                };
+                let surp = (acc.start_cash + avail_sells - acc.buys - acc.fees).max(0.0);
+                if surp > 1e-2 {
+                    Some((name.clone(), surp, acc.currency.eq_ignore_ascii_case(&ccy)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        cand_accts.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)));
+
+        for (acct_name, surp, _) in cand_accts {
+            if rem_buy + rem_fee <= 1e-6 {
+                break;
+            }
+            let total_need = rem_buy + rem_fee;
+            let take = surp.min(total_need);
+            let frac = if total_need > 0.0 {
+                (take / total_need).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if let Some(acc) = account_map.get_mut(&acct_name) {
+                acc.buys += rem_buy * frac;
+                acc.fees += rem_fee * frac;
+            }
+            rem_buy *= 1.0 - frac;
+            rem_fee *= 1.0 - frac;
+        }
+        if rem_buy + rem_fee > 1e-2 {
+            let entry = account_map
+                .entry("Unassigned / New Sleeve".to_string())
+                .or_insert_with(|| AccountFundingAccum {
+                    owner: owner_scope,
+                    currency: ccy,
+                    start_cash: 0.0,
+                    sells: 0.0,
+                    buys: 0.0,
+                    fees: 0.0,
+                });
+            entry.buys += rem_buy;
+            entry.fees += rem_fee;
+        }
+    }
+
+    let enforce_per_account =
+        exec.account_cash_seeds.len() > 1 || exec.available_cash_only || exec.owner_isolation;
+    let mut account_funding_checks: Vec<AccountFundingCheck> = Vec::new();
+    for (
+        acct,
+        AccountFundingAccum {
+            owner,
+            currency: _ccy,
+            start_cash,
+            sells,
+            buys,
+            fees,
+        },
+    ) in account_map
+    {
+        let available_sells = if exec.available_cash_only { 0.0 } else { sells };
+        let ending_cash = start_cash + available_sells - buys - fees;
+        let funding_ok = if book_mode == OptimizationBookMode::LongOnly {
+            ending_cash >= -1e-2
+        } else {
+            true
+        };
+        let shortfall = if funding_ok { 0.0 } else { -ending_cash };
+        let note = if funding_ok {
+            if exec.available_cash_only {
+                "Funded strictly within existing account cash without relying on sale proceeds."
+                    .to_string()
+            } else {
+                "Account buys + fees funded by starting account cash and same-account sales."
+                    .to_string()
+            }
+        } else {
+            format!(
+                "Account '{}' has a funding shortfall of {:.2} {} after trading costs (never netted against other accounts).",
+                acct, shortfall, exec.reporting_currency
+            )
+        };
+        if enforce_per_account && !funding_ok {
+            rounded_ok = false;
+            rounding_diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: format!("account_funding:{acct}"),
+                status: "violated".to_string(),
+                target: ">= 0.00 ending cash".to_string(),
+                achieved: format!("{ending_cash:.2} {}", exec.reporting_currency),
+                message: note.clone(),
+                requested_limit: Some(0.0),
+                effective_limit: Some(0.0),
+                achieved_value: Some(ending_cash),
+                slack: Some(ending_cash),
+                units: Some("currency".to_string()),
+                stage: Some("account_funding".to_string()),
+                reason: Some("per_account_cash_shortfall".to_string()),
+            });
+        }
+        account_funding_checks.push(AccountFundingCheck {
+            account: acct,
+            owner,
+            // All monetary fields on AccountFundingCheck are expressed in `exec.reporting_currency`.
+            currency: exec.reporting_currency.clone(),
+            starting_cash_reporting: start_cash,
+            sell_proceeds_reporting: sells,
+            buy_cost_reporting: buys,
+            estimated_fees_reporting: fees,
+            ending_cash_reporting: ending_cash,
+            funding_ok,
+            shortfall_reporting: shortfall,
+            note,
+        });
+    }
+
     let (post_summary, _, _) = summarize_portfolio(model, &w_rounded, scenarios);
 
     ExecutableTradePlan {
@@ -2487,7 +4664,181 @@ fn build_executable_trade_plan_internal(
         trade_count,
         rows,
         household_notes: exec.household_notes.clone(),
+        rounded_feasible: Some(rounded_ok),
+        rounded_turnover_one_way: Some(rounded_turnover),
+        rounding_diagnostics,
+        account_funding_checks,
+        proxy_mappings: exec.proxy_mappings.clone(),
+        is_hypothetical_weights: exec.is_hypothetical_weights,
     }
+}
+
+/// Independently revalidate a persisted `PortfolioOptimizeResponse` before reuse (e.g., drift or
+/// `save_target`). Catches legacy saved runs produced before exact projection/validation.
+pub fn revalidate_saved_optimization(resp: &mut PortfolioOptimizeResponse) -> bool {
+    let mut keys: Vec<String> = Vec::new();
+    for k in resp
+        .current
+        .holdings
+        .keys()
+        .chain(resp.optimized.holdings.keys())
+    {
+        if !keys.iter().any(|x| x.eq_ignore_ascii_case(k)) {
+            keys.push(k.clone());
+        }
+    }
+    let mut l1 = 0.0_f64;
+    let mut net = 0.0_f64;
+    let mut max_w = 0.0_f64;
+    let mut min_w = f64::INFINITY;
+    let mut all_finite = true;
+    for k in &keys {
+        let w0 = resp
+            .current
+            .holdings
+            .iter()
+            .find(|(tk, _)| tk.eq_ignore_ascii_case(k))
+            .map(|(_, &v)| v)
+            .unwrap_or(0.0);
+        let w1 = resp
+            .optimized
+            .holdings
+            .iter()
+            .find(|(tk, _)| tk.eq_ignore_ascii_case(k))
+            .map(|(_, &v)| v)
+            .unwrap_or(0.0);
+        if !w0.is_finite() || !w1.is_finite() {
+            all_finite = false;
+            continue;
+        }
+        l1 += (w1 - w0).abs();
+        net += w1;
+        max_w = max_w.max(w1);
+        min_w = min_w.min(w1);
+    }
+    let recomputed_to = 0.5 * l1;
+    let expected_net = match resp.book_mode {
+        OptimizationBookMode::LongOnly | OptimizationBookMode::FundedLongShort => 1.0,
+        OptimizationBookMode::DollarNeutral => 0.0,
+    };
+
+    let mut continuous_ok = resp.feasible && all_finite;
+    let mut rounded_ok = true;
+    let mut issues: Vec<String> = Vec::new();
+
+    if !all_finite {
+        issues.push("Saved optimization contains non-finite weights.".to_string());
+    }
+    if (net - expected_net).abs() > 1e-4 {
+        continuous_ok = false;
+        issues.push(format!(
+            "Saved net exposure {:.4}% diverges from {:.2}% target.",
+            net * 100.0,
+            expected_net * 100.0
+        ));
+    }
+    if resp.book_mode == OptimizationBookMode::LongOnly && min_w < -1e-4 {
+        continuous_ok = false;
+        issues.push(format!(
+            "Saved Long-only target contains negative weight {:.4}%.",
+            min_w * 100.0
+        ));
+    }
+    if (recomputed_to - resp.turnover_one_way).abs() > 1e-4 {
+        continuous_ok = false;
+        issues.push(format!(
+            "Recomputed turnover {:.4}% does not reconcile with reported {:.4}%.",
+            recomputed_to * 100.0,
+            resp.turnover_one_way * 100.0
+        ));
+    }
+    let saved_to_cap = resp
+        .requested_constraints
+        .as_ref()
+        .and_then(|c| c.max_turnover)
+        .or_else(|| {
+            resp.effective_constraints
+                .as_ref()
+                .and_then(|c| c.max_turnover)
+        });
+    if let Some(cap) = saved_to_cap {
+        if recomputed_to > cap + TOL_TURNOVER {
+            continuous_ok = false;
+            issues.push(format!(
+                "Recomputed turnover {:.4}% exceeds saved cap {:.2}%.",
+                recomputed_to * 100.0,
+                cap * 100.0
+            ));
+        }
+    }
+    if let Some(ref eff) = resp.effective_constraints {
+        if let Some(mw) = eff.max_weight {
+            if max_w > mw + 1e-4 {
+                continuous_ok = false;
+                issues.push(format!(
+                    "Saved max holding weight {:.4}% exceeds cap {:.2}%.",
+                    max_w * 100.0,
+                    mw * 100.0
+                ));
+            }
+        }
+    }
+    if let Some(ref plan) = resp.executable_plan {
+        if plan.rounded_feasible == Some(false) {
+            rounded_ok = false;
+            issues.push("Saved executable rounded plan failed post-rounding checks.".to_string());
+        } else if resp.book_mode == OptimizationBookMode::LongOnly
+            && plan.residual_cash_reporting < -1e-2
+        {
+            rounded_ok = false;
+            issues.push(format!(
+                "Saved executable plan has negative residual cash ({:.2} {}).",
+                plan.residual_cash_reporting, plan.reporting_currency
+            ));
+        } else if let (Some(cap), Some(rto)) = (saved_to_cap, plan.rounded_turnover_one_way) {
+            if rto > cap + TOL_TURNOVER {
+                rounded_ok = false;
+                issues.push(format!(
+                    "Saved rounded turnover {:.4}% exceeds cap {:.2}%.",
+                    rto * 100.0,
+                    cap * 100.0
+                ));
+            }
+        }
+    }
+
+    let ok = continuous_ok && rounded_ok;
+    if !ok {
+        if !continuous_ok {
+            resp.feasible = false;
+            resp.is_relaxed_illustration = Some(true);
+            resp.feasibility_status = Some("saved_revalidation_failed".to_string());
+        } else {
+            resp.feasibility_status = Some("rounded_plan_infeasible".to_string());
+        }
+        resp.trade_ready = Some(false);
+        for msg in issues {
+            if !resp.conflicting_constraints.contains(&msg) {
+                resp.conflicting_constraints.push(msg.clone());
+            }
+            resp.constraint_diagnostics
+                .push(OptimizerConstraintDiagnostic {
+                    constraint: "saved_revalidation".to_string(),
+                    status: "violated".to_string(),
+                    target: "valid saved target".to_string(),
+                    achieved: format!("turnover {:.4}%", recomputed_to * 100.0),
+                    message: msg.clone(),
+                    requested_limit: saved_to_cap,
+                    effective_limit: saved_to_cap,
+                    achieved_value: Some(recomputed_to),
+                    slack: saved_to_cap.map(|c| c - recomputed_to),
+                    units: Some("weight_decimal".to_string()),
+                    stage: Some("saved_revalidation".to_string()),
+                    reason: Some("saved_run_failed_revalidation".to_string()),
+                });
+        }
+    }
+    ok
 }
 
 /// Compute live allocation drift & executable rebalancing share quantities against a saved target.
@@ -2884,7 +5235,22 @@ mod tests {
             "Euler group risk sum={sum_grp}"
         );
         assert!(mv.frontier.len() >= 3);
+        let eligible_non_terminal: Vec<&OptimizerFrontierPoint> = mv.frontier
+            [1..mv.frontier.len() - 1]
+            .iter()
+            .filter(|pt| pt.eligible)
+            .collect();
+        assert!(!eligible_non_terminal.is_empty());
         for point in &mv.frontier[..mv.frontier.len() - 1] {
+            if !point.eligible && !point.label.starts_with("Current") {
+                assert!(
+                    point.detail.is_none(),
+                    "Infeasible frontier candidate '{}' must not expose trade detail",
+                    point.label
+                );
+                assert!(point.infeasibility_reason.is_some());
+                continue;
+            }
             let detail = point.detail.as_ref().unwrap();
             assert_eq!(detail.summary.holdings, point.holdings);
             assert_eq!(detail.summary.worst_stress_pnl, point.worst_stress_pnl);
@@ -3062,7 +5428,11 @@ mod tests {
         .unwrap();
         assert!(ft.feasible, "diagnostics={:?}", ft.constraint_diagnostics);
         assert!(ft.optimized.factor_exposures["SPY"] <= 0.505);
-        assert!(ft.turnover_one_way <= 0.655);
+        assert!(
+            ft.turnover_one_way <= 0.65 + 1e-8,
+            "FactorTarget turnover {} exceeded 0.65 cap",
+            ft.turnover_one_way
+        );
 
         // 2. Black–Litterman MaxSharpe view tilts toward GLD when bullish on GLD.
         let empty_fb = IndexMap::new();
@@ -3179,11 +5549,14 @@ mod tests {
         })
         .unwrap();
         assert!(!inf.feasible);
-        assert_eq!(inf.solver_status, "relaxed_closest_feasible");
+        assert_eq!(inf.solver_status, "proven_infeasible");
+        assert_eq!(inf.is_relaxed_illustration, Some(true));
+        assert_eq!(inf.trade_ready, Some(false));
         assert!(inf
             .constraint_diagnostics
             .iter()
-            .any(|d| d.constraint == "max_weight" && d.status == "relaxed"));
+            .any(|d| d.constraint == "max_weight"
+                && (d.status == "infeasible" || d.status == "violated")));
         assert!((inf.optimized.net_exposure - 1.0).abs() < 1e-6);
     }
 
@@ -3323,6 +5696,7 @@ mod tests {
                 current_shares: Some(500.0),
                 current_mtm_reporting: Some(60_000.0),
                 account_scope: Some("Taxable".to_string()),
+                owner_scope: Some("Personal".to_string()),
                 binding_constraints: vec!["Tag: Semiconductors <= 30%".to_string()],
             },
         );
@@ -3338,6 +5712,7 @@ mod tests {
                 current_shares: Some(156.25),
                 current_mtm_reporting: Some(25_000.0),
                 account_scope: Some("Taxable".to_string()),
+                owner_scope: Some("Personal".to_string()),
                 binding_constraints: vec![],
             },
         );
@@ -3353,6 +5728,7 @@ mod tests {
                 current_shares: Some(111.11),
                 current_mtm_reporting: Some(10_000.0),
                 account_scope: Some("Taxable".to_string()),
+                owner_scope: Some("Personal".to_string()),
                 binding_constraints: vec![],
             },
         );
@@ -3368,6 +5744,7 @@ mod tests {
                 current_shares: Some(0.0),
                 current_mtm_reporting: Some(0.0),
                 account_scope: None,
+                owner_scope: None,
                 binding_constraints: vec![],
             },
         );
@@ -3379,6 +5756,12 @@ mod tests {
             min_trade_amount_reporting: 50.0,
             quotes,
             household_notes: vec!["Synthetic test".to_string()],
+            account_cash_seeds: vec![],
+            available_cash_only: false,
+            owner_isolation: false,
+            proxy_mappings: vec![],
+            is_hypothetical_weights: false,
+            has_declared_nav: true,
         };
 
         let resp = optimize_portfolio_math_extended(
@@ -3457,5 +5840,1482 @@ mod tests {
         let nvda_drift = drift.rows.iter().find(|r| r.ticker == "NVDA").unwrap();
         assert_eq!(nvda_drift.action, "sell");
         assert!(nvda_drift.rebalance_shares.unwrap() < 0.0);
+    }
+
+    #[test]
+    fn five_asset_turnover_and_cap_boundary_regression() {
+        // Exact 5-asset long-only regression:
+        // Start w0 = [0.36, 0.26, 0.18, 0.12, 0.08], net=1, zero costs, no extra constraints.
+        let factors = vec![
+            "SPY".to_string(),
+            "XLK".to_string(),
+            "TNX".to_string(),
+            "GLD".to_string(),
+        ];
+        let tickers = vec![
+            "SYN1".to_string(),
+            "SYN2".to_string(),
+            "SYN3".to_string(),
+            "SYN4".to_string(),
+            "SYN5".to_string(),
+        ];
+        let betas_rel = BetaMatrix {
+            tickers: tickers.clone(),
+            factors: factors.clone(),
+            rows: vec![
+                vec![1.55, 0.85, -0.45, -0.05],
+                vec![1.35, 0.55, -0.30, -0.02],
+                vec![0.95, 0.10, -0.10, 0.02],
+                vec![0.55, -0.20, 0.10, 0.10],
+                vec![0.10, -0.10, -1.80, 0.40],
+            ],
+        };
+        let mut loadings = IndexMap::new();
+        loadings.insert("XLK".to_string(), 1.15);
+        let basis = RelativeBasis {
+            market: "SPY".to_string(),
+            loadings,
+        };
+        let cov_1w = CovarianceMatrix {
+            factors,
+            data: vec![
+                vec![0.00050, 0.00060, -0.00001, 0.00003],
+                vec![0.00060, 0.00090, -0.00002, 0.00002],
+                vec![-0.00001, -0.00002, 0.000004, -0.000003],
+                vec![0.00003, 0.00002, -0.000003, 0.00030],
+            ],
+        };
+        let mut stats = IndexMap::new();
+        for (tk, vol) in [
+            ("SYN1", 0.045),
+            ("SYN2", 0.038),
+            ("SYN3", 0.025),
+            ("SYN4", 0.018),
+            ("SYN5", 0.011),
+        ] {
+            stats.insert(
+                tk.to_string(),
+                TickerRegressionStats {
+                    r2: 0.60,
+                    r2_adj: Some(0.58),
+                    p_eff: Some(3.5),
+                    n_obs: 156,
+                    idio_vol_weekly: vol,
+                    beta_se: None,
+                },
+            );
+        }
+        let mut s_crash = IndexMap::new();
+        s_crash.insert("SPY".to_string(), -0.18);
+        s_crash.insert("XLK".to_string(), -0.25);
+        s_crash.insert("TNX".to_string(), -0.005);
+        s_crash.insert("GLD".to_string(), 0.08);
+        let scenarios = vec![OptimizerScenarioInput {
+            key: "equity_crash".to_string(),
+            name: "Equity Crash".to_string(),
+            shocks_abs: s_crash,
+            is_custom: false,
+            include_in_objective: true,
+            include_in_comparison: true,
+        }];
+
+        let mut current = IndexMap::new();
+        current.insert("SYN1".to_string(), 0.36);
+        current.insert("SYN2".to_string(), 0.26);
+        current.insert("SYN3".to_string(), 0.18);
+        current.insert("SYN4".to_string(), 0.12);
+        current.insert("SYN5".to_string(), 0.08);
+
+        let cands = HashSet::new();
+        let fb = IndexMap::new();
+        let tb = IndexMap::new();
+
+        let run_case = |max_w: f64, max_to: f64| {
+            optimize_portfolio_math(&OptimizePortfolioInput {
+                portfolio_name: "Five Asset Regression",
+                as_of: "2026-12-07",
+                current_holdings: &current,
+                universe_tickers: &tickers,
+                candidate_tickers: &cands,
+                betas_rel: &betas_rel,
+                basis: &basis,
+                cov_1w_abs: &cov_1w,
+                stats: &stats,
+                benchmark_ticker: None,
+                benchmark_betas_rel: None,
+                benchmark_idio_weekly: None,
+                portfolio_nav: None,
+                scenarios: &scenarios,
+                goal: OptimizationGoal::StressHardened,
+                book_mode: OptimizationBookMode::LongOnly,
+                max_weight: Some(max_w),
+                min_weight: Some(0.0),
+                max_gross_exposure: None,
+                max_turnover: Some(max_to),
+                min_position_weight: 0.0,
+                transaction_cost_bps: 0.0,
+                risk_aversion: None,
+                factor_bounds: &fb,
+                ticker_bounds: &tb,
+                locked_tickers: &[],
+                excluded_tickers: &[],
+                max_stress_loss: None,
+                views: &[],
+                include_frontier: false,
+            })
+            .unwrap()
+        };
+
+        let recompute_to = |resp: &PortfolioOptimizeResponse| -> f64 {
+            0.5 * tickers
+                .iter()
+                .map(|t| {
+                    let w0 = current.get(t).copied().unwrap_or(0.0);
+                    let w1 = resp.optimized.holdings.get(t).copied().unwrap_or(0.0);
+                    (w1 - w0).abs()
+                })
+                .sum::<f64>()
+        };
+
+        // Case 1: max_weight=0.25, max_turnover=0.10 -> PROVEN INFEASIBLE (at least 12% must move)
+        let c_infeas = run_case(0.25, 0.10);
+        let to_infeas = recompute_to(&c_infeas);
+        eprintln!(
+            "CASE 1 (cap=25%, to=10%): feasible={}, status={}, reported_to={:.8}, recomputed_to={:.8}, max_w={:.8}",
+            c_infeas.feasible,
+            c_infeas.solver_status,
+            c_infeas.turnover_one_way,
+            to_infeas,
+            c_infeas.optimized.holdings.values().copied().fold(0.0_f64, f64::max),
+        );
+
+        // Case 2: max_weight=0.25, max_turnover=0.12 -> FEASIBLE boundary (witness [0.25,0.25,0.20,0.17,0.13])
+        let c_exact12 = run_case(0.25, 0.12);
+        let to_exact12 = recompute_to(&c_exact12);
+        eprintln!(
+            "CASE 2 (cap=25%, to=12%): feasible={}, status={}, reported_to={:.8}, recomputed_to={:.8}, max_w={:.8}",
+            c_exact12.feasible,
+            c_exact12.solver_status,
+            c_exact12.turnover_one_way,
+            to_exact12,
+            c_exact12.optimized.holdings.values().copied().fold(0.0_f64, f64::max),
+        );
+
+        // Case 3: max_weight=0.40, max_turnover=0.00 -> FEASIBLE unchanged portfolio
+        let c_zero = run_case(0.40, 0.00);
+        let to_zero = recompute_to(&c_zero);
+        eprintln!(
+            "CASE 3 (cap=40%, to=0%):  feasible={}, status={}, reported_to={:.8}, recomputed_to={:.8}, max_w={:.8}",
+            c_zero.feasible,
+            c_zero.solver_status,
+            c_zero.turnover_one_way,
+            to_zero,
+            c_zero.optimized.holdings.values().copied().fold(0.0_f64, f64::max),
+        );
+
+        // Case 4: max_weight=0.40, max_turnover=0.10 -> FEASIBLE with strict turnover <= 0.10 + 1e-8
+        let c_40_10 = run_case(0.40, 0.10);
+        let to_40_10 = recompute_to(&c_40_10);
+        eprintln!(
+            "CASE 4 (cap=40%, to=10%): feasible={}, status={}, reported_to={:.8}, recomputed_to={:.8}, max_w={:.8}",
+            c_40_10.feasible,
+            c_40_10.solver_status,
+            c_40_10.turnover_one_way,
+            to_40_10,
+            c_40_10.optimized.holdings.values().copied().fold(0.0_f64, f64::max),
+        );
+
+        assert!(
+            !c_infeas.feasible,
+            "25% cap with 10% turnover MUST be infeasible (min turnover = 12%)"
+        );
+        assert!(
+            c_exact12.feasible,
+            "25% cap with 12% turnover MUST be feasible"
+        );
+        assert!(
+            to_exact12 <= 0.12 + 1e-8,
+            "25%/12% turnover {to_exact12} exceeded cap"
+        );
+        assert!(c_zero.feasible, "40% cap with 0% turnover MUST be feasible");
+        assert!(to_zero <= 1e-8, "40%/0% turnover {to_zero} exceeded 0");
+        assert!(
+            c_40_10.feasible,
+            "40% cap with 10% turnover MUST be feasible"
+        );
+        assert!(
+            to_40_10 <= 0.10 + 1e-8,
+            "40%/10% turnover {to_40_10} exceeded 10% cap"
+        );
+    }
+
+    #[test]
+    fn twenty_three_asset_skewed_book_turnover_cap_regression() {
+        // Synthetic 23-name skewed long-only book (top two weights ~36% + 26% = 62%, tail names down to 0.3%)
+        // Reproduces observed false feasibility when max_turnover=0.10 under default cap, 40% cap,
+        // dust=0.005, and dust=0.0.
+        let factors = vec![
+            "SPY".to_string(),
+            "XLK".to_string(),
+            "TNX".to_string(),
+            "GLD".to_string(),
+        ];
+        let raw_weights: [f64; 23] = [
+            0.360, 0.258, 0.072, 0.044, 0.041, 0.036, 0.035, 0.022, 0.018, 0.015, 0.013, 0.012,
+            0.011, 0.010, 0.009, 0.008, 0.007, 0.006, 0.006, 0.005, 0.004, 0.004, 0.004,
+        ];
+        let tickers: Vec<String> = (1..=23).map(|i| format!("SYN{i:02}")).collect();
+        let mut current = IndexMap::new();
+        let mut b_rows = Vec::with_capacity(23);
+        let mut stats = IndexMap::new();
+        for (idx, (tk, &w)) in tickers.iter().zip(raw_weights.iter()).enumerate() {
+            current.insert(tk.clone(), w);
+            let beta_spy = if idx < 2 {
+                1.75
+            } else if idx < 8 {
+                1.25 - (idx as f64) * 0.05
+            } else if idx < 18 {
+                0.85 - ((idx - 8) as f64) * 0.04
+            } else {
+                0.15
+            };
+            let beta_xlk = if idx < 4 { 0.85 } else { -0.10 };
+            let beta_tnx = if idx >= 18 { -2.4 } else { -0.30 };
+            let beta_gld = if idx >= 20 { 0.70 } else { 0.02 };
+            b_rows.push(vec![beta_spy, beta_xlk, beta_tnx, beta_gld]);
+            stats.insert(
+                tk.clone(),
+                TickerRegressionStats {
+                    r2: 0.55,
+                    r2_adj: Some(0.52),
+                    p_eff: Some(3.5),
+                    n_obs: 156,
+                    idio_vol_weekly: if idx < 2 { 0.055 } else { 0.022 },
+                    beta_se: None,
+                },
+            );
+        }
+        let betas_rel = BetaMatrix {
+            tickers: tickers.clone(),
+            factors: factors.clone(),
+            rows: b_rows,
+        };
+        let mut loadings = IndexMap::new();
+        loadings.insert("XLK".to_string(), 1.15);
+        let basis = RelativeBasis {
+            market: "SPY".to_string(),
+            loadings,
+        };
+        let cov_1w = CovarianceMatrix {
+            factors,
+            data: vec![
+                vec![0.00050, 0.00060, -0.00001, 0.00003],
+                vec![0.00060, 0.00090, -0.00002, 0.00002],
+                vec![-0.00001, -0.00002, 0.000004, -0.000003],
+                vec![0.00003, 0.00002, -0.000003, 0.00030],
+            ],
+        };
+        let mut s_crash = IndexMap::new();
+        s_crash.insert("SPY".to_string(), -0.22);
+        s_crash.insert("XLK".to_string(), -0.32);
+        s_crash.insert("TNX".to_string(), -0.006);
+        s_crash.insert("GLD".to_string(), 0.09);
+        let scenarios = vec![OptimizerScenarioInput {
+            key: "tech_crash".to_string(),
+            name: "Tech Crash".to_string(),
+            shocks_abs: s_crash,
+            is_custom: false,
+            include_in_objective: true,
+            include_in_comparison: true,
+        }];
+        let cands = HashSet::new();
+        let fb = IndexMap::new();
+        let tb = IndexMap::new();
+
+        for (label, max_w, dust) in [
+            ("default_cap/dust=0.005", None, 0.005),
+            ("cap=0.40/dust=0.005", Some(0.40), 0.005),
+            ("cap=0.40/dust=0.0", Some(0.40), 0.0),
+            ("cap=0.25/dust=0.0", Some(0.25), 0.0),
+        ] {
+            let resp = optimize_portfolio_math(&OptimizePortfolioInput {
+                portfolio_name: "Skewed 23",
+                as_of: "2026-12-07",
+                current_holdings: &current,
+                universe_tickers: &tickers,
+                candidate_tickers: &cands,
+                betas_rel: &betas_rel,
+                basis: &basis,
+                cov_1w_abs: &cov_1w,
+                stats: &stats,
+                benchmark_ticker: None,
+                benchmark_betas_rel: None,
+                benchmark_idio_weekly: None,
+                portfolio_nav: None,
+                scenarios: &scenarios,
+                goal: OptimizationGoal::StressHardened,
+                book_mode: OptimizationBookMode::LongOnly,
+                max_weight: max_w,
+                min_weight: None,
+                max_gross_exposure: None,
+                max_turnover: Some(0.10),
+                min_position_weight: dust,
+                transaction_cost_bps: 10.0,
+                risk_aversion: None,
+                factor_bounds: &fb,
+                ticker_bounds: &tb,
+                locked_tickers: &[],
+                excluded_tickers: &[],
+                max_stress_loss: None,
+                views: &[],
+                include_frontier: false,
+            })
+            .unwrap();
+            let recomputed_to: f64 = 0.5
+                * tickers
+                    .iter()
+                    .map(|t| {
+                        let w0 = current.get(t).copied().unwrap_or(0.0);
+                        let w1 = resp.optimized.holdings.get(t).copied().unwrap_or(0.0);
+                        (w1 - w0).abs()
+                    })
+                    .sum::<f64>();
+            eprintln!(
+                "23-ASSET [{label}]: feasible={}, status={}, reported_to={:.8}, recomputed_to={:.8}",
+                resp.feasible, resp.solver_status, resp.turnover_one_way, recomputed_to
+            );
+            if matches!(max_w, Some(0.40)) {
+                assert!(resp.feasible, "{label} MUST be feasible");
+                assert_eq!(resp.trade_ready, Some(true));
+                assert!(
+                    recomputed_to <= 0.10 + 1e-8,
+                    "{label}: recomputed turnover {recomputed_to:.8} exceeded 0.10"
+                );
+            } else {
+                assert!(
+                    !resp.feasible,
+                    "{label}: default/0.25 cap requires 11.8% turnover > 10% cap, MUST be infeasible"
+                );
+                assert_eq!(resp.solver_status, "proven_infeasible");
+                assert_eq!(resp.trade_ready, Some(false));
+                assert_eq!(resp.is_relaxed_illustration, Some(true));
+                let min_req = resp.min_required_turnover.expect("min_required_turnover");
+                assert!(
+                    (min_req - 0.118).abs() < 1e-9,
+                    "{label}: expected min_required_turnover=0.118, got {min_req}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn property_suite_all_goals_modes_edge_cases_rounding_funding_and_randomized_books() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let (tickers, betas_rel, basis, cov_1w, stats, scenarios) = synthetic_fixture();
+        let mut current = IndexMap::new();
+        current.insert("NVDA".to_string(), 0.45);
+        current.insert("JNJ".to_string(), 0.30);
+        current.insert("TLT".to_string(), 0.15);
+        current.insert("GLD".to_string(), 0.05);
+        current.insert("CASH".to_string(), 0.05);
+
+        let cands = HashSet::new();
+        let empty_fb = IndexMap::new();
+        let empty_tb = IndexMap::new();
+
+        // 1. All 6 goals x 3 book modes under tight 10% turnover cap with frontier validation
+        for goal in [
+            OptimizationGoal::MinVolatility,
+            OptimizationGoal::RiskParity,
+            OptimizationGoal::StressHardened,
+            OptimizationGoal::FactorTarget,
+            OptimizationGoal::MaxSharpe,
+            OptimizationGoal::TrackBenchmark,
+        ] {
+            for mode in [
+                OptimizationBookMode::LongOnly,
+                OptimizationBookMode::FundedLongShort,
+                OptimizationBookMode::DollarNeutral,
+            ] {
+                let mut start_book = current.clone();
+                if mode == OptimizationBookMode::DollarNeutral {
+                    start_book.clear();
+                    start_book.insert("NVDA".to_string(), 0.40);
+                    start_book.insert("JNJ".to_string(), 0.20);
+                    start_book.insert("TLT".to_string(), -0.35);
+                    start_book.insert("GLD".to_string(), -0.25);
+                    start_book.insert("CASH".to_string(), 0.0);
+                }
+                let resp = optimize_portfolio_math(&OptimizePortfolioInput {
+                    portfolio_name: "PropTest",
+                    as_of: "2026-12-07",
+                    current_holdings: &start_book,
+                    universe_tickers: &tickers,
+                    candidate_tickers: &cands,
+                    betas_rel: &betas_rel,
+                    basis: &basis,
+                    cov_1w_abs: &cov_1w,
+                    stats: &stats,
+                    benchmark_ticker: Some("NVDA"),
+                    benchmark_betas_rel: None,
+                    benchmark_idio_weekly: None,
+                    portfolio_nav: Some(100_000.0),
+                    scenarios: &scenarios,
+                    goal,
+                    book_mode: mode,
+                    max_weight: Some(0.50),
+                    min_weight: if mode == OptimizationBookMode::LongOnly {
+                        Some(0.0)
+                    } else {
+                        Some(-0.40)
+                    },
+                    max_gross_exposure: if mode == OptimizationBookMode::LongOnly {
+                        None
+                    } else {
+                        Some(1.6)
+                    },
+                    max_turnover: Some(0.10),
+                    min_position_weight: 0.005,
+                    transaction_cost_bps: 10.0,
+                    risk_aversion: None,
+                    factor_bounds: &empty_fb,
+                    ticker_bounds: &empty_tb,
+                    locked_tickers: &[],
+                    excluded_tickers: &[],
+                    max_stress_loss: None,
+                    views: &[],
+                    include_frontier: true,
+                })
+                .unwrap();
+
+                let recomputed_to: f64 = 0.5
+                    * tickers
+                        .iter()
+                        .map(|t| {
+                            let w0 = start_book.get(t).copied().unwrap_or(0.0);
+                            let w1 = resp.optimized.holdings.get(t).copied().unwrap_or(0.0);
+                            (w1 - w0).abs()
+                        })
+                        .sum::<f64>();
+
+                assert!(
+                    resp.feasible,
+                    "Expected feasible for {goal:?}/{mode:?}, got status={} conflicts={:?}",
+                    resp.solver_status, resp.conflicting_constraints
+                );
+                assert!(
+                    recomputed_to <= 0.10 + TOL_TURNOVER,
+                    "{goal:?}/{mode:?} turnover {recomputed_to:.10} exceeded 0.10 + 1e-8"
+                );
+                for pt in &resp.frontier {
+                    if pt.eligible {
+                        assert!(pt.feasible, "Eligible frontier point must be feasible");
+                        assert!(
+                            pt.turnover <= 0.10 + TOL_TURNOVER,
+                            "Eligible frontier point turnover {:.10} exceeded cap",
+                            pt.turnover
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Reject malformed parameters loudly instead of dropping/clamping
+        let bad_to = optimize_portfolio_math(&OptimizePortfolioInput {
+            portfolio_name: "BadTO",
+            as_of: "2026-12-07",
+            current_holdings: &current,
+            universe_tickers: &tickers,
+            candidate_tickers: &cands,
+            betas_rel: &betas_rel,
+            basis: &basis,
+            cov_1w_abs: &cov_1w,
+            stats: &stats,
+            benchmark_ticker: None,
+            benchmark_betas_rel: None,
+            benchmark_idio_weekly: None,
+            portfolio_nav: None,
+            scenarios: &scenarios,
+            goal: OptimizationGoal::MinVolatility,
+            book_mode: OptimizationBookMode::LongOnly,
+            max_weight: Some(0.50),
+            min_weight: None,
+            max_gross_exposure: None,
+            max_turnover: Some(-0.05),
+            min_position_weight: 0.0,
+            transaction_cost_bps: 0.0,
+            risk_aversion: None,
+            factor_bounds: &empty_fb,
+            ticker_bounds: &empty_tb,
+            locked_tickers: &[],
+            excluded_tickers: &[],
+            max_stress_loss: None,
+            views: &[],
+            include_frontier: false,
+        });
+        assert!(matches!(bad_to, Err(NamiError::Validation(_))));
+
+        // 3. Conflicting lock + exclude on held ticker -> proven infeasible
+        let conflict = optimize_portfolio_math(&OptimizePortfolioInput {
+            portfolio_name: "ConflictLock",
+            as_of: "2026-12-07",
+            current_holdings: &current,
+            universe_tickers: &tickers,
+            candidate_tickers: &cands,
+            betas_rel: &betas_rel,
+            basis: &basis,
+            cov_1w_abs: &cov_1w,
+            stats: &stats,
+            benchmark_ticker: None,
+            benchmark_betas_rel: None,
+            benchmark_idio_weekly: None,
+            portfolio_nav: None,
+            scenarios: &scenarios,
+            goal: OptimizationGoal::MinVolatility,
+            book_mode: OptimizationBookMode::LongOnly,
+            max_weight: Some(0.60),
+            min_weight: None,
+            max_gross_exposure: None,
+            max_turnover: None,
+            min_position_weight: 0.0,
+            transaction_cost_bps: 0.0,
+            risk_aversion: None,
+            factor_bounds: &empty_fb,
+            ticker_bounds: &empty_tb,
+            locked_tickers: &["NVDA".to_string()],
+            excluded_tickers: &["NVDA".to_string()],
+            max_stress_loss: None,
+            views: &[],
+            include_frontier: false,
+        })
+        .unwrap();
+        assert!(!conflict.feasible);
+        assert_eq!(conflict.solver_status, "proven_infeasible");
+        assert_eq!(conflict.trade_ready, Some(false));
+
+        // 4. Cash-only portfolio (100% CASH) with 0% turnover stays exact 100% CASH
+        let mut cash_only = IndexMap::new();
+        cash_only.insert("CASH".to_string(), 1.0);
+        let co = optimize_portfolio_math(&OptimizePortfolioInput {
+            portfolio_name: "CashOnly",
+            as_of: "2026-12-07",
+            current_holdings: &cash_only,
+            universe_tickers: &tickers,
+            candidate_tickers: &cands,
+            betas_rel: &betas_rel,
+            basis: &basis,
+            cov_1w_abs: &cov_1w,
+            stats: &stats,
+            benchmark_ticker: None,
+            benchmark_betas_rel: None,
+            benchmark_idio_weekly: None,
+            portfolio_nav: Some(50_000.0),
+            scenarios: &scenarios,
+            goal: OptimizationGoal::MinVolatility,
+            book_mode: OptimizationBookMode::LongOnly,
+            max_weight: Some(1.0),
+            min_weight: Some(0.0),
+            max_gross_exposure: None,
+            max_turnover: Some(0.0),
+            min_position_weight: 0.0,
+            transaction_cost_bps: 0.0,
+            risk_aversion: None,
+            factor_bounds: &empty_fb,
+            ticker_bounds: &empty_tb,
+            locked_tickers: &[],
+            excluded_tickers: &[],
+            max_stress_loss: None,
+            views: &[],
+            include_frontier: false,
+        })
+        .unwrap();
+        assert!(co.feasible);
+        assert!((co.optimized.holdings.get("CASH").copied().unwrap_or(0.0) - 1.0).abs() < 1e-8);
+        assert!(co.turnover_one_way <= TOL_TURNOVER);
+
+        // 5. Valid continuous target whose rounded executable plan fails per-account funding
+        //    (Account B needs to buy GLD with $0 cash; Account A sells NVDA — never cross-net!)
+        let mut acct_quotes = IndexMap::new();
+        acct_quotes.insert(
+            "NVDA".to_string(),
+            ExecutablePositionQuote {
+                ticker: "NVDA".to_string(),
+                instrument_name: "Syn NVDA".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(100.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: Some(450.0),
+                current_mtm_reporting: Some(45_000.0),
+                account_scope: Some("Account-A".to_string()),
+                owner_scope: Some("Owner-A".to_string()),
+                binding_constraints: vec![],
+            },
+        );
+        acct_quotes.insert(
+            "JNJ".to_string(),
+            ExecutablePositionQuote {
+                ticker: "JNJ".to_string(),
+                instrument_name: "Syn JNJ".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(100.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: Some(300.0),
+                current_mtm_reporting: Some(30_000.0),
+                account_scope: Some("Account-B".to_string()),
+                owner_scope: Some("Owner-B".to_string()),
+                binding_constraints: vec![],
+            },
+        );
+        acct_quotes.insert(
+            "TLT".to_string(),
+            ExecutablePositionQuote {
+                ticker: "TLT".to_string(),
+                instrument_name: "Syn TLT".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(100.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: Some(150.0),
+                current_mtm_reporting: Some(15_000.0),
+                account_scope: Some("Account-B".to_string()),
+                owner_scope: Some("Owner-B".to_string()),
+                binding_constraints: vec![],
+            },
+        );
+        acct_quotes.insert(
+            "GLD".to_string(),
+            ExecutablePositionQuote {
+                ticker: "GLD".to_string(),
+                instrument_name: "Syn GLD".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(100.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: Some(50.0),
+                current_mtm_reporting: Some(5_000.0),
+                account_scope: Some("Account-B".to_string()),
+                owner_scope: Some("Owner-B".to_string()),
+                binding_constraints: vec![],
+            },
+        );
+        let acct_exec = ExecutablePlanInput {
+            reporting_currency: "USD".to_string(),
+            current_nav_reporting: 100_000.0,
+            rounding_mode: ShareRoundingMode::Integer,
+            min_trade_amount_reporting: 10.0,
+            quotes: acct_quotes,
+            household_notes: vec![],
+            account_cash_seeds: vec![
+                AccountCashSeed {
+                    account: "Account-A".to_string(),
+                    owner: Some("Owner-A".to_string()),
+                    currency: "USD".to_string(),
+                    available_cash_reporting: 5_000.0,
+                },
+                AccountCashSeed {
+                    account: "Account-B".to_string(),
+                    owner: Some("Owner-B".to_string()),
+                    currency: "USD".to_string(),
+                    available_cash_reporting: 0.0,
+                },
+            ],
+            available_cash_only: false,
+            owner_isolation: false,
+            proxy_mappings: vec![],
+            is_hypothetical_weights: false,
+            has_declared_nav: true,
+        };
+        let acct_resp = optimize_portfolio_math_extended(
+            &OptimizePortfolioInput {
+                portfolio_name: "CrossAccountFunding",
+                as_of: "2026-12-07",
+                current_holdings: &current,
+                universe_tickers: &tickers,
+                candidate_tickers: &cands,
+                betas_rel: &betas_rel,
+                basis: &basis,
+                cov_1w_abs: &cov_1w,
+                stats: &stats,
+                benchmark_ticker: None,
+                benchmark_betas_rel: None,
+                benchmark_idio_weekly: None,
+                portfolio_nav: Some(100_000.0),
+                scenarios: &scenarios,
+                goal: OptimizationGoal::MinVolatility,
+                book_mode: OptimizationBookMode::LongOnly,
+                max_weight: Some(0.50),
+                min_weight: Some(0.0),
+                max_gross_exposure: None,
+                max_turnover: Some(0.25),
+                min_position_weight: 0.0,
+                transaction_cost_bps: 10.0,
+                risk_aversion: None,
+                factor_bounds: &empty_fb,
+                ticker_bounds: &empty_tb,
+                locked_tickers: &[],
+                excluded_tickers: &[],
+                max_stress_loss: None,
+                views: &[],
+                include_frontier: false,
+            },
+            &[],
+            Some(&acct_exec),
+        )
+        .unwrap();
+        assert!(acct_resp.feasible, "Continuous target is valid");
+        let plan = acct_resp.executable_plan.as_ref().unwrap();
+        // Account-B has $0 starting cash and buys defensive TLT/GLD/JNJ -> cannot cross-net from Account-A!
+        assert_eq!(plan.rounded_feasible, Some(false));
+        assert_eq!(
+            acct_resp.feasibility_status.as_deref(),
+            Some("rounded_plan_infeasible")
+        );
+        assert_eq!(acct_resp.trade_ready, Some(false));
+        assert!(plan
+            .account_funding_checks
+            .iter()
+            .any(|c| c.account == "Account-B" && !c.funding_ok));
+
+        // 6. Japanese mutual fund unit_multiplier=0.0001 (quoted per 10,000 units) prices exact units!
+        let mut jp_quotes = IndexMap::new();
+        jp_quotes.insert(
+            "NVDA".to_string(),
+            ExecutablePositionQuote {
+                ticker: "NVDA".to_string(),
+                instrument_name: "Syn JP Mutual Fund".to_string(),
+                currency: "JPY".to_string(),
+                mark_price_local: Some(25_000.0), // 25,000 JPY per 10,000 units = 2.5 JPY/unit
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 0.0001,
+                current_shares: Some(180_000.0), // 180,000 * 2.5 = 450,000 JPY
+                current_mtm_reporting: Some(450_000.0),
+                account_scope: Some("JP-NISA".to_string()),
+                owner_scope: Some("Personal".to_string()),
+                binding_constraints: vec![],
+            },
+        );
+        let jp_exec = ExecutablePlanInput {
+            reporting_currency: "JPY".to_string(),
+            current_nav_reporting: 1_000_000.0,
+            rounding_mode: ShareRoundingMode::Integer,
+            min_trade_amount_reporting: 100.0,
+            quotes: jp_quotes,
+            household_notes: vec![],
+            account_cash_seeds: vec![],
+            available_cash_only: false,
+            owner_isolation: false,
+            proxy_mappings: vec![],
+            is_hypothetical_weights: false,
+            has_declared_nav: true,
+        };
+        let jp_resp = optimize_portfolio_math_extended(
+            &OptimizePortfolioInput {
+                portfolio_name: "JP Unit Mult",
+                as_of: "2026-12-07",
+                current_holdings: &current,
+                universe_tickers: &tickers,
+                candidate_tickers: &cands,
+                betas_rel: &betas_rel,
+                basis: &basis,
+                cov_1w_abs: &cov_1w,
+                stats: &stats,
+                benchmark_ticker: None,
+                benchmark_betas_rel: None,
+                benchmark_idio_weekly: None,
+                portfolio_nav: Some(1_000_000.0),
+                scenarios: &scenarios,
+                goal: OptimizationGoal::MinVolatility,
+                book_mode: OptimizationBookMode::LongOnly,
+                max_weight: Some(0.50),
+                min_weight: Some(0.0),
+                max_gross_exposure: None,
+                max_turnover: Some(0.10),
+                min_position_weight: 0.0,
+                transaction_cost_bps: 0.0,
+                risk_aversion: None,
+                factor_bounds: &empty_fb,
+                ticker_bounds: &empty_tb,
+                locked_tickers: &[],
+                excluded_tickers: &[],
+                max_stress_loss: None,
+                views: &[],
+                include_frontier: false,
+            },
+            &[],
+            Some(&jp_exec),
+        )
+        .unwrap();
+        let jp_row = jp_resp
+            .executable_plan
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .find(|r| r.ticker == "NVDA")
+            .unwrap();
+        // Target MTM ~350,000 JPY / 2.5 JPY per unit = ~140,000 units (NOT 0.0014 units!)
+        let ts = jp_row.target_shares_exact.unwrap();
+        assert!(
+            ts > 100_000.0 && ts < 200_000.0,
+            "Expected ~140k fund units, got {ts}"
+        );
+
+        // 7. Randomized small books (25 seeds) independently verified against hard limits
+        let mut rng = StdRng::seed_from_u64(20261213);
+        for trial in 0..25 {
+            let mut raw = [0.0_f64; 5];
+            let mut s = 0.0;
+            for v in &mut raw {
+                *v = rng.gen_range(0.02..1.0);
+                s += *v;
+            }
+            let mut rand_book = IndexMap::new();
+            for (tk, v) in tickers.iter().zip(raw.iter()) {
+                rand_book.insert(tk.clone(), *v / s);
+            }
+            let cap = rng.gen_range(0.22..0.55);
+            let to_cap = rng.gen_range(0.03..0.25);
+            let d_down: f64 = rand_book.values().map(|&w| (w - cap).max(0.0)).sum();
+
+            let r = optimize_portfolio_math(&OptimizePortfolioInput {
+                portfolio_name: "RandTrial",
+                as_of: "2026-12-07",
+                current_holdings: &rand_book,
+                universe_tickers: &tickers,
+                candidate_tickers: &cands,
+                betas_rel: &betas_rel,
+                basis: &basis,
+                cov_1w_abs: &cov_1w,
+                stats: &stats,
+                benchmark_ticker: None,
+                benchmark_betas_rel: None,
+                benchmark_idio_weekly: None,
+                portfolio_nav: None,
+                scenarios: &scenarios,
+                goal: OptimizationGoal::StressHardened,
+                book_mode: OptimizationBookMode::LongOnly,
+                max_weight: Some(cap),
+                min_weight: Some(0.0),
+                max_gross_exposure: None,
+                max_turnover: Some(to_cap),
+                min_position_weight: 0.005,
+                transaction_cost_bps: 10.0,
+                risk_aversion: None,
+                factor_bounds: &empty_fb,
+                ticker_bounds: &empty_tb,
+                locked_tickers: &[],
+                excluded_tickers: &[],
+                max_stress_loss: None,
+                views: &[],
+                include_frontier: false,
+            })
+            .unwrap();
+
+            let actual_to: f64 = 0.5
+                * tickers
+                    .iter()
+                    .map(|t| {
+                        let w0 = rand_book.get(t).copied().unwrap_or(0.0);
+                        let w1 = r.optimized.holdings.get(t).copied().unwrap_or(0.0);
+                        (w1 - w0).abs()
+                    })
+                    .sum::<f64>();
+            let max_achieved_w = r
+                .optimized
+                .holdings
+                .values()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            let sum_achieved_w: f64 = r.optimized.holdings.values().sum();
+
+            if d_down > to_cap + TOL_TURNOVER {
+                assert!(
+                    !r.feasible,
+                    "Trial {trial}: min_to={d_down:.6} > cap={to_cap:.6} MUST be infeasible"
+                );
+            } else {
+                assert!(
+                    r.feasible,
+                    "Trial {trial}: min_to={d_down:.6} <= cap={to_cap:.6} MUST be feasible"
+                );
+                assert!(
+                    actual_to <= to_cap + TOL_TURNOVER,
+                    "Trial {trial}: actual_to={actual_to:.10} > cap={to_cap:.10}"
+                );
+                assert!(
+                    max_achieved_w <= cap + TOL_BOX,
+                    "Trial {trial}: max_w={max_achieved_w:.8} > cap={cap:.8}"
+                );
+                assert!(
+                    (sum_achieved_w - 1.0).abs() <= TOL_NET_SUM,
+                    "Trial {trial}: net={sum_achieved_w:.8}"
+                );
+            }
+        }
+
+        // 8. Revalidate saved legacy false-feasible optimization run
+        let mut stale = co.clone();
+        stale.feasible = true;
+        stale.effective_constraints = Some(OptimizerConstraintSummary {
+            max_turnover: Some(0.10),
+            max_weight: Some(0.40),
+            net_exposure_target: 1.0,
+            ..Default::default()
+        });
+        stale.optimized.holdings.clear();
+        stale.optimized.holdings.insert("NVDA".to_string(), 0.40);
+        stale.optimized.holdings.insert("CASH".to_string(), 0.60);
+        // Turnover from 100% CASH is 40% > 10% saved cap!
+        assert!(!revalidate_saved_optimization(&mut stale));
+        assert!(!stale.feasible);
+        assert_eq!(stale.trade_ready, Some(false));
+    }
+
+    #[test]
+    fn public_five_ticker_matrix_pinned_targets_conflicts_and_integer_rounding_gates() {
+        // Independent arithmetic helpers (outside production validator)
+        let indep_turnover = |w0: &IndexMap<String, f64>, w1: &IndexMap<String, f64>| -> f64 {
+            let mut all_keys: Vec<&String> = w0.keys().chain(w1.keys()).collect();
+            all_keys.sort();
+            all_keys.dedup();
+            0.5 * all_keys
+                .iter()
+                .map(|k| {
+                    let a = w0.get(*k).copied().unwrap_or(0.0);
+                    let b = w1.get(*k).copied().unwrap_or(0.0);
+                    (b - a).abs()
+                })
+                .sum::<f64>()
+        };
+
+        let factors = vec![
+            "SPY".to_string(),
+            "XLK".to_string(),
+            "TLT".to_string(),
+            "GLD".to_string(),
+        ];
+        let cov_1w = CovarianceMatrix {
+            factors: factors.clone(),
+            data: vec![
+                vec![0.00042, 0.00044, -0.00009, 0.0],
+                vec![0.00044, 0.00072, 0.0, 0.0],
+                vec![-0.00009, 0.0, 0.00024, 0.0],
+                vec![0.0, 0.0, 0.0, 0.00028],
+            ],
+        };
+        let mut loadings = IndexMap::new();
+        loadings.insert("XLK".to_string(), 1.10);
+        let basis = RelativeBasis {
+            market: "SPY".to_string(),
+            loadings,
+        };
+
+        let tickers: Vec<String> = ["AAPL", "MSFT", "GOOG", "AMZN", "NVDA"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let betas_rel = BetaMatrix {
+            tickers: tickers.clone(),
+            factors: factors.clone(),
+            rows: vec![
+                vec![1.20, 0.55, -0.10, 0.00],  // AAPL
+                vec![1.05, 0.45, -0.05, 0.00],  // MSFT
+                vec![0.95, 0.30, 0.05, 0.05],   // GOOG
+                vec![0.85, 0.20, 0.12, 0.10],   // AMZN
+                vec![1.65, 1.05, -0.22, -0.05], // NVDA
+            ],
+        };
+
+        let mut stats = IndexMap::new();
+        for (tk, iv) in [
+            ("AAPL", 0.032),
+            ("MSFT", 0.025),
+            ("GOOG", 0.022),
+            ("AMZN", 0.020),
+            ("NVDA", 0.055),
+        ] {
+            stats.insert(
+                tk.to_string(),
+                TickerRegressionStats {
+                    r2: 0.72,
+                    r2_adj: Some(0.70),
+                    n_obs: 156,
+                    p_eff: Some(3.0),
+                    idio_vol_weekly: iv,
+                    beta_se: None,
+                },
+            );
+        }
+
+        let mut current = IndexMap::new();
+        current.insert("AAPL".to_string(), 0.36);
+        current.insert("MSFT".to_string(), 0.26);
+        current.insert("GOOG".to_string(), 0.18);
+        current.insert("AMZN".to_string(), 0.12);
+        current.insert("NVDA".to_string(), 0.08);
+
+        let scenarios = vec![
+            OptimizerScenarioInput {
+                key: "tech_selloff".to_string(),
+                name: "Tech Selloff".to_string(),
+                shocks_abs: IndexMap::from([
+                    ("SPY".to_string(), -0.14),
+                    ("XLK".to_string(), -0.24),
+                    ("TLT".to_string(), 0.05),
+                    ("GLD".to_string(), 0.03),
+                ]),
+                is_custom: false,
+                include_in_objective: true,
+                include_in_comparison: true,
+            },
+            OptimizerScenarioInput {
+                key: "rates_shock".to_string(),
+                name: "Rates Shock".to_string(),
+                shocks_abs: IndexMap::from([
+                    ("SPY".to_string(), -0.09),
+                    ("XLK".to_string(), -0.13),
+                    ("TLT".to_string(), -0.11),
+                    ("GLD".to_string(), -0.02),
+                ]),
+                is_custom: false,
+                include_in_objective: true,
+                include_in_comparison: true,
+            },
+        ];
+
+        let empty_fb = IndexMap::new();
+        let empty_tb = IndexMap::new();
+        let empty_cands: HashSet<String> = HashSet::new();
+
+        let run_case = |goal: OptimizationGoal,
+                        max_w: f64,
+                        max_to: f64,
+                        min_pos: f64,
+                        tb: &IndexMap<String, OptimizerBound>,
+                        locked: &[String],
+                        excluded: &[String],
+                        frontier: bool| {
+            optimize_portfolio_math(&OptimizePortfolioInput {
+                portfolio_name: "PublicFive",
+                as_of: "2026-12-11",
+                current_holdings: &current,
+                universe_tickers: &tickers,
+                candidate_tickers: &empty_cands,
+                betas_rel: &betas_rel,
+                basis: &basis,
+                cov_1w_abs: &cov_1w,
+                stats: &stats,
+                benchmark_ticker: None,
+                benchmark_betas_rel: None,
+                benchmark_idio_weekly: None,
+                portfolio_nav: None,
+                scenarios: &scenarios,
+                goal,
+                book_mode: OptimizationBookMode::LongOnly,
+                max_weight: Some(max_w),
+                min_weight: None,
+                max_gross_exposure: None,
+                max_turnover: Some(max_to),
+                min_position_weight: min_pos,
+                transaction_cost_bps: 0.0,
+                risk_aversion: None,
+                factor_bounds: &empty_fb,
+                ticker_bounds: tb,
+                locked_tickers: locked,
+                excluded_tickers: excluded,
+                max_stress_loss: None,
+                views: &[],
+                include_frontier: frontier,
+            })
+            .unwrap()
+        };
+
+        // Case 1: 25% cap / 10% turnover -> proven infeasible, min 12%, gap 2 pp, frontier Current marked reference
+        let c1 = run_case(
+            OptimizationGoal::MinVolatility,
+            0.25,
+            0.10,
+            0.005,
+            &empty_tb,
+            &[],
+            &[],
+            true,
+        );
+        assert!(!c1.feasible);
+        assert_eq!(c1.trade_ready, Some(false));
+        assert_eq!(c1.feasibility_status.as_deref(), Some("proven_infeasible"));
+        assert_ne!(c1.solver_status, "optimal");
+        assert!((c1.min_required_turnover.unwrap() - 0.12).abs() < 1e-9);
+        assert_eq!(c1.frontier[0].label, "Current (reference)");
+        assert!(!c1.frontier[0].eligible);
+        assert_ne!(c1.frontier.last().unwrap().label, "Optimal");
+        assert!(!c1.frontier.last().unwrap().eligible);
+
+        // Case 2: 25% cap / 12% turnover -> exact feasible boundary at 12% within 1e-8 (unpinned)
+        for goal in [
+            OptimizationGoal::MinVolatility,
+            OptimizationGoal::StressHardened,
+        ] {
+            let c2 = run_case(goal, 0.25, 0.12, 0.0, &empty_tb, &[], &[], false);
+            assert!(c2.feasible, "25%/12% {goal:?} must be feasible");
+            assert_eq!(c2.trade_ready, Some(true));
+            let to = indep_turnover(&current, &c2.optimized.holdings);
+            assert!(
+                (to - 0.12).abs() <= 1e-8,
+                "25%/12% {goal:?} independent turnover {to:.12} != 0.12"
+            );
+            assert!(
+                (to - c2.turnover_one_way).abs() <= 1e-10,
+                "reported turnover {} must match public holdings turnover {}",
+                c2.turnover_one_way,
+                to
+            );
+            for (&_, &w) in &c2.optimized.holdings {
+                assert!(w <= 0.25 + TOL_BOX);
+                assert!(w >= -TOL_BOX);
+            }
+            let net: f64 = c2.optimized.holdings.values().sum();
+            assert!((net - 1.0).abs() <= TOL_NET_SUM);
+        }
+
+        // Case 3: 40% cap / 0% turnover -> original weights unchanged
+        let c3 = run_case(
+            OptimizationGoal::MinVolatility,
+            0.40,
+            0.0,
+            0.005,
+            &empty_tb,
+            &[],
+            &[],
+            false,
+        );
+        assert!(c3.feasible);
+        assert_eq!(c3.trade_ready, Some(true));
+        let to3 = indep_turnover(&current, &c3.optimized.holdings);
+        assert!(
+            to3 <= 1e-8,
+            "0% turnover cap must keep weights unchanged, got {to3}"
+        );
+        for (tk, &w0) in &current {
+            let w1 = c3.optimized.holdings.get(tk).copied().unwrap_or(0.0);
+            assert!((w1 - w0).abs() <= 1e-8, "{tk} moved from {w0} to {w1}");
+        }
+
+        // Case 4: 40% cap / 10% turnover (MinVolatility) -> <= 10% AND strictly improves volatility!
+        let c4 = run_case(
+            OptimizationGoal::MinVolatility,
+            0.40,
+            0.10,
+            0.005,
+            &empty_tb,
+            &[],
+            &[],
+            false,
+        );
+        assert!(c4.feasible);
+        assert_eq!(c4.trade_ready, Some(true));
+        let to4 = indep_turnover(&current, &c4.optimized.holdings);
+        assert!(to4 <= 0.10 + 1e-8, "40%/10% min_vol to={to4}");
+        assert!(
+            c4.optimized.annualized_vol < c4.current.annualized_vol - 1e-4,
+            "MinVolatility must improve objective: opt={} vs cur={}",
+            c4.optimized.annualized_vol,
+            c4.current.annualized_vol
+        );
+
+        // Case 5: 40% cap / 10% turnover (StressHardened, min_position_weight=0) -> <= 10%
+        let c5 = run_case(
+            OptimizationGoal::StressHardened,
+            0.40,
+            0.10,
+            0.0,
+            &empty_tb,
+            &[],
+            &[],
+            false,
+        );
+        assert!(c5.feasible);
+        assert_eq!(c5.trade_ready, Some(true));
+        let to5 = indep_turnover(&current, &c5.optimized.holdings);
+        assert!(to5 <= 0.10 + 1e-8, "40%/10% stress_hardened to={to5}");
+        assert!(c5.optimized.worst_stress_pnl >= c5.current.worst_stress_pnl - 1e-6);
+
+        // Case 6: Deterministic pinned ticker_bounds witness at 10% (infeasible) vs 12% (feasible)
+        let mut pinned = IndexMap::new();
+        for (tk, tgt) in [
+            ("AAPL", 0.25),
+            ("MSFT", 0.25),
+            ("GOOG", 0.20),
+            ("AMZN", 0.17),
+            ("NVDA", 0.13),
+        ] {
+            pinned.insert(
+                tk.to_string(),
+                OptimizerBound {
+                    min: None,
+                    max: None,
+                    target: Some(tgt),
+                },
+            );
+        }
+        let p10 = run_case(
+            OptimizationGoal::MinVolatility,
+            0.25,
+            0.10,
+            0.0,
+            &pinned,
+            &[],
+            &[],
+            false,
+        );
+        assert!(
+            !p10.feasible,
+            "Pinned witness at 10% cap MUST be infeasible"
+        );
+        assert_eq!(p10.feasibility_status.as_deref(), Some("proven_infeasible"));
+        assert!((p10.min_required_turnover.unwrap() - 0.12).abs() < 1e-9);
+
+        let p12 = run_case(
+            OptimizationGoal::MinVolatility,
+            0.25,
+            0.12,
+            0.0,
+            &pinned,
+            &[],
+            &[],
+            false,
+        );
+        assert!(p12.feasible, "Pinned witness at 12% cap MUST be feasible");
+        assert_eq!(p12.trade_ready, Some(true));
+        let p12_to = indep_turnover(&current, &p12.optimized.holdings);
+        assert!((p12_to - 0.12).abs() <= 1e-8);
+        assert!((p12.optimized.holdings["AAPL"] - 0.25).abs() <= 1e-8);
+        assert!((p12.optimized.holdings["NVDA"] - 0.13).abs() <= 1e-8);
+
+        // Case 7: Conflicting locked / excluded vs ticker_bounds must be detected as proven_infeasible
+        let mut conflict_tb = IndexMap::new();
+        conflict_tb.insert(
+            "AAPL".to_string(),
+            OptimizerBound {
+                min: None,
+                max: Some(0.25),
+                target: None,
+            },
+        );
+        let lock_conflict = run_case(
+            OptimizationGoal::MinVolatility,
+            0.40,
+            0.20,
+            0.0,
+            &conflict_tb,
+            &["AAPL".to_string()],
+            &[],
+            false,
+        );
+        assert!(
+            !lock_conflict.feasible,
+            "Locked AAPL@36% + ticker_bounds max 25% must be proven infeasible"
+        );
+        assert_eq!(
+            lock_conflict.feasibility_status.as_deref(),
+            Some("proven_infeasible")
+        );
+
+        let mut excl_tb = IndexMap::new();
+        excl_tb.insert(
+            "AAPL".to_string(),
+            OptimizerBound {
+                min: Some(0.10),
+                max: None,
+                target: None,
+            },
+        );
+        let excl_conflict = run_case(
+            OptimizationGoal::MinVolatility,
+            0.40,
+            0.50,
+            0.0,
+            &excl_tb,
+            &[],
+            &["AAPL".to_string()],
+            false,
+        );
+        assert!(
+            !excl_conflict.feasible,
+            "Excluded AAPL + ticker_bounds min 10% must be proven infeasible"
+        );
+        assert_eq!(
+            excl_conflict.feasibility_status.as_deref(),
+            Some("proven_infeasible")
+        );
+
+        // Case 8: Exact 2-asset integer share rounding:
+        //  (a) 10 sh @ 60 (600) + 10 sh @ 40 (400), NAV=1000, max_w=50%, max_to=10%, 0 fee:
+        //      Continuous 50/50 is valid, integer plan MUST be blocked (selling >= 120 breaks 10% cap).
+        //  (b) Positive control: 6 sh @ 100 (600) + 8 sh @ 50 (400), NAV=1000, max_w=50%, max_to=10%:
+        //      Continuous AND integer plan valid, ending with 5 and 10 shares respectively.
+        let t2 = vec!["AAPL".to_string(), "MSFT".to_string()];
+        let mut h2 = IndexMap::new();
+        h2.insert("AAPL".to_string(), 0.60);
+        h2.insert("MSFT".to_string(), 0.40);
+
+        let run_two_asset_int =
+            |sh_a: f64, px_a: f64, sh_b: f64, px_b: f64, missing_px: bool, missing_fx: bool| {
+                let mut quotes = IndexMap::new();
+                quotes.insert(
+                    "AAPL".to_string(),
+                    ExecutablePositionQuote {
+                        ticker: "AAPL".to_string(),
+                        instrument_name: "Apple".to_string(),
+                        currency: if missing_fx { "JPY" } else { "USD" }.to_string(),
+                        mark_price_local: if missing_px { None } else { Some(px_a) },
+                        fx_rate_to_reporting: if missing_fx { None } else { Some(1.0) },
+                        unit_multiplier: 1.0,
+                        current_shares: Some(sh_a),
+                        current_mtm_reporting: Some(sh_a * px_a),
+                        account_scope: Some("Main".to_string()),
+                        owner_scope: Some("Personal".to_string()),
+                        binding_constraints: Vec::new(),
+                    },
+                );
+                quotes.insert(
+                    "MSFT".to_string(),
+                    ExecutablePositionQuote {
+                        ticker: "MSFT".to_string(),
+                        instrument_name: "Microsoft".to_string(),
+                        currency: "USD".to_string(),
+                        mark_price_local: Some(px_b),
+                        fx_rate_to_reporting: Some(1.0),
+                        unit_multiplier: 1.0,
+                        current_shares: Some(sh_b),
+                        current_mtm_reporting: Some(sh_b * px_b),
+                        account_scope: Some("Main".to_string()),
+                        owner_scope: Some("Personal".to_string()),
+                        binding_constraints: Vec::new(),
+                    },
+                );
+                let exec_in = ExecutablePlanInput {
+                    reporting_currency: "USD".to_string(),
+                    current_nav_reporting: 1000.0,
+                    rounding_mode: ShareRoundingMode::Integer,
+                    min_trade_amount_reporting: 0.0,
+                    quotes,
+                    household_notes: Vec::new(),
+                    account_cash_seeds: vec![AccountCashSeed {
+                        account: "Main".to_string(),
+                        owner: Some("Personal".to_string()),
+                        currency: "USD".to_string(),
+                        available_cash_reporting: 0.0,
+                    }],
+                    available_cash_only: false,
+                    owner_isolation: false,
+                    proxy_mappings: Vec::new(),
+                    is_hypothetical_weights: false,
+                    has_declared_nav: true,
+                };
+                optimize_portfolio_math_extended(
+                    &OptimizePortfolioInput {
+                        portfolio_name: "TwoAssetInt",
+                        as_of: "2026-12-11",
+                        current_holdings: &h2,
+                        universe_tickers: &t2,
+                        candidate_tickers: &empty_cands,
+                        betas_rel: &betas_rel,
+                        basis: &basis,
+                        cov_1w_abs: &cov_1w,
+                        stats: &stats,
+                        benchmark_ticker: None,
+                        benchmark_betas_rel: None,
+                        benchmark_idio_weekly: None,
+                        portfolio_nav: Some(1000.0),
+                        scenarios: &scenarios,
+                        goal: OptimizationGoal::MinVolatility,
+                        book_mode: OptimizationBookMode::LongOnly,
+                        max_weight: Some(0.50),
+                        min_weight: Some(0.0),
+                        max_gross_exposure: None,
+                        max_turnover: Some(0.10),
+                        min_position_weight: 0.0,
+                        transaction_cost_bps: 0.0,
+                        risk_aversion: None,
+                        factor_bounds: &empty_fb,
+                        ticker_bounds: &empty_tb,
+                        locked_tickers: &[],
+                        excluded_tickers: &[],
+                        max_stress_loss: None,
+                        views: &[],
+                        include_frontier: false,
+                    },
+                    &[],
+                    Some(&exec_in),
+                )
+                .unwrap()
+            };
+
+        // 8a. 10@60 + 10@40: continuous 50/50 valid, integer plan BLOCKED
+        let int_blocked = run_two_asset_int(10.0, 60.0, 10.0, 40.0, false, false);
+        assert!(
+            int_blocked.feasible,
+            "10@60 + 10@40 continuous 50/50 target MUST be feasible"
+        );
+        assert_eq!(int_blocked.is_relaxed_illustration, Some(false));
+        assert!(
+            (int_blocked.turnover_one_way - 0.10).abs() <= 1e-8,
+            "Continuous turnover must be 10%, got {}",
+            int_blocked.turnover_one_way
+        );
+        assert_eq!(
+            int_blocked.trade_ready,
+            Some(false),
+            "10@60 + 10@40 integer plan MUST be blocked (needs >=120 sell > 10% cap)"
+        );
+        assert_eq!(
+            int_blocked.feasibility_status.as_deref(),
+            Some("rounded_plan_infeasible")
+        );
+        let blk_plan = int_blocked.executable_plan.as_ref().unwrap();
+        assert_eq!(blk_plan.rounded_feasible, Some(false));
+        assert!(
+            !blk_plan.rounding_diagnostics.is_empty(),
+            "Blocked integer plan must explain rounding/turnover failure"
+        );
+
+        // 8b. Positive control: 6@100 + 8@50 -> valid integer plan ending at 5 and 10 shares
+        let int_ok = run_two_asset_int(6.0, 100.0, 8.0, 50.0, false, false);
+        assert!(int_ok.feasible);
+        assert_eq!(int_ok.trade_ready, Some(true));
+        assert_eq!(
+            int_ok.feasibility_status.as_deref(),
+            Some("validated_feasible")
+        );
+        let ok_plan = int_ok.executable_plan.as_ref().unwrap();
+        assert_eq!(ok_plan.rounded_feasible, Some(true));
+        assert!(ok_plan.residual_cash_reporting.abs() < 1e-6);
+        assert!((ok_plan.rounded_turnover_one_way.unwrap() - 0.10).abs() <= 1e-8);
+        let aapl_row = ok_plan.rows.iter().find(|r| r.ticker == "AAPL").unwrap();
+        let msft_row = ok_plan.rows.iter().find(|r| r.ticker == "MSFT").unwrap();
+        assert_eq!(aapl_row.target_shares_rounded, Some(5.0));
+        assert_eq!(msft_row.target_shares_rounded, Some(10.0));
+
+        // 8c. Missing mark price blocks execution
+        let miss_px = run_two_asset_int(6.0, 100.0, 8.0, 50.0, true, false);
+        assert!(miss_px.feasible);
+        assert_eq!(miss_px.trade_ready, Some(false));
+        assert_eq!(
+            miss_px.executable_plan.as_ref().unwrap().rounded_feasible,
+            Some(false)
+        );
+
+        // 8d. Missing required FX blocks execution
+        let miss_fx = run_two_asset_int(6.0, 100.0, 8.0, 50.0, false, true);
+        assert!(miss_fx.feasible);
+        assert_eq!(miss_fx.trade_ready, Some(false));
+        assert_eq!(
+            miss_fx.executable_plan.as_ref().unwrap().rounded_feasible,
+            Some(false)
+        );
     }
 }

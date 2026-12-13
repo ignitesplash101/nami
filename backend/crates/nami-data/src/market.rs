@@ -267,7 +267,9 @@ fn resolve_start_date(
         return start;
     }
     let lookback = lookback_periods?;
-    let anchor = end.unwrap_or_else(|| Utc::now().date_naive());
+    // Anchor open-ended lookbacks on NYSE market clock (`latest_market_date`), not UTC midnight,
+    // so live (`end=None`) and explicit-latest-date requests compute identical lookback windows.
+    let anchor = end.unwrap_or_else(nami_core::calendar::latest_market_date);
     let delta_days = (lookback as u64).saturating_mul(days_per_period.max(0) as u64);
     Some(
         anchor

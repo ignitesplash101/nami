@@ -11,6 +11,7 @@ export function useFreeAnalytics(opts: {
   portfolioKey: string;
   portfolioMode: PortfolioMode;
   savedPortfolioId?: string | null;
+  groupId?: string | null;
   customRows: HoldingRow[];
   customUnits: HoldingUnits;
   customName: string;
@@ -22,6 +23,7 @@ export function useFreeAnalytics(opts: {
     portfolioKey,
     portfolioMode,
     savedPortfolioId,
+    groupId,
     customRows,
     customUnits,
     customName,
@@ -54,15 +56,17 @@ export function useFreeAnalytics(opts: {
     setEventsReplay(null);
     setStressPack(null);
     setScoredBook(null);
-  }, [portfolioKey, portfolioMode, savedPortfolioId, customRows, customUnits, customName, customBenchmark, cancelAllFreeAnalytics]);
+  }, [portfolioKey, portfolioMode, savedPortfolioId, groupId, customRows, customUnits, customName, customBenchmark, cancelAllFreeAnalytics]);
 
   useEffect(() => {
     return () => cancelAllFreeAnalytics();
   }, [cancelAllFreeAnalytics]);
 
   function freeEnginePayload() {
-    if (portfolioMode === "saved" && savedPortfolioId) {
-      return { saved_portfolio_id: savedPortfolioId };
+    if (portfolioMode === "saved") {
+      if (groupId) return { group_id: groupId };
+      if (savedPortfolioId) return { saved_portfolio_id: savedPortfolioId };
+      return null;
     }
     return portfolioMode === "sample"
       ? { portfolio_key: portfolioKey }
@@ -74,11 +78,13 @@ export function useFreeAnalytics(opts: {
   }
 
   async function handleProfileBook() {
+    const payload = freeEnginePayload();
+    if (!payload) return;
     const run = profileLifeRef.current.begin();
     setProfileBusy(true);
     opts.clearError();
     try {
-      const next = await profileBook(freeEnginePayload(), { signal: run.signal });
+      const next = await profileBook(payload, { signal: run.signal });
       if (profileLifeRef.current.isCurrent(run.seq) && !run.signal.aborted) {
         setBookProfile(next);
       }
@@ -94,11 +100,13 @@ export function useFreeAnalytics(opts: {
   }
 
   async function handleEventsReplay() {
+    const payload = freeEnginePayload();
+    if (!payload) return;
     const run = replayLifeRef.current.begin();
     setReplayBusy(true);
     opts.clearError();
     try {
-      const next = await replayEvents(freeEnginePayload(), { signal: run.signal });
+      const next = await replayEvents(payload, { signal: run.signal });
       if (replayLifeRef.current.isCurrent(run.seq) && !run.signal.aborted) {
         setEventsReplay(next);
       }
@@ -117,16 +125,17 @@ export function useFreeAnalytics(opts: {
     name: string;
     holdings: Record<string, number>;
   }) {
+    const payload = customOverride
+      ? {
+          portfolio_holdings: customOverride.holdings,
+          portfolio_name: customOverride.name
+        }
+      : freeEnginePayload();
+    if (!payload) return;
     const run = stressLifeRef.current.begin();
     setStressPackBusy(true);
     opts.clearError();
     try {
-      const payload = customOverride
-        ? {
-            portfolio_holdings: customOverride.holdings,
-            portfolio_name: customOverride.name
-          }
-        : freeEnginePayload();
       const next = await runStressPack(payload, { signal: run.signal });
       if (stressLifeRef.current.isCurrent(run.seq) && !run.signal.aborted) {
         setStressPack(next);

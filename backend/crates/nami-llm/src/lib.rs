@@ -37,10 +37,11 @@ pub use prompts::{
     EnvelopePromptRecord, HORIZON_PROMPT_VERSION, PROMPT_VERSION,
 };
 pub use scenario::{
-    adjust_scenario_shocks, compute_book_profile, compute_book_reverse_stress,
-    compute_book_risk_analytics, compute_events_replay, compute_horizon_cache_key,
-    compute_horizon_path_free, compute_scenario_cache_key, compute_shock_completion,
-    compute_stress_pack, default_tactical_horizons, optimize_portfolio,
+    adjust_scenario_shocks, compute_book_profile, compute_book_profile_as_of,
+    compute_book_reverse_stress, compute_book_risk_analytics, compute_events_replay,
+    compute_events_replay_as_of, compute_horizon_cache_key, compute_horizon_path_free,
+    compute_scenario_cache_key, compute_shock_completion, compute_stress_pack,
+    compute_stress_pack_as_of, default_tactical_horizons, optimize_portfolio,
     optimize_portfolio_extended, resolve_benchmark, run_horizon_scenario, run_scenario,
     AdjustScenarioRequest, OptimizePortfolioEngineRequest, RunHorizonScenarioRequest,
     RunScenarioRequest, ScenarioEngineDeps, ScenarioSingleFlight, SingleFlightGuard,

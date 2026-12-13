@@ -21,11 +21,12 @@ use serde_json::{json, Value};
 
 use nami_core::schemas::{PortfolioHoldingsMode, PortfolioOptimizeResponse, SavedPortfolioRecord};
 use nami_core::wealth::{
-    AllocationDriftResponse, GroupSnapshotRecord, InstrumentRecord, PerformanceAnalyticsResponse,
-    PortfolioGroupKind, PortfolioGroupRecord, PortfolioValuationResponse, PositionRecord,
-    ReconciliationReport, ReverseStressRequest, ReverseStressResponse, RiskAnalyticsResponse,
-    SavedOptimizationRecord, ShareRoundingMode, TagDefinition, TagOverlapMode, TagRuleRecord,
-    TransactionRecord, UnifiedPortfolioSelector, WhatIfAction, WhatIfScenarioRecord,
+    AllocationDriftResponse, GroupSnapshotRecord, HouseholdMigrationReport, InstrumentRecord,
+    PerformanceAnalyticsResponse, PortfolioGroupKind, PortfolioGroupRecord,
+    PortfolioValuationResponse, PositionRecord, ReconciliationReport, ReverseStressRequest,
+    ReverseStressResponse, RiskAnalyticsResponse, SavedOptimizationRecord, ShareRoundingMode,
+    TagDefinition, TagOverlapMode, TagRuleRecord, TransactionRecord, UnifiedPortfolioSelector,
+    WhatIfAction, WhatIfScenarioRecord,
 };
 
 use crate::context::RequestContext;
@@ -136,8 +137,20 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/what-if/simulate", post(simulate_what_if))
         .route("/api/what-if", get(list_what_ifs).post(save_what_if))
         .route("/api/what-if/{id}", get(get_what_if).delete(delete_what_if))
-        // Data sync & reconciliation (Phase 13)
+        // Data sync & reconciliation (Phase 13) + non-destructive household migration
         .route("/api/reconcile", post(reconcile_portfolio))
+        .route(
+            "/api/wealth/migration/preview",
+            post(preview_household_migration_handler),
+        )
+        .route(
+            "/api/wealth/migration/apply",
+            post(apply_household_migration_handler),
+        )
+        .route(
+            "/api/wealth/migration/revert",
+            post(revert_household_migration_handler),
+        )
         // Household balance sheet & report (Phases 7 & 14)
         .route("/api/reports/household", post(household_report))
         .route_layer(from_fn_with_state(state, require_admin_wealth_middleware))
@@ -956,11 +969,14 @@ async fn list_optimizations(
 ) -> Result<Json<Vec<SavedOptimizationRecord>>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Saved optimizations")?;
-    let list = state
+    let mut list = state
         .store
         .list_optimizations()
         .await
         .map_err(map_store_error)?;
+    for rec in &mut list {
+        nami_math::revalidate_saved_optimization(&mut rec.response);
+    }
     Ok(Json(list))
 }
 
@@ -972,12 +988,13 @@ async fn get_optimization(
 ) -> Result<Json<SavedOptimizationRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Saved optimizations")?;
-    let rec = state
+    let mut rec = state
         .store
         .get_optimization(&id)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found(format!("Saved optimization '{id}' not found.")))?;
+    nami_math::revalidate_saved_optimization(&mut rec.response);
     Ok(Json(rec))
 }
 
@@ -1000,10 +1017,24 @@ async fn save_optimization(
     State(state): State<AppState>,
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
-    AppJson(body): AppJson<SaveOptimizationBody>,
+    AppJson(mut body): AppJson<SaveOptimizationBody>,
 ) -> Result<Json<SavedOptimizationRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Saving optimization runs")?;
+    nami_math::revalidate_saved_optimization(&mut body.response);
+    if !body.response.trade_ready.unwrap_or(body.response.feasible)
+        || body.response.is_relaxed_illustration.unwrap_or(false)
+    {
+        return Err(ApiError::unprocessable(format!(
+            "Cannot save '{}' because the optimization is not trade-ready ({}).",
+            body.name.trim(),
+            body.response
+                .conflicting_constraints
+                .first()
+                .cloned()
+                .unwrap_or_else(|| body.response.solver_status.clone())
+        )));
+    }
     let mut rec = SavedOptimizationRecord {
         id: String::new(),
         name: body.name.trim().to_string(),
@@ -1095,12 +1126,26 @@ async fn save_optimization_target(
 ) -> Result<Json<SavedPortfolioRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Saving target portfolio")?;
-    let opt = state
+    let mut opt = state
         .store
         .get_optimization(&id)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found(format!("Saved optimization '{id}' not found.")))?;
+    nami_math::revalidate_saved_optimization(&mut opt.response);
+    if !opt.response.trade_ready.unwrap_or(opt.response.feasible)
+        || opt.response.is_relaxed_illustration.unwrap_or(false)
+    {
+        return Err(ApiError::unprocessable(format!(
+            "Optimization '{}' is not trade-ready ({}) and cannot be saved as a target portfolio.",
+            opt.name,
+            opt.response
+                .conflicting_constraints
+                .first()
+                .cloned()
+                .unwrap_or_else(|| opt.response.solver_status.clone())
+        )));
+    }
     let now = Utc::now();
     let target_name = body
         .and_then(|Json(b)| b.name)
@@ -1131,6 +1176,7 @@ async fn save_optimization_target(
         brokerage: None,
         tax_wrapper: None,
         sort_order: 0,
+        portfolio_role: nami_core::wealth::PortfolioRole::TargetProposal,
     };
     let pid = state
         .store
@@ -1256,6 +1302,47 @@ async fn reconcile_portfolio(
     state.require_admin(&headers, Some(&ctx), "Portfolio reconciliation")?;
     let report = wealth_service::run_portfolio_reconciliation(&state, &body, Some(&ctx)).await?;
     Ok(Json(report))
+}
+
+async fn preview_household_migration_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+) -> Result<Json<HouseholdMigrationReport>, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Household migration preview")?;
+    let report = wealth_service::preview_household_migration(&state).await?;
+    Ok(Json(report))
+}
+
+async fn apply_household_migration_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+) -> Result<Json<HouseholdMigrationReport>, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Household migration apply")?;
+    let report = wealth_service::apply_household_migration(&state, Some(&ctx)).await?;
+    Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevertMigrationBody {
+    backup_id: String,
+}
+
+async fn revert_household_migration_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppJson(body): AppJson<RevertMigrationBody>,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Household migration revert")?;
+    let res =
+        wealth_service::revert_household_migration(&state, &body.backup_id, Some(&ctx)).await?;
+    Ok(Json(res))
 }
 
 #[derive(Debug, Deserialize)]

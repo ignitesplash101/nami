@@ -33,6 +33,12 @@ pub fn format_python_g(v: f64) -> String {
     }
 }
 
+/// Deterministic 16-hex-character SHA-256 prefix for manifest input-pin fingerprinting.
+pub fn sha256_hex_16(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    hex::encode(digest)[..16].to_string()
+}
+
 /// Engine-math cache-key component matching Python `app.factors.regression.regression_spec`.
 pub fn regression_spec(lookback_weeks: usize, alpha: f64, min_obs: usize) -> String {
     format!(

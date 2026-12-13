@@ -10,15 +10,20 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use chrono::{Duration, NaiveDate, Utc};
 use indexmap::IndexMap;
 use nami_core::errors::Result;
-use nami_core::instruments::{builtin_instruments, resolve_instrument};
+use nami_core::instruments::{
+    builtin_instruments, lookup_verified_classification, resolve_instrument,
+};
 use nami_core::portfolio::ticker_metadata;
 use nami_core::traits::MarketDataProvider;
 use nami_core::wealth::{
-    AllocationBucket, AssetClass, CoverageSummary, InstrumentRecord, LiquidityBreakdown,
-    LiquidityTier, PortfolioValuationResponse, PositionInputMode, PositionRecord, PricingStatus,
-    RiskCoverageStatus, RiskProxyMode, TransactionKind, TransactionRecord, ValuationMethod,
+    detect_legacy_fx_cash_workaround, is_operational_metadata_tag, split_normalized_tags,
+    AggregationConflict, AllocationBucket, AssetClass, CoverageSummary, InstrumentRecord,
+    LegacyReclassificationProposal, LiquidityBreakdown, LiquidityTier, PortfolioValuationResponse,
+    PositionInputMode, PositionRecord, PricingStatus, RiskCoverageStatus, RiskProxyMode,
+    RunManifest, StaleOrMissingMarkNote, TransactionKind, TransactionRecord, ValuationMethod,
     ValuedPosition,
 };
+use sha2::{Digest, Sha256};
 
 use crate::fx::{cross_fx_rate, currency_for_ticker, fx_pair_for_currency, minor_unit_scale};
 use crate::marking::{FX_LOOKBACK_DAYS, MARK_LOOKBACK_DAYS, MAX_STALENESS_DAYS};
@@ -29,6 +34,7 @@ pub struct PositionContext {
     pub portfolio_name: String,
     pub portfolio_tags: Vec<String>,
     pub position: PositionRecord,
+    pub lineage_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,6 +49,86 @@ pub struct MtmOptions {
     pub manual_fx_usd_per_unit: HashMap<String, f64>,
     /// Optional explicit notional NAV used ONLY when all positions are hypothetical `Weight` mode.
     pub hypothetical_nav_reporting: Option<f64>,
+    /// Optional caller-requested `as_of_date` prior to weekend/holiday resolution (`None` = default live).
+    pub requested_as_of_date: Option<NaiveDate>,
+    /// Explicit holdings basis label (`"current_units_live"`, `"current_units_revalued_historically"`,
+    /// `"historical_snapshot_holdings"`, or `"hypothetical_weights"`).
+    pub holdings_basis: Option<String>,
+    /// Optional holdings snapshot identifier when valuing a saved snapshot rather than live units.
+    pub holdings_snapshot_id: Option<String>,
+    /// Optional date of the underlying holdings snapshot.
+    pub holdings_as_of_date: Option<String>,
+    /// Optional curated factor snapshot date if available in the active runtime.
+    pub curated_snapshot_as_of: Option<String>,
+    /// True when ambiguous legacy overlaps were detected during selector aggregation.
+    pub valuation_unresolved: bool,
+    /// Structured overlap conflicts surfaced during selector resolution.
+    pub aggregation_conflicts: Vec<AggregationConflict>,
+}
+
+fn market_lookup_ticker(pos: &PositionRecord, inst: Option<&InstrumentRecord>) -> String {
+    if let Some(i) = inst {
+        let it = i.ticker.trim().to_ascii_uppercase();
+        if !it.is_empty()
+            && matches!(
+                i.asset_class,
+                AssetClass::CryptoBtc
+                    | AssetClass::CryptoEth
+                    | AssetClass::CryptoLst
+                    | AssetClass::CryptoOther
+                    | AssetClass::UsEquity
+                    | AssetClass::JpEquity
+                    | AssetClass::SgEquity
+                    | AssetClass::HkEquity
+                    | AssetClass::Etf
+            )
+        {
+            return it;
+        }
+    }
+    pos.ticker.trim().to_ascii_uppercase()
+}
+
+fn effective_unit_multiplier(pos: &PositionRecord, inst: Option<&InstrumentRecord>) -> f64 {
+    if let Some(i) = inst {
+        if (pos.unit_multiplier - 1.0).abs() < 1e-12
+            && (i.unit_multiplier - 1.0).abs() > 1e-12
+            && i.unit_multiplier > 0.0
+            && i.unit_multiplier.is_finite()
+        {
+            return i.unit_multiplier;
+        }
+        if pos.unit_multiplier > 0.0 && pos.unit_multiplier.is_finite() {
+            return pos.unit_multiplier;
+        }
+        if i.unit_multiplier > 0.0 && i.unit_multiplier.is_finite() {
+            return i.unit_multiplier;
+        }
+    }
+    if pos.unit_multiplier > 0.0 && pos.unit_multiplier.is_finite() {
+        pos.unit_multiplier
+    } else {
+        1.0
+    }
+}
+
+fn is_ring_fenced_wrapper(pos: &PositionRecord, liq_tier: LiquidityTier) -> bool {
+    if matches!(
+        liq_tier,
+        LiquidityTier::Restricted | LiquidityTier::Retirement
+    ) {
+        return true;
+    }
+    pos.tax_wrapper.as_deref().is_some_and(|w| {
+        let low = w.trim().to_ascii_lowercase();
+        low.contains("nisa")
+            || low.contains("retire")
+            || low.contains("pension")
+            || low.contains("ideco")
+            || low.contains("dc")
+            || low.contains("cpf")
+            || low.contains("srs")
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +327,7 @@ pub async fn evaluate_positions_mtm(
         let (maj, _) = minor_unit_scale(&q_ccy);
         major_currencies.insert(maj.to_ascii_uppercase());
 
+        let is_liab = pos.is_liability || pos.asset_class == AssetClass::Liability;
         let needs_market_price = matches!(pos.valuation_method, ValuationMethod::DirectMarket)
             && !matches!(
                 pos.input_mode,
@@ -249,14 +336,14 @@ pub async fn evaluate_positions_mtm(
                     | PositionInputMode::Weight
             )
             && !pos.asset_class.is_cash_like()
-            && !pos.is_liability
+            && !is_liab
             && pos.manual_price.is_none()
             && pos.manual_market_value.is_none()
             && !pos.ticker.trim().is_empty()
             && !pos.ticker.trim().eq_ignore_ascii_case("CASH")
             && !pos.ticker.trim().to_ascii_uppercase().starts_with("CASH-");
         if needs_market_price {
-            market_tickers.insert(pos.ticker.trim().to_ascii_uppercase());
+            market_tickers.insert(market_lookup_ticker(pos, inst));
         }
     }
 
@@ -421,7 +508,10 @@ pub async fn evaluate_positions_mtm(
     let mut daily_pnl_sum = 0.0_f64;
     let mut daily_local_pnl_sum = 0.0_f64;
     let mut daily_fx_pnl_sum = 0.0_f64;
+    let mut daily_cross_pnl_sum = 0.0_f64;
+    let mut daily_prev_nav_sum = 0.0_f64;
     let mut any_daily_pnl = false;
+    let mut legacy_reclassification_proposals: Vec<LegacyReclassificationProposal> = Vec::new();
     let mut cost_basis_sum = 0.0_f64;
     let mut any_cost_basis = false;
     let mut unrealized_sum = 0.0_f64;
@@ -444,6 +534,23 @@ pub async fn evaluate_positions_mtm(
     let mut directly_priced_val = 0.0_f64;
     let mut manually_valued_val = 0.0_f64;
     let mut cash_par_val = 0.0_f64;
+    let mut ring_fenced_cash_reporting = 0.0_f64;
+    let mut tradable_value_reporting = 0.0_f64;
+    let mut price_date_by_ticker: IndexMap<String, String> = IndexMap::new();
+    let mut affected_instruments: Vec<StaleOrMissingMarkNote> = Vec::new();
+    let mut max_pricing_date: Option<NaiveDate> = None;
+    let mut max_fx_date: Option<NaiveDate> = None;
+
+    for (ccy, date_str) in &fx_dates {
+        if ccy != "USD" {
+            if let Ok(d) = NaiveDate::parse_from_str(
+                date_str.split_whitespace().next().unwrap_or(date_str),
+                "%Y-%m-%d",
+            ) {
+                max_fx_date = Some(max_fx_date.map_or(d, |cur| cur.max(d)));
+            }
+        }
+    }
 
     for ctx in items {
         member_portfolio_set.insert(ctx.portfolio_id.clone());
@@ -456,6 +563,7 @@ pub async fn evaluate_positions_mtm(
             &catalog,
         );
         let ticker_up = pos.ticker.trim().to_ascii_uppercase();
+        let lookup_tk = market_lookup_ticker(pos, inst);
         let quote_ccy = resolve_ticker_quote_currency(pos, inst);
         let (major_ccy_raw, minor_scale) = minor_unit_scale(&quote_ccy);
         let major_ccy = major_ccy_raw.to_ascii_uppercase();
@@ -464,17 +572,13 @@ pub async fn evaluate_positions_mtm(
         let prev_fx_rate = cross_fx_rate(&major_ccy, &reporting_ccy, &prev_fx_usd_per_unit);
         let fx_date = fx_dates.get(&major_ccy).cloned();
 
-        let unit_mult = if pos.unit_multiplier > 0.0 && pos.unit_multiplier.is_finite() {
-            pos.unit_multiplier
-        } else {
-            inst.map(|i| i.unit_multiplier).unwrap_or(1.0)
-        };
+        let unit_mult = effective_unit_multiplier(pos, inst);
 
         let (
             current_price_local,
             prev_price_local,
             local_mv,
-            pricing_status,
+            mut pricing_status,
             price_source,
             val_date,
         ) = if pos.input_mode == PositionInputMode::Weight && all_weight_mode {
@@ -526,18 +630,39 @@ pub async fn evaluate_positions_mtm(
                 "cash_par".to_string(),
                 Some(as_of.format("%Y-%m-%d").to_string()),
             )
-        } else if let Some(obs) = price_map.get(&ticker_up) {
+        } else if let Some(obs) = price_map
+            .get(&lookup_tk)
+            .or_else(|| price_map.get(&ticker_up))
+        {
             let mv = pos.quantity * obs.latest * minor_scale * unit_mult;
+            max_pricing_date =
+                Some(max_pricing_date.map_or(obs.latest_date, |cur| cur.max(obs.latest_date)));
+            price_date_by_ticker.insert(
+                ticker_up.clone(),
+                obs.latest_date.format("%Y-%m-%d").to_string(),
+            );
             let status = if obs.stale {
                 PricingStatus::Stale
             } else {
                 PricingStatus::Priced
             };
             if obs.stale {
+                let age_days = (as_of - obs.latest_date).num_days();
                 warnings.push(format!(
                     "Stale price for {ticker_up} (last close {}).",
                     obs.latest_date
                 ));
+                affected_instruments.push(StaleOrMissingMarkNote {
+                    ticker: ticker_up.clone(),
+                    status: "stale_price".to_string(),
+                    last_price_date: Some(obs.latest_date.format("%Y-%m-%d").to_string()),
+                    age_calendar_days: Some(age_days),
+                    currency: Some(major_ccy.clone()),
+                    detail: format!(
+                        "Latest close {} is {age_days} calendar days older than target {as_of}.",
+                        obs.latest_date
+                    ),
+                });
             }
             (
                 Some(obs.latest * minor_scale),
@@ -557,6 +682,16 @@ pub async fn evaluate_positions_mtm(
                 },
                 ticker_up
             ));
+            affected_instruments.push(StaleOrMissingMarkNote {
+                ticker: ticker_up.clone(),
+                status: "missing_price".to_string(),
+                last_price_date: None,
+                age_calendar_days: None,
+                currency: Some(major_ccy.clone()),
+                detail: format!(
+                    "No market close available for {lookup_tk} on or before {as_of}; value left unknown."
+                ),
+            });
             (
                 None,
                 None,
@@ -570,11 +705,45 @@ pub async fn evaluate_positions_mtm(
         let is_liab = pos.is_liability || pos.asset_class == AssetClass::Liability;
         let reporting_mv = match (local_mv, fx_rate) {
             (Some(lmv), Some(fx)) => Some(if is_liab { -lmv.abs() * fx } else { lmv * fx }),
+            (Some(_), None) => {
+                // Local value exists, but FX conversion into reporting currency is unavailable:
+                // keep reporting_market_value as None (unknown) and flag explicitly.
+                pricing_status = PricingStatus::Missing;
+                warnings.push(format!(
+                    "Missing FX rate {major_ccy}/{reporting_ccy} for {ticker_up}; reporting value kept unknown."
+                ));
+                affected_instruments.push(StaleOrMissingMarkNote {
+                    ticker: ticker_up.clone(),
+                    status: "missing_fx".to_string(),
+                    last_price_date: val_date.clone(),
+                    age_calendar_days: None,
+                    currency: Some(major_ccy.clone()),
+                    detail: format!(
+                        "Missing FX rate from {major_ccy} to {reporting_ccy} on or before {as_of}; value left unknown."
+                    ),
+                });
+                None
+            }
             _ => None,
         };
+        if reporting_mv.is_none() {
+            coverage.unknown_value_count += 1;
+        }
 
-        // Daily P&L decomposition: local price move + FX move
-        let (daily_pnl_rep, daily_ret_pct, local_ret_pct, fx_ret_pct) = match (
+        // Daily P&L decomposition (3-term exact identity):
+        //   local = sign * (LMV_t - LMV_{t-1}) * FX_{t-1}
+        //   fx    = sign * LMV_{t-1} * (FX_t - FX_{t-1})
+        //   cross = sign * (LMV_t - LMV_{t-1}) * (FX_t - FX_{t-1})
+        //   total = local + fx + cross == sign * (LMV_t * FX_t - LMV_{t-1} * FX_{t-1})
+        let (
+            daily_pnl_rep,
+            daily_local_pnl_rep,
+            daily_fx_pnl_rep,
+            daily_cross_pnl_rep,
+            daily_ret_pct,
+            local_ret_pct,
+            fx_ret_pct,
+        ) = match (
             local_mv,
             current_price_local,
             prev_price_local,
@@ -590,31 +759,52 @@ pub async fn evaluate_positions_mtm(
                 let prev_rep = sign * prev_local_mv * p_fx;
                 let total_delta = cur_rep - prev_rep;
                 let local_delta = sign * (lmv - prev_local_mv) * p_fx;
-                let fx_delta = total_delta - local_delta;
+                let fx_delta = sign * prev_local_mv * (cur_fx - p_fx);
+                let cross_delta = sign * (lmv - prev_local_mv) * (cur_fx - p_fx);
                 let loc_r = (cur_px / prev_px) - 1.0;
                 let fx_r = (cur_fx / p_fx) - 1.0;
                 let comb_r = (1.0 + loc_r) * (1.0 + fx_r) - 1.0;
                 daily_pnl_sum += total_delta;
                 daily_local_pnl_sum += local_delta;
                 daily_fx_pnl_sum += fx_delta;
+                daily_cross_pnl_sum += cross_delta;
+                daily_prev_nav_sum += prev_rep;
                 any_daily_pnl = true;
-                (Some(total_delta), Some(comb_r), Some(loc_r), Some(fx_r))
+                (
+                    Some(total_delta),
+                    Some(local_delta),
+                    Some(fx_delta),
+                    Some(cross_delta),
+                    Some(comb_r),
+                    Some(loc_r),
+                    Some(fx_r),
+                )
             }
             (Some(lmv), _, _, Some(cur_fx), Some(p_fx))
                 if (cur_fx - p_fx).abs() > 1e-12 && p_fx > 0.0 =>
             {
                 let sign = if is_liab { -1.0 } else { 1.0 };
+                let prev_rep = sign * lmv * p_fx;
                 let fx_delta = sign * lmv * (cur_fx - p_fx);
                 let fx_r = (cur_fx / p_fx) - 1.0;
                 daily_pnl_sum += fx_delta;
                 daily_fx_pnl_sum += fx_delta;
+                daily_prev_nav_sum += prev_rep;
                 any_daily_pnl = true;
-                (Some(fx_delta), Some(fx_r), Some(0.0), Some(fx_r))
+                (
+                    Some(fx_delta),
+                    Some(0.0),
+                    Some(fx_delta),
+                    Some(0.0),
+                    Some(fx_r),
+                    Some(0.0),
+                    Some(fx_r),
+                )
             }
-            _ => (None, None, None, None),
+            _ => (None, None, None, None, None, None, None),
         };
 
-        let cost_basis_local = pos.local_cost_basis();
+        let cost_basis_local = pos.local_cost_basis_with_multiplier(unit_mult);
         let cost_basis_reporting = match (cost_basis_local, fx_rate) {
             (Some(cb), Some(fx)) => Some(cb * fx),
             _ => None,
@@ -670,8 +860,19 @@ pub async fn evaluate_positions_mtm(
                 gross_assets += mv;
                 if pos.asset_class.is_cash_like() {
                     cash_balance += mv;
+                    if is_ring_fenced_wrapper(pos, liq_tier) {
+                        ring_fenced_cash_reporting += mv;
+                    }
                 } else {
                     invested_balance += mv;
+                }
+                if !is_ring_fenced_wrapper(pos, liq_tier)
+                    && matches!(
+                        liq_tier,
+                        LiquidityTier::Immediate | LiquidityTier::ShortTerm | LiquidityTier::Liquid
+                    )
+                {
+                    tradable_value_reporting += mv;
                 }
                 match pricing_status {
                     PricingStatus::Priced | PricingStatus::Stale | PricingStatus::WeightOnly => {
@@ -696,12 +897,14 @@ pub async fn evaluate_positions_mtm(
                         }
                     }
                     RiskCoverageStatus::ProxyModeled => {
-                        proxy_modeled_val += mv.abs();
                         if opts.include_proxies {
+                            proxy_modeled_val += mv.abs();
                             for (pt, pw) in &proxy_map {
                                 *proxy_risk_value_by_ticker.entry(pt.clone()).or_insert(0.0) +=
                                     mv * pw;
                             }
+                        } else {
+                            unmodeled_val += mv.abs();
                         }
                     }
                     RiskCoverageStatus::Unmodeled => {
@@ -712,24 +915,93 @@ pub async fn evaluate_positions_mtm(
         }
 
         let meta_entry = ticker_meta.as_ref().ok().and_then(|m| m.get(&ticker_up));
-        let sector = inst
-            .and_then(|i| i.sector.clone())
-            .or_else(|| meta_entry.map(|m| m.sector.clone()));
-        let country = inst
-            .and_then(|i| i.country.clone())
-            .or_else(|| meta_entry.map(|m| m.country.clone()));
+        let verified_cls = lookup_verified_classification(&ticker_up);
+        let (sector, country, classification_source, classification_date) =
+            if let Some(i) = inst.filter(|i| i.sector.is_some() || i.country.is_some()) {
+                (
+                    i.sector.clone().or_else(|| {
+                        verified_cls
+                            .map(|v| v.sector.to_string())
+                            .or_else(|| meta_entry.map(|m| m.sector.clone()))
+                    }),
+                    i.country.clone().or_else(|| {
+                        verified_cls
+                            .map(|v| v.country.to_string())
+                            .or_else(|| meta_entry.map(|m| m.country.clone()))
+                    }),
+                    Some("instrument_registry".to_string()),
+                    Some(i.updated_at.date_naive().format("%Y-%m-%d").to_string()),
+                )
+            } else if let Some(vc) = verified_cls {
+                (
+                    Some(vc.sector.to_string()),
+                    Some(vc.country.to_string()),
+                    Some(vc.source.to_string()),
+                    Some(vc.verified_date.to_string()),
+                )
+            } else if let Some(me) = meta_entry {
+                (
+                    Some(me.sector.clone()),
+                    Some(me.country.clone()),
+                    Some("sample_ticker_metadata".to_string()),
+                    None,
+                )
+            } else {
+                // Preserve genuine unknowns instead of fabricating a sector, while keeping cash/fx/crypto clear.
+                let fallback_sector = match pos.asset_class {
+                    AssetClass::Cash | AssetClass::BankDeposit | AssetClass::MoneyMarketFund => {
+                        Some("Cash".to_string())
+                    }
+                    AssetClass::Fx => Some("Foreign Exchange".to_string()),
+                    AssetClass::Commodity => Some("Commodities".to_string()),
+                    AssetClass::CryptoBtc
+                    | AssetClass::CryptoEth
+                    | AssetClass::CryptoLst
+                    | AssetClass::CryptoOther => Some("Digital Assets".to_string()),
+                    AssetClass::DcPension | AssetClass::RetirementAccount => {
+                        Some("Retirement".to_string())
+                    }
+                    AssetClass::GovtBond | AssetClass::CorpBond => Some("Fixed Income".to_string()),
+                    AssetClass::Liability => Some("Liabilities".to_string()),
+                    _ => None,
+                };
+                let src = fallback_sector
+                    .as_ref()
+                    .map(|_| "asset_class_default".to_string());
+                (fallback_sector, None, src, None)
+            };
 
-        let mut merged_tags: Vec<String> = pos.tags.clone();
+        if let Some(proposal) =
+            detect_legacy_fx_cash_workaround(pos, &ctx.portfolio_id, &ctx.portfolio_name)
+        {
+            warnings.push(format!(
+                "Legacy FX ticker '{}' in '{}' looks like a native {} cash balance ({:.2} {}); preview household migration before changing it.",
+                proposal.current_ticker,
+                proposal.portfolio_name,
+                proposal.proposed_currency,
+                proposal.proposed_quantity,
+                proposal.proposed_currency
+            ));
+            legacy_reclassification_proposals.push(proposal);
+        }
+
+        let mut raw_tags: Vec<String> = pos.tags.clone();
         for pt in &ctx.portfolio_tags {
-            if !merged_tags.iter().any(|t| t.eq_ignore_ascii_case(pt)) {
-                merged_tags.push(pt.clone());
-            }
+            raw_tags.push(pt.clone());
         }
         if let Some(i) = inst {
             for dt in &i.default_tags {
-                if !merged_tags.iter().any(|t| t.eq_ignore_ascii_case(dt)) {
-                    merged_tags.push(dt.clone());
-                }
+                raw_tags.push(dt.clone());
+            }
+        }
+        let normalized_tags = split_normalized_tags(&raw_tags);
+        let mut merged_tags: Vec<String> = Vec::new();
+        let mut metadata_tags: Vec<String> = Vec::new();
+        for tag in normalized_tags {
+            if is_operational_metadata_tag(&tag) {
+                metadata_tags.push(tag);
+            } else {
+                merged_tags.push(tag);
             }
         }
 
@@ -772,6 +1044,9 @@ pub async fn evaluate_positions_mtm(
             weight_nav: None,
             weight_gross: None,
             daily_pnl_reporting: daily_pnl_rep,
+            daily_local_pnl_reporting: daily_local_pnl_rep,
+            daily_fx_pnl_reporting: daily_fx_pnl_rep,
+            daily_cross_pnl_reporting: daily_cross_pnl_rep,
             daily_return_pct: daily_ret_pct,
             local_return_pct: local_ret_pct,
             fx_return_pct: fx_ret_pct,
@@ -786,8 +1061,12 @@ pub async fn evaluate_positions_mtm(
             tax_wrapper: pos.tax_wrapper.clone(),
             liquidity_tier: liq_tier,
             tags: merged_tags,
+            metadata_tags,
             sector,
             country,
+            classification_source,
+            classification_date,
+            lineage_note: ctx.lineage_note.clone(),
             is_liability: is_liab,
             pricing_status,
             risk_coverage_status: risk_status,
@@ -815,6 +1094,12 @@ pub async fn evaluate_positions_mtm(
         coverage.proxy_modeled_weight = proxy_modeled_val / gross_denom;
         coverage.unmodeled_weight = unmodeled_val / gross_denom;
     }
+    coverage.coverage_denominator_reporting = gross_assets;
+    coverage.coverage_denominator_basis =
+        "gross_valued_assets_excluding_unknown_value_and_liabilities".to_string();
+    coverage.ring_fenced_cash_reporting = ring_fenced_cash_reporting;
+    coverage.tradable_value_reporting = tradable_value_reporting;
+    coverage.accounting_net_assets_check_gap = (gross_assets - total_liabilities) - nav;
 
     for vp in &mut valued_positions {
         if let Some(mv) = vp.reporting_market_value {
@@ -925,7 +1210,9 @@ pub async fn evaluate_positions_mtm(
         }
     }
 
-    let daily_return_pct = if any_daily_pnl && (nav - daily_pnl_sum).abs() > 1e-9 {
+    let daily_return_pct = if any_daily_pnl && daily_prev_nav_sum.abs() > 1e-9 {
+        Some(daily_pnl_sum / daily_prev_nav_sum)
+    } else if any_daily_pnl && (nav - daily_pnl_sum).abs() > 1e-9 {
         Some(daily_pnl_sum / (nav - daily_pnl_sum))
     } else {
         None
@@ -945,6 +1232,138 @@ pub async fn evaluate_positions_mtm(
 
     let mut member_portfolio_ids: Vec<String> = member_portfolio_set.into_iter().collect();
     member_portfolio_ids.sort();
+
+    let effective_pricing_date_str = max_pricing_date
+        .unwrap_or(as_of)
+        .format("%Y-%m-%d")
+        .to_string();
+    let effective_fx_date_str = max_fx_date.unwrap_or(as_of).format("%Y-%m-%d").to_string();
+    let holdings_basis = opts.holdings_basis.clone().unwrap_or_else(|| {
+        if all_weight_mode {
+            "hypothetical_weights".to_string()
+        } else if opts.holdings_snapshot_id.is_some() {
+            "historical_snapshot_holdings".to_string()
+        } else if opts
+            .requested_as_of_date
+            .is_some_and(|d| d < nami_core::calendar::latest_market_date())
+        {
+            "current_units_revalued_historically".to_string()
+        } else {
+            "current_units_live".to_string()
+        }
+    });
+
+    // Deterministic input pin hash over sorted positions, resolved marks/FX, currency & basis.
+    let mut pin_rows: Vec<String> = valued_positions
+        .iter()
+        .map(|p| {
+            format!(
+                "{}|{}|{}|{:.10}|{:.10}|{:?}|{:?}|{:?}|{:?}|{}",
+                p.portfolio_id,
+                p.position_id,
+                p.ticker,
+                p.quantity,
+                p.unit_multiplier,
+                p.current_price_local.map(|v| (v * 1e6).round() as i64),
+                p.valuation_date,
+                p.fx_rate_to_reporting.map(|v| (v * 1e8).round() as i64),
+                p.fx_date,
+                p.original_currency
+            )
+        })
+        .collect();
+    pin_rows.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(reporting_ccy.as_bytes());
+    hasher.update(b"|");
+    hasher.update(holdings_basis.as_bytes());
+    hasher.update(b"|");
+    hasher.update(if opts.include_proxies {
+        b"proxies=1"
+    } else {
+        b"proxies=0"
+    });
+    hasher.update(b"|");
+    hasher.update(effective_pricing_date_str.as_bytes());
+    hasher.update(b"|");
+    hasher.update(effective_fx_date_str.as_bytes());
+    for row in &pin_rows {
+        hasher.update(b"\n");
+        hasher.update(row.as_bytes());
+    }
+    let input_pin_hash = hex::encode(hasher.finalize())[..16].to_string();
+
+    let mut assumptions: Vec<String> = Vec::new();
+    if holdings_basis == "current_units_revalued_historically" {
+        assumptions.push(format!(
+            "Current saved units revalued at historical {effective_pricing_date_str} daily closes and {effective_fx_date_str} FX (not historical holdings)."
+        ));
+    } else if holdings_basis == "historical_snapshot_holdings" {
+        assumptions.push(format!(
+            "Holdings loaded from snapshot {} (as of {}).",
+            opts.holdings_snapshot_id.as_deref().unwrap_or("saved"),
+            opts.holdings_as_of_date.as_deref().unwrap_or("n/a")
+        ));
+    }
+    if !opts.include_proxies {
+        assumptions.push(
+            "Risk proxies explicitly excluded; proxied instruments counted as unmodeled risk."
+                .to_string(),
+        );
+    }
+    if coverage.unknown_value_count > 0 {
+        assumptions.push(format!(
+            "{} position(s) have unknown reporting value (missing price or FX) and are excluded from gross asset coverage denominator rather than substituted with zero.",
+            coverage.unknown_value_count
+        ));
+    }
+
+    if opts.valuation_unresolved {
+        assumptions.push(
+            "Valuation is flagged UNRESOLVED due to ambiguous legacy overlap between portfolios; resolve conflicts via household migration preview before trusting headline totals."
+                .to_string(),
+        );
+        for c in &opts.aggregation_conflicts {
+            warnings.push(format!("Unresolved aggregation conflict: {}", c.detail));
+        }
+    }
+
+    let run_manifest = RunManifest {
+        requested_as_of_date: opts
+            .requested_as_of_date
+            .map(|d| d.format("%Y-%m-%d").to_string()),
+        effective_pricing_date: Some(effective_pricing_date_str.clone()),
+        effective_fx_date: Some(effective_fx_date_str.clone()),
+        effective_factor_date: None,
+        holdings_basis,
+        holdings_as_of_date: opts.holdings_as_of_date.clone(),
+        market_timezone: "America/New_York".to_string(),
+        valuation_currency: reporting_ccy.clone(),
+        factor_universe_version: nami_core::universe::factor_universe_version().to_string(),
+        regression_estimator: "ridge-rel-v4".to_string(),
+        events_version: None,
+        curated_snapshot_as_of: opts.curated_snapshot_as_of.clone(),
+        holdings_snapshot_id: opts.holdings_snapshot_id.clone(),
+        market_snapshot_id: Some(format!(
+            "mkt-{effective_pricing_date_str}-{effective_fx_date_str}-{reporting_ccy}"
+        )),
+        input_pin_hash,
+        pricing_coverage_pct: Some(
+            coverage.directly_priced_weight
+                + coverage.manually_valued_weight
+                + coverage.cash_par_weight,
+        ),
+        risk_model_coverage_pct: Some(
+            coverage.direct_modeled_weight + coverage.proxy_modeled_weight,
+        ),
+        proxy_coverage_pct: Some(coverage.proxy_modeled_weight),
+        unmodeled_exposure_pct: Some(coverage.unmodeled_weight),
+        unknown_value_count: coverage.unknown_value_count,
+        price_date_by_ticker,
+        fx_date_by_currency: fx_dates.clone(),
+        affected_instruments,
+        assumptions,
+    };
 
     Ok(PortfolioValuationResponse {
         scope_label: opts.scope_label.clone(),
@@ -972,6 +1391,11 @@ pub async fn evaluate_positions_mtm(
         daily_return_pct,
         daily_local_pnl: any_daily_pnl.then_some(daily_local_pnl_sum),
         daily_fx_pnl: any_daily_pnl.then_some(daily_fx_pnl_sum),
+        daily_cross_pnl: any_daily_pnl.then_some(daily_cross_pnl_sum),
+        fx_pnl_convention: Some(
+            "three_term_exact (local = dLMV*FX_prev, fx = LMV_prev*dFX, cross = dLMV*dFX)"
+                .to_string(),
+        ),
         total_cost_basis: any_cost_basis.then_some(cost_basis_sum),
         unrealized_pnl: any_unrealized.then_some(unrealized_sum),
         unrealized_return_pct,
@@ -995,6 +1419,10 @@ pub async fn evaluate_positions_mtm(
         warnings,
         positions: valued_positions,
         risk_weights,
+        run_manifest: Some(run_manifest),
+        valuation_unresolved: opts.valuation_unresolved,
+        aggregation_conflicts: opts.aggregation_conflicts.clone(),
+        legacy_reclassification_proposals,
     })
 }
 
@@ -1113,6 +1541,7 @@ mod tests {
             portfolio_name: "Household Mix".into(),
             portfolio_tags: vec![],
             position: pos,
+            lineage_note: None,
         };
 
         let items = vec![
@@ -1148,6 +1577,8 @@ mod tests {
                 risk_proxy: None,
                 tax_lots: vec![],
                 is_liability: false,
+                source_portfolio_id: None,
+                lineage_key: None,
                 updated_at: now,
             }),
             // 2. Rakuten Plus All Country: 1,000,000 units quoted at 20,000 JPY per 10,000 units = 2,000,000 JPY
@@ -1182,6 +1613,8 @@ mod tests {
                 risk_proxy: None,
                 tax_lots: vec![],
                 is_liability: false,
+                source_portfolio_id: None,
+                lineage_key: None,
                 updated_at: now,
             }),
             // 3. Pension manual valuation: 5,000,000 JPY
@@ -1216,6 +1649,8 @@ mod tests {
                 risk_proxy: None,
                 tax_lots: vec![],
                 is_liability: false,
+                source_portfolio_id: None,
+                lineage_key: None,
                 updated_at: now,
             }),
             // 4. BTC: 0.1 BTC @ $105,000 * 153 = 1,606,500 JPY
@@ -1250,6 +1685,8 @@ mod tests {
                 risk_proxy: None,
                 tax_lots: vec![],
                 is_liability: false,
+                source_portfolio_id: None,
+                lineage_key: None,
                 updated_at: now,
             }),
             // 5. JPY Cash: 1,000,000 JPY
@@ -1284,6 +1721,8 @@ mod tests {
                 risk_proxy: None,
                 tax_lots: vec![],
                 is_liability: false,
+                source_portfolio_id: None,
+                lineage_key: None,
                 updated_at: now,
             }),
             // 6. USD Cash: 5,000 USD * 153 = 765,000 JPY
@@ -1318,6 +1757,8 @@ mod tests {
                 risk_proxy: None,
                 tax_lots: vec![],
                 is_liability: false,
+                source_portfolio_id: None,
+                lineage_key: None,
                 updated_at: now,
             }),
             // 7. Liability: 500,000 JPY
@@ -1352,6 +1793,8 @@ mod tests {
                 risk_proxy: None,
                 tax_lots: vec![],
                 is_liability: true,
+                source_portfolio_id: None,
+                lineage_key: None,
                 updated_at: now,
             }),
         ];
@@ -1369,6 +1812,7 @@ mod tests {
                 include_proxies: true,
                 manual_fx_usd_per_unit: HashMap::new(),
                 hypothetical_nav_reporting: None,
+                ..MtmOptions::default()
             },
         )
         .await
@@ -1380,6 +1824,8 @@ mod tests {
         assert!((resp.nav - 11_554_500.0).abs() < 1e-4);
         assert!((resp.cash_balance - 1_765_000.0).abs() < 1e-4);
         assert!((resp.liquidity.retirement_assets - 5_000_000.0).abs() < 1e-4);
+        assert!(resp.coverage.accounting_net_assets_check_gap.abs() < 1e-9);
+        assert_eq!(resp.coverage.unknown_value_count, 0);
         // Risk proxy vector expanded Rakuten All Country -> ACWI and DC Foreign Eq -> SPY(73%)+EFA(27%)
         assert!(resp.risk_weights.contains_key("ACWI"));
         assert!(resp.risk_weights.contains_key("SPY"));
@@ -1387,5 +1833,524 @@ mod tests {
         assert!(resp.risk_weights.contains_key("NVDA"));
         // NVDA has overlapping tags AI + Semiconductors, yet NAV is NOT double-counted!
         assert!(resp.tag_overlap_note.is_some());
+        let manifest = resp.run_manifest.as_ref().expect("run_manifest populated");
+        assert_eq!(
+            manifest.effective_pricing_date.as_deref(),
+            Some("2026-12-11")
+        );
+        assert_eq!(manifest.effective_fx_date.as_deref(), Some("2026-12-11"));
+        assert_eq!(manifest.market_timezone, "America/New_York");
+        assert!(!manifest.input_pin_hash.is_empty());
+    }
+
+    #[tokio::test]
+    async fn jp_fund_inherits_catalog_unit_multiplier_crypto_aliases_resolve_and_missing_fx_is_unknown(
+    ) {
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let mat = TimeSeriesMatrix {
+            dates: vec![d1, d2],
+            columns: vec![
+                "BTC-USD".into(),
+                "D05.SI".into(),
+                "0700.HK".into(),
+                "USDJPY=X".into(),
+                "USDSGD=X".into(),
+                "USDHKD=X".into(),
+            ],
+            rows: vec![
+                vec![90_000.0, 40.0, 400.0, 150.0, 1.35, 7.80],
+                vec![95_000.0, 42.0, 420.0, 155.0, 1.34, 7.78],
+            ],
+        };
+        let market = StubMarket { matrix: mat };
+        let now = Utc::now();
+        let mk = |pos: PositionRecord| PositionContext {
+            portfolio_id: "pf_fx".into(),
+            portfolio_name: "Multi-CCY".into(),
+            portfolio_tags: vec![],
+            position: pos,
+            lineage_note: None,
+        };
+
+        // 1. JP Mutual Fund with default unit_multiplier=1.0 MUST inherit 0.0001 from catalog
+        //    1,000,000 units @ 25,000 JPY / 10,000 units = 2,500,000 JPY (NOT 25,000,000,000 JPY!)
+        let jp_fund = mk(PositionRecord {
+            position_id: "p_jp_default_mult".into(),
+            instrument_id: Some("jp_fund_rakuten_plus_all_country".into()),
+            instrument_name: "Rakuten Plus All Country".into(),
+            ticker: "RAKUTEN-ALL-COUNTRY".into(),
+            isin: None,
+            exchange: None,
+            asset_class: AssetClass::JpMutualFund,
+            input_mode: PositionInputMode::FundUnits,
+            quantity: 1_000_000.0,
+            unit_multiplier: 1.0, // default on import -> must inherit 0.0001
+            quotation_convention: None,
+            currency: "JPY".into(),
+            avg_acquisition_price: Some(20_000.0),
+            original_investment_amount: None,
+            acquisition_date: None,
+            manual_price: Some(25_000.0),
+            manual_market_value: None,
+            manual_valuation_date: Some(d2),
+            account: Some("JP-NISA".into()),
+            brokerage: None,
+            owner_label: Some("Personal".into()),
+            tax_wrapper: Some("NISA".into()),
+            liquidity_tier: None,
+            tags: vec!["Core".into()],
+            notes: String::new(),
+            data_source: None,
+            valuation_method: ValuationMethod::ManualPrice,
+            risk_proxy: None,
+            tax_lots: vec![],
+            is_liability: false,
+            source_portfolio_id: None,
+            lineage_key: None,
+            updated_at: now,
+        });
+        // 2. Crypto stored with short alias ticker "BTC" -> must look up "BTC-USD"
+        let btc = mk(PositionRecord {
+            position_id: "p_btc_alias".into(),
+            instrument_id: None,
+            instrument_name: "Bitcoin".into(),
+            ticker: "BTC".into(),
+            isin: None,
+            exchange: None,
+            asset_class: AssetClass::CryptoBtc,
+            input_mode: PositionInputMode::CryptoQuantity,
+            quantity: 0.2,
+            unit_multiplier: 1.0,
+            quotation_convention: None,
+            currency: "USD".into(),
+            avg_acquisition_price: None,
+            original_investment_amount: None,
+            acquisition_date: None,
+            manual_price: None,
+            manual_market_value: None,
+            manual_valuation_date: None,
+            account: Some("Wallet".into()),
+            brokerage: None,
+            owner_label: Some("Personal".into()),
+            tax_wrapper: Some("Taxable".into()),
+            liquidity_tier: None,
+            tags: vec![],
+            notes: String::new(),
+            data_source: None,
+            valuation_method: ValuationMethod::DirectMarket,
+            risk_proxy: None,
+            tax_lots: vec![],
+            is_liability: false,
+            source_portfolio_id: None,
+            lineage_key: None,
+            updated_at: now,
+        });
+        // 3. Singapore equity in SGD & Hong Kong equity in HKD
+        let sg = mk(PositionRecord {
+            position_id: "p_sg".into(),
+            instrument_id: None,
+            instrument_name: "DBS".into(),
+            ticker: "D05.SI".into(),
+            isin: None,
+            exchange: Some("SGX".into()),
+            asset_class: AssetClass::SgEquity,
+            input_mode: PositionInputMode::Shares,
+            quantity: 100.0,
+            unit_multiplier: 1.0,
+            quotation_convention: None,
+            currency: "SGD".into(),
+            avg_acquisition_price: Some(38.0),
+            original_investment_amount: None,
+            acquisition_date: None,
+            manual_price: None,
+            manual_market_value: None,
+            manual_valuation_date: None,
+            account: Some("SG-Acct".into()),
+            brokerage: None,
+            owner_label: Some("Personal".into()),
+            tax_wrapper: Some("Taxable".into()),
+            liquidity_tier: None,
+            tags: vec![],
+            notes: String::new(),
+            data_source: None,
+            valuation_method: ValuationMethod::DirectMarket,
+            risk_proxy: None,
+            tax_lots: vec![],
+            is_liability: false,
+            source_portfolio_id: None,
+            lineage_key: None,
+            updated_at: now,
+        });
+        let hk = mk(PositionRecord {
+            position_id: "p_hk".into(),
+            instrument_id: None,
+            instrument_name: "Tencent".into(),
+            ticker: "0700.HK".into(),
+            isin: None,
+            exchange: Some("HKEX".into()),
+            asset_class: AssetClass::HkEquity,
+            input_mode: PositionInputMode::Shares,
+            quantity: 100.0,
+            unit_multiplier: 1.0,
+            quotation_convention: None,
+            currency: "HKD".into(),
+            avg_acquisition_price: None,
+            original_investment_amount: None,
+            acquisition_date: None,
+            manual_price: None,
+            manual_market_value: None,
+            manual_valuation_date: None,
+            account: Some("SG-Acct".into()),
+            brokerage: None,
+            owner_label: Some("Personal".into()),
+            tax_wrapper: Some("Taxable".into()),
+            liquidity_tier: None,
+            tags: vec![],
+            notes: String::new(),
+            data_source: None,
+            valuation_method: ValuationMethod::DirectMarket,
+            risk_proxy: None,
+            tax_lots: vec![],
+            is_liability: false,
+            source_portfolio_id: None,
+            lineage_key: None,
+            updated_at: now,
+        });
+        // 4. Asset in currency missing FX (EUR missing from stub market) -> unknown_value_count == 1
+        let missing_fx = mk(PositionRecord {
+            position_id: "p_eur_missing_fx".into(),
+            instrument_id: None,
+            instrument_name: "Euro Deposit".into(),
+            ticker: "CASH-EUR".into(),
+            isin: None,
+            exchange: None,
+            asset_class: AssetClass::Cash,
+            input_mode: PositionInputMode::MonetaryBalance,
+            quantity: 1000.0,
+            unit_multiplier: 1.0,
+            quotation_convention: None,
+            currency: "EUR".into(),
+            avg_acquisition_price: None,
+            original_investment_amount: None,
+            acquisition_date: None,
+            manual_price: None,
+            manual_market_value: None,
+            manual_valuation_date: None,
+            account: Some("EU-Bank".into()),
+            brokerage: None,
+            owner_label: Some("Personal".into()),
+            tax_wrapper: None,
+            liquidity_tier: None,
+            tags: vec![],
+            notes: String::new(),
+            data_source: None,
+            valuation_method: ValuationMethod::CashPar,
+            risk_proxy: None,
+            tax_lots: vec![],
+            is_liability: false,
+            source_portfolio_id: None,
+            lineage_key: None,
+            updated_at: now,
+        });
+
+        let items = vec![jp_fund, btc, sg, hk, missing_fx];
+        // Test with include_proxies = false too!
+        let resp_no_proxy = evaluate_positions_mtm(
+            &items,
+            &[],
+            &[],
+            &market,
+            &MtmOptions {
+                reporting_currency: "JPY".into(),
+                as_of_date: d2,
+                scope_label: "Multi-CCY".into(),
+                scope_kind: "portfolio".into(),
+                include_proxies: false,
+                requested_as_of_date: Some(d2),
+                ..MtmOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let jp_val = resp_no_proxy
+            .positions
+            .iter()
+            .find(|p| p.position_id == "p_jp_default_mult")
+            .unwrap();
+        assert!((jp_val.unit_multiplier - 0.0001).abs() < 1e-12);
+        assert!((jp_val.reporting_market_value.unwrap() - 2_500_000.0).abs() < 1e-4);
+        assert!((jp_val.cost_basis_reporting.unwrap() - 2_000_000.0).abs() < 1e-4);
+        assert!((jp_val.unrealized_pnl_reporting.unwrap() - 500_000.0).abs() < 1e-4);
+
+        let btc_val = resp_no_proxy
+            .positions
+            .iter()
+            .find(|p| p.position_id == "p_btc_alias")
+            .unwrap();
+        assert_eq!(btc_val.pricing_status, PricingStatus::Priced);
+        assert!((btc_val.reporting_market_value.unwrap() - (0.2 * 95_000.0 * 155.0)).abs() < 1e-3);
+
+        // SGD -> JPY = 155.0 / 1.34; HKD -> JPY = 155.0 / 7.78
+        let sg_val = resp_no_proxy
+            .positions
+            .iter()
+            .find(|p| p.position_id == "p_sg")
+            .unwrap();
+        let expected_sg = 100.0 * 42.0 * (155.0 / 1.34);
+        assert!((sg_val.reporting_market_value.unwrap() - expected_sg).abs() < 1e-2);
+        let hk_val = resp_no_proxy
+            .positions
+            .iter()
+            .find(|p| p.position_id == "p_hk")
+            .unwrap();
+        let expected_hk = 100.0 * 420.0 * (155.0 / 7.78);
+        assert!((hk_val.reporting_market_value.unwrap() - expected_hk).abs() < 1e-2);
+
+        // Missing FX position MUST be unknown (None), never zero-substituted, and counted!
+        let eur_val = resp_no_proxy
+            .positions
+            .iter()
+            .find(|p| p.position_id == "p_eur_missing_fx")
+            .unwrap();
+        assert!(eur_val.reporting_market_value.is_none());
+        assert_eq!(resp_no_proxy.coverage.unknown_value_count, 1);
+        assert_eq!(resp_no_proxy.coverage.proxy_modeled_weight, 0.0);
+        assert!(resp_no_proxy.coverage.unmodeled_weight > 0.0);
+        let m = resp_no_proxy.run_manifest.as_ref().unwrap();
+        assert!(m
+            .affected_instruments
+            .iter()
+            .any(|n| n.ticker == "CASH-EUR" && n.status == "missing_fx"));
+
+        // Reconcile same holdings in USD, SGD, and HKD reporting currencies:
+        for (ccy, expected_fx_from_jpy) in [
+            ("USD", 1.0 / 155.0),
+            ("SGD", 1.34 / 155.0),
+            ("HKD", 7.78 / 155.0),
+        ] {
+            let r = evaluate_positions_mtm(
+                &items,
+                &[],
+                &[],
+                &market,
+                &MtmOptions {
+                    reporting_currency: ccy.into(),
+                    as_of_date: d2,
+                    scope_label: "Multi-CCY".into(),
+                    scope_kind: "portfolio".into(),
+                    include_proxies: true,
+                    ..MtmOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                ((r.nav / resp_no_proxy.nav) - expected_fx_from_jpy).abs() < 1e-9,
+                "NAV cross-currency reconciliation failed for {ccy}"
+            );
+            let diffs = nami_core::wealth::diff_run_manifests(
+                resp_no_proxy.run_manifest.as_ref().unwrap(),
+                r.run_manifest.as_ref().unwrap(),
+            );
+            assert!(diffs
+                .iter()
+                .any(|d| d.contains("Valuation currency changed")));
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_sectors_metadata_tag_split_jpy_fx_cash_proposal_and_three_term_fx_pnl() {
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let mat = TimeSeriesMatrix {
+            dates: vec![d1, d2],
+            columns: vec![
+                "PLTR".into(),
+                "GOOG".into(),
+                "CRWD".into(),
+                "ARM".into(),
+                "MU".into(),
+                "ZZZZX".into(),
+                "JPYUSD=X".into(),
+                "USDJPY=X".into(),
+            ],
+            rows: vec![
+                vec![60.0, 180.0, 350.0, 140.0, 100.0, 50.0, 0.0066666667, 150.0],
+                vec![66.0, 189.0, 367.5, 154.0, 110.0, 52.0, 0.00625, 160.0],
+            ],
+        };
+        let market = StubMarket { matrix: mat };
+        let now = Utc::now();
+        let mk_pos = |id: &str,
+                      ticker: &str,
+                      qty: f64,
+                      ac: AssetClass,
+                      tags: Vec<String>|
+         -> PositionContext {
+            PositionContext {
+                portfolio_id: "pf_cls".into(),
+                portfolio_name: "Classification & FX Test".into(),
+                portfolio_tags: vec!["#Household#partial#actual-units#2026-12-12".into()],
+                position: PositionRecord {
+                    position_id: id.into(),
+                    instrument_id: None,
+                    instrument_name: ticker.into(),
+                    ticker: ticker.into(),
+                    isin: None,
+                    exchange: None,
+                    asset_class: ac,
+                    input_mode: PositionInputMode::Shares,
+                    quantity: qty,
+                    unit_multiplier: 1.0,
+                    quotation_convention: None,
+                    currency: "USD".into(),
+                    avg_acquisition_price: None,
+                    original_investment_amount: None,
+                    acquisition_date: None,
+                    manual_price: None,
+                    manual_market_value: None,
+                    manual_valuation_date: None,
+                    account: Some("Test Acct".into()),
+                    brokerage: None,
+                    owner_label: Some("Personal".into()),
+                    tax_wrapper: Some("Taxable".into()),
+                    liquidity_tier: None,
+                    tags,
+                    notes: String::new(),
+                    data_source: None,
+                    valuation_method: ValuationMethod::DirectMarket,
+                    risk_proxy: None,
+                    tax_lots: vec![],
+                    is_liability: false,
+                    source_portfolio_id: None,
+                    lineage_key: None,
+                    updated_at: now,
+                },
+                lineage_note: None,
+            }
+        };
+
+        let items = vec![
+            mk_pos(
+                "p_pltr",
+                "PLTR",
+                10.0,
+                AssetClass::UsEquity,
+                vec!["AI".into()],
+            ),
+            mk_pos(
+                "p_goog",
+                "GOOG",
+                5.0,
+                AssetClass::UsEquity,
+                vec!["AI".into()],
+            ),
+            mk_pos(
+                "p_crwd",
+                "CRWD",
+                2.0,
+                AssetClass::UsEquity,
+                vec!["Cybersecurity".into()],
+            ),
+            mk_pos(
+                "p_arm",
+                "ARM",
+                4.0,
+                AssetClass::UsEquity,
+                vec!["Semiconductors".into()],
+            ),
+            mk_pos(
+                "p_mu",
+                "MU",
+                8.0,
+                AssetClass::UsEquity,
+                vec!["Semiconductors".into()],
+            ),
+            mk_pos("p_unk", "ZZZZX", 3.0, AssetClass::UsEquity, vec![]),
+            // Legacy JPYUSD=X cash workaround misclassified as UsEquity
+            mk_pos(
+                "p_jpy_workaround",
+                "JPYUSD=X",
+                500_000.0,
+                AssetClass::UsEquity,
+                vec![],
+            ),
+        ];
+
+        let resp = evaluate_positions_mtm(
+            &items,
+            &[],
+            &[],
+            &market,
+            &MtmOptions {
+                reporting_currency: "JPY".into(),
+                as_of_date: d2,
+                scope_label: "Classification & FX Test".into(),
+                scope_kind: "portfolio".into(),
+                include_proxies: true,
+                ..MtmOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Verified sectors populated for PLTR, GOOG, CRWD, ARM, MU with provenance; unknown preserved.
+        for (tk, exp_sector, exp_country) in [
+            ("PLTR", "Technology", "United States"),
+            ("GOOG", "Communication Services", "United States"),
+            ("CRWD", "Technology", "United States"),
+            ("ARM", "Technology", "United Kingdom"),
+            ("MU", "Technology", "United States"),
+        ] {
+            let vp = resp.positions.iter().find(|p| p.ticker == tk).unwrap();
+            assert_eq!(vp.sector.as_deref(), Some(exp_sector), "sector for {tk}");
+            assert_eq!(vp.country.as_deref(), Some(exp_country), "country for {tk}");
+            assert_eq!(
+                vp.classification_source.as_deref(),
+                Some("verified_registry")
+            );
+            assert!(vp.classification_date.is_some());
+        }
+        let unk = resp.positions.iter().find(|p| p.ticker == "ZZZZX").unwrap();
+        assert_eq!(unk.sector, None, "genuine unknown must not be fabricated");
+
+        // 2. Operational metadata tags separated from investment themes
+        let pltr = resp.positions.iter().find(|p| p.ticker == "PLTR").unwrap();
+        assert_eq!(pltr.tags, vec!["AI".to_string()]);
+        assert!(pltr.metadata_tags.iter().any(|t| t == "Household"));
+        assert!(pltr.metadata_tags.iter().any(|t| t == "2026-12-12"));
+        assert!(resp
+            .by_tag_overlapping
+            .iter()
+            .all(|b| !b.key.contains('#') && b.key != "Household" && b.key != "2026-12-12"));
+
+        // 3. Legacy JPYUSD=X workaround produces non-destructive CASH-JPY proposal
+        assert_eq!(resp.legacy_reclassification_proposals.len(), 1);
+        let prop = &resp.legacy_reclassification_proposals[0];
+        assert_eq!(prop.current_ticker, "JPYUSD=X");
+        assert_eq!(prop.proposed_ticker, "CASH-JPY");
+        assert_eq!(prop.proposed_asset_class, AssetClass::Cash);
+        assert_eq!(prop.proposed_currency, "JPY");
+        assert_eq!(prop.proposed_input_mode, PositionInputMode::MonetaryBalance);
+
+        // 4. Exact 3-term daily P&L reconciliation (PLTR: 10 sh $60->$66, USDJPY 150->160)
+        //    local = 10*(66-60)*150 = +9,000 JPY
+        //    fx    = 10*60*(160-150) = +6,000 JPY
+        //    cross = 10*(66-60)*(160-150) = +600 JPY
+        //    total = 10*66*160 - 10*60*150 = 105,600 - 90,000 = +15,600 JPY
+        assert!((pltr.daily_local_pnl_reporting.unwrap() - 9_000.0).abs() < 1e-6);
+        assert!((pltr.daily_fx_pnl_reporting.unwrap() - 6_000.0).abs() < 1e-6);
+        assert!((pltr.daily_cross_pnl_reporting.unwrap() - 600.0).abs() < 1e-6);
+        assert!((pltr.daily_pnl_reporting.unwrap() - 15_600.0).abs() < 1e-6);
+        let tot = resp.daily_pnl.unwrap();
+        let sum3 = resp.daily_local_pnl.unwrap()
+            + resp.daily_fx_pnl.unwrap()
+            + resp.daily_cross_pnl.unwrap();
+        assert!(
+            (tot - sum3).abs() < 1e-6,
+            "portfolio 3-term identity: {tot} vs {sum3}"
+        );
     }
 }

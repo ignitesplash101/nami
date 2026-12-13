@@ -1,9 +1,17 @@
 /** Strictly admin-only Wealth Platform API client.
  * Imported ONLY by lazy admin components so visitor initial bundles pay 0 bytes. */
 import { ApiError } from "./api";
+import {
+  expectArray,
+  expectRecord,
+  expectTagsPayload,
+  readValidatedJson
+} from "./apiValidation";
+import type { NormalizedTagsPayload } from "./apiValidation";
 import type {
   AllocationDriftResponse,
   GroupSnapshotRecord,
+  HouseholdMigrationReport,
   HouseholdReportResponse,
   InstrumentRecord,
   PerformanceAnalyticsResponse,
@@ -47,7 +55,18 @@ async function adminJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     throw await ApiError.fromResponse(response);
   }
-  return (await response.json()) as T;
+  const raw = await readValidatedJson(response, path);
+  return raw as T;
+}
+
+async function adminObject<T>(path: string, init?: RequestInit): Promise<T> {
+  const raw = await adminJson<unknown>(path, init);
+  return expectRecord<Record<string, unknown>>(raw, path) as unknown as T;
+}
+
+async function adminArray<T>(path: string, init?: RequestInit): Promise<T[]> {
+  const raw = await adminJson<unknown>(path, init);
+  return expectArray<T>(raw, path);
 }
 
 // --- Portfolio lifecycle & multi-asset positions ---
@@ -101,7 +120,7 @@ export interface GroupUpsertPayload {
 }
 
 export function listPortfolioGroups(): Promise<PortfolioGroupRecord[]> {
-  return adminJson("/api/groups");
+  return adminArray("/api/groups");
 }
 
 export function createPortfolioGroup(payload: GroupUpsertPayload): Promise<PortfolioGroupRecord> {
@@ -134,17 +153,23 @@ export function saveGroupSnapshot(id: string, notes = ""): Promise<GroupSnapshot
 }
 
 export function listGroupSnapshots(id: string): Promise<GroupSnapshotRecord[]> {
-  return adminJson(`/api/groups/${encodeURIComponent(id)}/snapshots`);
+  return adminArray(`/api/groups/${encodeURIComponent(id)}/snapshots`);
 }
 
 export function compareGroups(selectors: UnifiedPortfolioSelector[]): Promise<PortfolioValuationResponse[]> {
-  return adminJson("/api/groups/compare", { method: "POST", body: JSON.stringify({ selectors }) });
+  return adminArray("/api/groups/compare", { method: "POST", body: JSON.stringify({ selectors }) });
 }
 
 // --- Tags & rules ---
 
-export function listTags(): Promise<TagDefinition[]> {
-  return adminJson("/api/tags");
+export async function listTagsWithCategories(): Promise<NormalizedTagsPayload> {
+  const raw = await adminJson<unknown>("/api/tags");
+  return expectTagsPayload(raw, "/api/tags");
+}
+
+export async function listTags(): Promise<TagDefinition[]> {
+  const { tags } = await listTagsWithCategories();
+  return tags;
 }
 
 export function upsertTag(tag: TagDefinition): Promise<TagDefinition> {
@@ -182,7 +207,7 @@ export function analyzeTags(
 }
 
 export function listTagRules(): Promise<TagRuleRecord[]> {
-  return adminJson("/api/tag-rules");
+  return adminArray("/api/tag-rules");
 }
 
 export function upsertTagRule(rule: TagRuleRecord): Promise<TagRuleRecord> {
@@ -197,10 +222,12 @@ export function deleteTagRule(id: string): Promise<{ deleted: string }> {
 
 export function evaluateMtmValuation(
   selector: UnifiedPortfolioSelector,
-  manual_fx_usd_per_unit?: Record<string, number>
+  manual_fx_usd_per_unit?: Record<string, number>,
+  signal?: AbortSignal
 ): Promise<PortfolioValuationResponse> {
-  return adminJson("/api/valuation/mtm", {
+  return adminObject("/api/valuation/mtm", {
     method: "POST",
+    signal,
     body: JSON.stringify({
       ...selector,
       ...(manual_fx_usd_per_unit ? { manual_fx_usd_per_unit } : {})
@@ -211,7 +238,7 @@ export function evaluateMtmValuation(
 // --- Instruments & Risk Proxies ---
 
 export function listInstruments(): Promise<InstrumentRecord[]> {
-  return adminJson("/api/instruments");
+  return adminArray("/api/instruments");
 }
 
 export function upsertInstrument(rec: InstrumentRecord): Promise<InstrumentRecord> {
@@ -226,7 +253,7 @@ export function deleteInstrument(id: string): Promise<{ deleted: string }> {
 
 export function listTransactions(portfolioId?: string): Promise<TransactionRecord[]> {
   const q = portfolioId ? `?portfolio_id=${encodeURIComponent(portfolioId)}` : "";
-  return adminJson(`/api/transactions${q}`);
+  return adminArray(`/api/transactions${q}`);
 }
 
 export function recordTransaction(tx: TransactionRecord): Promise<TransactionRecord> {
@@ -275,13 +302,13 @@ export function runReverseStress(payload: {
 }
 
 export function runStressMatrix(selectors: UnifiedPortfolioSelector[]): Promise<StressMatrixRow[]> {
-  return adminJson("/api/stress/matrix", { method: "POST", body: JSON.stringify({ selectors }) });
+  return adminArray("/api/stress/matrix", { method: "POST", body: JSON.stringify({ selectors }) });
 }
 
 // --- Saved Optimizations & Allocation Drift ---
 
 export function listSavedOptimizations(): Promise<SavedOptimizationRecord[]> {
-  return adminJson("/api/optimizations");
+  return adminArray("/api/optimizations");
 }
 
 export function saveOptimizationRun(payload: {
@@ -332,7 +359,7 @@ export function simulateWhatIf(
 }
 
 export function listWhatIfScenarios(): Promise<WhatIfScenarioRecord[]> {
-  return adminJson("/api/what-if");
+  return adminArray("/api/what-if");
 }
 
 export function saveWhatIfScenario(payload: {
@@ -378,8 +405,27 @@ export function generateHouseholdReport(
   include_risk = true,
   include_stress = true
 ): Promise<HouseholdReportResponse> {
-  return adminJson("/api/reports/household", {
+  return adminObject("/api/reports/household", {
     method: "POST",
     body: JSON.stringify({ ...selector, include_risk, include_stress })
+  });
+}
+
+// --- Household Aggregation & Legacy FX-Cash Migration (Reversible) ---
+
+export function previewHouseholdMigration(): Promise<HouseholdMigrationReport> {
+  return adminObject("/api/wealth/migration/preview", { method: "POST" });
+}
+
+export function applyHouseholdMigration(): Promise<HouseholdMigrationReport> {
+  return adminObject("/api/wealth/migration/apply", { method: "POST" });
+}
+
+export function revertHouseholdMigration(
+  backupId: string
+): Promise<{ reverted: boolean; backup_id: string; restored_portfolios: number; deleted_created_portfolios: number }> {
+  return adminObject("/api/wealth/migration/revert", {
+    method: "POST",
+    body: JSON.stringify({ backup_id: backupId })
   });
 }

@@ -1,6 +1,6 @@
 /** Admin-only Interactive What-If Portfolio Workspace (Phase 12). */
 import { Play, Plus, Save, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
@@ -44,6 +44,15 @@ export function AdminWhatIfTab({
   const [ticker, setTicker] = useState("NVDA");
   const [numVal, setNumVal] = useState("10");
   const [actCcy, setActCcy] = useState(currency || "USD");
+  const selectorKey = JSON.stringify(selector);
+  const seqRef = useRef(0);
+
+  // Clear stale simulation results whenever the active portfolio scope changes.
+  useEffect(() => {
+    seqRef.current += 1;
+    setSim(null);
+    setActCcy(currency || "USD");
+  }, [selectorKey, currency]);
 
   useEffect(() => {
     void listWhatIfScenarios()
@@ -76,16 +85,19 @@ export function AdminWhatIfTab({
   }
 
   async function handleRun() {
+    const seq = ++seqRef.current;
     setBusy(true);
     setError(null);
     try {
       const res = await simulateWhatIf(selector, actions);
+      if (seqRef.current !== seq) return;
       setSim(res);
     } catch (exc) {
+      if (seqRef.current !== seq) return;
       if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
       setError(exc instanceof Error ? exc.message : "What-if simulation failed.");
     } finally {
-      setBusy(false);
+      if (seqRef.current === seq) setBusy(false);
     }
   }
 

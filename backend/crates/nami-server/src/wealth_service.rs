@@ -12,7 +12,9 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use nami_core::calendar::latest_market_date;
+use nami_core::calendar::{
+    latest_market_date, resolve_effective_market_date, validate_market_date,
+};
 use nami_core::instruments::builtin_instruments;
 use nami_core::portfolio::{sample_portfolios, Portfolio, CASH_TICKER};
 use nami_core::schemas::{
@@ -21,26 +23,29 @@ use nami_core::schemas::{
 };
 use nami_core::traits::NoopProgress;
 use nami_core::wealth::{
-    effective_positions_for_portfolio, eval_tag_filter, resolve_static_group_portfolio_ids,
-    validate_no_group_cycle, AllocationDriftResponse, AssetClass, GroupSnapshotRecord,
-    HouseholdOptimizerConstraints, ImportedPositionCandidate, InstrumentRecord,
-    PerformanceAnalyticsResponse, PortfolioGroupKind, PortfolioGroupRecord,
-    PortfolioValuationResponse, PositionInputMode, PositionRecord, ReconciliationReport,
-    ReverseStressRequest, ReverseStressResponse, RiskAnalyticsResponse, ShareRoundingMode,
-    SyncProviderKind, TagCategory, TagFilterExpr, TagOverlapMode, TagRuleRecord, TransactionRecord,
-    UnifiedPortfolioSelector, ValuationMethod, WhatIfAction,
+    detect_legacy_fx_cash_workaround, effective_positions_for_portfolio, eval_tag_filter,
+    resolve_static_group_portfolio_ids, validate_no_group_cycle, AggregationConflict,
+    AllocationDriftResponse, AssetClass, GroupSnapshotRecord, HouseholdMigrationBackup,
+    HouseholdMigrationChange, HouseholdMigrationReport, HouseholdOptimizerConstraints,
+    ImportedPositionCandidate, InstrumentRecord, LegacyReclassificationProposal,
+    PerformanceAnalyticsResponse, PortfolioGroupKind, PortfolioGroupRecord, PortfolioRole,
+    PortfolioValuationResponse, PositionInputMode, PositionRecord, ProxyTradeMapping,
+    ReconciliationReport, ReverseStressRequest, ReverseStressResponse, RiskAnalyticsResponse,
+    ShareRoundingMode, SyncProviderKind, TagCategory, TagFilterExpr, TagOverlapMode, TagRuleRecord,
+    TransactionRecord, UnifiedPortfolioSelector, ValuationMethod, WhatIfAction,
 };
 use nami_data::{
-    cross_fx_rate, evaluate_positions_mtm, parse_delimited_import, reconcile_positions, MtmOptions,
-    PositionContext,
+    cross_fx_rate, evaluate_positions_mtm, parse_delimited_import,
+    reconcile_positions_with_catalog, MtmOptions, PositionContext, SUPPORTED_CURRENCIES,
 };
 use nami_llm::{
-    compute_book_reverse_stress, compute_book_risk_analytics, compute_stress_pack,
+    compute_book_reverse_stress, compute_book_risk_analytics, compute_stress_pack_as_of,
     optimize_portfolio_extended, OptimizePortfolioEngineRequest,
 };
 use nami_math::{
-    compute_allocation_drift, compute_performance_analytics, ExecutablePlanInput,
-    ExecutablePositionQuote, GroupWeightBound, PerformanceInput,
+    compute_allocation_drift, compute_performance_analytics, revalidate_saved_optimization,
+    AccountCashSeed, ExecutablePlanInput, ExecutablePositionQuote, GroupWeightBound,
+    PerformanceInput,
 };
 
 use crate::context::RequestContext;
@@ -59,6 +64,267 @@ pub struct ResolvedSelection {
     pub hypothetical_nav_reporting: Option<f64>,
     pub include_proxies: bool,
     pub as_of_date: Option<NaiveDate>,
+    pub holdings_snapshot_id: Option<String>,
+    pub holdings_as_of_date: Option<String>,
+    pub post_mtm_tag_filter: Option<TagFilterExpr>,
+    pub valuation_unresolved: bool,
+    pub aggregation_conflicts: Vec<AggregationConflict>,
+}
+
+fn filter_requires_mtm(expr: &TagFilterExpr) -> bool {
+    match expr {
+        TagFilterExpr::And { clauses } | TagFilterExpr::Or { clauses } => {
+            clauses.iter().any(filter_requires_mtm)
+        }
+        TagFilterExpr::Not { clause } => filter_requires_mtm(clause),
+        TagFilterExpr::MinMarketValue { .. }
+        | TagFilterExpr::MaxMarketValue { .. }
+        | TagFilterExpr::MinWeight { .. }
+        | TagFilterExpr::MaxWeight { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_target_proposal_portfolio(pf: &SavedPortfolioRecord) -> bool {
+    pf.portfolio_role == PortfolioRole::TargetProposal
+        || pf.tags.iter().any(|t| {
+            let low = t.trim().to_ascii_lowercase();
+            low == "target-proposal" || low == "optimized-target" || low == "hypothetical-proposal"
+        })
+}
+
+fn is_aggregate_snapshot_portfolio(pf: &SavedPortfolioRecord) -> bool {
+    matches!(
+        pf.portfolio_role,
+        PortfolioRole::ReferenceSnapshot | PortfolioRole::DerivedGroup
+    ) || pf.tags.iter().any(|t| {
+        let low = t.trim().to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "consolidated"
+                | "aggregate"
+                | "aggregate-snapshot"
+                | "consolidated-snapshot"
+                | "reference-snapshot"
+        )
+    }) || {
+        let name = pf.name.trim().to_ascii_lowercase();
+        name == "consolidated"
+            || name == "consolidated snapshot"
+            || name == "household snapshot"
+            || name == "reference snapshot"
+    }
+}
+
+fn position_match_symbol(pos: &PositionRecord) -> String {
+    pos.isin
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&pos.ticker)
+        .trim()
+        .to_ascii_uppercase()
+}
+
+fn position_approx_equal(a: &PositionRecord, b: &PositionRecord) -> bool {
+    if position_match_symbol(a) != position_match_symbol(b) {
+        return false;
+    }
+    if (a.quantity - b.quantity).abs() > 1e-6 * (1.0 + a.quantity.abs().max(b.quantity.abs())) {
+        return false;
+    }
+    if let (Some(av), Some(bv)) = (a.manual_market_value, b.manual_market_value) {
+        if (av - bv).abs() > 1e-4 * (1.0 + av.abs().max(bv.abs())) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detect whether a candidate portfolio `cand` appears to be an untagged legacy aggregate snapshot
+/// mirroring >= 2 other source portfolios in `others` (each with >= 80% of its positions matched).
+fn detect_legacy_superset_sources<'a>(
+    cand: &SavedPortfolioRecord,
+    others: &[&'a SavedPortfolioRecord],
+) -> Vec<&'a SavedPortfolioRecord> {
+    let cand_pos = effective_positions_for_portfolio(cand);
+    if cand_pos.len() < 2 {
+        return Vec::new();
+    }
+    let mut matched_sources = Vec::new();
+    for &src in others {
+        if src.id == cand.id {
+            continue;
+        }
+        let src_pos = effective_positions_for_portfolio(src);
+        // A true aggregate/consolidated superset strictly contains MORE positions than each
+        // individual source account it combines; identical-size clones must not be misclassified.
+        if src_pos.is_empty() || cand_pos.len() <= src_pos.len() {
+            continue;
+        }
+        let hits = src_pos
+            .iter()
+            .filter(|sp| cand_pos.iter().any(|cp| position_approx_equal(cp, sp)))
+            .count();
+        if hits > 0 && (hits as f64) / (src_pos.len() as f64) >= 0.8 {
+            matched_sources.push(src);
+        }
+    }
+    if matched_sources.len() >= 2 {
+        matched_sources
+    } else {
+        Vec::new()
+    }
+}
+
+/// Returns `true` when an aggregate/reference snapshot carries explicit position-level lineage
+/// (`source_portfolio_id`, `lineage_key`, or matching `position_id`) covering every position
+/// that overlaps with `source_portfolios`, so source holdings can be deduplicated deterministically
+/// without guessing while retaining any unique snapshot-only balances (e.g. standalone JPY cash).
+fn snapshot_has_clean_explicit_lineage(
+    snap: &SavedPortfolioRecord,
+    source_portfolios: &[&SavedPortfolioRecord],
+) -> bool {
+    let snap_positions = effective_positions_for_portfolio(snap);
+    if snap_positions.is_empty() {
+        return false;
+    }
+    let source_pids: HashSet<&str> = source_portfolios.iter().map(|p| p.id.as_str()).collect();
+    let mut source_pos_ids: HashSet<String> = HashSet::new();
+    let mut source_lineage_keys: HashSet<String> = HashSet::new();
+    let mut all_source_positions: Vec<PositionRecord> = Vec::new();
+    for pf in source_portfolios {
+        for p in effective_positions_for_portfolio(pf) {
+            source_pos_ids.insert(p.position_id.clone());
+            if let Some(ref lk) = p.lineage_key {
+                if !lk.trim().is_empty() {
+                    source_lineage_keys.insert(lk.trim().to_string());
+                }
+            }
+            all_source_positions.push(p);
+        }
+    }
+
+    let mut any_explicit_link = false;
+    for sp in &snap_positions {
+        let linked = source_pos_ids.contains(&sp.position_id)
+            || sp.lineage_key.as_deref().is_some_and(|lk| {
+                source_lineage_keys.contains(lk.trim()) || source_pos_ids.contains(lk.trim())
+            })
+            || sp
+                .source_portfolio_id
+                .as_deref()
+                .is_some_and(|pid| source_pids.contains(pid));
+        if linked {
+            any_explicit_link = true;
+            continue;
+        }
+        // If an UNLINKED snapshot row duplicates a source holding, lineage is incomplete/ambiguous!
+        if all_source_positions
+            .iter()
+            .any(|src_p| position_approx_equal(sp, src_p))
+        {
+            return false;
+        }
+    }
+    any_explicit_link
+}
+
+fn estimate_unique_snapshot_value_hint(
+    snap: &SavedPortfolioRecord,
+    source_portfolios: &[&SavedPortfolioRecord],
+) -> Option<f64> {
+    let mut source_positions: Vec<PositionRecord> = Vec::new();
+    let mut source_pos_ids: HashSet<String> = HashSet::new();
+    let mut source_lineage_keys: HashSet<String> = HashSet::new();
+    let source_pids: HashSet<&str> = source_portfolios.iter().map(|p| p.id.as_str()).collect();
+    for pf in source_portfolios {
+        for p in effective_positions_for_portfolio(pf) {
+            source_pos_ids.insert(p.position_id.clone());
+            if let Some(ref lk) = p.lineage_key {
+                source_lineage_keys.insert(lk.trim().to_string());
+            }
+            source_positions.push(p);
+        }
+    }
+    let mut sum = 0.0_f64;
+    let mut found = false;
+    for sp in effective_positions_for_portfolio(snap) {
+        let linked = source_pos_ids.contains(&sp.position_id)
+            || sp.lineage_key.as_deref().is_some_and(|lk| {
+                source_lineage_keys.contains(lk.trim()) || source_pos_ids.contains(lk.trim())
+            })
+            || sp
+                .source_portfolio_id
+                .as_deref()
+                .is_some_and(|pid| source_pids.contains(pid))
+            || source_positions
+                .iter()
+                .any(|src_p| position_approx_equal(&sp, src_p));
+        if !linked {
+            found = true;
+            if let Some(mv) = sp.manual_market_value {
+                sum += mv;
+            } else if sp.input_mode == PositionInputMode::MonetaryBalance
+                || sp.asset_class.is_cash_like()
+            {
+                sum += sp.quantity;
+            } else if let Some(px) = sp.manual_price {
+                sum += sp.quantity * px * sp.unit_multiplier;
+            }
+        }
+    }
+    if found && sum > 0.0 {
+        Some(sum)
+    } else {
+        None
+    }
+}
+
+/// Recursively collect dynamic child groups nested inside a static group while honoring exclusions.
+fn collect_nested_dynamic_groups<'a>(
+    group: &'a PortfolioGroupRecord,
+    all_groups: &'a [PortfolioGroupRecord],
+) -> Vec<(&'a PortfolioGroupRecord, HashSet<String>)> {
+    let by_id: HashMap<&str, &PortfolioGroupRecord> =
+        all_groups.iter().map(|g| (g.id.as_str(), g)).collect();
+    let mut visited: HashSet<&str> = HashSet::new();
+    visited.insert(group.id.as_str());
+    let root_excluded: HashSet<String> = group.excluded_portfolio_ids.iter().cloned().collect();
+    let mut out = Vec::new();
+
+    fn walk<'a>(
+        gid: &'a str,
+        by_id: &HashMap<&'a str, &'a PortfolioGroupRecord>,
+        inherited_excluded: &HashSet<String>,
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<(&'a PortfolioGroupRecord, HashSet<String>)>,
+    ) {
+        if !visited.insert(gid) {
+            return;
+        }
+        let Some(&child) = by_id.get(gid) else {
+            return;
+        };
+        if child.archived {
+            return;
+        }
+        let mut branch_excluded = inherited_excluded.clone();
+        for ex in &child.excluded_portfolio_ids {
+            branch_excluded.insert(ex.clone());
+        }
+        if child.kind == PortfolioGroupKind::Dynamic {
+            out.push((child, branch_excluded));
+            return;
+        }
+        for nested in &child.member_group_ids {
+            walk(nested.as_str(), by_id, &branch_excluded, visited, out);
+        }
+    }
+
+    for gid in &group.member_group_ids {
+        walk(gid.as_str(), &by_id, &root_excluded, &mut visited, &mut out);
+    }
+    out
 }
 
 /// Apply all enabled auto-classification `TagRuleRecord`s to a position copy without
@@ -98,6 +364,64 @@ pub async fn resolve_selector(
     state: &AppState,
     selector: &UnifiedPortfolioSelector,
 ) -> std::result::Result<ResolvedSelection, ApiError> {
+    if let Some(d) = selector.as_of_date {
+        validate_market_date(d, latest_market_date())
+            .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    }
+
+    // Validate mutually exclusive primary selectors so conflicting fields are NEVER silently dropped.
+    let raw_gid = selector
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_dgid = selector
+        .dynamic_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(a), Some(b)) = (raw_gid, raw_dgid) {
+        if a != b {
+            return Err(ApiError::unprocessable(format!(
+                "Ambiguous selector: both group_id ('{a}') and dynamic_group_id ('{b}') were provided."
+            )));
+        }
+    }
+    let group_id = raw_gid.or(raw_dgid);
+    let portfolio_id = selector
+        .portfolio_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let portfolio_key = selector
+        .portfolio_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut primary_kinds: Vec<&'static str> = Vec::new();
+    if group_id.is_some() {
+        primary_kinds.push("group_id/dynamic_group_id");
+    }
+    if portfolio_id.is_some() {
+        primary_kinds.push("portfolio_id");
+    }
+    if !selector.portfolio_ids.is_empty() {
+        primary_kinds.push("portfolio_ids");
+    }
+    if selector.portfolio_holdings.is_some() {
+        primary_kinds.push("portfolio_holdings");
+    }
+    if portfolio_key.is_some() {
+        primary_kinds.push("portfolio_key");
+    }
+    if primary_kinds.len() > 1 {
+        return Err(ApiError::unprocessable(format!(
+            "Ambiguous portfolio selector: provide only one primary target (got {}).",
+            primary_kinds.join(" + ")
+        )));
+    }
+
     let all_portfolios = state
         .store
         .list_portfolios()
@@ -124,18 +448,9 @@ pub async fn resolve_selector(
     let mut active_filter = selector.tag_filter.clone();
     let mut candidate_portfolios: Vec<&SavedPortfolioRecord> = Vec::new();
     let mut seen_pids: HashSet<String> = HashSet::new();
-
-    let push_pf = |p: &'static str, _: ()| p;
-    let _ = push_pf;
+    let mut nested_dynamic_children: Vec<(&PortfolioGroupRecord, HashSet<String>)> = Vec::new();
 
     // 1. Dynamic or Static Portfolio Group
-    let group_id = selector
-        .group_id
-        .as_deref()
-        .or(selector.dynamic_group_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
     if let Some(gid) = group_id {
         let group = all_groups
             .iter()
@@ -157,6 +472,7 @@ pub async fn resolve_selector(
                         }
                     }
                 }
+                nested_dynamic_children = collect_nested_dynamic_groups(group, &all_groups);
             }
             PortfolioGroupKind::Dynamic => {
                 scope_kind = "dynamic_group".to_string();
@@ -167,6 +483,8 @@ pub async fn resolve_selector(
                     .collect();
                 for pf in &all_portfolios {
                     if !pf.archived
+                        && !is_target_proposal_portfolio(pf)
+                        && !is_aggregate_snapshot_portfolio(pf)
                         && !excluded.contains(pf.id.as_str())
                         && seen_pids.insert(pf.id.clone())
                     {
@@ -183,12 +501,7 @@ pub async fn resolve_selector(
                 }
             }
         }
-    } else if let Some(pid) = selector
-        .portfolio_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    } else if let Some(pid) = portfolio_id {
         let pf = by_pid
             .get(pid)
             .copied()
@@ -205,9 +518,14 @@ pub async fn resolve_selector(
     } else if !selector.portfolio_ids.is_empty() {
         scope_kind = "multi_portfolio".to_string();
         let mut names = Vec::new();
+        let mut missing_ids = Vec::new();
         for pid in &selector.portfolio_ids {
-            if seen_pids.insert(pid.clone()) {
-                if let Some(&pf) = by_pid.get(pid.as_str()) {
+            let trimmed = pid.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen_pids.insert(trimmed.to_string()) {
+                if let Some(&pf) = by_pid.get(trimmed) {
                     names.push(pf.name.clone());
                     if benchmark.is_none() {
                         benchmark = pf.benchmark.clone();
@@ -216,8 +534,16 @@ pub async fn resolve_selector(
                         default_ccy = ccy.clone();
                     }
                     candidate_portfolios.push(pf);
+                } else {
+                    missing_ids.push(trimmed.to_string());
                 }
             }
+        }
+        if !missing_ids.is_empty() {
+            return Err(ApiError::not_found(format!(
+                "Portfolio ID(s) not found: {}.",
+                missing_ids.join(", ")
+            )));
         }
         if candidate_portfolios.is_empty() {
             return Err(ApiError::not_found(
@@ -246,6 +572,7 @@ pub async fn resolve_selector(
                     Some(&scope_label),
                     now,
                 ),
+                lineage_note: None,
             })
             .collect();
         return Ok(ResolvedSelection {
@@ -262,13 +589,13 @@ pub async fn resolve_selector(
             hypothetical_nav_reporting: Some(100_000.0),
             include_proxies: selector.include_proxies,
             as_of_date: selector.as_of_date,
+            holdings_snapshot_id: None,
+            holdings_as_of_date: None,
+            post_mtm_tag_filter: None,
+            valuation_unresolved: false,
+            aggregation_conflicts: Vec::new(),
         });
-    } else if let Some(pkey) = selector
-        .portfolio_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    } else if let Some(pkey) = portfolio_key {
         if let Some(rest) = pkey.strip_prefix("saved:") {
             let mut sub = selector.clone();
             sub.portfolio_id = Some(rest.to_string());
@@ -302,6 +629,7 @@ pub async fn resolve_selector(
                     Some(&sample.name),
                     now,
                 ),
+                lineage_note: None,
             })
             .collect();
         return Ok(ResolvedSelection {
@@ -318,6 +646,11 @@ pub async fn resolve_selector(
             hypothetical_nav_reporting: Some(100_000.0),
             include_proxies: selector.include_proxies,
             as_of_date: selector.as_of_date,
+            holdings_snapshot_id: None,
+            holdings_as_of_date: None,
+            post_mtm_tag_filter: None,
+            valuation_unresolved: false,
+            aggregation_conflicts: Vec::new(),
         });
     } else if selector.tag_filter.is_some() || !selector.position_ids.is_empty() {
         scope_kind = "tag_filter".to_string();
@@ -325,10 +658,42 @@ pub async fn resolve_selector(
             scope_label = "Filtered Holdings".to_string();
         }
         for pf in &all_portfolios {
-            if !pf.archived && seen_pids.insert(pf.id.clone()) {
+            if !pf.archived
+                && !is_target_proposal_portfolio(pf)
+                && !is_aggregate_snapshot_portfolio(pf)
+                && seen_pids.insert(pf.id.clone())
+            {
                 candidate_portfolios.push(pf);
             }
         }
+    } else if let Some(name_query) = selector
+        .portfolio_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Resolve explicit `portfolio_name` cleanly (group or portfolio) rather than falling back to default!
+        if let Some(g) = all_groups
+            .iter()
+            .find(|g| !g.archived && g.name.trim().eq_ignore_ascii_case(name_query))
+        {
+            let mut sub = selector.clone();
+            sub.group_id = Some(g.id.clone());
+            sub.portfolio_name = None;
+            return Box::pin(resolve_selector(state, &sub)).await;
+        }
+        if let Some(p) = all_portfolios
+            .iter()
+            .find(|p| !p.archived && p.name.trim().eq_ignore_ascii_case(name_query))
+        {
+            let mut sub = selector.clone();
+            sub.portfolio_id = Some(p.id.clone());
+            sub.portfolio_name = None;
+            return Box::pin(resolve_selector(state, &sub)).await;
+        }
+        return Err(ApiError::not_found(format!(
+            "No active saved portfolio or group matches name '{name_query}'."
+        )));
     } else {
         // Default: active non-archived portfolios (or default group if configured).
         if let Some(def_g) = all_groups.iter().find(|g| g.is_default && !g.archived) {
@@ -344,43 +709,188 @@ pub async fn resolve_selector(
         scope_kind = "all_saved".to_string();
         scope_label = "All Saved Portfolios".to_string();
         for pf in &all_portfolios {
-            if !pf.archived && seen_pids.insert(pf.id.clone()) {
+            if !pf.archived
+                && !is_target_proposal_portfolio(pf)
+                && !is_aggregate_snapshot_portfolio(pf)
+                && seen_pids.insert(pf.id.clone())
+            {
                 candidate_portfolios.push(pf);
             }
         }
     }
 
+    // Double-count, lineage deduplication, and mixed-mode safety guards when aggregating > 1 saved portfolio:
+    let mut valuation_unresolved = false;
+    let mut aggregation_conflicts: Vec<AggregationConflict> = Vec::new();
+    let mut lineage_reference_snapshots: Vec<&SavedPortfolioRecord> = Vec::new();
+
+    // In `all_saved` default household view, check whether any ReferenceSnapshot / legacy aggregate
+    // snapshot also exists alongside source accounts so unique snapshot-only balances (e.g. standalone
+    // yen cash) are either cleanly retained via explicit lineage or flagged as unresolved (never silently dropped!).
+    if scope_kind == "all_saved" && !candidate_portfolios.is_empty() {
+        for pf in &all_portfolios {
+            if pf.archived
+                || is_target_proposal_portfolio(pf)
+                || !is_aggregate_snapshot_portfolio(pf)
+            {
+                continue;
+            }
+            if snapshot_has_clean_explicit_lineage(pf, &candidate_portfolios) {
+                lineage_reference_snapshots.push(pf);
+            } else if let Some(hint) =
+                estimate_unique_snapshot_value_hint(pf, &candidate_portfolios)
+            {
+                valuation_unresolved = true;
+                let mut pids = vec![pf.id.clone()];
+                let mut pnames = vec![pf.name.clone()];
+                for src in &candidate_portfolios {
+                    pids.push(src.id.clone());
+                    pnames.push(src.name.clone());
+                }
+                aggregation_conflicts.push(AggregationConflict {
+                    kind: "unlinked_snapshot_with_unique_balance".to_string(),
+                    portfolio_ids: pids,
+                    portfolio_names: pnames,
+                    ticker: None,
+                    detail: format!(
+                        "Legacy aggregate snapshot '{}' ({}) overlaps source accounts without explicit position lineage AND contains unique balance(s) (~{:.0}) not present in any source account. Excluded from naive double-counting, but headline total is unresolved until migrated.",
+                        pf.name, pf.id, hint
+                    ),
+                    unique_retained_value_hint: Some(hint),
+                    recommended_action: "Run household migration preview (POST /api/wealth/migration/preview or reconcile_portfolio_data action=migration_preview) to link position lineage and preserve unique cash once.".to_string(),
+                });
+            }
+        }
+    }
+
+    if candidate_portfolios.len() > 1 {
+        let source_only: Vec<&SavedPortfolioRecord> = candidate_portfolios
+            .iter()
+            .copied()
+            .filter(|pf| !is_aggregate_snapshot_portfolio(pf))
+            .collect();
+        let agg_only: Vec<&SavedPortfolioRecord> = candidate_portfolios
+            .iter()
+            .copied()
+            .filter(|pf| is_aggregate_snapshot_portfolio(pf))
+            .collect();
+        if !agg_only.is_empty() && !source_only.is_empty() {
+            let mut unlinked_agg: Vec<&SavedPortfolioRecord> = Vec::new();
+            for snap in agg_only {
+                if snapshot_has_clean_explicit_lineage(snap, &source_only) {
+                    lineage_reference_snapshots.push(snap);
+                } else {
+                    unlinked_agg.push(snap);
+                }
+            }
+            if !unlinked_agg.is_empty() {
+                let agg_names: Vec<&str> = unlinked_agg.iter().map(|pf| pf.name.as_str()).collect();
+                return Err(ApiError::unprocessable(format!(
+                    "Cannot aggregate consolidated/snapshot portfolio ({}) together with source portfolios without explicit position lineage because doing so double-counts holdings. Select either the source portfolios/group or the snapshot alone, or run household migration preview to link lineage and retain unique cash once.",
+                    agg_names.join(", ")
+                )));
+            }
+            // Replace candidate_portfolios with source portfolios first; lineage_reference_snapshots
+            // will contribute ONLY their unique non-source positions below.
+            candidate_portfolios = source_only;
+        }
+
+        // Detect untagged legacy snapshots masquerading as regular source accounts (mirroring >= 2 other source portfolios).
+        if candidate_portfolios.len() >= 3 {
+            let snapshot_copy = candidate_portfolios.clone();
+            let mut suspected_ids: HashSet<String> = HashSet::new();
+            for &cand in &snapshot_copy {
+                let matched_sources = detect_legacy_superset_sources(cand, &snapshot_copy);
+                if !matched_sources.is_empty() {
+                    suspected_ids.insert(cand.id.clone());
+                    valuation_unresolved = true;
+                    let hint = estimate_unique_snapshot_value_hint(cand, &matched_sources);
+                    let mut pids = vec![cand.id.clone()];
+                    let mut pnames = vec![cand.name.clone()];
+                    for s in &matched_sources {
+                        pids.push(s.id.clone());
+                        pnames.push(s.name.clone());
+                    }
+                    let unique_msg = hint
+                        .map(|h| format!(" It also appears to hold unique balance(s) (~{h:.0}) that must not be silently dropped."))
+                        .unwrap_or_default();
+                    aggregation_conflicts.push(AggregationConflict {
+                        kind: "ambiguous_legacy_snapshot_overlap".to_string(),
+                        portfolio_ids: pids,
+                        portfolio_names: pnames,
+                        ticker: None,
+                        detail: format!(
+                            "Untagged portfolio '{}' ({}) mirrors positions from {} other source portfolios in this selection ({}). Excluded from naive summing to prevent double counting, and headline NAV is marked UNRESOLVED until reviewed.{unique_msg}",
+                            cand.name,
+                            cand.id,
+                            matched_sources.len(),
+                            matched_sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "),
+                        ),
+                        unique_retained_value_hint: hint,
+                        recommended_action: "Run household migration preview (POST /api/wealth/migration/preview or reconcile_portfolio_data action=migration_preview) to classify sources, link lineage, and extract unique cash cleanly.".to_string(),
+                    });
+                }
+            }
+            if !suspected_ids.is_empty() {
+                candidate_portfolios.retain(|pf| !suspected_ids.contains(&pf.id));
+            }
+        }
+
+        let has_weight_book = candidate_portfolios.iter().any(|pf| {
+            let ps = effective_positions_for_portfolio(pf);
+            !ps.is_empty() && ps.iter().all(|p| p.input_mode == PositionInputMode::Weight)
+        });
+        let has_unit_book = candidate_portfolios.iter().any(|pf| {
+            let ps = effective_positions_for_portfolio(pf);
+            ps.iter().any(|p| p.input_mode != PositionInputMode::Weight)
+        });
+        if has_weight_book && has_unit_book {
+            return Err(ApiError::unprocessable(
+                "Cannot combine hypothetical percentage-weight portfolios directly with actual share/unit portfolios in one group without converting weights to explicit share or monetary holdings.",
+            ));
+        }
+    }
+
+    let defer_filter_to_mtm = active_filter.as_ref().is_some_and(filter_requires_mtm);
     let pos_id_filter: HashSet<&str> = selector.position_ids.iter().map(String::as_str).collect();
     let mut items: Vec<PositionContext> = Vec::new();
     let mut member_ids: Vec<String> = Vec::new();
-    let mut seen_pos_ids: HashSet<(String, String)> = HashSet::new();
+    let mut seen_pos_ids: HashSet<String> = HashSet::new();
+    let mut seen_lineage_keys: HashSet<String> = HashSet::new();
+    let mut included_source_pids: HashSet<String> = HashSet::new();
+    let mut holdings_snapshot_id: Option<String> = None;
+    let mut holdings_as_of_date: Option<String> = None;
 
-    for pf in candidate_portfolios {
-        // Optional snapshot override for single-portfolio selection
+    for pf in &candidate_portfolios {
+        // Optional snapshot override: fail closed with 404 if caller explicitly requested a snapshot_id not found!
         let positions: Vec<PositionRecord> = if let Some(ref snap_id) = selector.snapshot_id {
-            if let Some(snap) = state
+            let snap = state
                 .store
                 .get_snapshot(&pf.id, snap_id)
                 .await
                 .map_err(map_store_error)?
-            {
-                snap.holdings
-                    .iter()
-                    .map(|(t, &w)| {
-                        PositionRecord::from_legacy_entry(
-                            &pf.id,
-                            t,
-                            w,
-                            PortfolioHoldingsMode::Weights,
-                            pf.owner_label.as_deref(),
-                            pf.account.as_deref().or(Some(pf.name.as_str())),
-                            snap.created_at,
-                        )
-                    })
-                    .collect()
-            } else {
-                effective_positions_for_portfolio(pf)
-            }
+                .ok_or_else(|| {
+                    ApiError::not_found(format!(
+                        "Portfolio snapshot '{snap_id}' not found for portfolio '{}'.",
+                        pf.id
+                    ))
+                })?;
+            holdings_snapshot_id = Some(snap.id.clone());
+            holdings_as_of_date = Some(snap.created_at.date_naive().format("%Y-%m-%d").to_string());
+            snap.holdings
+                .iter()
+                .map(|(t, &w)| {
+                    PositionRecord::from_legacy_entry(
+                        &pf.id,
+                        t,
+                        w,
+                        PortfolioHoldingsMode::Weights,
+                        pf.owner_label.as_deref(),
+                        pf.account.as_deref().or(Some(pf.name.as_str())),
+                        snap.created_at,
+                    )
+                })
+                .collect()
         } else {
             effective_positions_for_portfolio(pf)
         };
@@ -390,8 +900,15 @@ pub async fn resolve_selector(
             if !pos_id_filter.is_empty() && !pos_id_filter.contains(pos.position_id.as_str()) {
                 continue;
             }
-            if !seen_pos_ids.insert((pf.id.clone(), pos.position_id.clone())) {
+            // Deduplicate by stable position_id and lineage_key across portfolios/groups
+            if !seen_pos_ids.insert(pos.position_id.clone()) {
                 continue;
+            }
+            if let Some(ref lk) = pos.lineage_key {
+                let lk_trim = lk.trim();
+                if !lk_trim.is_empty() && !seen_lineage_keys.insert(lk_trim.to_string()) {
+                    continue;
+                }
             }
             // Inherit portfolio-level metadata when absent on the position
             if pos.account.is_none() {
@@ -409,9 +926,11 @@ pub async fn resolve_selector(
             let effective_tags = apply_tag_rules(&pos, &pf.id, &pf.tags, &tag_rules);
             pos.tags = effective_tags;
 
-            if let Some(ref filter) = active_filter {
-                if !eval_tag_filter(filter, &pos, &pf.id, &pf.tags, &[], None, None) {
-                    continue;
+            if !defer_filter_to_mtm {
+                if let Some(ref filter) = active_filter {
+                    if !eval_tag_filter(filter, &pos, &pf.id, &pf.tags, &[], None, None) {
+                        continue;
+                    }
                 }
             }
             items.push(PositionContext {
@@ -419,11 +938,204 @@ pub async fn resolve_selector(
                 portfolio_name: pf.name.clone(),
                 portfolio_tags: pf.tags.clone(),
                 position: pos,
+                lineage_note: None,
             });
             added_any = true;
         }
         if added_any {
+            included_source_pids.insert(pf.id.clone());
             member_ids.push(pf.id.clone());
+        }
+    }
+
+    // Retain unique non-source positions (e.g. standalone JPY cash) from explicitly lineage-linked
+    // ReferenceSnapshots exactly once while skipping all source-linked copied holdings.
+    for snap in lineage_reference_snapshots {
+        let positions = effective_positions_for_portfolio(snap);
+        let mut added_unique = false;
+        for mut pos in positions {
+            if !pos_id_filter.is_empty() && !pos_id_filter.contains(pos.position_id.as_str()) {
+                continue;
+            }
+            if pos
+                .source_portfolio_id
+                .as_deref()
+                .is_some_and(|spid| included_source_pids.contains(spid))
+            {
+                continue;
+            }
+            if let Some(ref lk) = pos.lineage_key {
+                let lk_trim = lk.trim();
+                if !lk_trim.is_empty()
+                    && (seen_lineage_keys.contains(lk_trim) || seen_pos_ids.contains(lk_trim))
+                {
+                    continue;
+                }
+            }
+            if !seen_pos_ids.insert(pos.position_id.clone()) {
+                continue;
+            }
+            if let Some(ref lk) = pos.lineage_key {
+                let lk_trim = lk.trim();
+                if !lk_trim.is_empty() {
+                    seen_lineage_keys.insert(lk_trim.to_string());
+                }
+            }
+            if pos.account.is_none() {
+                pos.account = snap.account.clone().or_else(|| Some(snap.name.clone()));
+            }
+            if pos.brokerage.is_none() {
+                pos.brokerage = snap.brokerage.clone();
+            }
+            if pos.owner_label.is_none() {
+                pos.owner_label = snap.owner_label.clone();
+            }
+            if pos.tax_wrapper.is_none() {
+                pos.tax_wrapper = snap.tax_wrapper.clone();
+            }
+            pos.tags = apply_tag_rules(&pos, &snap.id, &snap.tags, &tag_rules);
+            if !defer_filter_to_mtm {
+                if let Some(ref filter) = active_filter {
+                    if !eval_tag_filter(filter, &pos, &snap.id, &snap.tags, &[], None, None) {
+                        continue;
+                    }
+                }
+            }
+            items.push(PositionContext {
+                portfolio_id: snap.id.clone(),
+                portfolio_name: snap.name.clone(),
+                portfolio_tags: snap.tags.clone(),
+                position: pos,
+                lineage_note: Some(format!(
+                    "Unique balance retained once from reference snapshot '{}' (source-linked holdings deduplicated by lineage).",
+                    snap.name
+                )),
+            });
+            added_unique = true;
+        }
+        if added_unique && !member_ids.contains(&snap.id) {
+            member_ids.push(snap.id.clone());
+        }
+    }
+
+    // Include positions matched by nested dynamic child groups (if any), deduplicated by position_id.
+    for (dyn_child, branch_excluded) in nested_dynamic_children {
+        for pf in &all_portfolios {
+            if pf.archived
+                || is_target_proposal_portfolio(pf)
+                || is_aggregate_snapshot_portfolio(pf)
+                || branch_excluded.contains(&pf.id)
+            {
+                continue;
+            }
+            let positions = effective_positions_for_portfolio(pf);
+            let mut added_any = false;
+            for mut pos in positions {
+                if !pos_id_filter.is_empty() && !pos_id_filter.contains(pos.position_id.as_str()) {
+                    continue;
+                }
+                if pos.account.is_none() {
+                    pos.account = pf.account.clone().or_else(|| Some(pf.name.clone()));
+                }
+                if pos.brokerage.is_none() {
+                    pos.brokerage = pf.brokerage.clone();
+                }
+                if pos.owner_label.is_none() {
+                    pos.owner_label = pf.owner_label.clone();
+                }
+                if pos.tax_wrapper.is_none() {
+                    pos.tax_wrapper = pf.tax_wrapper.clone();
+                }
+                pos.tags = apply_tag_rules(&pos, &pf.id, &pf.tags, &tag_rules);
+                if let Some(ref rule) = dyn_child.dynamic_rule {
+                    if !eval_tag_filter(rule, &pos, &pf.id, &pf.tags, &[], None, None) {
+                        continue;
+                    }
+                }
+                if !defer_filter_to_mtm {
+                    if let Some(ref filter) = active_filter {
+                        if !eval_tag_filter(filter, &pos, &pf.id, &pf.tags, &[], None, None) {
+                            continue;
+                        }
+                    }
+                }
+                if !seen_pos_ids.insert(pos.position_id.clone()) {
+                    continue;
+                }
+                items.push(PositionContext {
+                    portfolio_id: pf.id.clone(),
+                    portfolio_name: pf.name.clone(),
+                    portfolio_tags: pf.tags.clone(),
+                    position: pos,
+                    lineage_note: None,
+                });
+                added_any = true;
+            }
+            if added_any && !member_ids.contains(&pf.id) {
+                member_ids.push(pf.id.clone());
+            }
+        }
+    }
+
+    // Ambiguous cross-portfolio overlap guard: flag identical (account, ticker/isin, tax_wrapper, owner, qty)
+    // across DIFFERENT source portfolios when both have an explicit shared account name.
+    // Track all prior entries per key (`Vec`) so 3+ portfolio collisions are never masked.
+    if member_ids.len() > 1 {
+        type OverlapKey = (String, String, String, String);
+        let mut seen_cross: HashMap<OverlapKey, Vec<(String, String, f64)>> = HashMap::new();
+        for ctx in &items {
+            let pos = &ctx.position;
+            let acct = pos
+                .account
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            // Only flag when an explicit account label collides across TWO different portfolios
+            // (different accounts like JP-A vs SG-1 holding NVDA is legitimate overlap, NOT ambiguous!).
+            if acct.is_empty() || acct == ctx.portfolio_name.trim().to_ascii_lowercase() {
+                continue;
+            }
+            let sym = pos
+                .isin
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&pos.ticker)
+                .trim()
+                .to_ascii_uppercase();
+            let wrap = pos
+                .tax_wrapper
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let owner = pos
+                .owner_label
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let key = (acct.clone(), sym.clone(), wrap, owner);
+            let entries = seen_cross.entry(key).or_default();
+            if let Some((prev_pid, prev_pname, _prev_qty)) =
+                entries.iter().find(|(prev_pid, _, prev_qty)| {
+                    prev_pid != &ctx.portfolio_id && (prev_qty - pos.quantity).abs() < 1e-8
+                })
+            {
+                return Err(ApiError::unprocessable(format!(
+                    "Ambiguous duplicate holding detected before summing: {sym} (qty {:.4}) in account '{}' appears in both '{}' ({prev_pid}) and '{}' ({}). Deduplicate, assign distinct accounts/wrappers, or remove one source portfolio before aggregating.",
+                    pos.quantity,
+                    pos.account.as_deref().unwrap_or(&acct),
+                    prev_pname,
+                    ctx.portfolio_name,
+                    ctx.portfolio_id,
+                )));
+            }
+            entries.push((
+                ctx.portfolio_id.clone(),
+                ctx.portfolio_name.clone(),
+                pos.quantity,
+            ));
         }
     }
 
@@ -445,6 +1157,15 @@ pub async fn resolve_selector(
         hypothetical_nav_reporting: hypothetical_nav,
         include_proxies: selector.include_proxies,
         as_of_date: selector.as_of_date,
+        holdings_snapshot_id,
+        holdings_as_of_date,
+        post_mtm_tag_filter: if defer_filter_to_mtm {
+            active_filter
+        } else {
+            None
+        },
+        valuation_unresolved,
+        aggregation_conflicts,
     })
 }
 
@@ -454,7 +1175,38 @@ pub async fn evaluate_selector_mtm(
     selector: &UnifiedPortfolioSelector,
     manual_fx_usd_per_unit: HashMap<String, f64>,
 ) -> std::result::Result<(ResolvedSelection, PortfolioValuationResponse), ApiError> {
-    let resolved = resolve_selector(state, selector).await?;
+    evaluate_selector_mtm_with_nav(state, selector, manual_fx_usd_per_unit, None).await
+}
+
+/// Evaluate multicurrency MTM valuation with an optional declared NAV override for weights-only books.
+pub async fn evaluate_selector_mtm_with_nav(
+    state: &AppState,
+    selector: &UnifiedPortfolioSelector,
+    manual_fx_usd_per_unit: HashMap<String, f64>,
+    declared_hypothetical_nav: Option<f64>,
+) -> std::result::Result<(ResolvedSelection, PortfolioValuationResponse), ApiError> {
+    let mut resolved = resolve_selector(state, selector).await?;
+    if let Some(nav_ov) = declared_hypothetical_nav.filter(|v| v.is_finite() && *v > 0.0) {
+        if resolved
+            .items
+            .iter()
+            .all(|i| i.position.input_mode == PositionInputMode::Weight)
+        {
+            resolved.hypothetical_nav_reporting = Some(nav_ov);
+        }
+    }
+    let rep_ccy = resolved.reporting_currency.to_ascii_uppercase();
+    if !SUPPORTED_CURRENCIES.contains(&rep_ccy.as_str())
+        && !manual_fx_usd_per_unit
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&rep_ccy))
+    {
+        return Err(ApiError::unprocessable(format!(
+            "Unsupported reporting_currency '{rep_ccy}'. Supported currencies: {} (or supply manual_fx_usd_per_unit).",
+            SUPPORTED_CURRENCIES.join(", ")
+        )));
+    }
+
     let custom_instruments = state
         .store
         .list_instruments()
@@ -475,14 +1227,41 @@ pub async fn evaluate_selector_mtm(
         .filter(|t| member_set.is_empty() || member_set.contains(t.portfolio_id.as_str()))
         .collect();
 
+    let live_as_of = latest_market_date();
+    let effective_as_of = match resolved.as_of_date {
+        Some(d) => resolve_effective_market_date(d, live_as_of),
+        None => live_as_of,
+    };
+    let curated_snapshot_as_of = state
+        .deps
+        .warm_cache
+        .curated_factor_status()
+        .await
+        .and_then(|s| s.as_of_date);
+
+    let holdings_basis = if resolved.holdings_snapshot_id.is_some() {
+        Some("historical_snapshot_holdings".to_string())
+    } else if resolved.as_of_date.is_some_and(|d| d < live_as_of) {
+        Some("current_units_revalued_historically".to_string())
+    } else {
+        None
+    };
+
     let opts = MtmOptions {
-        reporting_currency: resolved.reporting_currency.clone(),
-        as_of_date: resolved.as_of_date.unwrap_or_else(latest_market_date),
+        reporting_currency: rep_ccy.clone(),
+        as_of_date: effective_as_of,
         scope_label: resolved.scope_label.clone(),
         scope_kind: resolved.scope_kind.clone(),
         include_proxies: resolved.include_proxies,
         hypothetical_nav_reporting: resolved.hypothetical_nav_reporting,
-        manual_fx_usd_per_unit,
+        manual_fx_usd_per_unit: manual_fx_usd_per_unit.clone(),
+        requested_as_of_date: resolved.as_of_date,
+        holdings_basis,
+        holdings_snapshot_id: resolved.holdings_snapshot_id.clone(),
+        holdings_as_of_date: resolved.holdings_as_of_date.clone(),
+        curated_snapshot_as_of,
+        valuation_unresolved: resolved.valuation_unresolved,
+        aggregation_conflicts: resolved.aggregation_conflicts.clone(),
     };
 
     let val = evaluate_positions_mtm(
@@ -494,6 +1273,46 @@ pub async fn evaluate_selector_mtm(
     )
     .await
     .map_err(map_free_engine_error)?;
+
+    // If the tag filter contained MTM/weight predicates (MinMarketValue/MaxMarketValue/MinWeight/MaxWeight),
+    // evaluate those predicates against the real MTM valuation and recompute cleanly on the filtered slice.
+    if let Some(ref post_filter) = resolved.post_mtm_tag_filter {
+        let mv_by_pid: HashMap<&str, (Option<f64>, Option<f64>)> = val
+            .positions
+            .iter()
+            .map(|p| {
+                (
+                    p.position_id.as_str(),
+                    (p.reporting_market_value, p.weight_nav),
+                )
+            })
+            .collect();
+        resolved.items.retain(|ctx| {
+            let (mv, wt) = mv_by_pid
+                .get(ctx.position.position_id.as_str())
+                .copied()
+                .unwrap_or((None, None));
+            eval_tag_filter(
+                post_filter,
+                &ctx.position,
+                &ctx.portfolio_id,
+                &ctx.portfolio_tags,
+                &[],
+                mv,
+                wt,
+            )
+        });
+        let filtered_val = evaluate_positions_mtm(
+            &resolved.items,
+            &custom_instruments,
+            &scoped_txs,
+            state.deps.market.as_ref(),
+            &opts,
+        )
+        .await
+        .map_err(map_free_engine_error)?;
+        return Ok((resolved, filtered_val));
+    }
 
     Ok((resolved, val))
 }
@@ -532,6 +1351,8 @@ pub fn risk_portfolio_from_valuation(
 
 fn sync_legacy_maps_from_positions(record: &mut SavedPortfolioRecord) {
     if record.positions.is_empty() {
+        record.holdings.clear();
+        record.position_quantities = None;
         return;
     }
     let all_weights = record
@@ -1339,7 +2160,7 @@ pub async fn compute_stress_comparison_matrix(
         let Ok(book) = risk_portfolio_from_valuation(&val, resolved.benchmark) else {
             continue;
         };
-        let pack = compute_stress_pack(&state.deps, &book, None)
+        let pack = compute_stress_pack_as_of(&state.deps, &book, None, resolved.as_of_date)
             .await
             .map_err(map_free_engine_error)?;
         let liquid = val.liquidity.immediate_cash
@@ -1379,6 +2200,45 @@ pub async fn compute_stress_comparison_matrix(
 // Executable-Share Household Optimization & Drift (Phase 11)
 // ============================================================================
 
+/// Extract the risk-book proxy tickers (with fractional shares) representing a valued position.
+/// Preserves exact proxy-to-actual mapping so household constraints (preserve_wrappers, tag_bounds,
+/// sector_bounds, currency_bounds, asset_class_bounds, owner_isolation) apply to proxied mutual
+/// funds, pensions, and non-USD cash instead of silently missing their risk-book tickers.
+fn risk_proxy_entries_for_position(pos: &nami_core::wealth::ValuedPosition) -> Vec<(String, f64)> {
+    let tk = pos.ticker.trim().to_ascii_uppercase();
+    if pos.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::DirectModeled {
+        if pos.asset_class.is_cash_like() {
+            return vec![(CASH_TICKER.to_string(), 1.0)];
+        }
+        return vec![(tk, 1.0)];
+    }
+    if pos.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::ProxyModeled {
+        if let Some(summary) = pos.risk_proxy_summary.as_deref() {
+            if let (Some(l), Some(r)) = (summary.find('('), summary.rfind(')')) {
+                let inner = &summary[l + 1..r];
+                let body = inner.split(';').next().unwrap_or(inner);
+                let mut out = Vec::new();
+                for part in body.split('+') {
+                    let toks: Vec<&str> = part.split_whitespace().collect();
+                    if toks.len() >= 2 {
+                        let ptk = toks[0].trim().to_ascii_uppercase();
+                        let pct_str = toks[1].trim().trim_end_matches('%');
+                        if let Ok(pct) = pct_str.parse::<f64>() {
+                            if pct.is_finite() && pct > 0.0 {
+                                out.push((ptk, pct / 100.0));
+                            }
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    vec![(tk, 1.0)]
+}
+
 /// Run optimization with full household constraints + exact executable share counts
 /// (current shares -> target shares -> shares to buy/sell + residual cash + post-rounding vol/stress).
 pub async fn run_wealth_optimization(
@@ -1387,43 +2247,129 @@ pub async fn run_wealth_optimization(
     progress: &dyn nami_core::traits::ProgressSink,
 ) -> std::result::Result<PortfolioOptimizeResponse, ApiError> {
     let parsed_as_of = match req.as_of_date.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => Some(
-            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-                .map_err(|_| ApiError::unprocessable("as_of_date must be YYYY-MM-DD."))?,
-        ),
+        Some(raw) if !raw.is_empty() => {
+            let parsed = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .map_err(|_| ApiError::unprocessable("as_of_date must be YYYY-MM-DD."))?;
+            validate_market_date(parsed, latest_market_date())
+                .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+            Some(parsed)
+        }
         _ => None,
     };
     let selector = UnifiedPortfolioSelector {
         portfolio_id: req.saved_portfolio_id.clone(),
         group_id: req.group_id.clone(),
+        dynamic_group_id: req.dynamic_group_id.clone(),
+        portfolio_ids: req.portfolio_ids.clone(),
+        tag_filter: req.tag_filter.clone(),
+        position_ids: req.position_ids.clone(),
+        snapshot_id: req.snapshot_id.clone(),
         portfolio_key: req.portfolio_key.clone(),
         portfolio_holdings: req.portfolio_holdings.clone(),
         portfolio_name: req.portfolio_name.clone(),
         reporting_currency: req.reporting_currency.clone(),
         as_of_date: parsed_as_of,
-        include_proxies: true,
-        privacy_mode: false,
-        ..Default::default()
+        include_proxies: req.include_proxies.unwrap_or(true),
+        privacy_mode: req.privacy_mode.unwrap_or(false),
     };
 
-    let (resolved, val) = evaluate_selector_mtm(state, &selector, HashMap::new()).await?;
+    let (resolved, val) = evaluate_selector_mtm_with_nav(
+        state,
+        &selector,
+        HashMap::new(),
+        req.portfolio_nav.filter(|v| v.is_finite() && *v > 0.0),
+    )
+    .await?;
     let risk_book =
         risk_portfolio_from_valuation(&val, req.benchmark.clone().or(resolved.benchmark))?;
+    // `risk_book.holdings` are normalized over the modeled sleeve (`risk_total` in valuation.rs,
+    // which sums `reporting_market_value * proxy_weight` over non-liability DirectModeled and
+    // included ProxyModeled positions). Size the executable share plan on that exact modeled
+    // sleeve capital whenever unmodeled assets or liabilities exist so locked NISA/Retirement
+    // funds reconcile to 0.00% drift and unmodeled/liability balances are never traded.
+    let include_proxies = selector.include_proxies;
+    let modeled_nav_sum: f64 = val
+        .positions
+        .iter()
+        .filter(|pos| {
+            !pos.is_liability
+                && pos.asset_class != nami_core::wealth::AssetClass::Liability
+                && match pos.risk_coverage_status {
+                    nami_core::wealth::RiskCoverageStatus::DirectModeled => true,
+                    nami_core::wealth::RiskCoverageStatus::ProxyModeled => include_proxies,
+                    nami_core::wealth::RiskCoverageStatus::Unmodeled => false,
+                }
+        })
+        .filter_map(|pos| {
+            let mv = pos.reporting_market_value?;
+            let pw: f64 = risk_proxy_entries_for_position(pos)
+                .into_iter()
+                .map(|(_, frac)| frac)
+                .sum();
+            let contrib = mv * pw;
+            contrib.is_finite().then_some(contrib)
+        })
+        .sum();
+    let modeled_nav_reporting = if modeled_nav_sum.is_finite() && modeled_nav_sum > 1e-6 {
+        modeled_nav_sum
+    } else {
+        val.nav
+    };
     let nav_reporting = req
         .portfolio_nav
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(val.nav);
+        .unwrap_or(modeled_nav_reporting);
 
     let hc: HouseholdOptimizerConstraints = req.household_constraints.clone().unwrap_or_default();
     let rounding_mode = req.share_rounding_mode.unwrap_or(hc.share_rounding_mode);
+
+    // Build proxy-to-actual mapping table so proxied funds/pensions stay transparent in trade plans.
+    let mut proxy_mappings: Vec<ProxyTradeMapping> = Vec::new();
+    for pos in &val.positions {
+        if pos.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::ProxyModeled {
+            for (ptk, frac) in risk_proxy_entries_for_position(pos) {
+                if !ptk.eq_ignore_ascii_case(&pos.ticker) {
+                    proxy_mappings.push(ProxyTradeMapping {
+                        actual_ticker: pos.ticker.clone(),
+                        instrument_name: pos.instrument_name.clone(),
+                        proxy_ticker: ptk.clone(),
+                        proxy_weight: frac,
+                        note: format!(
+                            "Risk proxy {ptk} ({:.0}%) represents actual instrument {} ({}); execute trades in {} rather than the proxy ETF.",
+                            frac * 100.0,
+                            pos.instrument_name,
+                            pos.ticker,
+                            pos.ticker
+                        ),
+                    });
+                }
+            }
+        }
+    }
 
     // Compile Household constraints into locked tickers + linear GroupWeightBounds!
     let mut locked_tickers = req.locked_tickers.clone();
     let mut extra_group_bounds: Vec<GroupWeightBound> = Vec::new();
     let mut household_notes: Vec<String> = Vec::new();
+    if (modeled_nav_reporting - val.nav).abs() > 1.0 && req.portfolio_nav.is_none() {
+        household_notes.push(format!(
+            "Executable trade plan sized on modeled risk-sleeve capital ({:.0} {} of {:.0} {} total NAV); unmodeled assets and liabilities remain untouched on the balance sheet.",
+            modeled_nav_reporting, val.reporting_currency, val.nav, val.reporting_currency
+        ));
+    }
     let mut binding_by_ticker: HashMap<String, Vec<String>> = HashMap::new();
 
-    // Preserve wrappers (e.g., NISA, Retirement) -> lock tickers held inside those wrappers!
+    let push_risk_tickers = |pos: &nami_core::wealth::ValuedPosition, dst: &mut Vec<String>| {
+        for (rtk, _) in risk_proxy_entries_for_position(pos) {
+            if risk_book.holdings.contains_key(&rtk)
+                && !dst.iter().any(|x| x.eq_ignore_ascii_case(&rtk))
+            {
+                dst.push(rtk);
+            }
+        }
+    };
+
+    // Preserve wrappers (e.g., NISA, Retirement) -> lock tickers (including proxy tickers) inside those wrappers!
     let preserve_lower: Vec<String> = hc
         .preserve_wrappers
         .iter()
@@ -1441,14 +2387,19 @@ pub async fn run_wealth_optimization(
                     .iter()
                     .any(|t| preserve_lower.contains(&t.trim().to_ascii_lowercase()));
             if matches_wrapper {
-                let tk = pos.ticker.to_ascii_uppercase();
-                if !locked_tickers.iter().any(|x| x.eq_ignore_ascii_case(&tk)) {
-                    locked_tickers.push(tk.clone());
+                for (rtk, _) in risk_proxy_entries_for_position(pos) {
+                    if rtk == CASH_TICKER || !risk_book.holdings.contains_key(&rtk) {
+                        continue;
+                    }
+                    if !locked_tickers.iter().any(|x| x.eq_ignore_ascii_case(&rtk)) {
+                        locked_tickers.push(rtk.clone());
+                    }
+                    binding_by_ticker.entry(rtk).or_default().push(format!(
+                        "Wrapper preserved ({} — {})",
+                        pos.tax_wrapper.as_deref().unwrap_or("Protected"),
+                        pos.ticker
+                    ));
                 }
-                binding_by_ticker.entry(tk).or_default().push(format!(
-                    "Wrapper preserved ({})",
-                    pos.tax_wrapper.as_deref().unwrap_or("Protected")
-                ));
             }
         }
         household_notes.push(format!(
@@ -1464,6 +2415,7 @@ pub async fn run_wealth_optimization(
             .iter()
             .map(|t| t.trim().to_ascii_lowercase())
             .collect();
+        let mut allowed_risk_tks: HashSet<String> = HashSet::new();
         for pos in &val.positions {
             let in_scope = pos.tags.iter().any(|t| {
                 let low = t.trim().to_ascii_lowercase();
@@ -1472,13 +2424,19 @@ pub async fn run_wealth_optimization(
                         .split_once(':')
                         .is_some_and(|(_, v)| allowed_low.contains(&v.trim().to_string()))
             });
-            if !in_scope {
-                let tk = pos.ticker.to_ascii_uppercase();
-                if !locked_tickers.iter().any(|x| x.eq_ignore_ascii_case(&tk)) {
-                    locked_tickers.push(tk.clone());
+            if in_scope {
+                for (rtk, _) in risk_proxy_entries_for_position(pos) {
+                    allowed_risk_tks.insert(rtk);
+                }
+            }
+        }
+        for rtk in risk_book.holdings.keys() {
+            if !allowed_risk_tks.contains(rtk) {
+                if !locked_tickers.iter().any(|x| x.eq_ignore_ascii_case(rtk)) {
+                    locked_tickers.push(rtk.clone());
                 }
                 binding_by_ticker
-                    .entry(tk)
+                    .entry(rtk.clone())
                     .or_default()
                     .push("Outside optimize_only_tags scope".to_string());
             }
@@ -1499,10 +2457,7 @@ pub async fn run_wealth_optimization(
                 tl == low || tl.split_once(':').is_some_and(|(_, v)| v.trim() == low)
             });
             if hit {
-                let tk = pos.ticker.to_ascii_uppercase();
-                if !tks.contains(&tk) {
-                    tks.push(tk);
-                }
+                push_risk_tickers(pos, &mut tks);
             }
         }
         if !tks.is_empty() {
@@ -1515,18 +2470,17 @@ pub async fn run_wealth_optimization(
         }
     }
 
-    // Sector, AssetClass, Currency bounds
+    // Sector, AssetClass (snake_case & Debug compatible), Currency bounds
     for (sec, (mn, mx)) in &hc.sector_bounds {
-        let tks: Vec<String> = val
-            .positions
-            .iter()
-            .filter(|p| {
-                p.sector
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(sec))
-            })
-            .map(|p| p.ticker.to_ascii_uppercase())
-            .collect();
+        let mut tks: Vec<String> = Vec::new();
+        for p in &val.positions {
+            if p.sector
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(sec))
+            {
+                push_risk_tickers(p, &mut tks);
+            }
+        }
         if !tks.is_empty() {
             extra_group_bounds.push(GroupWeightBound {
                 label: format!("Sector: {sec}"),
@@ -1537,12 +2491,12 @@ pub async fn run_wealth_optimization(
         }
     }
     for (ccy, (mn, mx)) in &hc.currency_bounds {
-        let tks: Vec<String> = val
-            .positions
-            .iter()
-            .filter(|p| p.original_currency.eq_ignore_ascii_case(ccy))
-            .map(|p| p.ticker.to_ascii_uppercase())
-            .collect();
+        let mut tks: Vec<String> = Vec::new();
+        for p in &val.positions {
+            if p.original_currency.eq_ignore_ascii_case(ccy) {
+                push_risk_tickers(p, &mut tks);
+            }
+        }
         if !tks.is_empty() {
             extra_group_bounds.push(GroupWeightBound {
                 label: format!("Currency: {ccy}"),
@@ -1554,12 +2508,14 @@ pub async fn run_wealth_optimization(
     }
     for (ac, (mn, mx)) in &hc.asset_class_bounds {
         let low = ac.trim().to_ascii_lowercase();
-        let tks: Vec<String> = val
-            .positions
-            .iter()
-            .filter(|p| format!("{:?}", p.asset_class).to_ascii_lowercase() == low)
-            .map(|p| p.ticker.to_ascii_uppercase())
-            .collect();
+        let mut tks: Vec<String> = Vec::new();
+        for p in &val.positions {
+            let snake = p.asset_class.as_str().to_ascii_lowercase();
+            let dbg = format!("{:?}", p.asset_class).to_ascii_lowercase();
+            if snake == low || dbg == low {
+                push_risk_tickers(p, &mut tks);
+            }
+        }
         if !tks.is_empty() {
             extra_group_bounds.push(GroupWeightBound {
                 label: format!("Asset class: {ac}"),
@@ -1574,36 +2530,97 @@ pub async fn run_wealth_optimization(
         // Group positions by owner and enforce owner capital preservation (no cross-owner transfers).
         let mut by_owner: IndexMap<String, (Vec<String>, f64)> = IndexMap::new();
         for pos in &val.positions {
+            if pos.is_liability
+                || pos.asset_class == nami_core::wealth::AssetClass::Liability
+                || pos.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::Unmodeled
+                || (pos.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::ProxyModeled
+                    && !include_proxies)
+            {
+                continue;
+            }
             let owner = pos
                 .owner_label
                 .clone()
                 .unwrap_or_else(|| "Unassigned".to_string());
             let e = by_owner.entry(owner).or_insert_with(|| (Vec::new(), 0.0));
-            let tk = pos.ticker.to_ascii_uppercase();
-            if !e.0.contains(&tk) {
-                e.0.push(tk);
+            push_risk_tickers(pos, &mut e.0);
+            let mv = pos.reporting_market_value.unwrap_or(0.0);
+            let pw: f64 = risk_proxy_entries_for_position(pos)
+                .into_iter()
+                .map(|(_, frac)| frac)
+                .sum();
+            if modeled_nav_reporting > 1e-6 {
+                e.1 += (mv * pw) / modeled_nav_reporting;
             }
-            e.1 += pos.weight_nav.unwrap_or(0.0);
         }
         if by_owner.len() > 1 {
+            let has_candidates = !req.candidate_tickers.is_empty();
             for (owner, (tks, w_sum)) in by_owner {
-                extra_group_bounds.push(GroupWeightBound {
-                    label: format!("Owner capital ({owner})"),
-                    tickers: tks,
-                    min_weight: Some((w_sum - 0.005).max(0.0)),
-                    max_weight: Some((w_sum + 0.005).min(1.0)),
-                });
+                if !tks.is_empty() {
+                    // Cap every owner's existing positions at their exact starting capital so no
+                    // cross-owner inflow can ever occur; only impose a floor when no unassigned
+                    // candidate sleeves are being introduced (otherwise the funding owner deploys
+                    // part of its own capital into new candidate hedges).
+                    extra_group_bounds.push(GroupWeightBound {
+                        label: format!("Owner capital ({owner})"),
+                        tickers: tks,
+                        min_weight: if has_candidates {
+                            None
+                        } else {
+                            Some((w_sum - 0.001).max(0.0))
+                        },
+                        max_weight: Some(w_sum.min(1.0)),
+                    });
+                }
             }
             household_notes.push(
-                "Owner isolation active: total capital per owner is preserved so no cross-owner transfers are proposed.".to_string(),
+                "Owner isolation active: total capital per owner is capped at starting ownership so no cross-owner transfers are proposed.".to_string(),
             );
         }
     }
 
-    // Build live executable quotes map from valued positions + fetch fresh prices for candidate tickers!
+    if hc.available_cash_only {
+        household_notes.push(
+            "Available-cash-only funding active: per-account buys cannot exceed each account's own cash + same-account sell proceeds.".to_string(),
+        );
+    }
+
+    // Build live executable quotes map & per-account cash seeds (never cross-netting across accounts!).
     let mut quotes: IndexMap<String, ExecutablePositionQuote> = IndexMap::new();
+    let mut weight_only_tickers: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut account_cash_seeds: IndexMap<String, AccountCashSeed> = IndexMap::new();
     for pos in &val.positions {
-        let tk = pos.ticker.to_ascii_uppercase();
+        let acct_key = pos
+            .account
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| pos.portfolio_name.clone());
+        let seed = account_cash_seeds
+            .entry(acct_key.clone())
+            .or_insert_with(|| AccountCashSeed {
+                account: acct_key.clone(),
+                owner: pos.owner_label.clone(),
+                currency: val.reporting_currency.clone(),
+                available_cash_reporting: 0.0,
+            });
+        if pos.asset_class.is_cash_like() {
+            if let Some(mv) = pos.reporting_market_value {
+                seed.available_cash_reporting += mv;
+            }
+        }
+
+        let tk = if pos.asset_class.is_cash_like() {
+            CASH_TICKER.to_string()
+        } else {
+            pos.ticker.to_ascii_uppercase()
+        };
+        let is_weight_only = pos.pricing_status == nami_core::wealth::PricingStatus::WeightOnly;
+        if is_weight_only && tk != CASH_TICKER {
+            weight_only_tickers.insert(tk.clone());
+        } else {
+            weight_only_tickers.remove(&tk);
+        }
         let entry = quotes
             .entry(tk.clone())
             .or_insert_with(|| ExecutablePositionQuote {
@@ -1613,59 +2630,140 @@ pub async fn run_wealth_optimization(
                 mark_price_local: pos.current_price_local,
                 fx_rate_to_reporting: pos.fx_rate_to_reporting,
                 unit_multiplier: pos.unit_multiplier,
-                current_shares: Some(0.0),
+                current_shares: if is_weight_only { None } else { Some(0.0) },
                 current_mtm_reporting: Some(0.0),
-                account_scope: pos.account.clone(),
+                account_scope: Some(acct_key.clone()),
+                owner_scope: pos.owner_label.clone(),
                 binding_constraints: binding_by_ticker.get(&tk).cloned().unwrap_or_default(),
             });
-        entry.current_shares = Some(entry.current_shares.unwrap_or(0.0) + pos.quantity);
+        if !is_weight_only {
+            entry.current_shares = Some(entry.current_shares.unwrap_or(0.0) + pos.quantity);
+        }
         entry.current_mtm_reporting = Some(
             entry.current_mtm_reporting.unwrap_or(0.0) + pos.reporting_market_value.unwrap_or(0.0),
         );
+
+        // Also register proxy risk tickers (e.g. ACWI for Rakuten AC, EFA for DC Foreign Equity)
+        // linked to the actual position's account & owner so per-account funding tracks proxied
+        // fund/pension sells accurately without fabricating ETF share counts for manual assets.
+        if pos.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::ProxyModeled {
+            let proxy_entries = risk_proxy_entries_for_position(pos);
+            let is_single_proxy = proxy_entries.len() == 1;
+            for (ptk, frac) in proxy_entries {
+                if ptk.eq_ignore_ascii_case(&tk) || ptk == CASH_TICKER {
+                    continue;
+                }
+                let p_entry =
+                    quotes
+                        .entry(ptk.clone())
+                        .or_insert_with(|| ExecutablePositionQuote {
+                            ticker: ptk.clone(),
+                            instrument_name: format!("{} (proxy {})", pos.instrument_name, ptk),
+                            currency: pos.original_currency.clone(),
+                            mark_price_local: if is_single_proxy {
+                                pos.current_price_local
+                            } else {
+                                None
+                            },
+                            fx_rate_to_reporting: pos.fx_rate_to_reporting,
+                            unit_multiplier: if is_single_proxy {
+                                pos.unit_multiplier
+                            } else {
+                                1.0
+                            },
+                            current_shares: if is_single_proxy && pos.current_price_local.is_some()
+                            {
+                                Some(0.0)
+                            } else {
+                                None
+                            },
+                            current_mtm_reporting: Some(0.0),
+                            account_scope: Some(acct_key.clone()),
+                            owner_scope: pos.owner_label.clone(),
+                            binding_constraints: binding_by_ticker
+                                .get(&ptk)
+                                .cloned()
+                                .unwrap_or_default(),
+                        });
+                if is_single_proxy && pos.current_price_local.is_some() {
+                    p_entry.current_shares =
+                        Some(p_entry.current_shares.unwrap_or(0.0) + pos.quantity);
+                }
+                p_entry.current_mtm_reporting = Some(
+                    p_entry.current_mtm_reporting.unwrap_or(0.0)
+                        + pos.reporting_market_value.unwrap_or(0.0) * frac,
+                );
+            }
+        }
     }
 
-    // Fetch live prices for candidate tickers not already in `quotes` so hedge buys show EXACT share counts!
-    let missing_cands: Vec<String> = req
+    // Fetch live prices for candidate tickers not already in `quotes` AND for weight-only
+    // holdings whose daily marks were skipped by `evaluate_positions_mtm`, so both existing
+    // weight-mode books and new hedge candidates get exact share counts. Actual-holdings
+    // positions with `PricingStatus::Missing` are deliberately NOT refetched here so missing
+    // marks remain fail-closed (`missing_mark_or_fx`).
+    let mut fetch_quote_tickers: Vec<String> = req
         .candidate_tickers
         .iter()
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty() && s != CASH_TICKER && !quotes.contains_key(s))
         .collect();
-    if !missing_cands.is_empty() {
+    for tk in &weight_only_tickers {
+        if quotes.get(tk).is_some_and(|q| q.mark_price_local.is_none())
+            && !fetch_quote_tickers.iter().any(|x| x == tk)
+        {
+            fetch_quote_tickers.push(tk.clone());
+        }
+    }
+    if !fetch_quote_tickers.is_empty() {
         let as_of = resolved.as_of_date.unwrap_or_else(latest_market_date);
         let start = as_of - chrono::Duration::days(14);
         let end = as_of + chrono::Duration::days(1);
         if let Ok(mat) = state
             .deps
             .market
-            .fetch_daily_prices(&missing_cands, Some(start), Some(end), None, false)
+            .fetch_daily_prices(&fetch_quote_tickers, Some(start), Some(end), None, false)
             .await
         {
-            let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied().unwrap_or(1.0);
-            for tk in &missing_cands {
+            let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied();
+            for tk in &fetch_quote_tickers {
                 if let Some(vals) = mat.col_values(tk) {
                     if let Some(px) = vals.into_iter().rev().find(|v| v.is_finite() && *v > 0.0) {
-                        let ccy = nami_data::fx::major_currency(tk);
-                        let fx = val
-                            .fx_rates_to_reporting
-                            .get(ccy)
-                            .copied()
-                            .unwrap_or(if ccy == "USD" { usd_to_rep } else { 1.0 });
-                        quotes.insert(
-                            tk.clone(),
-                            ExecutablePositionQuote {
-                                ticker: tk.clone(),
-                                instrument_name: tk.clone(),
-                                currency: ccy.to_string(),
-                                mark_price_local: Some(px),
-                                fx_rate_to_reporting: Some(fx),
-                                unit_multiplier: 1.0,
-                                current_shares: Some(0.0),
-                                current_mtm_reporting: Some(0.0),
-                                account_scope: None,
-                                binding_constraints: Vec::new(),
-                            },
-                        );
+                        // Resolve ticker -> quote currency -> major currency (e.g., GLD -> USD, 7203.T -> JPY)
+                        let quote_ccy = nami_data::fx::currency_for_ticker(tk);
+                        let (ccy, minor_scale) = nami_data::fx::minor_unit_scale(quote_ccy);
+                        let fx_opt = if ccy.eq_ignore_ascii_case(&val.reporting_currency) {
+                            Some(1.0)
+                        } else {
+                            val.fx_rates_to_reporting
+                                .get(ccy)
+                                .copied()
+                                .or(if ccy == "USD" { usd_to_rep } else { None })
+                        };
+                        let scaled_px = px * minor_scale;
+                        if let Some(existing) = quotes.get_mut(tk) {
+                            existing.mark_price_local = Some(scaled_px);
+                            if existing.fx_rate_to_reporting.is_none() {
+                                existing.fx_rate_to_reporting = fx_opt;
+                            }
+                        } else {
+                            quotes.insert(
+                                tk.clone(),
+                                ExecutablePositionQuote {
+                                    ticker: tk.clone(),
+                                    instrument_name: tk.clone(),
+                                    currency: ccy.to_string(),
+                                    mark_price_local: Some(scaled_px),
+                                    fx_rate_to_reporting: fx_opt,
+                                    unit_multiplier: 1.0,
+                                    current_shares: Some(0.0),
+                                    current_mtm_reporting: Some(0.0),
+                                    account_scope: None,
+                                    owner_scope: None,
+                                    binding_constraints: Vec::new(),
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -1674,6 +2772,16 @@ pub async fn run_wealth_optimization(
 
     let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied().unwrap_or(1.0);
     let min_trade_rep = hc.min_trade_amount_usd.unwrap_or(25.0) * usd_to_rep;
+    let is_hypothetical_weights = !val.positions.is_empty()
+        && val
+            .positions
+            .iter()
+            .all(|p| p.pricing_status == nami_core::wealth::PricingStatus::WeightOnly);
+    let has_declared_nav = !is_hypothetical_weights
+        || req.portfolio_nav.is_some_and(|v| v.is_finite() && v > 0.0)
+        || resolved
+            .hypothetical_nav_reporting
+            .is_some_and(|_| req.saved_portfolio_id.is_some());
 
     let exec_input = ExecutablePlanInput {
         reporting_currency: val.reporting_currency.clone(),
@@ -1682,6 +2790,12 @@ pub async fn run_wealth_optimization(
         min_trade_amount_reporting: min_trade_rep,
         quotes,
         household_notes,
+        account_cash_seeds: account_cash_seeds.into_values().collect(),
+        available_cash_only: hc.available_cash_only,
+        owner_isolation: hc.owner_isolation,
+        proxy_mappings,
+        is_hypothetical_weights,
+        has_declared_nav,
     };
 
     let engine_req = OptimizePortfolioEngineRequest {
@@ -1689,6 +2803,7 @@ pub async fn run_wealth_optimization(
         portfolio_key: req
             .group_id
             .as_ref()
+            .or(req.dynamic_group_id.as_ref())
             .map(|g| format!("group:{g}"))
             .or_else(|| {
                 req.saved_portfolio_id
@@ -1721,7 +2836,7 @@ pub async fn run_wealth_optimization(
         include_frontier: req.include_frontier,
     };
 
-    optimize_portfolio_extended(
+    let mut resp = optimize_portfolio_extended(
         &state.deps,
         &engine_req,
         &extra_group_bounds,
@@ -1729,7 +2844,38 @@ pub async fn run_wealth_optimization(
         progress,
     )
     .await
-    .map_err(map_free_engine_error)
+    .map_err(map_free_engine_error)?;
+
+    // Merge full MTM valuation RunManifest (pricing close, FX close, coverage, affected instruments,
+    // holdings basis, input_pin_hash) with the factor model's weekly bar date!
+    if let Some(mut vm) = val.run_manifest {
+        let factor_date = resp
+            .run_manifest
+            .as_ref()
+            .and_then(|m| m.effective_factor_date.clone())
+            .unwrap_or_else(|| resp.as_of.clone());
+        let events_ver = resp
+            .run_manifest
+            .as_ref()
+            .and_then(|m| m.events_version.clone());
+        vm.effective_factor_date = Some(factor_date.clone());
+        if events_ver.is_some() {
+            vm.events_version = events_ver;
+        }
+        if let Some(ref pricing_d) = vm.effective_pricing_date {
+            if pricing_d != &factor_date {
+                let note = format!(
+                    "Weekly factor bar ({factor_date}, Monday-snapped 1wk close) differs from daily MTM close ({pricing_d}); both effective dates are reported explicitly."
+                );
+                if !vm.assumptions.iter().any(|a| a == &note) {
+                    vm.assumptions.push(note);
+                }
+            }
+        }
+        resp.run_manifest = Some(vm);
+    }
+
+    Ok(resp)
 }
 
 pub async fn compute_saved_optimization_drift(
@@ -1737,7 +2883,7 @@ pub async fn compute_saved_optimization_drift(
     optimization_id: &str,
     rounding_mode: ShareRoundingMode,
 ) -> std::result::Result<AllocationDriftResponse, ApiError> {
-    let saved = state
+    let mut saved = state
         .store
         .get_optimization(optimization_id)
         .await
@@ -1745,6 +2891,25 @@ pub async fn compute_saved_optimization_drift(
         .ok_or_else(|| {
             ApiError::not_found(format!("Saved optimization '{optimization_id}' not found."))
         })?;
+    // Revalidate legacy or saved runs before reusing their target weights for drift/rebalancing.
+    revalidate_saved_optimization(&mut saved.response);
+    if !saved
+        .response
+        .trade_ready
+        .unwrap_or(saved.response.feasible)
+        || saved.response.is_relaxed_illustration.unwrap_or(false)
+    {
+        return Err(ApiError::unprocessable(format!(
+            "Saved optimization '{}' failed constraint revalidation ({}) and cannot be used as an active rebalance target.",
+            saved.name,
+            saved
+                .response
+                .conflicting_constraints
+                .first()
+                .cloned()
+                .unwrap_or_else(|| saved.response.solver_status.clone())
+        )));
+    }
     let selector = UnifiedPortfolioSelector {
         portfolio_id: saved.portfolio_id.clone(),
         group_id: saved.group_id.clone(),
@@ -1762,7 +2927,7 @@ pub async fn compute_saved_optimization_drift(
                 } else {
                     1.0
                 };
-                prices_rep.insert(pos.ticker.to_ascii_uppercase(), (px / unit_m) * fx);
+                prices_rep.insert(pos.ticker.to_ascii_uppercase(), (px * unit_m) * fx);
             }
         }
     }
@@ -1855,6 +3020,7 @@ pub async fn simulate_what_if_actions(
                         portfolio_name: "Simulated".to_string(),
                         portfolio_tags: vec!["what-if".to_string()],
                         position: p,
+                        lineage_note: None,
                     });
                 }
             }
@@ -1912,6 +3078,7 @@ pub async fn simulate_what_if_actions(
                         portfolio_name: "Simulated".to_string(),
                         portfolio_tags: vec!["what-if".to_string()],
                         position: p,
+                        lineage_note: None,
                     });
                 }
             }
@@ -1970,7 +3137,7 @@ pub async fn simulate_what_if_actions(
                                 } else {
                                     1.0
                                 };
-                                ctx.position.quantity = target_mv_rep / ((px / unit_m) * fx);
+                                ctx.position.quantity = target_mv_rep / ((px * unit_m) * fx);
                             }
                         }
                     }
@@ -1997,7 +3164,7 @@ pub async fn simulate_what_if_actions(
                                     } else {
                                         1.0
                                     };
-                                    ctx.position.quantity = target_mv_rep / ((px / unit_m) * fx);
+                                    ctx.position.quantity = target_mv_rep / ((px * unit_m) * fx);
                                 }
                             }
                         }
@@ -2020,6 +3187,9 @@ pub async fn simulate_what_if_actions(
         include_proxies: resolved.include_proxies,
         hypothetical_nav_reporting: resolved.hypothetical_nav_reporting,
         manual_fx_usd_per_unit: manual_fx,
+        requested_as_of_date: resolved.as_of_date,
+        holdings_basis: Some("what_if_simulation".to_string()),
+        ..MtmOptions::default()
     };
     let after = evaluate_positions_mtm(
         &sim_items,
@@ -2044,7 +3214,9 @@ pub async fn simulate_what_if_actions(
             )
             .await
             .ok();
-            let sp = compute_stress_pack(&state.deps, &b_book, None).await.ok();
+            let sp = compute_stress_pack_as_of(&state.deps, &b_book, None, resolved.as_of_date)
+                .await
+                .ok();
             (
                 r.map(|x| x.annualized_vol),
                 sp.and_then(|p| {
@@ -2069,7 +3241,9 @@ pub async fn simulate_what_if_actions(
             )
             .await
             .ok();
-            let sp = compute_stress_pack(&state.deps, &a_book, None).await.ok();
+            let sp = compute_stress_pack_as_of(&state.deps, &a_book, None, resolved.as_of_date)
+                .await
+                .ok();
             (
                 r.map(|x| x.annualized_vol),
                 sp.and_then(|p| {
@@ -2116,6 +3290,10 @@ pub struct ReconcileRequestInput {
     pub dry_run: bool,
     #[serde(default)]
     pub mark_missing_removed: bool,
+    #[serde(default)]
+    pub confirm_apply: bool,
+    #[serde(default)]
+    pub confirm_remove_missing: bool,
 }
 
 fn default_dry_run() -> bool {
@@ -2140,15 +3318,17 @@ pub async fn run_portfolio_reconciliation(
         })?;
 
     let mut candidates = input.candidates.clone();
+    let mut parse_warnings: Vec<String> = Vec::new();
     if let Some(ref raw) = input.raw_text {
         if !raw.trim().is_empty() {
-            let default_ccy = rec.reporting_currency.as_deref().unwrap_or("USD");
-            let (parsed, _parse_warns) = parse_delimited_import(
+            let default_ccy = rec.reporting_currency.as_deref().unwrap_or("");
+            let (parsed, warns) = parse_delimited_import(
                 raw,
                 input.provider,
                 default_ccy,
                 rec.account.as_deref().or(Some(rec.name.as_str())),
             );
+            parse_warnings.extend(warns);
             candidates.extend(parsed);
         }
     }
@@ -2158,18 +3338,37 @@ pub async fn run_portfolio_reconciliation(
         ));
     }
 
+    let custom_instruments = state
+        .store
+        .list_instruments()
+        .await
+        .map_err(map_store_error)?;
     let existing_positions = effective_positions_for_portfolio(&rec);
-    let report = reconcile_positions(
+    let mut report = reconcile_positions_with_catalog(
         &rec.id,
         &rec.name,
         &existing_positions,
         &candidates,
+        &custom_instruments,
         input.provider,
         input.mark_missing_removed,
         input.dry_run,
     );
+    if !parse_warnings.is_empty() {
+        report.warnings.splice(0..0, parse_warnings);
+    }
 
     if !input.dry_run {
+        if input.mark_missing_removed
+            && report.removed_count > 0
+            && !input.confirm_remove_missing
+            && !input.confirm_apply
+        {
+            return Err(ApiError::unprocessable(format!(
+                "Refusing to remove {} absent position(s) without explicit confirmation. Re-run with confirm_remove_missing=true (or dry_run=true to preview first).",
+                report.removed_count
+            )));
+        }
         rec.positions = report.proposed_positions.clone();
         sync_legacy_maps_from_positions(&mut rec);
         rec.updated_at = Some(Utc::now());
@@ -2223,7 +3422,9 @@ pub async fn generate_household_report(
     };
     let stress = if include_stress {
         if let Ok(book) = risk_portfolio_from_valuation(&val, resolved.benchmark) {
-            compute_stress_pack(&state.deps, &book, None).await.ok()
+            compute_stress_pack_as_of(&state.deps, &book, None, resolved.as_of_date)
+                .await
+                .ok()
         } else {
             None
         }
@@ -2272,8 +3473,514 @@ pub fn standard_tag_categories() -> Vec<TagCategory> {
         TagCategory::Strategy,
         TagCategory::Liquidity,
         TagCategory::Risk,
+        TagCategory::Metadata,
         TagCategory::Custom,
     ]
+}
+
+// ============================================================================
+// Household Aggregation & Legacy FX-Cash Migration (Dry-Run / Apply / Revert)
+// ============================================================================
+
+struct PlannedHouseholdMigration {
+    report: HouseholdMigrationReport,
+    updated_portfolios: Vec<SavedPortfolioRecord>,
+    extracted_unique_positions: Vec<(String, PositionRecord)>,
+}
+
+async fn plan_household_migration(
+    state: &AppState,
+) -> std::result::Result<PlannedHouseholdMigration, ApiError> {
+    let all_portfolios = state
+        .store
+        .list_portfolios()
+        .await
+        .map_err(map_store_error)?;
+    let active: Vec<SavedPortfolioRecord> = all_portfolios
+        .into_iter()
+        .filter(|p| !p.archived && !is_target_proposal_portfolio(p))
+        .collect();
+    let active_refs: Vec<&SavedPortfolioRecord> = active.iter().collect();
+
+    let mut snapshot_ids: HashSet<String> = HashSet::new();
+    for pf in &active {
+        if is_aggregate_snapshot_portfolio(pf)
+            || !detect_legacy_superset_sources(pf, &active_refs).is_empty()
+        {
+            snapshot_ids.insert(pf.id.clone());
+        }
+    }
+
+    let source_portfolios: Vec<&SavedPortfolioRecord> = active
+        .iter()
+        .filter(|p| !snapshot_ids.contains(&p.id))
+        .collect();
+    let snapshot_portfolios: Vec<&SavedPortfolioRecord> = active
+        .iter()
+        .filter(|p| snapshot_ids.contains(&p.id))
+        .collect();
+
+    let mut updated_map: HashMap<String, SavedPortfolioRecord> = HashMap::new();
+    let mut extracted_unique_positions: Vec<(String, PositionRecord)> = Vec::new();
+    let mut changes: Vec<HouseholdMigrationChange> = Vec::new();
+    let mut conflicts: Vec<AggregationConflict> = Vec::new();
+    let mut legacy_fx_cash_proposals: Vec<LegacyReclassificationProposal> = Vec::new();
+    let mut duplicate_positions_detected = 0usize;
+    let mut unique_snapshot_positions_preserved = 0usize;
+
+    // 1. Scan ALL source portfolios for legacy FX-ticker cash workarounds (e.g. `JPYUSD=X` as UsEquity).
+    for src in &source_portfolios {
+        let mut positions = effective_positions_for_portfolio(src);
+        let mut modified = false;
+        for pos in &mut positions {
+            if let Some(prop) = detect_legacy_fx_cash_workaround(pos, &src.id, &src.name) {
+                changes.push(HouseholdMigrationChange {
+                    kind: "reclassify_fx_cash".to_string(),
+                    portfolio_id: src.id.clone(),
+                    portfolio_name: src.name.clone(),
+                    summary: format!(
+                        "Reclassify legacy '{}' ({:?}) -> native '{}' (Cash, MonetaryBalance, {} {:.2}).",
+                        prop.current_ticker,
+                        prop.current_asset_class,
+                        prop.proposed_ticker,
+                        prop.proposed_currency,
+                        prop.proposed_quantity
+                    ),
+                    position_id: Some(pos.position_id.clone()),
+                    retained_value_hint: Some(prop.proposed_quantity),
+                });
+                pos.ticker = prop.proposed_ticker.clone();
+                pos.instrument_name = format!("{} Cash Deposit", prop.proposed_currency);
+                pos.asset_class = AssetClass::Cash;
+                pos.input_mode = PositionInputMode::MonetaryBalance;
+                pos.currency = prop.proposed_currency.clone();
+                pos.unit_multiplier = 1.0;
+                pos.valuation_method = ValuationMethod::CashPar;
+                pos.liquidity_tier = Some(nami_core::wealth::LiquidityTier::Immediate);
+                pos.updated_at = Utc::now();
+                legacy_fx_cash_proposals.push(prop);
+                modified = true;
+            }
+        }
+        if modified {
+            let mut updated = (*src).clone();
+            updated.positions = positions;
+            sync_legacy_maps_from_positions(&mut updated);
+            updated.updated_at = Some(Utc::now());
+            updated_map.insert(updated.id.clone(), updated);
+        }
+    }
+
+    // 2. Build source-position catalog for deterministic lineage linking.
+    let mut source_catalog: Vec<(String, String, PositionRecord)> = Vec::new();
+    for src in &source_portfolios {
+        let cur = updated_map.get(&src.id).unwrap_or(*src);
+        for p in effective_positions_for_portfolio(cur) {
+            source_catalog.push((cur.id.clone(), cur.name.clone(), p));
+        }
+    }
+
+    // 3. Reconcile reference/legacy snapshots against source accounts:
+    //    - Stamp `portfolio_role = ReferenceSnapshot`
+    //    - Stamp `source_portfolio_id` + `lineage_key` on matched positions
+    //    - Extract any unique snapshot-only balances (e.g. standalone JPY cash) into a clean
+    //      dedicated source portfolio AND link the snapshot copy back to it so adding/removing
+    //      the reference view NEVER duplicates or drops balances!
+    for snap in &snapshot_portfolios {
+        let mut snap_updated = (*snap).clone();
+        let mut snap_positions = effective_positions_for_portfolio(snap);
+        let mut snap_modified = false;
+        let mut overlap_source_ids: HashSet<String> = HashSet::new();
+
+        if snap_updated.portfolio_role != PortfolioRole::ReferenceSnapshot {
+            snap_updated.portfolio_role = PortfolioRole::ReferenceSnapshot;
+            snap_modified = true;
+            changes.push(HouseholdMigrationChange {
+                kind: "classify_reference_snapshot".to_string(),
+                portfolio_id: snap.id.clone(),
+                portfolio_name: snap.name.clone(),
+                summary: format!(
+                    "Classify '{}' as PortfolioRole::ReferenceSnapshot so it is never naively summed with source accounts.",
+                    snap.name
+                ),
+                position_id: None,
+                retained_value_hint: None,
+            });
+        }
+
+        // Track already-claimed source position IDs so distinct lots match 1-to-1.
+        let mut claimed_source_pos: HashSet<String> = HashSet::new();
+        for sp in &mut snap_positions {
+            if let Some(prop) = detect_legacy_fx_cash_workaround(sp, &snap.id, &snap.name) {
+                changes.push(HouseholdMigrationChange {
+                    kind: "reclassify_fx_cash".to_string(),
+                    portfolio_id: snap.id.clone(),
+                    portfolio_name: snap.name.clone(),
+                    summary: format!(
+                        "Reclassify legacy '{}' in '{}' -> native '{}' (Cash, {} {:.2}).",
+                        prop.current_ticker,
+                        snap.name,
+                        prop.proposed_ticker,
+                        prop.proposed_currency,
+                        prop.proposed_quantity
+                    ),
+                    position_id: Some(sp.position_id.clone()),
+                    retained_value_hint: Some(prop.proposed_quantity),
+                });
+                sp.ticker = prop.proposed_ticker.clone();
+                sp.instrument_name = format!("{} Cash Deposit", prop.proposed_currency);
+                sp.asset_class = AssetClass::Cash;
+                sp.input_mode = PositionInputMode::MonetaryBalance;
+                sp.currency = prop.proposed_currency.clone();
+                sp.unit_multiplier = 1.0;
+                sp.valuation_method = ValuationMethod::CashPar;
+                sp.liquidity_tier = Some(nami_core::wealth::LiquidityTier::Immediate);
+                legacy_fx_cash_proposals.push(prop);
+                snap_modified = true;
+            }
+
+            // Already explicitly linked to an active source account?
+            let already_linked = sp
+                .source_portfolio_id
+                .as_deref()
+                .is_some_and(|sid| source_portfolios.iter().any(|s| s.id == sid))
+                && sp
+                    .lineage_key
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty());
+            if already_linked {
+                continue;
+            }
+
+            // Match against source catalog by position_id, lineage_key, or exact (symbol, qty).
+            if let Some((src_pid, src_pname, src_pos)) =
+                source_catalog.iter().find(|(_, _, src_p)| {
+                    !claimed_source_pos.contains(&src_p.position_id)
+                        && (src_p.position_id == sp.position_id
+                            || sp
+                                .lineage_key
+                                .as_deref()
+                                .is_some_and(|lk| src_p.lineage_key.as_deref() == Some(lk))
+                            || position_approx_equal(sp, src_p))
+                })
+            {
+                claimed_source_pos.insert(src_pos.position_id.clone());
+                overlap_source_ids.insert(src_pid.clone());
+                duplicate_positions_detected += 1;
+                let lk = src_pos
+                    .lineage_key
+                    .clone()
+                    .unwrap_or_else(|| format!("lin:{src_pid}:{}", src_pos.position_id));
+                sp.source_portfolio_id = Some(src_pid.clone());
+                sp.lineage_key = Some(lk.clone());
+                snap_modified = true;
+
+                // Ensure the source position itself also carries the same stable lineage_key
+                if src_pos.lineage_key.as_deref() != Some(lk.as_str()) {
+                    let entry = updated_map.entry(src_pid.clone()).or_insert_with(|| {
+                        (*source_portfolios.iter().find(|s| s.id == *src_pid).unwrap()).clone()
+                    });
+                    if entry.positions.is_empty() {
+                        entry.positions = effective_positions_for_portfolio(entry);
+                    }
+                    if let Some(target_p) = entry
+                        .positions
+                        .iter_mut()
+                        .find(|p| p.position_id == src_pos.position_id)
+                    {
+                        target_p.lineage_key = Some(lk.clone());
+                    }
+                    entry.updated_at = Some(Utc::now());
+                }
+
+                changes.push(HouseholdMigrationChange {
+                    kind: "link_position_lineage".to_string(),
+                    portfolio_id: snap.id.clone(),
+                    portfolio_name: snap.name.clone(),
+                    summary: format!(
+                        "Link '{}' ({:.4}) in '{}' to source '{}' ({}) via lineage_key '{}'.",
+                        sp.ticker, sp.quantity, snap.name, src_pname, src_pid, lk
+                    ),
+                    position_id: Some(sp.position_id.clone()),
+                    retained_value_hint: None,
+                });
+            } else {
+                // Unique snapshot-only position (e.g. 100,000 JPY standalone cash) — preserve it!
+                unique_snapshot_positions_preserved += 1;
+                let lk = sp
+                    .lineage_key
+                    .clone()
+                    .unwrap_or_else(|| format!("lin:unique:{}:{}", snap.id, sp.position_id));
+                sp.lineage_key = Some(lk.clone());
+                let mut extracted = sp.clone();
+                extracted.position_id = format!("pos_standalone_{}", sp.position_id);
+                extracted.source_portfolio_id = None;
+                extracted.lineage_key = Some(lk.clone());
+                extracted.updated_at = Utc::now();
+                let val_hint = extracted.manual_market_value.or_else(|| {
+                    if extracted.input_mode == PositionInputMode::MonetaryBalance
+                        || extracted.asset_class.is_cash_like()
+                    {
+                        Some(extracted.quantity)
+                    } else {
+                        extracted
+                            .manual_price
+                            .map(|px| extracted.quantity * px * extracted.unit_multiplier)
+                    }
+                });
+                extracted_unique_positions.push((snap.id.clone(), extracted));
+                snap_modified = true;
+                changes.push(HouseholdMigrationChange {
+                    kind: "extract_unique_snapshot_balance".to_string(),
+                    portfolio_id: snap.id.clone(),
+                    portfolio_name: snap.name.clone(),
+                    summary: format!(
+                        "Preserve unique snapshot balance '{}' ({:.2} {}) into dedicated 'Standalone Cash & Balances' source account with shared lineage '{}' so adding/removing '{}' never duplicates or drops it.",
+                        sp.ticker, sp.quantity, sp.currency, lk, snap.name
+                    ),
+                    position_id: Some(sp.position_id.clone()),
+                    retained_value_hint: val_hint,
+                });
+            }
+        }
+
+        if !overlap_source_ids.is_empty() {
+            let mut pids = vec![snap.id.clone()];
+            let mut pnames = vec![snap.name.clone()];
+            for sid in &overlap_source_ids {
+                pids.push(sid.clone());
+                if let Some(sp) = source_portfolios.iter().find(|s| s.id == *sid) {
+                    pnames.push(sp.name.clone());
+                }
+            }
+            conflicts.push(AggregationConflict {
+                kind: "snapshot_overlap_resolved_in_plan".to_string(),
+                portfolio_ids: pids,
+                portfolio_names: pnames,
+                ticker: None,
+                detail: format!(
+                    "Snapshot '{}' overlaps {} source account(s) ({} duplicate position(s), {} unique balance(s) preserved).",
+                    snap.name,
+                    overlap_source_ids.len(),
+                    duplicate_positions_detected,
+                    unique_snapshot_positions_preserved
+                ),
+                unique_retained_value_hint: estimate_unique_snapshot_value_hint(
+                    snap,
+                    &source_portfolios,
+                ),
+                recommended_action: "Apply migration to persist source/snapshot roles, lineage keys, and unique standalone cash cleanly.".to_string(),
+            });
+        }
+
+        if snap_modified {
+            snap_updated.positions = snap_positions;
+            sync_legacy_maps_from_positions(&mut snap_updated);
+            snap_updated.updated_at = Some(Utc::now());
+            updated_map.insert(snap_updated.id.clone(), snap_updated);
+        }
+    }
+
+    let already_clean = changes.is_empty();
+    let report = HouseholdMigrationReport {
+        dry_run: true,
+        backup_id: None,
+        source_portfolio_ids: source_portfolios.iter().map(|p| p.id.clone()).collect(),
+        snapshot_portfolio_ids: snapshot_portfolios.iter().map(|p| p.id.clone()).collect(),
+        duplicate_positions_detected,
+        unique_snapshot_positions_preserved,
+        legacy_fx_cash_proposals,
+        conflicts,
+        changes,
+        already_clean,
+    };
+
+    Ok(PlannedHouseholdMigration {
+        report,
+        updated_portfolios: updated_map.into_values().collect(),
+        extracted_unique_positions,
+    })
+}
+
+/// Non-destructive household migration preview (zero mutations).
+pub async fn preview_household_migration(
+    state: &AppState,
+) -> std::result::Result<HouseholdMigrationReport, ApiError> {
+    Ok(plan_household_migration(state).await?.report)
+}
+
+/// Apply household migration with a durable reversible backup; strictly idempotent when already clean.
+pub async fn apply_household_migration(
+    state: &AppState,
+    ctx: Option<&RequestContext>,
+) -> std::result::Result<HouseholdMigrationReport, ApiError> {
+    let mut plan = plan_household_migration(state).await?;
+    if plan.report.already_clean {
+        plan.report.dry_run = false;
+        return Ok(plan.report);
+    }
+
+    let now = Utc::now();
+    let backup_id = format!("hhmig_{}", now.timestamp_millis());
+    let all_before = state
+        .store
+        .list_portfolios()
+        .await
+        .map_err(map_store_error)?;
+    let affected_ids: HashSet<String> = plan
+        .updated_portfolios
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    let original_portfolios: Vec<SavedPortfolioRecord> = all_before
+        .into_iter()
+        .filter(|p| affected_ids.contains(&p.id))
+        .collect();
+
+    let mut created_portfolio_ids: Vec<String> = Vec::new();
+
+    // Create dedicated source account for unique snapshot-only balances (e.g. 100,000 JPY cash)
+    // and link the snapshot copies' `source_portfolio_id` back to it!
+    if !plan.extracted_unique_positions.is_empty() {
+        let extracted_positions: Vec<PositionRecord> = plan
+            .extracted_unique_positions
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect();
+        let default_ccy = extracted_positions
+            .first()
+            .map(|p| p.currency.clone())
+            .unwrap_or_else(|| "JPY".to_string());
+        let mut standalone_pf = SavedPortfolioRecord {
+            id: String::new(),
+            name: "Standalone Cash & Balances".to_string(),
+            description: "Unique balances extracted non-destructively from legacy reference snapshot during household migration.".to_string(),
+            created_at: now,
+            updated_at: Some(now),
+            created_by: "admin".to_string(),
+            owner_label: extracted_positions.first().and_then(|p| p.owner_label.clone()),
+            holdings_mode: PortfolioHoldingsMode::Shares,
+            holdings: IndexMap::new(),
+            position_quantities: None,
+            positions: extracted_positions,
+            benchmark: None,
+            default_nav: None,
+            reporting_currency: Some(default_ccy),
+            tags: vec!["Cash".to_string()],
+            is_default: false,
+            archived: false,
+            account: Some("Standalone Cash".to_string()),
+            brokerage: None,
+            tax_wrapper: None,
+            sort_order: 0,
+            portfolio_role: PortfolioRole::SourceAccount,
+        };
+        sync_legacy_maps_from_positions(&mut standalone_pf);
+        let new_pid = state
+            .store
+            .create_portfolio(&standalone_pf)
+            .await
+            .map_err(map_store_error)?;
+        created_portfolio_ids.push(new_pid.clone());
+
+        // Link the corresponding snapshot positions' `source_portfolio_id` to `new_pid`
+        let extracted_lks: HashSet<String> = plan
+            .extracted_unique_positions
+            .iter()
+            .filter_map(|(_, p)| p.lineage_key.clone())
+            .collect();
+        for up in &mut plan.updated_portfolios {
+            for pos in &mut up.positions {
+                if pos
+                    .lineage_key
+                    .as_deref()
+                    .is_some_and(|lk| extracted_lks.contains(lk))
+                {
+                    pos.source_portfolio_id = Some(new_pid.clone());
+                }
+            }
+        }
+    }
+
+    let backup = HouseholdMigrationBackup {
+        backup_id: backup_id.clone(),
+        created_at: now,
+        original_portfolios,
+        created_portfolio_ids,
+    };
+    state
+        .store
+        .save_household_migration_backup(&backup)
+        .await
+        .map_err(map_store_error)?;
+
+    for up in &plan.updated_portfolios {
+        state
+            .store
+            .update_portfolio(&up.id, up)
+            .await
+            .map_err(map_store_error)?;
+    }
+
+    state
+        .audit(
+            "household.migration.apply",
+            "household",
+            Some(backup_id.clone()),
+            ctx,
+        )
+        .await;
+
+    plan.report.dry_run = false;
+    plan.report.backup_id = Some(backup_id);
+    Ok(plan.report)
+}
+
+/// Revert a previously applied household migration back to its exact pre-migration state.
+pub async fn revert_household_migration(
+    state: &AppState,
+    backup_id: &str,
+    ctx: Option<&RequestContext>,
+) -> std::result::Result<Value, ApiError> {
+    let trimmed = backup_id.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::unprocessable("Missing backup_id to revert."));
+    }
+    let backup = state
+        .store
+        .get_household_migration_backup(trimmed)
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("Household migration backup '{trimmed}' not found."))
+        })?;
+
+    for orig in &backup.original_portfolios {
+        state
+            .store
+            .update_portfolio(&orig.id, orig)
+            .await
+            .map_err(map_store_error)?;
+    }
+    for created_id in &backup.created_portfolio_ids {
+        let _ = state.store.delete_portfolio(created_id).await;
+    }
+
+    state
+        .audit(
+            "household.migration.revert",
+            "household",
+            Some(trimmed.to_string()),
+            ctx,
+        )
+        .await;
+
+    Ok(json!({
+        "reverted": true,
+        "backup_id": trimmed,
+        "restored_portfolios": backup.original_portfolios.len(),
+        "deleted_created_portfolios": backup.created_portfolio_ids.len(),
+    }))
 }
 
 /// Quick helper to convert a monetary amount using live display FX rates (used for Horizons / Optimize MTM).

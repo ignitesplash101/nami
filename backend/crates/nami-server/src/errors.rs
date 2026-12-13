@@ -65,6 +65,10 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, detail)
     }
 
+    pub fn conflict(detail: impl Into<String>) -> Self {
+        Self::coded(StatusCode::CONFLICT, "conflict", detail)
+    }
+
     pub fn gone(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::GONE, detail)
     }
@@ -213,6 +217,7 @@ pub fn map_run_error(err: NamiError) -> ApiError {
         NamiError::Forbidden(msg) => ApiError::forbidden(msg),
         NamiError::Unauthorized(msg) => ApiError::unauthorized(msg),
         NamiError::NotFound(msg) => ApiError::not_found(msg),
+        NamiError::Conflict(msg) => ApiError::conflict(msg),
         NamiError::Expired(msg) => ApiError::gone(msg),
         NamiError::TooLarge(msg) => ApiError::too_large(msg),
         NamiError::RerunRequired(msg) => ApiError::rerun_required(msg),
@@ -266,6 +271,7 @@ pub fn map_free_engine_error(err: NamiError) -> ApiError {
 pub fn map_store_error(err: NamiError) -> ApiError {
     match err {
         NamiError::NotFound(msg) => ApiError::not_found(msg),
+        NamiError::Conflict(msg) => ApiError::conflict(msg),
         NamiError::TooLarge(msg) => ApiError::too_large(msg),
         NamiError::Validation(msg) => ApiError::unprocessable(msg),
         NamiError::ValidationList(errs) => ApiError::unprocessable_errors(errs),

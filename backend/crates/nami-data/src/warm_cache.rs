@@ -298,8 +298,9 @@ pub struct WarmCache {
     regime_cache: StdRwLock<HashMap<FactorCacheKey, TimeSeriesMatrix>>,
     regime_fetch_lock: AsyncMutex<()>,
 
-    // 5. Single-flight display FX rates cache (JPY, EUR, GBP, SGD, HKD)
-    fx_display_cache: StdRwLock<HashMap<NaiveDate, DisplayFxRatesResponse>>,
+    // 5. Single-flight display FX rates cache (JPY, EUR, GBP, SGD, HKD), keyed by
+    // (target_day, is_live) so curated live snapshots and explicit dated fetches never overwrite each other.
+    fx_display_cache: StdRwLock<HashMap<(NaiveDate, bool), DisplayFxRatesResponse>>,
     fx_display_fetch_lock: AsyncMutex<()>,
 
     // 6. Benchmark betas LRU(32)
@@ -1192,44 +1193,56 @@ impl WarmCache {
             }
         }
 
-        // Curated-first read for live (end=None) requests when the snapshot is fresh.
-        if let Some(store) = self.curated_store.as_ref() {
-            if let Some(manifest) = self.get_curated_manifest_for_date(market_date).await {
-                if manifest.is_fresh_for(market_date) {
-                    match store.load_regime_indicators(&manifest.as_of_date).await {
-                        Ok(Some(mat)) if !mat.is_empty() => {
-                            let sliced = if lookback_weeks > 0 && mat.n_rows() > lookback_weeks {
-                                let start = mat.n_rows() - lookback_weeks;
-                                TimeSeriesMatrix {
-                                    dates: mat.dates[start..].to_vec(),
-                                    columns: mat.columns,
-                                    rows: mat.rows[start..].to_vec(),
+        let today = latest_market_date();
+        let is_backdated = market_date < today;
+        // Curated-first read ONLY for live/non-backdated requests when the snapshot is fresh.
+        if !is_backdated {
+            if let Some(store) = self.curated_store.as_ref() {
+                if let Some(manifest) = self.get_curated_manifest_for_date(market_date).await {
+                    if manifest.is_fresh_for(market_date) {
+                        match store.load_regime_indicators(&manifest.as_of_date).await {
+                            Ok(Some(mat)) if !mat.is_empty() => {
+                                let sliced = if lookback_weeks > 0 && mat.n_rows() > lookback_weeks
+                                {
+                                    let start = mat.n_rows() - lookback_weeks;
+                                    TimeSeriesMatrix {
+                                        dates: mat.dates[start..].to_vec(),
+                                        columns: mat.columns,
+                                        rows: mat.rows[start..].to_vec(),
+                                    }
+                                } else {
+                                    mat
+                                };
+                                let mut guard =
+                                    self.regime_cache.write().unwrap_or_else(|e| e.into_inner());
+                                if guard.len() >= 16 {
+                                    guard.clear();
                                 }
-                            } else {
-                                mat
-                            };
-                            let mut guard =
-                                self.regime_cache.write().unwrap_or_else(|e| e.into_inner());
-                            guard.clear();
-                            guard.insert(key, sliced.clone());
-                            return Some(sliced);
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            tracing::warn!(
-                                "Curated regime_indicators load failed ({err}) — falling back to live fetch"
-                            );
+                                guard.insert(key, sliced.clone());
+                                return Some(sliced);
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Curated regime_indicators load failed ({err}) — falling back to live fetch"
+                                );
+                            }
                         }
                     }
                 }
             }
         }
 
-        let prices = fetch_regime_indicators(None, lookback_weeks, market).await;
+        let end_exclusive = is_backdated
+            .then(|| market_date.checked_add_days(chrono::Days::new(1)))
+            .flatten();
+        let prices = fetch_regime_indicators(end_exclusive, lookback_weeks, market).await;
         if let Some(ref mat) = prices {
             if !mat.is_empty() {
                 let mut guard = self.regime_cache.write().unwrap_or_else(|e| e.into_inner());
-                guard.clear();
+                if guard.len() >= 16 {
+                    guard.clear();
+                }
                 guard.insert(key, mat.clone());
             }
         }
@@ -1257,12 +1270,13 @@ impl WarmCache {
     ) -> DisplayFxRatesResponse {
         let is_live = as_of.is_none();
         let target_day = as_of.unwrap_or(today);
+        let cache_key = (target_day, is_live);
         {
             let guard = self
                 .fx_display_cache
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard.get(&target_day) {
+            if let Some(hit) = guard.get(&cache_key) {
                 return hit.clone();
             }
         }
@@ -1273,7 +1287,7 @@ impl WarmCache {
                 .fx_display_cache
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard.get(&target_day) {
+            if let Some(hit) = guard.get(&cache_key) {
                 return hit.clone();
             }
         }
@@ -1289,8 +1303,10 @@ impl WarmCache {
                                     .fx_display_cache
                                     .write()
                                     .unwrap_or_else(|e| e.into_inner());
-                                guard.clear();
-                                guard.insert(target_day, fx.clone());
+                                if guard.len() >= 16 {
+                                    guard.clear();
+                                }
+                                guard.insert(cache_key, fx.clone());
                                 return fx;
                             }
                             Ok(Some(_)) => {
@@ -1318,8 +1334,10 @@ impl WarmCache {
                 .fx_display_cache
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.clear();
-            guard.insert(target_day, payload.clone());
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(cache_key, payload.clone());
         }
         payload
     }

@@ -24,6 +24,9 @@ pub enum NamiError {
     NotFound(String),
 
     #[error("{0}")]
+    Conflict(String),
+
+    #[error("{0}")]
     Expired(String),
 
     #[error("{0}")]
@@ -78,6 +81,7 @@ impl NamiError {
             | NamiError::Validation(_)
             | NamiError::ValidationList(_) => Some("validation"),
             NamiError::RateLimited(_) => Some("rate_limited"),
+            NamiError::Conflict(_) => Some("conflict"),
             NamiError::Expired(_) => Some("expired"),
             NamiError::TooLarge(_) => Some("too_large"),
             NamiError::Forbidden(_) => Some("forbidden"),
@@ -92,6 +96,7 @@ impl NamiError {
         match self {
             NamiError::RunCapExceeded(_) => Some("run_cap"),
             NamiError::BudgetExceeded(_) => Some("budget_exhausted"),
+            NamiError::Conflict(_) => Some("conflict"),
             NamiError::Expired(_) => Some("expired"),
             NamiError::ScenarioCacheUnavailable(_) | NamiError::GeminiTransient(_) => {
                 Some("unavailable")

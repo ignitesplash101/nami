@@ -3,9 +3,8 @@
  * UX & Cost Guarantees:
  * - Lazy-loaded ONLY when `isAdmin && predictiveStressEnabled` (0 bytes for visitors).
  * - Opening this tab, reading history, or changing holdings NEVER triggers paid AI calls.
- * - Defaults to Autonomous AI ("Auto — AI picks today's most likely 1W risks") with zero
- *   hardcoded theme prompts, and automatically replays freshly generated AI scenarios onto
- *   the active book in one click so results appear immediately above the fold.
+ * - Defaults to AI regime-matched scenario suggestions with zero hardcoded theme prompts,
+ *   and offers zero-AI FHS baseline & deterministic fallback at $0.
  * - Power controls (100k paths, seed, multi-book compare, Before/After edits, weights,
  *   diagnostics, walk-forward ledger) stay 1 click away in collapsible drawers.
  * - Uses Kuroshio/Washi CSS design tokens only.
@@ -22,7 +21,7 @@ import {
   Sparkles,
   Trash2
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
@@ -38,19 +37,23 @@ import {
   getPredictiveStressStatus,
   listPredictiveForecasts,
   listPredictiveScenarioSets,
-  listPredictiveStressRuns,
+  listPredictiveStressRunsHistory,
   predictiveRunExportUrl,
   recordPredictiveForecastOutcome,
   refreshPredictiveScenarioSet,
+  repairPredictiveStressRuns,
   replayPredictiveStress,
+  revertPredictiveStressRepair,
   runPredictiveStressBaseline
 } from "../predictiveStressApi";
 import type {
   BookSimulationResult,
+  DamagedPredictiveRunRecord,
   DistributionRiskMetrics,
   ForecastsOverviewResponse,
   HypotheticalPositionEdit,
   PredictiveCostEstimate,
+  PredictiveRunRepairReport,
   PredictiveScenarioSetRecord,
   PredictiveStressRunRecord,
   PredictiveStressStatus
@@ -86,6 +89,9 @@ export function AdminPredictiveStressTab({
   const [estimate, setEstimate] = useState<PredictiveCostEstimate | null>(null);
   const [scenarioSets, setScenarioSets] = useState<PredictiveScenarioSetRecord[]>([]);
   const [runs, setRuns] = useState<PredictiveStressRunRecord[]>([]);
+  const [damagedRuns, setDamagedRuns] = useState<DamagedPredictiveRunRecord[]>([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [repairReport, setRepairReport] = useState<PredictiveRunRepairReport | null>(null);
   const [forecasts, setForecasts] = useState<ForecastsOverviewResponse | null>(null);
   const [selectedSetId, setSelectedSetId] = useState<string>("");
   const [activeRun, setActiveRun] = useState<PredictiveStressRunRecord | null>(null);
@@ -94,7 +100,7 @@ export function AdminPredictiveStressTab({
   const [driverTab, setDriverTab] = useState<DriverSubTab>("positions");
   const [showImportTags, setShowImportTags] = useState(false);
 
-  // Focus mode defaults to Auto (AI chooses today's most likely 1W market risks)
+  // Focus mode defaults to Auto (AI suggests current 1W market stress hypotheses)
   const [focusMode, setFocusMode] = useState<FocusMode>("auto");
   const [themePrompt, setThemePrompt] = useState("");
 
@@ -121,32 +127,103 @@ export function AdminPredictiveStressTab({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const scopeSig = useMemo(
+    () => JSON.stringify({ ...selector, reporting_currency: currency }),
+    [selector, currency]
+  );
+  const runSeqRef = useRef(0);
+
+  const runMatchesCurrentScope = useCallback(
+    (run: PredictiveStressRunRecord): boolean => {
+      const b0 = run.books[0];
+      if (!b0) return false;
+      if (b0.reporting_currency && currency && b0.reporting_currency.toUpperCase() !== currency.toUpperCase()) {
+        return false;
+      }
+      if (selector.group_id && b0.book_id === selector.group_id) return true;
+      if (selector.portfolio_id && b0.member_portfolio_ids?.includes(selector.portfolio_id) && !b0.is_consolidated) {
+        return true;
+      }
+      if (activeScopeLabel && b0.book_name.toLowerCase() === activeScopeLabel.replace(/\s*\((Dynamic Group|Group)\)$/i, "").toLowerCase()) {
+        return true;
+      }
+      return false;
+    },
+    [selector, currency, activeScopeLabel]
+  );
+
+  // Invalidate any displayed run from a different scope immediately when the active portfolio or currency changes!
+  useEffect(() => {
+    runSeqRef.current += 1;
+    setActiveRun((prev) => (prev && runMatchesCurrentScope(prev) ? prev : null));
+    setActiveBookIdx(0);
+    setEditCurrency(currency || "USD");
+  }, [scopeSig, currency, runMatchesCurrentScope]);
+
   const loadReadOnlyState = useCallback(async () => {
     setError(null);
-    try {
-      const [st, est, sets, runList, fc] = await Promise.all([
-        getPredictiveStressStatus(),
-        estimatePredictiveStressRefresh({ horizon_weeks: 1.0 }),
-        listPredictiveScenarioSets(25),
-        listPredictiveStressRuns(20),
-        listPredictiveForecasts(60)
-      ]);
-      setStatus(st);
-      setEstimate(est);
-      setScenarioSets(sets);
-      setRuns(runList);
-      setForecasts(fc);
-      setSelectedSetId((prev) => (prev && sets.some((s) => s.id === prev) ? prev : sets[0]?.id ?? ""));
-      setActiveRun((prev) => {
-        if (prev) return prev;
-        // Prefer the most recent run that actually includes conditional scenarios if available
-        return runList.find((r) => (r.books[0]?.conditional_scenarios.length ?? 0) > 0) ?? runList[0] ?? null;
-      });
-    } catch (exc) {
-      if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
-      setError(exc instanceof Error ? exc.message : "Failed to load Predictive Stress state.");
+    setHistoryError(null);
+    const [stRes, estRes, setsRes, histRes, fcRes] = await Promise.allSettled([
+      getPredictiveStressStatus(),
+      estimatePredictiveStressRefresh({ horizon_weeks: 1.0 }),
+      listPredictiveScenarioSets(25),
+      listPredictiveStressRunsHistory(20),
+      listPredictiveForecasts(60)
+    ]);
+
+    const check403 = (reason: unknown) => {
+      if (reason instanceof ApiError && reason.status === 403) onForbidden?.();
+    };
+    const coreErrors: string[] = [];
+
+    if (stRes.status === "fulfilled") setStatus(stRes.value);
+    else {
+      check403(stRes.reason);
+      coreErrors.push(stRes.reason instanceof Error ? stRes.reason.message : "Status unavailable.");
     }
-  }, [onForbidden]);
+    if (estRes.status === "fulfilled") setEstimate(estRes.value);
+    else check403(estRes.reason);
+
+    if (setsRes.status === "fulfilled") {
+      setScenarioSets(setsRes.value);
+      setSelectedSetId((prev) =>
+        prev && setsRes.value.some((s) => s.id === prev) ? prev : setsRes.value[0]?.id ?? ""
+      );
+    } else {
+      check403(setsRes.reason);
+      coreErrors.push(setsRes.reason instanceof Error ? setsRes.reason.message : "Scenario sets unavailable.");
+    }
+
+    if (histRes.status === "fulfilled") {
+      const { runs: runList, damaged_runs: dmg } = histRes.value;
+      setRuns(runList);
+      setDamagedRuns(dmg);
+      // Only auto-select a saved run if it actually belongs to the CURRENT active scope (never hijack another book!).
+      setActiveRun((prev) => {
+        if (prev && runMatchesCurrentScope(prev)) return prev;
+        const matching = runList.filter(runMatchesCurrentScope);
+        return (
+          matching.find((r) => (r.books[0]?.conditional_scenarios.length ?? 0) > 0) ??
+          matching[0] ??
+          null
+        );
+      });
+    } else {
+      check403(histRes.reason);
+      setHistoryError(
+        histRes.reason instanceof Error
+          ? histRes.reason.message
+          : "Saved simulation history is temporarily unavailable."
+      );
+    }
+
+    if (fcRes.status === "fulfilled") setForecasts(fcRes.value);
+    else check403(fcRes.reason);
+
+    if (coreErrors.length > 0) {
+      setError(coreErrors.join(" · "));
+    }
+  }, [onForbidden, runMatchesCurrentScope]);
 
   useEffect(() => {
     void loadReadOnlyState();
@@ -194,6 +271,7 @@ export function AdminPredictiveStressTab({
   }
 
   async function executeReplayForSet(targetSet: PredictiveScenarioSetRecord) {
+    const seq = ++runSeqRef.current;
     let weightsPayload: Record<string, number> | undefined;
     if (useJudgmentalMixture) {
       weightsPayload = {};
@@ -217,6 +295,7 @@ export function AdminPredictiveStressTab({
       hypothetical_label: edits.length > 0 ? "Proposed position change" : undefined,
       allow_stale_replay: allowStaleReplay
     });
+    if (runSeqRef.current !== seq) return run;
     setActiveRun(run);
     setActiveBookIdx(0);
     setActiveMetricKey(run.books[0]?.conditional_scenarios[0]?.scenario_id ?? "baseline");
@@ -226,6 +305,7 @@ export function AdminPredictiveStressTab({
   }
 
   async function handleRunBaseline() {
+    const seq = ++runSeqRef.current;
     setBusyAction("baseline");
     setError(null);
     setNotice(null);
@@ -242,6 +322,7 @@ export function AdminPredictiveStressTab({
         hypothetical_label: edits.length > 0 ? "Proposed position change" : undefined,
         allow_stale_data: allowStaleReplay
       });
+      if (runSeqRef.current !== seq) return;
       setActiveRun(run);
       setActiveBookIdx(0);
       setActiveMetricKey("baseline");
@@ -253,10 +334,11 @@ export function AdminPredictiveStressTab({
       );
       void listPredictiveForecasts(60).then(setForecasts).catch(() => {});
     } catch (exc) {
+      if (runSeqRef.current !== seq) return;
       if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
       setError(exc instanceof Error ? exc.message : "Baseline simulation failed.");
     } finally {
-      setBusyAction(null);
+      if (runSeqRef.current === seq) setBusyAction(null);
     }
   }
 
@@ -286,8 +368,8 @@ export function AdminPredictiveStressTab({
             ? `AIなしフォールバックで${rec.scenarios.length}シナリオを生成し、即時シミュレーションしました（$0 · ${run.runtime_ms}ms）。`
             : `Generated ${rec.scenarios.length} zero-AI scenarios and ran Monte Carlo immediately ($0 · ${run.runtime_ms}ms).`
           : isJa
-            ? `Geminiが足元の最有力リスク${rec.scenarios.length}件を提案し、即時シミュレーションしました（推定$${rec.cost_telemetry.estimated_spend_usd.toFixed(4)} · 月残高$${rec.cost_telemetry.remaining_monthly_budget_usd.toFixed(2)}）。`
-            : `Gemini proposed ${rec.scenarios.length} regime-matched scenarios and simulated them immediately (est. $${rec.cost_telemetry.estimated_spend_usd.toFixed(4)}, monthly remaining $${rec.cost_telemetry.remaining_monthly_budget_usd.toFixed(2)}).`
+            ? `Geminiが足元の注目リスク仮説${rec.scenarios.length}件を提案し、即時シミュレーションしました（推定$${rec.cost_telemetry.estimated_spend_usd.toFixed(4)} · 月残高$${rec.cost_telemetry.remaining_monthly_budget_usd.toFixed(2)}）。`
+            : `Gemini proposed ${rec.scenarios.length} regime-matched stress hypotheses and simulated them immediately (est. $${rec.cost_telemetry.estimated_spend_usd.toFixed(4)}, monthly remaining $${rec.cost_telemetry.remaining_monthly_budget_usd.toFixed(2)}).`
       );
       void Promise.all([getPredictiveStressStatus(), estimatePredictiveStressRefresh({ horizon_weeks: 1.0 })])
         .then(([st, est]) => {
@@ -425,7 +507,7 @@ export function AdminPredictiveStressTab({
           ) : null}
         </div>
 
-        {/* Focus Mode: Default = Autonomous AI Most Likely Risks */}
+        {/* Focus Mode: Default = AI Regime-Matched Stress Hypotheses */}
         <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
           <div className="wm-inline-row" style={{ gap: 6 }}>
             <button
@@ -434,7 +516,7 @@ export function AdminPredictiveStressTab({
               onClick={() => setFocusMode("auto")}
             >
               <Sparkles size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />
-              {isJa ? "おまかせ AI (足元の最有力リスクを自動選定)" : "Auto — AI picks today's most likely 1W risks"}
+              {isJa ? "AI提案（足元の注目1週間ストレス）" : "Auto — suggest current 1W stress hypotheses"}
             </button>
             <button
               type="button"
@@ -463,7 +545,11 @@ export function AdminPredictiveStressTab({
                 type="button"
                 className="ghost-button"
                 disabled={busyAction !== null}
-                onClick={() => void deletePredictiveScenarioSet(selectedSet.id).then(() => loadReadOnlyState())}
+                onClick={() =>
+                  void deletePredictiveScenarioSet(selectedSet.id)
+                    .then(() => loadReadOnlyState())
+                    .catch((exc) => setError(exc instanceof Error ? exc.message : "Delete failed."))
+                }
                 aria-label="Delete saved scenario set"
                 title="Delete selected scenario set"
               >
@@ -476,8 +562,8 @@ export function AdminPredictiveStressTab({
         {focusMode === "auto" ? (
           <p className="muted" style={{ fontSize: "0.78rem", margin: "0 0 10px" }}>
             {isJa
-              ? "保有銘柄や個人情報は送信せず、現在のVIX・金利・為替・ボラティリティからGeminiが今週最も起こりやすい3つの市場リスクを提案し、即座に1週間モンテカルロVaRを算出します。"
-              : "Gemini inspects today's live market regime (VIX, 10Y yields, FX, volatility) — with zero holdings or PII sent — proposes the 3 most likely 1-week market stresses, and immediately runs them on your book."}
+              ? "保有銘柄や個人情報は送信せず、現在のVIX・金利・為替・ボラティリティからGeminiが仮説的な1週間ストレスシナリオ3件を提案し、条件付きモンテカルロ分布を試算します（確率予測ではありません）。"
+              : "Gemini inspects today's live market regime (VIX, 10Y yields, FX, volatility) — with zero holdings or PII sent — proposes 3 hypothetical 1-week stress scenarios (not calibrated forecasts), and simulates them on your book."}
           </p>
         ) : (
           <input
@@ -486,7 +572,7 @@ export function AdminPredictiveStressTab({
             onChange={(e) => setThemePrompt(e.target.value)}
             placeholder={
               isJa
-                ? "任意の着目テーマを入力（空欄ならAI自動選定）例: 円高急進と半導体決算ショック"
+                ? "任意の着目テーマを入力（空欄ならAI自動提案）例: 円高急進と半導体決算ショック"
                 : "Optional macro focus (leave blank for Auto AI), e.g. Yen carry unwind + Treasury auction shock"
             }
           />
@@ -504,7 +590,7 @@ export function AdminPredictiveStressTab({
             {busyAction === "refresh"
               ? isJa ? "AIシナリオ生成 & 試算中…" : "Generating AI scenarios & simulating…"
               : isJa
-                ? `AI最有力リスク生成 & 実行${estimate ? ` (~$${estimate.estimated_cost_per_attempt_usd.toFixed(2)})` : ""}`
+                ? `AI仮説シナリオ生成 & 実行${estimate ? ` (~$${estimate.estimated_cost_per_attempt_usd.toFixed(2)})` : ""}`
                 : `Generate AI Scenarios & Run${estimate ? ` (~$${estimate.estimated_cost_per_attempt_usd.toFixed(2)})` : ""}`}
           </button>
 
@@ -519,7 +605,7 @@ export function AdminPredictiveStressTab({
               {busyAction === "replay"
                 ? isJa ? "計算中…" : "Running…"
                 : isJa
-                  ? "保存済みAIセットを再実行 ($0)"
+                  ? "保存済みセットを再実行 ($0)"
                   : "Replay Saved Set ($0)"}
             </button>
           ) : null}
@@ -534,8 +620,8 @@ export function AdminPredictiveStressTab({
             {busyAction === "baseline"
               ? isJa ? "計算中…" : "Running…"
               : isJa
-                ? "統計ベースラインVaRのみ ($0)"
-                : "Statistical Baseline Only ($0)"}
+                ? "AIなしで統計試算 ($0)"
+                : "Simulate without AI ($0)"}
           </button>
         </div>
 
@@ -790,7 +876,14 @@ export function AdminPredictiveStressTab({
                 </strong>
               )}
               <span className="meta-pill">
-                {activeRun.settings.num_paths.toLocaleString()} paths · {activeRun.runtime_ms}ms · {activeRun.market_as_of_date}
+                {activeRun.settings.num_paths.toLocaleString()} paths · {activeRun.runtime_ms}ms · Pricing{" "}
+                {activeRun.run_manifest?.effective_pricing_date || activeRun.market_as_of_date}
+                {activeRun.run_manifest?.effective_factor_date &&
+                activeRun.run_manifest.effective_factor_date !==
+                  (activeRun.run_manifest.effective_pricing_date || activeRun.market_as_of_date)
+                  ? ` · Factor ${activeRun.run_manifest.effective_factor_date}`
+                  : ""}
+                {" "}· Paid AI: {activeRun.paid_calls}
               </span>
             </div>
             <div className="wm-inline-row" style={{ gap: 6 }}>
@@ -1327,9 +1420,19 @@ export function AdminPredictiveStressTab({
             <div className="result-card">
               <h4>
                 {isJa
-                  ? "仮想変更のテール損失インパクト（保存保有は変更なし）"
-                  : "Before vs. After Tail Loss Impact (Shared Seeded Paths · Saved Holdings Untouched)"}
+                  ? "仮想変更のテール損失インパクト（同一パス・軸統一比較 · 保存保有は変更なし）"
+                  : "Before vs. After Tail Loss Impact (Matched Axes · Shared Seeded Paths · Saved Holdings Untouched)"}
               </h4>
+              {activeBook.before_after[0]?.before.histogram.length > 0 &&
+              activeBook.before_after[0]?.after.histogram.length > 0 ? (
+                <div style={{ marginBottom: 10 }}>
+                  <BeforeAfterOverlaySvg
+                    comparison={activeBook.before_after[0]}
+                    currency={ccy}
+                    isJa={isJa}
+                  />
+                </div>
+              ) : null}
               <TableScroll>
                 <table className="data-table">
                   <thead>
@@ -1364,12 +1467,12 @@ export function AdminPredictiveStressTab({
       ) : (
         <section className="result-card">
           <h4 style={{ marginTop: 0 }}>
-            {isJa ? "ワンクリックで1週間VaRとAI最有力リスクを試算" : "One-Click 1-Week VaR & AI Risk Scenarios"}
+            {isJa ? "1週間VaRと仮説ストレスの試算" : "1-Week VaR & Hypothetical Stress Simulation"}
           </h4>
           <p className="muted" style={{ fontSize: "0.84rem", marginTop: 0 }}>
             {isJa
-              ? "上の「AI最有力リスク生成 & 実行」を押すと、Geminiが今日の市場環境から最有力リスク3件を提案し、そのままモンテカルロVaR/ESと銘柄・タグ別のテールリスク分解を表示します。"
-              : "Click Generate AI Scenarios & Run above to have Gemini identify today's 3 most likely 1-week market stresses and immediately simulate VaR 95%/99%, Expected Shortfall, and position/tag tail drivers — or run $0 statistical FHS baseline VaR."}
+              ? "「AIなしで統計試算 ($0)」でFHSベースラインVaR/ESを即時算出するか、「AI仮説シナリオ生成 & 実行」で市場環境に応じた3つの仮説ストレスと銘柄・タグ別のテールリスク分解を試算できます。"
+              : "Run Simulate without AI ($0) for a statistical FHS VaR/ES baseline, or click Generate AI Scenarios & Run to propose 3 regime-matched hypothetical 1-week stresses with position & tag tail drivers."}
           </p>
           {selectedSet && selectedSet.scenarios.length > 0 ? (
             <div className="ps-scenario-preview">
@@ -1416,10 +1519,137 @@ export function AdminPredictiveStressTab({
                   Peak batch: {(activeRun.peak_batch_memory_bytes / (1024 * 1024)).toFixed(1)} MiB · Seed {activeRun.seed}
                 </span>
               ) : null}
+              {activeMetric.methodology_conventions ? (
+                <div style={{ width: "100%", fontSize: "0.74rem", marginTop: 4 }} className="muted">
+                  <strong>{isJa ? "計算規約:" : "Methodology:"}</strong>{" "}
+                  {activeMetric.methodology_conventions.loss_sign} · {activeMetric.methodology_conventions.quantile_convention} ·{" "}
+                  Tail N(95/99)={activeMetric.methodology_conventions.tail_sample_size_95}/{activeMetric.methodology_conventions.tail_sample_size_99} ·{" "}
+                  {activeMetric.methodology_conventions.se_method}
+                </div>
+              ) : null}
             </div>
           ) : null}
 
-          {runs.length > 1 ? (
+          {historyError ? (
+            <div className="wm-alert" role="alert">
+              <strong>
+                {isJa ? "保存済み実行履歴の取得に失敗しました" : "Saved run history is currently unavailable"}
+              </strong>
+              <p className="muted" style={{ margin: "4px 0 6px", fontSize: "0.78rem" }}>
+                {historyError}
+              </p>
+              <button type="button" className="ghost-button" onClick={() => void loadReadOnlyState()}>
+                {isJa ? "再試行" : "Retry history"}
+              </button>
+            </div>
+          ) : null}
+
+          {damagedRuns.length > 0 ? (
+            <div className="wm-alert" role="status">
+              <strong>
+                !{" "}
+                {isJa
+                  ? `${damagedRuns.length}件の破損/精度低下レコードを隔離しました（他の履歴は正常に利用可能）`
+                  : `${damagedRuns.length} damaged legacy history record(s) isolated (valid history remains usable)`}
+              </strong>
+              <div style={{ fontSize: "0.76rem", marginTop: 4 }}>
+                {damagedRuns.slice(0, 5).map((d) => (
+                  <div key={d.id} className="muted">
+                    • <code>{d.id}</code> ({d.market_as_of_date ?? "n/a"}): {d.error}
+                    {d.unrecoverable_fields.length > 0
+                      ? ` [${d.unrecoverable_fields.join(", ")}]`
+                      : ""}
+                  </div>
+                ))}
+              </div>
+              <div className="wm-inline-row" style={{ marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    setBusyAction("repair");
+                    try {
+                      const rep = await repairPredictiveStressRuns(true);
+                      setRepairReport(rep);
+                    } catch (exc) {
+                      setError(exc instanceof Error ? exc.message : "Repair preview failed.");
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                >
+                  {isJa ? "修復ドライラン" : "Preview repair"}
+                </button>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    setBusyAction("repair");
+                    try {
+                      const rep = await repairPredictiveStressRuns(false);
+                      setRepairReport(rep);
+                      await loadReadOnlyState();
+                    } catch (exc) {
+                      setError(exc instanceof Error ? exc.message : "Repair failed.");
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                >
+                  {isJa ? "修復を適用（バックアップ付）" : "Apply repair (with backup)"}
+                </button>
+                {repairReport?.backup_id ? (
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    disabled={busyAction !== null}
+                    onClick={async () => {
+                      if (!repairReport?.backup_id) return;
+                      setBusyAction("repair");
+                      try {
+                        await revertPredictiveStressRepair(repairReport.backup_id);
+                        setRepairReport(null);
+                        await loadReadOnlyState();
+                      } catch (exc) {
+                        setError(exc instanceof Error ? exc.message : "Revert failed.");
+                      } finally {
+                        setBusyAction(null);
+                      }
+                    }}
+                  >
+                    {isJa ? "修復を元に戻す" : "Revert repair"}
+                  </button>
+                ) : null}
+              </div>
+              {repairReport ? (
+                <p className="muted" style={{ fontSize: "0.75rem", margin: "6px 0 0" }}>
+                  Scanned {repairReport.total_scanned} · Clean {repairReport.already_clean_count} ·
+                  Lossless repaired {repairReport.repaired_lossless_count} · Quarantined{" "}
+                  {repairReport.quarantined_unrecoverable_count}
+                  {repairReport.backup_id ? ` · Backup ${repairReport.backup_id}` : ""}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {activeRun?.exact_replay_available === false ? (
+            <div className="wm-alert" role="status">
+              <strong>
+                {isJa
+                  ? "完全再現シードが欠損した旧実行レコードです（再リプレイ不可）"
+                  : "Legacy run with lossy seed — exact representative-path replay unavailable"}
+              </strong>
+              {(activeRun.integrity_warnings ?? []).map((w, i) => (
+                <div key={i} className="muted" style={{ fontSize: "0.76rem" }}>
+                  • {w}
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {runs.length > 0 ? (
             <div>
               <strong style={{ fontSize: "0.78rem", display: "block", marginBottom: 6 }}>
                 {isJa ? "過去のシミュレーション ($0 読込)" : "Saved Simulation Runs ($0 Read)"}
@@ -1440,11 +1670,16 @@ export function AdminPredictiveStressTab({
                       }}
                     >
                       {bName} · {scCount > 0 ? `${scCount} AI scenarios` : "Baseline"} · {r.market_as_of_date} ({r.settings.num_paths / 1000}k)
+                      {r.exact_replay_available === false ? " [no exact replay]" : ""}
                     </button>
                   );
                 })}
               </div>
             </div>
+          ) : !historyError ? (
+            <p className="muted" style={{ fontSize: "0.76rem", margin: 0 }}>
+              {isJa ? "保存済みのシミュレーション履歴はまだありません。" : "No past simulation runs saved yet."}
+            </p>
           ) : null}
 
           {forecasts ? (
@@ -1769,6 +2004,141 @@ function FactorTailBarSvg({
           </g>
         );
       })}
+    </svg>
+  );
+}
+
+function BeforeAfterOverlaySvg({
+  comparison,
+  currency,
+  isJa
+}: {
+  comparison: import("../predictiveStressApi").BeforeAfterComparison;
+  currency: string;
+  isJa: boolean;
+}) {
+  const bBins = comparison.before.histogram;
+  const aBins = comparison.after.histogram;
+  const W = 640;
+  const H = 224;
+  const pad = { l: 44, r: 22, t: 32, b: 36 };
+  const allBins = [...bBins, ...aBins];
+  const minX = Math.min(
+    ...allBins.map((b) => b.bin_start_pct),
+    comparison.before.var_95_pct,
+    comparison.after.var_95_pct
+  );
+  const maxX = Math.max(
+    ...allBins.map((b) => b.bin_end_pct),
+    comparison.before.es_99_pct,
+    comparison.after.es_99_pct
+  );
+  const spanX = Math.max(0.01, maxX - minX);
+  const maxP = Math.max(0.01, ...allBins.map((b) => b.probability));
+
+  const sx = scaleLinear().domain([minX - spanX * 0.04, maxX + spanX * 0.08]).range([pad.l, W - pad.r]);
+  const sy = scaleLinear().domain([0, maxP * 1.18]).range([H - pad.b, pad.t]);
+  const ticks = sx.ticks(6);
+
+  const bEs = sx(comparison.before.es_99_pct);
+  const aEs = sx(comparison.after.es_99_pct);
+  const esClose = Math.abs(bEs - aEs) < 88;
+
+  return (
+    <svg
+      className="wm-svg"
+      viewBox={`0 0 ${W} ${H}`}
+      role="img"
+      aria-label={isJa ? "変更前後の1週間損失分布比較" : "Matched-axis before vs after 1-week loss distribution overlay"}
+    >
+      <rect x={pad.l} y={6} width={10} height={8} rx={2} fill="var(--muted)" opacity={0.35} stroke="var(--muted)" />
+      <text x={pad.l + 14} y={13} fontSize={9} fill="var(--muted)">
+        {isJa ? "変更前 (Before)" : "Baseline / Before"} (ES99 {fmtPct(comparison.before.es_99_pct, 2)})
+      </text>
+      <rect x={pad.l + 195} y={6} width={10} height={8} rx={2} fill="var(--accent-soft)" stroke="var(--accent)" />
+      <text x={pad.l + 209} y={13} fontSize={9} fill="var(--text)">
+        {isJa ? "変更後 (After)" : "Proposed / After"} (ES99 {fmtPct(comparison.after.es_99_pct, 2)} · Δ{" "}
+        {fmtSignedMoney(comparison.delta_es_99_reporting, currency, true)})
+      </text>
+
+      <line x1={pad.l} y1={H - pad.b} x2={W - pad.r} y2={H - pad.b} stroke="var(--line-strong)" />
+      {ticks.map((tk) => (
+        <g key={tk}>
+          <line x1={sx(tk)} y1={H - pad.b} x2={sx(tk)} y2={H - pad.b + 4} stroke="var(--line-strong)" />
+          <text x={sx(tk)} y={H - pad.b + 15} fontSize={8.5} fill="var(--muted)" textAnchor="middle">
+            {fmtPct(tk, 0)}
+          </text>
+        </g>
+      ))}
+
+      {bBins.map((b, i) => {
+        const x1 = sx(b.bin_start_pct);
+        const x2 = sx(b.bin_end_pct);
+        const y = sy(b.probability);
+        return (
+          <rect
+            key={`b-${i}`}
+            x={x1}
+            y={y}
+            width={Math.max(1, x2 - x1 - 1)}
+            height={Math.max(0, H - pad.b - y)}
+            fill="var(--muted)"
+            opacity={0.28}
+            stroke="var(--muted)"
+            strokeWidth={0.7}
+          >
+            <title>
+              Before {fmtPct(b.bin_start_pct, 1)}..{fmtPct(b.bin_end_pct, 1)}: {(b.probability * 100).toFixed(2)}%
+            </title>
+          </rect>
+        );
+      })}
+
+      {aBins.map((b, i) => {
+        const x1 = sx(b.bin_start_pct);
+        const x2 = sx(b.bin_end_pct);
+        const y = sy(b.probability);
+        const inTail = b.bin_start_pct >= comparison.after.var_99_pct;
+        return (
+          <rect
+            key={`a-${i}`}
+            x={x1}
+            y={y}
+            width={Math.max(1, x2 - x1 - 1)}
+            height={Math.max(0, H - pad.b - y)}
+            fill={inTail ? "var(--down)" : "var(--accent)"}
+            opacity={inTail ? 0.55 : 0.35}
+            stroke={inTail ? "var(--down)" : "var(--accent)"}
+            strokeWidth={0.9}
+          >
+            <title>
+              After {fmtPct(b.bin_start_pct, 1)}..{fmtPct(b.bin_end_pct, 1)}: {(b.probability * 100).toFixed(2)}%
+            </title>
+          </rect>
+        );
+      })}
+
+      <line x1={bEs} y1={pad.t} x2={bEs} y2={H - pad.b} stroke="var(--muted)" strokeDasharray="4 3" strokeWidth={1.6} />
+      <text x={Math.min(W - pad.r - 12, Math.max(pad.l + 24, bEs))} y={26} fontSize={8.5} fill="var(--muted)" textAnchor="middle">
+        Before ES99
+      </text>
+      <line x1={aEs} y1={pad.t} x2={aEs} y2={H - pad.b} stroke="var(--down)" strokeWidth={1.9} />
+      <text
+        x={Math.min(W - pad.r - 12, Math.max(pad.l + 24, aEs))}
+        y={esClose ? 37 : 26}
+        fontSize={8.5}
+        fontWeight={700}
+        fill="var(--down)"
+        textAnchor="middle"
+      >
+        After ES99
+      </text>
+
+      <text x={W / 2} y={H - 5} fontSize={9.5} fill="var(--muted)" textAnchor="middle">
+        {isJa
+          ? "1週間ポートフォリオ損失 (% NAV, 正値 = 損失) · 同一シードパス比較"
+          : "1-Week Portfolio Loss (% of NAV, positive = loss) · Matched Axes on Common Market Paths"}
+      </text>
     </svg>
   );
 }

@@ -2,11 +2,13 @@ pub mod context;
 pub mod errors;
 pub mod logging;
 pub mod mcp;
+pub mod mcp_personal_wealth;
 pub mod mcp_predictive_stress;
 pub mod mcp_wealth;
 pub mod metrics;
 pub mod middleware;
 pub mod oauth;
+pub mod personal_wealth_service;
 pub mod predictive_stress_service;
 pub mod ratelimit;
 pub mod routes;
@@ -32,8 +34,9 @@ use nami_core::traits::{
     PersistenceStore,
 };
 use nami_data::{
-    FieldCipher, FirestoreRestStore, GcpAuthProvider, GcsCuratedFactorStore, GcsJsonCache,
-    WarmCache, YahooMarketData, EVENT_MATRIX_CACHE_PREFIX, MARKET_CACHE_PREFIX,
+    FieldCipher, FileBackedPersistenceStore, FirestoreRestStore, GcpAuthProvider,
+    GcsCuratedFactorStore, GcsJsonCache, WarmCache, YahooMarketData, EVENT_MATRIX_CACHE_PREFIX,
+    MARKET_CACHE_PREFIX,
 };
 use nami_llm::{
     PredictiveRefreshSingleFlight, ScenarioEngineDeps, ScenarioSingleFlight, VertexGeminiTransport,
@@ -166,10 +169,18 @@ pub fn build_production_state(config: Config) -> Result<AppState> {
         Some(raw) => Some(FieldCipher::from_encoded_key(raw)?),
         None => None,
     };
-    let store: Arc<dyn PersistenceStore> = Arc::new(
-        FirestoreRestStore::new(&config.google_cloud_project, Arc::clone(&auth))?
-            .with_field_cipher(field_cipher),
-    );
+    let store: Arc<dyn PersistenceStore> = match config
+        .personal_wealth_local_store_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(local_path) => Arc::new(FileBackedPersistenceStore::open(local_path, field_cipher)?),
+        None => Arc::new(
+            FirestoreRestStore::new(&config.google_cloud_project, Arc::clone(&auth))?
+                .with_field_cipher(field_cipher),
+        ),
+    };
     let gemini_transport: Arc<dyn GeminiTransport> = Arc::new(VertexGeminiTransport::new(
         &config,
         Arc::clone(&auth),

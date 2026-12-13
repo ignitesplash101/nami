@@ -32,6 +32,11 @@ pub fn required_scope_for_tool(tool_name: &str, args: &Map<String, Value>) -> &'
     if crate::mcp_predictive_stress::is_predictive_stress_tool(tool_name) {
         return crate::mcp_predictive_stress::required_scope_for_predictive_tool(tool_name);
     }
+    if crate::mcp_personal_wealth::is_personal_wealth_tool(tool_name) {
+        let scopes =
+            crate::mcp_personal_wealth::required_scopes_for_personal_wealth_tool(tool_name, args);
+        return scopes.last().copied().unwrap_or(SCOPE_PORTFOLIO_READ);
+    }
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -61,7 +66,11 @@ pub fn required_scope_for_tool(tool_name: &str, args: &Map<String, Value>) -> &'
         | "get_saved_scenario" => SCOPE_SCENARIO_RUN,
         "get_mtm_valuation" => SCOPE_MARKET_READ,
         "generate_portfolio_report" => SCOPE_REPORTS_READ,
-        "manage_positions" | "reconcile_portfolio_data" => SCOPE_PORTFOLIO_WRITE,
+        "reconcile_portfolio_data" => match action.as_str() {
+            "migration_preview" => SCOPE_PORTFOLIO_READ,
+            _ => SCOPE_PORTFOLIO_WRITE,
+        },
+        "manage_positions" => SCOPE_PORTFOLIO_WRITE,
         "manage_portfolio_groups" => match action.as_str() {
             "list" | "get" | "preview" | "list_snapshots" | "compare" => SCOPE_PORTFOLIO_READ,
             "delete" => SCOPE_PORTFOLIO_ADMIN,
@@ -85,6 +94,9 @@ pub fn check_tool_scope(
     tool_name: &str,
     args: &Map<String, Value>,
 ) -> Result<(), String> {
+    if crate::mcp_personal_wealth::is_personal_wealth_tool(tool_name) {
+        return crate::mcp_personal_wealth::check_personal_wealth_scope(caller, tool_name, args);
+    }
     let needed = required_scope_for_tool(tool_name, args);
     if caller.has_scope(needed) {
         Ok(())
@@ -346,17 +358,20 @@ pub fn wealth_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "reconcile_portfolio_data",
-            "description": "Preview (dry_run=true by default) or apply structured holdings reconciliation from CSV/TSV, Rakuten, FSMOne, Money Forward, crypto balances, or structured connector proposals supplied by an MCP client — detects duplicates, added/removed/changed positions without overwriting tags or manual metadata.",
+            "description": "Preview (dry_run=true by default) or apply structured holdings reconciliation from CSV/TSV, Rakuten, FSMOne, Money Forward, crypto balances, or structured connector proposals — or run non-destructive household aggregation/FX-cash migration (action: migration_preview, migration_apply, migration_revert).",
             "inputSchema": {
                 "type": "object",
-                "required": ["portfolio_id"],
                 "properties": {
+                    "action": { "type": "string", "enum": ["reconcile", "migration_preview", "migration_apply", "migration_revert"], "default": "reconcile", "description": "Default 'reconcile' runs per-portfolio holdings reconciliation (requires portfolio_id). Use migration_preview / migration_apply / migration_revert for household snapshot lineage & legacy FX-cash migration." },
                     "portfolio_id": { "type": "string" },
+                    "backup_id": { "type": "string", "description": "Required when action='migration_revert'." },
                     "provider": { "type": "string", "enum": ["csv", "tsv", "rakuten", "fsm_one", "money_forward", "crypto_balance", "manual_proposal"], "default": "manual_proposal" },
                     "raw_text": { "type": "string", "description": "Optional CSV/TSV export text." },
                     "candidates": { "type": "array", "items": { "type": "object" }, "description": "Structured ImportedPositionCandidate list." },
                     "dry_run": { "type": "boolean", "default": true, "description": "Always preview diff first before setting dry_run=false." },
-                    "mark_missing_removed": { "type": "boolean", "default": false }
+                    "mark_missing_removed": { "type": "boolean", "default": false },
+                    "confirm_apply": { "type": "boolean", "default": false, "description": "Explicit confirmation required when applying destructive removals." },
+                    "confirm_remove_missing": { "type": "boolean", "default": false, "description": "Explicit confirmation to close absent positions when mark_missing_removed=true and dry_run=false." }
                 }
             },
             "annotations": tool_annotations("Reconcile External Portfolio Data", false, false, false, false),
@@ -922,18 +937,21 @@ async fn tool_manage_tags(
                 .get("portfolio_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Missing 'portfolio_id'.".to_string())?;
-            let pos_ids: Vec<String> = args
-                .get("position_ids")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let add_tags: Vec<String> = args
-                .get("add_tags")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let rem_tags: Vec<String> = args
-                .get("remove_tags")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
+            let pos_ids: Vec<String> = match args.get("position_ids") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("Invalid 'position_ids': {e}"))?,
+            };
+            let add_tags: Vec<String> = match args.get("add_tags") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("Invalid 'add_tags': {e}"))?,
+            };
+            let rem_tags: Vec<String> = match args.get("remove_tags") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("Invalid 'remove_tags': {e}"))?,
+            };
             let rec = wealth_service::bulk_assign_tags_to_positions(
                 state,
                 pid,
@@ -1003,10 +1021,10 @@ async fn tool_analyze_by_tags(
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
     let sel = parse_selector_from_args(args)?;
-    let mode: TagOverlapMode = args
-        .get("mode")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or(TagOverlapMode::OverlappingThematic);
+    let mode: TagOverlapMode = match args.get("mode") {
+        None | Some(Value::Null) => TagOverlapMode::OverlappingThematic,
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("Invalid 'mode': {e}"))?,
+    };
     let prefix = args.get("category_prefix").and_then(Value::as_str);
     let resp = wealth_service::analyze_holdings_by_tags(state, &sel, mode, prefix)
         .await
@@ -1040,10 +1058,11 @@ async fn tool_get_mtm_valuation(
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
     let sel = parse_selector_from_args(args)?;
-    let manual_fx: HashMap<String, f64> = args
-        .get("manual_fx_usd_per_unit")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let manual_fx: HashMap<String, f64> = match args.get("manual_fx_usd_per_unit") {
+        None | Some(Value::Null) => HashMap::new(),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| format!("Invalid 'manual_fx_usd_per_unit': {e}"))?,
+    };
     let (_, val) = wealth_service::evaluate_selector_mtm(state, &sel, manual_fx)
         .await
         .map_err(api_err_str)?;
@@ -1213,6 +1232,26 @@ async fn tool_manage_transactions(
                 .ok_or_else(|| "Missing 'transaction' object.".to_string())?;
             let mut rec: TransactionRecord =
                 serde_json::from_value(val).map_err(|e| format!("Invalid transaction: {e}"))?;
+            // Honor idempotency_key identically to HTTP route `/api/transactions`
+            if let Some(ref key) = rec.idempotency_key {
+                let existing = state
+                    .store
+                    .list_transactions(Some(&rec.portfolio_id))
+                    .await
+                    .map_err(|e| api_err_str(map_store_error(e)))?;
+                if let Some(dup) = existing
+                    .into_iter()
+                    .find(|e| e.idempotency_key.as_deref() == Some(key.as_str()))
+                {
+                    return Ok((
+                        format!(
+                            "Transaction with idempotency_key `{key}` already recorded (`{}`).",
+                            dup.id
+                        ),
+                        json!({ "transaction": dup, "deduplicated": true }),
+                    ));
+                }
+            }
             rec.created_at = Utc::now();
             let id = state
                 .store
@@ -1238,8 +1277,24 @@ async fn tool_manage_transactions(
                 .ok_or_else(|| "Missing 'transactions' array.".to_string())?;
             let txs: Vec<TransactionRecord> =
                 serde_json::from_value(val).map_err(|e| format!("Invalid transactions: {e}"))?;
+            let existing = state
+                .store
+                .list_transactions(None)
+                .await
+                .map_err(|e| api_err_str(map_store_error(e)))?;
+            let mut existing_keys: std::collections::HashSet<String> = existing
+                .into_iter()
+                .filter_map(|t| t.idempotency_key)
+                .collect();
             let mut count = 0_usize;
+            let mut skipped = 0_usize;
             for mut rec in txs {
+                if let Some(ref k) = rec.idempotency_key {
+                    if !existing_keys.insert(k.clone()) {
+                        skipped += 1;
+                        continue;
+                    }
+                }
                 rec.created_at = Utc::now();
                 let _ = state
                     .store
@@ -1249,8 +1304,8 @@ async fn tool_manage_transactions(
                 count += 1;
             }
             Ok((
-                format!("Imported {count} transaction(s)."),
-                json!({ "imported": count }),
+                format!("Imported {count} transaction(s) ({skipped} duplicate(s) skipped)."),
+                json!({ "imported": count, "skipped_duplicates": skipped }),
             ))
         }
         "delete" => {
@@ -1402,10 +1457,11 @@ async fn tool_run_reverse_stress(
             .get("horizon_weeks")
             .and_then(Value::as_f64)
             .unwrap_or(4.0),
-        allowed_factors: args
-            .get("allowed_factors")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default(),
+        allowed_factors: match args.get("allowed_factors") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| format!("Invalid 'allowed_factors': {e}"))?,
+        },
     };
     let resp = wealth_service::run_selector_reverse_stress(state, &req)
         .await
@@ -1439,11 +1495,14 @@ async fn tool_manage_optimizations(
         .ok_or_else(|| "Missing 'action'.".to_string())?;
     match action {
         "list" => {
-            let list = state
+            let mut list = state
                 .store
                 .list_optimizations()
                 .await
                 .map_err(|e| api_err_str(map_store_error(e)))?;
+            for rec in &mut list {
+                nami_math::revalidate_saved_optimization(&mut rec.response);
+            }
             Ok((
                 format!("Found {} saved optimization run(s).", list.len()),
                 json!({ "optimizations": list }),
@@ -1454,12 +1513,13 @@ async fn tool_manage_optimizations(
                 .get("optimization_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Missing 'optimization_id'.".to_string())?;
-            let rec = state
+            let mut rec = state
                 .store
                 .get_optimization(id)
                 .await
                 .map_err(|e| api_err_str(map_store_error(e)))?
                 .ok_or_else(|| format!("Saved optimization '{id}' not found."))?;
+            nami_math::revalidate_saved_optimization(&mut rec.response);
             Ok((
                 format!("### Saved Optimization: **{}** (`{}`)", rec.name, rec.id),
                 json!({ "optimization": rec }),
@@ -1474,8 +1534,28 @@ async fn tool_manage_optimizations(
                 .get("response")
                 .cloned()
                 .ok_or_else(|| "Missing 'response' object.".to_string())?;
-            let response: PortfolioOptimizeResponse =
+            let mut response: PortfolioOptimizeResponse =
                 serde_json::from_value(resp_val).map_err(|e| format!("Invalid response: {e}"))?;
+            nami_math::revalidate_saved_optimization(&mut response);
+            if !response.trade_ready.unwrap_or(response.feasible)
+                || response.is_relaxed_illustration.unwrap_or(false)
+            {
+                return Err(format!(
+                    "Cannot save '{}' because the optimization is not trade-ready ({}).",
+                    name.trim(),
+                    response
+                        .conflicting_constraints
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| response.solver_status.clone())
+                ));
+            }
+            let parsed_tags: Vec<String> = match args.get("tags") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => {
+                    serde_json::from_value(v.clone()).map_err(|e| format!("Invalid 'tags': {e}"))?
+                }
+            };
             let mut rec = SavedOptimizationRecord {
                 id: String::new(),
                 name: name.trim().to_string(),
@@ -1484,10 +1564,7 @@ async fn tool_manage_optimizations(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
-                tags: args
-                    .get("tags")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default(),
+                tags: parsed_tags,
                 selector_label: response.portfolio_name.clone(),
                 portfolio_id: args
                     .get("portfolio_id")
@@ -1540,10 +1617,11 @@ async fn tool_manage_optimizations(
                 .get("optimization_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Missing 'optimization_id'.".to_string())?;
-            let mode: ShareRoundingMode = args
-                .get("share_rounding_mode")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
+            let mode: ShareRoundingMode = match args.get("share_rounding_mode") {
+                None | Some(Value::Null) => ShareRoundingMode::default(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("Invalid 'share_rounding_mode': {e}"))?,
+            };
             let drift = wealth_service::compute_saved_optimization_drift(state, id, mode)
                 .await
                 .map_err(api_err_str)?;
@@ -1575,12 +1653,26 @@ async fn tool_manage_optimizations(
                 .get("optimization_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Missing 'optimization_id'.".to_string())?;
-            let opt = state
+            let mut opt = state
                 .store
                 .get_optimization(id)
                 .await
                 .map_err(|e| api_err_str(map_store_error(e)))?
                 .ok_or_else(|| format!("Saved optimization '{id}' not found."))?;
+            nami_math::revalidate_saved_optimization(&mut opt.response);
+            if !opt.response.trade_ready.unwrap_or(opt.response.feasible)
+                || opt.response.is_relaxed_illustration.unwrap_or(false)
+            {
+                return Err(format!(
+                    "Optimization '{}' is not trade-ready ({}) and cannot be saved as a target portfolio.",
+                    opt.name,
+                    opt.response
+                        .conflicting_constraints
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| opt.response.solver_status.clone())
+                ));
+            }
             let now = Utc::now();
             let name = args
                 .get("name")
@@ -1610,6 +1702,7 @@ async fn tool_manage_optimizations(
                 brokerage: None,
                 tax_wrapper: None,
                 sort_order: 0,
+                portfolio_role: nami_core::wealth::PortfolioRole::TargetProposal,
             };
             let pid = state
                 .store
@@ -1725,10 +1818,11 @@ async fn tool_simulate_what_if(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
-                tags: args
-                    .get("tags")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default(),
+                tags: match args.get("tags") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => serde_json::from_value(v.clone())
+                        .map_err(|e| format!("Invalid 'tags': {e}"))?,
+                },
                 base_selector: sel,
                 actions: acts,
                 created_at: now,
@@ -1772,7 +1866,71 @@ async fn tool_reconcile_portfolio(
     ctx: &RequestContext,
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
-    let input: ReconcileRequestInput = serde_json::from_value(Value::Object(args.clone()))
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("reconcile");
+    match action {
+        "migration_preview" => {
+            let report = wealth_service::preview_household_migration(state)
+                .await
+                .map_err(api_err_str)?;
+            let md = format!(
+                "### Household Migration Preview (DRY-RUN — Zero Changes Applied)\n- Source portfolios: {} · Snapshots: {} · Duplicates detected: {} · Unique balances preserved: {} · Legacy FX-cash proposals: {} · Already clean: {}\n",
+                report.source_portfolio_ids.len(),
+                report.snapshot_portfolio_ids.len(),
+                report.duplicate_positions_detected,
+                report.unique_snapshot_positions_preserved,
+                report.legacy_fx_cash_proposals.len(),
+                report.already_clean
+            );
+            return Ok((
+                md,
+                serde_json::to_value(&report).map_err(|e| e.to_string())?,
+            ));
+        }
+        "migration_apply" => {
+            let report = wealth_service::apply_household_migration(state, Some(ctx))
+                .await
+                .map_err(api_err_str)?;
+            let md = format!(
+                "### Household Migration Applied\n- Backup ID: `{}` · Changes applied: {} · Already clean: {}\n",
+                report.backup_id.as_deref().unwrap_or("none"),
+                report.changes.len(),
+                report.already_clean
+            );
+            return Ok((
+                md,
+                serde_json::to_value(&report).map_err(|e| e.to_string())?,
+            ));
+        }
+        "migration_revert" => {
+            let backup_id = args
+                .get("backup_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing 'backup_id' for migration_revert.".to_string())?;
+            let res = wealth_service::revert_household_migration(state, backup_id, Some(ctx))
+                .await
+                .map_err(api_err_str)?;
+            return Ok((
+                format!(
+                    "### Household Migration Reverted\n- Restored backup `{backup_id}` ({} portfolios restored).\n",
+                    res["restored_portfolios"].as_u64().unwrap_or(0)
+                ),
+                res,
+            ));
+        }
+        "reconcile" => {}
+        other => {
+            return Err(format!(
+                "Unsupported reconcile_portfolio_data action '{other}'. Expected reconcile, migration_preview, migration_apply, or migration_revert."
+            ));
+        }
+    }
+    let mut cleaned = args.clone();
+    cleaned.remove("action");
+    cleaned.remove("backup_id");
+    let input: ReconcileRequestInput = serde_json::from_value(Value::Object(cleaned))
         .map_err(|e| format!("Invalid reconcile parameters: {e}"))?;
     let report = wealth_service::run_portfolio_reconciliation(state, &input, Some(ctx))
         .await

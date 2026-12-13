@@ -99,6 +99,7 @@ pub fn predictive_stress_tool_definitions(enabled: bool) -> Vec<Value> {
                             "list_scenario_sets",
                             "get_scenario_set",
                             "list_runs",
+                            "repair_preview",
                             "get_run",
                             "export_run",
                             "get_job",
@@ -304,6 +305,25 @@ pub async fn dispatch_predictive_stress_tool(
                     }
                 }
                 "estimate" => {
+                    let parsed_as_of = match args.get("as_of_date") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) if s.trim().is_empty() => None,
+                        Some(Value::String(s)) => {
+                            match chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
+                                Ok(d) => Some(d),
+                                Err(_) => {
+                                    return tool_err(
+                                        "Invalid 'as_of_date': expected YYYY-MM-DD.".to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            return tool_err(
+                                "Invalid 'as_of_date': expected YYYY-MM-DD string.".to_string(),
+                            );
+                        }
+                    };
                     let est_in = EstimateRefreshInput {
                         horizon_weeks: 1.0,
                         theme_prompt: args
@@ -315,10 +335,7 @@ pub async fn dispatch_predictive_stress_tool(
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                         scenario_count_target: 3,
-                        as_of_date: args
-                            .get("as_of_date")
-                            .and_then(Value::as_str)
-                            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+                        as_of_date: parsed_as_of,
                     };
                     match predictive_stress_service::estimate_refresh(state, owner_id, &est_in)
                         .await
@@ -370,10 +387,45 @@ pub async fn dispatch_predictive_stress_tool(
                 }
                 "list_runs" => {
                     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
-                    match predictive_stress_service::list_runs(state, owner_id, limit).await {
-                        Ok(runs) => tool_ok(
-                            format!("Found {} saved predictive stress run(s).", runs.len()),
-                            json!({ "runs": runs }),
+                    match predictive_stress_service::list_runs_with_diagnostics(
+                        state, owner_id, limit,
+                    )
+                    .await
+                    {
+                        Ok(report) => {
+                            let summary = if report.damaged_count > 0
+                                || report.degraded_seed_count > 0
+                            {
+                                format!(
+                                    "Found {} readable predictive stress run(s) ({} with unrecoverable legacy float seed where exact path replay is unavailable; {} structurally damaged document(s) isolated without blocking history).",
+                                    report.runs.len(),
+                                    report.degraded_seed_count,
+                                    report.damaged_count
+                                )
+                            } else {
+                                format!(
+                                    "Found {} saved predictive stress run(s).",
+                                    report.runs.len()
+                                )
+                            };
+                            tool_ok(summary, serde_json::to_value(report).unwrap_or(Value::Null))
+                        }
+                        Err(e) => api_err_to_mcp(e),
+                    }
+                }
+                "repair_preview" => {
+                    match predictive_stress_service::repair_runs(state, owner_id, true, None).await
+                    {
+                        Ok(report) => tool_ok(
+                            format!(
+                                "Dry-run repair scan: {} scanned, {} already v2, {} lossless upgrades available, {} unrecoverable float seeds to flag, {} malformed.",
+                                report.scanned,
+                                report.already_v2,
+                                report.upgraded_lossless,
+                                report.flagged_unrecoverable,
+                                report.malformed_unrepairable
+                            ),
+                            serde_json::to_value(report).unwrap_or(Value::Null),
                         ),
                         Err(e) => api_err_to_mcp(e),
                     }
@@ -459,6 +511,11 @@ pub async fn dispatch_predictive_stress_tool(
             }
         }
         "run_predictive_stress_baseline" => {
+            if let Some(c) = ctx {
+                if let Err(err) = state.check_llm_limit(c) {
+                    return api_err_to_mcp(err);
+                }
+            }
             let input: RunBaselineInput = match serde_json::from_value(args_val) {
                 Ok(v) => v,
                 Err(e) => return tool_err(format!("Invalid baseline arguments: {e}")),
@@ -479,6 +536,11 @@ pub async fn dispatch_predictive_stress_tool(
             }
         }
         "refresh_predictive_stress_scenarios" => {
+            if let Some(c) = ctx {
+                if let Err(err) = state.check_llm_limit(c) {
+                    return api_err_to_mcp(err);
+                }
+            }
             let input: RefreshScenariosInput = match serde_json::from_value(args_val) {
                 Ok(v) => v,
                 Err(e) => return tool_err(format!("Invalid refresh arguments: {e}")),
@@ -501,6 +563,11 @@ pub async fn dispatch_predictive_stress_tool(
             }
         }
         "replay_predictive_stress" => {
+            if let Some(c) = ctx {
+                if let Err(err) = state.check_llm_limit(c) {
+                    return api_err_to_mcp(err);
+                }
+            }
             let input: ReplayScenarioSetInput = match serde_json::from_value(args_val) {
                 Ok(v) => v,
                 Err(e) => return tool_err(format!("Invalid replay arguments: {e}")),

@@ -25,13 +25,16 @@ use nami_core::instruments::resolve_instrument;
 use nami_core::matrix::{BetaMatrix, TimeSeriesMatrix};
 use nami_core::portfolio::CASH_TICKER;
 use nami_core::predictive_stress::{
-    deterministic_snapshot_id, DataQualitySummary, ExcludedExposureInfo, ForecastValidationSummary,
-    HypotheticalPositionEdit, MissingHistoryInfo, PredictiveCostEstimate, PredictiveForecastRecord,
-    PredictiveJobState, PredictiveJobStatusRecord, PredictiveMarketSnapshotSummary,
-    PredictiveRunMode, PredictiveRunSettings, PredictiveScenarioSetRecord,
+    decode_predictive_run_json, deterministic_snapshot_id, populate_v2_seed_metadata,
+    DataQualitySummary, ExcludedExposureInfo, ForecastValidationSummary, HypotheticalPositionEdit,
+    MissingHistoryInfo, PredictiveCostEstimate, PredictiveForecastRecord, PredictiveJobState,
+    PredictiveJobStatusRecord, PredictiveMarketSnapshotSummary, PredictiveRunHistoryReport,
+    PredictiveRunMode, PredictiveRunRepairBackup, PredictiveRunRepairItem,
+    PredictiveRunRepairReport, PredictiveRunSettings, PredictiveScenarioSetRecord,
     PredictiveSimulationTier, PredictiveStressRunRecord, StaleTickerInfo,
-    PREDICTIVE_STRESS_DEFAULT_BATCH_SIZE, PREDICTIVE_STRESS_DEFAULT_HORIZON_WEEKS,
-    PREDICTIVE_STRESS_DISCLAIMER, PREDICTIVE_STRESS_SAMPLER_VERSION,
+    PREDICTIVE_RUN_STORAGE_VERSION, PREDICTIVE_STRESS_DEFAULT_BATCH_SIZE,
+    PREDICTIVE_STRESS_DEFAULT_HORIZON_WEEKS, PREDICTIVE_STRESS_DISCLAIMER,
+    PREDICTIVE_STRESS_SAMPLER_VERSION,
 };
 use nami_core::universe::factor_universe_version;
 use nami_core::wealth::{
@@ -343,10 +346,13 @@ async fn load_aligned_market_context(
     }
 
     // Fail-open regime indicators for VIX / TNX context in snapshot summary (zero holdings!).
+    // Respect `as_of` date so backdated runs never leak live VIX/TNX or live FX!
+    let live_as_of = latest_market_date();
+    let is_backdated = as_of < live_as_of;
     let regime_opt = state
         .deps
         .warm_cache
-        .get_regime_indicators(52, state.deps.market.as_ref())
+        .get_regime_indicators_for_date(52, as_of, state.deps.market.as_ref())
         .await;
     let latest_col = |mat: &TimeSeriesMatrix, col: &str| -> Option<f64> {
         let ci = mat.col_index(col)?;
@@ -367,7 +373,7 @@ async fn load_aligned_market_context(
     let fx_disp = state
         .deps
         .warm_cache
-        .get_display_fx_rates(None, state.deps.market.as_ref())
+        .get_display_fx_rates(is_backdated.then_some(as_of), state.deps.market.as_ref())
         .await;
     let usdjpy_spot = fx_disp.rates.get("JPY").copied();
     let curated_status = state.deps.warm_cache.curated_factor_status().await;
@@ -417,6 +423,11 @@ pub async fn estimate_refresh(
     input: &EstimateRefreshInput,
 ) -> std::result::Result<PredictiveCostEstimate, ApiError> {
     require_feature_enabled(state)?;
+    if !input.horizon_weeks.is_finite() || input.horizon_weeks < 1.0 {
+        return Err(ApiError::unprocessable(
+            "horizon_weeks must be >= 1.0 (weekly calibration never infers sub-weekly risk).",
+        ));
+    }
     let mkt = load_aligned_market_context(state, input.as_of_date).await?;
     let req = RefreshScenarioSetRequest {
         owner_id: owner_id.to_string(),
@@ -692,7 +703,8 @@ fn apply_hypothetical_edits_in_memory(
     reporting_currency: &str,
     fx_rates_to_reporting: &IndexMap<String, f64>,
     price_by_ticker_reporting: &HashMap<String, f64>,
-) -> (Vec<SimulationPositionInput>, f64) {
+    catalog: &[nami_core::wealth::InstrumentRecord],
+) -> std::result::Result<(Vec<SimulationPositionInput>, f64), ApiError> {
     let mut positions = base_positions.to_vec();
     let rep_up = reporting_currency.trim().to_ascii_uppercase();
 
@@ -718,24 +730,27 @@ fn apply_hypothetical_edits_in_memory(
                 w_delta * base_nav.abs()
             }
             "add_shares" => {
-                let px_rep = price_by_ticker_reporting
-                    .get(&ticker)
-                    .copied()
-                    .unwrap_or(100.0);
+                let px_rep = *price_by_ticker_reporting.get(&ticker).ok_or_else(|| {
+                    ApiError::unprocessable(format!(
+                        "Cannot evaluate add_shares for '{ticker}': no market mark available on the simulation date (provide notional_reporting or a priced ticker instead of inventing a placeholder price)."
+                    ))
+                })?;
                 edit.quantity_delta.unwrap_or(0.0).abs() * px_rep
             }
             "remove_shares" => {
-                let px_rep = price_by_ticker_reporting
-                    .get(&ticker)
-                    .copied()
-                    .unwrap_or(100.0);
+                let px_rep = *price_by_ticker_reporting.get(&ticker).ok_or_else(|| {
+                    ApiError::unprocessable(format!(
+                        "Cannot evaluate remove_shares for '{ticker}': no market mark available on the simulation date."
+                    ))
+                })?;
                 -(edit.quantity_delta.unwrap_or(0.0).abs() * px_rep)
             }
             "set_shares" => {
-                let px_rep = price_by_ticker_reporting
-                    .get(&ticker)
-                    .copied()
-                    .unwrap_or(100.0);
+                let px_rep = *price_by_ticker_reporting.get(&ticker).ok_or_else(|| {
+                    ApiError::unprocessable(format!(
+                        "Cannot evaluate set_shares for '{ticker}': no market mark available on the simulation date."
+                    ))
+                })?;
                 let target_mv = edit.target_quantity.unwrap_or(0.0) * px_rep;
                 let existing_mv: f64 = positions
                     .iter()
@@ -759,9 +774,23 @@ fn apply_hypothetical_edits_in_memory(
         {
             existing.market_value_reporting += delta_mv;
         } else {
+            // Resolve built-in/custom catalog risk proxy for newly added What-If instruments
+            let inst = resolve_instrument(None, &ticker, &ticker, None, catalog);
             let mut pw = IndexMap::new();
+            let mut hedged_to = None;
             if !is_cash && !ticker.is_empty() {
-                pw.insert(ticker.clone(), 1.0);
+                if let Some(i) = inst {
+                    if !i.risk_proxy.proxy_weights.is_empty() {
+                        pw = i.risk_proxy.proxy_weights.clone();
+                        if i.risk_proxy.currency_hedged {
+                            hedged_to = i.risk_proxy.hedge_currency.clone();
+                        }
+                    } else {
+                        pw.insert(i.ticker.to_ascii_uppercase(), 1.0);
+                    }
+                } else {
+                    pw.insert(ticker.clone(), 1.0);
+                }
             }
             positions.push(SimulationPositionInput {
                 position_id: format!("whatif_{ei}_{ticker}"),
@@ -770,20 +799,22 @@ fn apply_hypothetical_edits_in_memory(
                 } else {
                     ticker
                 },
-                name: format!("Hypothetical {}", edit.ticker),
+                name: inst
+                    .map(|i| format!("Hypothetical {}", i.name))
+                    .unwrap_or_else(|| format!("Hypothetical {}", edit.ticker)),
                 currency: edit_ccy,
                 market_value_reporting: delta_mv,
                 is_cash_like: is_cash,
                 is_excluded: false,
                 proxy_weights: pw,
-                currency_hedged_to: None,
+                currency_hedged_to: hedged_to,
                 tags: edit.tags.clone(),
             });
         }
     }
 
     let after_nav: f64 = positions.iter().map(|p| p.market_value_reporting).sum();
-    (positions, after_nav)
+    Ok((positions, after_nav))
 }
 
 async fn execute_simulation_run(
@@ -895,14 +926,27 @@ async fn execute_simulation_run_inner(
         all_fx_currencies.insert(reporting_ccy.clone());
     }
 
+    let mut primary_val_manifest: Option<nami_core::wealth::RunManifest> = None;
     for (bi, raw_sel) in args.selectors.iter().enumerate() {
         let mut sel = raw_sel.clone();
         sel.reporting_currency = Some(reporting_ccy.clone());
-        if sel.as_of_date.is_none() {
-            sel.as_of_date = Some(mkt.as_of_date);
+        match sel.as_of_date {
+            Some(d) if d > mkt.as_of_date => {
+                return Err(ApiError::unprocessable(format!(
+                    "Selector as_of_date ({d}) cannot be later than simulation market as_of_date ({}).",
+                    mkt.as_of_date
+                )));
+            }
+            None => {
+                sel.as_of_date = Some(mkt.as_of_date);
+            }
+            _ => {}
         }
         let (resolved, val) =
             wealth_service::evaluate_selector_mtm(state, &sel, HashMap::new()).await?;
+        if primary_val_manifest.is_none() {
+            primary_val_manifest = val.run_manifest.clone();
+        }
 
         let book_id = sel
             .group_id
@@ -1051,6 +1095,59 @@ async fn execute_simulation_run_inner(
         // Prepare non-destructive What-If variant if hypothetical edits were requested.
         let mut what_if_variants = Vec::new();
         if !args.hypothetical_edits.is_empty() {
+            // Fetch live/dated market prices for any share-edited tickers not already in the book!
+            let missing_edit_tks: Vec<String> = args
+                .hypothetical_edits
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.action.trim().to_ascii_lowercase().as_str(),
+                        "add_shares" | "remove_shares" | "set_shares"
+                    )
+                })
+                .map(|e| e.ticker.trim().to_ascii_uppercase())
+                .filter(|t| {
+                    !t.is_empty() && t != CASH_TICKER && !price_by_ticker_rep.contains_key(t)
+                })
+                .collect();
+            if !missing_edit_tks.is_empty() {
+                let px_start = mkt.as_of_date - Duration::days(14);
+                let px_end = mkt.as_of_date + Duration::days(1);
+                if let Ok(mat) = state
+                    .deps
+                    .market
+                    .fetch_daily_prices(
+                        &missing_edit_tks,
+                        Some(px_start),
+                        Some(px_end),
+                        None,
+                        false,
+                    )
+                    .await
+                {
+                    let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied().unwrap_or(1.0);
+                    for tk in &missing_edit_tks {
+                        if let Some(vals) = mat.col_values(tk) {
+                            if let Some(px) = vals
+                                .iter()
+                                .zip(mat.dates.iter())
+                                .rev()
+                                .find(|(v, d)| **d <= mkt.as_of_date && v.is_finite() && **v > 0.0)
+                                .map(|(v, _)| *v)
+                            {
+                                let q_ccy = nami_data::fx::currency_for_ticker(tk);
+                                let maj_ccy = nami_data::fx::major_currency(q_ccy);
+                                let fx = val
+                                    .fx_rates_to_reporting
+                                    .get(maj_ccy)
+                                    .copied()
+                                    .unwrap_or(if maj_ccy == "USD" { usd_to_rep } else { 1.0 });
+                                price_by_ticker_rep.insert(tk.clone(), px * fx);
+                            }
+                        }
+                    }
+                }
+            }
             let (after_positions, after_nav) = apply_hypothetical_edits_in_memory(
                 &sim_positions,
                 val.nav,
@@ -1058,7 +1155,8 @@ async fn execute_simulation_run_inner(
                 &reporting_ccy,
                 &val.fx_rates_to_reporting,
                 &price_by_ticker_rep,
-            );
+                &catalog,
+            )?;
             for p in &after_positions {
                 if !p.is_cash_like && !p.is_excluded {
                     for t in p.proxy_weights.keys() {
@@ -1292,15 +1390,24 @@ async fn execute_simulation_run_inner(
                 });
             }
         }
+        let mut what_if_excluded_tickers: Vec<String> = Vec::new();
         for v in &mut what_if_variants {
             for p in &mut v.after_positions {
-                if !p.is_cash_like
-                    && !p.is_excluded
-                    && p.proxy_weights
+                if !p.is_cash_like && !p.is_excluded {
+                    let miss: Vec<String> = p
+                        .proxy_weights
                         .keys()
-                        .any(|t| missing_history_map.contains_key(t))
-                {
-                    p.is_excluded = true;
+                        .filter(|t| missing_history_map.contains_key(*t))
+                        .cloned()
+                        .collect();
+                    if !miss.is_empty() {
+                        p.is_excluded = true;
+                        for ml in miss {
+                            if !what_if_excluded_tickers.contains(&ml) {
+                                what_if_excluded_tickers.push(ml);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1335,6 +1442,13 @@ async fn execute_simulation_run_inner(
             warnings.push(format!(
                 "{:.1}% of gross book exposure is excluded (unmodeled or insufficient history) and contributes 0 modeled stress return.",
                 excluded_pct * 100.0
+            ));
+        }
+        if !what_if_excluded_tickers.is_empty() {
+            warnings.push(format!(
+                "Hypothetical What-If ticker(s) {} have < {} weeks of return history and were excluded from simulated stress returns.",
+                what_if_excluded_tickers.join(", "),
+                MIN_REGRESSION_WEEKS
             ));
         }
 
@@ -1434,6 +1548,7 @@ async fn execute_simulation_run_inner(
         num_paths: args.num_paths,
         batch_size: args.batch_size,
         seed: args.seed,
+        seed_str: Some(args.seed.to_string()),
         reporting_currency: reporting_ccy.clone(),
         threshold_losses_pct: if args.threshold_losses_pct.is_empty() {
             vec![0.02, 0.05, 0.10, 0.20]
@@ -1489,11 +1604,30 @@ async fn execute_simulation_run_inner(
     let run_id = format!("psrun_{}", Uuid::new_v4().simple());
     let created_at = Utc::now();
 
-    let record = PredictiveStressRunRecord {
+    let run_manifest = primary_val_manifest.map(|mut vm| {
+        vm.effective_factor_date = Some(mkt.snapshot_summary.latest_factor_date.clone());
+        vm.curated_snapshot_as_of = mkt.snapshot_summary.curated_snapshot_as_of.clone();
+        vm.market_snapshot_id = Some(mkt.snapshot_summary.market_snapshot_id.clone());
+        if let Some(ref pricing_d) = vm.effective_pricing_date {
+            if pricing_d != &mkt.snapshot_summary.latest_factor_date {
+                let note = format!(
+                    "Weekly factor bar ({}) differs from daily MTM close ({}); both dates are preserved explicitly.",
+                    mkt.snapshot_summary.latest_factor_date, pricing_d
+                );
+                if !vm.assumptions.iter().any(|a| a == &note) {
+                    vm.assumptions.push(note);
+                }
+            }
+        }
+        vm
+    });
+
+    let mut record = PredictiveStressRunRecord {
         id: run_id.clone(),
         job_id: job_id.to_string(),
         owner_id: owner_id.to_string(),
         created_at,
+        storage_version: Some(PREDICTIVE_RUN_STORAGE_VERSION),
         mode: args.mode,
         scenario_set_id: args.scenario_set.as_ref().map(|s| s.id.clone()),
         market_snapshot_id: mkt.snapshot_summary.market_snapshot_id.clone(),
@@ -1505,6 +1639,10 @@ async fn execute_simulation_run_inner(
         prompt_version: args.scenario_set.as_ref().map(|s| s.prompt_version.clone()),
         sampler_version: PREDICTIVE_STRESS_SAMPLER_VERSION.to_string(),
         seed: args.seed,
+        seed_str: Some(args.seed.to_string()),
+        exact_replay_available: Some(true),
+        integrity_warnings: Vec::new(),
+        raw_preserved_fields: None,
         settings: run_settings,
         books: sim_out.books,
         books_overlap: sim_out.books_overlap,
@@ -1518,7 +1656,9 @@ async fn execute_simulation_run_inner(
         peak_batch_memory_bytes: sim_out.peak_batch_memory_bytes,
         excluded_from_automated_optimization: true,
         disclaimer: PREDICTIVE_STRESS_DISCLAIMER.to_string(),
+        run_manifest,
     };
+    populate_v2_seed_metadata(&mut record);
 
     state
         .store
@@ -1526,11 +1666,24 @@ async fn execute_simulation_run_inner(
         .await
         .map_err(map_store_error)?;
 
-    // Record walk-forward forecast ledger entries for later realized-outcome backtesting.
+    // Record walk-forward forecast ledger entries for later realized-outcome backtesting,
+    // strictly deduplicated by (book_id, forecast_date) so repeated runs never inflate sample size!
+    let existing_forecasts = state
+        .store
+        .list_predictive_forecasts(owner_id, 250)
+        .await
+        .unwrap_or_default();
+    let existing_keys: HashSet<(String, String)> = existing_forecasts
+        .into_iter()
+        .map(|f| (f.book_id, f.forecast_date))
+        .collect();
     let target_end = (mkt.as_of_date + Duration::days(7))
         .format("%Y-%m-%d")
         .to_string();
     for book in &record.books {
+        if existing_keys.contains(&(book.book_id.clone(), record.market_as_of_date.clone())) {
+            continue;
+        }
         let f_rec = PredictiveForecastRecord {
             id: format!("psfc_{}", Uuid::new_v4().simple()),
             owner_id: owner_id.to_string(),
@@ -1703,6 +1856,211 @@ pub async fn list_runs(
         .map_err(map_store_error)
 }
 
+pub async fn list_runs_with_diagnostics(
+    state: &AppState,
+    owner_id: &str,
+    limit: usize,
+) -> std::result::Result<PredictiveRunHistoryReport, ApiError> {
+    require_feature_enabled(state)?;
+    state
+        .store
+        .list_predictive_stress_runs_with_diagnostics(owner_id, limit.clamp(1, 100))
+        .await
+        .map_err(map_store_error)
+}
+
+/// Reversible, idempotent offline repair for persisted predictive stress runs.
+///
+/// - When `dry_run == true`, makes ZERO writes and reports exact counts of already-v2,
+///   losslessly upgradeable, unrecoverable-float, and structurally malformed docs.
+/// - When `dry_run == false`, snapshots every modified document's exact raw JSON into a
+///   persisted `PredictiveRunRepairBackup` before upgrading lossless docs to `v2` (`seed_str`
+///   and `__nami_u64`) and tagging unrecoverable-float docs explicitly WITHOUT fabricating fake
+///   exact seeds. Running a second time is strictly idempotent (`upgraded_lossless == 0`).
+pub async fn repair_runs(
+    state: &AppState,
+    owner_id: &str,
+    dry_run: bool,
+    ctx: Option<&RequestContext>,
+) -> std::result::Result<PredictiveRunRepairReport, ApiError> {
+    require_feature_enabled(state)?;
+    let raw_docs = state
+        .store
+        .list_raw_predictive_stress_run_docs(owner_id)
+        .await
+        .map_err(map_store_error)?;
+
+    let mut report = PredictiveRunRepairReport {
+        dry_run,
+        backup_id: None,
+        scanned: raw_docs.len(),
+        already_v2: 0,
+        upgraded_lossless: 0,
+        flagged_unrecoverable: 0,
+        malformed_unrepairable: 0,
+        items: Vec::with_capacity(raw_docs.len()),
+    };
+
+    let mut original_backup_docs: IndexMap<String, Value> = IndexMap::new();
+    let mut updates: Vec<(String, PredictiveStressRunRecord)> = Vec::new();
+
+    for (id, raw_doc) in raw_docs {
+        let already_v2_ver = raw_doc
+            .get("storage_version")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v >= PREDICTIVE_RUN_STORAGE_VERSION as u64);
+        match decode_predictive_run_json(raw_doc.clone()) {
+            Ok(mut decoded) => {
+                let is_unrec = decoded.exact_replay_available == Some(false);
+                if already_v2_ver && !is_unrec {
+                    report.already_v2 += 1;
+                    report.items.push(PredictiveRunRepairItem {
+                        id,
+                        status: "already_v2".to_string(),
+                        detail: "Already stored in lossless v2 format.".to_string(),
+                        affected_fields: Vec::new(),
+                    });
+                } else if already_v2_ver && is_unrec {
+                    // Already flagged as unrecoverable in v2 -> idempotent no-op.
+                    report.already_v2 += 1;
+                    report.items.push(PredictiveRunRepairItem {
+                        id,
+                        status: "already_v2".to_string(),
+                        detail:
+                            "Unrecoverable legacy float seed already preserved and flagged in v2."
+                                .to_string(),
+                        affected_fields: decoded
+                            .raw_preserved_fields
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .map(|m| m.keys().cloned().collect())
+                            .unwrap_or_default(),
+                    });
+                } else {
+                    populate_v2_seed_metadata(&mut decoded);
+                    if is_unrec {
+                        report.flagged_unrecoverable += 1;
+                        let fields: Vec<String> = decoded
+                            .raw_preserved_fields
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .map(|m| m.keys().cloned().collect())
+                            .unwrap_or_default();
+                        report.items.push(PredictiveRunRepairItem {
+                            id: id.clone(),
+                            status: "flagged_unrecoverable".to_string(),
+                            detail: "Preserved original rounded float seed and marked exact replay unavailable without fabricating a u64.".to_string(),
+                            affected_fields: fields,
+                        });
+                    } else {
+                        report.upgraded_lossless += 1;
+                        report.items.push(PredictiveRunRepairItem {
+                            id: id.clone(),
+                            status: "upgraded_lossless".to_string(),
+                            detail: "Losslessly upgraded to v2 exact decimal seed_str + __nami_u64 encoding.".to_string(),
+                            affected_fields: vec!["seed_str".to_string()],
+                        });
+                    }
+                    original_backup_docs.insert(id.clone(), raw_doc);
+                    updates.push((id, decoded));
+                }
+            }
+            Err(damaged) => {
+                report.malformed_unrepairable += 1;
+                report.items.push(PredictiveRunRepairItem {
+                    id,
+                    status: "malformed_unrepairable".to_string(),
+                    detail: damaged.reason,
+                    affected_fields: damaged.affected_fields,
+                });
+            }
+        }
+    }
+
+    if !dry_run && !updates.is_empty() {
+        let backup_id = format!("psrep_{}", Uuid::new_v4().simple());
+        let backup = PredictiveRunRepairBackup {
+            backup_id: backup_id.clone(),
+            owner_id: owner_id.to_string(),
+            created_at: Utc::now(),
+            original_docs: original_backup_docs,
+        };
+        state
+            .store
+            .save_predictive_run_repair_backup(&backup)
+            .await
+            .map_err(map_store_error)?;
+        for (_id, rec) in updates {
+            state
+                .store
+                .save_predictive_stress_run(&rec)
+                .await
+                .map_err(map_store_error)?;
+        }
+        report.backup_id = Some(backup_id.clone());
+        state
+            .audit(
+                "predictive_stress.repair_runs",
+                "predictive_stress_run",
+                Some(backup_id),
+                ctx,
+            )
+            .await;
+    }
+
+    Ok(report)
+}
+
+/// Revert a previous non-dry-run predictive stress repair from its persisted raw backup.
+pub async fn revert_run_repair(
+    state: &AppState,
+    owner_id: &str,
+    backup_id: &str,
+    ctx: Option<&RequestContext>,
+) -> std::result::Result<PredictiveRunRepairReport, ApiError> {
+    require_feature_enabled(state)?;
+    let backup = state
+        .store
+        .get_predictive_run_repair_backup(backup_id, owner_id)
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("Predictive repair backup '{backup_id}' not found."))
+        })?;
+    let mut items = Vec::with_capacity(backup.original_docs.len());
+    for (id, raw_doc) in &backup.original_docs {
+        state
+            .store
+            .put_raw_predictive_stress_run_doc(id, raw_doc)
+            .await
+            .map_err(map_store_error)?;
+        items.push(PredictiveRunRepairItem {
+            id: id.clone(),
+            status: "reverted".to_string(),
+            detail: format!("Restored original raw document from backup '{backup_id}'."),
+            affected_fields: Vec::new(),
+        });
+    }
+    state
+        .audit(
+            "predictive_stress.revert_repair",
+            "predictive_stress_run",
+            Some(backup_id.to_string()),
+            ctx,
+        )
+        .await;
+    Ok(PredictiveRunRepairReport {
+        dry_run: false,
+        backup_id: Some(backup_id.to_string()),
+        scanned: items.len(),
+        already_v2: 0,
+        upgraded_lossless: 0,
+        flagged_unrecoverable: 0,
+        malformed_unrepairable: 0,
+        items,
+    })
+}
+
 pub async fn get_run(
     state: &AppState,
     owner_id: &str,
@@ -1755,6 +2113,40 @@ pub async fn record_forecast_outcome(
             "realized_loss_pct must be a finite decimal loss within [-10.0, 10.0].",
         ));
     }
+    // Enforce walk-forward integrity: refuse premature outcomes before target_end_date
+    // and refuse silent overwrite of an already-recorded realization.
+    let existing_list = state
+        .store
+        .list_predictive_forecasts(owner_id, 250)
+        .await
+        .map_err(map_store_error)?;
+    let target_rec = existing_list
+        .into_iter()
+        .find(|f| f.id == input.forecast_id)
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "Forecast record '{}' not found for current owner.",
+                input.forecast_id
+            ))
+        })?;
+    if target_rec.realized_loss_pct.is_some() {
+        return Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "outcome_already_recorded",
+            format!(
+                "Forecast '{}' already has a recorded realized outcome; walk-forward ledger entries are immutable once settled.",
+                input.forecast_id
+            ),
+        ));
+    }
+    if let Ok(target_end) = NaiveDate::parse_from_str(&target_rec.target_end_date, "%Y-%m-%d") {
+        let latest = latest_market_date();
+        if target_end > latest {
+            return Err(ApiError::unprocessable(format!(
+                "Cannot record realized outcome before forecast window ends ({target_end}; latest closed market date is {latest})."
+            )));
+        }
+    }
     let updated = state
         .store
         .update_predictive_forecast_outcome(&input.forecast_id, owner_id, input.realized_loss_pct)
@@ -1804,19 +2196,28 @@ pub async fn export_run_csv(
     let run = get_run(state, owner_id, run_id).await?;
     let mut lines = Vec::new();
     lines.push(
-        "run_id,mode,market_as_of_date,seed,num_paths,book_name,currency,metric_kind,label,is_predictive_var,var_95_pct,var_95_reporting,es_95_pct,es_95_reporting,var_99_pct,var_99_reporting,es_99_pct,es_99_reporting,rep_tail_path_index"
+        "run_id,mode,market_as_of_date,seed_exact,num_paths,book_name,currency,metric_kind,label,is_predictive_var,var_95_pct,var_95_reporting,es_95_pct,es_95_reporting,var_99_pct,var_99_reporting,es_99_pct,es_99_reporting,rep_tail_path_index,rep_tail_seed_exact,rep_tail_replay_exact,rep_tail_raw_unrecoverable_seed"
             .to_string(),
     );
+    let run_seed_exact = run.seed_str.clone().unwrap_or_else(|| run.seed.to_string());
     let push_row = |lines: &mut Vec<String>,
                     book_name: &str,
                     ccy: &str,
                     m: &nami_core::predictive_stress::DistributionRiskMetrics| {
+        let rp = &m.representative_tail_path;
+        let rp_exact = rp.replay_exact.unwrap_or(true);
+        let rp_seed_exact = if rp_exact {
+            rp.seed_str.clone().unwrap_or_else(|| rp.seed.to_string())
+        } else {
+            String::new()
+        };
+        let rp_raw_unrec = rp.raw_unrecoverable_seed.as_deref().unwrap_or("");
         lines.push(format!(
-            "{},{:?},{},{},{},{},{},{},{},{},{:.6},{:.2},{:.6},{:.2},{:.6},{:.2},{:.6},{:.2},{}",
+            "{},{:?},{},{},{},{},{},{},{},{},{:.6},{:.2},{:.6},{:.2},{:.6},{:.2},{:.6},{:.2},{},{},{},{}",
             csv_cell(&run.id),
             run.mode,
             csv_cell(&run.market_as_of_date),
-            run.seed,
+            csv_cell(&run_seed_exact),
             m.num_paths,
             csv_cell(book_name),
             csv_cell(ccy),
@@ -1831,7 +2232,10 @@ pub async fn export_run_csv(
             m.var_99_reporting,
             m.es_99_pct,
             m.es_99_reporting,
-            m.representative_tail_path.path_index,
+            rp.path_index,
+            csv_cell(&rp_seed_exact),
+            rp_exact,
+            csv_cell(rp_raw_unrec),
         ));
     };
     for book in &run.books {

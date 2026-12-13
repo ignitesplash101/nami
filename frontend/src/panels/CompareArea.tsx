@@ -27,6 +27,19 @@ function signedPct(value: number): string {
   return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
 }
 
+function signedPp(value: number): string {
+  const pp = value * 100;
+  return `${pp > 0 ? "+" : ""}${pp.toFixed(1)} pp`;
+}
+
+function entryOptionLabel(item: SessionRunEntry, fallbackCcy: string): string {
+  const res = item.envelope.result;
+  const book = res.portfolio_name || res.portfolio_key || "Book";
+  const date = res.market_date || "";
+  const ccy = res.reporting_currency || fallbackCcy;
+  return `${item.label} · ${book}${date ? ` · ${date}` : ""} · ${ccy} (${signedPct(res.portfolio_pnl.total_pnl)})`;
+}
+
 /** Client-side side-by-side scenario comparison studio. Lazy-loaded via React.lazy
  * from App.tsx so it adds zero bytes to the initial JS bundle. */
 export function CompareArea({
@@ -148,7 +161,20 @@ export function CompareArea({
   const pnlA = resA.portfolio_pnl.total_pnl;
   const pnlB = resB.portfolio_pnl.total_pnl;
   const deltaPnl = pnlB - pnlA;
-  const currency = displayCurrency ?? resA.reporting_currency ?? "USD";
+  const ccyA = resA.reporting_currency ?? displayCurrency ?? "USD";
+  const ccyB = resB.reporting_currency ?? displayCurrency ?? "USD";
+  const sameBook =
+    resA.portfolio_key === resB.portfolio_key &&
+    resA.portfolio_name === resB.portfolio_name;
+  const sameDate = resA.market_date === resB.market_date;
+  const sameCurrency = ccyA === ccyB;
+  // Never multiply Run A's return by Run B's NAV or an unrelated active-scope NAV.
+  const navA = resA.portfolio_nav ?? (sameBook ? nav : null);
+  const navB = resB.portfolio_nav ?? (sameBook ? nav : null);
+  const comparableNav =
+    sameCurrency && navA != null && navB != null && Math.abs(navA - navB) <= Math.max(1, navA * 1e-4)
+      ? navA
+      : null;
 
   return (
     <section className="compare-area" aria-label={t("Compare")}>
@@ -157,7 +183,7 @@ export function CompareArea({
           <div>
             <h2>{t("Side-by-side comparison")}</h2>
             <p className="muted card-subtitle">
-              {lang === "ja" ? "今回の実行結果とブラウザに保存したシナリオから選んでください。" : "Choose two runs from this session or scenarios saved in this browser."}
+              {lang === "ja" ? "今回の実行結果とブラウザに保存したシナリオから選んでください。リターン差はパーセントポイント（pp）表示です。" : "Choose two runs from this session or saved library. Return differences are shown in percentage points (pp)."}
             </p>
           </div>
           <button
@@ -181,11 +207,14 @@ export function CompareArea({
               <select value={entryA.id} onChange={(e) => setSelectedA(e.target.value)}>
                 {combinedHistory.map((item) => (
                   <option key={item.id} value={item.id}>
-                    {item.label} ({signedPct(item.envelope.result.portfolio_pnl.total_pnl)})
+                    {entryOptionLabel(item, displayCurrency ?? "USD")}
                   </option>
                 ))}
               </select>
             </label>
+            <div className="muted" style={{ fontSize: "0.75rem" }}>
+              <strong>{resA.portfolio_name}</strong> · <code>{resA.market_date}</code> · {ccyA}
+            </div>
             <button
               type="button"
               className="ghost-button compare-open-btn"
@@ -201,11 +230,14 @@ export function CompareArea({
               <select value={entryB.id} onChange={(e) => setSelectedB(e.target.value)}>
                 {combinedHistory.map((item) => (
                   <option key={item.id} value={item.id}>
-                    {item.label} ({signedPct(item.envelope.result.portfolio_pnl.total_pnl)})
+                    {entryOptionLabel(item, displayCurrency ?? "USD")}
                   </option>
                 ))}
               </select>
             </label>
+            <div className="muted" style={{ fontSize: "0.75rem" }}>
+              <strong>{resB.portfolio_name}</strong> · <code>{resB.market_date}</code> · {ccyB}
+            </div>
             <button
               type="button"
               className="ghost-button compare-open-btn"
@@ -216,33 +248,49 @@ export function CompareArea({
           </div>
         </div>
 
+        {!sameBook || !sameDate || !sameCurrency ? (
+          <div className="wm-alert" role="status" style={{ marginTop: 10 }}>
+            {lang === "ja"
+              ? `比較条件の差異: ${!sameBook ? `ブック (${resA.portfolio_name} vs ${resB.portfolio_name}) ` : ""}${!sameDate ? `基準日 (${resA.market_date} vs ${resB.market_date}) ` : ""}${!sameCurrency ? `通貨 (${ccyA} vs ${ccyB})` : ""}。各結果の金額はそれぞれの保存基準NAVで表示しています。`
+              : `Comparison basis differs: ${!sameBook ? `book (${resA.portfolio_name} vs ${resB.portfolio_name}) ` : ""}${!sameDate ? `date (${resA.market_date} vs ${resB.market_date}) ` : ""}${!sameCurrency ? `currency (${ccyA} vs ${ccyB})` : ""}. Monetary amounts use each run's own pinned NAV.`}
+          </div>
+        ) : null}
+
         <div className="compare-kpi-grid">
           <div className="compare-kpi">
-            <span className="compare-kpi-label">{t("Scenario A")} · {t("Portfolio P&L")}</span>
+            <span className="compare-kpi-label">
+              {t("Scenario A")} · {resA.portfolio_name} ({resA.market_date})
+            </span>
             <strong className={pnlA < 0 ? "down" : "up"}>{signedPct(pnlA)}</strong>
-            {nav != null ? (
+            {navA != null ? (
               <span className="muted">
-                {formatSignedCurrency(pnlA * nav, currency)} → {formatCurrency(nav * (1 + pnlA), currency)}
+                {formatSignedCurrency(pnlA * navA, ccyA)} → {formatCurrency(navA * (1 + pnlA), ccyA)}
               </span>
             ) : null}
           </div>
           <div className="compare-kpi">
-            <span className="compare-kpi-label">{t("Scenario B")} · {t("Portfolio P&L")}</span>
+            <span className="compare-kpi-label">
+              {t("Scenario B")} · {resB.portfolio_name} ({resB.market_date})
+            </span>
             <strong className={pnlB < 0 ? "down" : "up"}>{signedPct(pnlB)}</strong>
-            {nav != null ? (
+            {navB != null ? (
               <span className="muted">
-                {formatSignedCurrency(pnlB * nav, currency)} → {formatCurrency(nav * (1 + pnlB), currency)}
+                {formatSignedCurrency(pnlB * navB, ccyB)} → {formatCurrency(navB * (1 + pnlB), ccyB)}
               </span>
             ) : null}
           </div>
           <div className="compare-kpi is-delta">
             <span className="compare-kpi-label">{t("Delta (B − A)")}</span>
             <strong className={deltaPnl < 0 ? "down" : deltaPnl > 0 ? "up" : ""}>
-              {signedPct(deltaPnl)}
+              {signedPp(deltaPnl)}
             </strong>
-            {nav != null ? (
-              <span className="muted">{formatSignedCurrency(deltaPnl * nav, currency)}</span>
-            ) : null}
+            {comparableNav != null ? (
+              <span className="muted">{formatSignedCurrency(deltaPnl * comparableNav, ccyA)}</span>
+            ) : (
+              <span className="muted">
+                {lang === "ja" ? "パーセントポイント差" : "Percentage-point spread"}
+              </span>
+            )}
           </div>
           <div className="compare-kpi">
             <span className="compare-kpi-label">{t("Active return")} / {t("Analog median")}</span>
@@ -256,6 +304,13 @@ export function CompareArea({
             </span>
           </div>
         </div>
+        {(ccyA !== "USD" || ccyB !== "USD") ? (
+          <p className="muted" style={{ marginTop: 8, fontSize: "0.75rem" }}>
+            {lang === "ja"
+              ? "※ 表示通貨への換算（静的なT-1レート換算）と、シナリオ内の為替ファクター（USDJPY等）のモデル変動は区別されています。"
+              : "Note: display currency translation (static T-1 FX conversion) is separate from modeled FX factor shocks (e.g., USDJPY) inside each scenario."}
+          </p>
+        ) : null}
       </div>
 
       <div className="compare-tables">
@@ -270,7 +325,7 @@ export function CompareArea({
                   <th className="num">{t("Shock B")}</th>
                   <th className="num">{t("Contrib A")}</th>
                   <th className="num">{t("Contrib B")}</th>
-                  <th className="num">{t("Delta (B − A)")}</th>
+                  <th className="num">{t("Delta (B − A)")} (pp)</th>
                 </tr>
               </thead>
               <tbody>
@@ -286,7 +341,7 @@ export function CompareArea({
                     <td className="num">{signedPct(row.cA)}</td>
                     <td className="num">{signedPct(row.cB)}</td>
                     <td className={`num ${row.delta < 0 ? "loss" : row.delta > 0 ? "gain" : ""}`}>
-                      {signedPct(row.delta)}
+                      {signedPp(row.delta)}
                     </td>
                   </tr>
                 ))}
@@ -304,7 +359,7 @@ export function CompareArea({
                   <th>{t("Ticker")}</th>
                   <th className="num">{t("Impact A")}</th>
                   <th className="num">{t("Impact B")}</th>
-                  <th className="num">{t("Delta (B − A)")}</th>
+                  <th className="num">{t("Delta (B − A)")} (pp)</th>
                 </tr>
               </thead>
               <tbody>
@@ -314,7 +369,7 @@ export function CompareArea({
                     <td className="num">{signedPct(row.a)}</td>
                     <td className="num">{signedPct(row.b)}</td>
                     <td className={`num ${row.delta < 0 ? "loss" : row.delta > 0 ? "gain" : ""}`}>
-                      {signedPct(row.delta)}
+                      {signedPp(row.delta)}
                     </td>
                   </tr>
                 ))}

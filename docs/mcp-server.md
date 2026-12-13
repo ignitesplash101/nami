@@ -36,16 +36,29 @@
 
 ---
 
-## Connecting a Remote MCP Client
+## Connecting & Refreshing a Remote MCP Client
 
 1. Add a custom remote MCP connector pointing to `https://<your-nami-host>/mcp`.
 2. Select **OAuth** authentication (the client discovers `/.well-known/oauth-protected-resource`, registers via `/oauth/register`, and opens `/oauth/authorize` in your browser).
-3. Enter your **nami admin passcode** on the consent screen and click **Authorize**.
+3. Enter your **nami admin passcode** (plus 6-digit TOTP code if `ADMIN_TOTP_SECRET` is set) on the consent screen and click **Authorize**.
 4. Verify by asking the client to list your portfolios (`list_portfolios`) or run a zero-LLM factor profile (`profile_portfolio`).
+
+### Refreshing a Stale Connector Tool Catalog (20 → 34 / 39 Tools)
+
+Remote MCP clients cache `initialize` and `tools/list` metadata per connector registration. If an existing connector still advertises an older 20-tool catalog or pre-Phase-70 `optimize_portfolio` schema (missing `group_id`, `household_constraints`, `share_rounding_mode`, or `reporting_currency`) after a server upgrade to `serverInfo.version = "0.3.0"`:
+
+1. **Before refresh (confirm server revision & live discovery):**
+   - Call `POST https://<your-nami-host>/mcp` with `initialize` (using an authorized Bearer token or checking `GET /api/status` + Cloud Run active revision) and verify `result.serverInfo.version == "0.3.0"`.
+   - Call `tools/list` directly and confirm `result.tools.length` is `34` (`PREDICTIVE_STRESS_ENABLED=false`) or `39` (`PREDICTIVE_STRESS_ENABLED=true`) with no `nextCursor`, and that `optimize_portfolio.inputSchema.properties` includes `group_id`, `dynamic_group_id`, `portfolio_ids`, `tag_filter`, `household_constraints`, `share_rounding_mode`, and `reporting_currency`.
+2. **Refresh or reconnect the client connector:**
+   - Open the remote client's connector settings for `nami`, click **Refresh** (to re-run `initialize` + `tools/list`), or **Disconnect → Remove → Re-add** `https://<your-nami-host>/mcp` via OAuth (`nami:admin` or required granular scopes) if the client caches tool schemas across token refreshes.
+   - Start a fresh chat session (existing threads may pin the previous tool snapshot).
+3. **After refresh (smoke check):**
+   - Confirm `manage_portfolio_groups`, `get_mtm_valuation`, `get_risk_analytics`, `optimize_portfolio` (with `group_id` + `household_constraints`), and `run_predictive_stress_baseline` (when enabled) are all visible and callable.
 
 ---
 
-## Tool Catalog (39 Tools Full Deploy — 34 Core/Wealth + 5 Predictive Stress VaR/ES)
+## Tool Catalog (39 Tools Full Deploy — 34 Core/Wealth + 5 Predictive Stress VaR/ES; `serverInfo.version = "0.3.0"`)
 
 Every analytical tool accepts the unified server-side selector (`portfolio_id`, `group_id`, `portfolio_ids`, `dynamic_group_id`, `tag_filter`, `position_ids`, `snapshot_id`, `portfolio_key`, `portfolio_holdings`, `reporting_currency`, `as_of_date`, `include_proxies`).
 
@@ -80,7 +93,7 @@ Every analytical tool accepts the unified server-side selector (`portfolio_id`, 
 | `optimize_portfolio` | Factor-risk & stress-aware portfolio optimizer across 6 goal-first presets, candidate hedge sleeves, household guardrails (`preserve_wrappers`, `tag_bounds`, `owner_isolation`, `available_cash_only`), executable share rounding (`integer`, `exchange_lot` 100-share JP/SG/HK lots, `fractional`), post-rounding vol/stress verification, 7-point frontier, and exact Buy/Sell share trade sheet |
 | `manage_optimizations` | Persist, inspect, compare, compute live allocation drift + rebalancing shares, and save separate target portfolios (`list`, `get`, `save`, `delete`, `drift`, `save_target`) |
 | `simulate_what_if` | Non-destructive What-If trade, cashflow, FX override, and price-shock simulator (`simulate`, `list`, `save`, `delete`) |
-| `reconcile_portfolio_data` | Dry-run-first multi-source import & reconciliation (`csv`, `tsv`, `rakuten`, `fsm_one`, `money_forward`, `crypto_balance`, `manual_proposal`) with cross-source duplicate prevention |
+| `reconcile_portfolio_data` | Dry-run-first multi-source import, reconciliation (`csv`, `tsv`, `rakuten`, `fsm_one`, `money_forward`, `crypto_balance`, `manual_proposal`) with cross-source duplicate prevention, and reversible legacy household migration (`migration_preview`, `migration_apply`, `migration_revert`) |
 | `generate_portfolio_report` | Consolidated household balance sheet & investment report (MTM, risk, performance, stress pack, summary) |
 
 ### Grounded LLM Stress Analysis (Metered, Privacy-Mode Capable)
@@ -108,13 +121,20 @@ Hidden from `tools/list` and blocked on direct calls whenever `PREDICTIVE_STRESS
 
 | Tool | Scope | Paid AI? | Purpose |
 | --- | --- | --- | --- |
-| `predictive_stress_read` | `portfolio:read` | **No ($0)** | Read status/budget, pre-dispatch cost estimate, scenario sets, saved runs, CSV/JSON exports, job status, and walk-forward forecast stats |
+| `predictive_stress_read` | `portfolio:read` | **No ($0)** | Read status/budget, pre-dispatch cost estimate, scenario sets, lossless v2 saved runs (`list_runs` isolates damaged legacy float records without HTTP 503), CSV/JSON exports, job status, walk-forward forecast stats, and reversible dry-run/apply/revert run repair (`repair_runs` / `revert_repair`) |
 | `run_predictive_stress_baseline` | `analytics:run` | **No ($0)** | Run 1-week FHS statistical baseline across single/multi-book selectors and optional non-destructive Before/After edits |
 | `refresh_predictive_stress_scenarios` | `scenario:run` | **Yes** (or `$0` with `use_fallback_no_ai=true`) | Explicitly generate & validate a coherent macro scenario set (zero holdings/PII in prompt, fail-closed dual budget caps, concurrent dedup) |
 | `replay_predictive_stress` | `analytics:run` | **No ($0)** | Deterministically replay a saved scenario set on seeded shared paths (`10k`/`100k`), returning baseline + conditional quantiles + tail drivers |
 | `record_predictive_stress_outcome` | `analytics:run` | **No ($0)** | Record realized 1-week portfolio loss against a saved forecast to update walk-forward Wilson CIs & breach clustering |
 
-See [docs/predictive-stress-testing.md](predictive-stress-testing.md), [docs/feature-parity-matrix.md](feature-parity-matrix.md), and [docs/security-operations.md](security-operations.md) for the complete operating runbook, parity matrix, and security controls.
+See [docs/predictive-stress-testing.md](predictive-stress-testing.md), [docs/personal-wealth.md](personal-wealth.md), [docs/feature-parity-matrix.md](feature-parity-matrix.md), and [docs/security-operations.md](security-operations.md) for the complete operating runbooks, parity matrix, and security controls.
+
+### Admin-Only Personal Financial Planning (`PERSONAL_WEALTH_ENABLED`, default `false`)
+Hidden from `tools/list`, `resources/list`, and `prompts/list` and blocked on direct calls whenever `PERSONAL_WEALTH_ENABLED=false` (independent of `PREDICTIVE_STRESS_ENABLED`). Across all 4 flag combinations at server version `0.3.0`, `tools/list` exposes `34` (both off), `39` (Predictive Stress on), `54` (Personal Wealth on), or `59` (both on) tools. When enabled, Personal Wealth adds **20 zero-AI tools**, **4 static resources** (`nami://wealth/{overview,balance-sheet,goals,plans}`), and **1 workflow prompt** (`household_wealth_review`), with dual-check OAuth scope enforcement (`portfolio:read` plus the action's least-privilege scope):
+
+`get_net_worth`, `get_balance_sheet`, `get_wealth_history`, `manage_wealth_accounts`, `manage_wealth_snapshots`, `reconcile_wealth`, `import_wealth_snapshot`, `manage_cashflows`, `analyze_cashflow`, `get_liquidity_runway`, `create_financial_goal`, `manage_financial_goals`, `manage_wealth_plans`, `project_wealth`, `simulate_wealth_paths`, `stress_household`, `optimize_goal_allocation`, `get_wealth_insights`, `manage_wealth_runs`, `export_wealth_report`.
+
+`tools/list` also supports optional MCP cursor pagination (`cursor`, `pageSize`) returning `nextCursor` while preserving full single-page responses when pagination arguments are omitted. See [docs/personal-wealth.md](personal-wealth.md) for the full scope matrix and contracts.
 
 ---
 

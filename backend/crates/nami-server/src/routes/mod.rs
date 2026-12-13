@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod health;
+pub mod personal_wealth;
 pub mod portfolios;
 pub mod predictive_stress;
 pub mod saved;
@@ -165,6 +166,33 @@ pub async fn resolve_saved_portfolio_as_weights(
     saved_portfolio_id: &str,
     as_of: Option<NaiveDate>,
 ) -> std::result::Result<(Portfolio, String), ApiError> {
+    let clean_id = saved_portfolio_id.trim();
+    if let Some(rec) = state
+        .store
+        .get_portfolio(clean_id)
+        .await
+        .map_err(map_store_error)?
+    {
+        if !rec.positions.is_empty() {
+            let portfolio_key = format!("{SAVED_PORTFOLIO_KEY_PREFIX}{}", rec.id);
+            let sel = nami_core::wealth::UnifiedPortfolioSelector {
+                portfolio_id: Some(rec.id.clone()),
+                reporting_currency: rec.reporting_currency.clone(),
+                as_of_date: as_of,
+                include_proxies: true,
+                ..Default::default()
+            };
+            let (sel_meta, val) = crate::wealth_service::evaluate_selector_mtm(
+                state,
+                &sel,
+                std::collections::HashMap::new(),
+            )
+            .await?;
+            let portfolio =
+                crate::wealth_service::risk_portfolio_from_valuation(&val, sel_meta.benchmark)?;
+            return Ok((portfolio, portfolio_key));
+        }
+    }
     let resolved = resolve_saved_portfolio(state, saved_portfolio_id).await?;
     if let Some(ref qtys) = resolved.position_quantities {
         let mark_date = as_of.unwrap_or_else(latest_market_date);
@@ -243,11 +271,28 @@ pub fn build_access_response_full(
     mfa_required: bool,
     predictive_stress_enabled: bool,
 ) -> AccessResponse {
+    build_access_response_with_flags(
+        mode,
+        admin_available,
+        mfa_required,
+        predictive_stress_enabled,
+        false,
+    )
+}
+
+pub fn build_access_response_with_flags(
+    mode: &str,
+    admin_available: bool,
+    mfa_required: bool,
+    predictive_stress_enabled: bool,
+    personal_wealth_enabled: bool,
+) -> AccessResponse {
     AccessResponse {
         access_mode: mode.to_string(),
         admin_available,
         mfa_required,
         predictive_stress_enabled: mode == "admin" && predictive_stress_enabled,
+        personal_wealth_enabled: mode == "admin" && personal_wealth_enabled,
         permissions: build_permissions(mode),
         latest_market_date: latest_market_date().format("%Y-%m-%d").to_string(),
         sample_weights_as_of: sample_as_of().unwrap_or("unknown").to_string(),
@@ -313,5 +358,6 @@ pub fn api_router(state: AppState) -> Router<AppState> {
         .merge(scenarios::router())
         .merge(saved::router())
         .merge(wealth::router(state.clone()))
-        .merge(predictive_stress::router(state))
+        .merge(predictive_stress::router(state.clone()))
+        .merge(personal_wealth::router(state))
 }

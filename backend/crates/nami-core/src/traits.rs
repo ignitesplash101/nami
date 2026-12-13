@@ -7,9 +7,12 @@ use serde_json::Value;
 use crate::curated::{CuratedManifest, CuratedSnapshotBundle};
 use crate::errors::Result;
 use crate::matrix::{CovarianceMatrix, EventReturnsMatrix, TimeSeriesMatrix};
+use crate::personal_wealth::{
+    PersonalWealthCollection, PersonalWealthRestoreSummary, PersonalWealthStoredDoc,
+};
 use crate::predictive_stress::{
-    PredictiveForecastRecord, PredictiveMonthlyUsageDoc, PredictiveScenarioSetRecord,
-    PredictiveStressRunRecord,
+    PredictiveForecastRecord, PredictiveMonthlyUsageDoc, PredictiveRunHistoryReport,
+    PredictiveRunRepairBackup, PredictiveScenarioSetRecord, PredictiveStressRunRecord,
 };
 use crate::schemas::{
     AuditEntry, DailyUsageDoc, DisplayFxRatesResponse, OAuthAuthCodeRecord, OAuthClientRecord,
@@ -17,8 +20,8 @@ use crate::schemas::{
     SavedScenarioRecord, SharedSnapshotRecord,
 };
 use crate::wealth::{
-    GroupSnapshotRecord, InstrumentRecord, PortfolioGroupRecord, SavedOptimizationRecord,
-    TagDefinition, TagRuleRecord, TransactionRecord, WhatIfScenarioRecord,
+    GroupSnapshotRecord, HouseholdMigrationBackup, InstrumentRecord, PortfolioGroupRecord,
+    SavedOptimizationRecord, TagDefinition, TagRuleRecord, TransactionRecord, WhatIfScenarioRecord,
 };
 
 /// OAuth2 Bearer access token provider for GCP REST APIs (GCS, Firestore, Vertex AI, Cloud Logging).
@@ -80,6 +83,16 @@ pub trait GeminiTransport: Send + Sync {
         &self,
         req: &GenerateContentRequest,
     ) -> Result<GenerateContentResponse>;
+
+    /// Execute a single upstream inference attempt without internal transport retries.
+    /// Used by callers that enforce their own strict outer attempt & budget reservation loop
+    /// (such as experimental predictive stress refresh) so total upstream calls never multiply.
+    async fn generate_content_single_attempt(
+        &self,
+        req: &GenerateContentRequest,
+    ) -> Result<GenerateContentResponse> {
+        self.generate_content(req).await
+    }
 
     async fn verify_ready(&self) -> Result<()>;
 }
@@ -347,6 +360,68 @@ pub trait PersistenceStore: Send + Sync {
     ) -> Result<Vec<PredictiveStressRunRecord>> {
         Ok(Vec::new())
     }
+    async fn list_predictive_stress_runs_with_diagnostics(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<PredictiveRunHistoryReport> {
+        let runs = self.list_predictive_stress_runs(owner_id, limit).await?;
+        let valid_count = runs.len();
+        let degraded_seed_count = runs
+            .iter()
+            .filter(|r| r.exact_replay_available == Some(false))
+            .count();
+        Ok(PredictiveRunHistoryReport {
+            runs,
+            damaged_runs: Vec::new(),
+            total_scanned: valid_count,
+            valid_count,
+            degraded_seed_count,
+            damaged_count: 0,
+        })
+    }
+    async fn list_raw_predictive_stress_run_docs(
+        &self,
+        _owner_id: &str,
+    ) -> Result<Vec<(String, Value)>> {
+        Ok(Vec::new())
+    }
+    async fn put_raw_predictive_stress_run_doc(&self, _id: &str, _doc: &Value) -> Result<()> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Raw predictive stress run update not supported by this store".to_string(),
+        ))
+    }
+    async fn save_predictive_run_repair_backup(
+        &self,
+        _backup: &PredictiveRunRepairBackup,
+    ) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Predictive stress repair backups not supported by this store".to_string(),
+        ))
+    }
+    async fn get_predictive_run_repair_backup(
+        &self,
+        _backup_id: &str,
+        _owner_id: &str,
+    ) -> Result<Option<PredictiveRunRepairBackup>> {
+        Ok(None)
+    }
+
+    async fn save_household_migration_backup(
+        &self,
+        _backup: &HouseholdMigrationBackup,
+    ) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Household migration backup not supported by this store".to_string(),
+        ))
+    }
+
+    async fn get_household_migration_backup(
+        &self,
+        _backup_id: &str,
+    ) -> Result<Option<HouseholdMigrationBackup>> {
+        Ok(None)
+    }
     async fn save_predictive_forecast(&self, _record: &PredictiveForecastRecord) -> Result<String> {
         Err(crate::errors::NamiError::StoreUnavailable(
             "Predictive stress forecasts not supported by this store".to_string(),
@@ -399,6 +474,69 @@ pub trait PersistenceStore: Send + Sync {
     ) -> Result<PredictiveMonthlyUsageDoc> {
         Err(crate::errors::NamiError::StoreUnavailable(
             "Predictive stress budget status unavailable (fail closed).".to_string(),
+        ))
+    }
+
+    // Admin-only Personal Wealth Planning versioned & owner/household-scoped persistence
+    async fn pw_upsert_doc(
+        &self,
+        _collection: PersonalWealthCollection,
+        _doc_id: &str,
+        _owner_id: &str,
+        _household_id: &str,
+        _expected_revision: Option<u64>,
+        _payload: &Value,
+    ) -> Result<u64> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Personal wealth storage not supported by this store".to_string(),
+        ))
+    }
+
+    async fn pw_get_doc(
+        &self,
+        _collection: PersonalWealthCollection,
+        _doc_id: &str,
+        _owner_id: &str,
+        _household_id: &str,
+    ) -> Result<Option<PersonalWealthStoredDoc>> {
+        Ok(None)
+    }
+
+    async fn pw_list_docs(
+        &self,
+        _collection: PersonalWealthCollection,
+        _owner_id: &str,
+        _household_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<PersonalWealthStoredDoc>> {
+        Ok(Vec::new())
+    }
+
+    async fn pw_delete_doc(
+        &self,
+        _collection: PersonalWealthCollection,
+        _doc_id: &str,
+        _owner_id: &str,
+        _household_id: &str,
+        _expected_revision: Option<u64>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn pw_export_household(&self, _owner_id: &str, _household_id: &str) -> Result<Value> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Personal wealth export not supported by this store".to_string(),
+        ))
+    }
+
+    async fn pw_restore_household(
+        &self,
+        _owner_id: &str,
+        _household_id: &str,
+        _bundle: &Value,
+    ) -> Result<PersonalWealthRestoreSummary> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Personal wealth restore not supported by this store".to_string(),
         ))
     }
 }

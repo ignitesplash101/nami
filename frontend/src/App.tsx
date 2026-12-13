@@ -50,6 +50,8 @@ import { scenarioLength } from "./scenarioInput";
 import { ScenarioPanel } from "./panels/ScenarioPanel";
 import { ScenarioWorkspace } from "./panels/ScenarioWorkspace";
 import { EmptyResults } from "./results/EmptyResults";
+import type { EmptyBookSummary } from "./results/EmptyResults";
+import { PanelErrorBoundary } from "./PanelErrorBoundary";
 import type { ResultsTabKey, ValuationSort } from "./results/ResultsPanel";
 import { canEditAndRerun } from "./resultOrigin";
 import type { ResultOrigin } from "./resultOrigin";
@@ -140,38 +142,67 @@ const SaveScenarioDialog = lazy(() =>
 const AdminPortfolioManager = lazy(() =>
   import("./panels/AdminPortfolioManager").then((m) => ({ default: m.AdminPortfolioManager }))
 );
-const AdminPredictiveStressTab = lazy(() =>
-  import("./panels/AdminPredictiveStressTab").then((m) => ({
-    default: m.AdminPredictiveStressTab
+const AdminRiskArea = lazy(() =>
+  import("./panels/AdminRiskArea").then((m) => ({ default: m.AdminRiskArea }))
+);
+const AdminReportsArea = lazy(() =>
+  import("./panels/AdminReportsArea").then((m) => ({ default: m.AdminReportsArea }))
+);
+const AdminPerformanceTab = lazy(() =>
+  import("./panels/AdminPerformanceTab").then((m) => ({ default: m.AdminPerformanceTab }))
+);
+const WealthArea = lazy(() =>
+  import("./personalWealth/WealthArea").then((m) => ({
+    default: m.WealthArea
   }))
 );
 
 /** Top-level workbench areas. Persistent chrome (topbar, disclaimer, banners,
  * rail, footer) stays OUTSIDE the tabs; each area owns one job. */
-type AreaKey = "scenario" | "book" | "horizons" | "var" | "optimize" | "compare" | "library";
+type AreaKey =
+  | "scenario"
+  | "book"
+  | "horizons"
+  | "var"
+  | "wealth"
+  | "optimize"
+  | "compare"
+  | "library";
+
+interface ParsedLocationView {
+  area: AreaKey;
+  explicit: boolean;
+  riskSubTab?: "var" | "drivers" | "whatif";
+  stressSubTab?: "scenarios" | "horizons";
+}
+
+function parseLocationView(search: string): ParsedLocationView {
+  const params = new URLSearchParams(search);
+  const view = params.get("view");
+  const hasPermalink = params.has("saved") || params.has("share");
+  if (view === "book" || view === "overview") return { area: "book", explicit: true };
+  if (view === "horizons") return { area: "horizons", explicit: true, stressSubTab: "horizons" };
+  if (view === "var") return { area: "var", explicit: true, riskSubTab: "var" };
+  if (view === "risk") return { area: "var", explicit: true, riskSubTab: "drivers" };
+  if (view === "wealth") return { area: "wealth", explicit: true };
+  if (view === "optimize") return { area: "optimize", explicit: true };
+  if (view === "compare" || view === "reports") return { area: "compare", explicit: true };
+  if (view === "library" || view === "portfolios") return { area: "library", explicit: true };
+  if (view === "scenario" || view === "stress") {
+    return { area: "scenario", explicit: true, stressSubTab: "scenarios" };
+  }
+  return { area: "scenario", explicit: hasPermalink };
+}
 
 function initialArea(): AreaKey {
   if (typeof window === "undefined") return "scenario";
-  const view = new URLSearchParams(window.location.search).get("view");
-  return view === "book"
-    ? "book"
-    : view === "horizons"
-      ? "horizons"
-      : view === "var"
-        ? "var"
-        : view === "optimize"
-          ? "optimize"
-          : view === "compare"
-            ? "compare"
-            : view === "library"
-              ? "library"
-              : "scenario";
+  return parseLocationView(window.location.search).area;
 }
 
 function isPrivatePortfolioKey(key: string | null | undefined): boolean {
   if (!key) return false;
   const lower = key.trim().toLowerCase();
-  return lower === "custom" || lower.startsWith("saved:");
+  return lower === "custom" || lower.startsWith("saved:") || lower.startsWith("group:");
 }
 
 export default function App() {
@@ -251,10 +282,26 @@ export default function App() {
   const [bootFailed, setBootFailed] = useState(false);
   // Top-level area + results sub-tab; both persist across runs. The area
   // round-trips through ?view= so Book/Library views are linkable.
-  const [activeArea, setActiveArea] = useState<AreaKey>(initialArea);
+  const initialParsed = useMemo(
+    () => (typeof window === "undefined" ? { area: "scenario" as AreaKey, explicit: false } : parseLocationView(window.location.search)),
+    []
+  );
+  const [activeArea, setActiveArea] = useState<AreaKey>(initialParsed.area);
+  const [riskSubTab, setRiskSubTab] = useState<"var" | "drivers" | "whatif" | undefined>(
+    initialParsed.riskSubTab
+  );
+  const [stressSubView, setStressSubView] = useState<"scenarios" | "horizons">(
+    initialParsed.stressSubTab ?? "scenarios"
+  );
+  const hasExplicitInitialViewRef = useRef(initialParsed.explicit);
+  const userNavigatedRef = useRef(false);
+  const adminDefaultResolvedRef = useRef(false);
+  const historyPushPendingRef = useRef(false);
   const [bookMounted, setBookMounted] = useState(() => initialArea() === "book");
   const [horizonsMounted, setHorizonsMounted] = useState(() => initialArea() === "horizons");
   const [varMounted, setVarMounted] = useState(() => initialArea() === "var");
+  // Strictly never preloaded until admin identity AND PERSONAL_WEALTH_ENABLED are confirmed.
+  const [wealthMounted, setWealthMounted] = useState(false);
   const [optimizeMounted, setOptimizeMounted] = useState(() => initialArea() === "optimize");
   const [compareMounted, setCompareMounted] = useState(() => initialArea() === "compare");
   const [libraryMounted, setLibraryMounted] = useState(() => initialArea() === "library");
@@ -385,6 +432,7 @@ export default function App() {
     portfolioKey,
     portfolioMode,
     savedPortfolioId: activeSavedPortfolio?.id ?? null,
+    groupId: activeGroup?.id ?? null,
     customRows,
     customUnits,
     customName,
@@ -638,21 +686,104 @@ export default function App() {
     };
   }, []);
 
-  // Keep ?view= linkable without a router: scenario is the clean default URL.
+  const navigateArea = useCallback(
+    (
+      next: AreaKey,
+      opts?: {
+        push?: boolean;
+        riskSub?: "var" | "drivers" | "whatif";
+        stressSub?: "scenarios" | "horizons";
+      }
+    ) => {
+      userNavigatedRef.current = true;
+      if (opts?.push !== false) historyPushPendingRef.current = true;
+      if (opts?.riskSub) setRiskSubTab(opts.riskSub);
+      if (opts?.stressSub) {
+        setStressSubView(opts.stressSub);
+        if (opts.stressSub === "horizons") setHorizonsMounted(true);
+      }
+      setActiveArea(next);
+    },
+    []
+  );
+
+  // Keep ?view= linkable and support browser Back/Forward navigation.
   // Also latch-mount secondary areas on first visit so hidden tabs neither
   // download lazy chunks nor fire admin library queries at boot.
   useEffect(() => {
     if (activeArea === "book") setBookMounted(true);
     else if (activeArea === "horizons") setHorizonsMounted(true);
     else if (activeArea === "var") setVarMounted(true);
-    else if (activeArea === "optimize") setOptimizeMounted(true);
+    else if (activeArea === "wealth" && isAdmin && Boolean(access?.personal_wealth_enabled)) {
+      setWealthMounted(true);
+    } else if (activeArea === "optimize") setOptimizeMounted(true);
     else if (activeArea === "compare") setCompareMounted(true);
     else if (activeArea === "library") setLibraryMounted(true);
+    if (isAdmin && activeArea === "horizons") {
+      setStressSubView("horizons");
+      setHorizonsMounted(true);
+    }
     const url = new URL(window.location.href);
-    if (activeArea === "scenario") url.searchParams.delete("view");
-    else url.searchParams.set("view", activeArea);
-    window.history.replaceState(null, "", url);
-  }, [activeArea]);
+    const effectiveUrlArea: AreaKey =
+      isAdmin && activeArea === "scenario" && stressSubView === "horizons" ? "horizons" : activeArea;
+    if (effectiveUrlArea === "scenario") {
+      url.searchParams.delete("view");
+      url.searchParams.delete("pw_tab");
+    } else if (effectiveUrlArea === "wealth" && (!isAdmin || !access?.personal_wealth_enabled)) {
+      if (access) {
+        url.searchParams.delete("view");
+        url.searchParams.delete("pw_tab");
+      }
+    } else {
+      url.searchParams.set("view", effectiveUrlArea);
+      if (effectiveUrlArea !== "wealth") url.searchParams.delete("pw_tab");
+    }
+    const nextHref = url.toString();
+    const shouldPush = historyPushPendingRef.current && nextHref !== window.location.href;
+    historyPushPendingRef.current = false;
+    if (shouldPush) {
+      window.history.pushState({ area: effectiveUrlArea }, "", url);
+    } else {
+      window.history.replaceState(null, "", url);
+    }
+  }, [activeArea, stressSubView, isAdmin, access]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handlePopState = () => {
+      const parsed = parseLocationView(window.location.search);
+      historyPushPendingRef.current = false;
+      if (parsed.riskSubTab) setRiskSubTab(parsed.riskSubTab);
+      if (parsed.stressSubTab) setStressSubView(parsed.stressSubTab);
+      setActiveArea(parsed.area);
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
+
+  // Re-validate admin boundary across tabs on lock and on browser bfcache restore.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleStorage = (ev: StorageEvent) => {
+      if (ev.key === "nami_session_lock_ts") {
+        setWealthMounted(false);
+        setSessionIsolationEpoch((e) => e + 1);
+        void refreshAccess();
+      }
+    };
+    const handlePageShow = (ev: PageTransitionEvent) => {
+      if (ev.persisted) {
+        setWealthMounted(false);
+        void refreshAccess();
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      window.removeEventListener("storage", handleStorage);
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, [refreshAccess]);
 
   useEffect(() => {
     if (commandPalette.isOpen) setPaletteMounted(true);
@@ -665,21 +796,30 @@ export default function App() {
     if (!access) return;
     if (isAdmin) {
       wasAdminRef.current = true;
-      if (!access.predictive_stress_enabled && activeArea === "var") {
-        setActiveArea("scenario");
+      if (!access.personal_wealth_enabled) {
+        setWealthMounted(false);
+        if (activeArea === "wealth") setActiveArea("scenario");
       }
       return;
     }
     closeAdminOverlays();
-    if (activeArea === "library" || activeArea === "optimize" || activeArea === "var") {
+    setWealthMounted(false);
+    if (
+      activeArea === "library" ||
+      activeArea === "optimize" ||
+      activeArea === "var" ||
+      activeArea === "wealth"
+    ) {
       setActiveArea("scenario");
     }
     if (wasAdminRef.current) {
       wasAdminRef.current = false;
+      adminDefaultResolvedRef.current = false;
       handleCancelRun();
       handleCancelDecompose();
       cancelAllFreeAnalytics();
       setVarMounted(false);
+      setWealthMounted(false);
       setOptimizeMounted(false);
       setLibraryMounted(false);
       setIncludeProxies(true);
@@ -745,64 +885,111 @@ export default function App() {
       return;
     }
     let active = true;
-    listSavedPortfolios()
-      .then((list) => {
-        if (!active) return;
-        setSavedPortfolios(list);
-        setSavedPortfolioId((prev) => {
-          if (prev && list.some((p) => p.id === prev)) return prev;
-          const def = list.find((p) => p.is_default) ?? list[0];
-          return def?.id ?? null;
-        });
-      })
-      .catch(() => {
-        // Non-fatal: Sample & Custom editors remain usable.
+    Promise.allSettled([
+      listSavedPortfolios(),
+      import("./wealthApi").then((m) => m.listPortfolioGroups())
+    ]).then(([pfRes, grpRes]) => {
+      if (!active) return;
+      const list = pfRes.status === "fulfilled" ? pfRes.value : [];
+      const groups = grpRes.status === "fulfilled" ? grpRes.value : [];
+      setSavedPortfolios(list);
+      setPortfolioGroups(groups);
+      setSavedPortfolioId((prev) => {
+        if (prev && list.some((p) => p.id === prev)) return prev;
+        const def = list.find((p) => p.is_default) ?? list[0];
+        return def?.id ?? null;
       });
-    void import("./wealthApi")
-      .then((m) => m.listPortfolioGroups())
-      .then((groups) => {
-        if (!active) return;
-        setPortfolioGroups(groups);
-        setActiveGroupId((prev) => (prev && groups.some((g) => g.id === prev) ? prev : null));
-      })
-      .catch(() => undefined);
+      setActiveGroupId((prev) => (prev && groups.some((g) => g.id === prev) ? prev : null));
+
+      // Authenticated admin default: resolve an explicitly marked default group/portfolio
+      // (or the sole saved portfolio) once per admin session so deep links (?view=var, ?view=library)
+      // carry the user's real default scope; switch to Overview when no explicit ?view= was provided.
+      if (!adminDefaultResolvedRef.current) {
+        const defaultGroup = groups.find((g) => g.is_default) ?? null;
+        const defaultSaved =
+          list.find((p) => p.is_default) ?? (list.length === 1 && groups.length === 0 ? list[0] : null);
+        if (defaultGroup) {
+          adminDefaultResolvedRef.current = true;
+          setActiveGroupId(defaultGroup.id);
+          setPortfolioMode("saved");
+          if (defaultGroup.reporting_currency) {
+            setAdminCurrency(defaultGroup.reporting_currency as AdminReportingCurrency);
+            if ((DISPLAY_CURRENCIES as readonly string[]).includes(defaultGroup.reporting_currency)) {
+              setSelectedCurrency(defaultGroup.reporting_currency as DisplayCurrency);
+            }
+          }
+          if (!hasExplicitInitialViewRef.current && !userNavigatedRef.current) {
+            setBookMounted(true);
+            setActiveArea("book");
+          }
+        } else if (defaultSaved) {
+          adminDefaultResolvedRef.current = true;
+          setActiveGroupId(null);
+          setSavedPortfolioId(defaultSaved.id);
+          setPortfolioMode("saved");
+          if (defaultSaved.holdings_mode !== "shares" && defaultSaved.default_nav != null) {
+            setNavInput(String(defaultSaved.default_nav));
+          }
+          if (!hasExplicitInitialViewRef.current && !userNavigatedRef.current) {
+            setBookMounted(true);
+            setActiveArea("book");
+          }
+        }
+      }
+    });
     return () => {
       active = false;
     };
   }, [isAdmin, adminDataEpoch, savedPortfoliosEpoch, groupsEpoch]);
 
-  // Hydrate live multicurrency MTM for admin saved portfolios and groups across Book, Horizons & Optimize.
+  // Hydrate live multicurrency MTM for admin saved portfolios and groups across Overview, Risk, Horizons & Optimize.
+  // Clear previous book's MTM immediately and abort stale requests so rapid switching never shows stale NAV.
   useEffect(() => {
     if (!isAdmin || !activeWealthSelector) {
       setActiveMtmValuation(null);
       setMtmError(null);
+      setMtmBusy(false);
       return;
     }
     let active = true;
+    const controller = new AbortController();
+    setActiveMtmValuation(null);
     setMtmBusy(true);
     setMtmError(null);
     void import("./wealthApi")
       .then((m) =>
         m.evaluateMtmValuation(
           activeWealthSelector,
-          Object.keys(manualFxOverrides).length > 0 ? manualFxOverrides : undefined
+          Object.keys(manualFxOverrides).length > 0 ? manualFxOverrides : undefined,
+          controller.signal
         )
       )
       .then((val) => {
         if (active) setActiveMtmValuation(val);
       })
       .catch((exc: unknown) => {
-        if (active) {
-          setMtmError(exc instanceof Error ? exc.message : "Could not load MTM valuation.");
-        }
+        if (!active) return;
+        if (exc instanceof DOMException && exc.name === "AbortError") return;
+        setMtmError(exc instanceof Error ? exc.message : "Could not load MTM valuation.");
       })
       .finally(() => {
         if (active) setMtmBusy(false);
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [isAdmin, activeWealthSelector, manualFxOverrides, mtmRefreshEpoch, savedPortfoliosEpoch, groupsEpoch]);
+
+  // Cancel any in-flight scenario stream when the user switches active portfolio/group/date scope.
+  const activeScopeCancelSig = `${portfolioMode}|${portfolioKey}|${activeSavedPortfolio?.id ?? ""}|${activeGroup?.id ?? ""}|${asOfDate}`;
+  const prevScopeCancelSigRef = useRef(activeScopeCancelSig);
+  useEffect(() => {
+    if (prevScopeCancelSigRef.current !== activeScopeCancelSig) {
+      prevScopeCancelSigRef.current = activeScopeCancelSig;
+      if (isRunning) handleCancelRun();
+    }
+  }, [activeScopeCancelSig, isRunning, handleCancelRun]);
 
   const selectedPortfolio = useMemo(
     () => portfolios.find((portfolio) => portfolio.key === portfolioKey) ?? portfolios[0],
@@ -1026,11 +1213,21 @@ export default function App() {
   const bookSignature = useMemo(() => JSON.stringify([
     asOfDate,
     portfolioMode,
-    activeSavedPortfolio ?? (portfolioMode === "sample" ? portfolioKey : [
-      customName.trim(), customBenchmark.trim(), customUnits,
-      Object.entries(holdingsFromRows(customRows)).sort(([a], [b]) => a.localeCompare(b))
-    ])
-  ]), [asOfDate, portfolioMode, activeSavedPortfolio, portfolioKey, customName, customBenchmark, customUnits, customRows]);
+    adminCurrency,
+    includeProxies,
+    activeGroup
+      ? ["group", activeGroup.id, activeGroup.updated_at]
+      : activeSavedPortfolio
+        ? ["saved", activeSavedPortfolio.id, activeSavedPortfolio.updated_at]
+        : portfolioMode === "sample"
+          ? portfolioKey
+          : [
+              customName.trim(),
+              customBenchmark.trim(),
+              customUnits,
+              Object.entries(holdingsFromRows(customRows)).sort(([a], [b]) => a.localeCompare(b))
+            ]
+  ]), [asOfDate, portfolioMode, adminCurrency, includeProxies, activeGroup, activeSavedPortfolio, portfolioKey, customName, customBenchmark, customUnits, customRows]);
 
   function buildAutoScenarioText(): string {
     const base = lang === "ja" ? AUTO_SCENARIO_PROMPT_JA : AUTO_SCENARIO_PROMPT_EN;
@@ -1266,7 +1463,7 @@ export default function App() {
   const activeFxScale = resolvedSelectedFx?.scale ?? 1;
   const hasResult = resultEnvelope != null;
   const hasReproducibility = Boolean(resultEnvelope?.reproducibility);
-  const openBookArea = useCallback(() => setActiveArea("book"), []);
+  const openBookArea = useCallback(() => navigateArea("book"), [navigateArea]);
   const setAutoDraftMode = useCallback(() => {
     setScenarioDraftMode("auto");
     setScenarioText("");
@@ -1276,6 +1473,7 @@ export default function App() {
   const handleSelectCurrency = useCallback(
     (next: DisplayCurrency) => {
       setSelectedCurrency(next);
+      setAdminCurrency(next as AdminReportingCurrency);
       persistCurrency(next);
       if (resultEnvelope) {
         const hasVal = resultEnvelope.result.portfolio_nav != null || parseNav(navInput) != null;
@@ -1284,6 +1482,13 @@ export default function App() {
     },
     [resultEnvelope, navInput]
   );
+  const handleAdminCurrencyChange = useCallback((next: AdminReportingCurrency) => {
+    setAdminCurrency(next);
+    if ((DISPLAY_CURRENCIES as readonly string[]).includes(next)) {
+      setSelectedCurrency(next as DisplayCurrency);
+      persistCurrency(next as DisplayCurrency);
+    }
+  }, []);
   const commandActions = useMemo<CommandAction[]>(() => {
     if (!paletteMounted) return [];
     const availableCurrencies = DISPLAY_CURRENCIES.filter(
@@ -1299,10 +1504,10 @@ export default function App() {
           void handleRun();
         }
       },
-      { id: "area-scenario", label: t("Go to Scenario"), run: () => setActiveArea("scenario") },
-      { id: "area-book", label: t("Go to Your book"), run: () => setActiveArea("book") },
-      { id: "area-horizons", label: t("Go to Horizons"), run: () => setActiveArea("horizons") },
-      { id: "area-compare", label: t("Go to Compare"), run: () => setActiveArea("compare") },
+      { id: "area-scenario", label: isAdmin ? (lang === "ja" ? "ストレスへ移動" : "Go to Stress") : t("Go to Scenario"), run: () => navigateArea("scenario", { stressSub: "scenarios" }) },
+      { id: "area-book", label: isAdmin ? (lang === "ja" ? "概要へ移動" : "Go to Overview") : t("Go to Your book"), run: () => navigateArea("book") },
+      { id: "area-horizons", label: t("Go to Horizons"), run: () => isAdmin ? navigateArea("scenario", { stressSub: "horizons" }) : navigateArea("horizons") },
+      { id: "area-compare", label: isAdmin ? (lang === "ja" ? "レポート・比較へ移動" : "Go to Reports") : t("Go to Compare"), run: () => navigateArea("compare") },
       { id: "setup", label: t("Open portfolio & access setup"), run: focusSetup },
       { id: "methodology", label: t("Open methodology"), run: () => openMethodology() },
       {
@@ -1354,22 +1559,27 @@ export default function App() {
       });
     }
     if (isAdmin) {
-      if (access?.predictive_stress_enabled) {
+      list.push({
+        id: "area-var",
+        label: lang === "ja" ? "リスク・VaRへ移動" : "Go to Risk & VaR",
+        run: () => navigateArea("var")
+      });
+      if (access?.personal_wealth_enabled) {
         list.push({
-          id: "area-var",
-          label: lang === "ja" ? "VaR & 予測ストレスへ移動" : "Go to VaR & Predictive Stress",
-          run: () => setActiveArea("var")
+          id: "area-wealth",
+          label: lang === "ja" ? "家計資産プランニングへ移動" : "Go to Wealth",
+          run: () => navigateArea("wealth")
         });
       }
       list.push({
         id: "area-optimize",
         label: t("Go to Optimize"),
-        run: () => setActiveArea("optimize")
+        run: () => navigateArea("optimize")
       });
       list.push({
         id: "area-library",
-        label: t("Go to Library"),
-        run: () => setActiveArea("library")
+        label: lang === "ja" ? "ポートフォリオ管理へ移動" : "Go to Portfolios & Library",
+        run: () => navigateArea("library")
       });
       list.push({
         id: "ops",
@@ -1381,7 +1591,14 @@ export default function App() {
         label: t("Lock (return to visitor mode)"),
         run: () => {
           void lock()
-            .then((response) => applyAccess(response, { intentional: true }))
+            .then((response) => {
+              try {
+                localStorage.setItem("nami_session_lock_ts", String(Date.now()));
+              } catch {
+                // Ignore private-browsing storage errors.
+              }
+              applyAccess(response, { intentional: true });
+            })
             .catch((exc) => reportError(exc));
         }
       });
@@ -1389,6 +1606,7 @@ export default function App() {
     return list;
   }, [
     paletteMounted,
+    navigateArea,
     t,
     lang,
     theme,
@@ -1398,7 +1616,7 @@ export default function App() {
     fxRates,
     handleSelectCurrency,
     isAdmin,
-    access?.predictive_stress_enabled,
+    access?.personal_wealth_enabled,
     toggleLang,
     toggleTheme,
     openMethodology,
@@ -1521,6 +1739,13 @@ export default function App() {
   }, [prepareProgrammaticNavigation, railDrawer]);
 
   function handleRailAccessChange(next: AccessResponse, opts?: { intentional?: boolean }) {
+    if (next.access_mode !== "admin" && opts?.intentional) {
+      try {
+        localStorage.setItem("nami_session_lock_ts", String(Date.now()));
+      } catch {
+        // Ignore private-browsing storage errors.
+      }
+    }
     applyAccess(next, opts);
     if (isCompletedUnlock(next, opts) && railDrawer.isOpen) railDrawer.close();
   }
@@ -1612,16 +1837,20 @@ export default function App() {
       return null;
     }
     const res = resultEnvelope.result;
-    const activeBookKey = activeSavedPortfolio
-      ? `saved:${activeSavedPortfolio.id}`
-      : portfolioMode === "sample"
-        ? portfolioKey
-        : "custom";
-    const activeBookLabel = activeSavedPortfolio
-      ? activeSavedPortfolio.name
-      : portfolioMode === "sample"
-        ? localizedPortfolioName ?? portfolioKey
-        : customName.trim() || "Custom Book";
+    const activeBookKey = activeGroup
+      ? `group:${activeGroup.id}`
+      : activeSavedPortfolio
+        ? `saved:${activeSavedPortfolio.id}`
+        : portfolioMode === "sample"
+          ? portfolioKey
+          : "custom";
+    const activeBookLabel = activeGroup
+      ? activeGroup.name
+      : activeSavedPortfolio
+        ? activeSavedPortfolio.name
+        : portfolioMode === "sample"
+          ? localizedPortfolioName ?? portfolioKey
+          : customName.trim() || "Custom Book";
     const resultBookLabel =
       lang === "ja"
         ? ja?.portfolios[res.portfolio_key]?.name ?? res.portfolio_name
@@ -1674,6 +1903,7 @@ export default function App() {
     bookSignature,
     portfolioMode,
     portfolioKey,
+    activeGroup,
     activeSavedPortfolio,
     localizedPortfolioName,
     customName,
@@ -1760,7 +1990,8 @@ export default function App() {
           }
           weightsAsOf={
             resultEnvelope.result.portfolio_key !== "custom" &&
-            !resultEnvelope.result.portfolio_key.startsWith("saved:")
+            !resultEnvelope.result.portfolio_key.startsWith("saved:") &&
+            !resultEnvelope.result.portfolio_key.startsWith("group:")
               ? access?.sample_weights_as_of ?? null
               : null
           }
@@ -1787,8 +2018,124 @@ export default function App() {
     return activeNavUsd * activeFxScale;
   }, [activeNavUsd, activeFxScale]);
 
+  const emptyBookSummary = useMemo<EmptyBookSummary | null>(() => {
+    if (activeGroup || activeSavedPortfolio) {
+      if (activeMtmValuation) {
+        const topHoldings = [...activeMtmValuation.positions]
+          .sort((a, b) => (b.weight_gross ?? 0) - (a.weight_gross ?? 0))
+          .slice(0, 4)
+          .map((p) => ({ ticker: p.ticker, weight: p.weight_gross ?? 0 }));
+        return {
+          name: activePortfolioDisplayName,
+          scopeKindLabel: activeGroup
+            ? lang === "ja"
+              ? "グループ"
+              : "Group"
+            : lang === "ja"
+              ? "保存ブック"
+              : "Saved book",
+          isPrivate: true,
+          currency: activeMtmValuation.reporting_currency,
+          nav: activeMtmValuation.nav,
+          holdingsCount: activeMtmValuation.positions.length,
+          topHoldings,
+          asOfDate: activeMtmValuation.run_manifest?.effective_pricing_date || activeMtmValuation.as_of_date,
+          benchmark: activeGroup?.benchmark ?? activeSavedPortfolio?.benchmark ?? null
+        };
+      }
+      const rawMap =
+        activeSavedPortfolio?.holdings_mode === "shares"
+          ? activeSavedPortfolio.position_quantities ?? {}
+          : activeSavedPortfolio?.holdings ?? {};
+      const entries = Object.entries(rawMap);
+      const total = entries.reduce((acc, [, v]) => acc + Math.abs(v), 0) || 1;
+      return {
+        name: activePortfolioDisplayName,
+        scopeKindLabel: activeGroup
+          ? lang === "ja"
+            ? "グループ"
+            : "Group"
+          : lang === "ja"
+            ? "保存ブック"
+            : "Saved book",
+        isPrivate: true,
+        currency: adminCurrency,
+        nav: null,
+        holdingsCount: entries.length,
+        topHoldings:
+          activeSavedPortfolio?.holdings_mode === "shares"
+            ? []
+            : entries
+                .sort(([, a], [, b]) => Math.abs(b) - Math.abs(a))
+                .slice(0, 4)
+                .map(([ticker, v]) => ({ ticker, weight: v / total })),
+        asOfDate: asOfDate || access?.latest_market_date,
+        benchmark: activeGroup?.benchmark ?? activeSavedPortfolio?.benchmark ?? null
+      };
+    }
+    if (portfolioMode === "custom") {
+      const map = holdingsFromRows(customRows);
+      const entries = Object.entries(map);
+      const total = entries.reduce((acc, [, v]) => acc + Math.abs(v), 0) || 1;
+      return {
+        name: activePortfolioDisplayName,
+        scopeKindLabel: customUnits === "shares" ? (lang === "ja" ? "株数" : "Shares") : lang === "ja" ? "カスタム" : "Custom",
+        isPrivate: true,
+        currency: activeCurrency,
+        nav: customUnits === "weights" ? activeNotionalNav : null,
+        holdingsCount: entries.length,
+        topHoldings:
+          customUnits === "shares"
+            ? []
+            : entries
+                .sort(([, a], [, b]) => Math.abs(b) - Math.abs(a))
+                .slice(0, 4)
+                .map(([ticker, v]) => ({ ticker, weight: v / total })),
+        asOfDate: asOfDate || access?.latest_market_date,
+        benchmark: customBenchmark.trim() || null
+      };
+    }
+    if (!selectedPortfolio) return null;
+    const entries = Object.entries(selectedPortfolio.holdings);
+    return {
+      name: activePortfolioDisplayName,
+      scopeKindLabel: lang === "ja" ? "サンプルブック" : "Sample book",
+      isPrivate: false,
+      currency: activeCurrency,
+      nav: activeNotionalNav,
+      holdingsCount: entries.length,
+      topHoldings: entries
+        .sort(([, a], [, b]) => Math.abs(b) - Math.abs(a))
+        .slice(0, 4)
+        .map(([ticker, weight]) => ({ ticker, weight })),
+      asOfDate: asOfDate || access?.latest_market_date,
+      benchmark: selectedPortfolio.benchmark ?? null
+    };
+  }, [
+    activeGroup,
+    activeSavedPortfolio,
+    activeMtmValuation,
+    activePortfolioDisplayName,
+    lang,
+    adminCurrency,
+    asOfDate,
+    access?.latest_market_date,
+    portfolioMode,
+    customRows,
+    customUnits,
+    activeCurrency,
+    activeNotionalNav,
+    customBenchmark,
+    selectedPortfolio
+  ]);
+
   const scenarioOutput = !resultEnvelope && !isRunning ? (
-    <EmptyResults isRunning={false} scrollRef={resultsRef} onOpenBook={openBookArea} />
+    <EmptyResults
+      isRunning={false}
+      scrollRef={resultsRef}
+      onOpenBook={openBookArea}
+      bookSummary={emptyBookSummary}
+    />
   ) : (
     <Suspense fallback={<EmptyResults isRunning scrollRef={resultsRef} />}>
     <ResultsPanel
@@ -1866,172 +2213,231 @@ export default function App() {
   const openOptimizeArea = useCallback(() => {
     setOptimizeMounted(true);
     prepareProgrammaticNavigation("optimize");
-    setActiveArea("optimize");
-  }, [prepareProgrammaticNavigation]);
+    navigateArea("optimize");
+  }, [prepareProgrammaticNavigation, navigateArea]);
 
   const openVarArea = useCallback(() => {
     setVarMounted(true);
     prepareProgrammaticNavigation("var");
-    setActiveArea("var");
-  }, [prepareProgrammaticNavigation]);
+    navigateArea("var", { riskSub: access?.predictive_stress_enabled ? "var" : "drivers" });
+  }, [prepareProgrammaticNavigation, navigateArea, access?.predictive_stress_enabled]);
+
+  const openStressArea = useCallback(() => {
+    prepareProgrammaticNavigation("scenario");
+    navigateArea("scenario", { stressSub: "scenarios" });
+  }, [prepareProgrammaticNavigation, navigateArea]);
+
+  const openReportsArea = useCallback(() => {
+    setCompareMounted(true);
+    prepareProgrammaticNavigation("compare");
+    navigateArea("compare");
+  }, [prepareProgrammaticNavigation, navigateArea]);
 
   const missingBook = (portfolioMode === "saved" && !activeSavedPortfolio && !activeGroup) ||
     (portfolioMode === "custom" && !Object.keys(customHoldingsMemo).length);
+  const activeScopeResetKey = `${activeGroup?.id ?? activeSavedPortfolio?.id ?? portfolioKey}-${portfolioMode}-${sessionIsolationEpoch}`;
+  const returnToDefaultOverview = useCallback(() => {
+    navigateArea(isAdmin ? "book" : "scenario");
+  }, [isAdmin, navigateArea]);
+
   const bookArea = bookMounted ? (
-    <Suspense fallback={null}>
-      <BookArea
-        key={`book-${sessionIsolationEpoch}`}
-        selectedPortfolio={selectedPortfolio}
-        savedPortfolio={activeSavedPortfolio}
-        isCustomBook={portfolioMode === "custom"}
-        customName={customName}
-        customBenchmark={customBenchmark}
-        profile={bookProfile}
-        replay={eventsReplay}
-        stressPack={stressPack}
-        profileBusy={profileBusy}
-        replayBusy={replayBusy}
-        stressPackBusy={stressPackBusy}
-        onProfile={handleProfileBook}
-        onReplay={handleEventsReplay}
-        onStressPack={handleStressPack}
-        unavailableReason={
-          missingBook ? (lang === "ja" ? "銘柄を入力するか、ポートフォリオを選んでください。" : "Enter holdings or select a portfolio.") :
-          portfolioMode === "custom" && customUnits === "shares"
-            ? lang === "ja"
-              ? "無料ポートフォリオ分析はウェイト指定が必要です。カスタム設定を「ウェイト」に切り替えてください。"
-              : "The free book analytics need weights — switch the custom editor to Weights."
-            : null
-        }
-        factorMeta={factorMeta}
-        nav={isAdmin && activeMtmValuation ? activeMtmValuation.nav : activeNotionalNav}
-        currency={isAdmin && activeMtmValuation ? activeMtmValuation.reporting_currency : activeCurrency}
-        canCustomPortfolio={isAdmin}
-        customHoldings={customHoldingsMemo}
-        onSeedFromEvent={handleSeedFromEvent}
-        onSeedFromStressPack={handleSeedFromStressPack}
-        onOpenOptimize={isAdmin ? openOptimizeArea : undefined}
-        adminWealth={
-          isAdmin && activeWealthSelector
-            ? {
-                selector: activeWealthSelector,
-                valuation: activeMtmValuation,
-                valuationBusy: mtmBusy,
-                valuationError: mtmError,
-                reportingCurrency: adminCurrency,
-                onChangeCurrency: setAdminCurrency,
-                onRefreshValuation: () => setMtmRefreshEpoch((e) => e + 1),
-                activeSavedPortfolio,
-                activeGroup,
-                savedPortfolios,
-                groups: portfolioGroups,
-                onPortfoliosChanged: () => setSavedPortfoliosEpoch((e) => e + 1),
-                onForbidden: handleForbidden,
-                predictiveStressEnabled: Boolean(access?.predictive_stress_enabled),
-                includeProxies,
-                onToggleIncludeProxies: setIncludeProxies,
-                manualFxOverrides,
-                onChangeManualFx: setManualFxOverrides,
-                onOpenVarStudio: access?.predictive_stress_enabled ? openVarArea : undefined
-              }
-            : null
-        }
-        predictiveStressStandalone={
-          isAdmin && Boolean(access?.predictive_stress_enabled) && !activeWealthSelector
-            ? {
-                selector: {
-                  portfolio_id: savedPortfolios[0]?.id,
-                  reporting_currency: adminCurrency,
-                  include_proxies: includeProxies
-                },
-                currency: adminCurrency,
-                activeScopeLabel: savedPortfolios[0]?.name ?? activePortfolioDisplayName,
-                savedPortfolios,
-                groups: portfolioGroups,
-                onForbidden: handleForbidden
-              }
-            : null
-        }
-      />
-    </Suspense>
+    <PanelErrorBoundary
+      panelName={isAdmin ? (lang === "ja" ? "概要" : "Overview") : t("Your book")}
+      resetKey={`book-${activeScopeResetKey}`}
+      onReturnOverview={returnToDefaultOverview}
+    >
+      <Suspense fallback={null}>
+        <BookArea
+          key={`book-${sessionIsolationEpoch}`}
+          selectedPortfolio={selectedPortfolio}
+          savedPortfolio={activeSavedPortfolio}
+          isCustomBook={portfolioMode === "custom"}
+          customName={customName}
+          customBenchmark={customBenchmark}
+          profile={bookProfile}
+          replay={eventsReplay}
+          stressPack={stressPack}
+          profileBusy={profileBusy}
+          replayBusy={replayBusy}
+          stressPackBusy={stressPackBusy}
+          onProfile={handleProfileBook}
+          onReplay={handleEventsReplay}
+          onStressPack={handleStressPack}
+          unavailableReason={
+            missingBook ? (lang === "ja" ? "銘柄を入力するか、ポートフォリオを選んでください。" : "Enter holdings or select a portfolio.") :
+            portfolioMode === "custom" && customUnits === "shares"
+              ? lang === "ja"
+                ? "無料ポートフォリオ分析はウェイト指定が必要です。カスタム設定を「ウェイト」に切り替えてください。"
+                : "The free book analytics need weights — switch the custom editor to Weights."
+              : null
+          }
+          factorMeta={factorMeta}
+          nav={isAdmin && activeMtmValuation ? activeMtmValuation.nav : activeNotionalNav}
+          currency={isAdmin && activeMtmValuation ? activeMtmValuation.reporting_currency : activeCurrency}
+          canCustomPortfolio={isAdmin}
+          customHoldings={customHoldingsMemo}
+          onSeedFromEvent={handleSeedFromEvent}
+          onSeedFromStressPack={handleSeedFromStressPack}
+          onOpenOptimize={isAdmin ? openOptimizeArea : undefined}
+          headingOverride={isAdmin ? (lang === "ja" ? "概要" : "Overview") : undefined}
+          adminWealth={
+            isAdmin && activeWealthSelector
+              ? {
+                  selector: activeWealthSelector,
+                  valuation: activeMtmValuation,
+                  valuationBusy: mtmBusy,
+                  valuationError: mtmError,
+                  reportingCurrency: adminCurrency,
+                  onChangeCurrency: handleAdminCurrencyChange,
+                  onRefreshValuation: () => setMtmRefreshEpoch((e) => e + 1),
+                  activeSavedPortfolio,
+                  activeGroup,
+                  savedPortfolios,
+                  groups: portfolioGroups,
+                  onPortfoliosChanged: () => setSavedPortfoliosEpoch((e) => e + 1),
+                  onForbidden: handleForbidden,
+                  predictiveStressEnabled: Boolean(access?.predictive_stress_enabled),
+                  includeProxies,
+                  onToggleIncludeProxies: setIncludeProxies,
+                  manualFxOverrides,
+                  onChangeManualFx: setManualFxOverrides,
+                  onOpenVarStudio: openVarArea,
+                  onOpenStress: openStressArea,
+                  onOpenOptimize: openOptimizeArea,
+                  onOpenReports: openReportsArea
+                }
+              : null
+          }
+        />
+      </Suspense>
+    </PanelErrorBoundary>
   ) : null;
 
-  const varTargetPortfolio = activeSavedPortfolio ?? savedPortfolios.find((p) => p.is_default) ?? savedPortfolios[0] ?? null;
-  const varSelector: UnifiedPortfolioSelector = activeWealthSelector
+  // Single authoritative active scope for Risk & 1W VaR — NEVER silently substitutes savedPortfolios[0].
+  const varSelector: UnifiedPortfolioSelector | null = activeWealthSelector
     ? activeWealthSelector
-    : varTargetPortfolio
+    : portfolioMode === "sample"
       ? {
-          portfolio_id: varTargetPortfolio.id,
-          reporting_currency: adminCurrency,
-          include_proxies: includeProxies
-        }
-      : {
           portfolio_key: portfolioKey,
           reporting_currency: adminCurrency,
           include_proxies: includeProxies
-        };
+        }
+      : portfolioMode === "custom" &&
+          customUnits === "weights" &&
+          Object.keys(customHoldingsMemo).length > 0
+        ? {
+            portfolio_holdings: customHoldingsMemo,
+            portfolio_name: customName.trim() || "Custom Book",
+            reporting_currency: adminCurrency,
+            include_proxies: includeProxies
+          }
+        : null;
+  const varScopeUnsupportedReason =
+    portfolioMode === "custom" && customUnits === "shares"
+      ? lang === "ja"
+        ? "未保存のカスタム株数ブックは直接 VaR シミュレーションできません。保存するか、ウェイト表示または保存済みブックを選択してください。"
+        : "Unsaved custom share quantities cannot run 1W VaR directly. Save the book first, switch to Weights, or choose a saved portfolio/group."
+      : missingBook
+        ? lang === "ja"
+          ? "銘柄を入力するか、ポートフォリオを選択してください。"
+          : "Enter holdings or select a portfolio first."
+        : null;
   const varScopeLabel = activeGroup
-    ? `${activeGroup.name} (${activeGroup.kind === "dynamic" ? "Dynamic Group" : "Group"})`
-    : activeSavedPortfolio
-      ? activeSavedPortfolio.name
-      : varTargetPortfolio
-        ? varTargetPortfolio.name
-        : activePortfolioDisplayName;
+    ? `${activeGroup.name} (${activeGroup.kind === "dynamic" ? (lang === "ja" ? "動的グループ" : "Dynamic Group") : lang === "ja" ? "グループ" : "Group"})`
+    : activePortfolioDisplayName;
 
   const varArea =
-    isAdmin && Boolean(access?.predictive_stress_enabled) && varMounted ? (
-      <section
-        className="var-area"
-        aria-label={lang === "ja" ? "VaR & 予測ストレス" : "VaR & Predictive Stress"}
+    isAdmin && varMounted ? (
+      <PanelErrorBoundary
+        panelName={lang === "ja" ? "リスク分析・VaR" : "Risk & VaR"}
+        resetKey={`risk-${activeScopeResetKey}`}
+        onReturnOverview={returnToDefaultOverview}
       >
-        <h2 className="area-heading">
-          {lang === "ja" ? "1週間 モンテカルロ VaR & 予測ストレス" : "1-Week Monte Carlo VaR & Predictive Stress"}
-        </h2>
         <Suspense fallback={null}>
-          <AdminPredictiveStressTab
+          <AdminRiskArea
             key={`var-${sessionIsolationEpoch}`}
-            selector={varSelector}
+            varSelector={varSelector}
+            wealthSelector={activeWealthSelector}
+            unsupportedReason={varScopeUnsupportedReason}
             currency={activeMtmValuation?.reporting_currency ?? adminCurrency}
             activeScopeLabel={varScopeLabel}
-            activeMtmNav={activeWealthSelector ? activeMtmValuation?.nav ?? null : null}
+            activeMtmNav={activeWealthSelector ? activeMtmValuation?.nav ?? null : activeNotionalNav}
+            predictiveStressEnabled={Boolean(access?.predictive_stress_enabled)}
+            initialSubTab={riskSubTab}
             savedPortfolios={savedPortfolios}
             groups={portfolioGroups}
+            onSelectSavedPortfolio={handleSelectSavedPortfolio}
+            onSelectGroup={handleSelectGroup}
+            onOpenOverview={openBookArea}
+            onOpenOptimize={openOptimizeArea}
             onForbidden={handleForbidden}
           />
         </Suspense>
-      </section>
+      </PanelErrorBoundary>
+    ) : null;
+
+  const wealthArea =
+    isAdmin && Boolean(access?.personal_wealth_enabled) && wealthMounted ? (
+      <PanelErrorBoundary
+        panelName={lang === "ja" ? "資産設計" : "Wealth"}
+        resetKey={`wealth-${activeScopeResetKey}`}
+        onReturnOverview={returnToDefaultOverview}
+      >
+        <Suspense fallback={null}>
+          <WealthArea
+            key={`wealth-${sessionIsolationEpoch}`}
+            lang={lang}
+            defaultCurrency={adminCurrency}
+            defaultAsOfDate={asOfDate || access?.latest_market_date || ""}
+            savedPortfolios={savedPortfolios}
+            groups={portfolioGroups}
+            predictiveStressEnabled={Boolean(access?.predictive_stress_enabled)}
+            onNavigateArea={(target) => {
+              prepareProgrammaticNavigation(target);
+              navigateArea(target);
+            }}
+            onForbidden={handleForbidden}
+          />
+        </Suspense>
+      </PanelErrorBoundary>
     ) : null;
 
   const optimizeArea = isAdmin && optimizeMounted ? (
-    <Suspense fallback={null}>
-      <OptimizeArea
-        key={`optimize-${sessionIsolationEpoch}`}
-        selectedPortfolio={selectedPortfolio}
-        savedPortfolio={activeSavedPortfolio}
-        activeGroup={activeGroup}
-        liveMtmValuation={activeMtmValuation}
-        isCustomBook={portfolioMode === "custom"}
-        customName={customName}
-        customBenchmark={customBenchmark}
-        customHoldings={customHoldingsMemo}
-        unavailableReason={
-          missingBook ? (lang === "ja" ? "銘柄を入力するか、ポートフォリオを選んでください。" : "Enter holdings or select a portfolio.") :
-          portfolioMode === "custom" && customUnits === "shares"
-            ? lang === "ja"
-              ? "カスタム編集の最適化はウェイト指定が必要です（保存済みMTMポートフォリオはそのまま最適化できます）。"
-              : "Custom-editor optimization uses weights — switch to Weights or select a saved MTM portfolio."
-            : null
-        }
-        factorMeta={factorMeta}
-        navUsd={activeNavUsd}
-        fxScale={activeFxScale}
-        currency={activeMtmValuation?.reporting_currency ?? activeCurrency}
-        onApplyOptimizedHoldings={loadWeightBook}
-        onPortfoliosChanged={() => setSavedPortfoliosEpoch((e) => e + 1)}
-        onForbidden={handleForbidden}
-        onOpenBook={openBookArea}
-      />
-    </Suspense>
+    <PanelErrorBoundary
+      panelName={t("Optimize")}
+      resetKey={`optimize-${activeScopeResetKey}`}
+      onReturnOverview={returnToDefaultOverview}
+    >
+      <Suspense fallback={null}>
+        <OptimizeArea
+          key={`optimize-${sessionIsolationEpoch}`}
+          selectedPortfolio={selectedPortfolio}
+          savedPortfolio={activeSavedPortfolio}
+          activeGroup={activeGroup}
+          liveMtmValuation={activeMtmValuation}
+          isCustomBook={portfolioMode === "custom"}
+          customName={customName}
+          customBenchmark={customBenchmark}
+          customHoldings={customHoldingsMemo}
+          unavailableReason={
+            missingBook ? (lang === "ja" ? "銘柄を入力するか、ポートフォリオを選んでください。" : "Enter holdings or select a portfolio.") :
+            portfolioMode === "custom" && customUnits === "shares"
+              ? lang === "ja"
+                ? "カスタム編集の最適化はウェイト指定が必要です（保存済みMTMポートフォリオはそのまま最適化できます）。"
+                : "Custom-editor optimization uses weights — switch to Weights or select a saved MTM portfolio."
+              : null
+          }
+          factorMeta={factorMeta}
+          navUsd={activeNavUsd}
+          fxScale={activeFxScale}
+          currency={activeMtmValuation?.reporting_currency ?? activeCurrency}
+          onApplyOptimizedHoldings={loadWeightBook}
+          onPortfoliosChanged={() => setSavedPortfoliosEpoch((e) => e + 1)}
+          onForbidden={handleForbidden}
+          onOpenBook={openBookArea}
+        />
+      </Suspense>
+    </PanelErrorBoundary>
   ) : null;
 
   const clearPendingMerge = useCallback(() => setPendingMergeIds(null), []);
@@ -2081,20 +2487,20 @@ export default function App() {
   ) : null;
 
   const comparisonHistory = useMemo(() => comparisonEntries(runHistory, localScenarios), [runHistory, localScenarios]);
-  const compareArea = compareMounted ? (
+  const compareInnerNode = compareMounted ? (
     <Suspense fallback={null}>
       <CompareArea
         history={comparisonHistory}
-        onNewRun={() => setActiveArea("scenario")}
+        onNewRun={() => navigateArea("scenario", { stressSub: "scenarios" })}
         factorMeta={factorMeta}
-        nav={activeNotionalNav}
-        currency={activeCurrency}
+        nav={isAdmin && activeMtmValuation ? activeMtmValuation.nav : activeNotionalNav}
+        currency={isAdmin && activeMtmValuation ? activeMtmValuation.reporting_currency : activeCurrency}
         onOpenEnvelope={(env, canonical) => {
           setResultEnvelope(env);
           setResultOrigin(env.cache_key ? "live" : "saved");
           setCanonicalSnapshot(canonical !== undefined ? canonical : env.result);
           prepareProgrammaticNavigation("scenario", "drivers");
-          setActiveArea("scenario");
+          navigateArea("scenario", { stressSub: "scenarios" });
           setResultsTab("drivers");
         }}
         localLibraryNode={
@@ -2109,20 +2515,22 @@ export default function App() {
                 setCanonicalSnapshot(canonical !== undefined ? canonical : env.result);
                 pushSessionHistory(env, env.result);
                 prepareProgrammaticNavigation("scenario", "drivers");
-                setActiveArea("scenario");
+                navigateArea("scenario", { stressSub: "scenarios" });
                 setResultsTab("drivers");
               }}
               onOpenHorizonPath={(path) => {
                 setActiveHorizonPath(path);
                 setHorizonsMounted(true);
-                prepareProgrammaticNavigation("horizons");
-                setActiveArea("horizons");
+                prepareProgrammaticNavigation(isAdmin ? "scenario" : "horizons");
+                if (isAdmin) navigateArea("scenario", { stressSub: "horizons" });
+                else navigateArea("horizons");
               }}
               onMergeIntoHorizons={(selected) => {
                 setPendingMergeIds(selected.map((s) => s.id));
                 setHorizonsMounted(true);
-                prepareProgrammaticNavigation("horizons");
-                setActiveArea("horizons");
+                prepareProgrammaticNavigation(isAdmin ? "scenario" : "horizons");
+                if (isAdmin) navigateArea("scenario", { stressSub: "horizons" });
+                else navigateArea("horizons");
               }}
             />
           </Suspense>
@@ -2131,38 +2539,114 @@ export default function App() {
     </Suspense>
   ) : null;
 
+  const compareArea = compareMounted ? (
+    <PanelErrorBoundary
+      panelName={isAdmin ? (lang === "ja" ? "レポート・比較" : "Reports & Comparison") : t("Compare")}
+      resetKey={`compare-${activeScopeResetKey}`}
+      onReturnOverview={returnToDefaultOverview}
+    >
+      {isAdmin ? (
+        <Suspense fallback={null}>
+          <AdminReportsArea
+            wealthSelector={activeWealthSelector}
+            activeScopeLabel={activePortfolioDisplayName}
+            currency={activeMtmValuation?.reporting_currency ?? adminCurrency}
+            compareNode={compareInnerNode}
+          />
+        </Suspense>
+      ) : (
+        compareInnerNode
+      )}
+    </PanelErrorBoundary>
+  ) : null;
+
+  const adminStressArea = isAdmin ? (
+    <PanelErrorBoundary
+      panelName={lang === "ja" ? "ストレス分析" : "Stress"}
+      resetKey={`stress-${stressSubView}-${activeScopeResetKey}`}
+      onReturnOverview={returnToDefaultOverview}
+    >
+      <div className="stress-subnav" role="group" aria-label={lang === "ja" ? "ストレス分析モード" : "Stress views"}>
+        <button
+          type="button"
+          className={`wm-tab${stressSubView === "scenarios" ? " is-active" : ""}`}
+          aria-pressed={stressSubView === "scenarios"}
+          onClick={() => navigateArea("scenario", { stressSub: "scenarios" })}
+        >
+          {lang === "ja" ? "シナリオ分析" : "Scenarios"}
+        </button>
+        <button
+          type="button"
+          className={`wm-tab${stressSubView === "horizons" ? " is-active" : ""}`}
+          aria-pressed={stressSubView === "horizons"}
+          onClick={() => navigateArea("scenario", { stressSub: "horizons" })}
+        >
+          {t("Horizons")}
+        </button>
+        <button
+          type="button"
+          className="wm-tab"
+          onClick={openBookArea}
+        >
+          {lang === "ja" ? "過去の危機リプレイ" : "Historical Replay"}
+        </button>
+        <button
+          type="button"
+          className="wm-tab"
+          onClick={openReportsArea}
+        >
+          {comparisonHistory.length > 0
+            ? `${t("Compare")} (${comparisonHistory.length})`
+            : t("Compare")}
+        </button>
+      </div>
+      {stressSubView === "horizons" ? horizonsArea : scenarioArea}
+    </PanelErrorBoundary>
+  ) : (
+    <PanelErrorBoundary
+      panelName={t("Scenario")}
+      resetKey={`scenario-${activeScopeResetKey}`}
+      onReturnOverview={returnToDefaultOverview}
+    >
+      {scenarioArea}
+    </PanelErrorBoundary>
+  );
+
   const libraryArea = libraryMounted ? (
+    <PanelErrorBoundary
+      panelName={lang === "ja" ? "ポートフォリオ管理" : "Portfolios"}
+      resetKey={`library-${activeScopeResetKey}`}
+      onReturnOverview={returnToDefaultOverview}
+    >
     <section className="library-area" aria-labelledby="library-area-heading">
       <h2 id="library-area-heading" className="area-heading">
-        {t("Library")}
+        {lang === "ja" ? "ポートフォリオ・グループ・ライブラリ" : "Portfolios & Library"}
       </h2>
-      <CollapsibleCard
-        className="panel-shell"
-        title={t("Saved scenarios")}
-        summary={t("browse, reopen, tag-filter")}
-      >
-        <SavedScenariosPanel
-          key={`saved-${adminDataEpoch}`}
-          reloadKey={savedReloadKey}
-          onOpen={(env) => {
-            setResultEnvelope(env);
-            setResultOrigin("saved");
-            setCanonicalSnapshot(env.result);
-            pushSessionHistory(env, env.result);
-            // Collapse any expanded card before this snap hides the Library area
-            // (it would otherwise strand the card's global modal state invisibly).
-            prepareProgrammaticNavigation("scenario", "drivers");
-            // The opened result renders in the Scenario area — switch so it's
-            // visible, and snap the sub-tab to Drivers so it lands answered.
-            setActiveArea("scenario");
-            setResultsTab("drivers");
-          }}
-          onForbidden={handleForbidden}
-          isDeleteConfirmOpen={savedDeleteConfirm.isOpen}
-          onOpenDeleteConfirm={openSavedDeleteConfirm}
-          onCloseDeleteConfirm={savedDeleteConfirm.close}
-        />
-      </CollapsibleCard>
+      {isAdmin ? (
+        <CollapsibleCard
+          className="panel-shell"
+          title={lang === "ja" ? "グループ・タグ・リスクプロキシ・データ照合" : "Portfolio groups, tags, proxies & sync"}
+          summary={lang === "ja" ? "統合グループ · 動的ルール · 照合取込 · 移行" : "nested groups · tag rules · CSV/broker sync · migration"}
+        >
+          <Suspense fallback={null}>
+            <AdminPortfolioManager
+              key={`wealth-mgr-${adminDataEpoch}-${savedPortfoliosEpoch}-${groupsEpoch}`}
+              savedPortfolios={savedPortfolios}
+              groups={portfolioGroups}
+              reportingCurrency={adminCurrency}
+              onSelectGroup={(gid) => {
+                handleSelectGroup(gid);
+                setBookMounted(true);
+                prepareProgrammaticNavigation("book");
+                navigateArea("book");
+              }}
+              onGroupsChanged={() => setGroupsEpoch((e) => e + 1)}
+              onPortfoliosChanged={() => setSavedPortfoliosEpoch((e) => e + 1)}
+              onForbidden={handleForbidden}
+            />
+          </Suspense>
+        </CollapsibleCard>
+      ) : null}
 
       <CollapsibleCard
         className="panel-shell"
@@ -2196,8 +2680,8 @@ export default function App() {
             }
             onLoadPortfolio={(rec) => {
               handleSelectSavedPortfolio(rec.id);
-              prepareProgrammaticNavigation("scenario");
-              setActiveArea("scenario");
+              prepareProgrammaticNavigation("book");
+              navigateArea("book");
             }}
             onEditPortfolio={handleEditSavedPortfolio}
             onPortfoliosChanged={() => setSavedPortfoliosEpoch((e) => e + 1)}
@@ -2214,73 +2698,137 @@ export default function App() {
                 }))
               );
               prepareProgrammaticNavigation("scenario");
-              setActiveArea("scenario");
+              navigateArea("scenario", { stressSub: "scenarios" });
             }}
           />
         </Suspense>
       </CollapsibleCard>
 
-      {isAdmin ? (
+      {isAdmin && activeWealthSelector ? (
         <CollapsibleCard
           className="panel-shell"
-          title={lang === "ja" ? "グループ・タグ・リスクプロキシ・データ照合" : "Portfolio groups, tags, proxies & sync"}
-          summary={lang === "ja" ? "統合グループ · 動的ルール · 照合取込" : "nested groups · tag rules · CSV/broker sync"}
+          defaultOpen={false}
+          title={lang === "ja" ? "取引台帳・パフォーマンス履歴" : "Transactions & performance ledger"}
+          summary={activePortfolioDisplayName}
         >
           <Suspense fallback={null}>
-            <AdminPortfolioManager
-              key={`wealth-mgr-${adminDataEpoch}-${savedPortfoliosEpoch}-${groupsEpoch}`}
-              savedPortfolios={savedPortfolios}
-              groups={portfolioGroups}
-              reportingCurrency={adminCurrency}
-              onSelectGroup={(gid) => {
-                handleSelectGroup(gid);
-                setBookMounted(true);
-                prepareProgrammaticNavigation("book");
-                setActiveArea("book");
-              }}
-              onGroupsChanged={() => setGroupsEpoch((e) => e + 1)}
-              onPortfoliosChanged={() => setSavedPortfoliosEpoch((e) => e + 1)}
+            <AdminPerformanceTab
+              selector={activeWealthSelector}
+              portfolioId={activeSavedPortfolio?.id ?? null}
+              currency={activeMtmValuation?.reporting_currency ?? adminCurrency}
               onForbidden={handleForbidden}
             />
           </Suspense>
         </CollapsibleCard>
       ) : null}
+
+      <CollapsibleCard
+        className="panel-shell"
+        title={t("Saved scenarios")}
+        summary={t("browse, reopen, tag-filter")}
+      >
+        <SavedScenariosPanel
+          key={`saved-${adminDataEpoch}`}
+          reloadKey={savedReloadKey}
+          onOpen={(env) => {
+            setResultEnvelope(env);
+            setResultOrigin("saved");
+            setCanonicalSnapshot(env.result);
+            pushSessionHistory(env, env.result);
+            prepareProgrammaticNavigation("scenario", "drivers");
+            navigateArea("scenario", { stressSub: "scenarios" });
+            setResultsTab("drivers");
+          }}
+          onForbidden={handleForbidden}
+          isDeleteConfirmOpen={savedDeleteConfirm.isOpen}
+          onOpenDeleteConfirm={openSavedDeleteConfirm}
+          onCloseDeleteConfirm={savedDeleteConfirm.close}
+        />
+      </CollapsibleCard>
     </section>
+    </PanelErrorBoundary>
   ) : null;
 
-  const areaItems: TabItem<AreaKey>[] = [
-    { key: "scenario", description: lang === "ja" ? "市場イベントを試算" : "Model a market event", label: t("Scenario"), content: scenarioArea, busy: isRunning || isDecomposing },
-    { key: "book", description: lang === "ja" ? "保有銘柄と過去の危機を分析" : "Inspect holdings and replay past crises", label: t("Your book"), content: bookArea },
-    { key: "horizons", description: lang === "ja" ? "時間軸でシナリオを追う" : "Follow a scenario over time", label: t("Horizons"), content: horizonsArea },
-    ...(isAdmin && Boolean(access?.predictive_stress_enabled)
-      ? [
-          {
-            key: "var" as const,
-            description:
-              lang === "ja"
-                ? "1週間モンテカルロVaRと条件付きストレス"
-                : "1W Monte Carlo VaR & conditional stress",
-            label: "VaR",
-            content: varArea
-          }
-        ]
-      : []),
-    ...(isAdmin ? [{ key: "optimize" as const, label: t("Optimize"), content: optimizeArea }] : []),
-    {
-      key: "compare",
-      description: lang === "ja" ? "2つの結果を比較" : "Compare two runs side by side",
-      label:
-        comparisonHistory.length > 0
-          ? t("Compare") + " (" + comparisonHistory.length + ")"
-          : t("Compare"),
-      content: compareArea
-    },
-    ...(isAdmin ? [{ key: "library" as const, label: t("Library"), content: libraryArea }] : [])
-  ];
-  const effectiveArea: AreaKey = areaItems.some((item) => item.key === activeArea)
-    ? activeArea
-    : "scenario";
-  const isScenarioArea = effectiveArea === "scenario";
+  const areaItems: TabItem<AreaKey>[] = isAdmin
+    ? [
+        {
+          key: "book",
+          description: lang === "ja" ? "時価純資産・損益・集中度・カバー率" : "MTM NAV, daily change, coverage & holdings",
+          label: lang === "ja" ? "概要" : "Overview",
+          content: bookArea
+        },
+        {
+          key: "library",
+          description: lang === "ja" ? "口座・グループ・タグ・照合・取引" : "Accounts, groups, tags, sync & saved library",
+          label: lang === "ja" ? "ポートフォリオ" : "Portfolios",
+          content: libraryArea
+        },
+        {
+          key: "var",
+          description: lang === "ja" ? "1週間VaR・リスク寄与・逆ストレス" : "1W Monte Carlo VaR, risk drivers & What-If",
+          label: lang === "ja" ? "リスク" : "Risk",
+          content: varArea
+        },
+        {
+          key: "scenario",
+          description: lang === "ja" ? "ストレス試算・時間軸・過去リプレイ" : "Stress scenarios, horizons & historical replay",
+          label: lang === "ja" ? "ストレス" : "Stress",
+          content: adminStressArea,
+          busy: isRunning || isDecomposing
+        },
+        {
+          key: "optimize",
+          description: lang === "ja" ? "制約付きリバランス最適化・株数試算" : "Constrained optimization & executable trades",
+          label: t("Optimize"),
+          content: optimizeArea
+        },
+        {
+          key: "compare",
+          description: lang === "ja" ? "レポート出力・シナリオ比較・保存履歴" : "Portfolio reports, side-by-side comparison & library",
+          label:
+            comparisonHistory.length > 0
+              ? `${lang === "ja" ? "レポート" : "Reports"} (${comparisonHistory.length})`
+              : lang === "ja"
+                ? "レポート"
+                : "Reports",
+          content: compareArea
+        },
+        ...(access?.personal_wealth_enabled
+          ? [
+              {
+                key: "wealth" as const,
+                description:
+                  lang === "ja"
+                    ? "家計純資産・現金余力・目標資金・長期予測"
+                    : "Household balance sheet, cash runway, goals & planning",
+                label: lang === "ja" ? "資産設計" : "Wealth",
+                content: wealthArea
+              }
+            ]
+          : [])
+      ]
+    : [
+        { key: "scenario", description: lang === "ja" ? "市場イベントを試算" : "Model a market event", label: t("Scenario"), content: adminStressArea, busy: isRunning || isDecomposing },
+        { key: "book", description: lang === "ja" ? "保有銘柄と過去の危機を分析" : "Inspect holdings and replay past crises", label: t("Your book"), content: bookArea },
+        { key: "horizons", description: lang === "ja" ? "時間軸でシナリオを追う" : "Follow a scenario over time", label: t("Horizons"), content: horizonsArea },
+        {
+          key: "compare",
+          description: lang === "ja" ? "2つの結果を比較" : "Compare two runs side by side",
+          label:
+            comparisonHistory.length > 0
+              ? t("Compare") + " (" + comparisonHistory.length + ")"
+              : t("Compare"),
+          content: compareArea
+        }
+      ];
+  const resolvedAreaTarget: AreaKey =
+    isAdmin && activeArea === "horizons" ? "scenario" : activeArea;
+  const effectiveArea: AreaKey = areaItems.some((item) => item.key === resolvedAreaTarget)
+    ? resolvedAreaTarget
+    : isAdmin
+      ? "book"
+      : "scenario";
+  const isScenarioArea = effectiveArea === "scenario" && (!isAdmin || stressSubView === "scenarios");
 
   // Surface every completed run: scroll to results when the user is looking,
   // else a visual-only toast + a scroll deferred until they return. Placed AFTER
@@ -2426,44 +2974,141 @@ export default function App() {
           </div>
         </header>
 
-        <div className="notice">
-          {t(
-            "Hypothetical stress tool; not a forecast, not investment advice, not regulatory stress testing, not a substitute for institutional risk management."
-          )}
-        </div>
+        {isMobileOrTablet ? (
+          <details className="notice notice-mobile">
+            <summary className="notice-mobile-summary">
+              <span className="notice-mobile-label">
+                {lang === "ja"
+                  ? "仮説ストレス試算 · 投資助言ではありません"
+                  : "Hypothetical research · not advice"}
+              </span>
+              {effectiveCurrency !== "USD" && resolvedSelectedFx ? (
+                <span
+                  className="currency-fx-pill"
+                  title={formatFxProvenance(effectiveCurrency, fxRates, lang) ?? undefined}
+                >
+                  {formatMarketFxQuote(effectiveCurrency, resolvedSelectedFx.scale)}
+                </span>
+              ) : null}
+            </summary>
+            <p className="notice-mobile-body">
+              {t(
+                "Hypothetical stress tool; not a forecast, not investment advice, not regulatory stress testing, not a substitute for institutional risk management."
+              )}
+            </p>
+          </details>
+        ) : (
+          <div className="notice">
+            {t(
+              "Hypothetical stress tool; not a forecast, not investment advice, not regulatory stress testing, not a substitute for institutional risk management."
+            )}
+          </div>
+        )}
+
+        {!isMobileOrTablet && isAdmin ? (
+          <div className="scope-banner-bar" aria-label={lang === "ja" ? "選択中ポートフォリオ情報" : "Active portfolio scope"}>
+            <span className="meta-pill">
+              {activeGroup || activeSavedPortfolio || portfolioMode === "custom"
+                ? lang === "ja"
+                  ? "プライベート"
+                  : "Private"
+                : lang === "ja"
+                  ? "サンプル"
+                  : "Sample"}
+            </span>
+            <strong className="scope-banner-name" title={activePortfolioDisplayName}>
+              {activePortfolioDisplayName}
+            </strong>
+            <span className="muted">
+              {activeMtmValuation?.reporting_currency ?? adminCurrency}
+              {" · "}
+              {activeMtmValuation?.run_manifest?.effective_pricing_date ||
+                activeMtmValuation?.as_of_date ||
+                asOfDate ||
+                access?.latest_market_date ||
+                ""}
+            </span>
+            {activeMtmValuation?.valuation_unresolved ? (
+              <span className="wm-tag-pill down" role="status">
+                ! {lang === "ja" ? "重複コンフリクトあり" : "Aggregation conflict"}
+              </span>
+            ) : activeMtmValuation ? (
+              <span className="muted">
+                {lang === "ja" ? "時価" : "Priced"}{" "}
+                {formatPercent(
+                  activeMtmValuation.coverage.directly_priced_weight +
+                    activeMtmValuation.coverage.manually_valued_weight +
+                    activeMtmValuation.coverage.cash_par_weight,
+                  0
+                )}
+                {" · "}
+                {lang === "ja" ? "モデル" : "Modeled"}{" "}
+                {formatPercent(
+                  activeMtmValuation.coverage.direct_modeled_weight +
+                    activeMtmValuation.coverage.proxy_modeled_weight,
+                  0
+                )}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
 
         {isMobileOrTablet ? (
-          <button
-            type="button"
-            className="mobile-book-trigger"
-            onClick={openRailDrawer}
-            aria-label={
-              lang === "ja"
-                ? `ポートフォリオを変更（${activePortfolioDisplayName}）`
-                : `Change portfolio (${activePortfolioDisplayName})`
-            }
-          >
-            <Table2 size={15} aria-hidden="true" />
-            <span className="mobile-book-name">{activePortfolioDisplayName}</span>
-            <span className="mobile-book-meta">
-              {activeSavedPortfolio
-                ? (() => {
-                    const count =
-                      activeSavedPortfolio.holdings_mode === "shares"
-                        ? Object.keys(activeSavedPortfolio.position_quantities ?? {}).length
-                        : Object.keys(activeSavedPortfolio.holdings ?? {}).length;
-                    return lang === "ja" ? `${count}銘柄` : `${count} names`;
-                  })()
-                : portfolioMode === "sample" && selectedPortfolio
+          <div className="mobile-scope-bar">
+            <button
+              type="button"
+              className="mobile-book-trigger"
+              onClick={openRailDrawer}
+              title={activePortfolioDisplayName}
+              aria-label={
+                lang === "ja"
+                  ? `ポートフォリオを変更（${activePortfolioDisplayName}）`
+                  : `Change portfolio (${activePortfolioDisplayName})`
+              }
+            >
+              <Table2 size={15} aria-hidden="true" />
+              <span className="mobile-book-name">{activePortfolioDisplayName}</span>
+              <span className="mobile-book-meta">
+                {activeGroup
                   ? lang === "ja"
-                    ? `${Object.keys(selectedPortfolio.holdings).length}銘柄`
-                    : `${Object.keys(selectedPortfolio.holdings).length} names`
-                  : lang === "ja"
-                    ? "カスタム"
-                    : "Custom"}
-              <ChevronDown size={14} aria-hidden="true" />
-            </span>
-          </button>
+                    ? "グループ"
+                    : "Group"
+                  : activeSavedPortfolio
+                    ? (() => {
+                        const count =
+                          activeSavedPortfolio.holdings_mode === "shares"
+                            ? Object.keys(activeSavedPortfolio.position_quantities ?? {}).length
+                            : Object.keys(activeSavedPortfolio.holdings ?? {}).length;
+                        return lang === "ja" ? `${count}銘柄` : `${count} names`;
+                      })()
+                    : portfolioMode === "sample" && selectedPortfolio
+                      ? lang === "ja"
+                        ? `${Object.keys(selectedPortfolio.holdings).length}銘柄`
+                        : `${Object.keys(selectedPortfolio.holdings).length} names`
+                      : lang === "ja"
+                        ? "カスタム"
+                        : "Custom"}
+                <ChevronDown size={14} aria-hidden="true" />
+              </span>
+            </button>
+            <select
+              className="mobile-currency-select"
+              aria-label={lang === "ja" ? "表示通貨" : "Display currency"}
+              value={effectiveCurrency}
+              onChange={(e) => handleSelectCurrency(e.target.value as DisplayCurrency)}
+            >
+              {DISPLAY_CURRENCIES.map((code) => {
+                const meta = CURRENCY_META[code];
+                const fx = resolveFxRate(code, fxRates);
+                const disabled = code !== "USD" && fx == null;
+                return (
+                  <option key={code} value={code} disabled={disabled}>
+                    {meta.symbol} {code}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
         ) : null}
 
         {sessionExpired && !isAdmin ? (
@@ -2501,8 +3146,8 @@ export default function App() {
           ariaLabel={t("Workbench areas")}
           items={areaItems}
           active={effectiveArea}
-          onChange={setActiveArea}
-          trailing={currencySelectorTab}
+          onChange={(next) => navigateArea(next)}
+          trailing={!isMobileOrTablet ? currencySelectorTab : undefined}
         />
 
         <footer className="app-footer">

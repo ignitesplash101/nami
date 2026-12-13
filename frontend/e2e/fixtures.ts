@@ -712,6 +712,126 @@ export async function installApiMocks(page: Page, options: MockOptions = {}) {
       }));
     }
     if (key === "GET /api/audit") return void (await json(route, []));
+    if (key === "GET /api/groups") return void (await json(route, []));
+    if (key === "GET /api/tags") {
+      return void (await json(route, {
+        tags: [],
+        categories: ["owner", "account", "geography", "tax", "theme", "strategy", "liquidity", "risk", "metadata", "custom"]
+      }));
+    }
+    if (key === "GET /api/tag-rules") return void (await json(route, []));
+    if (key === "GET /api/instruments") return void (await json(route, []));
+    if (key === "GET /api/optimizations") return void (await json(route, []));
+    if (key === "GET /api/what-if") return void (await json(route, []));
+    if (key === "GET /api/transactions") return void (await json(route, []));
+    if (key === "POST /api/performance") {
+      return void (await json(route, {
+        scope_label: "Personal Core",
+        reporting_currency: "USD",
+        as_of_date: "2026-12-11",
+        data_basis: "insufficient_history",
+        data_basis_note: "No transactions or historical snapshots recorded yet.",
+        twr_total: null,
+        twr_annualized: null,
+        mwr_xirr: null,
+        mtd_return: null,
+        ytd_return: null,
+        sharpe_ratio: null,
+        sortino_ratio: null,
+        annualized_vol: null,
+        max_drawdown: null,
+        recovery_days: null,
+        benchmark_return: null,
+        active_return: null,
+        tracking_error: null,
+        information_ratio: null,
+        realized_pnl: 0,
+        unrealized_pnl: 50000,
+        dividend_income: 0,
+        interest_income: 0,
+        total_fees: 0,
+        total_taxes: 0,
+        net_external_cashflows: 0,
+        fx_attribution_reporting: null,
+        nav_history: [],
+        monthly_returns: [],
+        attribution: [],
+        warnings: []
+      }));
+    }
+    if (key === "POST /api/valuation/mtm") {
+      return void (await json(route, {
+        scope_label: "Personal Core",
+        scope_kind: "portfolio",
+        as_of_date: "2026-12-11",
+        valuation_timestamp: "2026-12-11T21:00:00Z",
+        reporting_currency: "USD",
+        nav: 250000,
+        gross_assets: 250000,
+        net_financial_assets: 250000,
+        total_liabilities: 0,
+        gross_exposure: 250000,
+        net_exposure: 250000,
+        cash_balance: 0,
+        invested_balance: 250000,
+        daily_pnl: 1250,
+        daily_return_pct: 0.005,
+        local_daily_pnl: 1250,
+        fx_daily_pnl: 0,
+        total_cost_basis: 200000,
+        unrealized_pnl: 50000,
+        unrealized_return_pct: 0.25,
+        realized_pnl: 0,
+        total_income: 0,
+        total_fees: 0,
+        total_taxes: 0,
+        fx_rates_to_reporting: { USD: 1 },
+        fx_dates: { USD: "2026-12-11" },
+        stale_fx_warnings: [],
+        coverage: {
+          total_positions: 2,
+          directly_priced_count: 2,
+          manually_valued_count: 0,
+          cash_par_count: 0,
+          stale_price_count: 0,
+          missing_price_count: 0,
+          directly_priced_weight: 1,
+          manually_valued_weight: 0,
+          cash_par_weight: 0,
+          direct_modeled_weight: 1,
+          proxy_modeled_weight: 0,
+          unmodeled_weight: 0,
+          missing_price_tickers: [],
+          stale_price_tickers: []
+        },
+        liquidity: {
+          immediate_cash: 0,
+          cash_equivalents: 0,
+          liquid_investments: 250000,
+          restricted_investments: 0,
+          retirement_assets: 0,
+          liabilities: 0,
+          net_liquid_assets: 250000,
+          liquidity_ratio: 1
+        },
+        allocations: {
+          by_asset_class: [],
+          by_sector: [],
+          by_country: [],
+          by_currency: [],
+          by_brokerage: [],
+          by_account: [],
+          by_tax_wrapper: [],
+          by_owner: [],
+          by_tag_overlapping: []
+        },
+        positions: [],
+        warnings: []
+      }));
+    }
+    if (key === "GET /api/predictive-stress/status") {
+      return void (await json(route, { enabled: false }));
+    }
     if (key === "POST /api/interest") {
       return void (await json(route, { recorded: true }));
     }

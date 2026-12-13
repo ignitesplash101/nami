@@ -2,7 +2,13 @@
  * Imported ONLY by lazy `AdminPredictiveStressTab` so visitors and disabled
  * deployments pay 0 bytes in the initial JS bundle. */
 import { ApiError } from "./api";
-import type { UnifiedPortfolioSelector } from "./types";
+import {
+  ApiMalformedPayloadError,
+  expectArray,
+  expectRecord,
+  readValidatedJson
+} from "./apiValidation";
+import type { RunManifest, UnifiedPortfolioSelector } from "./types";
 
 export interface PredictiveFactorShockSpec {
   factor: string;
@@ -252,12 +258,26 @@ export interface RepresentativeTailPath {
   path_index: number;
   percentile_rank: number;
   seed: number;
+  seed_str?: string | null;
+  replay_exact?: boolean | null;
+  raw_unrecoverable_seed?: string | null;
+  seed_integrity_note?: string | null;
   sampler_version: string;
   portfolio_loss_reporting: number;
   portfolio_loss_pct: number;
   factor_moves: Record<string, number>;
   fx_moves_to_reporting: Record<string, number>;
   top_position_impacts: RepresentativePositionImpact[];
+}
+
+export interface PredictiveMethodologyConventions {
+  loss_sign: string;
+  quantile_convention: string;
+  es_convention: string;
+  tie_handling: string;
+  tail_sample_size_95: number;
+  tail_sample_size_99: number;
+  se_method: string;
 }
 
 export interface DistributionRiskMetrics {
@@ -295,6 +315,7 @@ export interface DistributionRiskMetrics {
   tail_drivers: TailDriversBreakdown;
   representative_tail_path: RepresentativeTailPath;
   conditioning: ConditioningDiagnostics;
+  methodology_conventions?: PredictiveMethodologyConventions | null;
 }
 
 export interface HypotheticalPositionEdit {
@@ -383,7 +404,48 @@ export interface PredictiveStressRunRecord {
   runtime_ms: number;
   peak_batch_memory_bytes: number;
   excluded_from_automated_optimization: boolean;
+  storage_version?: number;
+  exact_replay_available?: boolean | null;
+  integrity_warnings?: string[];
+  run_manifest?: RunManifest | null;
   disclaimer: string;
+}
+
+export interface DamagedPredictiveRunRecord {
+  id: string;
+  owner_id?: string | null;
+  created_at?: string | null;
+  market_as_of_date?: string | null;
+  mode?: string | null;
+  error: string;
+  unrecoverable_fields: string[];
+  raw_preserved: boolean;
+}
+
+export interface PredictiveRunHistoryReport {
+  runs: PredictiveStressRunRecord[];
+  damaged_runs: DamagedPredictiveRunRecord[];
+  total_scanned: number;
+  valid_count: number;
+  degraded_seed_count: number;
+  damaged_count: number;
+}
+
+export interface PredictiveRunRepairItem {
+  id: string;
+  action: string;
+  detail: string;
+  unrecoverable_fields: string[];
+}
+
+export interface PredictiveRunRepairReport {
+  dry_run: boolean;
+  backup_id?: string | null;
+  total_scanned: number;
+  already_clean_count: number;
+  repaired_lossless_count: number;
+  quarantined_unrecoverable_count: number;
+  items: PredictiveRunRepairItem[];
 }
 
 export interface PredictiveForecastRecord {
@@ -463,6 +525,7 @@ export interface PredictiveStressStatus {
   daily_cap_usd: number;
   daily_remaining_usd: number;
   excluded_from_automated_optimization: boolean;
+  run_manifest?: RunManifest | null;
   disclaimer: string;
 }
 
@@ -483,11 +546,14 @@ async function psJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     throw await ApiError.fromResponse(response);
   }
-  return (await response.json()) as T;
+  const raw = await readValidatedJson(response, path);
+  return raw as T;
 }
 
 export function getPredictiveStressStatus(): Promise<PredictiveStressStatus> {
-  return psJson("/api/predictive-stress/status");
+  return psJson<unknown>("/api/predictive-stress/status").then(
+    (raw) => expectRecord<Record<string, unknown>>(raw, "/api/predictive-stress/status") as unknown as PredictiveStressStatus
+  );
 }
 
 export function estimatePredictiveStressRefresh(payload?: {
@@ -497,14 +563,17 @@ export function estimatePredictiveStressRefresh(payload?: {
   scenario_count_target?: number;
   as_of_date?: string;
 }): Promise<PredictiveCostEstimate> {
-  return psJson("/api/predictive-stress/estimate", {
+  return psJson<unknown>("/api/predictive-stress/estimate", {
     method: "POST",
     body: JSON.stringify(payload ?? {})
-  });
+  }).then(
+    (raw) => expectRecord<Record<string, unknown>>(raw, "/api/predictive-stress/estimate") as unknown as PredictiveCostEstimate
+  );
 }
 
 export function listPredictiveScenarioSets(limit = 25): Promise<PredictiveScenarioSetRecord[]> {
-  return psJson(`/api/predictive-stress/scenario-sets?limit=${encodeURIComponent(String(limit))}`);
+  const path = `/api/predictive-stress/scenario-sets?limit=${encodeURIComponent(String(limit))}`;
+  return psJson<unknown>(path).then((raw) => expectArray<PredictiveScenarioSetRecord>(raw, path));
 }
 
 export function refreshPredictiveScenarioSet(payload: {
@@ -572,11 +641,57 @@ export function replayPredictiveStress(payload: {
 }
 
 export function listPredictiveStressRuns(limit = 25): Promise<PredictiveStressRunRecord[]> {
-  return psJson(`/api/predictive-stress/runs?limit=${encodeURIComponent(String(limit))}`);
+  const path = `/api/predictive-stress/runs?limit=${encodeURIComponent(String(limit))}`;
+  return psJson<unknown>(path).then((raw) => expectArray<PredictiveStressRunRecord>(raw, path));
+}
+
+export function listPredictiveStressRunsHistory(limit = 25): Promise<PredictiveRunHistoryReport> {
+  const path = `/api/predictive-stress/runs/history?limit=${encodeURIComponent(String(limit))}`;
+  return psJson<unknown>(path).then((raw) => {
+    const rec = expectRecord<Record<string, unknown>>(raw, path);
+    if (!Array.isArray(rec.runs) || !Array.isArray(rec.damaged_runs)) {
+      throw new ApiMalformedPayloadError(path, 'expected "runs" and "damaged_runs" arrays.');
+    }
+    return rec as unknown as PredictiveRunHistoryReport;
+  });
+}
+
+export function repairPredictiveStressRuns(dryRun = true): Promise<PredictiveRunRepairReport> {
+  const path = "/api/predictive-stress/runs/repair";
+  return psJson<unknown>(path, {
+    method: "POST",
+    body: JSON.stringify({ dry_run: dryRun })
+  }).then(
+    (raw) => expectRecord<Record<string, unknown>>(raw, path) as unknown as PredictiveRunRepairReport
+  );
+}
+
+export function revertPredictiveStressRepair(
+  backupId: string
+): Promise<{ reverted: boolean; backup_id: string; restored_docs: number }> {
+  const path = "/api/predictive-stress/runs/repair/revert";
+  return psJson<unknown>(path, {
+    method: "POST",
+    body: JSON.stringify({ backup_id: backupId })
+  }).then(
+    (raw) =>
+      expectRecord<Record<string, unknown>>(raw, path) as unknown as {
+        reverted: boolean;
+        backup_id: string;
+        restored_docs: number;
+      }
+  );
 }
 
 export function listPredictiveForecasts(limit = 100): Promise<ForecastsOverviewResponse> {
-  return psJson(`/api/predictive-stress/forecasts?limit=${encodeURIComponent(String(limit))}`);
+  const path = `/api/predictive-stress/forecasts?limit=${encodeURIComponent(String(limit))}`;
+  return psJson<unknown>(path).then((raw) => {
+    const rec = expectRecord<Record<string, unknown>>(raw, path);
+    if (!Array.isArray(rec.forecasts)) {
+      throw new ApiMalformedPayloadError(path, 'expected "forecasts" array.');
+    }
+    return rec as unknown as ForecastsOverviewResponse;
+  });
 }
 
 export function recordPredictiveForecastOutcome(

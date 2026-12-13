@@ -9,9 +9,14 @@ use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
 use nami_core::errors::{NamiError, Result};
+use nami_core::personal_wealth::{
+    PersonalWealthCollection, PersonalWealthRestoreSummary, PersonalWealthStoredDoc,
+    PERSONAL_WEALTH_SCHEMA_VERSION,
+};
 use nami_core::predictive_stress::{
-    PredictiveForecastRecord, PredictiveMonthlyUsageDoc, PredictiveScenarioSetRecord,
-    PredictiveStressRunRecord,
+    decode_predictive_run_json, populate_v2_seed_metadata, DamagedPredictiveRunRecord,
+    PredictiveForecastRecord, PredictiveMonthlyUsageDoc, PredictiveRunHistoryReport,
+    PredictiveRunRepairBackup, PredictiveScenarioSetRecord, PredictiveStressRunRecord,
 };
 use nami_core::schemas::{
     AuditEntry, DailyUsageDoc, OAuthAuthCodeRecord, OAuthClientRecord, PortfolioSnapshotRecord,
@@ -20,11 +25,15 @@ use nami_core::schemas::{
 };
 use nami_core::traits::{AccessTokenProvider, PersistenceStore};
 use nami_core::wealth::{
-    GroupSnapshotRecord, InstrumentRecord, PortfolioGroupRecord, SavedOptimizationRecord,
-    TagDefinition, TagRuleRecord, TransactionRecord, WhatIfScenarioRecord,
+    GroupSnapshotRecord, HouseholdMigrationBackup, InstrumentRecord, PortfolioGroupRecord,
+    SavedOptimizationRecord, TagDefinition, TagRuleRecord, TransactionRecord, WhatIfScenarioRecord,
 };
 
 use crate::crypto::{is_encrypted_envelope, FieldCipher};
+use crate::personal_wealth_store::{
+    build_export_bundle, decode_pw_payload, encode_pw_payload, parse_and_validate_restore_bundle,
+    validate_pw_identifiers,
+};
 use crate::{
     percent_encode_component, read_bytes_limited, read_text_limited, validate_document_id,
     MAX_HTTP_BODY_BYTES,
@@ -59,8 +68,14 @@ const COL_OPTIMIZATIONS: &str = "saved_optimizations";
 const COL_WHAT_IFS: &str = "what_if_scenarios";
 const COL_PS_SCENARIO_SETS: &str = "predictive_scenario_sets";
 const COL_PS_RUNS: &str = "predictive_stress_runs";
+const COL_PS_RUN_BACKUPS: &str = "predictive_stress_run_backups";
+const COL_HOUSEHOLD_MIGRATION_BACKUPS: &str = "household_migration_backups";
 const COL_PS_FORECASTS: &str = "predictive_stress_forecasts";
 const COL_PS_USAGE: &str = "predictive_stress_usage";
+/// Tagged single-key Firestore map sentinel preserving unsigned 64-bit integers strictly
+/// greater than `i64::MAX` (`9,223,372,036,854,775,807`) losslessly across Firestore REST v1
+/// without lossy IEEE-754 `doubleValue` conversion.
+const FIRESTORE_LOSSLESS_U64_TAG: &str = "__nami_u64";
 
 const PORTFOLIO_SENSITIVE_FIELDS: &[&str] = &[
     "holdings",
@@ -110,7 +125,13 @@ pub fn json_to_firestore_value(key_hint: Option<&str>, value: &Value) -> Value {
                 if u <= i64::MAX as u64 {
                     serde_json::json!({ "integerValue": u.to_string() })
                 } else {
-                    serde_json::json!({ "doubleValue": u as f64 })
+                    serde_json::json!({
+                        "mapValue": {
+                            "fields": {
+                                FIRESTORE_LOSSLESS_U64_TAG: { "stringValue": u.to_string() }
+                            }
+                        }
+                    })
                 }
             } else if let Some(f) = n.as_f64() {
                 serde_json::json!({ "doubleValue": f })
@@ -214,6 +235,20 @@ pub fn firestore_value_to_json(fv: &Value) -> Value {
         return Value::Array(items);
     }
     if let Some(map_obj) = obj.get("mapValue").and_then(Value::as_object) {
+        if let Some(fields) = map_obj.get("fields").and_then(Value::as_object) {
+            if fields.len() == 1 {
+                if let Some(u_str) = fields
+                    .get(FIRESTORE_LOSSLESS_U64_TAG)
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("stringValue"))
+                    .and_then(Value::as_str)
+                {
+                    if let Ok(u) = u_str.trim().parse::<u64>() {
+                        return Value::Number(Number::from(u));
+                    }
+                }
+            }
+        }
         let map = map_obj
             .get("fields")
             .and_then(Value::as_object)
@@ -1764,6 +1799,14 @@ impl PersistenceStore for FirestoreRestStore {
             COL_PS_SCENARIO_SETS,
             COL_PS_RUNS,
             COL_PS_FORECASTS,
+            "pw_households",
+            "pw_accounts",
+            "pw_snapshots",
+            "pw_cashflows",
+            "pw_goals",
+            "pw_plans",
+            "pw_runs",
+            "pw_imports",
         ] {
             for doc in self.list_all_documents(col).await? {
                 batch.push(serde_json::json!({ "delete": doc.name }));
@@ -2382,7 +2425,9 @@ impl PersistenceStore for FirestoreRestStore {
         &self,
         record: &PredictiveStressRunRecord,
     ) -> Result<String> {
-        let mut val = serde_json::to_value(record).map_err(|e| {
+        let mut v2 = record.clone();
+        populate_v2_seed_metadata(&mut v2);
+        let mut val = serde_json::to_value(&v2).map_err(|e| {
             NamiError::Internal(format!("Failed to serialize predictive stress run: {e}"))
         })?;
         let obj = val.as_object_mut().ok_or_else(|| {
@@ -2414,10 +2459,157 @@ impl PersistenceStore for FirestoreRestStore {
         };
         let mut map = firestore_fields_to_json(&doc.fields);
         map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
-        let rec: PredictiveStressRunRecord =
+        match decode_predictive_run_json(Value::Object(map)) {
+            Ok(rec) => {
+                if rec.owner_id != owner_id {
+                    return Ok(None);
+                }
+                Ok(Some(rec))
+            }
+            Err(damaged) => {
+                if damaged.owner_id.as_deref() != Some(owner_id) {
+                    return Ok(None);
+                }
+                Err(NamiError::Validation(format!(
+                    "Predictive stress run '{id}' is damaged and unreadable: {}",
+                    damaged.reason
+                )))
+            }
+        }
+    }
+
+    async fn list_predictive_stress_runs(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PredictiveStressRunRecord>> {
+        let report = self
+            .list_predictive_stress_runs_with_diagnostics(owner_id, limit)
+            .await?;
+        Ok(report.runs)
+    }
+
+    async fn list_predictive_stress_runs_with_diagnostics(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<PredictiveRunHistoryReport> {
+        let docs = self.list_all_documents(COL_PS_RUNS).await?;
+        let mut runs = Vec::new();
+        let mut damaged_runs: Vec<DamagedPredictiveRunRecord> = Vec::new();
+        let mut total_scanned = 0usize;
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            let doc_id = doc_id_from_name(&doc.name);
+            let raw_owner = map.get("owner_id").and_then(Value::as_str);
+            if raw_owner.is_some() && raw_owner != Some(owner_id) {
+                continue;
+            }
+            total_scanned += 1;
+            map.insert("id".to_string(), Value::String(doc_id));
+            match decode_predictive_run_json(Value::Object(map)) {
+                Ok(rec) => {
+                    if rec.owner_id == owner_id {
+                        runs.push(rec);
+                    }
+                }
+                Err(dmg) => {
+                    if dmg.owner_id.is_none() || dmg.owner_id.as_deref() == Some(owner_id) {
+                        damaged_runs.push(*dmg);
+                    }
+                }
+            }
+        }
+        runs.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        let valid_count = runs.len();
+        let degraded_seed_count = runs
+            .iter()
+            .filter(|r| r.exact_replay_available == Some(false))
+            .count();
+        let damaged_count = damaged_runs.len();
+        runs.truncate(limit);
+        Ok(PredictiveRunHistoryReport {
+            runs,
+            damaged_runs,
+            total_scanned,
+            valid_count,
+            degraded_seed_count,
+            damaged_count,
+        })
+    }
+
+    async fn list_raw_predictive_stress_run_docs(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<(String, Value)>> {
+        let docs = self.list_all_documents(COL_PS_RUNS).await?;
+        let mut out = Vec::new();
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            let raw_owner = map.get("owner_id").and_then(Value::as_str);
+            if raw_owner.is_some() && raw_owner != Some(owner_id) {
+                continue;
+            }
+            let id = doc_id_from_name(&doc.name);
+            map.insert("id".to_string(), Value::String(id.clone()));
+            out.push((id, Value::Object(map)));
+        }
+        Ok(out)
+    }
+
+    async fn put_raw_predictive_stress_run_doc(&self, id: &str, doc: &Value) -> Result<()> {
+        validate_document_id(id)?;
+        let mut obj = doc
+            .as_object()
+            .ok_or_else(|| {
+                NamiError::Validation("Raw predictive run document must be a JSON object.".into())
+            })?
+            .clone();
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Predictive stress run")?;
+        let rel = format!("{COL_PS_RUNS}/{}", percent_encode_component(id));
+        self.upsert_document(&rel, &obj).await
+    }
+
+    async fn save_predictive_run_repair_backup(
+        &self,
+        backup: &PredictiveRunRepairBackup,
+    ) -> Result<String> {
+        validate_document_id(&backup.backup_id)?;
+        let mut val = serde_json::to_value(backup)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize repair backup: {e}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected repair backup JSON object".to_string()))?;
+        check_doc_size(&Value::Object(obj.clone()), "Predictive repair backup")?;
+        let rel = format!(
+            "{COL_PS_RUN_BACKUPS}/{}",
+            percent_encode_component(&backup.backup_id)
+        );
+        self.upsert_document(&rel, obj).await?;
+        Ok(backup.backup_id.clone())
+    }
+
+    async fn get_predictive_run_repair_backup(
+        &self,
+        backup_id: &str,
+        owner_id: &str,
+    ) -> Result<Option<PredictiveRunRepairBackup>> {
+        if validate_document_id(backup_id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!(
+            "{COL_PS_RUN_BACKUPS}/{}",
+            percent_encode_component(backup_id)
+        );
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let map = firestore_fields_to_json(&doc.fields);
+        let rec: PredictiveRunRepairBackup =
             serde_json::from_value(Value::Object(map)).map_err(|e| {
                 NamiError::StoreUnavailable(format!(
-                    "Failed to decode predictive stress run '{id}': {e}"
+                    "Failed to decode repair backup '{backup_id}': {e}"
                 ))
             })?;
         if rec.owner_id != owner_id {
@@ -2426,29 +2618,60 @@ impl PersistenceStore for FirestoreRestStore {
         Ok(Some(rec))
     }
 
-    async fn list_predictive_stress_runs(
+    async fn save_household_migration_backup(
         &self,
-        owner_id: &str,
-        limit: usize,
-    ) -> Result<Vec<PredictiveStressRunRecord>> {
-        let docs = self.list_all_documents(COL_PS_RUNS).await?;
-        let mut out = Vec::new();
-        for doc in docs {
-            let mut map = firestore_fields_to_json(&doc.fields);
-            map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
-            let rec: PredictiveStressRunRecord = serde_json::from_value(Value::Object(map))
-                .map_err(|e| {
-                    NamiError::StoreUnavailable(format!(
-                        "Failed to decode predictive stress run: {e}"
-                    ))
-                })?;
-            if rec.owner_id == owner_id {
-                out.push(rec);
-            }
+        backup: &HouseholdMigrationBackup,
+    ) -> Result<String> {
+        validate_document_id(&backup.backup_id)?;
+        let mut val = serde_json::to_value(backup).map_err(|e| {
+            NamiError::Internal(format!(
+                "Failed to serialize household migration backup: {e}"
+            ))
+        })?;
+        let obj = val.as_object_mut().ok_or_else(|| {
+            NamiError::Internal("Expected migration backup JSON object".to_string())
+        })?;
+        self.encrypt_sensitive_fields(
+            COL_HOUSEHOLD_MIGRATION_BACKUPS,
+            obj,
+            &["original_portfolios"],
+        )?;
+        check_doc_size(&Value::Object(obj.clone()), "Household migration backup")?;
+        let rel = format!(
+            "{COL_HOUSEHOLD_MIGRATION_BACKUPS}/{}",
+            percent_encode_component(&backup.backup_id)
+        );
+        self.upsert_document(&rel, obj).await?;
+        Ok(backup.backup_id.clone())
+    }
+
+    async fn get_household_migration_backup(
+        &self,
+        backup_id: &str,
+    ) -> Result<Option<HouseholdMigrationBackup>> {
+        if validate_document_id(backup_id).is_err() {
+            return Ok(None);
         }
-        out.sort_by_key(|r| std::cmp::Reverse(r.created_at));
-        out.truncate(limit);
-        Ok(out)
+        let rel = format!(
+            "{COL_HOUSEHOLD_MIGRATION_BACKUPS}/{}",
+            percent_encode_component(backup_id)
+        );
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(
+            COL_HOUSEHOLD_MIGRATION_BACKUPS,
+            &mut map,
+            &["original_portfolios"],
+        )?;
+        let rec: HouseholdMigrationBackup =
+            serde_json::from_value(Value::Object(map)).map_err(|e| {
+                NamiError::StoreUnavailable(format!(
+                    "Failed to decode household migration backup '{backup_id}': {e}"
+                ))
+            })?;
+        Ok(Some(rec))
     }
 
     async fn save_predictive_forecast(&self, record: &PredictiveForecastRecord) -> Result<String> {
@@ -2564,18 +2787,24 @@ impl PersistenceStore for FirestoreRestStore {
                     return Err(err);
                 }
             };
-            let usage = existing
-                .and_then(|d| {
-                    serde_json::from_value::<PredictiveMonthlyUsageDoc>(Value::Object(
-                        firestore_fields_to_json(&d.fields),
-                    ))
-                    .ok()
-                })
-                .unwrap_or_else(|| PredictiveMonthlyUsageDoc {
+            let usage = match existing {
+                Some(d) => match serde_json::from_value::<PredictiveMonthlyUsageDoc>(Value::Object(
+                    firestore_fields_to_json(&d.fields),
+                )) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        self.rollback_transaction(&tx).await;
+                        return Err(NamiError::StoreUnavailable(format!(
+                            "Corrupt predictive monthly usage doc '{doc_id}' (fail-closed): {err}"
+                        )));
+                    }
+                },
+                None => PredictiveMonthlyUsageDoc {
                     month_key: month_key.to_string(),
                     owner_id: owner_id.to_string(),
                     ..Default::default()
-                });
+                },
+            };
 
             if usage.spent_usd + usage.reserved_usd + amount_usd > monthly_cap_usd + 1e-12 {
                 self.rollback_transaction(&tx).await;
@@ -2643,18 +2872,24 @@ impl PersistenceStore for FirestoreRestStore {
                     return Err(err);
                 }
             };
-            let usage = existing
-                .and_then(|d| {
-                    serde_json::from_value::<PredictiveMonthlyUsageDoc>(Value::Object(
-                        firestore_fields_to_json(&d.fields),
-                    ))
-                    .ok()
-                })
-                .unwrap_or_else(|| PredictiveMonthlyUsageDoc {
+            let usage = match existing {
+                Some(d) => match serde_json::from_value::<PredictiveMonthlyUsageDoc>(Value::Object(
+                    firestore_fields_to_json(&d.fields),
+                )) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        self.rollback_transaction(&tx).await;
+                        return Err(NamiError::StoreUnavailable(format!(
+                            "Corrupt predictive monthly usage doc '{doc_id}' (fail-closed): {err}"
+                        )));
+                    }
+                },
+                None => PredictiveMonthlyUsageDoc {
                     month_key: month_key.to_string(),
                     owner_id: owner_id.to_string(),
                     ..Default::default()
-                });
+                },
+            };
 
             let mut update = Map::new();
             update.insert(
@@ -2741,6 +2976,289 @@ impl PersistenceStore for FirestoreRestStore {
             ))
         })
     }
+
+    async fn pw_upsert_doc(
+        &self,
+        collection: PersonalWealthCollection,
+        doc_id: &str,
+        owner_id: &str,
+        household_id: &str,
+        expected_revision: Option<u64>,
+        payload: &Value,
+    ) -> Result<u64> {
+        validate_pw_identifiers(doc_id, owner_id, household_id)?;
+        let col = collection.as_collection_name();
+        let composite_id = format!("{owner_id}__{household_id}__{doc_id}");
+        validate_document_id(&composite_id)?;
+        let rel = format!("{col}/{}", percent_encode_component(&composite_id));
+        let encoded_payload = encode_pw_payload(
+            self.cipher.as_ref(),
+            collection,
+            owner_id,
+            household_id,
+            doc_id,
+            payload,
+        )?;
+        let existing = self.get_document_raw(&rel, None).await?;
+        let now = Utc::now();
+        let (created_at, next_rev) = if let Some(raw) = existing {
+            let map = firestore_fields_to_json(&raw.fields);
+            let existing_owner = map.get("owner_id").and_then(Value::as_str).unwrap_or("");
+            let existing_hh = map
+                .get("household_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if existing_owner != owner_id || existing_hh != household_id {
+                return Err(NamiError::Forbidden(
+                    "Personal wealth document belongs to another principal or household."
+                        .to_string(),
+                ));
+            }
+            let cur_rev = map.get("revision").and_then(Value::as_u64).unwrap_or(1);
+            if let Some(exp) = expected_revision {
+                if exp != cur_rev {
+                    return Err(NamiError::Conflict(format!(
+                        "Revision conflict on '{doc_id}': expected {exp}, current {cur_rev}."
+                    )));
+                }
+            }
+            let created = map
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(now);
+            (created, cur_rev.saturating_add(1))
+        } else {
+            if let Some(exp) = expected_revision {
+                if exp != 0 {
+                    return Err(NamiError::Conflict(format!(
+                        "Revision conflict on new document '{doc_id}': expected {exp}, current 0."
+                    )));
+                }
+            }
+            (now, 1)
+        };
+
+        let mut fields = Map::new();
+        fields.insert("doc_id".to_string(), Value::String(doc_id.to_string()));
+        fields.insert("owner_id".to_string(), Value::String(owner_id.to_string()));
+        fields.insert(
+            "household_id".to_string(),
+            Value::String(household_id.to_string()),
+        );
+        fields.insert("revision".to_string(), Value::Number(next_rev.into()));
+        fields.insert(
+            "schema_version".to_string(),
+            Value::Number(PERSONAL_WEALTH_SCHEMA_VERSION.into()),
+        );
+        fields.insert("payload".to_string(), encoded_payload);
+        fields.insert(
+            "created_at".to_string(),
+            Value::String(created_at.to_rfc3339_opts(SecondsFormat::Micros, true)),
+        );
+        fields.insert(
+            "updated_at".to_string(),
+            Value::String(now.to_rfc3339_opts(SecondsFormat::Micros, true)),
+        );
+        check_doc_size(&Value::Object(fields.clone()), "Personal wealth document")?;
+        self.upsert_document(&rel, &fields).await?;
+        Ok(next_rev)
+    }
+
+    async fn pw_get_doc(
+        &self,
+        collection: PersonalWealthCollection,
+        doc_id: &str,
+        owner_id: &str,
+        household_id: &str,
+    ) -> Result<Option<PersonalWealthStoredDoc>> {
+        validate_pw_identifiers(doc_id, owner_id, household_id)?;
+        let col = collection.as_collection_name();
+        let composite_id = format!("{owner_id}__{household_id}__{doc_id}");
+        validate_document_id(&composite_id)?;
+        let rel = format!("{col}/{}", percent_encode_component(&composite_id));
+        let Some(raw) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let map = firestore_fields_to_json(&raw.fields);
+        if map.get("owner_id").and_then(Value::as_str) != Some(owner_id)
+            || map.get("household_id").and_then(Value::as_str) != Some(household_id)
+        {
+            return Ok(None);
+        }
+        let schema_version =
+            map.get("schema_version")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(PERSONAL_WEALTH_SCHEMA_VERSION)) as u32;
+        let stored_payload = map.get("payload").cloned().unwrap_or(Value::Null);
+        let (ver, plain, _) = decode_pw_payload(
+            self.cipher.as_ref(),
+            collection,
+            owner_id,
+            household_id,
+            doc_id,
+            schema_version,
+            &stored_payload,
+        )?;
+        let now = Utc::now();
+        let created_at = map
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or(now);
+        let updated_at = map
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or(created_at);
+        Ok(Some(PersonalWealthStoredDoc {
+            doc_id: doc_id.to_string(),
+            collection,
+            owner_id: owner_id.to_string(),
+            household_id: household_id.to_string(),
+            revision: map.get("revision").and_then(Value::as_u64).unwrap_or(1),
+            schema_version: ver,
+            payload: plain,
+            created_at,
+            updated_at,
+        }))
+    }
+
+    async fn pw_list_docs(
+        &self,
+        collection: PersonalWealthCollection,
+        owner_id: &str,
+        household_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PersonalWealthStoredDoc>> {
+        validate_document_id(owner_id)?;
+        validate_document_id(household_id)?;
+        let col = collection.as_collection_name();
+        let raw_docs = self.list_all_documents(col).await?;
+        let mut out = Vec::new();
+        for raw in raw_docs {
+            let map = firestore_fields_to_json(&raw.fields);
+            if map.get("owner_id").and_then(Value::as_str) != Some(owner_id)
+                || map.get("household_id").and_then(Value::as_str) != Some(household_id)
+            {
+                continue;
+            }
+            let Some(doc_id) = map.get("doc_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let schema_version =
+                map.get("schema_version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::from(PERSONAL_WEALTH_SCHEMA_VERSION)) as u32;
+            let stored_payload = map.get("payload").cloned().unwrap_or(Value::Null);
+            let (ver, plain, _) = decode_pw_payload(
+                self.cipher.as_ref(),
+                collection,
+                owner_id,
+                household_id,
+                doc_id,
+                schema_version,
+                &stored_payload,
+            )?;
+            let now = Utc::now();
+            let created_at = map
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(now);
+            let updated_at = map
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(created_at);
+            out.push(PersonalWealthStoredDoc {
+                doc_id: doc_id.to_string(),
+                collection,
+                owner_id: owner_id.to_string(),
+                household_id: household_id.to_string(),
+                revision: map.get("revision").and_then(Value::as_u64).unwrap_or(1),
+                schema_version: ver,
+                payload: plain,
+                created_at,
+                updated_at,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        out.truncate(limit.clamp(1, 2_000));
+        Ok(out)
+    }
+
+    async fn pw_delete_doc(
+        &self,
+        collection: PersonalWealthCollection,
+        doc_id: &str,
+        owner_id: &str,
+        household_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<bool> {
+        let Some(existing) = self
+            .pw_get_doc(collection, doc_id, owner_id, household_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if let Some(exp) = expected_revision {
+            if exp != existing.revision {
+                return Err(NamiError::Conflict(format!(
+                    "Revision conflict deleting '{doc_id}': expected {exp}, current {}.",
+                    existing.revision
+                )));
+            }
+        }
+        let col = collection.as_collection_name();
+        let composite_id = format!("{owner_id}__{household_id}__{doc_id}");
+        let rel = format!("{col}/{}", percent_encode_component(&composite_id));
+        self.delete_document(&rel).await?;
+        Ok(true)
+    }
+
+    async fn pw_export_household(&self, owner_id: &str, household_id: &str) -> Result<Value> {
+        let mut by_col = IndexMap::new();
+        for col in PersonalWealthCollection::ALL {
+            let docs = self
+                .pw_list_docs(col, owner_id, household_id, 2_000)
+                .await?;
+            by_col.insert(col, docs);
+        }
+        Ok(build_export_bundle(owner_id, household_id, by_col))
+    }
+
+    async fn pw_restore_household(
+        &self,
+        owner_id: &str,
+        household_id: &str,
+        bundle: &Value,
+    ) -> Result<PersonalWealthRestoreSummary> {
+        let validated = parse_and_validate_restore_bundle(owner_id, household_id, bundle)?;
+        let mut summary = PersonalWealthRestoreSummary::default();
+        for (col, doc_id, _ver, payload, migrated) in validated {
+            self.pw_upsert_doc(col, &doc_id, owner_id, household_id, None, &payload)
+                .await?;
+            *summary
+                .restored_counts
+                .entry(col.as_collection_name().to_string())
+                .or_insert(0) += 1;
+            summary.total_restored += 1;
+            if migrated {
+                summary.migrated_docs += 1;
+            }
+        }
+        Ok(summary)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2774,9 +3292,14 @@ struct InMemoryState {
     optimizations: IndexMap<String, SavedOptimizationRecord>,
     what_ifs: IndexMap<String, WhatIfScenarioRecord>,
     ps_scenario_sets: IndexMap<String, PredictiveScenarioSetRecord>,
-    ps_runs: IndexMap<String, PredictiveStressRunRecord>,
+    /// Stored as exact Firestore REST v1 typed `fields` maps so in-memory tests exercise the
+    /// identical Firestore codec and tolerant decoder used in production.
+    ps_runs_raw: IndexMap<String, Map<String, Value>>,
+    ps_run_backups: IndexMap<String, PredictiveRunRepairBackup>,
+    household_migration_backups: IndexMap<String, HouseholdMigrationBackup>,
     ps_forecasts: IndexMap<String, PredictiveForecastRecord>,
     ps_usage: HashMap<String, PredictiveMonthlyUsageDoc>,
+    pw_docs: IndexMap<(PersonalWealthCollection, String, String, String), PersonalWealthStoredDoc>,
 }
 
 impl InMemoryState {
@@ -2792,11 +3315,94 @@ impl InMemoryState {
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryFirestoreStore {
     state: Arc<Mutex<InMemoryState>>,
+    cipher: Option<FieldCipher>,
 }
 
 impl InMemoryFirestoreStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_field_cipher(mut self, cipher: Option<FieldCipher>) -> Self {
+        self.cipher = cipher;
+        self
+    }
+
+    /// Inject a raw Firestore REST v1 `fields` map into `predictive_stress_runs` for testing
+    /// legacy lossy `doubleValue` seeds (`1.6953916012712e+19`), mixed v1/v2 docs, and
+    /// malformed records against the exact production decode path.
+    pub fn insert_raw_predictive_stress_run_fields(
+        &self,
+        id: impl Into<String>,
+        fields: Map<String, Value>,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ps_runs_raw.insert(id.into(), fields);
+    }
+
+    pub(crate) fn hydrate_local_snapshot(
+        &self,
+        portfolios: Vec<SavedPortfolioRecord>,
+        groups: Vec<PortfolioGroupRecord>,
+        pw_docs: Vec<PersonalWealthStoredDoc>,
+    ) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for p in portfolios {
+            st.portfolios.insert(p.id.clone(), p);
+        }
+        for g in groups {
+            st.groups.insert(g.id.clone(), g);
+        }
+        for doc in pw_docs {
+            let stored_payload = encode_pw_payload(
+                self.cipher.as_ref(),
+                doc.collection,
+                &doc.owner_id,
+                &doc.household_id,
+                &doc.doc_id,
+                &doc.payload,
+            )?;
+            let mut copy = doc.clone();
+            copy.payload = stored_payload;
+            st.pw_docs.insert(
+                (doc.collection, doc.owner_id, doc.household_id, doc.doc_id),
+                copy,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn extract_local_snapshot(
+        &self,
+    ) -> (
+        Vec<SavedPortfolioRecord>,
+        Vec<PortfolioGroupRecord>,
+        Vec<PersonalWealthStoredDoc>,
+    ) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let portfolios = st.portfolios.values().cloned().collect();
+        let groups = st.groups.values().cloned().collect();
+        let pw_docs = st
+            .pw_docs
+            .values()
+            .filter_map(|doc| {
+                let (ver, plain, _) = decode_pw_payload(
+                    self.cipher.as_ref(),
+                    doc.collection,
+                    &doc.owner_id,
+                    &doc.household_id,
+                    &doc.doc_id,
+                    doc.schema_version,
+                    &doc.payload,
+                )
+                .ok()?;
+                let mut copy = doc.clone();
+                copy.schema_version = ver;
+                copy.payload = plain;
+                Some(copy)
+            })
+            .collect();
+        (portfolios, groups, pw_docs)
     }
 }
 
@@ -3223,8 +3829,11 @@ impl PersistenceStore for InMemoryFirestoreStore {
         st.optimizations.clear();
         st.what_ifs.clear();
         st.ps_scenario_sets.clear();
-        st.ps_runs.clear();
+        st.ps_runs_raw.clear();
+        st.ps_run_backups.clear();
+        st.household_migration_backups.clear();
         st.ps_forecasts.clear();
+        st.pw_docs.clear();
         // Deliberately preserve `audit` log and spend ledgers across purges!
         Ok(resp)
     }
@@ -3572,19 +4181,24 @@ impl PersistenceStore for InMemoryFirestoreStore {
         &self,
         record: &PredictiveStressRunRecord,
     ) -> Result<String> {
-        let val = serde_json::to_value(record).map_err(|e| {
+        let mut v2 = record.clone();
+        populate_v2_seed_metadata(&mut v2);
+        let mut val = serde_json::to_value(&v2).map_err(|e| {
             NamiError::Internal(format!("Failed to serialize predictive stress run: {e}"))
         })?;
         check_doc_size(&val, "Predictive stress run")?;
+        let obj = val.as_object_mut().ok_or_else(|| {
+            NamiError::Internal("Expected predictive stress run JSON object".to_string())
+        })?;
+        obj.remove("id");
+        let fields = json_to_firestore_fields(obj);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let id = if record.id.trim().is_empty() {
             st.new_id("psrun")
         } else {
             record.id.trim().to_string()
         };
-        let mut copy = record.clone();
-        copy.id = id.clone();
-        st.ps_runs.insert(id.clone(), copy);
+        st.ps_runs_raw.insert(id.clone(), fields);
         Ok(id)
     }
 
@@ -3594,11 +4208,23 @@ impl PersistenceStore for InMemoryFirestoreStore {
         owner_id: &str,
     ) -> Result<Option<PredictiveStressRunRecord>> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(st
-            .ps_runs
-            .get(id)
-            .filter(|r| r.owner_id == owner_id)
-            .cloned())
+        let Some(fields) = st.ps_runs_raw.get(id) else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(fields);
+        map.insert("id".to_string(), Value::String(id.to_string()));
+        match decode_predictive_run_json(Value::Object(map)) {
+            Ok(rec) => Ok((rec.owner_id == owner_id).then_some(rec)),
+            Err(damaged) => {
+                if damaged.owner_id.as_deref() != Some(owner_id) {
+                    return Ok(None);
+                }
+                Err(NamiError::Validation(format!(
+                    "Predictive stress run '{id}' is damaged and unreadable: {}",
+                    damaged.reason
+                )))
+            }
+        }
     }
 
     async fn list_predictive_stress_runs(
@@ -3606,16 +4232,132 @@ impl PersistenceStore for InMemoryFirestoreStore {
         owner_id: &str,
         limit: usize,
     ) -> Result<Vec<PredictiveStressRunRecord>> {
+        let report = self
+            .list_predictive_stress_runs_with_diagnostics(owner_id, limit)
+            .await?;
+        Ok(report.runs)
+    }
+
+    async fn list_predictive_stress_runs_with_diagnostics(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<PredictiveRunHistoryReport> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut items: Vec<PredictiveStressRunRecord> = st
-            .ps_runs
-            .values()
-            .filter(|r| r.owner_id == owner_id)
-            .cloned()
-            .collect();
-        items.sort_by_key(|r| std::cmp::Reverse(r.created_at));
-        items.truncate(limit);
-        Ok(items)
+        let mut runs = Vec::new();
+        let mut damaged_runs = Vec::new();
+        let mut total_scanned = 0usize;
+        for (id, fields) in &st.ps_runs_raw {
+            let mut map = firestore_fields_to_json(fields);
+            let raw_owner = map.get("owner_id").and_then(Value::as_str);
+            if raw_owner.is_some() && raw_owner != Some(owner_id) {
+                continue;
+            }
+            total_scanned += 1;
+            map.insert("id".to_string(), Value::String(id.clone()));
+            match decode_predictive_run_json(Value::Object(map)) {
+                Ok(rec) => {
+                    if rec.owner_id == owner_id {
+                        runs.push(rec);
+                    }
+                }
+                Err(dmg) => {
+                    if dmg.owner_id.is_none() || dmg.owner_id.as_deref() == Some(owner_id) {
+                        damaged_runs.push(*dmg);
+                    }
+                }
+            }
+        }
+        runs.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        let valid_count = runs.len();
+        let degraded_seed_count = runs
+            .iter()
+            .filter(|r| r.exact_replay_available == Some(false))
+            .count();
+        let damaged_count = damaged_runs.len();
+        runs.truncate(limit);
+        Ok(PredictiveRunHistoryReport {
+            runs,
+            damaged_runs,
+            total_scanned,
+            valid_count,
+            degraded_seed_count,
+            damaged_count,
+        })
+    }
+
+    async fn list_raw_predictive_stress_run_docs(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<(String, Value)>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (id, fields) in &st.ps_runs_raw {
+            let mut map = firestore_fields_to_json(fields);
+            let raw_owner = map.get("owner_id").and_then(Value::as_str);
+            if raw_owner.is_some() && raw_owner != Some(owner_id) {
+                continue;
+            }
+            map.insert("id".to_string(), Value::String(id.clone()));
+            out.push((id.clone(), Value::Object(map)));
+        }
+        Ok(out)
+    }
+
+    async fn put_raw_predictive_stress_run_doc(&self, id: &str, doc: &Value) -> Result<()> {
+        let mut obj = doc
+            .as_object()
+            .ok_or_else(|| {
+                NamiError::Validation("Raw predictive run document must be a JSON object.".into())
+            })?
+            .clone();
+        obj.remove("id");
+        check_doc_size(&Value::Object(obj.clone()), "Predictive stress run")?;
+        let fields = json_to_firestore_fields(&obj);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ps_runs_raw.insert(id.to_string(), fields);
+        Ok(())
+    }
+
+    async fn save_predictive_run_repair_backup(
+        &self,
+        backup: &PredictiveRunRepairBackup,
+    ) -> Result<String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ps_run_backups
+            .insert(backup.backup_id.clone(), backup.clone());
+        Ok(backup.backup_id.clone())
+    }
+
+    async fn get_predictive_run_repair_backup(
+        &self,
+        backup_id: &str,
+        owner_id: &str,
+    ) -> Result<Option<PredictiveRunRepairBackup>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st
+            .ps_run_backups
+            .get(backup_id)
+            .filter(|b| b.owner_id == owner_id)
+            .cloned())
+    }
+
+    async fn save_household_migration_backup(
+        &self,
+        backup: &HouseholdMigrationBackup,
+    ) -> Result<String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.household_migration_backups
+            .insert(backup.backup_id.clone(), backup.clone());
+        Ok(backup.backup_id.clone())
+    }
+
+    async fn get_household_migration_backup(
+        &self,
+        backup_id: &str,
+    ) -> Result<Option<HouseholdMigrationBackup>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st.household_migration_backups.get(backup_id).cloned())
     }
 
     async fn save_predictive_forecast(&self, record: &PredictiveForecastRecord) -> Result<String> {
@@ -3753,6 +4495,205 @@ impl PersistenceStore for InMemoryFirestoreStore {
                 owner_id: owner_id.to_string(),
                 ..Default::default()
             }))
+    }
+
+    async fn pw_upsert_doc(
+        &self,
+        collection: PersonalWealthCollection,
+        doc_id: &str,
+        owner_id: &str,
+        household_id: &str,
+        expected_revision: Option<u64>,
+        payload: &Value,
+    ) -> Result<u64> {
+        validate_pw_identifiers(doc_id, owner_id, household_id)?;
+        let encoded_payload = encode_pw_payload(
+            self.cipher.as_ref(),
+            collection,
+            owner_id,
+            household_id,
+            doc_id,
+            payload,
+        )?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (
+            collection,
+            owner_id.to_string(),
+            household_id.to_string(),
+            doc_id.to_string(),
+        );
+        let now = Utc::now();
+        let (created_at, next_rev) = if let Some(existing) = st.pw_docs.get(&key) {
+            if let Some(exp) = expected_revision {
+                if exp != existing.revision {
+                    return Err(NamiError::Conflict(format!(
+                        "Revision conflict on '{doc_id}': expected {exp}, current {}.",
+                        existing.revision
+                    )));
+                }
+            }
+            (existing.created_at, existing.revision.saturating_add(1))
+        } else {
+            if let Some(exp) = expected_revision {
+                if exp != 0 {
+                    return Err(NamiError::Conflict(format!(
+                        "Revision conflict on new document '{doc_id}': expected {exp}, current 0."
+                    )));
+                }
+            }
+            (now, 1)
+        };
+        st.pw_docs.insert(
+            key,
+            PersonalWealthStoredDoc {
+                doc_id: doc_id.to_string(),
+                collection,
+                owner_id: owner_id.to_string(),
+                household_id: household_id.to_string(),
+                revision: next_rev,
+                schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
+                payload: encoded_payload,
+                created_at,
+                updated_at: now,
+            },
+        );
+        Ok(next_rev)
+    }
+
+    async fn pw_get_doc(
+        &self,
+        collection: PersonalWealthCollection,
+        doc_id: &str,
+        owner_id: &str,
+        household_id: &str,
+    ) -> Result<Option<PersonalWealthStoredDoc>> {
+        validate_pw_identifiers(doc_id, owner_id, household_id)?;
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (
+            collection,
+            owner_id.to_string(),
+            household_id.to_string(),
+            doc_id.to_string(),
+        );
+        let Some(doc) = st.pw_docs.get(&key) else {
+            return Ok(None);
+        };
+        let (ver, plain, _) = decode_pw_payload(
+            self.cipher.as_ref(),
+            collection,
+            owner_id,
+            household_id,
+            doc_id,
+            doc.schema_version,
+            &doc.payload,
+        )?;
+        let mut copy = doc.clone();
+        copy.schema_version = ver;
+        copy.payload = plain;
+        Ok(Some(copy))
+    }
+
+    async fn pw_list_docs(
+        &self,
+        collection: PersonalWealthCollection,
+        owner_id: &str,
+        household_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PersonalWealthStoredDoc>> {
+        validate_document_id(owner_id)?;
+        validate_document_id(household_id)?;
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for ((col, ow, hh, _), doc) in &st.pw_docs {
+            if *col != collection || ow != owner_id || hh != household_id {
+                continue;
+            }
+            let (ver, plain, _) = decode_pw_payload(
+                self.cipher.as_ref(),
+                collection,
+                owner_id,
+                household_id,
+                &doc.doc_id,
+                doc.schema_version,
+                &doc.payload,
+            )?;
+            let mut copy = doc.clone();
+            copy.schema_version = ver;
+            copy.payload = plain;
+            out.push(copy);
+        }
+        out.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        out.truncate(limit.clamp(1, 2_000));
+        Ok(out)
+    }
+
+    async fn pw_delete_doc(
+        &self,
+        collection: PersonalWealthCollection,
+        doc_id: &str,
+        owner_id: &str,
+        household_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<bool> {
+        validate_pw_identifiers(doc_id, owner_id, household_id)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (
+            collection,
+            owner_id.to_string(),
+            household_id.to_string(),
+            doc_id.to_string(),
+        );
+        let Some(existing) = st.pw_docs.get(&key) else {
+            return Ok(false);
+        };
+        if let Some(exp) = expected_revision {
+            if exp != existing.revision {
+                return Err(NamiError::Conflict(format!(
+                    "Revision conflict deleting '{doc_id}': expected {exp}, current {}.",
+                    existing.revision
+                )));
+            }
+        }
+        st.pw_docs.shift_remove(&key);
+        Ok(true)
+    }
+
+    async fn pw_export_household(&self, owner_id: &str, household_id: &str) -> Result<Value> {
+        let mut by_col = IndexMap::new();
+        for col in PersonalWealthCollection::ALL {
+            let docs = self
+                .pw_list_docs(col, owner_id, household_id, 2_000)
+                .await?;
+            by_col.insert(col, docs);
+        }
+        Ok(build_export_bundle(owner_id, household_id, by_col))
+    }
+
+    async fn pw_restore_household(
+        &self,
+        owner_id: &str,
+        household_id: &str,
+        bundle: &Value,
+    ) -> Result<PersonalWealthRestoreSummary> {
+        let validated = parse_and_validate_restore_bundle(owner_id, household_id, bundle)?;
+        let mut summary = PersonalWealthRestoreSummary::default();
+        for (col, doc_id, _ver, payload, migrated) in validated {
+            self.pw_upsert_doc(col, &doc_id, owner_id, household_id, None, &payload)
+                .await?;
+            *summary
+                .restored_counts
+                .entry(col.as_collection_name().to_string())
+                .or_insert(0) += 1;
+            summary.total_restored += 1;
+            if migrated {
+                summary.migrated_docs += 1;
+            }
+        }
+        Ok(summary)
     }
 }
 
@@ -4007,6 +4948,7 @@ mod tests {
                 brokerage: None,
                 tax_wrapper: None,
                 sort_order: 0,
+                portfolio_role: Default::default(),
             })
             .await
             .unwrap();
@@ -4502,6 +5444,7 @@ mod tests {
             brokerage: None,
             tax_wrapper: None,
             sort_order: 0,
+            portfolio_role: Default::default(),
         };
 
         let pid = store_enc.create_portfolio(&rec).await.unwrap();
@@ -4534,5 +5477,199 @@ mod tests {
             store_no_key.get_portfolio("p_enc").await,
             Err(NamiError::Config(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn firestore_codec_roundtrips_u64_boundaries_and_isolates_damaged_predictive_runs() {
+        // 1. Exact Firestore codec round-trip for 2^53-1, 2^53+1, i64::MAX, i64::MAX+1, u64::MAX
+        let boundary_vals: [u64; 6] = [
+            0,
+            9_007_199_254_740_991, // 2^53 - 1
+            9_007_199_254_740_993, // 2^53 + 1
+            i64::MAX as u64,       // 2^63 - 1
+            (i64::MAX as u64) + 1, // 2^63
+            u64::MAX,              // 2^64 - 1
+        ];
+        for v in boundary_vals {
+            let fv = json_to_firestore_value(Some("seed"), &Value::Number(v.into()));
+            if v > i64::MAX as u64 {
+                assert!(
+                    fv.get("doubleValue").is_none(),
+                    "u64 > i64::MAX must never encode to lossy doubleValue"
+                );
+            }
+            let decoded = firestore_value_to_json(&fv);
+            assert_eq!(decoded.as_u64(), Some(v), "lossless codec mismatch for {v}");
+        }
+
+        // 2. Mixed valid v2, legacy lossy doubleValue (1.6953916012712e+19), and malformed doc
+        let store = InMemoryFirestoreStore::new();
+        let make_run_obj = |id: &str,
+                            seed_val: Value,
+                            tail_seed_val: Value|
+         -> Map<String, Value> {
+            let rep_path = serde_json::json!({
+                "path_index": 50,
+                "percentile_rank": 0.995,
+                "seed": tail_seed_val,
+                "sampler_version": "fhs-mc-v1",
+                "portfolio_loss_reporting": 720000.0,
+                "portfolio_loss_pct": 0.109
+            });
+            let baseline = serde_json::json!({
+                "label": "FHS Baseline",
+                "metric_kind": "fhs_baseline",
+                "is_predictive_var": true,
+                "num_paths": 10000,
+                "var_95_pct": 0.05,
+                "var_95_reporting": 330000.0,
+                "var_95_se_pct": 0.001,
+                "es_95_pct": 0.07,
+                "es_95_reporting": 462000.0,
+                "es_95_se_pct": 0.002,
+                "var_99_pct": 0.09,
+                "var_99_reporting": 594000.0,
+                "var_99_se_pct": 0.002,
+                "es_99_pct": 0.11,
+                "es_99_reporting": 726000.0,
+                "es_99_se_pct": 0.003,
+                "mean_loss_pct": 0.001,
+                "mean_loss_reporting": 6600.0,
+                "median_loss_pct": 0.0,
+                "median_loss_reporting": 0.0,
+                "max_loss_pct": 0.18,
+                "max_loss_reporting": 1188000.0,
+                "tail_drivers": serde_json::to_value(nami_core::predictive_stress::TailDriversBreakdown::default()).unwrap(),
+                "representative_tail_path": rep_path,
+                "conditioning": serde_json::to_value(nami_core::predictive_stress::ConditioningDiagnostics::default()).unwrap()
+            });
+            let book = serde_json::json!({
+                "book_id": "pf_1",
+                "book_name": "Synthetic",
+                "scope_kind": "portfolio",
+                "is_consolidated": false,
+                "nav_reporting": 6600000.0,
+                "reporting_currency": "JPY",
+                "holdings_snapshot_id": "hold_1",
+                "data_quality": {
+                    "as_of_date": "2026-12-11",
+                    "latest_factor_date": "2026-12-07",
+                    "factor_history_weeks": 156,
+                    "stale_days": 0,
+                    "is_stale": false,
+                    "modeled_exposure_pct": 1.0,
+                    "excluded_exposure_pct": 0.0,
+                    "excluded_exposure_reporting": 0.0
+                },
+                "baseline": baseline
+            });
+            serde_json::json!({
+                "job_id": "psjob_1",
+                "owner_id": "admin",
+                "created_at": "2026-12-12T10:00:00Z",
+                "mode": "baseline",
+                "market_snapshot_id": "mkt_1",
+                "holdings_snapshot_id": "hold_1",
+                "result_cache_key": format!("ck_{id}"),
+                "market_as_of_date": "2026-12-11",
+                "horizon_weeks": 1.0,
+                "sampler_version": "fhs-mc-v1",
+                "seed": seed_val,
+                "settings": {
+                    "horizon_weeks": 1.0,
+                    "num_paths": 10000,
+                    "batch_size": 2500,
+                    "seed": seed_val,
+                    "reporting_currency": "JPY"
+                },
+                "books": [book],
+                "runtime_ms": 25,
+                "peak_batch_memory_bytes": 1024,
+                "excluded_from_automated_optimization": true,
+                "disclaimer": "Experimental"
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+
+        // Valid v2 run with u64::MAX stream seed
+        let v2_obj = make_run_obj(
+            "psrun_valid",
+            Value::Number(42u64.into()),
+            Value::Number(u64::MAX.into()),
+        );
+        let v2_rec = decode_predictive_run_json({
+            let mut m = v2_obj;
+            m.insert("id".to_string(), Value::String("psrun_valid".to_string()));
+            Value::Object(m)
+        })
+        .unwrap();
+        store.save_predictive_stress_run(&v2_rec).await.unwrap();
+
+        // Legacy Firestore doc with doubleValue 1.6953916012712e+19 (exact observed failure mode!)
+        let lossy_num: Value = serde_json::from_str("1.6953916012712e+19").unwrap();
+        let legacy_obj = make_run_obj("psrun_legacy_lossy", Value::Number(42u64.into()), lossy_num);
+        store.insert_raw_predictive_stress_run_fields(
+            "psrun_legacy_lossy",
+            json_to_firestore_fields(&legacy_obj),
+        );
+
+        // Completely malformed doc
+        let mut bad_fields = Map::new();
+        bad_fields.insert(
+            "owner_id".to_string(),
+            serde_json::json!({ "stringValue": "admin" }),
+        );
+        bad_fields.insert(
+            "books".to_string(),
+            serde_json::json!({ "stringValue": "corrupt" }),
+        );
+        store.insert_raw_predictive_stress_run_fields("psrun_malformed", bad_fields);
+
+        // Listing MUST NOT 503: returns both valid & salvaged runs + isolates malformed doc!
+        let report = store
+            .list_predictive_stress_runs_with_diagnostics("admin", 50)
+            .await
+            .unwrap();
+        assert_eq!(report.total_scanned, 3);
+        assert_eq!(report.valid_count, 2);
+        assert_eq!(report.degraded_seed_count, 1);
+        assert_eq!(report.damaged_count, 1);
+        assert_eq!(report.damaged_runs[0].id, "psrun_malformed");
+
+        let valid = report.runs.iter().find(|r| r.id == "psrun_valid").unwrap();
+        assert_eq!(
+            valid.books[0].baseline.representative_tail_path.seed,
+            u64::MAX
+        );
+        assert_eq!(
+            valid.books[0]
+                .baseline
+                .representative_tail_path
+                .seed_str
+                .as_deref(),
+            Some("18446744073709551615")
+        );
+        assert_eq!(valid.exact_replay_available, Some(true));
+
+        let salvaged = report
+            .runs
+            .iter()
+            .find(|r| r.id == "psrun_legacy_lossy")
+            .unwrap();
+        assert_eq!(salvaged.exact_replay_available, Some(false));
+        assert_eq!(
+            salvaged.books[0]
+                .baseline
+                .representative_tail_path
+                .replay_exact,
+            Some(false)
+        );
+        assert!(salvaged.books[0]
+            .baseline
+            .representative_tail_path
+            .raw_unrecoverable_seed
+            .is_some());
     }
 }

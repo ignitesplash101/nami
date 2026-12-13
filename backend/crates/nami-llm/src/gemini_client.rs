@@ -710,6 +710,34 @@ impl GeminiTransport for VertexGeminiTransport {
         unreachable!("retry loop always returns on final attempt")
     }
 
+    async fn generate_content_single_attempt(
+        &self,
+        req: &GenerateContentRequest,
+    ) -> Result<GenerateContentResponse> {
+        let url = self.endpoint_url();
+        let body = build_vertex_request_body(req);
+        let timeout_secs = self.chunk_timeout.as_secs();
+        let shape = call_shape(req);
+        let token = self.token_provider.access_token().await?;
+        match self.send_once(&url, &token, &body).await {
+            Ok(response) => {
+                tracing::info!(
+                    shape = shape,
+                    tokens_in = response.usage.tokens_in,
+                    tokens_out = response.usage.tokens_out,
+                    thinking = response.usage.thinking,
+                    "gemini single-attempt call shape={} tokens_in={} tokens_out={} thinking={}",
+                    shape,
+                    response.usage.tokens_in,
+                    response.usage.tokens_out,
+                    response.usage.thinking,
+                );
+                Ok(response)
+            }
+            Err(err) => Err(err.into_nami_error(timeout_secs)),
+        }
+    }
+
     async fn verify_ready(&self) -> Result<()> {
         if self.project.trim().is_empty() {
             return Err(NamiError::Config(

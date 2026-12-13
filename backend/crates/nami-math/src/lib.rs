@@ -5,6 +5,7 @@ pub mod envelope;
 pub mod horizon;
 pub mod optimizer;
 pub mod performance;
+pub mod personal_wealth;
 pub mod predictive_stress;
 pub mod regime;
 pub mod regression;
@@ -42,9 +43,10 @@ pub use horizon::{
 };
 pub use optimizer::{
     build_universe_fitting_portfolio, compute_allocation_drift, default_lot_size_for_ticker,
-    optimize_portfolio_math, optimize_portfolio_math_extended, scenario_inputs_from_stress_pack,
-    ExecutablePlanInput, ExecutablePositionQuote, GroupWeightBound, OptimizePortfolioInput,
-    OptimizerScenarioInput,
+    optimize_portfolio_math, optimize_portfolio_math_extended, revalidate_saved_optimization,
+    scenario_inputs_from_stress_pack, AccountCashSeed, ExecutablePlanInput,
+    ExecutablePositionQuote, GroupWeightBound, OptimizePortfolioInput, OptimizerScenarioInput,
+    TOL_TURNOVER,
 };
 pub use performance::{compute_performance_analytics, compute_xirr, PerformanceInput};
 pub use predictive_stress::{

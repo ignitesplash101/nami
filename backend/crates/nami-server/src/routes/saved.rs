@@ -241,6 +241,7 @@ pub async fn create_validated_portfolio(
         brokerage: body.brokerage,
         tax_wrapper: body.tax_wrapper,
         sort_order: body.sort_order,
+        portfolio_role: body.portfolio_role,
     };
 
     let pid = state
@@ -346,6 +347,7 @@ pub async fn update_validated_portfolio(
         None => existing.tax_wrapper,
     };
     let sort_order = body.sort_order.unwrap_or(existing.sort_order);
+    let portfolio_role = body.portfolio_role.unwrap_or(existing.portfolio_role);
 
     let updated = SavedPortfolioRecord {
         id: existing.id.clone(),
@@ -369,6 +371,7 @@ pub async fn update_validated_portfolio(
         brokerage,
         tax_wrapper,
         sort_order,
+        portfolio_role,
     };
 
     state

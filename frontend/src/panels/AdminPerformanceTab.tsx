@@ -1,7 +1,7 @@
 /** Admin-only Performance, Transaction Ledger & Attribution view (Phase 8). */
 import { scaleLinear } from "d3-scale";
 import { Plus, RefreshCw, Trash2, Upload } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
@@ -56,6 +56,7 @@ export function AdminPerformanceTab({
   const [showImport, setShowImport] = useState(false);
   const [importCsv, setImportCsv] = useState("");
   const [attrDim, setAttrDim] = useState<string>("security");
+  const [chartView, setChartView] = useState<"both" | "nav" | "drawdown">("both");
 
   // Add transaction form state
   const [txDate, setTxDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -70,23 +71,28 @@ export function AdminPerformanceTab({
   const [txNotes, setTxNotes] = useState("");
 
   const selectorKey = JSON.stringify(selector);
+  const reqSeqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setBusy(true);
     setError(null);
+    setPerf(null);
     try {
       const parsedSel = JSON.parse(selectorKey) as UnifiedPortfolioSelector;
       const [p, list] = await Promise.all([
         evaluatePerformance(parsedSel),
         listTransactions(portfolioId ?? undefined)
       ]);
+      if (reqSeqRef.current !== seq) return;
       setPerf(p);
       setTxs(list);
     } catch (exc) {
+      if (reqSeqRef.current !== seq) return;
       if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
       setError(exc instanceof Error ? exc.message : "Failed to load performance.");
     } finally {
-      setBusy(false);
+      if (reqSeqRef.current === seq) setBusy(false);
     }
   }, [selectorKey, portfolioId, onForbidden]);
 
@@ -434,7 +440,31 @@ export function AdminPerformanceTab({
 
           {hist.length >= 2 ? (
             <div className="result-card" style={{ marginBottom: 14 }}>
-              <h4>{lang === "ja" ? "NAV & ドローダウン推移" : "Historical NAV & Underwater Drawdown"}</h4>
+              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                <h4 style={{ margin: 0 }}>
+                  {lang === "ja" ? "NAV & ドローダウン推移" : "Historical NAV & Underwater Drawdown"}
+                </h4>
+                <div className="wm-inline-row" role="group" aria-label={lang === "ja" ? "チャート表示切替" : "Chart display mode"} style={{ gap: 4 }}>
+                  {(
+                    [
+                      ["both", lang === "ja" ? "両方" : "Both"],
+                      ["nav", "NAV"],
+                      ["drawdown", lang === "ja" ? "ドローダウン" : "Drawdown"]
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={chartView === mode}
+                      className={`wm-tab${chartView === mode ? " is-active" : ""}`}
+                      style={{ padding: "3px 9px", fontSize: "0.74rem" }}
+                      onClick={() => setChartView(mode)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
               {(() => {
                 const W = 680;
                 const H = 175;
@@ -451,7 +481,7 @@ export function AdminPerformanceTab({
                   .join(" ");
                 const areaPath = `${navPath} L${sx(hist.length - 1).toFixed(1)},${(H - pad.b).toFixed(1)} L${sx(0).toFixed(1)},${(H - pad.b).toFixed(1)} Z`;
 
-                const ddH = 92;
+                const ddH = chartView === "drawdown" ? 140 : 92;
                 const ddPad = { l: 64, r: 16, t: 10, b: 22 };
                 const minDd = Math.min(-0.02, ...hist.map((p) => p.drawdown)) * 1.15;
                 const syDd = scaleLinear().domain([minDd, 0]).range([ddH - ddPad.b, ddPad.t]);
@@ -464,54 +494,79 @@ export function AdminPerformanceTab({
 
                 return (
                   <>
-                    <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Historical NAV">
-                      <line x1={pad.l} y1={pad.t} x2={W - pad.r} y2={pad.t} stroke="var(--line)" strokeDasharray="3 3" />
-                      <line x1={pad.l} y1={H - pad.b} x2={W - pad.r} y2={H - pad.b} stroke="var(--line-strong)" />
-                      <text x={pad.l - 6} y={pad.t + 4} fontSize={8.5} fill="var(--muted)" textAnchor="end">
-                        {fmtMoney(maxV, ccy, true)}
-                      </text>
-                      <text x={pad.l - 6} y={H - pad.b} fontSize={8.5} fill="var(--muted)" textAnchor="end">
-                        {fmtMoney(minV, ccy, true)}
-                      </text>
-                      <path d={areaPath} fill="var(--accent-soft)" opacity={0.45} />
-                      <path d={navPath} fill="none" stroke="var(--accent)" strokeWidth={2.2} />
-                      {hist.map((pt, i) => (
-                        <circle key={pt.date} cx={sx(i)} cy={sy(pt.nav)} r={3} fill="var(--accent)">
-                          <title>
-                            {pt.date}: {fmtMoney(pt.nav, ccy)} (DD {fmtPct(pt.drawdown, 1)})
-                          </title>
-                        </circle>
-                      ))}
-                      <text x={pad.l} y={H - 6} fontSize={9.5} fill="var(--muted)">
-                        {hist[0]?.date}
-                      </text>
-                      <text x={W - pad.r} y={H - 6} fontSize={9.5} fill="var(--muted)" textAnchor="end">
-                        {hist[hist.length - 1]?.date}
-                      </text>
-                    </svg>
-                    <svg
-                      className="wm-svg"
-                      style={{ marginTop: 8 }}
-                      viewBox={`0 0 ${W} ${ddH}`}
-                      role="img"
-                      aria-label="Underwater Drawdown Curve"
-                    >
-                      <line x1={ddPad.l} y1={syDd(0)} x2={W - ddPad.r} y2={syDd(0)} stroke="var(--line-strong)" />
-                      <text x={ddPad.l - 6} y={syDd(0) + 3} fontSize={8.5} fill="var(--muted)" textAnchor="end">0%</text>
-                      <text x={ddPad.l - 6} y={ddH - ddPad.b} fontSize={8.5} fill="var(--down)" textAnchor="end">
-                        {fmtPct(minDd, 1)}
-                      </text>
-                      <path d={ddArea} fill="var(--down-soft)" opacity={0.75} />
-                      <path d={ddLine} fill="none" stroke="var(--down)" strokeWidth={1.6} />
-                      <text x={ddPad.l + 4} y={ddH - 5} fontSize={8.5} fill="var(--muted)">
-                        {lang === "ja" ? "ピークからのドローダウン (%)" : "Drawdown from running peak (%)"}
-                      </text>
-                    </svg>
+                    {chartView !== "drawdown" ? (
+                      <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Historical NAV">
+                        <line x1={pad.l} y1={pad.t} x2={W - pad.r} y2={pad.t} stroke="var(--line)" strokeDasharray="3 3" />
+                        <line x1={pad.l} y1={H - pad.b} x2={W - pad.r} y2={H - pad.b} stroke="var(--line-strong)" />
+                        <text x={pad.l - 6} y={pad.t + 4} fontSize={8.5} fill="var(--muted)" textAnchor="end">
+                          {fmtMoney(maxV, ccy, true)}
+                        </text>
+                        <text x={pad.l - 6} y={H - pad.b} fontSize={8.5} fill="var(--muted)" textAnchor="end">
+                          {fmtMoney(minV, ccy, true)}
+                        </text>
+                        <path d={areaPath} fill="var(--accent-soft)" opacity={0.45} />
+                        <path d={navPath} fill="none" stroke="var(--accent)" strokeWidth={2.2} />
+                        {hist.map((pt, i) => (
+                          <circle key={pt.date} cx={sx(i)} cy={sy(pt.nav)} r={3} fill="var(--accent)">
+                            <title>
+                              {pt.date}: {fmtMoney(pt.nav, ccy)} (DD {fmtPct(pt.drawdown, 1)})
+                            </title>
+                          </circle>
+                        ))}
+                        <text x={pad.l} y={H - 6} fontSize={9.5} fill="var(--muted)">
+                          {hist[0]?.date}
+                        </text>
+                        <text x={W - pad.r} y={H - 6} fontSize={9.5} fill="var(--muted)" textAnchor="end">
+                          {hist[hist.length - 1]?.date}
+                        </text>
+                      </svg>
+                    ) : null}
+                    {chartView !== "nav" ? (
+                      <svg
+                        className="wm-svg"
+                        style={{ marginTop: chartView === "both" ? 8 : 0 }}
+                        viewBox={`0 0 ${W} ${ddH}`}
+                        role="img"
+                        aria-label="Underwater Drawdown Curve"
+                      >
+                        <line x1={ddPad.l} y1={syDd(0)} x2={W - ddPad.r} y2={syDd(0)} stroke="var(--line-strong)" />
+                        <text x={ddPad.l - 6} y={syDd(0) + 3} fontSize={8.5} fill="var(--muted)" textAnchor="end">0%</text>
+                        <text x={ddPad.l - 6} y={ddH - ddPad.b} fontSize={8.5} fill="var(--down)" textAnchor="end">
+                          {fmtPct(minDd, 1)}
+                        </text>
+                        <path d={ddArea} fill="var(--down-soft)" opacity={0.75} />
+                        <path d={ddLine} fill="none" stroke="var(--down)" strokeWidth={1.6} />
+                        <text x={ddPad.l + 4} y={ddH - 5} fontSize={8.5} fill="var(--muted)">
+                          {lang === "ja" ? "ピークからのドローダウン (%)" : "Drawdown from running peak (%)"}
+                        </text>
+                      </svg>
+                    ) : null}
                   </>
                 );
               })()}
             </div>
-          ) : null}
+          ) : (
+            <div className="wm-drawer-box" style={{ marginBottom: 14 }} role="status">
+              <strong style={{ display: "block", marginBottom: 4 }}>
+                {lang === "ja" ? "履歴NAV・ドローダウン曲線はまだ作成されていません" : "Historical NAV & drawdown series not yet available"}
+              </strong>
+              <p className="muted" style={{ margin: "0 0 8px", fontSize: "0.82rem" }}>
+                {lang === "ja"
+                  ? "取引履歴または2時点以上の保存スナップショットが不足しているため、パフォーマンス推移は推定生成せず非表示としています。"
+                  : "Insufficient dated snapshots or transactions — nami never fabricates a performance series. Record transactions or save dated snapshots to populate NAV and drawdown history."}
+              </p>
+              {portfolioId ? (
+                <div className="wm-inline-row" style={{ gap: 8 }}>
+                  <button type="button" className="ghost-button" onClick={() => setShowAdd(true)}>
+                    <Plus size={14} /> {lang === "ja" ? "取引を記録" : "Record transaction"}
+                  </button>
+                  <button type="button" className="ghost-button" onClick={() => setShowImport(true)}>
+                    <Upload size={14} /> {lang === "ja" ? "CSV一括取込" : "Import transactions CSV"}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          )}
 
           {perf.monthly_returns.length > 0 ? (
             <div className="result-card" style={{ marginBottom: 14 }}>

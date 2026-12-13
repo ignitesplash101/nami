@@ -1,7 +1,7 @@
 /** Strictly admin-only Multi-Asset MTM Portfolio Dashboard (Phases 2, 5, 7, 8, 9, 10, 12).
  * Lazy-loaded strictly behind `isAdmin` so visitors download 0 bytes and see 0 controls. */
 import { Download, Plus, RefreshCw, Search, SlidersHorizontal, Tag, Trash2 } from "lucide-react";
-import { Suspense, lazy, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { csvFilename, downloadCsv } from "../csv";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
@@ -46,11 +46,8 @@ const AdminRiskTab = lazy(() =>
 const AdminWhatIfTab = lazy(() =>
   import("./AdminWhatIfTab").then((m) => ({ default: m.AdminWhatIfTab }))
 );
-const AdminPredictiveStressTab = lazy(() =>
-  import("./AdminPredictiveStressTab").then((m) => ({ default: m.AdminPredictiveStressTab }))
-);
 
-type WealthViewKey = "holdings" | "performance" | "risk" | "whatif" | "predictive";
+type WealthViewKey = "holdings" | "performance" | "risk" | "whatif";
 type TreemapGroupBy = "position" | "asset_class" | "sector" | "currency" | "account" | "owner" | "tag";
 type TreemapColorMode = "daily" | "unrealized" | "weight";
 type SortField = "mtm" | "daily_pnl" | "daily_ret" | "unrealized" | "weight" | "ticker";
@@ -100,6 +97,9 @@ export interface AdminWealthDashboardProps {
   manualFxOverrides?: Record<string, number>;
   onChangeManualFx?: (next: Record<string, number>) => void;
   onOpenVarStudio?: () => void;
+  onOpenStress?: () => void;
+  onOpenOptimize?: () => void;
+  onOpenReports?: () => void;
 }
 
 export function AdminWealthDashboard({
@@ -121,7 +121,10 @@ export function AdminWealthDashboard({
   onToggleIncludeProxies,
   manualFxOverrides = {},
   onChangeManualFx,
-  onOpenVarStudio
+  onOpenVarStudio,
+  onOpenStress,
+  onOpenOptimize,
+  onOpenReports
 }: AdminWealthDashboardProps) {
   const { lang } = useLanguage();
   const [view, setView] = useState<WealthViewKey>("holdings");
@@ -138,6 +141,7 @@ export function AdminWealthDashboard({
   const [bulkTagInput, setBulkTagInput] = useState("");
   const [bulkBusy, setBulkBusy] = useState(false);
   const [tagCatalog, setTagCatalog] = useState<TagDefinition[]>([]);
+  const [tagLoadError, setTagLoadError] = useState<string | null>(null);
   const [posTagDraft, setPosTagDraft] = useState("");
   const [showFxPanel, setShowFxPanel] = useState(false);
   const [fxCcyDraft, setFxCcyDraft] = useState("JPY");
@@ -159,17 +163,32 @@ export function AdminWealthDashboard({
   const [tableGroupMode, setTableGroupMode] = useState<TableGroupMode>("flat");
   const [showVarCols, setShowVarCols] = useState(false);
   const [showImportTags, setShowImportTags] = useState(false);
+  const [waterfallMode, setWaterfallMode] = useState<"daily" | "account_recon">("account_recon");
   const [varHorizonWeeks, setVarHorizonWeeks] = useState<1 | 4>(1);
   const [holdingsRisk, setHoldingsRisk] = useState<RiskAnalyticsResponse | null>(null);
   const [holdingsRiskBusy, setHoldingsRiskBusy] = useState(false);
 
   const selectorSig = JSON.stringify(selector);
 
-  useEffect(() => {
+  const loadTagCatalog = useCallback(() => {
+    setTagLoadError(null);
     void listTags()
-      .then(setTagCatalog)
-      .catch(() => {});
+      .then((items) => setTagCatalog(Array.isArray(items) ? items : []))
+      .catch((exc: unknown) => {
+        setTagCatalog([]);
+        setTagLoadError(exc instanceof Error ? exc.message : "Could not load tag catalog.");
+      });
   }, []);
+
+  useEffect(() => {
+    loadTagCatalog();
+  }, [loadTagCatalog]);
+
+  // Clear stale position-level risk metrics immediately whenever the active scope changes.
+  useEffect(() => {
+    setHoldingsRisk(null);
+    setSelectedPos(null);
+  }, [selectorSig]);
 
   useEffect(() => {
     if (!showVarCols) return;
@@ -306,18 +325,58 @@ export function AdminWealthDashboard({
 
   const allTagOptions = useMemo(() => {
     const s = new Set<string>();
-    for (const tg of tagCatalog) s.add(tg.name);
+    for (const tg of Array.isArray(tagCatalog) ? tagCatalog : []) {
+      if (tg && typeof tg.name === "string") s.add(tg.name);
+    }
     for (const p of positions) {
-      for (const tg of p.tags) s.add(tg);
+      for (const tg of Array.isArray(p.tags) ? p.tags : []) s.add(tg);
     }
     return Array.from(s).sort((a, b) => a.localeCompare(b));
   }, [tagCatalog, positions]);
 
   const tagColorMap = useMemo(() => {
     const m = new Map<string, string>();
-    for (const tg of tagCatalog) m.set(tg.name.toLowerCase(), tg.color);
+    for (const tg of Array.isArray(tagCatalog) ? tagCatalog : []) {
+      if (tg && typeof tg.name === "string") m.set(tg.name.toLowerCase(), tg.color);
+    }
     return m;
   }, [tagCatalog]);
+
+  const topConcentration = useMemo(() => {
+    const invested = positions
+      .filter((p) => !p.is_liability && (p.weight_gross ?? 0) > 0)
+      .sort((a, b) => (b.weight_gross ?? 0) - (a.weight_gross ?? 0));
+    const top1 = invested[0] ?? null;
+    const top5Wt = invested.slice(0, 5).reduce((acc, p) => acc + (p.weight_gross ?? 0), 0);
+    return { top1, top5Wt, count: invested.length };
+  }, [positions]);
+
+  const dataQualityIssues = useMemo(() => {
+    const issues: Array<{ kind: string; label: string; pos?: ValuedPosition }> = [];
+    for (const p of positions) {
+      if (p.pricing_status === "missing") {
+        issues.push({
+          kind: "missing",
+          label: `${p.ticker} (${lang === "ja" ? "価格/為替未取得" : "unpriced / missing FX"})`,
+          pos: p
+        });
+      } else if (p.pricing_status === "stale") {
+        issues.push({
+          kind: "stale",
+          label: `${p.ticker} (${lang === "ja" ? "遅延価格" : "stale close"} ${p.valuation_date ?? ""})`,
+          pos: p
+        });
+      }
+      if (!p.is_liability && !p.sector && p.asset_class !== "cash" && p.asset_class !== "bank_deposit") {
+        issues.push({
+          kind: "unclassified",
+          label: `${p.ticker} (${lang === "ja" ? "セクター未分類" : "unclassified sector"})`,
+          pos: p
+        });
+      }
+    }
+    return issues.slice(0, 8);
+  }, [positions, lang]);
 
   // Map ticker -> structural risk metrics & Euler Component VaR/ES (when VaR columns enabled)
   const riskByTicker = useMemo(() => {
@@ -886,7 +945,11 @@ export function AdminWealthDashboard({
           <span className="muted">|</span>
           <label className="wm-inline-row" style={{ fontSize: "0.78rem" }}>
             <span>{lang === "ja" ? "手動FX上書き (1通貨あたりUSD):" : "Manual FX override (USD per 1 unit):"}</span>
-            <select value={fxCcyDraft} onChange={(e) => setFxCcyDraft(e.target.value)}>
+            <select
+              aria-label={lang === "ja" ? "手動FX通貨" : "Manual FX currency"}
+              value={fxCcyDraft}
+              onChange={(e) => setFxCcyDraft(e.target.value)}
+            >
               {ADMIN_CURRENCIES.filter((c) => c !== "USD").map((c) => (
                 <option key={c} value={c}>
                   {c}
@@ -934,7 +997,60 @@ export function AdminWealthDashboard({
         </div>
       ) : null}
 
-      {valuationError ? <p className="down">{valuationError}</p> : null}
+      {valuationError ? (
+        <div className="wm-alert" role="alert" style={{ marginBottom: 10 }}>
+          <span>{valuationError}</span>{" "}
+          <button type="button" className="ghost-button" onClick={onRefreshValuation}>
+            {lang === "ja" ? "再試行" : "Retry"}
+          </button>
+        </div>
+      ) : null}
+
+      {tagLoadError ? (
+        <div className="wm-alert" role="status" style={{ marginBottom: 10 }}>
+          <span>{tagLoadError}</span>{" "}
+          <button type="button" className="ghost-button" onClick={loadTagCatalog}>
+            {lang === "ja" ? "タグ再読込" : "Retry tags"}
+          </button>
+        </div>
+      ) : null}
+
+      {/* Unresolved Valuation Conflicts MUST appear ABOVE any headline KPI they affect */}
+      {valuation?.valuation_unresolved ||
+      (valuation?.aggregation_conflicts && valuation.aggregation_conflicts.length > 0) ? (
+        <div className="wm-alert wm-alert-danger" role="alert" style={{ marginBottom: 12 }}>
+          <strong>
+            !{" "}
+            {lang === "ja"
+              ? "未解決の資産重複コンフリクトが検出されました（下の合計額は暫定表示です）"
+              : "Unresolved aggregation conflict — review before relying on headline totals"}
+          </strong>
+          {(valuation.aggregation_conflicts ?? []).map((c, idx) => (
+            <div key={`${c.kind}-${idx}`} style={{ marginTop: 4, fontSize: "0.82rem" }}>
+              <div>{c.detail}</div>
+              <div className="muted">{c.recommended_action}</div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Legacy FX-ticker cash workaround proposal (e.g. JPYUSD=X -> CASH-JPY) */}
+      {valuation?.legacy_reclassification_proposals &&
+      valuation.legacy_reclassification_proposals.length > 0 ? (
+        <div className="wm-alert" role="status" style={{ marginBottom: 12 }}>
+          <strong>
+            {lang === "ja"
+              ? `旧FX現金表記の移行提案 (${valuation.legacy_reclassification_proposals.length}件)`
+              : `Legacy FX-ticker cash reclassification preview (${valuation.legacy_reclassification_proposals.length})`}
+          </strong>
+          {valuation.legacy_reclassification_proposals.map((prop) => (
+            <div key={prop.position_id} style={{ marginTop: 4, fontSize: "0.8rem" }}>
+              <code>{prop.current_ticker}</code> → <code>{prop.proposed_ticker}</code> (
+              {prop.proposed_currency} {fmtShares(prop.proposed_quantity)}) — {prop.reason}
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       {/* Core MTM KPI Strip */}
       {valuation ? (
@@ -958,7 +1074,7 @@ export function AdminWealthDashboard({
             </span>
             <span className="wm-kpi-sub">
               {unitMode === "amt"
-                ? `${fmtPct(valuation.daily_return_pct, 2, true)} · Mkt ${fmtSignedMoney(valuation.daily_local_pnl, ccy, true)} · FX ${fmtSignedMoney(valuation.daily_fx_pnl, ccy, true)}`
+                ? `${fmtPct(valuation.daily_return_pct, 2, true)} · Mkt ${fmtSignedMoney(valuation.daily_local_pnl, ccy, true)} · FX ${fmtSignedMoney(valuation.daily_fx_pnl, ccy, true)}${valuation.daily_cross_pnl != null && Math.abs(valuation.daily_cross_pnl) >= 1 ? ` · Cross ${fmtSignedMoney(valuation.daily_cross_pnl, ccy, true)}` : ""}`
                 : `Mkt ${fmtSignedMoney(valuation.daily_local_pnl, ccy, true)} · FX ${fmtSignedMoney(valuation.daily_fx_pnl, ccy, true)}`}
             </span>
           </div>
@@ -1017,40 +1133,180 @@ export function AdminWealthDashboard({
             <span className="wm-kpi-sub">
               {valuation.coverage.directly_priced_count} live · {valuation.coverage.manually_valued_count} manual ·{" "}
               {fmtPct(valuation.coverage.proxy_modeled_weight, 0)} proxy
+              {(valuation.coverage.unknown_value_count ?? 0) > 0
+                ? ` · ${valuation.coverage.unknown_value_count} unknown`
+                : ""}
             </span>
           </div>
+          {topConcentration.top1 ? (
+            <div className="wm-kpi">
+              <span className="wm-kpi-label">
+                {lang === "ja" ? "最大集中銘柄 (Top 5)" : "Top Concentration"}
+              </span>
+              <span className="wm-kpi-val">
+                <code>{topConcentration.top1.ticker}</code>{" "}
+                {fmtPct(topConcentration.top1.weight_gross, 1)}
+              </span>
+              <span className="wm-kpi-sub">
+                Top 5: {fmtPct(topConcentration.top5Wt, 1)} · {topConcentration.count}{" "}
+                {lang === "ja" ? "銘柄" : "holdings"}
+              </span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Compact Data Quality Issues List with Direct Position Inspector Action */}
+      {dataQualityIssues.length > 0 ? (
+        <div className="wm-mtm-bar" style={{ marginBottom: 10, fontSize: "0.76rem" }} aria-label="Data quality issues">
+          <strong className="down">
+            ! {lang === "ja" ? `データ品質メモ (${dataQualityIssues.length})` : `Data quality (${dataQualityIssues.length})`}
+          </strong>
+          {dataQualityIssues.map((iss, idx) => (
+            <button
+              key={`${iss.kind}-${idx}`}
+              type="button"
+              className="wm-tag-pill"
+              style={{ cursor: iss.pos ? "pointer" : "default" }}
+              onClick={() => iss.pos && openPositionInspector(iss.pos)}
+            >
+              {iss.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Valuation Basis (RunManifest) & Accounting/Coverage Reconciliation Strip */}
+      {valuation ? (
+        <div className="wm-mtm-bar" style={{ marginBottom: 12, fontSize: "0.76rem" }} aria-label="Valuation basis and reconciliation">
+          <span>
+            {lang === "ja" ? "時価基準日" : "Pricing close"}:{" "}
+            <code>{valuation.run_manifest?.effective_pricing_date || valuation.as_of_date}</code>
+          </span>
+          {valuation.run_manifest?.effective_fx_date ? (
+            <span>
+              {lang === "ja" ? "FX基準日" : "FX close"}:{" "}
+              <code>{valuation.run_manifest.effective_fx_date}</code>
+            </span>
+          ) : null}
+          {valuation.run_manifest?.holdings_basis ? (
+            <span>
+              {lang === "ja" ? "保有基準" : "Holdings"}:{" "}
+              <strong>
+                {valuation.run_manifest.holdings_basis === "current_units_revalued_historically"
+                  ? lang === "ja"
+                    ? "現保有数量の過去再評価"
+                    : "Current units revalued historically"
+                  : valuation.run_manifest.holdings_basis === "historical_snapshot_holdings"
+                    ? lang === "ja"
+                      ? "過去スナップショット保有"
+                      : "Historical snapshot"
+                    : lang === "ja"
+                      ? "ライブ保有数量"
+                      : "Live holdings"}
+              </strong>
+            </span>
+          ) : null}
+          {valuation.coverage.tradable_value_reporting != null ? (
+            <span>
+              {lang === "ja" ? "売買可能額" : "Tradable"}:{" "}
+              <strong>{fmtMoney(valuation.coverage.tradable_value_reporting, ccy, true)}</strong>
+            </span>
+          ) : null}
+          {(valuation.coverage.ring_fenced_cash_reporting ?? 0) > 0 ? (
+            <span>
+              {lang === "ja" ? "制限・年金現金" : "Ring-fenced cash"}:{" "}
+              <strong>{fmtMoney(valuation.coverage.ring_fenced_cash_reporting, ccy, true)}</strong>
+            </span>
+          ) : null}
+          <span>
+            {lang === "ja" ? "未モデル" : "Unmodeled"}:{" "}
+            <strong className={valuation.coverage.unmodeled_weight > 0.05 ? "down" : ""}>
+              {fmtPct(valuation.coverage.unmodeled_weight, 1)}
+            </strong>
+          </span>
+          {valuation.coverage.coverage_denominator_basis ? (
+            <span className="muted">
+              ({lang === "ja" ? "分母" : "Basis"}:{" "}
+              {valuation.coverage.coverage_denominator_basis.startsWith(
+                "gross_valued_assets_excluding_unknown_value"
+              )
+                ? lang === "ja"
+                  ? "評価済み総資産（評価不明・負債除く）"
+                  : "Gross valued assets (excl. unknown & liabilities)"
+                : valuation.coverage.coverage_denominator_basis.replace(/_/g, " ")})
+            </span>
+          ) : null}
+          {(valuation.coverage.unknown_value_count ?? 0) > 0 ? (
+            <span className="wm-tag-pill down" role="status">
+              ! {valuation.coverage.unknown_value_count}{" "}
+              {lang === "ja" ? "件の評価額不明（ゼロ扱いせず除外）" : "unknown-value position(s) (never treated as 0)"}
+            </span>
+          ) : null}
+          {valuation.run_manifest?.affected_instruments &&
+          valuation.run_manifest.affected_instruments.length > 0 ? (
+            <details style={{ width: "100%", marginTop: 4 }}>
+              <summary className="down" style={{ cursor: "pointer", fontSize: "0.75rem" }}>
+                ! {valuation.run_manifest.affected_instruments.length}{" "}
+                {lang === "ja" ? "件の遅延/欠損マーク銘柄を確認" : "stale or missing mark instrument(s)"}
+              </summary>
+              <div className="wm-inline-row" style={{ gap: 6, marginTop: 4 }}>
+                {valuation.run_manifest.affected_instruments.map((note, idx) => (
+                  <span key={`${note.ticker}-${idx}`} className="wm-tag-pill" title={note.detail}>
+                    <code>{note.ticker}</code> [{note.status}] {note.last_price_date || "no mark"}
+                  </span>
+                ))}
+              </div>
+            </details>
+          ) : null}
         </div>
       ) : null}
 
       {/* Admin Workspace Sub-Navigation */}
-      <div className="wm-tabs" role="tablist" aria-label="Admin wealth views">
-        {(
-          [
-            ["holdings", lang === "ja" ? "保有・MTM・ヒートマップ" : "Holdings & MTM"],
-            ["performance", lang === "ja" ? "パフォーマンス・取引台帳" : "Performance & Ledger"],
-            ["risk", lang === "ja" ? "リスク散布図・逆ストレス" : "Risk & Reverse Stress"],
-            ["whatif", lang === "ja" ? "What-If シミュレーター" : "What-If Workspace"],
-            ...(predictiveStressEnabled
-              ? ([
-                  [
-                    "predictive",
-                    lang === "ja" ? "予測ストレス (MC VaR)" : "Predictive Stress (MC)"
-                  ]
-                ] as Array<[WealthViewKey, string]>)
-              : [])
-          ] as Array<[WealthViewKey, string]>
-        ).map(([k, label]) => (
-          <button
-            key={k}
-            type="button"
-            role="tab"
-            aria-selected={view === k}
-            className={`wm-tab${view === k ? " is-active" : ""}`}
-            onClick={() => setView(k)}
-          >
-            {label}
-          </button>
-        ))}
+      <div className="wm-inline-row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 14, gap: 8 }}>
+        <div className="wm-tabs" role="tablist" aria-label="Admin wealth views" style={{ marginBottom: 0 }}>
+          {(
+            [
+              ["holdings", lang === "ja" ? "保有・MTM・ヒートマップ" : "Holdings & MTM"],
+              ["performance", lang === "ja" ? "パフォーマンス・取引台帳" : "Performance & Ledger"],
+              ["risk", lang === "ja" ? "リスク寄与・逆ストレス" : "Risk Drivers"],
+              ["whatif", lang === "ja" ? "What-If シミュレーター" : "What-If"]
+            ] as Array<[WealthViewKey, string]>
+          ).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              role="tab"
+              aria-selected={view === k}
+              className={`wm-tab${view === k ? " is-active" : ""}`}
+              onClick={() => setView(k)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="wm-inline-row" style={{ gap: 6 }}>
+          {onOpenVarStudio ? (
+            <button type="button" className="ghost-button" onClick={onOpenVarStudio}>
+              {lang === "ja" ? "リスク・VaR →" : "View risk drivers & VaR →"}
+            </button>
+          ) : null}
+          {onOpenStress ? (
+            <button type="button" className="ghost-button" onClick={onOpenStress}>
+              {lang === "ja" ? "ストレス分析 →" : "Run stress →"}
+            </button>
+          ) : null}
+          {onOpenOptimize ? (
+            <button type="button" className="ghost-button" onClick={onOpenOptimize}>
+              {lang === "ja" ? "最適化 →" : "Optimize →"}
+            </button>
+          ) : null}
+          {onOpenReports ? (
+            <button type="button" className="ghost-button" onClick={onOpenReports}>
+              {lang === "ja" ? "レポート →" : "Reports →"}
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {view === "holdings" && valuation ? (
@@ -1239,12 +1495,149 @@ export function AdminWealthDashboard({
               </svg>
             </div>
 
-            {/* Daily P&L Contribution Waterfall */}
+            {/* Account-Level Reconciliation Waterfall OR Daily P&L Waterfall */}
             <div>
-              <strong style={{ fontSize: "0.86rem", display: "block", marginBottom: 6 }}>
-                {lang === "ja" ? "当日損益寄与ウォーターフォール (上位銘柄)" : "Daily P&L Contribution Waterfall"}
-              </strong>
-              {waterfallRows.length > 0 ? (
+              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                <strong style={{ fontSize: "0.86rem" }}>
+                  {waterfallMode === "account_recon"
+                    ? lang === "ja"
+                      ? "口座別 資産・負債リコンシリエーション"
+                      : "Account-Level Balance Sheet Reconciliation Waterfall"
+                    : lang === "ja"
+                      ? "当日損益寄与ウォーターフォール (上位銘柄)"
+                      : "Daily P&L Contribution Waterfall"}
+                </strong>
+                <div className="wm-inline-row" style={{ gap: 4 }}>
+                  <button
+                    type="button"
+                    className={`wm-tab${waterfallMode === "account_recon" ? " is-active" : ""}`}
+                    style={{ padding: "2px 8px", fontSize: "0.72rem" }}
+                    onClick={() => setWaterfallMode("account_recon")}
+                  >
+                    {lang === "ja" ? "口座別残高" : "Accounts → Net"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`wm-tab${waterfallMode === "daily" ? " is-active" : ""}`}
+                    style={{ padding: "2px 8px", fontSize: "0.72rem" }}
+                    onClick={() => setWaterfallMode("daily")}
+                  >
+                    {lang === "ja" ? "当日損益" : "Daily P&L"}
+                  </button>
+                </div>
+              </div>
+              {waterfallMode === "account_recon" ? (
+                (() => {
+                  const accts = (valuation.by_account ?? []).filter((b) => Math.abs(b.value_reporting) > 1e-6);
+                  const steps: Array<{ key: string; label: string; start: number; end: number; delta: number; kind: "acct" | "liab" | "total" }> = [];
+                  let running = 0;
+                  for (const a of accts.slice(0, 7)) {
+                    const start = running;
+                    running += a.value_reporting;
+                    steps.push({
+                      key: `acct-${a.key}`,
+                      label: a.label,
+                      start,
+                      end: running,
+                      delta: a.value_reporting,
+                      kind: "acct"
+                    });
+                  }
+                  if (valuation.total_liabilities > 1e-6) {
+                    const start = running;
+                    running -= valuation.total_liabilities;
+                    steps.push({
+                      key: "__liabilities__",
+                      label: lang === "ja" ? "負債控除" : "− Liabilities",
+                      start,
+                      end: running,
+                      delta: -valuation.total_liabilities,
+                      kind: "liab"
+                    });
+                  }
+                  steps.push({
+                    key: "__net_nav__",
+                    label: lang === "ja" ? "純資産 (NAV)" : "= Net Assets",
+                    start: 0,
+                    end: valuation.nav,
+                    delta: valuation.nav,
+                    kind: "total"
+                  });
+                  const maxVal = Math.max(1, valuation.gross_assets, Math.abs(valuation.nav)) * 1.06;
+                  const W = 440;
+                  const rowH = 24;
+                  const H = Math.max(150, steps.length * rowH + 20);
+                  const padL = 116;
+                  const padR = 92;
+                  const trackW = W - padL - padR;
+                  const toX = (v: number) => padL + (Math.max(0, v) / maxVal) * trackW;
+                  return (
+                    <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Account reconciliation waterfall">
+                      <line x1={padL} y1={8} x2={padL} y2={H - 8} stroke="var(--line-strong)" />
+                      {steps.map((st, idx) => {
+                        const y = 10 + idx * rowH;
+                        const x1 = toX(Math.min(st.start, st.end));
+                        const x2 = toX(Math.max(st.start, st.end));
+                        const barW = Math.max(3, x2 - x1);
+                        const fill =
+                          st.kind === "total"
+                            ? "var(--accent)"
+                            : st.kind === "liab"
+                              ? "var(--down-text)"
+                              : "var(--up-text)";
+                        return (
+                          <g
+                            key={st.key}
+                            style={{ cursor: st.kind === "acct" ? "pointer" : "default" }}
+                            onClick={() => {
+                              if (st.kind === "acct") {
+                                setSearch(st.label);
+                                setTableGroupMode("flat");
+                              }
+                            }}
+                          >
+                            <text
+                              x={padL - 6}
+                              y={y + 13}
+                              fontSize={9.5}
+                              fontWeight={st.kind === "total" ? 700 : 500}
+                              fill="var(--text)"
+                              textAnchor="end"
+                            >
+                              {st.label.slice(0, 15)}
+                            </text>
+                            <rect
+                              x={x1}
+                              y={y + 3}
+                              width={barW}
+                              height={14}
+                              rx={3}
+                              fill={fill}
+                              opacity={st.kind === "total" ? 0.9 : 0.72}
+                            >
+                              <title>
+                                {st.label}: {fmtMoney(st.delta, ccy)}
+                              </title>
+                            </rect>
+                            <text
+                              x={W - 6}
+                              y={y + 13}
+                              fontSize={9.5}
+                              fontWeight={st.kind === "total" ? 700 : 500}
+                              fill={st.kind === "liab" ? "var(--down-text)" : "var(--text-2)"}
+                              textAnchor="end"
+                            >
+                              {st.kind === "liab"
+                                ? fmtSignedMoney(st.delta, ccy, true)
+                                : fmtMoney(st.delta, ccy, true)}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  );
+                })()
+              ) : waterfallRows.length > 0 ? (
                 (() => {
                   const maxAbs = Math.max(1, ...waterfallRows.map((r) => Math.abs(r.daily_pnl_reporting ?? 0)));
                   const H = Math.max(150, waterfallRows.length * 22 + 16);
@@ -1615,7 +2008,11 @@ export function AdminWealthDashboard({
                   placeholder={lang === "ja" ? "銘柄・口座・タグ検索" : "Search ticker, account, tag…"}
                 />
               </label>
-              <select value={filterClass} onChange={(e) => setFilterClass(e.target.value)}>
+              <select
+                aria-label={lang === "ja" ? "資産クラスで絞り込み" : "Filter by asset class"}
+                value={filterClass}
+                onChange={(e) => setFilterClass(e.target.value)}
+              >
                 <option value="all">{lang === "ja" ? "全資産クラス" : "All asset classes"}</option>
                 {ASSET_CLASS_OPTIONS.map((ac) => (
                   <option key={ac} value={ac}>
@@ -2012,13 +2409,20 @@ export function AdminWealthDashboard({
             savedPortfolios={savedPortfolios}
             groups={groups}
             onForbidden={onForbidden}
+            onDrillToTicker={(tk) => {
+              const hit = positions.find(
+                (p) => p.ticker.toUpperCase() === tk.toUpperCase()
+              );
+              setView("holdings");
+              if (hit) {
+                openPositionInspector(hit);
+              } else {
+                setSearch(tk);
+                setTableGroupMode("flat");
+              }
+            }}
             onOpenVarStudio={
-              predictiveStressEnabled
-                ? () => {
-                    if (onOpenVarStudio) onOpenVarStudio();
-                    else setView("predictive");
-                  }
-                : undefined
+              predictiveStressEnabled && onOpenVarStudio ? onOpenVarStudio : undefined
             }
           />
         </Suspense>
@@ -2027,20 +2431,6 @@ export function AdminWealthDashboard({
       {view === "whatif" ? (
         <Suspense fallback={null}>
           <AdminWhatIfTab selector={selector} currency={ccy} onForbidden={onForbidden} />
-        </Suspense>
-      ) : null}
-
-      {predictiveStressEnabled && view === "predictive" ? (
-        <Suspense fallback={null}>
-          <AdminPredictiveStressTab
-            selector={selector}
-            currency={ccy}
-            activeScopeLabel={title}
-            activeMtmNav={valuation?.nav ?? null}
-            savedPortfolios={savedPortfolios}
-            groups={groups}
-            onForbidden={onForbidden}
-          />
         </Suspense>
       ) : null}
     </section>

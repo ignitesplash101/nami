@@ -26,18 +26,38 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   render(): ReactNode {
     if (!this.state.hasError) return this.props.children;
     const reload = this.props.reload ?? (() => window.location.reload());
+    const returnSafeOverview = () => {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("view");
+        url.searchParams.delete("pw_tab");
+        window.history.replaceState(null, "", url);
+      } catch {
+        // Ignore history errors in restricted frames.
+      }
+      if (this.props.reload) {
+        this.props.reload();
+      } else {
+        window.location.assign(window.location.pathname || "/");
+      }
+    };
     return (
       <main className="error-boundary-shell">
         <section className="error-boundary-panel" role="alert">
           <p className="eyebrow">nami</p>
           <h2>Something went wrong</h2>
           <p className="muted">
-            The workbench hit an unexpected error. Reload to recover — saved scenarios and
-            portfolios are unaffected; an unsaved run will need a re-run.
+            The workbench hit an unexpected error. Return safely to Overview or reload — saved
+            scenarios and portfolios are unaffected.
           </p>
-          <button type="button" className="primary-button" onClick={reload}>
-            Reload workbench
-          </button>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", justifyContent: "center" }}>
+            <button type="button" className="primary-button" onClick={returnSafeOverview}>
+              Return to Overview
+            </button>
+            <button type="button" className="ghost-button" onClick={reload}>
+              Reload workbench
+            </button>
+          </div>
         </section>
       </main>
     );

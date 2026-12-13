@@ -92,6 +92,13 @@ and refresh tokens as well as browser admin cookies.
 - Structured application and audit logs record action type, resource type,
   resource ID, actor hash, and status — never raw holdings, quantities, or
   monetary balances.
+- **Personal Financial Planning (`PERSONAL_WEALTH_ENABLED`, default `false`):**
+  All 8 `pw_*` collections encrypt payloads with AES-256-GCM using per-document
+  AAD `{collection}/{owner_id}/{household_id}/{doc_id}`, bind every read/write/job/export
+  to server-derived `(owner_id, household_id)`, enforce `Cache-Control: no-store`
+  and `Vary: Cookie, Authorization`, never expose records via legacy `GET /api/export`
+  or MCP `search`/`fetch`, never call paid LLMs, and require dual-check OAuth
+  scopes on MCP tools (`portfolio:read` + action scope). See [docs/personal-wealth.md](personal-wealth.md).
 
 ## 7. Retention, Backup & Recovery Procedures
 

@@ -23,6 +23,7 @@ import { TableScroll } from "../TableScroll";
 import type {
   AssetClass,
   GroupSnapshotRecord,
+  HouseholdMigrationReport,
   InstrumentRecord,
   LiquidityTier,
   PortfolioGroupRecord,
@@ -39,6 +40,7 @@ import type {
 } from "../types";
 import {
   analyzeTags,
+  applyHouseholdMigration,
   archivePortfolio,
   bulkAssignTags,
   compareGroups,
@@ -52,11 +54,13 @@ import {
   listGroupSnapshots,
   listInstruments,
   listTagRules,
-  listTags,
+  listTagsWithCategories,
   mergeTags,
+  previewHouseholdMigration,
   previewPortfolioGroup,
   reconcilePortfolio,
   restorePortfolio,
+  revertHouseholdMigration,
   saveGroupSnapshot,
   updatePortfolioGroup,
   upsertInstrument,
@@ -272,7 +276,20 @@ export function AdminPortfolioManager({
 
   // Tags & Auto-Classification Rules state
   const [tags, setTags] = useState<TagDefinition[]>([]);
+  const [tagCategories, setTagCategories] = useState<string[]>([
+    "theme",
+    "strategy",
+    "owner",
+    "account",
+    "geography",
+    "tax_treatment",
+    "liquidity",
+    "risk",
+    "metadata",
+    "custom"
+  ]);
   const [tagRules, setTagRules] = useState<TagRuleRecord[]>([]);
+  const [auxError, setAuxError] = useState<string | null>(null);
   const [editingTagId, setEditingTagId] = useState<string>("");
   const [newTagName, setNewTagName] = useState("");
   const [newTagCategory, setNewTagCategory] = useState("theme");
@@ -320,19 +337,65 @@ export function AdminPortfolioManager({
   const [recMarkMissing, setRecMarkMissing] = useState(false);
   const [recRaw, setRecRaw] = useState("");
   const [recReport, setRecReport] = useState<ReconciliationReport | null>(null);
+  const [migReport, setMigReport] = useState<HouseholdMigrationReport | null>(null);
+  const [migBusy, setMigBusy] = useState(false);
+
+  const runSafeAction = useCallback(
+    async (action: () => Promise<void>) => {
+      setError(null);
+      try {
+        await action();
+      } catch (exc) {
+        if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
+        setError(exc instanceof Error ? exc.message : "Action failed.");
+      }
+    },
+    [onForbidden]
+  );
 
   const loadAux = useCallback(async () => {
-    try {
-      const [tList, rList, instList] = await Promise.all([
-        listTags(),
-        listTagRules().catch(() => [] as TagRuleRecord[]),
-        listInstruments()
-      ]);
-      setTags(tList);
-      setTagRules(rList);
-      setInstruments(instList);
-    } catch (exc) {
-      if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
+    setAuxError(null);
+    const [tagsRes, rulesRes, instRes] = await Promise.allSettled([
+      listTagsWithCategories(),
+      listTagRules(),
+      listInstruments()
+    ]);
+    const errs: string[] = [];
+    if (tagsRes.status === "fulfilled") {
+      setTags(tagsRes.value.tags);
+      if (tagsRes.value.categories.length > 0) {
+        setTagCategories(tagsRes.value.categories);
+      }
+    } else {
+      if (tagsRes.reason instanceof ApiError && tagsRes.reason.status === 403) {
+        onForbidden?.();
+      }
+      errs.push(
+        tagsRes.reason instanceof Error ? tagsRes.reason.message : "Could not load tags."
+      );
+    }
+    if (rulesRes.status === "fulfilled") {
+      setTagRules(rulesRes.value);
+    } else {
+      if (rulesRes.reason instanceof ApiError && rulesRes.reason.status === 403) {
+        onForbidden?.();
+      }
+      errs.push(
+        rulesRes.reason instanceof Error ? rulesRes.reason.message : "Could not load tag rules."
+      );
+    }
+    if (instRes.status === "fulfilled") {
+      setInstruments(instRes.value);
+    } else {
+      if (instRes.reason instanceof ApiError && instRes.reason.status === 403) {
+        onForbidden?.();
+      }
+      errs.push(
+        instRes.reason instanceof Error ? instRes.reason.message : "Could not load instruments."
+      );
+    }
+    if (errs.length > 0) {
+      setAuxError(errs.join(" · "));
     }
   }, [onForbidden]);
 
@@ -351,7 +414,11 @@ export function AdminPortfolioManager({
 
   const tagColorMap = useMemo(() => {
     const m = new Map<string, string>();
-    for (const tg of tags) m.set(tg.name.toLowerCase(), tg.color);
+    for (const tg of Array.isArray(tags) ? tags : []) {
+      if (tg && typeof tg.name === "string") {
+        m.set(tg.name.toLowerCase(), tg.color);
+      }
+    }
     return m;
   }, [tags]);
 
@@ -757,8 +824,16 @@ export function AdminPortfolioManager({
         ))}
       </div>
 
-      {error ? <p className="down">{error}</p> : null}
-      {notice ? <p className="up">{notice}</p> : null}
+      {auxError ? (
+        <div className="wm-alert" role="alert" style={{ marginBottom: 10 }}>
+          <span>{auxError}</span>{" "}
+          <button type="button" className="ghost-button" onClick={() => void loadAux()}>
+            {isJa ? "再試行" : "Retry"}
+          </button>
+        </div>
+      ) : null}
+      {error ? <p className="down" role="alert">{error}</p> : null}
+      {notice ? <p className="up" role="status">{notice}</p> : null}
 
       {tab === "groups" ? (
         <>
@@ -844,14 +919,16 @@ export function AdminPortfolioManager({
                               type="button"
                               className="ghost-button"
                               title={isJa ? "スナップショット保存" : "Save group snapshot"}
-                              onClick={async () => {
-                                await saveGroupSnapshot(g.id, "Manual snapshot");
-                                setNotice(`Saved snapshot for ${g.name}`);
-                                if (snapGroupId === g.id) {
-                                  const list = await listGroupSnapshots(g.id);
-                                  setGroupSnaps(list);
-                                }
-                              }}
+                              onClick={() =>
+                                void runSafeAction(async () => {
+                                  await saveGroupSnapshot(g.id, "Manual snapshot");
+                                  setNotice(`Saved snapshot for ${g.name}`);
+                                  if (snapGroupId === g.id) {
+                                    const list = await listGroupSnapshots(g.id);
+                                    setGroupSnaps(list);
+                                  }
+                                })
+                              }
                             >
                               <Camera size={13} />
                             </button>
@@ -867,10 +944,12 @@ export function AdminPortfolioManager({
                               type="button"
                               className="ghost-button"
                               aria-label={`Delete ${g.name}`}
-                              onClick={async () => {
-                                await deletePortfolioGroup(g.id);
-                                onGroupsChanged();
-                              }}
+                              onClick={() =>
+                                void runSafeAction(async () => {
+                                  await deletePortfolioGroup(g.id);
+                                  onGroupsChanged();
+                                })
+                              }
                             >
                               <Trash2 size={13} />
                             </button>
@@ -1249,10 +1328,12 @@ export function AdminPortfolioManager({
                       className="ghost-button"
                       style={{ padding: "2px 5px" }}
                       title="Duplicate"
-                      onClick={async () => {
-                        await duplicatePortfolio(p.id);
-                        onPortfoliosChanged();
-                      }}
+                      onClick={() =>
+                        void runSafeAction(async () => {
+                          await duplicatePortfolio(p.id);
+                          onPortfoliosChanged();
+                        })
+                      }
                     >
                       <Copy size={12} />
                     </button>
@@ -1260,11 +1341,13 @@ export function AdminPortfolioManager({
                       type="button"
                       className="ghost-button"
                       style={{ padding: "2px 6px" }}
-                      onClick={async () => {
-                        if (p.archived) await restorePortfolio(p.id);
-                        else await archivePortfolio(p.id);
-                        onPortfoliosChanged();
-                      }}
+                      onClick={() =>
+                        void runSafeAction(async () => {
+                          if (p.archived) await restorePortfolio(p.id);
+                          else await archivePortfolio(p.id);
+                          onPortfoliosChanged();
+                        })
+                      }
                     >
                       {p.archived ? "Restore" : "Archive"}
                     </button>
@@ -1294,13 +1377,11 @@ export function AdminPortfolioManager({
               <label>
                 <span>{isJa ? "カテゴリ" : "Category"}</span>
                 <select value={newTagCategory} onChange={(e) => setNewTagCategory(e.target.value)}>
-                  {["theme", "strategy", "owner", "account", "geography", "tax_treatment", "liquidity", "risk", "custom"].map(
-                    (c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    )
-                  )}
+                  {tagCategories.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
                 </select>
               </label>
               <label>
@@ -1334,20 +1415,22 @@ export function AdminPortfolioManager({
                 <button
                   type="button"
                   className="primary-button"
-                  onClick={async () => {
-                    if (!newTagName.trim()) return;
-                    await upsertTag({
-                      id: editingTagId,
-                      name: newTagName.trim(),
-                      category: newTagCategory,
-                      color: newTagColor,
-                      description: newTagDesc.trim()
-                    });
-                    setEditingTagId("");
-                    setNewTagName("");
-                    setNewTagDesc("");
-                    await loadAux();
-                  }}
+                  onClick={() =>
+                    void runSafeAction(async () => {
+                      if (!newTagName.trim()) return;
+                      await upsertTag({
+                        id: editingTagId,
+                        name: newTagName.trim(),
+                        category: newTagCategory,
+                        color: newTagColor,
+                        description: newTagDesc.trim()
+                      });
+                      setEditingTagId("");
+                      setNewTagName("");
+                      setNewTagDesc("");
+                      await loadAux();
+                    })
+                  }
                 >
                   <Tag size={14} /> {editingTagId ? (isJa ? "更新" : "Update") : isJa ? "タグ作成" : "Save tag"}
                 </button>
@@ -1389,10 +1472,12 @@ export function AdminPortfolioManager({
                     type="button"
                     className="ghost-button"
                     style={{ padding: "0 4px", minHeight: 18 }}
-                    onClick={async () => {
-                      await deleteTag(tg.id);
-                      await loadAux();
-                    }}
+                    onClick={() =>
+                      void runSafeAction(async () => {
+                        await deleteTag(tg.id);
+                        await loadAux();
+                      })
+                    }
                   >
                     ×
                   </button>
@@ -1406,15 +1491,17 @@ export function AdminPortfolioManager({
               <button
                 type="button"
                 className="ghost-button"
-                onClick={async () => {
-                  if (!mergeFrom.trim() || !mergeTo.trim()) return;
-                  const res = await mergeTags(mergeFrom.trim(), mergeTo.trim());
-                  setNotice(`Merged tags across ${res.updated_portfolios} portfolios.`);
-                  setMergeFrom("");
-                  setMergeTo("");
-                  onPortfoliosChanged();
-                  await loadAux();
-                }}
+                onClick={() =>
+                  void runSafeAction(async () => {
+                    if (!mergeFrom.trim() || !mergeTo.trim()) return;
+                    const res = await mergeTags(mergeFrom.trim(), mergeTo.trim());
+                    setNotice(`Merged tags across ${res.updated_portfolios} portfolios.`);
+                    setMergeFrom("");
+                    setMergeTo("");
+                    onPortfoliosChanged();
+                    await loadAux();
+                  })
+                }
               >
                 {isJa ? "タグ統合" : "Merge tags"}
               </button>
@@ -1465,10 +1552,12 @@ export function AdminPortfolioManager({
                         type="button"
                         className="ghost-button"
                         style={{ padding: "0 4px", minHeight: 18 }}
-                        onClick={async () => {
-                          await deleteTagRule(r.id);
-                          await loadAux();
-                        }}
+                        onClick={() =>
+                          void runSafeAction(async () => {
+                            await deleteTagRule(r.id);
+                            await loadAux();
+                          })
+                        }
                       >
                         ×
                       </button>
@@ -1804,10 +1893,12 @@ export function AdminPortfolioManager({
                             type="button"
                             className="ghost-button"
                             aria-label={`Delete ${inst.name}`}
-                            onClick={async () => {
-                              await deleteInstrument(inst.instrument_id);
-                              await loadAux();
-                            }}
+                            onClick={() =>
+                              void runSafeAction(async () => {
+                                await deleteInstrument(inst.instrument_id);
+                                await loadAux();
+                              })
+                            }
                           >
                             <Trash2 size={13} />
                           </button>
@@ -1930,6 +2021,108 @@ export function AdminPortfolioManager({
               </TableScroll>
             </div>
           ) : null}
+
+          <div className="wm-drawer-box" style={{ marginTop: 14 }}>
+            <strong style={{ display: "block", marginBottom: 6 }}>
+              {isJa
+                ? "家計スナップショット重複 & 旧FX現金表記（JPYUSD=X等）マイグレーション"
+                : "Household Snapshot Lineage & Legacy FX-Cash Migration"}
+            </strong>
+            <p className="muted" style={{ fontSize: "0.8rem", margin: "0 0 8px" }}>
+              {isJa
+                ? "重複カウントを防ぎつつ固有の現金残高を保持し、旧JPYUSD=X現金をネイティブCASH-JPYへ安全に移行します（ドライラン・バックアップ・ロールバック対応）。"
+                : "Detects ambiguous legacy snapshot overlaps and FX-ticker cash workarounds (e.g. JPYUSD=X -> CASH-JPY), preserving unique balances once with full backup and rollback."}
+            </p>
+            <div className="wm-inline-row">
+              <button
+                type="button"
+                className="ghost-button"
+                disabled={migBusy}
+                onClick={() =>
+                  void runSafeAction(async () => {
+                    setMigBusy(true);
+                    try {
+                      const rep = await previewHouseholdMigration();
+                      setMigReport(rep);
+                    } finally {
+                      setMigBusy(false);
+                    }
+                  })
+                }
+              >
+                {isJa ? "ドライラン確認" : "Preview migration"}
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={migBusy || !migReport || migReport.already_clean}
+                onClick={() =>
+                  void runSafeAction(async () => {
+                    setMigBusy(true);
+                    try {
+                      const rep = await applyHouseholdMigration();
+                      setMigReport(rep);
+                      setNotice(
+                        isJa
+                          ? `マイグレーションを適用しました（バックアップ: ${rep.backup_id ?? "なし"}）。`
+                          : `Migration applied cleanly (backup: ${rep.backup_id ?? "none"}).`
+                      );
+                      onPortfoliosChanged();
+                      onGroupsChanged();
+                    } finally {
+                      setMigBusy(false);
+                    }
+                  })
+                }
+              >
+                {isJa ? "適用（バックアップ保存）" : "Apply with backup"}
+              </button>
+              {migReport?.backup_id ? (
+                <button
+                  type="button"
+                  className="ghost-button"
+                  disabled={migBusy}
+                  onClick={() =>
+                    void runSafeAction(async () => {
+                      if (!migReport?.backup_id) return;
+                      setMigBusy(true);
+                      try {
+                        await revertHouseholdMigration(migReport.backup_id);
+                        setMigReport(null);
+                        setNotice(
+                          isJa
+                            ? "マイグレーションを元に戻しました。"
+                            : "Reverted household migration to pre-migration backup."
+                        );
+                        onPortfoliosChanged();
+                        onGroupsChanged();
+                      } finally {
+                        setMigBusy(false);
+                      }
+                    })
+                  }
+                >
+                  {isJa ? "ロールバック" : "Revert backup"}
+                </button>
+              ) : null}
+            </div>
+            {migReport ? (
+              <div style={{ marginTop: 8, fontSize: "0.8rem" }}>
+                <p style={{ margin: "0 0 6px" }}>
+                  {migReport.already_clean
+                    ? isJa
+                      ? "重複や旧FX現金表記はありません（クリーンな状態です）。"
+                      : "Already clean — no ambiguous snapshot overlaps or legacy FX cash rows found."
+                    : `Duplicates: ${migReport.duplicate_positions_detected} · Unique retained: ${migReport.unique_snapshot_positions_preserved} · FX-cash proposals: ${migReport.legacy_fx_cash_proposals.length} · Changes: ${migReport.changes.length}`}
+                </p>
+                {migReport.changes.map((c, idx) => (
+                  <div key={`${c.portfolio_id}-${idx}`} className="muted">
+                    • [{c.kind}] {c.portfolio_name}: {c.summary}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
         </div>
       ) : null}
     </div>

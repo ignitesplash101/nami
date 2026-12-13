@@ -2,6 +2,7 @@
  * rides exclusively inside lazy admin chunks and adds 0 bytes to the visitor
  * initial JS bundle. */
 import { ApiError } from "./api";
+import { expectRecord, readValidatedJson } from "./apiValidation";
 import type {
   SavedPortfolioRecord,
   SavePortfolioPayload,
@@ -25,7 +26,8 @@ async function adminJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     throw await ApiError.fromResponse(response);
   }
-  return response.json() as Promise<T>;
+  const raw = await readValidatedJson(response, path);
+  return expectRecord<Record<string, unknown>>(raw, path) as unknown as T;
 }
 
 async function adminDelete(path: string): Promise<void> {

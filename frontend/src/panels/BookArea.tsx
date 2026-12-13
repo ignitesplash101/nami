@@ -1,7 +1,6 @@
 import { Suspense, lazy, useEffect, useRef } from "react";
 import { useLanguage } from "../i18n";
 import { KnowYourBook } from "../KnowYourBook";
-import type { AdminPredictiveStressTabProps } from "./AdminPredictiveStressTab";
 import type { AdminWealthDashboardProps } from "./AdminWealthDashboard";
 import type { CustomStressPackSpec } from "./StressPackBody";
 import type {
@@ -17,9 +16,6 @@ import type {
 
 const AdminWealthDashboard = lazy(() =>
   import("./AdminWealthDashboard").then((m) => ({ default: m.AdminWealthDashboard }))
-);
-const AdminPredictiveStressTab = lazy(() =>
-  import("./AdminPredictiveStressTab").then((m) => ({ default: m.AdminPredictiveStressTab }))
 );
 
 export function BookArea({
@@ -47,7 +43,7 @@ export function BookArea({
   onSeedFromStressPack,
   onOpenOptimize,
   adminWealth,
-  predictiveStressStandalone
+  headingOverride
 }: {
   selectedPortfolio?: SamplePortfolio;
   savedPortfolio?: SavedPortfolioRecord | null;
@@ -73,7 +69,7 @@ export function BookArea({
   onSeedFromStressPack?: (row: StressPackScenarioRow) => void;
   onOpenOptimize?: () => void;
   adminWealth?: AdminWealthDashboardProps | null;
-  predictiveStressStandalone?: AdminPredictiveStressTabProps | null;
+  headingOverride?: string;
 }) {
   const { lang, ja, t } = useLanguage();
   const activeGroup = adminWealth?.activeGroup ?? null;
@@ -120,15 +116,17 @@ export function BookArea({
         .map(([k, v]) => `${k}:${v}`)
         .join(",")
     : "";
-  const bookSig = isSavedBook
-    ? `saved:${savedPortfolio?.id ?? ""}:${savedPortfolio?.updated_at ?? ""}`
-    : isCustomBook
-      ? `custom:${customName}:${customHoldingsSig}`
-      : `sample:${selectedPortfolio?.key ?? ""}`;
+  const bookSig = activeGroup
+    ? `group:${activeGroup.id}:${activeGroup.updated_at ?? ""}`
+    : isSavedBook
+      ? `saved:${savedPortfolio?.id ?? ""}:${savedPortfolio?.updated_at ?? ""}`
+      : isCustomBook
+        ? `custom:${customName}:${customHoldingsSig}`
+        : `sample:${selectedPortfolio?.key ?? ""}`;
   const autoRequestedRef = useRef<string | null>(null);
   useEffect(() => {
     if (unavailableReason || profile) return;
-    if (!isCustomBook && !isSavedBook && !selectedPortfolio) return;
+    if (!activeGroup && !isCustomBook && !isSavedBook && !selectedPortfolio) return;
     if (autoRequestedRef.current === bookSig) return;
     autoRequestedRef.current = bookSig;
     onProfile();
@@ -136,27 +134,19 @@ export function BookArea({
     bookSig,
     unavailableReason,
     profile,
+    activeGroup,
     isCustomBook,
     isSavedBook,
     selectedPortfolio,
     onProfile
   ]);
+  const heading = headingOverride ?? t("Your book");
   return (
-    <section className="book-area" aria-label={t("Your book")}>
-      <h2 className="area-heading">{t("Your book")}</h2>
+    <section className="book-area" aria-label={heading}>
+      <h2 className="area-heading">{heading}</h2>
       {adminWealth ? (
         <Suspense fallback={null}>
           <AdminWealthDashboard {...adminWealth} />
-        </Suspense>
-      ) : predictiveStressStandalone ? (
-        <Suspense fallback={null}>
-          <section
-            className="result-card"
-            aria-label={lang === "ja" ? "予測ストレス・ワークスペース" : "Predictive Stress Workspace"}
-            style={{ marginBottom: 18 }}
-          >
-            <AdminPredictiveStressTab {...predictiveStressStandalone} />
-          </section>
         </Suspense>
       ) : null}
       <KnowYourBook

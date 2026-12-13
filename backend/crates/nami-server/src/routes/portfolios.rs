@@ -176,30 +176,57 @@ pub async fn validate_portfolio(
     }))
 }
 
+struct FreeEngineSelector<'a> {
+    portfolio_key: Option<&'a str>,
+    saved_portfolio_id: Option<&'a str>,
+    group_id: Option<&'a str>,
+    portfolio_name: Option<&'a str>,
+    portfolio_holdings: Option<&'a IndexMap<String, f64>>,
+}
+
 async fn resolve_free_engine_portfolio(
     state: &AppState,
     headers: &HeaderMap,
     ctx: &RequestContext,
-    portfolio_key: Option<&str>,
-    saved_portfolio_id: Option<&str>,
-    portfolio_name: Option<&str>,
-    portfolio_holdings: Option<&IndexMap<String, f64>>,
+    sel_in: FreeEngineSelector<'_>,
 ) -> Result<Portfolio, ApiError> {
     let mode = state.access_mode(headers, Some(ctx));
-    let saved_id = extract_saved_portfolio_id(saved_portfolio_id, portfolio_key);
+    let saved_id = extract_saved_portfolio_id(sel_in.saved_portfolio_id, sel_in.portfolio_key);
+    let clean_group_id = sel_in.group_id.map(str::trim).filter(|s| !s.is_empty());
     if mode == "visitor"
-        && (saved_id.is_some() || portfolio_holdings.is_some() || portfolio_name.is_some())
+        && (saved_id.is_some()
+            || clean_group_id.is_some()
+            || sel_in.portfolio_holdings.is_some()
+            || sel_in.portfolio_name.is_some())
     {
         return Err(ApiError::forbidden(
-            "Visitor mode does not support: saved_portfolio_id, portfolio_holdings, portfolio_name.",
+            "Visitor mode does not support: saved_portfolio_id, group_id, portfolio_holdings, portfolio_name.",
         ));
+    }
+    if let Some(gid) = clean_group_id {
+        let sel = nami_core::wealth::UnifiedPortfolioSelector {
+            group_id: Some(gid.to_string()),
+            include_proxies: true,
+            ..Default::default()
+        };
+        let (resolved, val) = crate::wealth_service::evaluate_selector_mtm(
+            state,
+            &sel,
+            std::collections::HashMap::new(),
+        )
+        .await?;
+        return crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark);
     }
     if let Some(id) = saved_id {
         let (portfolio, _key) = resolve_saved_portfolio_as_weights(state, id, None).await?;
         return Ok(portfolio);
     }
-    let (portfolio, _key) =
-        resolve_portfolio(portfolio_key, portfolio_name, portfolio_holdings, mode)?;
+    let (portfolio, _key) = resolve_portfolio(
+        sel_in.portfolio_key,
+        sel_in.portfolio_name,
+        sel_in.portfolio_holdings,
+        mode,
+    )?;
     Ok(portfolio)
 }
 
@@ -216,10 +243,13 @@ pub async fn book_profile(
         &state,
         &headers,
         &ctx,
-        body.portfolio_key.as_deref(),
-        body.saved_portfolio_id.as_deref(),
-        body.portfolio_name.as_deref(),
-        body.portfolio_holdings.as_ref(),
+        FreeEngineSelector {
+            portfolio_key: body.portfolio_key.as_deref(),
+            saved_portfolio_id: body.saved_portfolio_id.as_deref(),
+            group_id: body.group_id.as_deref(),
+            portfolio_name: body.portfolio_name.as_deref(),
+            portfolio_holdings: body.portfolio_holdings.as_ref(),
+        },
     )
     .await?;
     let profile = compute_book_profile(&state.deps, &portfolio)
@@ -241,10 +271,13 @@ pub async fn book_profile_stream(
         &state,
         &headers,
         &ctx,
-        body.portfolio_key.as_deref(),
-        body.saved_portfolio_id.as_deref(),
-        body.portfolio_name.as_deref(),
-        body.portfolio_holdings.as_ref(),
+        FreeEngineSelector {
+            portfolio_key: body.portfolio_key.as_deref(),
+            saved_portfolio_id: body.saved_portfolio_id.as_deref(),
+            group_id: body.group_id.as_deref(),
+            portfolio_name: body.portfolio_name.as_deref(),
+            portfolio_holdings: body.portfolio_holdings.as_ref(),
+        },
     )
     .await?;
 
@@ -298,10 +331,13 @@ pub async fn events_replay(
         &state,
         &headers,
         &ctx,
-        body.portfolio_key.as_deref(),
-        body.saved_portfolio_id.as_deref(),
-        body.portfolio_name.as_deref(),
-        body.portfolio_holdings.as_ref(),
+        FreeEngineSelector {
+            portfolio_key: body.portfolio_key.as_deref(),
+            saved_portfolio_id: body.saved_portfolio_id.as_deref(),
+            group_id: body.group_id.as_deref(),
+            portfolio_name: body.portfolio_name.as_deref(),
+            portfolio_holdings: body.portfolio_holdings.as_ref(),
+        },
     )
     .await?;
     let replay = compute_events_replay(&state.deps, &portfolio)
@@ -359,10 +395,13 @@ pub async fn events_replay_stream(
         &state,
         &headers,
         &ctx,
-        body.portfolio_key.as_deref(),
-        body.saved_portfolio_id.as_deref(),
-        body.portfolio_name.as_deref(),
-        body.portfolio_holdings.as_ref(),
+        FreeEngineSelector {
+            portfolio_key: body.portfolio_key.as_deref(),
+            saved_portfolio_id: body.saved_portfolio_id.as_deref(),
+            group_id: body.group_id.as_deref(),
+            portfolio_name: body.portfolio_name.as_deref(),
+            portfolio_holdings: body.portfolio_holdings.as_ref(),
+        },
     )
     .await?;
 
@@ -387,8 +426,14 @@ async fn resolve_stress_pack_portfolio(
         body.saved_portfolio_id.as_deref(),
         body.portfolio_key.as_deref(),
     );
+    let clean_group_id = body
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if mode == "visitor"
         && (saved_id.is_some()
+            || clean_group_id.is_some()
             || body.portfolio_holdings.is_some()
             || body.portfolio_name.is_some()
             || body.benchmark.is_some())
@@ -396,6 +441,20 @@ async fn resolve_stress_pack_portfolio(
         return Err(ApiError::forbidden(
             "Custom and saved portfolios require admin mode.",
         ));
+    }
+    if let Some(gid) = clean_group_id {
+        let sel = nami_core::wealth::UnifiedPortfolioSelector {
+            group_id: Some(gid.to_string()),
+            include_proxies: true,
+            ..Default::default()
+        };
+        let (resolved, val) = crate::wealth_service::evaluate_selector_mtm(
+            state,
+            &sel,
+            std::collections::HashMap::new(),
+        )
+        .await?;
+        return crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark);
     }
     if let Some(id) = saved_id {
         let (portfolio, _key) = resolve_saved_portfolio_as_weights(state, id, None).await?;
@@ -899,7 +958,13 @@ pub async fn optimize_portfolio_route(
     state.check_llm_limit(&ctx)?;
 
     let use_wealth_pipeline = body.group_id.is_some()
+        || body.dynamic_group_id.is_some()
         || body.saved_portfolio_id.is_some()
+        || !body.portfolio_ids.is_empty()
+        || body.tag_filter.is_some()
+        || !body.position_ids.is_empty()
+        || body.snapshot_id.is_some()
+        || body.include_proxies == Some(false)
         || body
             .portfolio_key
             .as_deref()
@@ -962,7 +1027,13 @@ pub async fn optimize_portfolio_stream(
     state.check_llm_limit(&ctx)?;
 
     let use_wealth_pipeline = body.group_id.is_some()
+        || body.dynamic_group_id.is_some()
         || body.saved_portfolio_id.is_some()
+        || !body.portfolio_ids.is_empty()
+        || body.tag_filter.is_some()
+        || !body.position_ids.is_empty()
+        || body.snapshot_id.is_some()
+        || body.include_proxies == Some(false)
         || body
             .portfolio_key
             .as_deref()

@@ -482,6 +482,23 @@ export function HorizonsArea({
     surface: lang === "ja" ? "マルチホライズン推移チャート" : "multi-horizon trajectory chart"
   });
   const abortRef = useRef<AbortController | null>(null);
+  const activeScopeKey = useMemo(
+    () =>
+      activeGroupId && isAdmin
+        ? `group:${activeGroupId}`
+        : savedPortfolioId && isAdmin
+          ? `saved:${savedPortfolioId}`
+          : isCustomBook
+            ? "custom"
+            : portfolioKey,
+    [activeGroupId, isAdmin, savedPortfolioId, isCustomBook, portfolioKey]
+  );
+
+  // Abort any in-flight horizon simulation when the active portfolio scope or date changes.
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, [activeScopeKey, asOfDate]);
 
   // Sync externally opened saved horizon path from Local Library.
   useEffect(() => {
@@ -1231,7 +1248,7 @@ export function HorizonsArea({
                   setPromptText("");
                 }}
               >
-                {lang === "ja" ? "✨ AIおまかせ (最有力推移)" : "✨ Auto (AI most likely path)"}
+                {lang === "ja" ? "✨ AI提案（マルチ期間）" : "✨ Auto (Suggest macro path)"}
               </button>
               {scenarios.map((sc) => {
                 const jaSample = lang === "ja" ? ja?.samples[sc.key] : undefined;
@@ -1256,8 +1273,8 @@ export function HorizonsArea({
                 <span>
                   <strong>
                     {lang === "ja"
-                      ? "AIが足元の市場環境から最も蓋然性の高い推移を自動構築します"
-                      : "AI will build today's most likely multi-horizon macro path"}
+                      ? "AIが足元の市場環境から仮説推移を構築します"
+                      : "AI will construct a hypothetical multi-horizon macro path"}
                   </strong>{" "}
                   <span className="muted">
                     {lang === "ja"
@@ -1295,7 +1312,7 @@ export function HorizonsArea({
                   isAutoPrompt
                     ? lang === "ja"
                       ? "空欄のまま実行するか、気になるテーマ（例：米金利・日銀・AI投資）だけ入力…"
-                      : "Leave blank to let AI pick today's most likely trajectory, or add an optional focus…"
+                      : "Leave blank to let AI suggest a current stress path, or add an optional focus…"
                     : lang === "ja"
                       ? "例：日銀が6ヶ月で+75bps利上げし、米景気減速と重なって円キャリー巻き戻しが進行。1W〜1Mで急落し、1Yにかけて正常化するシナリオ…"
                       : "e.g. BoJ hikes 75 bps over 6 months while US growth slows into recession; acute yen carry unwind at 1W–1M, earnings pressure at 3M–6M, normalization by 1Y…"
@@ -1580,14 +1597,28 @@ export function HorizonsArea({
               </p>
             ) : null}
 
+            {pathResult.portfolio_key !== activeScopeKey ? (
+              <div className="wm-alert" role="status" style={{ marginBottom: 10 }}>
+                {lang === "ja"
+                  ? `表示中の推移は「${pathResult.portfolio_name}」の結果です（現在の選択: ${portfolioName}）。現在のポートフォリオで再実行してください。`
+                  : `Showing saved/previous trajectory for ${pathResult.portfolio_name} — active scope is now ${portfolioName}. Re-run to evaluate the current selection.`}
+              </div>
+            ) : null}
+
             {isAdmin &&
             ((pathResult.portfolio_nav != null && pathResult.portfolio_nav > 0) ||
-              (liveMtmNav != null && liveMtmNav > 0)) ? (() => {
+              (pathResult.portfolio_key === activeScopeKey && liveMtmNav != null && liveMtmNav > 0)) ? (() => {
               const baseNav =
                 pathResult.portfolio_nav != null && pathResult.portfolio_nav > 0
                   ? pathResult.portfolio_nav
-                  : liveMtmNav ?? 0;
-              const mtmCcy = pathResult.reporting_currency || liveMtmCurrency || currency;
+                  : pathResult.portfolio_key === activeScopeKey
+                    ? (liveMtmNav ?? 0)
+                    : 0;
+              if (!(baseNav > 0)) return null;
+              const mtmCcy =
+                pathResult.reporting_currency ||
+                (pathResult.portfolio_key === activeScopeKey ? liveMtmCurrency : null) ||
+                currency;
               const troughNav = baseNav * (1 + pathResult.summary.trough_pnl);
               const termNav = baseNav * (1 + pathResult.summary.terminal_pnl);
               return (

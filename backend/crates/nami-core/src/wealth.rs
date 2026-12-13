@@ -41,6 +41,8 @@ pub enum AssetClass {
     CryptoOther,
     Cash,
     BankDeposit,
+    Fx,
+    Commodity,
     ManualAsset,
     Liability,
 }
@@ -66,6 +68,8 @@ impl AssetClass {
             Self::CryptoOther => "crypto_other",
             Self::Cash => "cash",
             Self::BankDeposit => "bank_deposit",
+            Self::Fx => "fx",
+            Self::Commodity => "commodity",
             Self::ManualAsset => "manual_asset",
             Self::Liability => "liability",
         }
@@ -272,6 +276,12 @@ pub struct PositionRecord {
     pub tax_lots: Vec<TaxLot>,
     #[serde(default)]
     pub is_liability: bool,
+    /// Optional stable source-portfolio lineage ID for positions copied into reference snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_portfolio_id: Option<String>,
+    /// Optional stable cross-book position/lot lineage key used for exact snapshot deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_key: Option<String>,
     #[serde(default = "default_now")]
     pub updated_at: DateTime<Utc>,
 }
@@ -294,6 +304,17 @@ impl PositionRecord {
     /// Cost basis in local currency (either explicit original investment amount, sum of tax lots,
     /// or `quantity * avg_acquisition_price * unit_multiplier`).
     pub fn local_cost_basis(&self) -> Option<f64> {
+        self.local_cost_basis_with_multiplier(self.unit_multiplier)
+    }
+
+    /// Cost basis in local currency using an effective `unit_multiplier` (e.g. inherited
+    /// `0.0001` from the instrument catalog for Japanese mutual funds quoted per 10,000 units).
+    pub fn local_cost_basis_with_multiplier(&self, unit_mult: f64) -> Option<f64> {
+        let eff_mult = if unit_mult.is_finite() && unit_mult > 0.0 {
+            unit_mult
+        } else {
+            1.0
+        };
         if let Some(amt) = self.original_investment_amount {
             if amt.is_finite() && amt >= 0.0 {
                 return Some(amt);
@@ -307,7 +328,7 @@ impl PositionRecord {
                     sum += cb;
                     any = true;
                 } else if let Some(p) = lot.acquisition_price.filter(|v| v.is_finite()) {
-                    sum += lot.quantity * p * self.unit_multiplier;
+                    sum += lot.quantity * p * eff_mult;
                     any = true;
                 }
             }
@@ -317,7 +338,7 @@ impl PositionRecord {
         }
         self.avg_acquisition_price
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|p| self.quantity * p * self.unit_multiplier)
+            .map(|p| self.quantity * p * eff_mult)
     }
 
     /// Infer asset class, currency, and input mode cleanly from a legacy ticker symbol.
@@ -365,6 +386,8 @@ impl PositionRecord {
             risk_proxy: None,
             tax_lots: Vec::new(),
             is_liability: false,
+            source_portfolio_id: None,
+            lineage_key: None,
             updated_at,
         }
     }
@@ -480,6 +503,38 @@ pub fn infer_legacy_classification(
         );
     }
 
+    // Recognize Yahoo FX pairs (`JPYUSD=X`, `USDJPY=X`, `EURUSD=X`, etc.) as `AssetClass::Fx`
+    // rather than silently misclassifying them as `UsEquity`.
+    if let Some(pair) = ticker.strip_suffix("=X") {
+        if pair.len() == 6 && pair.chars().all(|c| c.is_ascii_alphabetic()) {
+            let quote = match &pair[3..6] {
+                "JPY" => "JPY",
+                "SGD" => "SGD",
+                "HKD" => "HKD",
+                "EUR" => "EUR",
+                "GBP" => "GBP",
+                "CAD" => "CAD",
+                "AUD" => "AUD",
+                "CHF" => "CHF",
+                _ => "USD",
+            };
+            return (
+                AssetClass::Fx,
+                quote,
+                if is_shares {
+                    PositionInputMode::Shares
+                } else {
+                    PositionInputMode::Weight
+                },
+                if is_shares {
+                    ValuationMethod::DirectMarket
+                } else {
+                    ValuationMethod::HypotheticalWeight
+                },
+            );
+        }
+    }
+
     let (ac, ccy) = if let Some((_, suffix)) = ticker.rsplit_once('.') {
         match suffix {
             "T" => (AssetClass::JpEquity, "JPY"),
@@ -492,6 +547,46 @@ pub fn infer_legacy_classification(
             "PA" | "DE" | "AS" | "MI" => (AssetClass::UsEquity, "EUR"),
             _ => (AssetClass::UsEquity, "USD"),
         }
+    } else if matches!(ticker, "GLD" | "IAU" | "SLV" | "USO" | "DBC" | "PPLT") {
+        (AssetClass::Commodity, "USD")
+    } else if matches!(
+        ticker,
+        "SPY"
+            | "VOO"
+            | "VTI"
+            | "QQQ"
+            | "ACWI"
+            | "VT"
+            | "URTH"
+            | "EFA"
+            | "EWJ"
+            | "EWY"
+            | "TLT"
+            | "SHY"
+            | "IEF"
+            | "HYG"
+            | "SGOV"
+            | "BIL"
+            | "SMH"
+            | "UUP"
+            | "USMV"
+            | "QUAL"
+            | "MTUM"
+            | "VLUE"
+            | "SIZE"
+            | "XLK"
+            | "XLF"
+            | "XLE"
+            | "XLV"
+            | "XLI"
+            | "XLY"
+            | "XLP"
+            | "XLU"
+            | "XLB"
+            | "XLRE"
+            | "XLC"
+    ) {
+        (AssetClass::Etf, "USD")
     } else {
         (AssetClass::UsEquity, "USD")
     };
@@ -577,8 +672,112 @@ pub enum TagCategory {
     Strategy,
     Liquidity,
     Risk,
+    Metadata,
     #[default]
     Custom,
+}
+
+/// Explicit structural role of a saved portfolio record (source account vs reference snapshot vs proposal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PortfolioRole {
+    #[default]
+    SourceAccount,
+    DerivedGroup,
+    ReferenceSnapshot,
+    TargetProposal,
+}
+
+/// Split `#`-delimited legacy tag strings (e.g. `"#Household#partial#actual-units#2026-12-12"`)
+/// into clean individual trimmed tags while preserving original order and deduplicating case-insensitively.
+pub fn split_normalized_tags(raw_tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in raw_tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = if trimmed.contains('#') {
+            trimmed
+                .split('#')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            vec![trimmed]
+        };
+        for part in parts {
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(part))
+            {
+                out.push(part.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when a tag carries operational, import, date, or account-snapshot metadata
+/// rather than an investment theme/strategy (so it never pollutes `largest_theme` or thematic charts).
+pub fn is_operational_metadata_tag(tag: &str) -> bool {
+    let t = tag.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    // Exact ISO/slash date tags (e.g. 2026-12-12 or 2026/12/12)
+    let bytes = low.as_bytes();
+    if bytes.len() == 10
+        && (bytes[4] == b'-' || bytes[4] == b'/')
+        && (bytes[7] == b'-' || bytes[7] == b'/')
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    if matches!(
+        low.as_str(),
+        "household"
+            | "partial"
+            | "actual-units"
+            | "actual_units"
+            | "actual-shares"
+            | "actual_shares"
+            | "consolidated"
+            | "aggregate"
+            | "aggregate-snapshot"
+            | "consolidated-snapshot"
+            | "reference-snapshot"
+            | "snapshot"
+            | "imported"
+            | "reconciled"
+            | "target-proposal"
+            | "optimized"
+            | "optimized-target"
+            | "hypothetical-proposal"
+            | "manual"
+            | "legacy"
+    ) {
+        return true;
+    }
+    for prefix in [
+        "metadata:",
+        "import:",
+        "sync:",
+        "source:",
+        "as-of:",
+        "as_of:",
+        "snapshot:",
+        "date:",
+        "batch:",
+    ] {
+        if low.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -801,6 +1000,7 @@ pub struct PortfolioGroupRecord {
     pub sort_order: i32,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default = "default_now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "default_now")]
     pub updated_at: DateTime<Utc>,
@@ -838,6 +1038,7 @@ pub struct TagDefinition {
     pub parent_tag: Option<String>,
     #[serde(default)]
     pub description: String,
+    #[serde(default = "default_now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "default_now")]
     pub updated_at: DateTime<Utc>,
@@ -853,6 +1054,7 @@ pub struct TagRuleRecord {
     pub condition: TagFilterExpr,
     #[serde(default)]
     pub assign_tags: Vec<String>,
+    #[serde(default = "default_now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "default_now")]
     pub updated_at: DateTime<Utc>,
@@ -895,14 +1097,14 @@ pub fn validate_no_group_cycle(
 }
 
 /// Resolve all unique leaf portfolio IDs referenced by a static group (recursively traversing
-/// nested groups and applying exclusions without double-counting overlapping memberships).
+/// nested non-archived groups and respecting exclusions at every level without double-counting).
 pub fn resolve_static_group_portfolio_ids(
     group: &PortfolioGroupRecord,
     all_groups: &[PortfolioGroupRecord],
 ) -> Vec<String> {
     let by_id: HashMap<&str, &PortfolioGroupRecord> =
         all_groups.iter().map(|g| (g.id.as_str(), g)).collect();
-    let excluded: HashSet<&str> = group
+    let root_excluded: HashSet<&str> = group
         .excluded_portfolio_ids
         .iter()
         .map(String::as_str)
@@ -912,29 +1114,59 @@ pub fn resolve_static_group_portfolio_ids(
     let mut seen_portfolios: HashSet<String> = HashSet::new();
     let mut ordered: Vec<String> = Vec::new();
 
-    let mut add_portfolio = |pid: &str| {
-        if !excluded.contains(pid) && seen_portfolios.insert(pid.to_string()) {
-            ordered.push(pid.to_string());
-        }
-    };
-
     for pid in &group.member_portfolio_ids {
-        add_portfolio(pid);
+        if !root_excluded.contains(pid.as_str()) && seen_portfolios.insert(pid.clone()) {
+            ordered.push(pid.clone());
+        }
     }
 
-    let mut queue: Vec<&str> = group.member_group_ids.iter().map(String::as_str).collect();
-    while let Some(gid) = queue.pop() {
+    fn walk_child<'a>(
+        gid: &'a str,
+        by_id: &HashMap<&'a str, &'a PortfolioGroupRecord>,
+        inherited_excluded: &HashSet<&'a str>,
+        visited_groups: &mut HashSet<&'a str>,
+        seen_portfolios: &mut HashSet<String>,
+        ordered: &mut Vec<String>,
+    ) {
         if !visited_groups.insert(gid) {
-            continue;
+            return;
         }
-        if let Some(child) = by_id.get(gid) {
-            for pid in &child.member_portfolio_ids {
-                add_portfolio(pid);
-            }
-            for nested in &child.member_group_ids {
-                queue.push(nested.as_str());
+        let Some(child) = by_id.get(gid) else {
+            return;
+        };
+        if child.archived {
+            return;
+        }
+        let mut branch_excluded = inherited_excluded.clone();
+        for ex in &child.excluded_portfolio_ids {
+            branch_excluded.insert(ex.as_str());
+        }
+        for pid in &child.member_portfolio_ids {
+            if !branch_excluded.contains(pid.as_str()) && seen_portfolios.insert(pid.clone()) {
+                ordered.push(pid.clone());
             }
         }
+        for nested in &child.member_group_ids {
+            walk_child(
+                nested.as_str(),
+                by_id,
+                &branch_excluded,
+                visited_groups,
+                seen_portfolios,
+                ordered,
+            );
+        }
+    }
+
+    for gid in &group.member_group_ids {
+        walk_child(
+            gid.as_str(),
+            &by_id,
+            &root_excluded,
+            &mut visited_groups,
+            &mut seen_portfolios,
+            &mut ordered,
+        );
     }
 
     ordered
@@ -1040,6 +1272,12 @@ pub struct ValuedPosition {
     pub weight_nav: Option<f64>,
     pub weight_gross: Option<f64>,
     pub daily_pnl_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_local_pnl_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_fx_pnl_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_cross_pnl_reporting: Option<f64>,
     pub daily_return_pct: Option<f64>,
     pub local_return_pct: Option<f64>,
     pub fx_return_pct: Option<f64>,
@@ -1054,14 +1292,166 @@ pub struct ValuedPosition {
     pub tax_wrapper: Option<String>,
     pub liquidity_tier: LiquidityTier,
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata_tags: Vec<String>,
     pub sector: Option<String>,
     pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_note: Option<String>,
     pub is_liability: bool,
     pub pricing_status: PricingStatus,
     pub risk_coverage_status: RiskCoverageStatus,
     pub risk_proxy_summary: Option<String>,
     pub notes: String,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct StaleOrMissingMarkNote {
+    pub ticker: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_price_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_calendar_days: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RunManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_as_of_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_pricing_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_fx_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_factor_date: Option<String>,
+    #[serde(default)]
+    pub holdings_basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdings_as_of_date: Option<String>,
+    #[serde(default)]
+    pub market_timezone: String,
+    #[serde(default)]
+    pub valuation_currency: String,
+    #[serde(default)]
+    pub factor_universe_version: String,
+    #[serde(default)]
+    pub regression_estimator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curated_snapshot_as_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdings_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub input_pin_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_coverage_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_model_coverage_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_coverage_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmodeled_exposure_pct: Option<f64>,
+    #[serde(default)]
+    pub unknown_value_count: usize,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub price_date_by_ticker: IndexMap<String, String>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub fx_date_by_currency: IndexMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_instruments: Vec<StaleOrMissingMarkNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<String>,
+}
+
+/// Produce a reasoned, human-readable diff explaining why two analytical runs diverged.
+pub fn diff_run_manifests(a: &RunManifest, b: &RunManifest) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if a.requested_as_of_date != b.requested_as_of_date {
+        diffs.push(format!(
+            "Requested as-of date changed: {} vs {}.",
+            a.requested_as_of_date
+                .as_deref()
+                .unwrap_or("default (latest close)"),
+            b.requested_as_of_date
+                .as_deref()
+                .unwrap_or("default (latest close)")
+        ));
+    }
+    if a.effective_pricing_date != b.effective_pricing_date {
+        diffs.push(format!(
+            "Effective daily pricing close changed: {} vs {}.",
+            a.effective_pricing_date.as_deref().unwrap_or("n/a"),
+            b.effective_pricing_date.as_deref().unwrap_or("n/a")
+        ));
+    }
+    if a.effective_fx_date != b.effective_fx_date {
+        diffs.push(format!(
+            "Effective FX close changed: {} vs {}.",
+            a.effective_fx_date.as_deref().unwrap_or("n/a"),
+            b.effective_fx_date.as_deref().unwrap_or("n/a")
+        ));
+    }
+    if a.effective_factor_date != b.effective_factor_date {
+        diffs.push(format!(
+            "Effective weekly factor bar changed: {} vs {}.",
+            a.effective_factor_date.as_deref().unwrap_or("n/a"),
+            b.effective_factor_date.as_deref().unwrap_or("n/a")
+        ));
+    }
+    if a.holdings_basis != b.holdings_basis || a.holdings_snapshot_id != b.holdings_snapshot_id {
+        diffs.push(format!(
+            "Holdings basis/snapshot changed: {} ({}) vs {} ({}).",
+            a.holdings_basis,
+            a.holdings_snapshot_id.as_deref().unwrap_or("live"),
+            b.holdings_basis,
+            b.holdings_snapshot_id.as_deref().unwrap_or("live")
+        ));
+    }
+    if a.valuation_currency != b.valuation_currency {
+        diffs.push(format!(
+            "Valuation currency changed: {} vs {}.",
+            a.valuation_currency, b.valuation_currency
+        ));
+    }
+    if a.curated_snapshot_as_of != b.curated_snapshot_as_of {
+        diffs.push(format!(
+            "Curated factor snapshot changed: {} vs {}.",
+            a.curated_snapshot_as_of.as_deref().unwrap_or("live"),
+            b.curated_snapshot_as_of.as_deref().unwrap_or("live")
+        ));
+    }
+    if a.factor_universe_version != b.factor_universe_version
+        || a.regression_estimator != b.regression_estimator
+    {
+        diffs.push(format!(
+            "Model/universe version changed: {}/{} vs {}/{}.",
+            a.regression_estimator,
+            a.factor_universe_version,
+            b.regression_estimator,
+            b.factor_universe_version
+        ));
+    }
+    if a.input_pin_hash != b.input_pin_hash && diffs.is_empty() {
+        diffs.push(format!(
+            "Pinned input hash changed ({} vs {}): underlying holdings quantities, prices, or proxy settings differed.",
+            a.input_pin_hash, b.input_pin_hash
+        ));
+    }
+    diffs
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -1078,6 +1468,18 @@ pub struct CoverageSummary {
     pub direct_modeled_weight: f64,
     pub proxy_modeled_weight: f64,
     pub unmodeled_weight: f64,
+    #[serde(default)]
+    pub coverage_denominator_reporting: f64,
+    #[serde(default)]
+    pub coverage_denominator_basis: String,
+    #[serde(default)]
+    pub unknown_value_count: usize,
+    #[serde(default)]
+    pub ring_fenced_cash_reporting: f64,
+    #[serde(default)]
+    pub tradable_value_reporting: f64,
+    #[serde(default)]
+    pub accounting_net_assets_check_gap: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -1123,6 +1525,10 @@ pub struct PortfolioValuationResponse {
     pub daily_return_pct: Option<f64>,
     pub daily_local_pnl: Option<f64>,
     pub daily_fx_pnl: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_cross_pnl: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_pnl_convention: Option<String>,
     pub total_cost_basis: Option<f64>,
     pub unrealized_pnl: Option<f64>,
     pub unrealized_return_pct: Option<f64>,
@@ -1147,6 +1553,149 @@ pub struct PortfolioValuationResponse {
     pub positions: Vec<ValuedPosition>,
     /// Analytical risk-proxy weight vector (excluding unmodeled assets when unmapped).
     pub risk_weights: IndexMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_manifest: Option<RunManifest>,
+    /// `true` when ambiguous legacy overlaps prevent certifying a single resolved NAV without user review.
+    #[serde(default)]
+    pub valuation_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aggregation_conflicts: Vec<AggregationConflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_reclassification_proposals: Vec<LegacyReclassificationProposal>,
+}
+
+/// Structured conflict raised when legacy accounts/snapshots overlap without explicit lineage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregationConflict {
+    pub kind: String,
+    pub portfolio_ids: Vec<String>,
+    pub portfolio_names: Vec<String>,
+    pub ticker: Option<String>,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_retained_value_hint: Option<f64>,
+    pub recommended_action: String,
+}
+
+/// Non-destructive preview proposal to fix a legacy asset-class/cash workaround (e.g., `JPYUSD=X` cash).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyReclassificationProposal {
+    pub portfolio_id: String,
+    pub portfolio_name: String,
+    pub position_id: String,
+    pub current_ticker: String,
+    pub current_asset_class: AssetClass,
+    pub proposed_ticker: String,
+    pub proposed_asset_class: AssetClass,
+    pub proposed_currency: String,
+    pub proposed_input_mode: PositionInputMode,
+    pub proposed_quantity: f64,
+    pub reason: String,
+}
+
+/// Detect legacy FX-ticker cash workarounds (e.g. `JPYUSD=X` storing yen deposit balances as shares)
+/// while keeping genuine FX instruments distinct from cash deposits.
+pub fn detect_legacy_fx_cash_workaround(
+    pos: &PositionRecord,
+    portfolio_id: &str,
+    portfolio_name: &str,
+) -> Option<LegacyReclassificationProposal> {
+    let tk = pos.ticker.trim().to_ascii_uppercase();
+    let pair = tk.strip_suffix("=X")?;
+    if pair.len() != 6 || !pair.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let base = &pair[0..3];
+    let quote = &pair[3..6];
+    // Classic workaround: `JPYUSD=X` (base JPY, quote USD) holding a large yen balance or explicitly
+    // named/tagged as cash/deposit, or misclassified as UsEquity.
+    let name_low = pos.instrument_name.to_ascii_lowercase();
+    let notes_low = pos.notes.to_ascii_lowercase();
+    let tags_cash = pos.tags.iter().any(|t| {
+        let l = t.to_ascii_lowercase();
+        l.contains("cash") || l.contains("deposit") || l.contains("yen") || l.contains("bank")
+    });
+    let text_cash = name_low.contains("cash")
+        || name_low.contains("deposit")
+        || name_low.contains("yen")
+        || name_low.contains("bank")
+        || notes_low.contains("cash")
+        || notes_low.contains("deposit");
+    let looks_like_jpy_cash = base == "JPY"
+        && quote == "USD"
+        && (pos.asset_class == AssetClass::UsEquity
+            || pos.asset_class == AssetClass::Fx
+            || text_cash
+            || tags_cash
+            || pos.quantity >= 1_000.0);
+    let looks_like_other_ccy_cash = quote == "USD"
+        && matches!(base, "SGD" | "HKD" | "EUR" | "GBP" | "CAD" | "AUD" | "CHF")
+        && (text_cash || tags_cash || pos.asset_class == AssetClass::UsEquity);
+    if !looks_like_jpy_cash && !looks_like_other_ccy_cash {
+        return None;
+    }
+    let proposed_ticker = format!("CASH-{base}");
+    let proposed_currency = base.to_string();
+    Some(LegacyReclassificationProposal {
+        portfolio_id: portfolio_id.to_string(),
+        portfolio_name: portfolio_name.to_string(),
+        position_id: pos.position_id.clone(),
+        current_ticker: tk,
+        current_asset_class: pos.asset_class,
+        proposed_ticker,
+        proposed_asset_class: AssetClass::Cash,
+        proposed_currency: proposed_currency.clone(),
+        proposed_input_mode: PositionInputMode::MonetaryBalance,
+        proposed_quantity: pos.quantity,
+        reason: format!(
+            "Legacy FX ticker '{}' appears to represent a native {proposed_currency} cash/deposit balance ({:.2} {proposed_currency}) rather than a US equity or FX derivative. Preview converts it to native CASH-{proposed_currency} at par with immediate liquidity.",
+            pos.ticker, pos.quantity
+        ),
+    })
+}
+
+/// Non-destructive household migration preview & dry-run report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HouseholdMigrationChange {
+    pub kind: String,
+    pub portfolio_id: String,
+    pub portfolio_name: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_value_hint: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HouseholdMigrationReport {
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_id: Option<String>,
+    pub source_portfolio_ids: Vec<String>,
+    pub snapshot_portfolio_ids: Vec<String>,
+    pub duplicate_positions_detected: usize,
+    pub unique_snapshot_positions_preserved: usize,
+    pub legacy_fx_cash_proposals: Vec<LegacyReclassificationProposal>,
+    pub conflicts: Vec<AggregationConflict>,
+    pub changes: Vec<HouseholdMigrationChange>,
+    pub already_clean: bool,
+}
+
+/// Persisted reversible backup saved before applying a household aggregation/FX-cash migration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HouseholdMigrationBackup {
+    pub backup_id: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub original_portfolios: Vec<SavedPortfolioRecord>,
+    #[serde(default)]
+    pub created_portfolio_ids: Vec<String>,
 }
 
 // ============================================================================
@@ -1370,6 +1919,8 @@ pub struct RiskAnalyticsResponse {
     pub liquidity: Option<LiquidityBreakdown>,
     pub coverage: CoverageSummary,
     pub model_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_manifest: Option<RunManifest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1409,6 +1960,8 @@ pub struct ReverseStressResponse {
     pub top_drivers: Vec<(String, f64)>,
     pub remaining_liquid_assets: Option<f64>,
     pub explanation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_manifest: Option<RunManifest>,
 }
 
 // ============================================================================
@@ -1424,16 +1977,48 @@ pub enum ShareRoundingMode {
     Fractional,
 }
 
+/// Optional `[min, max]` weight bound pair.
+pub type BoundRange = (Option<f64>, Option<f64>);
+/// Named map of optional `[min, max]` weight bounds.
+pub type BoundRangeMap = IndexMap<String, BoundRange>;
+
+/// Deserialize a map of bounds accepting EITHER `[min, max]` 2-tuples OR `{"min": ..., "max": ...}`
+/// objects so both frontend payloads and LLM/MCP tool calls work cleanly without silent drops.
+fn deserialize_flexible_bound_map<'de, D>(deserializer: D) -> Result<BoundRangeMap, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum FlexBound {
+        Tuple((Option<f64>, Option<f64>)),
+        Obj {
+            #[serde(default)]
+            min: Option<f64>,
+            #[serde(default)]
+            max: Option<f64>,
+        },
+    }
+    let raw: IndexMap<String, FlexBound> = IndexMap::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| match v {
+            FlexBound::Tuple(t) => (k, t),
+            FlexBound::Obj { min, max } => (k, (min, max)),
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct HouseholdOptimizerConstraints {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_bound_map")]
     pub tag_bounds: IndexMap<String, (Option<f64>, Option<f64>)>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_bound_map")]
     pub sector_bounds: IndexMap<String, (Option<f64>, Option<f64>)>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_bound_map")]
     pub asset_class_bounds: IndexMap<String, (Option<f64>, Option<f64>)>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_bound_map")]
     pub currency_bounds: IndexMap<String, (Option<f64>, Option<f64>)>,
     /// Lock positions belonging to these tax wrappers (e.g. `["NISA", "Retirement"]`).
     #[serde(default)]
@@ -1481,6 +2066,33 @@ pub struct ExecutableTradePlanRow {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AccountFundingCheck {
+    pub account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    pub currency: String,
+    pub starting_cash_reporting: f64,
+    pub sell_proceeds_reporting: f64,
+    pub buy_cost_reporting: f64,
+    pub estimated_fees_reporting: f64,
+    pub ending_cash_reporting: f64,
+    pub funding_ok: bool,
+    pub shortfall_reporting: f64,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyTradeMapping {
+    pub actual_ticker: String,
+    pub instrument_name: String,
+    pub proxy_ticker: String,
+    pub proxy_weight: f64,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutableTradePlan {
     pub reporting_currency: String,
     pub rounding_mode: ShareRoundingMode,
@@ -1495,6 +2107,19 @@ pub struct ExecutableTradePlan {
     pub trade_count: usize,
     pub rows: Vec<ExecutableTradePlanRow>,
     pub household_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounded_feasible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounded_turnover_one_way: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rounding_diagnostics: Vec<crate::schemas::OptimizerConstraintDiagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_funding_checks: Vec<AccountFundingCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_mappings: Vec<ProxyTradeMapping>,
+    /// True when derived from hypothetical percentage weights rather than actual share/unit holdings.
+    #[serde(default)]
+    pub is_hypothetical_weights: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1635,7 +2260,7 @@ pub struct ImportedPositionCandidate {
     pub quantity: f64,
     #[serde(default = "default_unit_multiplier")]
     pub unit_multiplier: f64,
-    #[serde(default = "default_usd")]
+    #[serde(default)]
     pub currency: String,
     #[serde(default)]
     pub avg_acquisition_price: Option<f64>,
@@ -1647,6 +2272,8 @@ pub struct ImportedPositionCandidate {
     pub account: Option<String>,
     #[serde(default)]
     pub brokerage: Option<String>,
+    #[serde(default)]
+    pub owner_label: Option<String>,
     #[serde(default)]
     pub tax_wrapper: Option<String>,
     #[serde(default)]
@@ -1768,6 +2395,8 @@ mod tests {
             risk_proxy: None,
             tax_lots: Vec::new(),
             is_liability: false,
+            source_portfolio_id: None,
+            lineage_key: None,
             updated_at: Utc::now(),
         }
     }

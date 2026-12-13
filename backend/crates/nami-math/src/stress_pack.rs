@@ -473,6 +473,7 @@ pub fn score_stress_pack_in_basis(
             n_historical_median,
         },
         scenarios: rows,
+        run_manifest: None,
     }
 }
 

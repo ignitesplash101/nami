@@ -9,6 +9,7 @@ pub mod gcs_cache;
 pub mod market;
 pub mod marking;
 pub mod mof_jgb;
+pub mod personal_wealth_store;
 pub mod reconcile;
 pub mod valuation;
 pub mod warm_cache;
@@ -47,7 +48,10 @@ pub use mof_jgb::{
     fetch_mof_jgb_curves, parse_mof_jgb_csv, MOF_JGB_CURRENT_URL, MOF_JGB_HISTORICAL_URL,
     MOF_JGB_SERIES,
 };
-pub use reconcile::{parse_delimited_import, reconcile_positions};
+pub use personal_wealth_store::FileBackedPersistenceStore;
+pub use reconcile::{
+    parse_delimited_import, reconcile_positions, reconcile_positions_with_catalog,
+};
 pub use valuation::{evaluate_positions_mtm, MtmOptions, PositionContext};
 pub use warm_cache::{
     cacheable_event_matrix, demean_factor_history, fetch_factor_returns,

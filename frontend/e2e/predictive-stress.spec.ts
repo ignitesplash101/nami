@@ -411,16 +411,16 @@ for (const theme of ["dark", "light"] as const) {
       await installApiMocks(page, { admin: true });
       const getRefreshCalls = await installPredictiveStressMocks(page, true);
 
-      await page.goto("/?view=book");
+      await page.goto("/?view=var");
       await expect(page.locator(".ps-workbench")).toBeVisible();
-      await expect(page.getByText(/Experimental: Predictive Stress Testing/i)).toBeVisible();
-      await expect(page.getByText(/\$0\.0478/)).toBeVisible();
+      await expect(page.getByText(/Auto — suggest current 1W stress hypotheses/i)).toBeVisible();
+      await expect(page.getByText(/\$0\.0478/).first()).toBeVisible();
       expect(getRefreshCalls()).toBe(0);
 
       // Replay saved set with $0 AI spend.
-      await page.getByRole("button", { name: /Replay Saved Set/i }).click();
-      await expect(page.getByText(/Baseline VaR\/ES vs\. Conditional Stress/i)).toBeVisible();
-      await expect(page.getByText(/Replayable Representative Tail Path/i)).toBeVisible();
+      await page.getByRole("button", { name: /Replay Saved Set/i }).first().click();
+      await expect(page.getByText(/Baseline VaR vs\. AI Stress Scenarios/i)).toBeVisible();
+      await expect(page.getByText(/Example Worst-0\.5% Week \(Replayable Path\)/i)).toBeVisible();
       await page.getByRole("tab", { name: /Tags/i }).click();
       await expect(page.getByText(/tag tail drivers overlap/i)).toBeVisible();
       expect(getRefreshCalls()).toBe(0);

@@ -107,11 +107,11 @@ export const ScenarioPanel = memo(function ScenarioPanel({
                 ? [
                     {
                       key: autoChoice,
-                      label: lang === "ja" ? "✨ AIおまかせ (最有力リスク)" : "✨ Auto (AI most likely)",
+                      label: lang === "ja" ? "✨ AI提案（足元マクロ）" : "✨ Auto (Suggest current risk)",
                       title:
                         lang === "ja"
-                          ? "最新ニュースと市場環境からAIが足元で最も起こりやすいリスクを自動選定"
-                          : "Let Gemini identify today's most likely near-term market risk from live news & market data"
+                          ? "最新ニュースと市場環境からAIが足元の注目ストレスシナリオを提案"
+                          : "Let Gemini suggest a current near-term macro stress hypothesis from live news & market data"
                     }
                   ]
                 : []),
@@ -135,13 +135,13 @@ export const ScenarioPanel = memo(function ScenarioPanel({
               <span>
                 <strong>
                   {lang === "ja"
-                    ? "AIが今日の最有力リスクを自動特定します"
-                    : "AI will pick today's most likely market risk"}
+                    ? "AIが足元の注目ストレス仮説を提案します"
+                    : "AI will propose a current macro stress scenario"}
                 </strong>{" "}
                 <span className="muted">
                   {lang === "ja"
-                    ? "— 最新ニュース・VIX・金利・為替から最も蓋然性の高いリスクを抽出して試算します（下の欄は任意です）。"
-                    : "— Gemini checks live headlines, VIX, yields, and FX to model the leading catalyst today. Leave blank or add an optional angle below."}
+                    ? "— 最新ニュース・VIX・金利・為替から仮説シナリオを作成して試算します（予測ではなく仮説です。下の欄は任意）。"
+                    : "— Gemini checks live headlines, VIX, yields, and FX to draft a hypothetical stress catalyst (not a forecast). Leave blank or add an optional focus below."}
                 </span>
               </span>
             </div>

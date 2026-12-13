@@ -48,7 +48,9 @@ use nami_core::universe::{
     factor_by_name, factor_prompt_descriptions, factor_unit_for_column, factor_universe_version,
     FactorPromptDescription, FactorReturnUnit, FACTORS,
 };
-use nami_core::wealth::{PortfolioValuationResponse, ReverseStressResponse, RiskAnalyticsResponse};
+use nami_core::wealth::{
+    PortfolioValuationResponse, ReverseStressResponse, RiskAnalyticsResponse, RunManifest,
+};
 use nami_core::{HORIZON_PROMPT_VERSION, MIN_REGRESSION_WEEKS, REGRESSION_ESTIMATOR_ID};
 use nami_data::{convert_weekly_returns_to_usd, fetch_regime_indicators, mark_book, WarmCache};
 use nami_math::{
@@ -1908,16 +1910,98 @@ pub async fn adjust_scenario_shocks(
 // LLM-free analytics surfaces
 // ---------------------------------------------------------------------------
 
+fn build_engine_run_manifest(
+    requested_as_of: Option<NaiveDate>,
+    effective_factor_date: &str,
+    valuation_manifest: Option<&RunManifest>,
+    valuation_currency: &str,
+    events_ver: Option<String>,
+    curated_snapshot_as_of: Option<String>,
+    holdings: &IndexMap<String, f64>,
+) -> RunManifest {
+    let mut manifest = if let Some(base) = valuation_manifest {
+        let mut m = base.clone();
+        if m.requested_as_of_date.is_none() {
+            m.requested_as_of_date = requested_as_of.map(|d| d.format("%Y-%m-%d").to_string());
+        }
+        m.effective_factor_date = Some(effective_factor_date.to_string());
+        if events_ver.is_some() {
+            m.events_version = events_ver;
+        }
+        if curated_snapshot_as_of.is_some() {
+            m.curated_snapshot_as_of = curated_snapshot_as_of;
+        }
+        m
+    } else {
+        let mut pairs: Vec<String> = holdings
+            .iter()
+            .map(|(k, v)| format!("{}={:.10}", k.to_ascii_uppercase(), v))
+            .collect();
+        pairs.sort();
+        let pin_raw = format!(
+            "{}|{}|{}|{}",
+            valuation_currency,
+            effective_factor_date,
+            REGRESSION_ESTIMATOR_ID,
+            pairs.join(",")
+        );
+        let pin_hash = nami_core::hashing::sha256_hex_16(&pin_raw);
+        RunManifest {
+            requested_as_of_date: requested_as_of.map(|d| d.format("%Y-%m-%d").to_string()),
+            effective_pricing_date: None,
+            effective_fx_date: None,
+            effective_factor_date: Some(effective_factor_date.to_string()),
+            holdings_basis: "portfolio_weights".to_string(),
+            holdings_as_of_date: None,
+            market_timezone: "America/New_York".to_string(),
+            valuation_currency: valuation_currency.to_string(),
+            factor_universe_version: factor_universe_version().to_string(),
+            regression_estimator: REGRESSION_ESTIMATOR_ID.to_string(),
+            events_version: events_ver,
+            curated_snapshot_as_of,
+            holdings_snapshot_id: None,
+            market_snapshot_id: Some(format!("fac-{effective_factor_date}-{valuation_currency}")),
+            input_pin_hash: pin_hash,
+            pricing_coverage_pct: None,
+            risk_model_coverage_pct: None,
+            proxy_coverage_pct: None,
+            unmodeled_exposure_pct: None,
+            unknown_value_count: 0,
+            price_date_by_ticker: IndexMap::new(),
+            fx_date_by_currency: IndexMap::new(),
+            affected_instruments: Vec::new(),
+            assumptions: Vec::new(),
+        }
+    };
+
+    if let Some(ref pricing_d) = manifest.effective_pricing_date {
+        if pricing_d != effective_factor_date {
+            let note = format!(
+                "Weekly factor bar ({effective_factor_date}, Monday-snapped 1wk close) differs from daily MTM close ({pricing_d}); both effective dates are reported explicitly."
+            );
+            if !manifest.assumptions.iter().any(|a| a == &note) {
+                manifest.assumptions.push(note);
+            }
+        }
+    }
+    manifest
+}
+
 async fn book_betas_as_of(
     deps: &ScenarioEngineDeps,
     book: &Portfolio,
     as_of_date: Option<NaiveDate>,
 ) -> Result<(FittedBookModel, String)> {
     let live_as_of = latest_market_date();
-    let yf_end = match as_of_date.filter(|&d| d < live_as_of) {
+    let yf_end = match as_of_date {
         Some(d) => {
             nami_core::calendar::validate_market_date(d, live_as_of)?;
-            Some(checked_next_day(d)?)
+            let eff = resolve_effective_market_date(d, live_as_of);
+            if eff < live_as_of {
+                Some(checked_next_day(eff)?)
+            } else {
+                None
+            }
         }
         None => None,
     };
@@ -1989,7 +2073,20 @@ pub async fn compute_book_profile(
     deps: &ScenarioEngineDeps,
     portfolio: &Portfolio,
 ) -> Result<BookProfileResponse> {
-    let (model, as_of) = book_betas_as_of(deps, portfolio, None).await?;
+    compute_book_profile_as_of(deps, portfolio, None).await
+}
+
+pub async fn compute_book_profile_as_of(
+    deps: &ScenarioEngineDeps,
+    portfolio: &Portfolio,
+    as_of_date: Option<NaiveDate>,
+) -> Result<BookProfileResponse> {
+    let (model, as_of) = book_betas_as_of(deps, portfolio, as_of_date).await?;
+    let curated_as_of = deps
+        .warm_cache
+        .curated_factor_status()
+        .await
+        .and_then(|s| s.as_of_date);
     let rel_exposures = model.betas_rel.portfolio_exposures(&portfolio.holdings);
     let factor_exposures = model.basis.exposures_to_absolute(&rel_exposures);
     let (idio_band_weekly, _, _) = portfolio_idio_band_empirical(
@@ -2019,6 +2116,16 @@ pub async fn compute_book_profile(
         })
         .collect();
 
+    let run_manifest = build_engine_run_manifest(
+        as_of_date,
+        &as_of,
+        None,
+        "USD",
+        None,
+        curated_as_of,
+        &portfolio.holdings,
+    );
+
     Ok(BookProfileResponse {
         portfolio_name: portfolio.name.clone(),
         as_of,
@@ -2026,6 +2133,7 @@ pub async fn compute_book_profile(
         per_name,
         idio_band_weekly,
         n_factors: model.betas_rel.factors.len(),
+        run_manifest: Some(run_manifest),
     })
 }
 
@@ -2035,20 +2143,47 @@ pub async fn compute_events_replay(
     deps: &ScenarioEngineDeps,
     portfolio: &Portfolio,
 ) -> Result<EventsReplayResponse> {
+    compute_events_replay_as_of(deps, portfolio, None).await
+}
+
+pub async fn compute_events_replay_as_of(
+    deps: &ScenarioEngineDeps,
+    portfolio: &Portfolio,
+    as_of_date: Option<NaiveDate>,
+) -> Result<EventsReplayResponse> {
+    let live_as_of = latest_market_date();
+    let effective_cutoff = match as_of_date {
+        Some(d) => {
+            nami_core::calendar::validate_market_date(d, live_as_of)?;
+            Some(resolve_effective_market_date(d, live_as_of))
+        }
+        None => None,
+    };
     let (model_res, matrix_res) = tokio::join!(
-        book_betas_as_of(deps, portfolio, None),
+        book_betas_as_of(deps, portfolio, as_of_date),
         deps.warm_cache
             .get_event_returns_matrix(deps.market.as_ref()),
     );
     let (model, as_of) = model_res?;
     let matrix = matrix_res?;
     let events = load_events()?;
+    let curated_as_of = deps
+        .warm_cache
+        .curated_factor_status()
+        .await
+        .and_then(|s| s.as_of_date);
 
     let mut per_event = Vec::with_capacity(matrix.event_ids.len());
     for (idx, event_id) in matrix.event_ids.iter().enumerate() {
         let event = events.get(event_id).ok_or_else(|| {
             NamiError::Internal(format!("Event '{event_id}' missing from registry"))
         })?;
+        // Point-in-time discipline: exclude events that ended after the requested historical date.
+        if let Some(cutoff) = effective_cutoff {
+            if event.end_date > cutoff {
+                continue;
+            }
+        }
         let row_map = matrix.row_map(idx);
         let (replay_pnl, covered) =
             analog_replay_pnl_in_basis(portfolio, &model.betas_rel, &model.basis, &row_map);
@@ -2065,11 +2200,22 @@ pub async fn compute_events_replay(
     }
     per_event.sort_by(|a, b| a.replay_pnl.total_cmp(&b.replay_pnl));
 
+    let run_manifest = build_engine_run_manifest(
+        as_of_date,
+        &as_of,
+        None,
+        "USD",
+        events_version().ok().map(str::to_string),
+        curated_as_of,
+        &portfolio.holdings,
+    );
+
     Ok(EventsReplayResponse {
         portfolio_name: portfolio.name.clone(),
         as_of,
         n_factors: model.betas_rel.factors.len(),
         per_event,
+        run_manifest: Some(run_manifest),
     })
 }
 
@@ -2337,37 +2483,58 @@ pub async fn compute_stress_pack(
     portfolio: &Portfolio,
     benchmark: Option<&str>,
 ) -> Result<StressPackResponse> {
+    compute_stress_pack_as_of(deps, portfolio, benchmark, None).await
+}
+
+pub async fn compute_stress_pack_as_of(
+    deps: &ScenarioEngineDeps,
+    portfolio: &Portfolio,
+    benchmark: Option<&str>,
+    as_of_date: Option<NaiveDate>,
+) -> Result<StressPackResponse> {
     let benchmark_ticker = resolve_benchmark(portfolio, "custom", benchmark);
     let live_as_of = latest_market_date();
+    let effective_date = match as_of_date {
+        Some(d) => {
+            nami_core::calendar::validate_market_date(d, live_as_of)?;
+            resolve_effective_market_date(d, live_as_of)
+        }
+        None => live_as_of,
+    };
+    let is_backdated = effective_date < live_as_of;
 
     let (model_res, matrix_res, bench_betas) = tokio::join!(
-        book_betas_as_of(deps, portfolio, None),
+        book_betas_as_of(deps, portfolio, as_of_date),
         deps.warm_cache
             .get_event_returns_matrix(deps.market.as_ref()),
         async {
             let bt = benchmark_ticker.as_deref()?;
-            if let Some(cached) = deps.warm_cache.get_cached_benchmark_betas(
-                bt,
-                live_as_of,
-                deps.config.beta_lookback_weeks,
-                deps.config.ridge_alpha,
-            ) {
-                return Some(cached);
+            if !is_backdated {
+                if let Some(cached) = deps.warm_cache.get_cached_benchmark_betas(
+                    bt,
+                    live_as_of,
+                    deps.config.beta_lookback_weeks,
+                    deps.config.ridge_alpha,
+                ) {
+                    return Some(cached);
+                }
             }
             let mut h = IndexMap::new();
             h.insert(bt.to_string(), 1.0);
             let Ok(bench_portfolio) = Portfolio::new(bt, format!("Benchmark {bt}"), h, None) else {
                 return None;
             };
-            match book_betas_as_of(deps, &bench_portfolio, None).await {
+            match book_betas_as_of(deps, &bench_portfolio, as_of_date).await {
                 Ok((b_model, _as_of)) => {
-                    deps.warm_cache.remember_benchmark_betas(
-                        bt,
-                        live_as_of,
-                        deps.config.beta_lookback_weeks,
-                        deps.config.ridge_alpha,
-                        b_model.betas_rel.clone(),
-                    );
+                    if !is_backdated {
+                        deps.warm_cache.remember_benchmark_betas(
+                            bt,
+                            live_as_of,
+                            deps.config.beta_lookback_weeks,
+                            deps.config.ridge_alpha,
+                            b_model.betas_rel.clone(),
+                        );
+                    }
                     Some(b_model.betas_rel)
                 }
                 Err(err) => {
@@ -2382,9 +2549,14 @@ pub async fn compute_stress_pack(
     let matrix = matrix_res?;
     let events = load_events()?;
     let samples = sample_portfolios()?;
-    let specs = collect_stress_pack_specs(deps, &matrix, events, samples, live_as_of).await;
+    let specs = collect_stress_pack_specs(deps, &matrix, events, samples, effective_date).await;
+    let curated_as_of = deps
+        .warm_cache
+        .curated_factor_status()
+        .await
+        .and_then(|s| s.as_of_date);
 
-    Ok(score_stress_pack_in_basis(
+    let mut resp = score_stress_pack_in_basis(
         portfolio,
         &model.betas_rel,
         Some(&model.basis),
@@ -2392,7 +2564,17 @@ pub async fn compute_stress_pack(
         &as_of,
         benchmark_ticker.as_deref(),
         bench_betas.as_ref(),
-    ))
+    );
+    resp.run_manifest = Some(build_engine_run_manifest(
+        as_of_date,
+        &as_of,
+        None,
+        "USD",
+        events_version().ok().map(str::to_string),
+        curated_as_of,
+        &portfolio.holdings,
+    ));
+    Ok(resp)
 }
 
 // ---------------------------------------------------------------------------
@@ -2441,10 +2623,15 @@ pub async fn compute_book_risk_analytics(
     var_horizon_weeks: f64,
 ) -> Result<RiskAnalyticsResponse> {
     let live_as_of = latest_market_date();
-    let yf_end = match as_of_date.filter(|&d| d < live_as_of) {
+    let yf_end = match as_of_date {
         Some(d) => {
             nami_core::calendar::validate_market_date(d, live_as_of)?;
-            Some(checked_next_day(d)?)
+            let eff = resolve_effective_market_date(d, live_as_of);
+            if eff < live_as_of {
+                Some(checked_next_day(eff)?)
+            } else {
+                None
+            }
         }
         None => None,
     };
@@ -2457,21 +2644,41 @@ pub async fn compute_book_risk_analytics(
             deps.market.as_ref(),
             shrunk_covariance,
         ),
-        deps.warm_cache.get_factor_returns_with_history(
-            deps.config.beta_lookback_weeks,
-            deps.market.as_ref(),
-        ),
+        async {
+            if let Some(cutoff) = yf_end {
+                deps.warm_cache
+                    .get_vintage_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        cutoff,
+                        deps.market.as_ref(),
+                    )
+                    .await
+            } else {
+                deps.warm_cache
+                    .get_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        deps.market.as_ref(),
+                    )
+                    .await
+            }
+        },
     );
     let (model, as_of) = model_res?;
     let (cov_1w, _delta) = cov_res?;
     let factor_returns_opt = fr_res.ok().map(|(fr, hist)| hist.unwrap_or(fr));
+    let curated_as_of = deps
+        .warm_cache
+        .curated_factor_status()
+        .await
+        .and_then(|s| s.as_of_date);
 
     let scope_label = portfolio.name.clone();
     let rep_ccy = reporting_currency.to_string();
     let holdings = portfolio.holdings.clone();
     let val_owned = valuation.cloned();
+    let as_of_for_manifest = as_of.clone();
 
-    tokio::task::spawn_blocking(move || {
+    let mut resp = tokio::task::spawn_blocking(move || {
         compute_risk_analytics(&RiskAnalyticsInput {
             scope_label: &scope_label,
             reporting_currency: &rep_ccy,
@@ -2487,7 +2694,17 @@ pub async fn compute_book_risk_analytics(
         })
     })
     .await
-    .map_err(|e| NamiError::Internal(format!("Risk analytics task failed: {e}")))?
+    .map_err(|e| NamiError::Internal(format!("Risk analytics task failed: {e}")))??;
+    resp.run_manifest = Some(build_engine_run_manifest(
+        as_of_date,
+        &as_of_for_manifest,
+        valuation.and_then(|v| v.run_manifest.as_ref()),
+        reporting_currency,
+        None,
+        curated_as_of,
+        &portfolio.holdings,
+    ));
+    Ok(resp)
 }
 
 /// Zero-LLM closed-form minimum-Mahalanobis reverse stress test.
@@ -2505,10 +2722,15 @@ pub async fn compute_book_reverse_stress(
     as_of_date: Option<NaiveDate>,
 ) -> Result<ReverseStressResponse> {
     let live_as_of = latest_market_date();
-    let yf_end = match as_of_date.filter(|&d| d < live_as_of) {
+    let yf_end = match as_of_date {
         Some(d) => {
             nami_core::calendar::validate_market_date(d, live_as_of)?;
-            Some(checked_next_day(d)?)
+            let eff = resolve_effective_market_date(d, live_as_of);
+            if eff < live_as_of {
+                Some(checked_next_day(eff)?)
+            } else {
+                None
+            }
         }
         None => None,
     };
@@ -2522,12 +2744,17 @@ pub async fn compute_book_reverse_stress(
             shrunk_covariance,
         ),
     );
-    let (model, _as_of) = model_res?;
+    let (model, as_of) = model_res?;
     let (cov_1w, _delta) = cov_res?;
+    let curated_as_of = deps
+        .warm_cache
+        .curated_factor_status()
+        .await
+        .and_then(|s| s.as_of_date);
     let rel_exp = model.betas_rel.portfolio_exposures(&portfolio.holdings);
     let abs_exp = model.basis.exposures_to_absolute(&rel_exp);
 
-    compute_reverse_stress(
+    let mut resp = compute_reverse_stress(
         &portfolio.name,
         reporting_currency,
         nav_reporting,
@@ -2538,7 +2765,17 @@ pub async fn compute_book_reverse_stress(
         target_loss_reporting,
         horizon_weeks,
         allowed_factors,
-    )
+    )?;
+    resp.run_manifest = Some(build_engine_run_manifest(
+        as_of_date,
+        &as_of,
+        None,
+        reporting_currency,
+        None,
+        curated_as_of,
+        &portfolio.holdings,
+    ));
+    Ok(resp)
 }
 
 /// Zero-LLM factor-risk & stress-aware portfolio optimizer orchestrator.
@@ -2563,13 +2800,18 @@ pub async fn optimize_portfolio_extended(
     progress: &dyn ProgressSink,
 ) -> Result<PortfolioOptimizeResponse> {
     let live_as_of = latest_market_date();
-    let is_backdated = req.as_of_date.is_some_and(|d| d < live_as_of);
-    let yf_end = match req.as_of_date.filter(|&d| d < live_as_of) {
+    let effective_as_of = match req.as_of_date {
         Some(d) => {
             nami_core::calendar::validate_market_date(d, live_as_of)?;
-            Some(checked_next_day(d)?)
+            resolve_effective_market_date(d, live_as_of)
         }
-        None => None,
+        None => live_as_of,
+    };
+    let is_backdated = effective_as_of < live_as_of;
+    let yf_end = if is_backdated {
+        Some(checked_next_day(effective_as_of)?)
+    } else {
+        None
     };
     let benchmark_ticker =
         resolve_benchmark(&req.portfolio, &req.portfolio_key, req.benchmark.as_deref());
@@ -2621,29 +2863,16 @@ pub async fn optimize_portfolio_extended(
     let (model_res, cov_res, matrix_res, bench_res) = tokio::join!(
         book_betas_as_of(deps, &fit_portfolio, req.as_of_date),
         async {
-            if let Some(cutoff) = yf_end {
-                let (fr, hist_opt) = deps
-                    .warm_cache
-                    .get_vintage_factor_returns_with_history(
-                        deps.config.beta_lookback_weeks,
-                        cutoff,
-                        deps.market.as_ref(),
-                    )
-                    .await?;
-                let source = hist_opt.unwrap_or(fr);
-                let (cov, _delta) = shrunk_covariance(&source)?;
-                Ok::<_, NamiError>(cov)
-            } else {
-                let (cov, _delta) = deps
-                    .warm_cache
-                    .get_factor_covariance(
-                        deps.config.beta_lookback_weeks,
-                        deps.market.as_ref(),
-                        shrunk_covariance,
-                    )
-                    .await?;
-                Ok(cov)
-            }
+            let (cov, _delta) = deps
+                .warm_cache
+                .get_factor_covariance_for_vintage(
+                    deps.config.beta_lookback_weeks,
+                    yf_end,
+                    deps.market.as_ref(),
+                    shrunk_covariance,
+                )
+                .await?;
+            Ok::<_, NamiError>(cov)
         },
         deps.warm_cache
             .get_event_returns_matrix(deps.market.as_ref()),
@@ -2697,7 +2926,12 @@ pub async fn optimize_portfolio_extended(
     progress.stage("stress_pack", "start");
     let events = load_events()?;
     let samples = sample_portfolios()?;
-    let specs = collect_stress_pack_specs(deps, &matrix, events, samples, live_as_of).await;
+    let specs = collect_stress_pack_specs(deps, &matrix, events, samples, effective_as_of).await;
+    let curated_as_of = deps
+        .warm_cache
+        .curated_factor_status()
+        .await
+        .and_then(|s| s.as_of_date);
     let mut scenarios = scenario_inputs_from_stress_pack(&specs, &req.stress_scenario_keys);
     if let Some(ref custom_shocks) = req.custom_stress_shocks {
         if !custom_shocks.is_empty() {
@@ -2742,7 +2976,9 @@ pub async fn optimize_portfolio_extended(
     let portfolio_nav = req.portfolio_nav;
     let extra_bounds_owned = extra_group_bounds.to_vec();
 
-    let response = tokio::task::spawn_blocking(move || {
+    let as_of_for_manifest = as_of.clone();
+    let holdings_for_manifest = current_holdings.clone();
+    let mut response = tokio::task::spawn_blocking(move || {
         optimize_portfolio_math_extended(
             &OptimizePortfolioInput {
                 portfolio_name: &portfolio_name,
@@ -2782,6 +3018,16 @@ pub async fn optimize_portfolio_extended(
     })
     .await
     .map_err(|e| NamiError::Internal(format!("Portfolio optimization task failed: {e}")))??;
+
+    response.run_manifest = Some(build_engine_run_manifest(
+        req.as_of_date,
+        &as_of_for_manifest,
+        None,
+        "USD",
+        events_version().ok().map(str::to_string),
+        curated_as_of,
+        &holdings_for_manifest,
+    ));
 
     progress.stage("optimize", "done");
     Ok(response)

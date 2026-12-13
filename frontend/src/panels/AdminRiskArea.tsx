@@ -1,0 +1,235 @@
+/** Unified Admin Risk destination: groups 1W Monte Carlo VaR & tail simulation
+ * alongside Risk Contributions, Capital-vs-Risk scatter, Reverse Stress, and What-If
+ * strictly for the single active scope (never silently substituting savedPortfolios[0]). */
+import { Suspense, lazy, useEffect, useState } from "react";
+import { useLanguage } from "../i18n";
+import type {
+  PortfolioGroupRecord,
+  SavedPortfolioRecord,
+  UnifiedPortfolioSelector
+} from "../types";
+
+const AdminPredictiveStressTab = lazy(() =>
+  import("./AdminPredictiveStressTab").then((m) => ({ default: m.AdminPredictiveStressTab }))
+);
+const AdminRiskTab = lazy(() =>
+  import("./AdminRiskTab").then((m) => ({ default: m.AdminRiskTab }))
+);
+const AdminWhatIfTab = lazy(() =>
+  import("./AdminWhatIfTab").then((m) => ({ default: m.AdminWhatIfTab }))
+);
+
+export type RiskSubTab = "var" | "drivers" | "whatif";
+
+export interface AdminRiskAreaProps {
+  /** Authoritative selector built strictly from the active scope (null if active scope is unsupported, e.g. unsaved custom shares). */
+  varSelector: UnifiedPortfolioSelector | null;
+  /** Selector for saved portfolio / group wealth risk & what-if endpoints (null for sample or unsaved custom books). */
+  wealthSelector: UnifiedPortfolioSelector | null;
+  unsupportedReason: string | null;
+  currency: string;
+  activeScopeLabel: string;
+  activeMtmNav: number | null;
+  predictiveStressEnabled: boolean;
+  initialSubTab?: RiskSubTab;
+  savedPortfolios: SavedPortfolioRecord[];
+  groups: PortfolioGroupRecord[];
+  onSelectSavedPortfolio: (id: string) => void;
+  onSelectGroup: (id: string) => void;
+  onOpenOverview: () => void;
+  onOpenOptimize: () => void;
+  onForbidden?: () => void;
+}
+
+export function AdminRiskArea({
+  varSelector,
+  wealthSelector,
+  unsupportedReason,
+  currency,
+  activeScopeLabel,
+  activeMtmNav,
+  predictiveStressEnabled,
+  initialSubTab,
+  savedPortfolios,
+  groups,
+  onSelectSavedPortfolio,
+  onSelectGroup,
+  onOpenOverview,
+  onOpenOptimize,
+  onForbidden
+}: AdminRiskAreaProps) {
+  const { lang } = useLanguage();
+  const defaultTab: RiskSubTab =
+    initialSubTab ?? (predictiveStressEnabled ? "var" : "drivers");
+  const [subTab, setSubTab] = useState<RiskSubTab>(defaultTab);
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setSubTab(
+        initialSubTab === "var" && !predictiveStressEnabled ? "drivers" : initialSubTab
+      );
+    }
+  }, [initialSubTab, predictiveStressEnabled]);
+
+  const effectiveTab: RiskSubTab =
+    subTab === "var" && !predictiveStressEnabled ? "drivers" : subTab;
+
+  const renderScopeSwitchCta = (reason: string) => (
+    <div className="result-card" role="status">
+      <h3>
+        {lang === "ja"
+          ? "選択中のスコープではこのリスク分析を実行できません"
+          : "Current portfolio scope cannot run this risk module directly"}
+      </h3>
+      <p className="muted" style={{ marginBottom: 10 }}>
+        {reason}
+      </p>
+      <p className="muted" style={{ fontSize: "0.82rem", marginBottom: 12 }}>
+        {lang === "ja"
+          ? "nami は別の保存済みポートフォリオに自動切替しません。対象にするポートフォリオまたはグループを明示的に選択してください。"
+          : "nami never silently substitutes another account. Choose a saved portfolio or group explicitly:"}
+      </p>
+      <div className="wm-inline-row" style={{ gap: 8 }}>
+        {groups.map((g) => (
+          <button
+            key={g.id}
+            type="button"
+            className="ghost-button"
+            onClick={() => onSelectGroup(g.id)}
+          >
+            {g.name} ({lang === "ja" ? "グループ" : "Group"})
+          </button>
+        ))}
+        {savedPortfolios.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            className="ghost-button"
+            onClick={() => onSelectSavedPortfolio(p.id)}
+          >
+            {p.name}
+          </button>
+        ))}
+        <button type="button" className="ghost-button" onClick={onOpenOverview}>
+          {lang === "ja" ? "概要へ戻る" : "Return to Overview"}
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <section className="var-area" aria-label={lang === "ja" ? "リスク分析・VaR" : "Risk & VaR"}>
+      <div className="wm-inline-row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 12, gap: 8 }}>
+        <div>
+          <h2 className="area-heading" style={{ marginBottom: 2 }}>
+            {lang === "ja" ? "リスク分析・1週間 VaR" : "Risk Drivers & 1-Week VaR"}
+          </h2>
+          <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
+            {lang === "ja" ? "対象スコープ" : "Active scope"}:{" "}
+            <strong>{activeScopeLabel}</strong> · {currency}
+          </p>
+        </div>
+        <div className="wm-inline-row" style={{ gap: 6 }}>
+          <button type="button" className="ghost-button" onClick={onOpenOverview}>
+            {lang === "ja" ? "概要 →" : "Overview →"}
+          </button>
+          <button type="button" className="ghost-button" onClick={onOpenOptimize}>
+            {lang === "ja" ? "最適化 →" : "Optimize →"}
+          </button>
+        </div>
+      </div>
+
+      <div className="wm-tabs" role="tablist" aria-label={lang === "ja" ? "リスクモジュール" : "Risk modules"}>
+        {predictiveStressEnabled ? (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveTab === "var"}
+            className={`wm-tab${effectiveTab === "var" ? " is-active" : ""}`}
+            onClick={() => setSubTab("var")}
+          >
+            {lang === "ja" ? "1週間 VaR・テール試算" : "1W VaR & Tail Stress"}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveTab === "drivers"}
+          className={`wm-tab${effectiveTab === "drivers" ? " is-active" : ""}`}
+          onClick={() => setSubTab("drivers")}
+        >
+          {lang === "ja" ? "リスク寄与・相関・逆ストレス" : "Risk Drivers & Reverse Stress"}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveTab === "whatif"}
+          className={`wm-tab${effectiveTab === "whatif" ? " is-active" : ""}`}
+          onClick={() => setSubTab("whatif")}
+        >
+          {lang === "ja" ? "What-If 検証" : "What-If Sandbox"}
+        </button>
+      </div>
+
+      {effectiveTab === "var" && predictiveStressEnabled ? (
+        varSelector ? (
+          <Suspense fallback={null}>
+            <AdminPredictiveStressTab
+              selector={varSelector}
+              currency={currency}
+              activeScopeLabel={activeScopeLabel}
+              activeMtmNav={activeMtmNav}
+              savedPortfolios={savedPortfolios}
+              groups={groups}
+              onForbidden={onForbidden}
+            />
+          </Suspense>
+        ) : (
+          renderScopeSwitchCta(
+            unsupportedReason ||
+              (lang === "ja"
+                ? "未保存の株数ブックは直接シミュレーションできません。保存するか、ウェイトまたは保存済みブックを選択してください。"
+                : "Unsaved share quantities cannot run 1W Monte Carlo VaR directly. Save the portfolio first, switch to weights, or select an existing saved portfolio/group.")
+          )
+        )
+      ) : null}
+
+      {effectiveTab === "drivers" ? (
+        wealthSelector ? (
+          <Suspense fallback={null}>
+            <AdminRiskTab
+              selector={wealthSelector}
+              currency={currency}
+              savedPortfolios={savedPortfolios}
+              groups={groups}
+              onForbidden={onForbidden}
+              onOpenVarStudio={predictiveStressEnabled ? () => setSubTab("var") : undefined}
+            />
+          </Suspense>
+        ) : (
+          renderScopeSwitchCta(
+            lang === "ja"
+              ? "保有銘柄ベースのリスク寄与・相関・タグ別VaR分析には、保存済みポートフォリオまたはグループを選択してください。"
+              : "Position-level risk contribution, correlation clustering, tag VaR, and reverse stress operate on a saved portfolio or portfolio group."
+          )
+        )
+      ) : null}
+
+      {effectiveTab === "whatif" ? (
+        wealthSelector ? (
+          <Suspense fallback={null}>
+            <AdminWhatIfTab selector={wealthSelector} currency={currency} onForbidden={onForbidden} />
+          </Suspense>
+        ) : (
+          renderScopeSwitchCta(
+            lang === "ja"
+              ? "What-If 取引シミュレーションには保存済みポートフォリオまたはグループを選択してください。"
+              : "Select a saved portfolio or portfolio group to run non-destructive What-If trade simulations."
+          )
+        )
+      ) : null}
+    </section>
+  );
+}
+
+export default AdminRiskArea;

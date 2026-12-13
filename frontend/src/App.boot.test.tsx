@@ -165,7 +165,7 @@ describe("App bootstrap recovery", () => {
     const view = render(<App />);
     await flushAsyncWork();
 
-    act(() => screen.getByRole("tab", { name: "Library" }).click());
+    act(() => screen.getByRole("tab", { name: "Portfolios" }).click());
     await flushAsyncWork();
     const deleteButton = screen.getByRole("button", { name: "Delete Quarterly stress" });
     act(() => deleteButton.click());
@@ -181,7 +181,7 @@ describe("App bootstrap recovery", () => {
 
     expect(apiMocks.getAccess).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("dialog", { name: "Delete saved scenario" })).toBeNull();
-    expect(screen.queryByRole("tab", { name: "Library" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Portfolios" })).toBeNull();
     expect(document.body.style.overflow).toBe("");
 
     view.unmount();

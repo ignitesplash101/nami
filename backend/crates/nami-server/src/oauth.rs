@@ -972,9 +972,9 @@ button {{ flex: 1; min-height: 42px; padding: 0 14px; border-radius: 8px; font-w
     <div><strong>Redirect host:</strong> <code>{redirect_host_esc}</code></div>
     <div><strong>Scope:</strong> <code>{scope_esc}</code></div>
     <ul>
-      <li>Read and manage your admin saved portfolios &amp; snapshots</li>
-      <li>Run zero-LLM factor profiles, stress packs &amp; historical replays</li>
-      <li>Run metered hypothetical stress scenarios &amp; multi-horizon paths</li>
+      <li>Read and manage your admin saved portfolios, multi-asset positions, groups, tags &amp; snapshots</li>
+      <li>Run zero-LLM MTM valuation, risk analytics, factor profiles, stress packs, historical replays &amp; executable-share optimization</li>
+      <li>Run metered hypothetical stress scenarios, multi-horizon paths &amp; gated experimental VaR/ES simulations</li>
     </ul>
   </div>
   {error_html}

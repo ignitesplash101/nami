@@ -932,6 +932,8 @@ async fn end_to_end_multi_asset_mtm_groups_tags_optimization_shares_and_mcp_pari
     assert!(overlap["explanation"].as_str().unwrap().contains("100%"));
 
     // 6. Executable-share optimization on Household Group via HTTP & MCP parity!
+    // Enforce `owner_isolation: true` so Personal and Spouse accounts stay self-funded
+    // (never netting Spouse buys against Personal sale proceeds).
     let opt_payload = json!({
         "group_id": hh_grp_id,
         "goal": "min_volatility",
@@ -940,7 +942,8 @@ async fn end_to_end_multi_asset_mtm_groups_tags_optimization_shares_and_mcp_pari
         "reporting_currency": "JPY",
         "share_rounding_mode": "exchange_lot",
         "household_constraints": {
-            "preserve_wrappers": ["NISA"]
+            "preserve_wrappers": ["NISA"],
+            "owner_isolation": true
         }
     });
     let http_opt = body_json(
@@ -985,7 +988,7 @@ async fn end_to_end_multi_asset_mtm_groups_tags_optimization_shares_and_mcp_pari
                         "candidate_tickers": ["SHY", "GLD"],
                         "reporting_currency": "JPY",
                         "share_rounding_mode": "exchange_lot",
-                        "household_constraints": { "preserve_wrappers": ["NISA"] }
+                        "household_constraints": { "preserve_wrappers": ["NISA"], "owner_isolation": true }
                     }
                 }
             }),
@@ -1017,7 +1020,20 @@ async fn end_to_end_multi_asset_mtm_groups_tags_optimization_shares_and_mcp_pari
         .await,
     )
     .await;
-    let saved_opt_id = saved_opt["id"].as_str().unwrap().to_string();
+    let saved_opt_id = saved_opt["id"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "POST /api/optimizations failed: {saved_opt} | feasible={:?} trade_ready={:?} status={:?} conflicts={:?} rounding_diag={:?} funding={:?}",
+                http_opt["feasible"],
+                http_opt["trade_ready"],
+                http_opt["feasibility_status"],
+                http_opt["conflicting_constraints"],
+                http_opt["executable_plan"]["rounding_diagnostics"],
+                http_opt["executable_plan"]["account_funding_checks"]
+            )
+        })
+        .to_string();
     let drift = body_json(
         h.req_json(
             Method::POST,
@@ -1028,6 +1044,14 @@ async fn end_to_end_multi_asset_mtm_groups_tags_optimization_shares_and_mcp_pari
         .await,
     )
     .await;
+    assert!(
+        drift["max_abs_drift"].as_f64().is_some(),
+        "drift failed: {drift} | opt feasibility={:?} status={:?} conflicts={:?} rounding_diag={:?}",
+        http_opt["feasibility_status"],
+        http_opt["solver_status"],
+        http_opt["conflicting_constraints"],
+        http_opt["executable_plan"]["rounding_diagnostics"],
+    );
     assert!(drift["max_abs_drift"].as_f64().unwrap().is_finite());
 
     // 7. Enhanced Risk Analytics + Reverse Stress + What-If + Reconciliation dry-run + Household Report.

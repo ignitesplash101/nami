@@ -1041,9 +1041,38 @@ pub async fn refresh_predictive_scenario_set(
         }
     }
 
+    // RAII Drop guard so cancelling or panicking the leader ALWAYS evicts `dedup_key`
+    // and wakes/releases coalesced waiters instead of deadlocking forever.
+    struct SingleFlightLeaderGuard {
+        sf: Arc<PredictiveRefreshSingleFlight>,
+        key: String,
+        disarmed: bool,
+    }
+    impl Drop for SingleFlightLeaderGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let tx_opt = {
+                    let mut map = self.sf.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                    map.remove(&self.key)
+                };
+                if let Some(tx) = tx_opt {
+                    let _ = tx.send(InflightRefreshResult::Err(
+                        "Concurrent scenario refresh was cancelled before completion.".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    let mut leader_guard = SingleFlightLeaderGuard {
+        sf: Arc::clone(&single_flight),
+        key: dedup_key.clone(),
+        disarmed: false,
+    };
+
     // Leader runs the budgeted Gemini refresh and broadcasts outcome to any coalesced waiters.
     let result = execute_budgeted_gemini_refresh(config, store, transport, req).await;
 
+    leader_guard.disarmed = true;
     let tx_opt = {
         let mut map = single_flight
             .inflight
@@ -1218,7 +1247,9 @@ async fn execute_budgeted_gemini_refresh(
             max_output_tokens: Some(max_out_tokens.min(u32::MAX as u64) as u32),
         };
 
-        let resp = match transport.generate_content(&gen_req).await {
+        // Strictly single-attempt upstream call so internal transport retries NEVER multiply
+        // the budgeted outer 3-attempt bound (`max_attempts`) into 3x3 = 9 upstream calls.
+        let resp = match transport.generate_content_single_attempt(&gen_req).await {
             Ok(r) => r,
             Err(err) => {
                 cancel_guard.disarm();
@@ -1516,5 +1547,138 @@ mod tests {
         let errs =
             parse_and_validate_scenario_set_json(&bad_sign.to_string(), 1.0, as_of, 2).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("sign inconsistency")));
+    }
+
+    #[tokio::test]
+    async fn single_attempt_cap_and_leader_cancel_guard_prevent_retry_amplification_and_deadlock() {
+        use nami_core::traits::{GenerateContentRequest, GenerateContentResponse, UsageTokens};
+        use nami_data::InMemoryFirestoreStore;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSingleAttemptTransport {
+            single_calls: Arc<AtomicUsize>,
+            multi_calls: Arc<AtomicUsize>,
+            fail_first_n: usize,
+            hang_first: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl GeminiTransport for CountingSingleAttemptTransport {
+            async fn generate_content(
+                &self,
+                _req: &GenerateContentRequest,
+            ) -> Result<GenerateContentResponse> {
+                self.multi_calls.fetch_add(1, Ordering::SeqCst);
+                Err(NamiError::Unavailable(
+                    "multi-attempt generate_content must NOT be called by predictive stress"
+                        .to_string(),
+                ))
+            }
+
+            async fn generate_content_single_attempt(
+                &self,
+                req: &GenerateContentRequest,
+            ) -> Result<GenerateContentResponse> {
+                assert!(
+                    !req.use_google_search,
+                    "paid search must remain disabled by default"
+                );
+                let n = self.single_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.hang_first && n == 1 {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+                if n <= self.fail_first_n {
+                    return Err(NamiError::GeminiTransient("simulated 503".to_string()));
+                }
+                Ok(GenerateContentResponse {
+                    text: Some(valid_proposal_json()),
+                    grounding_chunks: vec![],
+                    usage: UsageTokens {
+                        tokens_in: 1200,
+                        tokens_out: 800,
+                        thinking: 200,
+                    },
+                })
+            }
+
+            async fn verify_ready(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1. Strictly <= 3 single-attempt calls (2 transient failures + 1 success); 0 multi-attempt calls.
+        let cfg = Config {
+            predictive_stress_enabled: true,
+            predictive_stress_max_attempts: 3,
+            predictive_stress_max_refresh_usd: 0.20,
+            predictive_stress_monthly_cap_usd: 5.00,
+            daily_llm_cost_cap_usd: 5.00,
+            daily_llm_run_cap: 100,
+            ..Config::default()
+        };
+        let store: Arc<dyn PersistenceStore> = Arc::new(InMemoryFirestoreStore::default());
+        let single_calls = Arc::new(AtomicUsize::new(0));
+        let multi_calls = Arc::new(AtomicUsize::new(0));
+        let transport: Arc<dyn GeminiTransport> = Arc::new(CountingSingleAttemptTransport {
+            single_calls: Arc::clone(&single_calls),
+            multi_calls: Arc::clone(&multi_calls),
+            fail_first_n: 2,
+            hang_first: false,
+        });
+        let sf = Arc::new(PredictiveRefreshSingleFlight::new());
+        let req = RefreshScenarioSetRequest {
+            owner_id: "admin".to_string(),
+            horizon_weeks: 1.0,
+            theme_prompt: Some("rates and semis".to_string()),
+            enable_search: false,
+            use_fallback_no_ai: false,
+            scenario_count_target: 2,
+            market_snapshot: sample_snapshot(),
+        };
+
+        let out = refresh_predictive_scenario_set(&cfg, store.clone(), transport, sf.clone(), &req)
+            .await
+            .unwrap();
+        assert_eq!(single_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(multi_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(out.record.cost_telemetry.paid_calls, 3);
+        assert!(out.record.cost_telemetry.estimated_spend_usd <= 0.20 + 1e-9);
+
+        // 2. Cancelling the single-flight leader MUST drop SingleFlightLeaderGuard & allow next call!
+        let single_calls2 = Arc::new(AtomicUsize::new(0));
+        let multi_calls2 = Arc::new(AtomicUsize::new(0));
+        let hang_transport: Arc<dyn GeminiTransport> = Arc::new(CountingSingleAttemptTransport {
+            single_calls: Arc::clone(&single_calls2),
+            multi_calls: Arc::clone(&multi_calls2),
+            fail_first_n: 0,
+            hang_first: true,
+        });
+        let sf2 = Arc::new(PredictiveRefreshSingleFlight::new());
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_millis(60),
+            refresh_predictive_scenario_set(
+                &cfg,
+                store.clone(),
+                Arc::clone(&hang_transport),
+                Arc::clone(&sf2),
+                &req,
+            ),
+        )
+        .await;
+        assert!(
+            timed.is_err(),
+            "leader future should time out and be dropped"
+        );
+
+        // Second call with same dedup key must NOT deadlock — guard evicted the cancelled leader!
+        let out2 = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            refresh_predictive_scenario_set(&cfg, store, hang_transport, sf2, &req),
+        )
+        .await
+        .expect("second refresh must not deadlock after leader cancellation")
+        .unwrap();
+        assert_eq!(out2.record.scenarios.len(), 2);
+        assert_eq!(single_calls2.load(Ordering::SeqCst), 2);
     }
 }

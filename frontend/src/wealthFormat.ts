@@ -57,6 +57,7 @@ export function fmtPct(val: number | null | undefined, digits = 1, signed = fals
 export function fmtShares(val: number | null | undefined, signed = false): string {
   if (val == null || !Number.isFinite(val)) return "—";
   const abs = Math.abs(val);
+  if (abs < 1e-6) return "0";
   const digits = Math.abs(val - Math.round(val)) < 1e-4 ? 0 : abs < 1 ? 4 : 2;
   const prefix = signed && val > 0 ? "+" : val < 0 ? "-" : "";
   return `${prefix}${abs.toLocaleString("en-US", {

@@ -1,7 +1,7 @@
 /** Admin-only Enhanced Risk Analytics, Reverse Stress & Multi-Book Matrix (Phases 9 & 10). */
 import { scaleLinear } from "d3-scale";
 import { AlertTriangle, Play, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
@@ -22,6 +22,7 @@ export function AdminRiskTab({
   savedPortfolios,
   groups,
   onForbidden,
+  onDrillToTicker,
   onOpenVarStudio
 }: {
   selector: UnifiedPortfolioSelector;
@@ -29,6 +30,7 @@ export function AdminRiskTab({
   savedPortfolios: SavedPortfolioRecord[];
   groups: PortfolioGroupRecord[];
   onForbidden?: () => void;
+  onDrillToTicker?: (ticker: string) => void;
   onOpenVarStudio?: () => void;
 }) {
   const { lang } = useLanguage();
@@ -39,6 +41,7 @@ export function AdminRiskTab({
   const [breakdownMode, setBreakdownMode] = useState<"position" | "tag">("position");
   const [breakdownUnit, setBreakdownUnit] = useState<"amt" | "pct">("amt");
   const [showImportTags, setShowImportTags] = useState(false);
+  const [selectedScatterTicker, setSelectedScatterTicker] = useState<string | null>(null);
 
   // Reverse stress state
   const [targetLossPct, setTargetLossPct] = useState("15");
@@ -51,19 +54,25 @@ export function AdminRiskTab({
   const [matrixUnit, setMatrixUnit] = useState<"pct" | "amt">("amt");
 
   const selectorKey = JSON.stringify(selector);
+  const reqSeqRef = useRef(0);
 
   const loadRisk = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setBusy(true);
     setError(null);
+    setRisk(null);
+    setRevResult(null);
     try {
       const parsedSel = JSON.parse(selectorKey) as UnifiedPortfolioSelector;
       const r = await evaluateRiskAnalytics(parsedSel, varHorizonWeeks);
+      if (reqSeqRef.current !== seq) return;
       setRisk(r);
     } catch (exc) {
+      if (reqSeqRef.current !== seq) return;
       if (exc instanceof ApiError && exc.status === 403) onForbidden?.();
       setError(exc instanceof Error ? exc.message : "Failed to compute risk analytics.");
     } finally {
-      setBusy(false);
+      if (reqSeqRef.current === seq) setBusy(false);
     }
   }, [selectorKey, varHorizonWeeks, onForbidden]);
 
@@ -226,6 +235,33 @@ export function AdminRiskTab({
 
       {risk ? (
         <>
+          {risk.run_manifest ? (
+            <div className="wm-mtm-bar" style={{ marginBottom: 10, fontSize: "0.76rem" }}>
+              <span>
+                <strong>{risk.scope_label}</strong> · {ccy}
+              </span>
+              {risk.run_manifest.effective_pricing_date ? (
+                <span>
+                  {lang === "ja" ? "時価" : "Pricing"}: <code>{risk.run_manifest.effective_pricing_date}</code>
+                </span>
+              ) : null}
+              {risk.run_manifest.effective_fx_date ? (
+                <span>
+                  FX: <code>{risk.run_manifest.effective_fx_date}</code>
+                </span>
+              ) : null}
+              <span>
+                {lang === "ja" ? "ファクター" : "Factor bar"}:{" "}
+                <code>{risk.run_manifest.effective_factor_date || risk.as_of_date}</code>
+              </span>
+              <span>
+                {lang === "ja" ? "直接/プロキシ/未モデル" : "Direct / Proxy / Unmodeled"}:{" "}
+                <strong>{fmtPct(risk.coverage.direct_modeled_weight, 0)}</strong> /{" "}
+                <strong>{fmtPct(risk.coverage.proxy_modeled_weight, 0)}</strong> /{" "}
+                <strong>{fmtPct(risk.coverage.unmodeled_weight, 0)}</strong>
+              </span>
+            </div>
+          ) : null}
           <div className="wm-strip">
             <div className="wm-kpi">
               <span className="wm-kpi-label">{lang === "ja" ? "年率ボラティリティ" : "Annualized Vol"}</span>
@@ -313,29 +349,54 @@ export function AdminRiskTab({
                       <text x={sx(maxAxis * 0.84)} y={sy(maxAxis * 0.87)} fontSize={8} fill="var(--muted)" textAnchor="end">
                         Risk = Cap
                       </text>
-                      {pts.map((p) => {
+                      {pts.map((p, idx) => {
                         const r = 4 + 12 * Math.sqrt(Math.abs(p.mtm_reporting ?? p.weight) / maxVal);
                         const over = p.risk_contribution_share > p.weight * 1.15;
+                        const active = selectedScatterTicker === p.ticker;
+                        const cx = sx(Math.max(0, p.weight));
+                        const cy = sy(Math.max(0, p.risk_contribution_share));
+                        const nearRight = cx + r + 58 > W - pad.r;
+                        const labelX = nearRight ? cx - r - 4 : cx + r + 3;
+                        const labelAnchor = nearRight ? "end" : "start";
+                        const lowRiskSlot = p.risk_contribution_share < 0.01 ? (idx % 2 === 0 ? -7 : 8) : 3;
                         return (
-                          <g key={p.ticker}>
+                          <g
+                            key={p.ticker}
+                            tabIndex={0}
+                            role="button"
+                            aria-pressed={active}
+                            aria-label={`${p.ticker}: weight ${fmtPct(p.weight, 1)}, risk share ${fmtPct(p.risk_contribution_share, 1)}`}
+                            style={{ cursor: "pointer" }}
+                            onClick={() =>
+                              setSelectedScatterTicker((prev) => (prev === p.ticker ? null : p.ticker))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setSelectedScatterTicker((prev) => (prev === p.ticker ? null : p.ticker));
+                              }
+                            }}
+                          >
                             <circle
-                              cx={sx(Math.max(0, p.weight))}
-                              cy={sy(Math.max(0, p.risk_contribution_share))}
-                              r={r}
+                              cx={cx}
+                              cy={cy}
+                              r={active ? r + 2 : r}
                               fill={over ? "var(--down-soft)" : "var(--accent-soft)"}
-                              stroke={over ? "var(--down-text)" : "var(--accent)"}
-                              strokeWidth={1.5}
+                              stroke={active ? "var(--text)" : over ? "var(--down-text)" : "var(--accent)"}
+                              strokeWidth={active ? 2.4 : 1.5}
                             >
                               <title>
                                 {p.ticker}: Weight {fmtPct(p.weight, 1)} → Risk Share{" "}
                                 {fmtPct(p.risk_contribution_share, 1)} ({p.risk_to_capital_ratio.toFixed(2)}×)
                               </title>
                             </circle>
-                            {p.weight >= 0.05 || p.risk_contribution_share >= 0.08 ? (
+                            {p.weight >= 0.05 || p.risk_contribution_share >= 0.08 || active ? (
                               <text
-                                x={sx(Math.max(0, p.weight)) + r + 3}
-                                y={sy(Math.max(0, p.risk_contribution_share)) + 3}
+                                x={labelX}
+                                y={cy + lowRiskSlot}
+                                textAnchor={labelAnchor}
                                 fontSize={9.5}
+                                fontWeight={active ? 700 : 400}
                                 fill="var(--text)"
                               >
                                 {p.ticker}
@@ -363,6 +424,37 @@ export function AdminRiskTab({
               ) : (
                 <p className="muted">—</p>
               )}
+              {(() => {
+                const picked = selectedScatterTicker
+                  ? pts.find((p) => p.ticker === selectedScatterTicker)
+                  : null;
+                if (!picked) return null;
+                return (
+                  <div className="wm-drawer-box" style={{ marginTop: 8, padding: "7px 10px", fontSize: "0.78rem" }}>
+                    <div className="wm-inline-row" style={{ justifyContent: "space-between" }}>
+                      <strong>
+                        <code>{picked.ticker}</code> — {picked.label}
+                      </strong>
+                      {onDrillToTicker ? (
+                        <button
+                          type="button"
+                          className="ghost-button"
+                          style={{ padding: "2px 8px", fontSize: "0.74rem" }}
+                          onClick={() => onDrillToTicker(picked.ticker)}
+                        >
+                          {lang === "ja" ? "保有詳細を開く →" : "Inspect holding →"}
+                        </button>
+                      ) : null}
+                    </div>
+                    <div className="wm-inline-row" style={{ gap: 10, marginTop: 4 }}>
+                      <span>Cap Wt: <strong>{fmtPct(picked.weight, 1)}</strong></span>
+                      <span>Risk Share: <strong className={picked.risk_to_capital_ratio > 1.25 ? "down" : ""}>{fmtPct(picked.risk_contribution_share, 1)} ({picked.risk_to_capital_ratio.toFixed(2)}×)</strong></span>
+                      <span>MCTR: <strong>{fmtPct(picked.marginal_risk, 2)}</strong></span>
+                      {picked.account ? <span className="muted">{picked.account}</span> : null}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Clustered Correlation Heatmap */}
@@ -643,8 +735,8 @@ export function AdminRiskTab({
             </h4>
             <p className="muted" style={{ margin: "2px 0 8px", fontSize: "0.78rem" }}>
               {lang === "ja"
-                ? "指定損失率を引き起こす最も蓋然性の高いファクターショックの組み合わせを逆算します。"
-                : "Find the most plausible factor-shock combination that produces your chosen loss threshold."}
+                ? "指定損失率を引き起こす最小マハラノビス距離のファクターショック組み合わせを逆算します。"
+                : "Solve for the minimum-Mahalanobis-distance factor-shock vector matching your chosen loss threshold."}
             </p>
           </div>
           <div className="wm-inline-row">

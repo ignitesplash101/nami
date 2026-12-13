@@ -20,8 +20,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use nami_core::predictive_stress::{
-    PredictiveCostEstimate, PredictiveJobStatusRecord, PredictiveScenarioSetRecord,
-    PredictiveStressRunRecord,
+    PredictiveCostEstimate, PredictiveJobStatusRecord, PredictiveRunHistoryReport,
+    PredictiveRunRepairReport, PredictiveScenarioSetRecord, PredictiveStressRunRecord,
 };
 
 use crate::context::RequestContext;
@@ -73,6 +73,18 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/predictive-stress/baseline", post(baseline_handler))
         .route("/api/predictive-stress/replay", post(replay_handler))
         .route("/api/predictive-stress/runs", get(list_runs_handler))
+        .route(
+            "/api/predictive-stress/runs/history",
+            get(list_runs_history_handler),
+        )
+        .route(
+            "/api/predictive-stress/runs/repair",
+            post(repair_runs_handler),
+        )
+        .route(
+            "/api/predictive-stress/runs/repair/revert",
+            post(revert_run_repair_handler),
+        )
         .route("/api/predictive-stress/runs/{id}", get(get_run_handler))
         .route(
             "/api/predictive-stress/runs/{id}/export",
@@ -255,12 +267,93 @@ async fn list_runs_handler(
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
     AppQuery(q): AppQuery<LimitQuery>,
-) -> Result<Json<Vec<PredictiveStressRunRecord>>, ApiError> {
+) -> Result<Response, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "List predictive stress runs")?;
-    let runs =
-        predictive_stress_service::list_runs(&state, DEFAULT_ADMIN_OWNER_ID, q.limit).await?;
-    Ok(Json(runs))
+    let report = predictive_stress_service::list_runs_with_diagnostics(
+        &state,
+        DEFAULT_ADMIN_OWNER_ID,
+        q.limit,
+    )
+    .await?;
+    let mut resp = Json(report.runs).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&report.damaged_count.to_string()) {
+        resp.headers_mut().insert("x-nami-damaged-runs", hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&report.degraded_seed_count.to_string()) {
+        resp.headers_mut().insert("x-nami-degraded-seed-runs", hv);
+    }
+    Ok(resp)
+}
+
+async fn list_runs_history_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppQuery(q): AppQuery<LimitQuery>,
+) -> Result<Json<PredictiveRunHistoryReport>, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "List predictive stress run history")?;
+    let report = predictive_stress_service::list_runs_with_diagnostics(
+        &state,
+        DEFAULT_ADMIN_OWNER_ID,
+        q.limit,
+    )
+    .await?;
+    Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepairRunsBody {
+    #[serde(default = "default_true_dry_run")]
+    dry_run: bool,
+}
+
+fn default_true_dry_run() -> bool {
+    true
+}
+
+async fn repair_runs_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppJson(body): AppJson<RepairRunsBody>,
+) -> Result<Json<PredictiveRunRepairReport>, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Repair predictive stress run storage")?;
+    let report = predictive_stress_service::repair_runs(
+        &state,
+        DEFAULT_ADMIN_OWNER_ID,
+        body.dry_run,
+        Some(&ctx),
+    )
+    .await?;
+    Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevertRepairBody {
+    backup_id: String,
+}
+
+async fn revert_run_repair_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppJson(body): AppJson<RevertRepairBody>,
+) -> Result<Json<PredictiveRunRepairReport>, ApiError> {
+    let ctx = extract_context(ext);
+    state.require_admin(&headers, Some(&ctx), "Revert predictive stress run repair")?;
+    let report = predictive_stress_service::revert_run_repair(
+        &state,
+        DEFAULT_ADMIN_OWNER_ID,
+        body.backup_id.trim(),
+        Some(&ctx),
+    )
+    .await?;
+    Ok(Json(report))
 }
 
 async fn get_run_handler(

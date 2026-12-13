@@ -593,6 +593,39 @@ impl PersistenceStore for FaultInjectableStore {
     ) -> Result<Option<PredictiveStressRunRecord>> {
         self.inner.get_predictive_stress_run(id, owner).await
     }
+    async fn list_predictive_stress_runs_with_diagnostics(
+        &self,
+        owner: &str,
+        limit: usize,
+    ) -> Result<nami_core::predictive_stress::PredictiveRunHistoryReport> {
+        self.inner
+            .list_predictive_stress_runs_with_diagnostics(owner, limit)
+            .await
+    }
+    async fn list_raw_predictive_stress_run_docs(
+        &self,
+        owner: &str,
+    ) -> Result<Vec<(String, Value)>> {
+        self.inner.list_raw_predictive_stress_run_docs(owner).await
+    }
+    async fn put_raw_predictive_stress_run_doc(&self, id: &str, doc: &Value) -> Result<()> {
+        self.inner.put_raw_predictive_stress_run_doc(id, doc).await
+    }
+    async fn save_predictive_run_repair_backup(
+        &self,
+        backup: &nami_core::predictive_stress::PredictiveRunRepairBackup,
+    ) -> Result<String> {
+        self.inner.save_predictive_run_repair_backup(backup).await
+    }
+    async fn get_predictive_run_repair_backup(
+        &self,
+        backup_id: &str,
+        owner: &str,
+    ) -> Result<Option<nami_core::predictive_stress::PredictiveRunRepairBackup>> {
+        self.inner
+            .get_predictive_run_repair_backup(backup_id, owner)
+            .await
+    }
     async fn list_predictive_stress_runs(
         &self,
         owner: &str,
@@ -1461,18 +1494,70 @@ async fn stale_data_zero_ai_replay_changed_holdings_web_mcp_parity_and_benchmark
         )
         .await;
     assert_eq!(st_fc, StatusCode::OK);
-    let fid = fc_val["forecasts"][0]["id"].as_str().unwrap().to_string();
+    let pending_fid = fc_val["forecasts"][0]["id"].as_str().unwrap().to_string();
+    // Premature realization (window ends in the future) must be rejected with 422!
+    let (st_premature, _, _) = h
+        .api(
+            Method::POST,
+            "/api/predictive-stress/forecasts/outcome",
+            Some(&cookie),
+            Some(json!({ "forecast_id": pending_fid, "realized_loss_pct": 0.08 })),
+        )
+        .await;
+    assert_eq!(st_premature, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Seed a matured historical forecast (target_end_date <= latest_market_date) and verify
+    // it settles cleanly, respects the 52-sample calibration gate, and blocks overwrites (409).
+    let matured_start = latest_market_date() - ChronoDuration::days(14);
+    let matured_end = latest_market_date() - ChronoDuration::days(7);
+    let matured_fid = "psfc_matured_test_01".to_string();
+    h.store
+        .save_predictive_forecast(&PredictiveForecastRecord {
+            id: matured_fid.clone(),
+            owner_id: "admin".to_string(),
+            run_id: run_id.to_string(),
+            scenario_set_id: Some(set_id.clone()),
+            book_id: g_id.clone(),
+            book_name: "Consolidated Household".to_string(),
+            forecast_date: matured_start.format("%Y-%m-%d").to_string(),
+            target_end_date: matured_end.format("%Y-%m-%d").to_string(),
+            horizon_weeks: 1.0,
+            reporting_currency: "USD".to_string(),
+            baseline_var_95_pct: 0.04,
+            baseline_var_99_pct: 0.07,
+            baseline_es_95_pct: 0.055,
+            baseline_es_99_pct: 0.085,
+            realized_loss_pct: None,
+            realized_recorded_at: None,
+            breach_95: None,
+            breach_99: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
     let (st_out, _, out_val) = h
         .api(
             Method::POST,
             "/api/predictive-stress/forecasts/outcome",
             Some(&cookie),
-            Some(json!({ "forecast_id": fid, "realized_loss_pct": 0.08 })),
+            Some(json!({ "forecast_id": matured_fid, "realized_loss_pct": 0.08 })),
         )
         .await;
     assert_eq!(st_out, StatusCode::OK);
     assert_eq!(out_val["summary"]["evaluated_sample_size"], 1);
     assert_eq!(out_val["summary"]["calibration_gate_passed"], false);
+
+    // Second attempt on the already-settled forecast must return 409 Conflict (immutable ledger).
+    let (st_dup_out, _, _) = h
+        .api(
+            Method::POST,
+            "/api/predictive-stress/forecasts/outcome",
+            Some(&cookie),
+            Some(json!({ "forecast_id": matured_fid, "realized_loss_pct": 0.01 })),
+        )
+        .await;
+    assert_eq!(st_dup_out, StatusCode::CONFLICT);
 
     let (st_mcp_ro, mcp_ro) = h
         .mcp_call(
@@ -1518,10 +1603,248 @@ async fn stale_data_zero_ai_replay_changed_holdings_web_mcp_parity_and_benchmark
             peak_mib < 50.0,
             "{label} peak batch memory {peak_mib:.2} MiB exceeded 50 MiB ceiling"
         );
+        let base_es99_se = val_b["books"][0]["baseline"]["es_99_se_pct"]
+            .as_f64()
+            .unwrap_or(0.0);
+        let base_var99_se = val_b["books"][0]["baseline"]["var_99_se_pct"]
+            .as_f64()
+            .unwrap_or(0.0);
         eprintln!(
-            "[BENCHMARK {label}] paths={n_paths} elapsed_ms={elapsed_ms} server_ms={} peak_batch_mib={peak_mib:.2}",
-            val_b["runtime_ms"]
+            "[BENCHMARK {label}] paths={n_paths} elapsed_ms={elapsed_ms} server_ms={} peak_batch_mib={peak_mib:.2} var99_se={:.4}% es99_se={:.4}%",
+            val_b["runtime_ms"],
+            base_var99_se * 100.0,
+            base_es99_se * 100.0
         );
     }
     assert_eq!(gemini.call_count(), 1);
+}
+
+#[tokio::test]
+async fn predictive_stress_u64_history_resilience_lossless_export_and_reversible_repair() {
+    use nami_data::firestore::json_to_firestore_fields;
+
+    let gemini = Arc::new(ScriptedGemini::with_responses(vec![], 0));
+    let cfg = Config {
+        predictive_stress_enabled: true,
+        ..Config::default()
+    };
+    let h = PsHarness::new(cfg, gemini.clone());
+    let cookie = h.unlock_admin_cookie().await;
+
+    // 1. Run a real baseline simulation with seed > 2^53+1 AND verify v2 lossless persistence!
+    let large_seed: u64 = 9_007_199_254_740_993; // 2^53 + 1
+    let (st_base, _, base_val) = h
+        .api(
+            Method::POST,
+            "/api/predictive-stress/baseline",
+            Some(&cookie),
+            Some(json!({
+                "selector": { "portfolio_key": "us_tech_growth" },
+                "num_paths": 2000,
+                "seed": large_seed,
+                "reporting_currency": "USD"
+            })),
+        )
+        .await;
+    assert_eq!(st_base, StatusCode::OK, "baseline failed: {base_val}");
+    let run_id = base_val["id"].as_str().unwrap().to_string();
+    assert_eq!(base_val["storage_version"], 2);
+    assert_eq!(base_val["seed_str"], large_seed.to_string());
+    assert_eq!(base_val["exact_replay_available"], true);
+    let rep_seed_str = base_val["books"][0]["baseline"]["representative_tail_path"]["seed_str"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(rep_seed_str.parse::<u64>().is_ok());
+
+    // 2. Inject a legacy v1 Firestore doc with the exact observed float 1.6953916012712e+19,
+    //    a legacy lossless v1 doc (seed = 42, no storage_version), AND a structurally malformed doc.
+    let mut legacy_lossy = base_val.as_object().unwrap().clone();
+    legacy_lossy.remove("id");
+    legacy_lossy.remove("storage_version");
+    legacy_lossy.remove("seed_str");
+    legacy_lossy.remove("exact_replay_available");
+    let lossy_float: Value = serde_json::from_str("1.6953916012712e+19").unwrap();
+    legacy_lossy["books"][0]["baseline"]["representative_tail_path"]["seed"] = lossy_float;
+    legacy_lossy["books"][0]["baseline"]["representative_tail_path"]
+        .as_object_mut()
+        .unwrap()
+        .remove("seed_str");
+    legacy_lossy["books"][0]["baseline"]["representative_tail_path"]
+        .as_object_mut()
+        .unwrap()
+        .remove("replay_exact");
+    h.store.inner.insert_raw_predictive_stress_run_fields(
+        "psrun_legacy_lossy_e19",
+        json_to_firestore_fields(&legacy_lossy),
+    );
+
+    let mut legacy_lossless = base_val.as_object().unwrap().clone();
+    legacy_lossless.remove("id");
+    legacy_lossless.remove("storage_version");
+    legacy_lossless.remove("seed_str");
+    legacy_lossless.remove("exact_replay_available");
+    legacy_lossless["seed"] = json!(42);
+    legacy_lossless["settings"]["seed"] = json!(42);
+    legacy_lossless["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("seed_str");
+    legacy_lossless["books"][0]["baseline"]["representative_tail_path"]["seed"] =
+        json!(9_007_199_254_740_991u64); // 2^53 - 1
+    legacy_lossless["books"][0]["baseline"]["representative_tail_path"]
+        .as_object_mut()
+        .unwrap()
+        .remove("seed_str");
+    legacy_lossless["books"][0]["baseline"]["representative_tail_path"]
+        .as_object_mut()
+        .unwrap()
+        .remove("replay_exact");
+    h.store.inner.insert_raw_predictive_stress_run_fields(
+        "psrun_legacy_lossless_v1",
+        json_to_firestore_fields(&legacy_lossless),
+    );
+
+    let mut malformed = serde_json::Map::new();
+    malformed.insert("owner_id".to_string(), json!({ "stringValue": "admin" }));
+    malformed.insert(
+        "books".to_string(),
+        json!({ "stringValue": "corrupt-type" }),
+    );
+    h.store
+        .inner
+        .insert_raw_predictive_stress_run_fields("psrun_corrupt_doc", malformed);
+
+    // 3. HTTP GET /runs, /runs/history, and MCP list_runs MUST NOT 503!
+    let (st_list, hdrs_list, list_val) = h
+        .api(
+            Method::GET,
+            "/api/predictive-stress/runs",
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st_list, StatusCode::OK, "GET /runs failed: {list_val}");
+    assert_eq!(list_val.as_array().unwrap().len(), 3);
+    assert_eq!(
+        hdrs_list
+            .get("x-nami-damaged-runs")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    let (st_hist, _, hist_val) = h
+        .api(
+            Method::GET,
+            "/api/predictive-stress/runs/history",
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st_hist, StatusCode::OK);
+    assert_eq!(hist_val["total_scanned"], 4);
+    assert_eq!(hist_val["valid_count"], 3);
+    assert_eq!(hist_val["degraded_seed_count"], 1);
+    assert_eq!(hist_val["damaged_count"], 1);
+    assert_eq!(hist_val["damaged_runs"][0]["id"], "psrun_corrupt_doc");
+
+    let (st_mcp_runs, mcp_runs) = h
+        .mcp_call(
+            Some(&h.mcp_key),
+            "tools/call",
+            json!({ "name": "predictive_stress_read", "arguments": { "action": "list_runs" } }),
+        )
+        .await;
+    assert_eq!(st_mcp_runs, StatusCode::OK);
+    assert_eq!(mcp_runs["result"]["isError"], false);
+    assert_eq!(mcp_runs["result"]["structuredContent"]["valid_count"], 3);
+    assert_eq!(mcp_runs["result"]["structuredContent"]["damaged_count"], 1);
+
+    // 4. Lossless CSV export carries exact >2^53+1 seed_str and unrecoverable flag cleanly.
+    let (st_csv, _, csv_val) = h
+        .api(
+            Method::GET,
+            &format!("/api/predictive-stress/runs/{run_id}/export?format=csv"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st_csv, StatusCode::OK);
+    let csv_text = csv_val.as_str().unwrap_or("");
+    assert!(
+        csv_text.contains(&large_seed.to_string()),
+        "CSV must preserve exact >2^53+1 seed string: {csv_text}"
+    );
+    assert!(csv_text.contains(&rep_seed_str));
+
+    // 5. Dry-run repair -> apply repair -> idempotent 2nd run -> reversible rollback!
+    let (st_dry, _, dry_val) = h
+        .api(
+            Method::POST,
+            "/api/predictive-stress/runs/repair",
+            Some(&cookie),
+            Some(json!({ "dry_run": true })),
+        )
+        .await;
+    assert_eq!(st_dry, StatusCode::OK, "dry-run failed: {dry_val}");
+    assert_eq!(dry_val["dry_run"], true);
+    assert!(dry_val["backup_id"].is_null());
+    assert_eq!(dry_val["already_v2"], 1);
+    assert_eq!(dry_val["upgraded_lossless"], 1);
+    assert_eq!(dry_val["flagged_unrecoverable"], 1);
+    assert_eq!(dry_val["malformed_unrepairable"], 1);
+
+    let (st_app, _, app_val) = h
+        .api(
+            Method::POST,
+            "/api/predictive-stress/runs/repair",
+            Some(&cookie),
+            Some(json!({ "dry_run": false })),
+        )
+        .await;
+    assert_eq!(st_app, StatusCode::OK, "apply repair failed: {app_val}");
+    let backup_id = app_val["backup_id"].as_str().unwrap().to_string();
+    assert_eq!(app_val["upgraded_lossless"], 1);
+    assert_eq!(app_val["flagged_unrecoverable"], 1);
+
+    // Second apply MUST be strictly idempotent (zero new upgrades)!
+    let (st_app2, _, app_val2) = h
+        .api(
+            Method::POST,
+            "/api/predictive-stress/runs/repair",
+            Some(&cookie),
+            Some(json!({ "dry_run": false })),
+        )
+        .await;
+    assert_eq!(st_app2, StatusCode::OK);
+    assert_eq!(app_val2["upgraded_lossless"], 0);
+    assert_eq!(app_val2["flagged_unrecoverable"], 0);
+    assert_eq!(app_val2["already_v2"], 3);
+
+    // Revert from backup restores legacy v1 state cleanly!
+    let (st_rev, _, rev_val) = h
+        .api(
+            Method::POST,
+            "/api/predictive-stress/runs/repair/revert",
+            Some(&cookie),
+            Some(json!({ "backup_id": backup_id })),
+        )
+        .await;
+    assert_eq!(st_rev, StatusCode::OK, "revert failed: {rev_val}");
+    assert_eq!(rev_val["items"].as_array().unwrap().len(), 2);
+
+    // Dry-run after revert sees the 2 legacy docs again!
+    let (_, _, dry_after_rev) = h
+        .api(
+            Method::POST,
+            "/api/predictive-stress/runs/repair",
+            Some(&cookie),
+            Some(json!({ "dry_run": true })),
+        )
+        .await;
+    assert_eq!(dry_after_rev["upgraded_lossless"], 1);
+    assert_eq!(dry_after_rev["flagged_unrecoverable"], 1);
+
+    // ZERO paid AI calls throughout all reads, exports, repairs, and reverts!
+    assert_eq!(gemini.call_count(), 0);
 }

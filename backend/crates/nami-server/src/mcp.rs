@@ -47,10 +47,10 @@ use nami_core::universe::factor_metadata;
 use nami_core::NAMI_ENGINE_VERSION;
 use nami_data::mark_book;
 use nami_llm::{
-    adjust_scenario_shocks, compute_book_profile, compute_events_replay, compute_horizon_path_free,
-    compute_scenario_cache_key, compute_shock_completion, compute_stress_pack,
-    default_tactical_horizons, optimize_portfolio, run_horizon_scenario, run_scenario,
-    AdjustScenarioRequest, OptimizePortfolioEngineRequest, RunHorizonScenarioRequest,
+    adjust_scenario_shocks, compute_book_profile_as_of, compute_events_replay_as_of,
+    compute_horizon_path_free, compute_scenario_cache_key, compute_shock_completion,
+    compute_stress_pack_as_of, default_tactical_horizons, optimize_portfolio, run_horizon_scenario,
+    run_scenario, AdjustScenarioRequest, OptimizePortfolioEngineRequest, RunHorizonScenarioRequest,
     RunScenarioRequest,
 };
 use serde_json::{json, Map, Value};
@@ -415,7 +415,10 @@ fn request_wants_sse(headers: &HeaderMap, messages: &[Value]) -> bool {
                 .get("params")
                 .and_then(|p| p.get("name"))
                 .and_then(Value::as_str)
-                .is_some_and(|name| LONG_RUNNING_TOOLS.contains(&name))
+                .is_some_and(|name| {
+                    LONG_RUNNING_TOOLS.contains(&name)
+                        || crate::mcp_personal_wealth::PERSONAL_WEALTH_LONG_TOOLS.contains(&name)
+                })
     })
 }
 
@@ -692,17 +695,24 @@ async fn dispatch_jsonrpc(
         "initialize" => handle_initialize(&params),
         "ping" => Ok(json!({})),
         "logging/setLevel" => Ok(json!({})),
-        "tools/list" => Ok(json!({
-            "tools": tool_definitions_for(state.config.predictive_stress_enabled)
-        })),
+        "tools/list" => Ok(handle_tools_list(&state.config, &params)),
         "tools/call" => handle_tools_call(state, ctx, caller, origin, &params).await,
-        "resources/list" => Ok(json!({ "resources": static_resource_definitions() })),
-        "resources/templates/list" => Ok(json!({ "resourceTemplates": resource_templates() })),
-        "resources/read" => handle_resources_read(state, &params).await,
-        "prompts/list" => Ok(json!({
-            "prompts": prompt_definitions_for(state.config.predictive_stress_enabled)
+        "resources/list" => Ok(json!({
+            "resources": static_resource_definitions_for(state.config.personal_wealth_enabled)
         })),
-        "prompts/get" => handle_prompts_get(state.config.predictive_stress_enabled, &params),
+        "resources/templates/list" => Ok(json!({ "resourceTemplates": resource_templates() })),
+        "resources/read" => handle_resources_read(state, caller, &params).await,
+        "prompts/list" => Ok(json!({
+            "prompts": prompt_definitions_for_flags(
+                state.config.predictive_stress_enabled,
+                state.config.personal_wealth_enabled,
+            )
+        })),
+        "prompts/get" => handle_prompts_get_for_flags(
+            state.config.predictive_stress_enabled,
+            state.config.personal_wealth_enabled,
+            &params,
+        ),
         _ => Err((
             JSONRPC_METHOD_NOT_FOUND,
             format!("Unsupported MCP method: {method}"),
@@ -727,15 +737,16 @@ fn handle_initialize(params: &Value) -> Result<Value, (i64, String)> {
     };
 
     let instructions = format!(
-        "nami is a hypothetical equity portfolio stress explorer and factor-risk portfolio optimizer with \
-         admin-managed personal portfolios, zero-LLM analytics (28-factor ridge regression, 9-scenario stress pack, \
-         31-event historical replay, Ledoit-Wolf shock completion, 1W-3Y macro trajectories, and factor-risk / \
-         stress-hardened portfolio optimization), and grounded LLM stress scenarios. \
-         Start by calling `list_portfolios` to discover the user's saved books (weights or mark-to-market shares) \
-         and sample books. Prefer zero-LLM tools (`profile_portfolio`, `run_stress_pack`, `replay_historical_events`, \
-         `complete_factor_shocks`, `compute_horizon_path`, `optimize_portfolio`) for fast screening and rebalancing, \
-         and call `run_stress_scenario` or `run_horizon_scenario` for custom natural-language macro stress analysis. \
-         Always preserve nami's framing: {DISCLAIMER_SHORT}"
+        "nami is an admin-only multi-asset household wealth analytics, hypothetical stress explorer, \
+         and factor-risk portfolio optimizer exposing 34 core/wealth MCP tools (plus 5 gated experimental \
+         predictive stress VaR/ES tools = 39 total when enabled). Capabilities include saved portfolios & \
+         multi-asset positions, static/nested/dynamic Boolean-tag portfolio groups, multicurrency MTM \
+         valuation (USD/JPY/SGD/HKD/EUR/GBP/CAD/AUD/CHF), instrument risk proxies, transaction-aware \
+         performance, Euler risk & reverse stress, 9-scenario stress pack, 31-event historical replay, \
+         Ledoit-Wolf shock completion, 1W-3Y macro trajectories, validated executable-share portfolio \
+         optimization with hard constraint enforcement, What-If simulations, dry-run reconciliation, and \
+         grounded LLM stress scenarios. Start by calling `list_portfolios` or `manage_portfolio_groups` to \
+         discover saved books and groups. Always preserve nami's framing: {DISCLAIMER_SHORT}"
     );
 
     Ok(json!({
@@ -755,7 +766,7 @@ fn handle_initialize(params: &Value) -> Result<Value, (i64, String)> {
 }
 
 // ---------------------------------------------------------------------------
-// MCP Tool Catalog (20 tools)
+// MCP Tool Catalog (20 core + 14 wealth = 34 tools; +5 gated predictive = 39)
 // ---------------------------------------------------------------------------
 
 fn tool_annotations(
@@ -791,6 +802,13 @@ fn portfolio_selector_properties() -> Map<String, Value> {
         }),
     );
     m.insert(
+        "dynamic_group_id".to_string(),
+        json!({
+            "type": "string",
+            "description": "Alias for selecting a saved dynamic tag-rule portfolio group ID."
+        }),
+    );
+    m.insert(
         "portfolio_ids".to_string(),
         json!({
             "type": "array",
@@ -802,7 +820,38 @@ fn portfolio_selector_properties() -> Map<String, Value> {
         "tag_filter".to_string(),
         json!({
             "type": "object",
-            "description": "Optional Boolean TagFilterExpr AST (and/or/not/has_tag/asset_class_in/currency_in/owner_in/tax_wrapper_in/liquidity_in)."
+            "description": "Optional Boolean TagFilterExpr AST (and/or/not/has_tag/asset_class_in/currency_in/owner_in/tax_wrapper_in/liquidity_in/min_market_value/max_market_value/min_weight/max_weight)."
+        }),
+    );
+    m.insert(
+        "position_ids".to_string(),
+        json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional subset of persistent position IDs to include."
+        }),
+    );
+    m.insert(
+        "snapshot_id".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional historical portfolio snapshot ID to retrieve saved historical holdings."
+        }),
+    );
+    m.insert(
+        "include_proxies".to_string(),
+        json!({
+            "type": "boolean",
+            "default": true,
+            "description": "Whether to expand analytical risk proxies into factor/stress/optimizer risk models (default true; false counts proxied assets as unmodeled)."
+        }),
+    );
+    m.insert(
+        "privacy_mode".to_string(),
+        json!({
+            "type": "boolean",
+            "default": false,
+            "description": "When true, keeps portfolio analytics strictly local/deterministic without transmitting portfolio values to an LLM."
         }),
     );
     m.insert(
@@ -1002,10 +1051,29 @@ fn tool_definitions() -> Vec<Value> {
         }),
     );
     optimize_props.insert(
+        "benchmark".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional benchmark ticker (e.g. 'SPY', 'ACWI') for benchmark_tracking or active risk metrics."
+        }),
+    );
+    optimize_props.insert(
         "household_constraints".to_string(),
         json!({
             "type": "object",
-            "description": "Advanced household constraints: tag_bounds, sector_bounds, asset_class_bounds, currency_bounds, preserve_wrappers (e.g. ['NISA','Retirement']), optimize_only_tags, owner_isolation, available_cash_only, min_trade_amount_usd."
+            "description": "Advanced household constraints (bounds accept either [min, max] tuples or {\"min\", \"max\"} objects).",
+            "properties": {
+                "tag_bounds": { "type": "object", "description": "Map of tag -> [min, max] or {min, max} decimal weight bounds." },
+                "sector_bounds": { "type": "object", "description": "Map of sector -> [min, max] or {min, max} decimal weight bounds." },
+                "asset_class_bounds": { "type": "object", "description": "Map of snake_case asset class (e.g. 'us_equity', 'jp_mutual_fund') -> [min, max] or {min, max}." },
+                "currency_bounds": { "type": "object", "description": "Map of currency code (e.g. 'JPY', 'USD') -> [min, max] or {min, max}." },
+                "preserve_wrappers": { "type": "array", "items": { "type": "string" }, "description": "Tax wrappers/tags to lock against sells (e.g. ['NISA', 'Retirement'])." },
+                "optimize_only_tags": { "type": "array", "items": { "type": "string" }, "description": "Restrict active trades only to holdings carrying these tags." },
+                "owner_isolation": { "type": "boolean", "default": false, "description": "Prevent cross-owner capital transfers." },
+                "available_cash_only": { "type": "boolean", "default": false, "description": "Require per-account buys to be funded strictly from that account's cash + sell proceeds after costs." },
+                "min_trade_amount_usd": { "type": "number", "description": "Minimum trade notional threshold in USD equivalent." },
+                "share_rounding_mode": { "type": "string", "enum": ["integer", "exchange_lot", "fractional"] }
+            }
         }),
     );
     optimize_props.insert(
@@ -1555,12 +1623,46 @@ fn tool_definitions() -> Vec<Value> {
     all_tools
 }
 
-fn tool_definitions_for(predictive_stress_enabled: bool) -> Vec<Value> {
+fn tool_definitions_for_flags(
+    predictive_stress_enabled: bool,
+    personal_wealth_enabled: bool,
+) -> Vec<Value> {
     let mut all_tools = tool_definitions();
     all_tools.extend(
         crate::mcp_predictive_stress::predictive_stress_tool_definitions(predictive_stress_enabled),
     );
+    all_tools.extend(
+        crate::mcp_personal_wealth::personal_wealth_tool_definitions(personal_wealth_enabled),
+    );
     all_tools
+}
+
+fn handle_tools_list(config: &nami_core::config::Config, params: &Value) -> Value {
+    let all_tools = tool_definitions_for_flags(
+        config.predictive_stress_enabled,
+        config.personal_wealth_enabled,
+    );
+    let cursor = params.get("cursor").and_then(Value::as_str);
+    let page_size = params.get("pageSize").and_then(Value::as_u64);
+    if cursor.is_none() && page_size.is_none() {
+        return json!({ "tools": all_tools });
+    }
+    let offset = cursor
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = page_size.unwrap_or(25).clamp(1, 200) as usize;
+    let total = all_tools.len();
+    let end = (offset.saturating_add(limit)).min(total);
+    let slice: Vec<Value> = if offset < total {
+        all_tools[offset..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    if end < total {
+        json!({ "tools": slice, "nextCursor": end.to_string() })
+    } else {
+        json!({ "tools": slice })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,6 +1721,14 @@ fn req_str(args: &Map<String, Value>, key: &str) -> Result<String, String> {
 
 fn opt_bool(args: &Map<String, Value>, key: &str) -> Option<bool> {
     args.get(key).and_then(Value::as_bool)
+}
+
+fn opt_bool_strict(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("Parameter '{key}' must be a boolean.")),
+    }
 }
 
 fn opt_f64(args: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
@@ -1866,24 +1976,41 @@ async fn resolve_mcp_portfolio_full(
     let inline_quantities = opt_f64_map(args, "position_quantities")?;
     let explicit_benchmark = opt_str(args, "benchmark").map(|s| s.to_ascii_uppercase());
 
-    // First-class Portfolio Group, multi-portfolio, or dynamic tag-filter resolution server-side!
+    // First-class Portfolio Group, multi-portfolio, snapshot, position-subset, or dynamic tag-filter resolution server-side!
+    let has_tag_filter = args.get("tag_filter").is_some_and(|v| !v.is_null());
+    let has_position_ids = args
+        .get("position_ids")
+        .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
     let has_group_selector = opt_str(args, "group_id").is_some()
         || opt_str(args, "dynamic_group_id").is_some()
         || args
             .get("portfolio_ids")
             .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-        || args.get("tag_filter").is_some_and(Value::is_object);
+        || has_tag_filter
+        || has_position_ids
+        || opt_str(args, "snapshot_id").is_some()
+        || opt_bool(args, "include_proxies") == Some(false);
     if has_group_selector {
+        let parsed_tag_filter = match args.get("tag_filter") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                serde_json::from_value(v.clone())
+                    .map_err(|e| format!("Invalid 'tag_filter' expression: {e}"))?,
+            ),
+        };
         let sel = nami_core::wealth::UnifiedPortfolioSelector {
+            portfolio_id: raw_id.map(str::to_string),
             group_id: opt_str(args, "group_id").map(str::to_string),
             dynamic_group_id: opt_str(args, "dynamic_group_id").map(str::to_string),
             portfolio_ids: opt_string_vec(args, "portfolio_ids")?.unwrap_or_default(),
-            tag_filter: args
-                .get("tag_filter")
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
+            tag_filter: parsed_tag_filter,
+            position_ids: opt_string_vec(args, "position_ids")?.unwrap_or_default(),
+            snapshot_id: opt_str(args, "snapshot_id").map(str::to_string),
+            portfolio_name: opt_str(args, "portfolio_name").map(str::to_string),
             reporting_currency: opt_str(args, "reporting_currency").map(str::to_string),
             as_of_date: opt_date(args, "as_of_date")?,
             include_proxies: opt_bool(args, "include_proxies").unwrap_or(true),
+            privacy_mode: opt_bool(args, "privacy_mode").unwrap_or(false),
             ..Default::default()
         };
         let (resolved, val) = crate::wealth_service::evaluate_selector_mtm(
@@ -1901,6 +2028,7 @@ async fn resolve_mcp_portfolio_full(
             .group_id
             .or(sel.dynamic_group_id)
             .map(|g| format!("group:{g}"))
+            .or_else(|| sel.portfolio_id.map(|p| format!("saved:{p}")))
             .unwrap_or_else(|| "group:dynamic".to_string());
         return Ok(McpResolvedPortfolio {
             portfolio,
@@ -2089,6 +2217,31 @@ async fn handle_tools_call(
             "Tool 'arguments' must be a JSON object.".to_string(),
         ));
     };
+
+    if crate::mcp_personal_wealth::is_personal_wealth_tool(name) {
+        if !state.config.personal_wealth_enabled {
+            return Ok(tool_err(
+                "[feature_disabled / HTTP 404] Personal Wealth Planning is disabled (PERSONAL_WEALTH_ENABLED=false)."
+                    .to_string(),
+            ));
+        }
+        if let Err(scope_err) = crate::mcp_wealth::check_tool_scope(caller, name, args) {
+            return Ok(tool_err(scope_err));
+        }
+        let resp = crate::mcp_personal_wealth::dispatch_personal_wealth_tool(
+            state,
+            caller,
+            name,
+            args,
+            Some(ctx),
+        )
+        .await;
+        let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
+        state
+            .audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx))
+            .await;
+        return Ok(resp);
+    }
 
     if let Err(scope_err) = crate::mcp_wealth::check_tool_scope(caller, name, args) {
         return Ok(tool_err(scope_err));
@@ -2430,6 +2583,10 @@ async fn tool_create_portfolio(
         brokerage: opt_str(args, "brokerage").map(str::to_string),
         tax_wrapper: opt_str(args, "tax_wrapper").map(str::to_string),
         sort_order: 0,
+        portfolio_role: args
+            .get("portfolio_role")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
     };
 
     let created = create_validated_portfolio(state, req, Some(ctx))
@@ -2505,6 +2662,9 @@ async fn tool_update_portfolio(
         brokerage: opt_nullable_string(args, "brokerage")?,
         tax_wrapper: opt_nullable_string(args, "tax_wrapper")?,
         sort_order: None,
+        portfolio_role: args
+            .get("portfolio_role")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
     };
 
     let updated = update_validated_portfolio(state, &portfolio_id, req, Some(ctx))
@@ -2672,7 +2832,7 @@ async fn tool_profile_portfolio(
         }
     }
     let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, as_of).await?;
-    let profile = compute_book_profile(&state.deps, &portfolio)
+    let profile = compute_book_profile_as_of(&state.deps, &portfolio, as_of)
         .await
         .map_err(|e| api_error_text(map_free_engine_error(e)))?;
 
@@ -2732,13 +2892,17 @@ async fn tool_run_stress_pack(
     args: &Map<String, Value>,
 ) -> Result<ToolOutcome, String> {
     state.check_llm_limit(ctx).map_err(api_error_text)?;
-    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, None).await?;
+    let as_of = opt_date(args, "as_of_date")?;
+    if let Some(d) = as_of {
+        validate_market_date(d, latest_market_date()).map_err(|e| e.to_string())?;
+    }
+    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, as_of).await?;
     let benchmark_override = opt_str(args, "benchmark").map(|s| s.to_ascii_uppercase());
     let effective_benchmark = benchmark_override
         .as_deref()
         .or(portfolio.benchmark.as_deref());
 
-    let pack = compute_stress_pack(&state.deps, &portfolio, effective_benchmark)
+    let pack = compute_stress_pack_as_of(&state.deps, &portfolio, effective_benchmark, as_of)
         .await
         .map_err(|e| api_error_text(map_free_engine_error(e)))?;
 
@@ -2801,11 +2965,15 @@ async fn tool_replay_historical_events(
     args: &Map<String, Value>,
 ) -> Result<ToolOutcome, String> {
     state.check_llm_limit(ctx).map_err(api_error_text)?;
-    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, None).await?;
+    let as_of = opt_date(args, "as_of_date")?;
+    if let Some(d) = as_of {
+        validate_market_date(d, latest_market_date()).map_err(|e| e.to_string())?;
+    }
+    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, as_of).await?;
     let tag_filter = opt_str(args, "tag").map(|t| t.to_ascii_lowercase());
     let limit = opt_usize(args, "limit")?.unwrap_or(31).clamp(1, 50);
 
-    let replay = compute_events_replay(&state.deps, &portfolio)
+    let replay = compute_events_replay_as_of(&state.deps, &portfolio, as_of)
         .await
         .map_err(|e| api_error_text(map_free_engine_error(e)))?;
 
@@ -3036,21 +3204,120 @@ fn format_optimize_summary(
     saved_record: Option<&SavedPortfolioRecord>,
 ) -> String {
     let mut md = format!(
-        "### Portfolio Optimization — {} (as of {})\n",
+        "### Portfolio Optimization — {} (factor bar as of {})\n",
         resp.portfolio_name, resp.as_of
     );
+    let trade_ready = resp.trade_ready.unwrap_or(resp.feasible);
+    let cont_status = resp
+        .feasibility_status
+        .as_deref()
+        .unwrap_or(if resp.feasible {
+            "validated_feasible"
+        } else {
+            "infeasible"
+        });
+    let req_to_cap = resp
+        .requested_constraints
+        .as_ref()
+        .and_then(|c| c.max_turnover);
+    let cap_str = req_to_cap
+        .map(|c| format!(" (cap {:.2}%)", c * 100.0))
+        .unwrap_or_else(|| " (no cap)".to_string());
+    let rounded_summary = resp
+        .executable_plan
+        .as_ref()
+        .map(|p| {
+            let r_status = match p.rounded_feasible {
+                Some(true) => "trade_ready",
+                Some(false) => "blocked",
+                None => "unchecked",
+            };
+            let r_to = p
+                .rounded_turnover_one_way
+                .map(|v| format!(" ({:.2}% TO)", v * 100.0))
+                .unwrap_or_default();
+            format!(" · **Rounded plan:** `{r_status}`{r_to}")
+        })
+        .unwrap_or_default();
     let _ = writeln!(
         md,
-        "**Goal:** `{}` · **Mode:** `{}` · **Status:** `{}` · **One-way turnover:** {:.1}% (est. cost {:.1} bps{})",
+        "**Goal:** `{}` · **Mode:** `{}` · **Continuous:** `{}` (`{}`) · **Trade-ready:** `{}`{} · **One-way turnover:** {:.2}%{} (est. cost {:.1} bps{})",
         resp.goal.as_str(),
         resp.book_mode.as_str(),
+        cont_status,
         resp.solver_status,
+        trade_ready,
+        rounded_summary,
         resp.turnover_one_way * 100.0,
+        cap_str,
         resp.estimated_cost_bps,
         resp.estimated_cost_usd
-            .map(|c| format!(", {}", fmt_usd(-c)))
+            .map(|c| {
+                let ccy = resp
+                    .reporting_currency
+                    .as_deref()
+                    .unwrap_or("USD");
+                if ccy.eq_ignore_ascii_case("USD") {
+                    format!(", {}", fmt_usd(-c))
+                } else {
+                    format!(", -{c:.2} {ccy}")
+                }
+            })
             .unwrap_or_default()
     );
+    if let Some(ref m) = resp.run_manifest {
+        let _ = writeln!(
+            md,
+            "**Valuation Basis:** Pricing close `{}` · FX close `{}` · Weekly factor bar `{}` · Basis `{}` ({})",
+            m.effective_pricing_date.as_deref().unwrap_or("n/a"),
+            m.effective_fx_date.as_deref().unwrap_or("n/a"),
+            m.effective_factor_date.as_deref().unwrap_or(&resp.as_of),
+            m.holdings_basis,
+            m.market_timezone
+        );
+    }
+    let is_relaxed = resp.is_relaxed_illustration.unwrap_or(false);
+    if !trade_ready || is_relaxed {
+        let min_gap_msg = match (resp.min_required_turnover, req_to_cap) {
+            (Some(min_to), Some(cap)) if min_to > cap + 1e-8 => format!(
+                "Effective position limits require at least {:.2}% one-way turnover (gap: +{:.2} percentage points above the {:.2}% cap).",
+                min_to * 100.0,
+                (min_to - cap) * 100.0,
+                cap * 100.0
+            ),
+            (Some(min_to), _) => format!(
+                "Minimum required one-way turnover is {:.2}%.",
+                min_to * 100.0
+            ),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            md,
+            "\n> **BLOCKED — NOT TRADE-READY:** {}{}",
+            if is_relaxed {
+                "Relaxed illustration only (cannot be saved as target or exported as executable trades). "
+            } else if resp.feasible
+                && resp
+                    .executable_plan
+                    .as_ref()
+                    .and_then(|p| p.rounded_feasible)
+                    == Some(false)
+            {
+                "Continuous weights are valid, but rounded share execution failed constraints (cannot be saved or exported as an approved trade plan). "
+            } else {
+                ""
+            },
+            min_gap_msg
+        );
+        for conflict in &resp.conflicting_constraints {
+            let _ = writeln!(md, "> - {conflict}");
+        }
+        if let Some(ref plan) = resp.executable_plan {
+            for rd in &plan.rounding_diagnostics {
+                let _ = writeln!(md, "> - [{}] {}", rd.constraint, rd.message);
+            }
+        }
+    }
     if let Some(saved) = saved_record {
         let _ = writeln!(
             md,
@@ -3112,9 +3379,32 @@ fn format_optimize_summary(
     if let Some(ref plan) = resp.executable_plan {
         let _ = writeln!(
             md,
-            "\n**Executable Share Trade Sheet ({}, {:?} rounding):**",
-            plan.reporting_currency, plan.rounding_mode
+            "\n**Executable Share Trade Sheet ({}, {:?} rounding, rounded_feasible={}):**",
+            plan.reporting_currency,
+            plan.rounding_mode,
+            plan.rounded_feasible.unwrap_or(resp.feasible)
         );
+        if !plan.rounding_diagnostics.is_empty() {
+            for rd in &plan.rounding_diagnostics {
+                let _ = writeln!(md, "- [{}] {}", rd.status, rd.message);
+            }
+        }
+        if !plan.account_funding_checks.is_empty() {
+            for chk in &plan.account_funding_checks {
+                if !chk.funding_ok {
+                    let _ = writeln!(
+                        md,
+                        "- **Account Funding Shortfall ({}):** {}",
+                        chk.account, chk.note
+                    );
+                }
+            }
+        }
+        if !plan.proxy_mappings.is_empty() {
+            for pm in &plan.proxy_mappings {
+                let _ = writeln!(md, "- {}", pm.note);
+            }
+        }
         let _ = writeln!(
             md,
             "Current NAV: {:.2} {} · Total Buy: {:.2} · Total Sell: {:.2} · Est. Costs: {:.2} · Residual Cash: {:.2}",
@@ -3149,7 +3439,9 @@ fn format_optimize_summary(
             };
             let fmt_delta_sh = |opt: Option<f64>| {
                 opt.map(|v| {
-                    if (v - v.round()).abs() < 1e-4 {
+                    if v.abs() < 1e-6 {
+                        "0".to_string()
+                    } else if (v - v.round()).abs() < 1e-4 {
                         format!("{v:+.0}")
                     } else {
                         format!("{v:+.4}")
@@ -3224,41 +3516,8 @@ async fn tool_optimize_portfolio(
     state.check_llm_limit(ctx).map_err(api_error_text)?;
     let as_of = opt_date(args, "as_of_date")?;
     if let Some(d) = as_of {
-        if d > latest_market_date() {
-            return Err("as_of_date cannot be after the latest NYSE close.".to_string());
-        }
+        validate_market_date(d, latest_market_date()).map_err(|e| e.to_string())?;
     }
-
-    let resolved = resolve_mcp_portfolio_full(state, args).await?;
-    let mut inherited_nav = resolved.default_nav;
-    let portfolio = if let Some(ref qtys) = resolved.quantities {
-        let mark_date = as_of.unwrap_or_else(latest_market_date);
-        let ccy = resolved.currency.as_deref().unwrap_or("USD");
-        let marked = mark_book(qtys, mark_date, ccy, state.deps.market.as_ref())
-            .await
-            .map_err(|e| api_error_text(map_free_engine_error(e)))?;
-        inherited_nav = Some(marked.nav);
-        Portfolio::new(
-            resolved.portfolio.name.clone(),
-            resolved.portfolio.description.clone(),
-            marked.weights,
-            resolved.benchmark.clone(),
-        )
-        .map_err(|e| e.to_string())?
-    } else {
-        resolved.portfolio.clone()
-    };
-
-    let portfolio_nav = match opt_f64(args, "portfolio_nav")?.or(inherited_nav) {
-        Some(raw) => {
-            let (v, errs) = validate_nav(raw);
-            if !errs.is_empty() {
-                return Err(errs.join("; "));
-            }
-            Some(v)
-        }
-        None => None,
-    };
 
     let goal = parse_optimization_goal(args)?;
     let book_mode = parse_optimization_book_mode(args)?;
@@ -3278,93 +3537,191 @@ async fn tool_optimize_portfolio(
     let stress_scenario_keys = opt_string_vec(args, "stress_scenario_keys")?.unwrap_or_default();
     let custom_stress_shocks = opt_f64_map(args, "custom_stress_shocks")?;
     let views = parse_optimizer_views(args)?;
-    let include_frontier = opt_bool(args, "include_frontier").unwrap_or(true);
+    let include_frontier = opt_bool_strict(args, "include_frontier")?.unwrap_or(true);
     let save_as_name = opt_str(args, "save_as_portfolio_name").map(str::to_string);
+    let explicit_benchmark = opt_str(args, "benchmark").map(|s| s.to_ascii_uppercase());
 
-    let req = OptimizePortfolioEngineRequest {
-        portfolio,
-        portfolio_key: resolved.portfolio_key.clone(),
-        benchmark: resolved.benchmark.clone(),
-        portfolio_nav,
-        as_of_date: as_of,
-        goal,
-        book_mode,
-        candidate_tickers,
-        max_weight,
-        min_weight,
-        max_gross_exposure,
-        max_turnover,
-        min_position_weight,
-        transaction_cost_bps,
-        risk_aversion,
-        factor_bounds,
-        ticker_bounds,
-        locked_tickers,
-        excluded_tickers,
-        max_stress_loss,
-        stress_scenario_keys,
-        custom_stress_shocks,
-        views,
-        include_frontier,
+    // Validate optional wealth parameters strictly — NEVER silently drop malformed inputs!
+    let parsed_hc: Option<nami_core::wealth::HouseholdOptimizerConstraints> =
+        match args.get("household_constraints") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                serde_json::from_value(v.clone())
+                    .map_err(|e| format!("Invalid 'household_constraints': {e}"))?,
+            ),
+        };
+    let parsed_srm: Option<nami_core::wealth::ShareRoundingMode> =
+        match args.get("share_rounding_mode") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                serde_json::from_value(v.clone())
+                    .map_err(|e| format!("Invalid 'share_rounding_mode': {e}"))?,
+            ),
+        };
+    let parsed_tag_filter: Option<nami_core::wealth::TagFilterExpr> = match args.get("tag_filter") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value(v.clone()).map_err(|e| format!("Invalid 'tag_filter': {e}"))?,
+        ),
+    };
+    let portfolio_ids_opt = opt_string_vec(args, "portfolio_ids")?;
+    if portfolio_ids_opt.as_ref().is_some_and(Vec::is_empty) {
+        return Err("Parameter 'portfolio_ids' cannot be an empty array.".to_string());
+    }
+    let portfolio_ids = portfolio_ids_opt.unwrap_or_default();
+    let position_ids_opt = opt_string_vec(args, "position_ids")?;
+    if position_ids_opt.as_ref().is_some_and(Vec::is_empty) {
+        return Err("Parameter 'position_ids' cannot be an empty array.".to_string());
+    }
+    let position_ids = position_ids_opt.unwrap_or_default();
+    let raw_saved_id = opt_str(args, "portfolio_id")
+        .or_else(|| opt_str(args, "saved_portfolio_id"))
+        .map(|s| s.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX).unwrap_or(s))
+        .or_else(|| {
+            opt_str(args, "portfolio_key").and_then(|k| k.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX))
+        });
+    let raw_group_id = opt_str(args, "group_id")
+        .or_else(|| opt_str(args, "portfolio_key").and_then(|k| k.strip_prefix("group:")));
+    let raw_dyn_group_id = opt_str(args, "dynamic_group_id");
+    let raw_snapshot_id = opt_str(args, "snapshot_id");
+    let include_proxies = opt_bool_strict(args, "include_proxies")?.unwrap_or(true);
+    let privacy_mode = opt_bool_strict(args, "privacy_mode")?.unwrap_or(false);
+    let inline_quantities = opt_f64_map(args, "position_quantities")?;
+    if inline_quantities.is_some()
+        && (raw_group_id.is_some()
+            || raw_dyn_group_id.is_some()
+            || raw_saved_id.is_some()
+            || !portfolio_ids.is_empty()
+            || parsed_tag_filter.is_some()
+            || !position_ids.is_empty()
+            || raw_snapshot_id.is_some()
+            || parsed_hc.is_some()
+            || parsed_srm.is_some())
+    {
+        return Err(
+            "Inline 'position_quantities' cannot be combined with saved portfolio/group/tag selectors or household share-rounding constraints; save the positions first or omit conflicting selectors."
+                .to_string(),
+        );
+    }
+    let explicit_nav = match opt_f64(args, "portfolio_nav")? {
+        Some(raw) => {
+            let (v, errs) = validate_nav(raw);
+            if !errs.is_empty() {
+                return Err(errs.join("; "));
+            }
+            Some(v)
+        }
+        None => None,
     };
 
-    let use_wealth_opt = opt_str(args, "group_id").is_some()
-        || opt_str(args, "portfolio_id").is_some()
-        || args
-            .get("household_constraints")
-            .is_some_and(Value::is_object)
-        || opt_str(args, "share_rounding_mode").is_some()
-        || opt_str(args, "reporting_currency").is_some();
+    // Route directly to the unified wealth optimization service BEFORE any legacy USD mark_book
+    // call whenever any saved portfolio, group, multi-asset selector, or household setting is used!
+    let use_wealth_opt = inline_quantities.is_none()
+        && (raw_group_id.is_some()
+            || raw_dyn_group_id.is_some()
+            || raw_saved_id.is_some()
+            || !portfolio_ids.is_empty()
+            || parsed_tag_filter.is_some()
+            || !position_ids.is_empty()
+            || raw_snapshot_id.is_some()
+            || !include_proxies
+            || parsed_hc.is_some()
+            || parsed_srm.is_some()
+            || opt_str(args, "reporting_currency").is_some());
 
     let resp = if use_wealth_opt {
-        let hc: Option<nami_core::wealth::HouseholdOptimizerConstraints> = args
-            .get("household_constraints")
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
-        let srm: Option<nami_core::wealth::ShareRoundingMode> = args
-            .get("share_rounding_mode")
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let pkey = opt_str(args, "portfolio_key")
+            .filter(|k| !k.starts_with(SAVED_PORTFOLIO_KEY_PREFIX) && !k.starts_with("group:"))
+            .map(str::to_string);
         let wreq = nami_core::schemas::PortfolioOptimizeRequest {
-            portfolio_key: if opt_str(args, "portfolio_id").is_none()
-                && opt_str(args, "group_id").is_none()
-            {
-                Some(resolved.portfolio_key.clone())
-            } else {
-                None
-            },
-            saved_portfolio_id: opt_str(args, "portfolio_id").map(str::to_string),
-            group_id: opt_str(args, "group_id").map(str::to_string),
+            portfolio_key: pkey,
+            saved_portfolio_id: raw_saved_id.map(str::to_string),
+            group_id: raw_group_id.map(str::to_string),
+            dynamic_group_id: raw_dyn_group_id.map(str::to_string),
+            portfolio_ids,
+            tag_filter: parsed_tag_filter,
+            position_ids,
+            snapshot_id: raw_snapshot_id.map(str::to_string),
+            include_proxies: Some(include_proxies),
+            privacy_mode: Some(privacy_mode),
             portfolio_name: opt_str(args, "portfolio_name").map(str::to_string),
             portfolio_holdings: opt_f64_map(args, "portfolio_holdings")?,
-            benchmark: resolved.benchmark.clone(),
-            portfolio_nav,
+            benchmark: explicit_benchmark,
+            portfolio_nav: explicit_nav,
             reporting_currency: opt_str(args, "reporting_currency").map(str::to_string),
             as_of_date: as_of.map(|d| d.format("%Y-%m-%d").to_string()),
             goal,
             book_mode,
-            candidate_tickers: req.candidate_tickers.clone(),
-            max_weight: req.max_weight,
-            min_weight: req.min_weight,
-            max_gross_exposure: req.max_gross_exposure,
-            max_turnover: req.max_turnover,
-            min_position_weight: req.min_position_weight,
-            transaction_cost_bps: req.transaction_cost_bps,
-            risk_aversion: req.risk_aversion,
-            factor_bounds: req.factor_bounds.clone(),
-            ticker_bounds: req.ticker_bounds.clone(),
-            locked_tickers: req.locked_tickers.clone(),
-            excluded_tickers: req.excluded_tickers.clone(),
-            max_stress_loss: req.max_stress_loss,
-            stress_scenario_keys: req.stress_scenario_keys.clone(),
-            custom_stress_shocks: req.custom_stress_shocks.clone(),
-            views: req.views.clone(),
-            include_frontier: req.include_frontier,
-            household_constraints: hc,
-            share_rounding_mode: srm,
+            candidate_tickers,
+            max_weight,
+            min_weight,
+            max_gross_exposure,
+            max_turnover,
+            min_position_weight,
+            transaction_cost_bps,
+            risk_aversion,
+            factor_bounds,
+            ticker_bounds,
+            locked_tickers,
+            excluded_tickers,
+            max_stress_loss,
+            stress_scenario_keys,
+            custom_stress_shocks,
+            views,
+            include_frontier,
+            household_constraints: parsed_hc,
+            share_rounding_mode: parsed_srm,
         };
         crate::wealth_service::run_wealth_optimization_sync(state, &wreq)
             .await
             .map_err(api_error_text)?
     } else {
+        let resolved = resolve_mcp_portfolio_full(state, args).await?;
+        let mut inherited_nav = resolved.default_nav;
+        let portfolio = if let Some(ref qtys) = resolved.quantities {
+            let mark_date = as_of.unwrap_or_else(latest_market_date);
+            let ccy = resolved.currency.as_deref().unwrap_or("USD");
+            let marked = mark_book(qtys, mark_date, ccy, state.deps.market.as_ref())
+                .await
+                .map_err(|e| api_error_text(map_free_engine_error(e)))?;
+            inherited_nav = Some(marked.nav);
+            Portfolio::new(
+                resolved.portfolio.name.clone(),
+                resolved.portfolio.description.clone(),
+                marked.weights,
+                resolved.benchmark.clone(),
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            resolved.portfolio.clone()
+        };
+        let portfolio_nav = explicit_nav.or(inherited_nav);
+        let req = OptimizePortfolioEngineRequest {
+            portfolio,
+            portfolio_key: resolved.portfolio_key.clone(),
+            benchmark: resolved.benchmark.clone(),
+            portfolio_nav,
+            as_of_date: as_of,
+            goal,
+            book_mode,
+            candidate_tickers,
+            max_weight,
+            min_weight,
+            max_gross_exposure,
+            max_turnover,
+            min_position_weight,
+            transaction_cost_bps,
+            risk_aversion,
+            factor_bounds,
+            ticker_bounds,
+            locked_tickers,
+            excluded_tickers,
+            max_stress_loss,
+            stress_scenario_keys,
+            custom_stress_shocks,
+            views,
+            include_frontier,
+        };
         optimize_portfolio(&state.deps, &req, &NoopProgress)
             .await
             .map_err(|e| api_error_text(map_free_engine_error(e)))?
@@ -3372,6 +3729,17 @@ async fn tool_optimize_portfolio(
 
     let mut saved_record: Option<SavedPortfolioRecord> = None;
     if let Some(new_name) = save_as_name {
+        let is_trade_ready = resp.trade_ready.unwrap_or(resp.feasible);
+        if !is_trade_ready || resp.is_relaxed_illustration.unwrap_or(false) {
+            return Err(format!(
+                "Cannot save '{}' as a target portfolio because the optimization is not trade-ready ({}).",
+                new_name,
+                resp.conflicting_constraints
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| resp.solver_status.clone())
+            ));
+        }
         if !resp.optimized.holdings.is_empty() {
             let save_req = SavePortfolioRequest {
                 name: new_name,
@@ -3393,13 +3761,18 @@ async fn tool_optimize_portfolio(
                     .reporting_currency
                     .clone()
                     .or_else(|| Some("USD".to_string())),
-                tags: vec!["optimized".to_string(), resp.goal.as_str().to_string()],
+                tags: vec![
+                    "target-proposal".to_string(),
+                    "optimized".to_string(),
+                    resp.goal.as_str().to_string(),
+                ],
                 is_default: false,
                 archived: false,
                 account: None,
                 brokerage: None,
                 tax_wrapper: None,
                 sort_order: 0,
+                portfolio_role: nami_core::wealth::PortfolioRole::TargetProposal,
             };
             let created = create_validated_portfolio(state, save_req, Some(ctx))
                 .await
@@ -3639,7 +4012,10 @@ async fn tool_run_stress_scenario(
         }
     };
     let currency = if resolved.quantities.is_some() || nav.is_some() {
-        Some("USD".to_string())
+        resolved
+            .currency
+            .clone()
+            .or_else(|| Some("USD".to_string()))
     } else {
         None
     };
@@ -4362,6 +4738,14 @@ fn static_resource_definitions() -> Vec<Value> {
     all
 }
 
+fn static_resource_definitions_for(personal_wealth_enabled: bool) -> Vec<Value> {
+    let mut all = static_resource_definitions();
+    all.extend(
+        crate::mcp_personal_wealth::personal_wealth_static_resources(personal_wealth_enabled),
+    );
+    all
+}
+
 fn resource_templates() -> Vec<Value> {
     vec![
         json!({
@@ -4379,7 +4763,11 @@ fn resource_templates() -> Vec<Value> {
     ]
 }
 
-async fn handle_resources_read(state: &AppState, params: &Value) -> Result<Value, (i64, String)> {
+async fn handle_resources_read(
+    state: &AppState,
+    caller: &McpCaller,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
     let Some(uri) = params.get("uri").and_then(Value::as_str) else {
         return Err((
             JSONRPC_INVALID_PARAMS,
@@ -4485,6 +4873,12 @@ async fn handle_resources_read(state: &AppState, params: &Value) -> Result<Value
         return res;
     }
 
+    if let Some(res) =
+        crate::mcp_personal_wealth::read_personal_wealth_resource(state, caller, uri).await
+    {
+        return res;
+    }
+
     Err((
         MCP_RESOURCE_NOT_FOUND,
         format!("Unknown resource URI: {uri}"),
@@ -4544,18 +4938,25 @@ fn prompt_definitions() -> Vec<Value> {
     prompts
 }
 
-fn prompt_definitions_for(predictive_stress_enabled: bool) -> Vec<Value> {
+fn prompt_definitions_for_flags(
+    predictive_stress_enabled: bool,
+    personal_wealth_enabled: bool,
+) -> Vec<Value> {
     let mut prompts = prompt_definitions();
     prompts.extend(
         crate::mcp_predictive_stress::predictive_stress_prompt_definitions(
             predictive_stress_enabled,
         ),
     );
+    prompts.extend(
+        crate::mcp_personal_wealth::personal_wealth_prompt_definitions(personal_wealth_enabled),
+    );
     prompts
 }
 
-fn handle_prompts_get(
+fn handle_prompts_get_for_flags(
     predictive_stress_enabled: bool,
+    personal_wealth_enabled: bool,
     params: &Value,
 ) -> Result<Value, (i64, String)> {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
@@ -4652,6 +5053,12 @@ fn handle_prompts_get(
                 Ok(p)
             } else if let Some(p) = crate::mcp_predictive_stress::get_predictive_stress_prompt(
                 predictive_stress_enabled,
+                other,
+                &args,
+            ) {
+                Ok(p)
+            } else if let Some(p) = crate::mcp_personal_wealth::get_personal_wealth_prompt(
+                personal_wealth_enabled,
                 other,
                 &args,
             ) {

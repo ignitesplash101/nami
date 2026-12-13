@@ -35,11 +35,11 @@ test("unsaved shares never become horizon weights", async ({ page }) => {
   await page.getByRole("radio", { name: /Shares/ }).click();
   await page.getByLabel("Shares for holding 1").fill("60");
   await page.getByLabel("Shares for holding 2").fill("40");
-  await page.locator("#area-tab-horizons").click();
+  await page.getByRole("button", { name: "Horizons", exact: true }).click();
   await expect(page.getByText(/For share quantities/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "Generate trajectory" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Generate (AI-suggested )?trajectory/ })).toHaveCount(0);
   await page.getByRole("radio", { name: "Weights" }).click();
-  await expect(page.getByRole("button", { name: "Generate trajectory" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Generate (AI-suggested )?trajectory/ })).toBeVisible();
 });
 
 test("Deep run uses the scored portfolio even after editing the paste box", async ({ page }) => {
@@ -101,7 +101,7 @@ test("current frontier point keeps stress results and exported risk shares consi
   const stream = await (await download).createReadStream();
   let csv = "";
   for await (const chunk of stream) csv += chunk.toString();
-  expect(csv).toContain("AAPL,hold,0.6,0.6,0,0.61,0.61,0.12");
+  expect(csv).toContain("AAPL,hold,,,,,0.6,0.6,0,0,");
   expect(csv).not.toContain("0.45");
 });
 
@@ -127,11 +127,11 @@ for (const theme of ["dark", "light"] as const) {
     await page.reload();
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     for (const [code, quote] of [["SGD", "USD/SGD 1.3176"], ["HKD", "USD/HKD 7.7831"]] as const) {
-      const option = page.getByRole("radio", { name: code, exact: true });
-      await option.click();
+      const ccySelect = page.getByLabel("Display currency");
+      await ccySelect.selectOption(code);
       await expect(page.locator(".currency-fx-pill")).toHaveText(quote);
       await page.reload();
-      await expect(option).toHaveAttribute("aria-checked", "true");
+      await expect(ccySelect).toHaveValue(code);
       await expect(page.locator(".currency-fx-pill")).toHaveText(quote);
       await expect.poll(() => page.evaluate(() =>
         document.documentElement.scrollWidth - document.documentElement.clientWidth

@@ -7,6 +7,7 @@ pub mod events;
 pub mod hashing;
 pub mod instruments;
 pub mod matrix;
+pub mod personal_wealth;
 pub mod portfolio;
 pub mod predictive_stress;
 pub mod samples;
@@ -16,7 +17,7 @@ pub mod traits;
 pub mod universe;
 pub mod wealth;
 
-pub const NAMI_ENGINE_VERSION: &str = "0.2.0";
+pub const NAMI_ENGINE_VERSION: &str = "0.3.0";
 pub const PROMPT_VERSION: &str = "v15";
 pub const HORIZON_PROMPT_VERSION: &str = "h2";
 pub const REGRESSION_ESTIMATOR_ID: &str = "ridge-rel-v4";

@@ -410,6 +410,8 @@ pub struct AccessResponse {
     pub mfa_required: bool,
     #[serde(default)]
     pub predictive_stress_enabled: bool,
+    #[serde(default)]
+    pub personal_wealth_enabled: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -606,6 +608,8 @@ pub struct BookProfileRequest {
     #[serde(default)]
     pub saved_portfolio_id: Option<String>,
     #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
     pub portfolio_holdings: Option<IndexMap<String, f64>>,
@@ -631,6 +635,8 @@ pub struct BookProfileResponse {
     pub per_name: Vec<BookProfileNameFit>,
     pub idio_band_weekly: f64,
     pub n_factors: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_manifest: Option<crate::wealth::RunManifest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -640,6 +646,8 @@ pub struct EventsReplayRequest {
     pub portfolio_key: Option<String>,
     #[serde(default)]
     pub saved_portfolio_id: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
     #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
@@ -666,6 +674,8 @@ pub struct EventsReplayResponse {
     pub as_of: String,
     pub n_factors: usize,
     pub per_event: Vec<EventsReplayRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_manifest: Option<crate::wealth::RunManifest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -675,6 +685,8 @@ pub struct StressPackRequest {
     pub portfolio_key: Option<String>,
     #[serde(default)]
     pub saved_portfolio_id: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
     #[serde(default)]
     pub portfolio_name: Option<String>,
     #[serde(default)]
@@ -748,6 +760,8 @@ pub struct StressPackResponse {
     pub benchmark_ticker: Option<String>,
     pub scenarios: Vec<StressPackScenarioRow>,
     pub summary: StressPackSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_manifest: Option<crate::wealth::RunManifest>,
 }
 
 fn default_horizon_weeks() -> f64 {
@@ -980,6 +994,8 @@ pub struct SavePortfolioRequest {
     pub tax_wrapper: Option<String>,
     #[serde(default)]
     pub sort_order: i32,
+    #[serde(default)]
+    pub portfolio_role: crate::wealth::PortfolioRole,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -1019,6 +1035,8 @@ pub struct UpdatePortfolioRequest {
     pub tax_wrapper: Option<Option<String>>,
     #[serde(default)]
     pub sort_order: Option<i32>,
+    #[serde(default)]
+    pub portfolio_role: Option<crate::wealth::PortfolioRole>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1063,6 +1081,8 @@ pub struct SavedPortfolioRecord {
     pub tax_wrapper: Option<String>,
     #[serde(default)]
     pub sort_order: i32,
+    #[serde(default)]
+    pub portfolio_role: crate::wealth::PortfolioRole,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1860,16 +1880,72 @@ pub struct PortfolioOptimizeRequest {
     /// Optional explicit share-rounding mode for executable share trade sheets.
     #[serde(default)]
     pub share_rounding_mode: Option<crate::wealth::ShareRoundingMode>,
+    /// Unified selector extensions for full HTTP/MCP parity.
+    #[serde(default)]
+    pub dynamic_group_id: Option<String>,
+    #[serde(default)]
+    pub portfolio_ids: Vec<String>,
+    #[serde(default)]
+    pub tag_filter: Option<crate::wealth::TagFilterExpr>,
+    #[serde(default)]
+    pub position_ids: Vec<String>,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub include_proxies: Option<bool>,
+    #[serde(default)]
+    pub privacy_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptimizerConstraintDiagnostic {
     pub constraint: String,
-    pub status: String, // "satisfied" | "binding" | "relaxed"
+    pub status: String, // "satisfied" | "binding" | "violated" | "relaxed" | "infeasible"
     pub target: String,
     pub achieved: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achieved_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slack: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizerConstraintSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_weight: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_weight: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gross_exposure: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turnover: Option<f64>,
+    #[serde(default)]
+    pub min_position_weight: f64,
+    #[serde(default)]
+    pub transaction_cost_bps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stress_loss: Option<f64>,
+    #[serde(default)]
+    pub net_exposure_target: f64,
+    #[serde(default)]
+    pub default_max_weight_applied: bool,
+    #[serde(default)]
+    pub default_min_weight_applied: bool,
+    #[serde(default)]
+    pub turnover_definition: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1934,6 +2010,10 @@ pub struct OptimizerFrontierDetail {
     pub stress_comparison: Vec<OptimizerStressComparisonRow>,
 }
 
+fn default_frontier_feasible() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptimizerFrontierPoint {
@@ -1947,6 +2027,14 @@ pub struct OptimizerFrontierPoint {
     #[serde(default)]
     pub tracking_error: Option<f64>,
     pub holdings: IndexMap<String, f64>,
+    #[serde(default = "default_frontier_feasible")]
+    pub feasible: bool,
+    #[serde(default = "default_frontier_feasible")]
+    pub eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_turnover_cap: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infeasibility_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1981,5 +2069,25 @@ pub struct PortfolioOptimizeResponse {
     pub reporting_currency: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable_plan: Option<crate::wealth::ExecutableTradePlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimality_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feasibility_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_relaxed_illustration: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_required_turnover: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicting_constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_constraints: Option<OptimizerConstraintSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_constraints: Option<OptimizerConstraintSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_manifest: Option<crate::wealth::RunManifest>,
     pub disclaimer: String,
 }

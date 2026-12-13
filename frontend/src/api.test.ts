@@ -451,3 +451,41 @@ describe("SSE keepalives and long-request timeouts (Phase 30)", () => {
     await expectation;
   });
 });
+
+describe("wealthApi.listTags response unwrapping", () => {
+  it("unwraps backend { tags, categories } envelope as well as raw arrays", async () => {
+    const { listTags } = await import("./wealthApi");
+    const sampleTag = {
+      id: "tag_ai",
+      name: "AI",
+      category: "theme",
+      color: "#5B8DEF",
+      description: "Artificial Intelligence"
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: () => Promise.resolve({ tags: [sampleTag], categories: ["theme"] })
+        } as unknown as Response)
+      )
+    );
+    await expect(listTags()).resolves.toEqual([sampleTag]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: () => Promise.resolve([sampleTag])
+        } as unknown as Response)
+      )
+    );
+    await expect(listTags()).resolves.toEqual([sampleTag]);
+  });
+});
