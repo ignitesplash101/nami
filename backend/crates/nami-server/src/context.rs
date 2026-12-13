@@ -18,6 +18,8 @@ pub struct UsageTags {
     pub cache_hit: Option<bool>,
     pub synthetic: Option<bool>,
     pub error_code: Option<String>,
+    pub error_class: Option<String>,
+    pub route: Option<String>,
 }
 
 impl UsageTags {
@@ -49,6 +51,12 @@ impl UsageTags {
         }
         if let Some(ref code) = self.error_code {
             map.insert("error_code".to_string(), Value::String(code.clone()));
+        }
+        if let Some(ref cls) = self.error_class {
+            map.insert("error_class".to_string(), Value::String(cls.clone()));
+        }
+        if let Some(ref route) = self.route {
+            map.insert("route".to_string(), Value::String(route.clone()));
         }
     }
 }
@@ -118,6 +126,18 @@ impl RequestContext {
     pub fn tag_error_code(&self, code: impl Into<String>) {
         let mut guard = self.tags.lock().unwrap_or_else(|e| e.into_inner());
         guard.error_code = Some(code.into());
+    }
+
+    /// Record normalized error class (`validation` / `auth` / `rate_limit` / `provider` / `server`).
+    pub fn tag_error_class(&self, cls: impl Into<String>) {
+        let mut guard = self.tags.lock().unwrap_or_else(|e| e.into_inner());
+        guard.error_class = Some(cls.into());
+    }
+
+    /// Record matched route template (e.g. `/api/portfolios/{id}`) for low-cardinality aggregation.
+    pub fn tag_route(&self, route: impl Into<String>) {
+        let mut guard = self.tags.lock().unwrap_or_else(|e| e.into_inner());
+        guard.route = Some(route.into());
     }
 
     /// Clone a point-in-time snapshot of all recorded usage tags.

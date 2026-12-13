@@ -285,6 +285,8 @@ impl WealthHarness {
             metrics_fetcher,
             predictive_refresh_sf: Arc::new(nami_llm::PredictiveRefreshSingleFlight::new()),
             predictive_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            analysis_review_cache: Arc::new(nami_llm::AnalysisReviewCache::new()),
+            analysis_run_reviews: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         };
         Self {
             app: build_router(state),

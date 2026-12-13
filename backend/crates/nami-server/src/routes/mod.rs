@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod auth;
 pub mod health;
 pub mod personal_wealth;
@@ -287,12 +288,31 @@ pub fn build_access_response_with_flags(
     predictive_stress_enabled: bool,
     personal_wealth_enabled: bool,
 ) -> AccessResponse {
+    build_access_response_all_flags(
+        mode,
+        admin_available,
+        mfa_required,
+        predictive_stress_enabled,
+        personal_wealth_enabled,
+        false,
+    )
+}
+
+pub fn build_access_response_all_flags(
+    mode: &str,
+    admin_available: bool,
+    mfa_required: bool,
+    predictive_stress_enabled: bool,
+    personal_wealth_enabled: bool,
+    interactive_analysis_enabled: bool,
+) -> AccessResponse {
     AccessResponse {
         access_mode: mode.to_string(),
         admin_available,
         mfa_required,
         predictive_stress_enabled: mode == "admin" && predictive_stress_enabled,
         personal_wealth_enabled: mode == "admin" && personal_wealth_enabled,
+        interactive_analysis_enabled: mode == "admin" && interactive_analysis_enabled,
         permissions: build_permissions(mode),
         latest_market_date: latest_market_date().format("%Y-%m-%d").to_string(),
         sample_weights_as_of: sample_as_of().unwrap_or("unknown").to_string(),
@@ -360,4 +380,5 @@ pub fn api_router(state: AppState) -> Router<AppState> {
         .merge(wealth::router(state.clone()))
         .merge(predictive_stress::router(state.clone()))
         .merge(personal_wealth::router(state))
+        .merge(analysis::router())
 }

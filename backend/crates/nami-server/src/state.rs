@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use http::{HeaderMap, Uri};
+use nami_core::analysis::AnalysisReviewRecord;
 use nami_core::config::Config;
 use nami_core::errors::Result;
 use nami_core::predictive_stress::PredictiveJobStatusRecord;
@@ -13,7 +14,7 @@ use nami_core::schemas::AuditEntry;
 use nami_core::traits::{AccessTokenProvider, GeminiTransport, PersistenceStore};
 use nami_data::GcsJsonCache;
 use nami_llm::{
-    enforce_run_cap, today_key, GeminiService, MeteredGeminiTransport,
+    enforce_run_cap, today_key, AnalysisReviewCache, GeminiService, MeteredGeminiTransport,
     PredictiveRefreshSingleFlight, RunTelemetry, ScenarioEngineDeps,
 };
 
@@ -52,9 +53,31 @@ pub struct AppState {
     pub metrics_fetcher: MetricsFetcherFn,
     pub predictive_refresh_sf: Arc<PredictiveRefreshSingleFlight>,
     pub predictive_jobs: Arc<Mutex<HashMap<String, PredictiveJobStatusRecord>>>,
+    pub analysis_review_cache: Arc<AnalysisReviewCache>,
+    pub analysis_run_reviews: Arc<Mutex<HashMap<String, Vec<AnalysisReviewRecord>>>>,
 }
 
 impl AppState {
+    pub fn remember_run_review(&self, run_id: &str, review: AnalysisReviewRecord) {
+        let mut guard = self
+            .analysis_run_reviews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(run_id.to_string()).or_default();
+        if !entry.iter().any(|r| r.review_id == review.review_id) {
+            entry.push(review);
+        }
+    }
+
+    pub fn get_run_reviews(&self, run_id: &str) -> Vec<AnalysisReviewRecord> {
+        self.analysis_run_reviews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Resolve the active admin passcode (either from `passcode_override` or `PASSCODE` env).
     pub fn passcode(&self) -> Option<String> {
         match &self.passcode_override {

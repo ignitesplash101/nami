@@ -764,17 +764,12 @@ pub async fn create_validated_snapshot(
     body: PortfolioSnapshotRequest,
     ctx: Option<&RequestContext>,
 ) -> Result<PortfolioSnapshotRecord, ApiError> {
-    let exists = state
+    let existing_pf = state
         .store
         .get_portfolio(portfolio_id)
         .await
         .map_err(map_store_error)?
-        .is_some();
-    if !exists {
-        return Err(ApiError::not_found(format!(
-            "Portfolio {portfolio_id} not found."
-        )));
-    }
+        .ok_or_else(|| ApiError::not_found(format!("Portfolio {portfolio_id} not found.")))?;
 
     let today_effective = latest_market_date();
     if body.as_of_date > today_effective {
@@ -785,9 +780,158 @@ pub async fn create_validated_snapshot(
         )));
     }
 
-    let (holdings, errors) = validate_holdings(&body.holdings);
-    if !errors.is_empty() {
-        return Err(ApiError::bad_request_errors(errors));
+    let has_share_or_pos_data = !body.positions.is_empty()
+        || body
+            .position_quantities
+            .as_ref()
+            .is_some_and(|q| !q.is_empty())
+        || body.holdings_mode == PortfolioHoldingsMode::Shares;
+
+    let mut holdings = IndexMap::new();
+    let mut holdings_mode = body.holdings_mode;
+    let mut position_quantities = body.position_quantities.clone();
+    let mut positions = body.positions.clone();
+    let mut reporting_currency = body
+        .reporting_currency
+        .clone()
+        .or_else(|| existing_pf.reporting_currency.clone());
+    let mut nav = body.nav;
+    let mut gross_assets = body.gross_assets;
+    let mut total_liabilities = body.total_liabilities;
+    let mut mark_prices = body.mark_prices.clone();
+    let mut fx_rates = body.fx_rates.clone();
+    let mut valuation_manifest = None;
+
+    if has_share_or_pos_data {
+        holdings_mode = PortfolioHoldingsMode::Shares;
+        if positions.is_empty() && position_quantities.as_ref().is_none_or(|q| q.is_empty()) {
+            positions = existing_pf.positions.clone();
+            position_quantities = existing_pf.position_quantities.clone();
+        }
+        if positions.is_empty() && position_quantities.as_ref().is_none_or(|q| q.is_empty()) {
+            return Err(ApiError::bad_request(
+                "Share-based snapshot requires non-empty positions or position_quantities.",
+            ));
+        }
+        if let Some(ref qtys) = position_quantities {
+            let (valid_qtys, qty_errs) = validate_quantities(qtys);
+            if !qty_errs.is_empty() {
+                return Err(ApiError::bad_request_errors(qty_errs));
+            }
+            position_quantities = Some(valid_qtys);
+        }
+        // If explicit NAV / marks / FX were not provided, evaluate MTM strictly at `as_of_date`
+        // (point-in-time marks for the supplied actual holdings — never fabricating past holdings).
+        if nav.is_none() || mark_prices.is_none() || fx_rates.is_none() || holdings.is_empty() {
+            let effective_rep_ccy = reporting_currency
+                .clone()
+                .or_else(|| existing_pf.reporting_currency.clone())
+                .unwrap_or_else(|| "USD".to_string());
+            let snap_items: Vec<nami_data::valuation::PositionContext> = if !positions.is_empty() {
+                positions
+                    .iter()
+                    .map(|p| nami_data::valuation::PositionContext {
+                        portfolio_id: portfolio_id.to_string(),
+                        portfolio_name: existing_pf.name.clone(),
+                        portfolio_tags: existing_pf.tags.clone(),
+                        position: p.clone(),
+                        lineage_note: None,
+                    })
+                    .collect()
+            } else if let Some(ref qtys) = position_quantities {
+                qtys.iter()
+                    .map(|(tk, &qty)| nami_data::valuation::PositionContext {
+                        portfolio_id: portfolio_id.to_string(),
+                        portfolio_name: existing_pf.name.clone(),
+                        portfolio_tags: existing_pf.tags.clone(),
+                        position: nami_core::wealth::PositionRecord::from_legacy_entry(
+                            portfolio_id,
+                            tk,
+                            qty,
+                            PortfolioHoldingsMode::Shares,
+                            existing_pf.owner_label.as_deref(),
+                            None,
+                            Utc::now(),
+                        ),
+                        lineage_note: None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let custom_instruments = state.store.list_instruments().await.unwrap_or_default();
+            let opts = nami_data::valuation::MtmOptions {
+                reporting_currency: effective_rep_ccy,
+                as_of_date: body.as_of_date,
+                scope_label: existing_pf.name.clone(),
+                scope_kind: "portfolio_snapshot".to_string(),
+                include_proxies: true,
+                hypothetical_nav_reporting: None,
+                manual_fx_usd_per_unit: std::collections::HashMap::new(),
+                requested_as_of_date: Some(body.as_of_date),
+                holdings_basis: Some("historical_snapshot_holdings".to_string()),
+                holdings_snapshot_id: None,
+                holdings_as_of_date: Some(body.as_of_date.format("%Y-%m-%d").to_string()),
+                curated_snapshot_as_of: None,
+                valuation_unresolved: false,
+                aggregation_conflicts: Vec::new(),
+            };
+            if let Ok(val) = nami_data::valuation::evaluate_positions_mtm(
+                &snap_items,
+                &custom_instruments,
+                &[],
+                state.deps.market.as_ref(),
+                &opts,
+            )
+            .await
+            {
+                if nav.is_none() {
+                    nav = Some(val.nav);
+                }
+                if gross_assets.is_none() {
+                    gross_assets = Some(val.gross_assets);
+                }
+                if total_liabilities.is_none() {
+                    total_liabilities = Some(val.total_liabilities);
+                }
+                if reporting_currency.is_none() {
+                    reporting_currency = Some(val.reporting_currency.clone());
+                }
+                if mark_prices.is_none() {
+                    let mut mp = IndexMap::new();
+                    for p in &val.positions {
+                        if let Some(px) = p.current_price_local {
+                            mp.insert(p.ticker.clone(), px);
+                        }
+                    }
+                    if !mp.is_empty() {
+                        mark_prices = Some(mp);
+                    }
+                }
+                if fx_rates.is_none() && !val.fx_rates_to_reporting.is_empty() {
+                    fx_rates = Some(val.fx_rates_to_reporting.clone());
+                }
+                if body.holdings.is_empty() {
+                    for p in &val.positions {
+                        if let Some(w) = p.weight_nav {
+                            if w.is_finite() && w.abs() > 1e-9 {
+                                *holdings.entry(p.ticker.clone()).or_insert(0.0) += w;
+                            }
+                        }
+                    }
+                }
+                valuation_manifest = val.run_manifest;
+            }
+        }
+        if !body.holdings.is_empty() {
+            holdings = body.holdings.clone();
+        }
+    } else {
+        let (valid_holdings, errors) = validate_holdings(&body.holdings);
+        if !errors.is_empty() {
+            return Err(ApiError::bad_request_errors(errors));
+        }
+        holdings = valid_holdings;
     }
 
     let mut snap = PortfolioSnapshotRecord {
@@ -795,6 +939,17 @@ pub async fn create_validated_snapshot(
         portfolio_id: portfolio_id.to_string(),
         as_of_date: body.as_of_date,
         holdings,
+        holdings_mode,
+        position_quantities,
+        positions,
+        reporting_currency,
+        nav,
+        gross_assets,
+        total_liabilities,
+        mark_prices,
+        fx_rates,
+        cash_flows: body.cash_flows,
+        valuation_manifest,
         notes: body.notes,
         created_at: Utc::now(),
         created_by: "admin".to_string(),

@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 
+use crate::analysis::{AnalysisRunRecord, AnalysisThreadRecord};
 use crate::curated::{CuratedManifest, CuratedSnapshotBundle};
 use crate::errors::Result;
 use crate::matrix::{CovarianceMatrix, EventReturnsMatrix, TimeSeriesMatrix};
@@ -538,6 +539,59 @@ pub trait PersistenceStore: Send + Sync {
         Err(crate::errors::NamiError::StoreUnavailable(
             "Personal wealth restore not supported by this store".to_string(),
         ))
+    }
+
+    // Durable immutable interactive analysis runs & cross-client threads (Phase 73)
+    async fn save_analysis_run(&self, _record: &AnalysisRunRecord) -> Result<String> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Interactive analysis runs not supported by this store".to_string(),
+        ))
+    }
+
+    async fn get_analysis_run(
+        &self,
+        _owner_id: &str,
+        _run_id: &str,
+    ) -> Result<Option<AnalysisRunRecord>> {
+        Ok(None)
+    }
+
+    async fn list_analysis_runs(
+        &self,
+        _owner_id: &str,
+        _analysis_id: Option<&str>,
+    ) -> Result<Vec<AnalysisRunRecord>> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_analysis_run(&self, _owner_id: &str, _run_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn save_analysis_thread(
+        &self,
+        _record: &AnalysisThreadRecord,
+        _expected_version: Option<u64>,
+    ) -> Result<AnalysisThreadRecord> {
+        Err(crate::errors::NamiError::StoreUnavailable(
+            "Interactive analysis threads not supported by this store".to_string(),
+        ))
+    }
+
+    async fn get_analysis_thread(
+        &self,
+        _owner_id: &str,
+        _analysis_id: &str,
+    ) -> Result<Option<AnalysisThreadRecord>> {
+        Ok(None)
+    }
+
+    async fn list_analysis_threads(&self, _owner_id: &str) -> Result<Vec<AnalysisThreadRecord>> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_analysis_thread(&self, _owner_id: &str, _analysis_id: &str) -> Result<()> {
+        Ok(())
     }
 }
 

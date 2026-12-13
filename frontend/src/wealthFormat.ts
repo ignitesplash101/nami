@@ -54,6 +54,15 @@ export function fmtPct(val: number | null | undefined, digits = 1, signed = fals
   return `${prefix}${(val * 100).toFixed(digits)}%`;
 }
 
+/** Precision-safe coverage/proxy share formatter: never rounds a non-zero small share (e.g. 0.4% or 0.04%) to "0%". */
+export function fmtCoveragePct(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(val)) return "—";
+  const pct = val * 100;
+  if (pct <= 1e-9) return "0%";
+  if (pct < 0.1) return "<0.1%";
+  return `${pct.toFixed(1)}%`;
+}
+
 export function fmtShares(val: number | null | undefined, signed = false): string {
   if (val == null || !Number.isFinite(val)) return "—";
   const abs = Math.abs(val);

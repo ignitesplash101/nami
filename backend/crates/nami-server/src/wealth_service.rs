@@ -44,8 +44,8 @@ use nami_llm::{
 };
 use nami_math::{
     compute_allocation_drift, compute_performance_analytics, revalidate_saved_optimization,
-    AccountCashSeed, ExecutablePlanInput, ExecutablePositionQuote, GroupWeightBound,
-    PerformanceInput,
+    AccountCashSeed, AccountLotQuote, ExecutablePlanInput, ExecutablePositionQuote,
+    GroupWeightBound, PerformanceInput,
 };
 
 use crate::context::RequestContext;
@@ -125,11 +125,63 @@ fn position_match_symbol(pos: &PositionRecord) -> String {
         .to_ascii_uppercase()
 }
 
-fn position_approx_equal(a: &PositionRecord, b: &PositionRecord) -> bool {
-    if position_match_symbol(a) != position_match_symbol(b) {
+fn position_compat_identity(p: &PositionRecord) -> (String, String, String) {
+    let inst = p
+        .instrument_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("id:{}", s.to_ascii_lowercase()))
+        .or_else(|| {
+            p.isin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("isin:{}", s.to_ascii_uppercase()))
+        })
+        .unwrap_or_else(|| format!("sym:{}", position_match_symbol(p)));
+    let ccy = p.currency.trim().to_ascii_uppercase();
+    let unit_key = format!(
+        "{:?}:{}",
+        p.input_mode,
+        (p.unit_multiplier * 1_000_000.0).round() as i64
+    );
+    (inst, ccy, unit_key)
+}
+
+fn position_compat_match(a: &PositionRecord, b: &PositionRecord) -> bool {
+    let (ia, ca, ua) = position_compat_identity(a);
+    let (ib, cb, ub) = position_compat_identity(b);
+    if ca != cb || ua != ub {
         return false;
     }
-    if (a.quantity - b.quantity).abs() > 1e-6 * (1.0 + a.quantity.abs().max(b.quantity.abs())) {
+    if let (Some(da), Some(db)) = (a.manual_valuation_date, b.manual_valuation_date) {
+        if da != db {
+            return false;
+        }
+    }
+    if ia == ib {
+        return true;
+    }
+    // Only allow symbol match when at least one side lacks explicit `instrument_id`/`isin`
+    // (never silently merge two positions with DIFFERENT explicit instrument IDs or ISINs!).
+    if (ia.starts_with("id:") && ib.starts_with("id:"))
+        || (ia.starts_with("isin:") && ib.starts_with("isin:"))
+    {
+        return false;
+    }
+    position_match_symbol(a) == position_match_symbol(b)
+}
+
+fn qty_approx_equal(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-6 * (1.0 + a.abs().max(b.abs()))
+}
+
+fn position_approx_equal(a: &PositionRecord, b: &PositionRecord) -> bool {
+    if !position_compat_match(a, b) {
+        return false;
+    }
+    if !qty_approx_equal(a.quantity, b.quantity) {
         return false;
     }
     if let (Some(av), Some(bv)) = (a.manual_market_value, b.manual_market_value) {
@@ -140,8 +192,40 @@ fn position_approx_equal(a: &PositionRecord, b: &PositionRecord) -> bool {
     true
 }
 
+/// Find a subset of `candidates` whose quantities sum to `target_qty` (exact subset-sum for <= 12 lots).
+fn find_exact_qty_subset(target_qty: f64, candidates: &[(usize, f64)]) -> Option<Vec<usize>> {
+    if candidates.len() < 2 {
+        return None;
+    }
+    let total: f64 = candidates.iter().map(|(_, q)| *q).sum();
+    if qty_approx_equal(target_qty, total) {
+        return Some(candidates.iter().map(|(i, _)| *i).collect());
+    }
+    if candidates.len() > 12 {
+        return None;
+    }
+    let max_mask = 1usize << candidates.len();
+    for mask in 1..max_mask {
+        if mask.count_ones() < 2 {
+            continue;
+        }
+        let mut sum = 0.0;
+        let mut idxs = Vec::new();
+        for (bit, &(orig_idx, q)) in candidates.iter().enumerate() {
+            if (mask & (1usize << bit)) != 0 {
+                sum += q;
+                idxs.push(orig_idx);
+            }
+        }
+        if qty_approx_equal(target_qty, sum) {
+            return Some(idxs);
+        }
+    }
+    None
+}
+
 /// Detect whether a candidate portfolio `cand` appears to be an untagged legacy aggregate snapshot
-/// mirroring >= 2 other source portfolios in `others` (each with >= 80% of its positions matched).
+/// mirroring >= 2 other source portfolios in `others` (either 1-to-1 OR aggregated across source accounts).
 fn detect_legacy_superset_sources<'a>(
     cand: &SavedPortfolioRecord,
     others: &[&'a SavedPortfolioRecord],
@@ -150,23 +234,43 @@ fn detect_legacy_superset_sources<'a>(
     if cand_pos.len() < 2 {
         return Vec::new();
     }
-    let mut matched_sources = Vec::new();
+    // Build combined source-symbol sums across all other eligible source portfolios so
+    // consolidated snapshots that pool multi-account holdings (e.g. 208+107+110 = 425) are detected!
+    let mut source_pos_all: Vec<(&SavedPortfolioRecord, Vec<PositionRecord>)> = Vec::new();
     for &src in others {
         if src.id == cand.id {
             continue;
         }
-        let src_pos = effective_positions_for_portfolio(src);
-        // A true aggregate/consolidated superset strictly contains MORE positions than each
-        // individual source account it combines; identical-size clones must not be misclassified.
-        if src_pos.is_empty() || cand_pos.len() <= src_pos.len() {
-            continue;
+        let sp = effective_positions_for_portfolio(src);
+        if !sp.is_empty() && cand_pos.len() > sp.len() {
+            source_pos_all.push((src, sp));
         }
+    }
+    let mut matched_sources = Vec::new();
+    for (src, src_pos) in &source_pos_all {
         let hits = src_pos
             .iter()
-            .filter(|sp| cand_pos.iter().any(|cp| position_approx_equal(cp, sp)))
+            .filter(|sp| {
+                // Direct 1-to-1 match OR aggregated sum across source accounts matches a snapshot row.
+                cand_pos.iter().any(|cp| {
+                    if position_approx_equal(cp, sp) {
+                        return true;
+                    }
+                    if !position_compat_match(cp, sp) {
+                        return false;
+                    }
+                    let sum_other: f64 = source_pos_all
+                        .iter()
+                        .flat_map(|(_, ps)| ps.iter())
+                        .filter(|op| position_compat_match(cp, op))
+                        .map(|op| op.quantity)
+                        .sum();
+                    qty_approx_equal(cp.quantity, sum_other)
+                })
+            })
             .count();
         if hits > 0 && (hits as f64) / (src_pos.len() as f64) >= 0.8 {
-            matched_sources.push(src);
+            matched_sources.push(*src);
         }
     }
     if matched_sources.len() >= 2 {
@@ -177,9 +281,9 @@ fn detect_legacy_superset_sources<'a>(
 }
 
 /// Returns `true` when an aggregate/reference snapshot carries explicit position-level lineage
-/// (`source_portfolio_id`, `lineage_key`, or matching `position_id`) covering every position
-/// that overlaps with `source_portfolios`, so source holdings can be deduplicated deterministically
-/// without guessing while retaining any unique snapshot-only balances (e.g. standalone JPY cash).
+/// (`source_portfolio_id`, `source_portfolio_ids`, `lineage_key`, or matching `position_id`)
+/// covering every position that overlaps with `source_portfolios` (both 1-to-1 and aggregated),
+/// so source holdings can be deduplicated deterministically while retaining unique snapshot-only balances.
 fn snapshot_has_clean_explicit_lineage(
     snap: &SavedPortfolioRecord,
     source_portfolios: &[&SavedPortfolioRecord],
@@ -213,15 +317,30 @@ fn snapshot_has_clean_explicit_lineage(
             || sp
                 .source_portfolio_id
                 .as_deref()
-                .is_some_and(|pid| source_pids.contains(pid));
+                .is_some_and(|pid| source_pids.contains(pid))
+            || sp
+                .source_portfolio_ids
+                .iter()
+                .any(|pid| source_pids.contains(pid.as_str()))
+            || sp
+                .source_position_ids
+                .iter()
+                .any(|pid| source_pos_ids.contains(pid));
         if linked {
             any_explicit_link = true;
             continue;
         }
-        // If an UNLINKED snapshot row duplicates a source holding, lineage is incomplete/ambiguous!
+        // If an UNLINKED snapshot row duplicates either a single source holding or the cross-account
+        // aggregate of source holdings, lineage is incomplete/ambiguous!
+        let compat_sum: f64 = all_source_positions
+            .iter()
+            .filter(|src_p| position_compat_match(sp, src_p))
+            .map(|src_p| src_p.quantity)
+            .sum();
         if all_source_positions
             .iter()
             .any(|src_p| position_approx_equal(sp, src_p))
+            || (compat_sum > 0.0 && qty_approx_equal(sp.quantity, compat_sum))
         {
             return false;
         }
@@ -249,6 +368,12 @@ fn estimate_unique_snapshot_value_hint(
     let mut sum = 0.0_f64;
     let mut found = false;
     for sp in effective_positions_for_portfolio(snap) {
+        let compat_cands: Vec<(usize, f64)> = source_positions
+            .iter()
+            .enumerate()
+            .filter(|(_, src_p)| position_compat_match(&sp, src_p))
+            .map(|(i, src_p)| (i, src_p.quantity))
+            .collect();
         let linked = source_pos_ids.contains(&sp.position_id)
             || sp.lineage_key.as_deref().is_some_and(|lk| {
                 source_lineage_keys.contains(lk.trim()) || source_pos_ids.contains(lk.trim())
@@ -257,9 +382,18 @@ fn estimate_unique_snapshot_value_hint(
                 .source_portfolio_id
                 .as_deref()
                 .is_some_and(|pid| source_pids.contains(pid))
+            || sp
+                .source_portfolio_ids
+                .iter()
+                .any(|pid| source_pids.contains(pid.as_str()))
+            || sp
+                .source_position_ids
+                .iter()
+                .any(|pid| source_pos_ids.contains(pid))
             || source_positions
                 .iter()
-                .any(|src_p| position_approx_equal(&sp, src_p));
+                .any(|src_p| position_approx_equal(&sp, src_p))
+            || find_exact_qty_subset(sp.quantity, &compat_cands).is_some();
         if !linked {
             found = true;
             if let Some(mv) = sp.manual_market_value {
@@ -961,6 +1095,14 @@ pub async fn resolve_selector(
                 .source_portfolio_id
                 .as_deref()
                 .is_some_and(|spid| included_source_pids.contains(spid))
+                || pos
+                    .source_portfolio_ids
+                    .iter()
+                    .any(|spid| included_source_pids.contains(spid))
+                || pos
+                    .source_position_ids
+                    .iter()
+                    .any(|spid| seen_pos_ids.contains(spid))
             {
                 continue;
             }
@@ -2042,7 +2184,7 @@ pub async fn compute_selector_performance(
         .iter()
         .map(String::as_str)
         .collect();
-    let scoped_txs: Vec<TransactionRecord> = all_txs
+    let mut scoped_txs: Vec<TransactionRecord> = all_txs
         .into_iter()
         .filter(|t| member_set.is_empty() || member_set.contains(t.portfolio_id.as_str()))
         .collect();
@@ -2056,6 +2198,66 @@ pub async fn compute_selector_performance(
             .map_err(map_store_error)?;
         for s in gsnaps {
             nav_obs.push((s.as_of_date, s.nav));
+        }
+    } else if let Some(ref pid) = selector.portfolio_id {
+        let psnaps = state
+            .store
+            .list_snapshots(pid)
+            .await
+            .map_err(map_store_error)?;
+        for s in psnaps {
+            if let Some(s_nav) = s.nav.filter(|v| v.is_finite() && *v > 0.0) {
+                let s_ccy = s
+                    .reporting_currency
+                    .as_deref()
+                    .unwrap_or(&val.reporting_currency)
+                    .to_ascii_uppercase();
+                let conv = if s_ccy.eq_ignore_ascii_case(&val.reporting_currency) {
+                    Some(1.0)
+                } else {
+                    val.fx_rates_to_reporting.get(&s_ccy).copied()
+                };
+                if let Some(fx) = conv {
+                    nav_obs.push((s.as_of_date, s_nav * fx));
+                }
+            }
+            // Fold explicit snapshot-recorded external cash flows (deposits/withdrawals/income)
+            // without fabricating any missing past transactions!
+            for (idx, cf) in s.cash_flows.iter().enumerate() {
+                let tx_kind = match cf.kind.trim().to_ascii_lowercase().as_str() {
+                    "deposit" => nami_core::wealth::TransactionKind::Deposit,
+                    "withdrawal" => nami_core::wealth::TransactionKind::Withdrawal,
+                    "dividend" => nami_core::wealth::TransactionKind::Dividend,
+                    "interest" => nami_core::wealth::TransactionKind::Interest,
+                    "fee" => nami_core::wealth::TransactionKind::Fee,
+                    "tax" => nami_core::wealth::TransactionKind::Tax,
+                    _ => nami_core::wealth::TransactionKind::Transfer,
+                };
+                let cf_id = format!("snapcf:{}:{idx}", s.id);
+                if !scoped_txs.iter().any(|t| t.id == cf_id) {
+                    scoped_txs.push(TransactionRecord {
+                        id: cf_id,
+                        portfolio_id: pid.clone(),
+                        position_id: None,
+                        instrument_id: None,
+                        ticker: format!("CASH-{}", cf.currency.to_ascii_uppercase()),
+                        kind: tx_kind,
+                        trade_date: cf.date,
+                        quantity: 0.0,
+                        price: None,
+                        gross_amount: cf.amount,
+                        fee: 0.0,
+                        tax: 0.0,
+                        currency: cf.currency.clone(),
+                        fx_rate_to_usd: None,
+                        account: None,
+                        notes: cf.notes.clone().unwrap_or_default(),
+                        source: Some("portfolio_snapshot".to_string()),
+                        idempotency_key: None,
+                        created_at: s.created_at,
+                    });
+                }
+            }
         }
     }
 
@@ -2585,11 +2787,17 @@ pub async fn run_wealth_optimization(
         );
     }
 
-    // Build live executable quotes map & per-account cash seeds (never cross-netting across accounts!).
+    // Build live executable quotes map & per-account cash seeds (never cross-netting across accounts
+    // and never pooling distinct accounts or distinct proxy-mapped instruments like ETH vs ETHX!).
     let mut quotes: IndexMap<String, ExecutablePositionQuote> = IndexMap::new();
     let mut weight_only_tickers: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut account_cash_seeds: IndexMap<String, AccountCashSeed> = IndexMap::new();
+    let allowed_tag_low: Vec<String> = hc
+        .optimize_only_tags
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .collect();
     for pos in &val.positions {
         let acct_key = pos
             .account
@@ -2621,6 +2829,47 @@ pub async fn run_wealth_optimization(
         } else {
             weight_only_tickers.remove(&tk);
         }
+        let lot_locked_wrapper = !preserve_lower.is_empty()
+            && (pos
+                .tax_wrapper
+                .as_deref()
+                .is_some_and(|w| preserve_lower.contains(&w.trim().to_ascii_lowercase()))
+                || pos
+                    .tags
+                    .iter()
+                    .any(|t| preserve_lower.contains(&t.trim().to_ascii_lowercase())));
+        let lot_locked_tags = !allowed_tag_low.is_empty()
+            && !pos.tags.iter().any(|t| {
+                let low = t.trim().to_ascii_lowercase();
+                allowed_tag_low.contains(&low)
+                    || low
+                        .split_once(':')
+                        .is_some_and(|(_, v)| allowed_tag_low.contains(&v.trim().to_string()))
+            });
+        let lot_locked = lot_locked_wrapper || lot_locked_tags;
+
+        let direct_lot = AccountLotQuote {
+            account: acct_key.clone(),
+            owner: pos.owner_label.clone(),
+            tax_wrapper: pos.tax_wrapper.clone(),
+            instrument_id: pos.instrument_id.clone(),
+            actual_ticker: tk.clone(),
+            instrument_name: pos.instrument_name.clone(),
+            currency: pos.original_currency.clone(),
+            mark_price_local: pos.current_price_local,
+            fx_rate_to_reporting: pos.fx_rate_to_reporting,
+            unit_multiplier: pos.unit_multiplier,
+            current_shares: if is_weight_only {
+                None
+            } else {
+                Some(pos.quantity)
+            },
+            current_mtm_reporting: pos.reporting_market_value.unwrap_or(0.0),
+            locked: lot_locked,
+            is_proxy_mapped: false,
+            proxy_weight: 1.0,
+        };
+
         let entry = quotes
             .entry(tk.clone())
             .or_insert_with(|| ExecutablePositionQuote {
@@ -2635,6 +2884,7 @@ pub async fn run_wealth_optimization(
                 account_scope: Some(acct_key.clone()),
                 owner_scope: pos.owner_label.clone(),
                 binding_constraints: binding_by_ticker.get(&tk).cloned().unwrap_or_default(),
+                account_lots: Vec::new(),
             });
         if !is_weight_only {
             entry.current_shares = Some(entry.current_shares.unwrap_or(0.0) + pos.quantity);
@@ -2642,10 +2892,13 @@ pub async fn run_wealth_optimization(
         entry.current_mtm_reporting = Some(
             entry.current_mtm_reporting.unwrap_or(0.0) + pos.reporting_market_value.unwrap_or(0.0),
         );
+        if tk != CASH_TICKER {
+            entry.account_lots.push(direct_lot);
+        }
 
-        // Also register proxy risk tickers (e.g. ACWI for Rakuten AC, EFA for DC Foreign Equity)
-        // linked to the actual position's account & owner so per-account funding tracks proxied
-        // fund/pension sells accurately without fabricating ETF share counts for manual assets.
+        // Register proxy risk tickers (e.g. ETHX-USD -> ETH-USD, ACWI for Rakuten AC, EFA for DC Pension)
+        // as distinct `AccountLotQuote` entries carrying the actual instrument's ticker, ID, price,
+        // units, and account — NEVER merging ETHX token units onto direct ETH-USD!
         if pos.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::ProxyModeled {
             let proxy_entries = risk_proxy_entries_for_position(pos);
             let is_single_proxy = proxy_entries.len() == 1;
@@ -2653,6 +2906,36 @@ pub async fn run_wealth_optimization(
                 if ptk.eq_ignore_ascii_case(&tk) || ptk == CASH_TICKER {
                     continue;
                 }
+                let proxy_lot = AccountLotQuote {
+                    account: acct_key.clone(),
+                    owner: pos.owner_label.clone(),
+                    tax_wrapper: pos.tax_wrapper.clone(),
+                    instrument_id: pos.instrument_id.clone(),
+                    actual_ticker: tk.clone(),
+                    instrument_name: pos.instrument_name.clone(),
+                    currency: pos.original_currency.clone(),
+                    mark_price_local: if is_single_proxy {
+                        pos.current_price_local
+                    } else {
+                        None
+                    },
+                    fx_rate_to_reporting: pos.fx_rate_to_reporting,
+                    unit_multiplier: if is_single_proxy {
+                        pos.unit_multiplier
+                    } else {
+                        1.0
+                    },
+                    current_shares: if is_single_proxy && pos.current_price_local.is_some() {
+                        Some(pos.quantity)
+                    } else {
+                        None
+                    },
+                    current_mtm_reporting: pos.reporting_market_value.unwrap_or(0.0) * frac,
+                    locked: lot_locked,
+                    is_proxy_mapped: true,
+                    proxy_weight: frac,
+                };
+                let already_existed = quotes.contains_key(&ptk);
                 let p_entry =
                     quotes
                         .entry(ptk.clone())
@@ -2684,15 +2967,20 @@ pub async fn run_wealth_optimization(
                                 .get(&ptk)
                                 .cloned()
                                 .unwrap_or_default(),
+                            account_lots: Vec::new(),
                         });
-                if is_single_proxy && pos.current_price_local.is_some() {
+                // Never merge a proxy-mapped instrument's token units into a distinct direct instrument's share count!
+                if !already_existed && is_single_proxy && pos.current_price_local.is_some() {
                     p_entry.current_shares =
                         Some(p_entry.current_shares.unwrap_or(0.0) + pos.quantity);
+                } else if already_existed {
+                    p_entry.current_shares = None;
                 }
                 p_entry.current_mtm_reporting = Some(
                     p_entry.current_mtm_reporting.unwrap_or(0.0)
                         + pos.reporting_market_value.unwrap_or(0.0) * frac,
                 );
+                p_entry.account_lots.push(proxy_lot);
             }
         }
     }
@@ -2761,6 +3049,7 @@ pub async fn run_wealth_optimization(
                                     account_scope: None,
                                     owner_scope: None,
                                     binding_constraints: Vec::new(),
+                                    account_lots: Vec::new(),
                                 },
                             );
                         }
@@ -2770,7 +3059,15 @@ pub async fn run_wealth_optimization(
         }
     }
 
-    let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied().unwrap_or(1.0);
+    let usd_to_rep_opt = if val.reporting_currency.eq_ignore_ascii_case("USD") {
+        Some(1.0)
+    } else {
+        val.fx_rates_to_reporting
+            .get("USD")
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+    };
+    let usd_to_rep = usd_to_rep_opt.unwrap_or(1.0);
     let min_trade_rep = hc.min_trade_amount_usd.unwrap_or(25.0) * usd_to_rep;
     let is_hypothetical_weights = !val.positions.is_empty()
         && val
@@ -2786,6 +3083,7 @@ pub async fn run_wealth_optimization(
     let exec_input = ExecutablePlanInput {
         reporting_currency: val.reporting_currency.clone(),
         current_nav_reporting: nav_reporting,
+        usd_to_reporting_rate: usd_to_rep_opt,
         rounding_mode,
         min_trade_amount_reporting: min_trade_rep,
         quotes,
@@ -3432,8 +3730,15 @@ pub async fn generate_household_report(
         None
     };
 
-    let summary_text = format!(
-        "{} ({}): NAV {:.2} {} (Assets {:.2}, Liabilities {:.2}, Cash {:.2}, Daily P&L {}, Pricing coverage {:.0}%, Risk modeled {:.0}%).",
+    let priced_pct = (val.coverage.directly_priced_weight
+        + val.coverage.manually_valued_weight
+        + val.coverage.cash_par_weight)
+        * 100.0;
+    let direct_pct = val.coverage.direct_modeled_weight * 100.0;
+    let proxy_pct = val.coverage.proxy_modeled_weight * 100.0;
+    let unmodeled_pct = val.coverage.unmodeled_weight * 100.0;
+    let mut summary_lines = vec![format!(
+        "{} ({}): NAV {:.2} {} (Assets {:.2}, Liabilities {:.2}, Native Cash {:.2}, Invested {:.2}, Daily P&L {}, Valued-row coverage {:.1}%, Direct modeled {:.1}%, Proxy modeled {:.1}%, Unmodeled {:.1}%).",
         val.scope_label,
         val.as_of_date,
         val.nav,
@@ -3441,15 +3746,66 @@ pub async fn generate_household_report(
         val.gross_assets,
         val.total_liabilities,
         val.cash_balance,
+        val.invested_balance,
         val.daily_pnl
             .map(|d| format!("{d:+.2} {}", val.reporting_currency))
             .unwrap_or_else(|| "n/a".to_string()),
-        (val.coverage.directly_priced_weight
-            + val.coverage.manually_valued_weight
-            + val.coverage.cash_par_weight)
-            * 100.0,
-        (val.coverage.direct_modeled_weight + val.coverage.proxy_modeled_weight) * 100.0,
-    );
+        priced_pct,
+        direct_pct,
+        proxy_pct,
+        unmodeled_pct,
+    )];
+    if val.valuation_unresolved {
+        summary_lines.push(format!(
+            "UNRESOLVED HOUSEHOLD OVERLAP: {} conflict(s) detected; verify lineage before relying on consolidated totals.",
+            val.aggregation_conflicts.len()
+        ));
+    }
+    if val.coverage.unknown_value_count > 0 || val.coverage.missing_price_count > 0 {
+        let missing_tickers: Vec<&str> = val
+            .positions
+            .iter()
+            .filter(|p| p.pricing_status == nami_core::wealth::PricingStatus::Missing)
+            .map(|p| p.ticker.as_str())
+            .collect();
+        summary_lines.push(format!(
+            "Incomplete valuation: {} unknown-value / {} missing-price position(s) excluded from valued-row denominator{}.",
+            val.coverage.unknown_value_count,
+            val.coverage.missing_price_count,
+            if missing_tickers.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", missing_tickers.join(", "))
+            }
+        ));
+    }
+    if val.coverage.stale_price_count > 0 {
+        let stale_tickers: Vec<&str> = val
+            .positions
+            .iter()
+            .filter(|p| p.pricing_status == nami_core::wealth::PricingStatus::Stale)
+            .map(|p| p.ticker.as_str())
+            .collect();
+        summary_lines.push(format!(
+            "Stale prices ({}): {}.",
+            val.coverage.stale_price_count,
+            if stale_tickers.is_empty() {
+                "see run manifest".to_string()
+            } else {
+                stale_tickers.join(", ")
+            }
+        ));
+    }
+    if let Some(ref m) = val.run_manifest {
+        summary_lines.push(format!(
+            "Provenance: pricing {} · FX {} · factor window {} · basis {}.",
+            m.effective_pricing_date.as_deref().unwrap_or("n/a"),
+            m.effective_fx_date.as_deref().unwrap_or("n/a"),
+            m.effective_factor_date.as_deref().unwrap_or("n/a"),
+            m.holdings_basis
+        ));
+    }
+    let summary_text = summary_lines.join("\n");
 
     Ok(json!({
         "summary": summary_text,
@@ -3586,6 +3942,7 @@ async fn plan_household_migration(
     //    - Extract any unique snapshot-only balances (e.g. standalone JPY cash) into a clean
     //      dedicated source portfolio AND link the snapshot copy back to it so adding/removing
     //      the reference view NEVER duplicates or drops balances!
+    let mut uncertain_rows: Vec<HouseholdMigrationChange> = Vec::new();
     for snap in &snapshot_portfolios {
         let mut snap_updated = (*snap).clone();
         let mut snap_positions = effective_positions_for_portfolio(snap);
@@ -3608,7 +3965,8 @@ async fn plan_household_migration(
             });
         }
 
-        // Track already-claimed source position IDs so distinct lots match 1-to-1.
+        // Track already-claimed source position IDs so distinct lots match deterministically
+        // both 1-to-1 AND across aggregated multi-account holdings (Blocker B).
         let mut claimed_source_pos: HashSet<String> = HashSet::new();
         for sp in &mut snap_positions {
             if let Some(prop) = detect_legacy_fx_cash_workaround(sp, &snap.id, &snap.name) {
@@ -3639,11 +3997,15 @@ async fn plan_household_migration(
                 snap_modified = true;
             }
 
-            // Already explicitly linked to an active source account?
-            let already_linked = sp
+            // Already explicitly linked to active source account(s)?
+            let already_linked = (sp
                 .source_portfolio_id
                 .as_deref()
                 .is_some_and(|sid| source_portfolios.iter().any(|s| s.id == sid))
+                || sp
+                    .source_portfolio_ids
+                    .iter()
+                    .any(|sid| source_portfolios.iter().any(|s| s.id == *sid)))
                 && sp
                     .lineage_key
                     .as_deref()
@@ -3652,7 +4014,7 @@ async fn plan_household_migration(
                 continue;
             }
 
-            // Match against source catalog by position_id, lineage_key, or exact (symbol, qty).
+            // Pass 1: 1-to-1 match against unclaimed source catalog by position_id, lineage_key, or exact (compat, qty).
             if let Some((src_pid, src_pname, src_pos)) =
                 source_catalog.iter().find(|(_, _, src_p)| {
                     !claimed_source_pos.contains(&src_p.position_id)
@@ -3672,6 +4034,12 @@ async fn plan_household_migration(
                     .clone()
                     .unwrap_or_else(|| format!("lin:{src_pid}:{}", src_pos.position_id));
                 sp.source_portfolio_id = Some(src_pid.clone());
+                if !sp.source_portfolio_ids.contains(src_pid) {
+                    sp.source_portfolio_ids.push(src_pid.clone());
+                }
+                if !sp.source_position_ids.contains(&src_pos.position_id) {
+                    sp.source_position_ids.push(src_pos.position_id.clone());
+                }
                 sp.lineage_key = Some(lk.clone());
                 snap_modified = true;
 
@@ -3704,8 +4072,99 @@ async fn plan_household_migration(
                     position_id: Some(sp.position_id.clone()),
                     retained_value_hint: None,
                 });
+                continue;
+            }
+
+            // Pass 2: Cross-account aggregated match (same instrument identity, currency, unit basis,
+            // and compatible date). Never silently merge unrelated instruments by ticker.
+            let compat_cands: Vec<(usize, f64)> = source_catalog
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, src_p))| {
+                    !claimed_source_pos.contains(&src_p.position_id)
+                        && position_compat_match(sp, src_p)
+                })
+                .map(|(idx, (_, _, src_p))| (idx, src_p.quantity))
+                .collect();
+
+            if let Some(matched_idxs) = find_exact_qty_subset(sp.quantity, &compat_cands) {
+                let mut matched_pids: Vec<String> = Vec::new();
+                let mut matched_pos_ids: Vec<String> = Vec::new();
+                let mut matched_parts: Vec<String> = Vec::new();
+                for &idx in &matched_idxs {
+                    let (src_pid, src_pname, src_pos) = &source_catalog[idx];
+                    claimed_source_pos.insert(src_pos.position_id.clone());
+                    overlap_source_ids.insert(src_pid.clone());
+                    if !matched_pids.contains(src_pid) {
+                        matched_pids.push(src_pid.clone());
+                    }
+                    matched_pos_ids.push(src_pos.position_id.clone());
+                    matched_parts.push(format!("{src_pname} ({:.4})", src_pos.quantity));
+                }
+                duplicate_positions_detected += 1;
+                let lk = sp.lineage_key.clone().unwrap_or_else(|| {
+                    format!(
+                        "lin:agg:{}:{}",
+                        position_match_symbol(sp).to_ascii_lowercase(),
+                        sp.position_id
+                    )
+                });
+                sp.source_portfolio_id = matched_pids.first().cloned();
+                sp.source_portfolio_ids = matched_pids.clone();
+                sp.source_position_ids = matched_pos_ids.clone();
+                sp.lineage_key = Some(lk.clone());
+                snap_modified = true;
+
+                changes.push(HouseholdMigrationChange {
+                    kind: "link_aggregated_position_lineage".to_string(),
+                    portfolio_id: snap.id.clone(),
+                    portfolio_name: snap.name.clone(),
+                    summary: format!(
+                        "Link aggregated '{}' ({:.4}) in '{}' across {} source lot(s): {} via lineage_key '{}'.",
+                        sp.ticker,
+                        sp.quantity,
+                        snap.name,
+                        matched_pos_ids.len(),
+                        matched_parts.join(" + "),
+                        lk
+                    ),
+                    position_id: Some(sp.position_id.clone()),
+                    retained_value_hint: None,
+                });
+            } else if !compat_cands.is_empty() {
+                // Ambiguous partial overlap (symbol/currency matches source accounts, but quantities do
+                // NOT reconcile): require explicit operator review rather than silently misclassifying
+                // the full gross balance as unique or discarding it.
+                let source_sum: f64 = compat_cands.iter().map(|(_, q)| *q).sum();
+                let delta = sp.quantity - source_sum;
+                let note = HouseholdMigrationChange {
+                    kind: "uncertain_quantity_mismatch".to_string(),
+                    portfolio_id: snap.id.clone(),
+                    portfolio_name: snap.name.clone(),
+                    summary: format!(
+                        "Review required: '{}' in '{}' has {:.4} units vs aggregated source total {:.4} across {} account lot(s) (delta {:+.4}); not auto-extracted.",
+                        sp.ticker,
+                        snap.name,
+                        sp.quantity,
+                        source_sum,
+                        compat_cands.len(),
+                        delta
+                    ),
+                    position_id: Some(sp.position_id.clone()),
+                    retained_value_hint: sp.manual_market_value,
+                };
+                uncertain_rows.push(note.clone());
+                conflicts.push(AggregationConflict {
+                    kind: "uncertain_snapshot_quantity_mismatch".to_string(),
+                    portfolio_ids: vec![snap.id.clone()],
+                    portfolio_names: vec![snap.name.clone()],
+                    ticker: Some(sp.ticker.clone()),
+                    detail: note.summary,
+                    unique_retained_value_hint: None,
+                    recommended_action: "Verify lot quantities and valuation dates across accounts before applying migration.".to_string(),
+                });
             } else {
-                // Unique snapshot-only position (e.g. 100,000 JPY standalone cash) — preserve it!
+                // Truly unique snapshot-only balance (e.g. standalone JPY cash deposit) — preserve it!
                 unique_snapshot_positions_preserved += 1;
                 let lk = sp
                     .lineage_key
@@ -3715,6 +4174,8 @@ async fn plan_household_migration(
                 let mut extracted = sp.clone();
                 extracted.position_id = format!("pos_standalone_{}", sp.position_id);
                 extracted.source_portfolio_id = None;
+                extracted.source_portfolio_ids.clear();
+                extracted.source_position_ids.clear();
                 extracted.lineage_key = Some(lk.clone());
                 extracted.updated_at = Utc::now();
                 let val_hint = extracted.manual_market_value.or_else(|| {
@@ -3781,7 +4242,114 @@ async fn plan_household_migration(
         }
     }
 
-    let already_clean = changes.is_empty();
+    // Estimate before/after MTM NAV reconciliation in the household's primary reporting currency
+    // so dry-run previews show exact source NAV + unique snapshot cash = reconciled NAV vs naive total.
+    let rep_ccy = source_portfolios
+        .iter()
+        .chain(snapshot_portfolios.iter())
+        .find_map(|p| p.reporting_currency.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "USD".to_string());
+    let custom_insts = state.store.list_instruments().await.unwrap_or_default();
+    let preview_as_of = latest_market_date();
+    let mk_opts = |label: &str| MtmOptions {
+        reporting_currency: rep_ccy.clone(),
+        as_of_date: preview_as_of,
+        scope_label: label.to_string(),
+        scope_kind: "migration_preview".to_string(),
+        include_proxies: true,
+        hypothetical_nav_reporting: None,
+        manual_fx_usd_per_unit: HashMap::new(),
+        requested_as_of_date: None,
+        holdings_basis: None,
+        holdings_snapshot_id: None,
+        holdings_as_of_date: None,
+        curated_snapshot_as_of: None,
+        valuation_unresolved: false,
+        aggregation_conflicts: Vec::new(),
+    };
+    let source_items: Vec<PositionContext> = source_catalog
+        .iter()
+        .map(|(pid, pname, pos)| PositionContext {
+            portfolio_id: pid.clone(),
+            portfolio_name: pname.clone(),
+            portfolio_tags: Vec::new(),
+            position: pos.clone(),
+            lineage_note: None,
+        })
+        .collect();
+    let unique_items: Vec<PositionContext> = extracted_unique_positions
+        .iter()
+        .map(|(spid, pos)| PositionContext {
+            portfolio_id: spid.clone(),
+            portfolio_name: "Standalone Cash & Balances".to_string(),
+            portfolio_tags: Vec::new(),
+            position: pos.clone(),
+            lineage_note: None,
+        })
+        .collect();
+    let mut naive_items = source_items.clone();
+    for snap in &snapshot_portfolios {
+        for pos in effective_positions_for_portfolio(snap) {
+            naive_items.push(PositionContext {
+                portfolio_id: snap.id.clone(),
+                portfolio_name: snap.name.clone(),
+                portfolio_tags: snap.tags.clone(),
+                position: pos,
+                lineage_note: None,
+            });
+        }
+    }
+    let source_nav_reporting = if source_items.is_empty() {
+        None
+    } else {
+        evaluate_positions_mtm(
+            &source_items,
+            &custom_insts,
+            &[],
+            state.deps.market.as_ref(),
+            &mk_opts("Sources"),
+        )
+        .await
+        .ok()
+        .map(|v| v.nav)
+    };
+    let unique_snapshot_nav_reporting = if unique_items.is_empty() {
+        Some(0.0)
+    } else {
+        evaluate_positions_mtm(
+            &unique_items,
+            &custom_insts,
+            &[],
+            state.deps.market.as_ref(),
+            &mk_opts("Unique Snapshot Balances"),
+        )
+        .await
+        .ok()
+        .map(|v| v.nav)
+    };
+    let before_naive_nav_reporting = if naive_items.is_empty() {
+        None
+    } else {
+        evaluate_positions_mtm(
+            &naive_items,
+            &custom_insts,
+            &[],
+            state.deps.market.as_ref(),
+            &mk_opts("Naive Combined"),
+        )
+        .await
+        .ok()
+        .map(|v| v.nav)
+    };
+    let after_reconciled_nav_reporting = match (source_nav_reporting, unique_snapshot_nav_reporting)
+    {
+        (Some(s), Some(u)) => Some(s + u),
+        (Some(s), None) => Some(s),
+        _ => None,
+    };
+
+    let already_clean = changes.is_empty() && uncertain_rows.is_empty();
     let report = HouseholdMigrationReport {
         dry_run: true,
         backup_id: None,
@@ -3793,6 +4361,12 @@ async fn plan_household_migration(
         conflicts,
         changes,
         already_clean,
+        before_naive_nav_reporting,
+        source_nav_reporting,
+        unique_snapshot_nav_reporting,
+        after_reconciled_nav_reporting,
+        reporting_currency: Some(rep_ccy),
+        uncertain_rows,
     };
 
     Ok(PlannedHouseholdMigration {

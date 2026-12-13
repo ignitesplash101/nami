@@ -9,7 +9,7 @@
 ## Endpoints & Protocol
 
 - **MCP endpoint:** `https://<your-nami-host>/mcp`
-  - **Transport:** Streamable HTTP (JSON-RPC 2.0 over `POST /mcp` — max 1 MiB body, max 16 requests per batch, per-IP rate-limited, strict same-origin `Origin` check against DNS rebinding returning `403`, optional bounded SSE `GET /mcp` with max 4 concurrent streams and 120s finite lifetime, `DELETE /mcp`, `OPTIONS /mcp`)
+  - **Transport:** Streamable HTTP (JSON-RPC 2.0 over `POST /mcp` — max 1 MiB body, max 16 requests per batch, per-IP rate-limited, strict same-origin `Origin` check against DNS rebinding returning `403`, optional bounded SSE `GET /mcp` with max 16 concurrent streams, 4 heartbeat ticks, and `Retry-After: 5` on saturation, `DELETE /mcp`, `OPTIONS /mcp`)
   - **Protocol revisions:** `2025-06-18` (default) and `2025-03-26`
   - **Long-running tools:** When clients advertise `Accept: text/event-stream`, long compute calls stream SSE with 5-second `: keepalive` heartbeats so reverse proxies never drop grounded LLM runs.
 - **OAuth 2.1 & Discovery metadata:**
@@ -58,7 +58,7 @@ Remote MCP clients cache `initialize` and `tools/list` metadata per connector re
 
 ---
 
-## Tool Catalog (39 Tools Full Deploy — 34 Core/Wealth + 5 Predictive Stress VaR/ES; `serverInfo.version = "0.3.0"`)
+## Tool Catalog (45 Tools Full Deploy — 34 Core/Wealth + 5 Predictive Stress VaR/ES + 6 Interactive Analysis; `serverInfo.version = "0.3.0"`)
 
 Every analytical tool accepts the unified server-side selector (`portfolio_id`, `group_id`, `portfolio_ids`, `dynamic_group_id`, `tag_filter`, `position_ids`, `snapshot_id`, `portfolio_key`, `portfolio_holdings`, `reporting_currency`, `as_of_date`, `include_proxies`).
 
@@ -128,6 +128,18 @@ Hidden from `tools/list` and blocked on direct calls whenever `PREDICTIVE_STRESS
 | `record_predictive_stress_outcome` | `analytics:run` | **No ($0)** | Record realized 1-week portfolio loss against a saved forecast to update walk-forward Wilson CIs & breach clustering |
 
 See [docs/predictive-stress-testing.md](predictive-stress-testing.md), [docs/personal-wealth.md](personal-wealth.md), [docs/feature-parity-matrix.md](feature-parity-matrix.md), and [docs/security-operations.md](security-operations.md) for the complete operating runbooks, parity matrix, and security controls.
+
+### Interactive Portfolio Analysis & MCP Apps UI (`INTERACTIVE_ANALYSIS_ENABLED=true` in prod deploy)
+Hidden from `tools/list` and `resources/list` and blocked on direct calls whenever `INTERACTIVE_ANALYSIS_ENABLED=false`. Adds **6 cohesive admin-only tools** backed by durable immutable `analysis_runs` / `analysis_threads` and Nami's single quantitative engine, plus the self-contained zero-external-CSP MCP Apps UI resource **`ui://nami/analysis-chart.html`** (`mimeType: "text/html;profile=mcp-app"`, `_meta.ui.csp` with empty `connectDomains`/`resourceDomains`/`frameDomains`) for inline interactive SVG charts (`nami-chart-v1`) in MCP Apps hosts alongside accessible Markdown table fallbacks for text-only clients:
+
+| Tool | Scope | Paid AI? | Purpose |
+| --- | --- | --- | --- |
+| `ask_analysis` | `analytics:run` | **No ($0)** (unless `allow_paid_review=true`) | Open-ended EN/JA portfolio investigation: explain risk/P&L with traceable formulas, switch charts or presentation currency (without mutating holdings/shocks), branch native-unit shock edits with locks, generate 5×5 two-factor heatmaps, diagnose turnover infeasibility, undo, or continue cross-client threads (`analysis_id` / `run_id`) |
+| `visualize_analysis` | `analytics:run` | **No ($0)** | Render any of 8 `nami-chart-v1` views (`pnl_waterfall`, `risk_vs_capital_scatter`, `scenario_comparison`, `sensitivity_heatmap`, `loss_distribution`, `risk_turnover_frontier`, `allocation_liquidity`, `nav_drawdown`) in the inline MCP Apps widget (`_meta.chart_spec`) with PNG/CSV/Table/Open-in-Nami deep link |
+| `review_analysis` | `analytics:run` | **No ($0)** (`deterministic`/`estimate`) · **Yes** (`gemini`) | Run `$0` deterministic assumption checks & preflight quote, or explicit single-attempt bounded Gemini critique on strictly redacted market-only context (zero holdings/balances/PII, lock/range/registry validated, double-click deduplicated) |
+| `rerun_analysis` | `analytics:run` | **No ($0)** (`replay`/`branch`/`refresh`) · **Yes** (`review_and_rerun`) | Exact `$0` pinned replay, validated child branch from overrides/heatmap cell, explicit latest-price refresh, or bounded 1-step Check-and-Rerun keeping locks |
+| `get_analysis` | `portfolio:read` | **No ($0)** | Inspect threads, immutable runs, lineage, reviews, or live catalog diagnostics (`action="diagnostics"` returning `ANALYSIS_CATALOG_VERSION` and advertised tool counts) |
+| `compare_analyses` | `analytics:run` | **No ($0)** | Side-by-side matched-scale comparison across 2+ immutable runs (`run_ids`) with currency P&L, `%` / `pp` deltas, and driver diffs |
 
 ### Admin-Only Personal Financial Planning (`PERSONAL_WEALTH_ENABLED`, default `false`)
 Hidden from `tools/list`, `resources/list`, and `prompts/list` and blocked on direct calls whenever `PERSONAL_WEALTH_ENABLED=false` (independent of `PREDICTIVE_STRESS_ENABLED`). Across all 4 flag combinations at server version `0.3.0`, `tools/list` exposes `34` (both off), `39` (Predictive Stress on), `54` (Personal Wealth on), or `59` (both on) tools. When enabled, Personal Wealth adds **20 zero-AI tools**, **4 static resources** (`nami://wealth/{overview,balance-sheet,goals,plans}`), and **1 workflow prompt** (`household_wealth_review`), with dual-check OAuth scope enforcement (`portfolio:read` plus the action's least-privilege scope):

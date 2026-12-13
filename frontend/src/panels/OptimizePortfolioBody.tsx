@@ -879,6 +879,8 @@ export default function OptimizePortfolioBody({
           marginal_risk: base?.marginal_risk ?? 0,
           implied_return_annual: base?.implied_return_annual ?? 0,
           notional_delta_usd: navForUsd != null ? navForUsd * dw : null,
+          notional_delta_reporting:
+            result.portfolio_nav != null ? result.portfolio_nav * dw : base?.notional_delta_reporting ?? null,
           action: deriveTradeAction(cw, ow, isCand),
           is_candidate: isCand
         };
@@ -927,7 +929,7 @@ export default function OptimizePortfolioBody({
         holdings: activeHoldings,
         benchmark: result.benchmark_ticker,
         default_nav: result.portfolio_nav,
-        reporting_currency: "USD",
+        reporting_currency: result.reporting_currency || currency || "USD",
         tags: ["optimized", result.goal]
       });
       setSaveNotice(
@@ -1613,20 +1615,26 @@ export default function OptimizePortfolioBody({
                             ? "手動調整案（自動適用されません）:"
                             : "Manual adjustment options (never auto-applied):"}
                         </span>
-                        {gap != null && minTo != null ? (
-                          <button
-                            type="button"
-                            className="ghost-button opt-mini-btn"
-                            onClick={() => {
-                              setMaxTurnoverPct((minTo * 100).toFixed(2));
-                              setInputsChanged(true);
-                            }}
-                          >
-                            {lang === "ja"
-                              ? `回転率上限を ${(minTo * 100).toFixed(2)}% に設定`
-                              : `Set turnover cap to ${(minTo * 100).toFixed(2)}%`}
-                          </button>
-                        ) : null}
+                        {gap != null && minTo != null ? (() => {
+                          const sugPct =
+                            result.suggested_min_turnover != null
+                              ? (result.suggested_min_turnover * 100).toFixed(2)
+                              : (Math.ceil(minTo * 10_000 - 1e-9) / 100).toFixed(2);
+                          return (
+                            <button
+                              type="button"
+                              className="ghost-button opt-mini-btn"
+                              onClick={() => {
+                                setMaxTurnoverPct(sugPct);
+                                setInputsChanged(true);
+                              }}
+                            >
+                              {lang === "ja"
+                                ? `回転率上限を ${sugPct}% に設定`
+                                : `Set turnover cap to ${sugPct}%`}
+                            </button>
+                          );
+                        })() : null}
                         {effMaxW != null && curMaxW > effMaxW + 1e-4 ? (
                           <button
                             type="button"
@@ -1707,11 +1715,17 @@ export default function OptimizePortfolioBody({
             const shownCostBps = isFrontierPreview
               ? shownTurnover * tcNum
               : result.estimated_cost_bps;
-            const shownCostUsd = isFrontierPreview
+            const shownCostRep = isFrontierPreview
               ? result.portfolio_nav != null
                 ? result.portfolio_nav * (shownCostBps / 10_000)
                 : null
-              : result.estimated_cost_usd;
+              : result.estimated_cost_reporting ?? result.estimated_cost_usd;
+            const costCcy =
+              result.estimated_cost_reporting != null && result.reporting_currency
+                ? result.reporting_currency
+                : result.reporting_currency && isFrontierPreview
+                  ? result.reporting_currency
+                  : "USD";
 
             return (
               <div className="opt-kpi-grid">
@@ -1799,12 +1813,17 @@ export default function OptimizePortfolioBody({
                   </div>
                   <span className="opt-kpi-delta">
                     {shownCostBps.toFixed(1)} bps
-                    {shownCostUsd != null
+                    {shownCostRep != null
                       ? ` · ${
-                          result.reporting_currency && result.reporting_currency !== "USD"
-                            ? fmtSignedMoney(-shownCostUsd, result.reporting_currency)
-                            : formatSignedCurrency(-shownCostUsd * fxScale, currency)
+                          costCcy !== "USD"
+                            ? fmtSignedMoney(-shownCostRep, costCcy)
+                            : formatSignedCurrency(-shownCostRep * fxScale, currency)
                         }`
+                      : ""}
+                    {!isFrontierPreview &&
+                    result.estimated_cost_usd != null &&
+                    costCcy !== "USD"
+                      ? ` (${formatSignedCurrency(-result.estimated_cost_usd, "USD")})`
                       : ""}
                   </span>
                 </div>
@@ -2196,7 +2215,8 @@ export default function OptimizePortfolioBody({
                       optimized_risk_share: 0,
                       marginal_risk: 0,
                       implied_return_annual: 0,
-                      notional_delta_usd: pr.trade_amount_reporting ?? null,
+                      notional_delta_usd: null,
+                      notional_delta_reporting: pr.trade_amount_reporting ?? null,
                       action: pr.action,
                       is_candidate: false
                     });
@@ -2351,10 +2371,10 @@ export default function OptimizePortfolioBody({
                               <td className="num">
                                 {ex?.trade_amount_reporting != null
                                   ? fmtSignedMoney(ex.trade_amount_reporting, planCcy)
-                                  : row.notional_delta_usd != null
-                                    ? result.reporting_currency && result.reporting_currency !== "USD"
-                                      ? fmtSignedMoney(row.notional_delta_usd, result.reporting_currency)
-                                      : formatSignedCurrency(row.notional_delta_usd * fxScale, currency)
+                                  : row.notional_delta_reporting != null && result.reporting_currency
+                                    ? fmtSignedMoney(row.notional_delta_reporting, result.reporting_currency)
+                                    : row.notional_delta_usd != null
+                                      ? formatSignedCurrency(row.notional_delta_usd * fxScale, currency)
                                     : "—"}
                               </td>
                             ) : null}

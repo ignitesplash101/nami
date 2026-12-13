@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use nami_core::errors::{NamiError, Result};
 use nami_core::schemas::{
     InterestFeature, MetricsDay, MetricsErrorCount, MetricsInterestCount, MetricsKeyCount,
-    MetricsPathCount, MetricsTotals,
+    MetricsPathCount, MetricsRouteStats, MetricsTotals,
 };
 use nami_core::traits::AccessTokenProvider;
 use serde::{Deserialize, Serialize};
@@ -18,8 +18,14 @@ pub const MAX_LOG_ENTRIES: usize = 20_000;
 pub const LOG_RETENTION_DAYS: usize = 30;
 
 /// Streaming endpoints excluded from latency percentiles (sorted lexicographically).
-pub const LATENCY_EXCLUDED_PATHS: [&str; 2] = [
+pub const LATENCY_EXCLUDED_PATHS: [&str; 8] = [
+    "/api/portfolios/events-replay-stream",
+    "/api/portfolios/optimize-stream",
+    "/api/portfolios/profile-stream",
+    "/api/portfolios/stress-pack-stream",
+    "/api/scenarios/adjust-shocks-stream",
     "/api/scenarios/decompose-stream",
+    "/api/scenarios/horizon-path-stream",
     "/api/scenarios/run-stream",
 ];
 
@@ -39,7 +45,9 @@ const CLOUD_LOGGING_PAGE_SIZE: usize = 1000;
 pub struct LogEntry {
     pub day: String,
     pub path: String,
+    pub route: Option<String>,
     pub status: u16,
+    pub error_class: Option<String>,
     pub latency_ms: f64,
     pub ip_hash: String,
     pub access_mode: Option<String>,
@@ -59,12 +67,63 @@ pub struct MetricsWindow {
     pub synthetic_excluded: usize,
     pub daily: Vec<MetricsDay>,
     pub top_paths: Vec<MetricsPathCount>,
+    pub routes: Vec<MetricsRouteStats>,
     pub scenario_runs: Vec<MetricsKeyCount>,
     pub portfolio_runs: Vec<MetricsKeyCount>,
     pub interest_signals: Vec<MetricsInterestCount>,
     pub status_counts: IndexMap<String, usize>,
     pub top_errors: Vec<MetricsErrorCount>,
     pub totals: MetricsTotals,
+}
+
+fn classify_error_kind(entry: &LogEntry) -> Option<&'static str> {
+    if let Some(ref cls) = entry.error_class {
+        return match cls.as_str() {
+            "validation" => Some("validation"),
+            "auth" | "rate_limit" => Some("auth_rate_limit"),
+            "provider" => Some("provider"),
+            "server" => Some("server"),
+            _ => None,
+        };
+    }
+    if entry.status < 400 {
+        return None;
+    }
+    match entry.status {
+        401 | 403 | 429 => Some("auth_rate_limit"),
+        502..=504 => Some("provider"),
+        500..=599 => Some("server"),
+        _ => Some("validation"),
+    }
+}
+
+fn normalized_route_key(entry: &LogEntry) -> String {
+    if let Some(ref r) = entry.route {
+        if !r.trim().is_empty() {
+            return r.clone();
+        }
+    }
+    let parts: Vec<&str> = entry.path.split('/').collect();
+    let mut out = Vec::with_capacity(parts.len());
+    for (idx, seg) in parts.iter().enumerate() {
+        let looks_like_id = idx >= 3
+            && !seg.is_empty()
+            && (seg.starts_with("pf_")
+                || seg.starts_with("grp_")
+                || seg.starts_with("psrun_")
+                || seg.starts_with("arun_")
+                || seg.starts_with("anl_")
+                || seg.starts_with("opt_")
+                || seg.starts_with("tx_")
+                || seg.starts_with("sc_")
+                || (seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-')));
+        if looks_like_id {
+            out.push("{id}");
+        } else {
+            out.push(*seg);
+        }
+    }
+    out.join("/")
 }
 
 fn round_ties_even_decimals(value: f64, decimals: u32) -> f64 {
@@ -124,6 +183,23 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
     let mut cache_hits: usize = 0;
     let mut cache_total: usize = 0;
 
+    #[derive(Default)]
+    struct RouteAccum {
+        requests: usize,
+        validation_errors: usize,
+        auth_rate_limit_errors: usize,
+        provider_errors: usize,
+        server_errors: usize,
+        latencies: Vec<f64>,
+        cache_hits: usize,
+        cache_observed: usize,
+    }
+    let mut per_route: HashMap<String, RouteAccum> = HashMap::new();
+    let mut validation_errors: usize = 0;
+    let mut auth_rate_limit_errors: usize = 0;
+    let mut provider_errors: usize = 0;
+    let mut server_errors: usize = 0;
+
     for entry in entries {
         if !include_synthetic && entry.synthetic {
             continue;
@@ -134,6 +210,30 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
         visitors_all.insert(entry.ip_hash.as_str());
         *paths.entry(entry.path.as_str()).or_insert(0) += 1;
         *statuses.entry(entry.status.to_string()).or_insert(0) += 1;
+        let r_acc = per_route.entry(normalized_route_key(entry)).or_default();
+        r_acc.requests += 1;
+
+        if let Some(kind) = classify_error_kind(entry) {
+            match kind {
+                "validation" => {
+                    validation_errors += 1;
+                    r_acc.validation_errors += 1;
+                }
+                "auth_rate_limit" => {
+                    auth_rate_limit_errors += 1;
+                    r_acc.auth_rate_limit_errors += 1;
+                }
+                "provider" => {
+                    provider_errors += 1;
+                    r_acc.provider_errors += 1;
+                }
+                "server" => {
+                    server_errors += 1;
+                    r_acc.server_errors += 1;
+                }
+                _ => {}
+            }
+        }
 
         if entry.status >= 400 {
             bucket.errors += 1;
@@ -143,6 +243,19 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
         }
         if !LATENCY_EXCLUDED_PATHS.contains(&entry.path.as_str()) {
             latencies.push(entry.latency_ms);
+            r_acc.latencies.push(entry.latency_ms);
+        }
+        if let Some(hit) = entry.cache_hit {
+            r_acc.cache_observed += 1;
+            if hit {
+                r_acc.cache_hits += 1;
+            }
+            if !RUN_PATHS.contains(&entry.path.as_str()) {
+                cache_total += 1;
+                if hit {
+                    cache_hits += 1;
+                }
+            }
         }
         if RUN_PATHS.contains(&entry.path.as_str()) {
             bucket.runs += 1;
@@ -273,6 +386,39 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
         None
     };
 
+    let mut routes: Vec<MetricsRouteStats> = per_route
+        .into_iter()
+        .map(|(route, acc)| {
+            let chr = if acc.cache_observed > 0 {
+                Some(round_ties_even_decimals(
+                    acc.cache_hits as f64 / acc.cache_observed as f64,
+                    4,
+                ))
+            } else {
+                None
+            };
+            MetricsRouteStats {
+                route,
+                requests: acc.requests,
+                validation_errors: acc.validation_errors,
+                auth_rate_limit_errors: acc.auth_rate_limit_errors,
+                provider_errors: acc.provider_errors,
+                server_errors: acc.server_errors,
+                latency_p50_ms: percentile(&acc.latencies, 50.0),
+                latency_p95_ms: percentile(&acc.latencies, 95.0),
+                cache_hits: acc.cache_hits,
+                cache_observed: acc.cache_observed,
+                cache_hit_rate: chr,
+            }
+        })
+        .collect();
+    routes.sort_by(|a, b| {
+        b.requests
+            .cmp(&a.requests)
+            .then_with(|| a.route.cmp(&b.route))
+    });
+    routes.truncate(20);
+
     MetricsWindow {
         days,
         entries_scanned: scanned,
@@ -284,6 +430,7 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
         },
         daily,
         top_paths,
+        routes,
         scenario_runs,
         portfolio_runs,
         interest_signals,
@@ -294,6 +441,10 @@ pub fn aggregate(entries: &[LogEntry], days: usize, include_synthetic: bool) -> 
             unique_visitors: visitors_all.len(),
             runs: total_runs,
             errors: total_errors,
+            validation_errors,
+            auth_rate_limit_errors,
+            provider_errors,
+            server_errors,
             visitor_runs,
             admin_runs,
             cache_hits,
@@ -378,7 +529,17 @@ pub fn parse_entry(payload: &Value, timestamp: Option<DateTime<Utc>>) -> Option<
     Some(LogEntry {
         day: when.format("%Y-%m-%d").to_string(),
         path: path.to_string(),
+        route: obj
+            .get("route")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         status: parse_status(obj.get("status")),
+        error_class: obj
+            .get("error_class")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         latency_ms: parse_latency(obj.get("latency_ms")),
         ip_hash,
         access_mode: obj
@@ -552,7 +713,9 @@ mod tests {
         LogEntry {
             day: day.to_string(),
             path: path.to_string(),
+            route: None,
             status,
+            error_class: None,
             latency_ms,
             ip_hash: ip_hash.to_string(),
             access_mode: None,
@@ -683,13 +846,14 @@ mod tests {
         let window = aggregate(&entries, 7, false);
         assert_eq!(window.top_paths.len(), 12);
         assert_eq!(window.top_errors.len(), 10);
-        assert_eq!(
-            window.totals.latency_excluded_paths,
-            vec![
-                "/api/scenarios/decompose-stream".to_string(),
-                "/api/scenarios/run-stream".to_string()
-            ]
-        );
+        assert!(window
+            .totals
+            .latency_excluded_paths
+            .contains(&"/api/scenarios/decompose-stream".to_string()));
+        assert!(window
+            .totals
+            .latency_excluded_paths
+            .contains(&"/api/scenarios/run-stream".to_string()));
         // All included latencies are 100.0 or 200.0; neither 1.0 SSE latency entered.
         assert!(window.totals.latency_p50_ms.unwrap() >= 100.0);
     }

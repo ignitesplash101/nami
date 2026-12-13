@@ -2226,6 +2226,38 @@ pub struct GroupWeightBound {
     pub max_weight: Option<f64>,
 }
 
+/// Ceiling-round a decimal turnover weight to 2 percentage decimal places (e.g. `0.119925` -> `12.00`%).
+/// Prevents UI/MCP suggestions like `11.99%` from still failing the `1e-8` hard turnover gate.
+pub fn ceil_pct_2dp(dec: f64) -> f64 {
+    if !dec.is_finite() || dec <= 0.0 {
+        return 0.0;
+    }
+    ((dec * 10_000.0 - 1e-9).ceil() / 100.0).max(0.0)
+}
+
+/// Per-account, per-instrument lot metadata carried into executable trade allocation so
+/// multi-account holdings (e.g. 208 + 107 + 110 shares across 3 accounts) and distinct
+/// instruments sharing a risk proxy (e.g. `ETH-USD` and `ETHX-USD`) are never pooled into
+/// an invalid single-account order.
+#[derive(Debug, Clone)]
+pub struct AccountLotQuote {
+    pub account: String,
+    pub owner: Option<String>,
+    pub tax_wrapper: Option<String>,
+    pub instrument_id: Option<String>,
+    pub actual_ticker: String,
+    pub instrument_name: String,
+    pub currency: String,
+    pub mark_price_local: Option<f64>,
+    pub fx_rate_to_reporting: Option<f64>,
+    pub unit_multiplier: f64,
+    pub current_shares: Option<f64>,
+    pub current_mtm_reporting: f64,
+    pub locked: bool,
+    pub is_proxy_mapped: bool,
+    pub proxy_weight: f64,
+}
+
 /// Live mark-to-market price & holding context for one ticker used to convert optimizer
 /// target weights into exact executable share counts (`Buy +14 sh`, `Sell -100 sh`).
 #[derive(Debug, Clone)]
@@ -2241,6 +2273,8 @@ pub struct ExecutablePositionQuote {
     pub account_scope: Option<String>,
     pub owner_scope: Option<String>,
     pub binding_constraints: Vec<String>,
+    /// Underlying per-account / per-instrument executable lots feeding this risk sleeve.
+    pub account_lots: Vec<AccountLotQuote>,
 }
 
 /// Per-account starting cash entry for independent account-level funding verification.
@@ -2257,6 +2291,8 @@ pub struct AccountCashSeed {
 pub struct ExecutablePlanInput {
     pub reporting_currency: String,
     pub current_nav_reporting: f64,
+    /// Optional FX rate converting `1 USD -> reporting_currency` so `*_usd` wire fields stay strictly in USD.
+    pub usd_to_reporting_rate: Option<f64>,
     pub rounding_mode: ShareRoundingMode,
     pub min_trade_amount_reporting: f64,
     pub quotes: IndexMap<String, ExecutablePositionQuote>,
@@ -2861,10 +2897,12 @@ pub fn optimize_portfolio_math_extended(
         || input.max_stress_loss.is_some()
         || max_gross.is_some();
     let min_required_turnover = min_box_sum_turnover(&w0, &orig_lower, &orig_upper, net_sum);
+    let suggested_min_turnover = min_required_turnover.map(|m| ceil_pct_2dp(m) / 100.0);
     if let (Some(req_to), Some(min_to)) = (max_turnover, min_required_turnover) {
         if min_to > req_to + TOL_TURNOVER {
             proven_infeasible = true;
             let gap_pp = (min_to - req_to) * 100.0;
+            let suggested_pct = ceil_pct_2dp(min_to);
             let bound_kind = if has_extra_constraints {
                 "lower bound on required one-way turnover"
             } else {
@@ -2894,11 +2932,12 @@ pub fn optimize_portfolio_math_extended(
                 format!("max_weight ({:.2}%)", global_max_w * 100.0)
             };
             conflicting_constraints.push(format!(
-                "max_turnover <= {:.2}% conflicts with {} ({}: {:.2}%, gap: {:.2} percentage points{})",
+                "max_turnover <= {:.2}% conflicts with {} ({}: {:.4}%, suggested cap >= {:.2}%, gap: {:.2} percentage points{})",
                 req_to * 100.0,
                 cap_source,
                 bound_kind,
                 min_to * 100.0,
+                suggested_pct,
                 gap_pp,
                 if offenders.is_empty() {
                     String::new()
@@ -2911,17 +2950,18 @@ pub fn optimize_portfolio_math_extended(
                 status: "infeasible".to_string(),
                 target: format!("max_turnover <= {:.2}%", req_to * 100.0),
                 achieved: format!(
-                    "{} = {:.2}% (gap +{:.2} pp)",
+                    "{} = {:.4}% (suggested >= {:.2}%, gap +{:.2} pp)",
                     if has_extra_constraints {
                         "minimum turnover lower bound"
                     } else {
                         "exact minimum required turnover"
                     },
                     min_to * 100.0,
+                    suggested_pct,
                     gap_pp
                 ),
                 message: format!(
-                    "Proven infeasible: satisfying {} requires at least {:.2}% one-way turnover ({}, {}), which exceeds the requested {:.2}% turnover cap by {:.2} percentage points. Raise max_turnover to at least {:.2}% or widen position bounds.",
+                    "Proven infeasible: satisfying {} requires at least {:.4}% one-way turnover ({}, {}), which exceeds the requested {:.2}% turnover cap by {:.2} percentage points. Raise max_turnover to at least {:.2}% or widen position bounds.",
                     cap_source,
                     min_to * 100.0,
                     if has_extra_constraints {
@@ -2936,7 +2976,7 @@ pub fn optimize_portfolio_math_extended(
                     },
                     req_to * 100.0,
                     gap_pp,
-                    min_to * 100.0
+                    suggested_pct
                 ),
                 requested_limit: Some(req_to),
                 effective_limit: Some(min_to),
@@ -3263,10 +3303,26 @@ pub fn optimize_portfolio_math_extended(
 
     let turnover_one_way = final_val.turnover_one_way;
     let estimated_cost_bps = turnover_one_way * tc_bps;
-    let estimated_cost_usd = input
+    // Keep `*_usd` strictly in USD across all 9 reporting currencies while also emitting
+    // `*_reporting` in the run's reporting currency (Blocker D1).
+    let usd_to_rep_rate: Option<f64> = if let Some(exec) = executable_input {
+        if exec.reporting_currency.eq_ignore_ascii_case("USD") {
+            Some(1.0)
+        } else {
+            exec.usd_to_reporting_rate
+                .filter(|r| r.is_finite() && *r > 0.0)
+        }
+    } else {
+        Some(1.0)
+    };
+    let estimated_cost_reporting = input
         .portfolio_nav
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(|nav| nav * (estimated_cost_bps / 10_000.0));
+    let estimated_cost_usd = match (estimated_cost_reporting, usd_to_rep_rate) {
+        (Some(rep), Some(rate)) => Some(rep / rate),
+        _ => None,
+    };
 
     // Price each frontier selection against the same starting portfolio.
     let point_detail = |w_pt: &DVector<f64>,
@@ -3297,10 +3353,14 @@ pub fn optimize_portfolio_math_extended(
             } else {
                 "sell"
             };
-            let notional_delta_usd = input
+            let notional_delta_reporting = input
                 .portfolio_nav
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .map(|nav| nav * dw);
+            let notional_delta_usd = match (notional_delta_reporting, usd_to_rep_rate) {
+                (Some(rep), Some(rate)) => Some(rep / rate),
+                _ => None,
+            };
 
             trades.push(OptimizerTradeRow {
                 ticker: model.tickers[i].clone(),
@@ -3312,6 +3372,7 @@ pub fn optimize_portfolio_math_extended(
                 marginal_risk: pt_mrc[i],
                 implied_return_annual: model.expected_returns[i],
                 notional_delta_usd,
+                notional_delta_reporting,
                 action: action.to_string(),
                 is_candidate: is_cand,
             });
@@ -3479,9 +3540,10 @@ pub fn optimize_portfolio_math_extended(
                         eligible: false,
                         target_turnover_cap: Some(cap),
                         infeasibility_reason: Some(format!(
-                            "Turnover cap {:.2}% is below minimum required {:.2}%.",
+                            "Turnover cap {:.2}% is below minimum required {:.4}% (suggested >= {:.2}%).",
                             cap * 100.0,
-                            mt * 100.0
+                            mt * 100.0,
+                            ceil_pct_2dp(mt)
                         )),
                     });
                     continue;
@@ -3653,6 +3715,7 @@ pub fn optimize_portfolio_math_extended(
         turnover_one_way,
         estimated_cost_bps,
         estimated_cost_usd,
+        estimated_cost_reporting,
         stress_comparison,
         frontier,
         executable_plan,
@@ -3662,6 +3725,7 @@ pub fn optimize_portfolio_math_extended(
         trade_ready: Some(trade_ready),
         is_relaxed_illustration: Some(!feasible),
         min_required_turnover,
+        suggested_min_turnover,
         conflicting_constraints,
         requested_constraints: Some(requested_constraints),
         effective_constraints: Some(effective_constraints),
@@ -4132,88 +4196,510 @@ fn build_executable_trade_plan_internal(
         }
     }
 
-    let (w_rounded, residual_cash, rounded_turnover, total_buy, total_sell, total_cost) =
-        recompute_state(&drafts);
+    let (
+        mut w_rounded,
+        mut residual_cash,
+        mut rounded_turnover,
+        mut total_buy,
+        mut total_sell,
+        mut total_cost,
+    ) = recompute_state(&drafts);
 
-    let mut rows: Vec<ExecutableTradePlanRow> = Vec::with_capacity(drafts.len() + 1);
+    let mut rounding_diagnostics: Vec<OptimizerConstraintDiagnostic> = Vec::new();
+    let mut rounded_ok = continuous_feasible;
+
+    let mut rows: Vec<ExecutableTradePlanRow> = Vec::with_capacity(drafts.len() + 4);
     let mut trade_count = 0_usize;
-    for d in &drafts {
-        let est_cost = d.trade_amt.abs() * (tc_bps / 10_000.0);
-        if d.trade_amt.abs() > 1e-6 {
-            trade_count += 1;
-        }
-        let rw = d.target_mtm_rounded / nav;
-        let action = if d.trade_amt.abs() < 1e-6 {
-            "hold"
-        } else if d.cur_mtm.abs() < 1e-6 && d.target_mtm_rounded > 0.0 {
-            "add_hedge"
-        } else if d.cur_mtm > 1e-6 && d.target_mtm_rounded.abs() < 1e-6 {
-            "exit"
-        } else if d.trade_amt > 0.0 {
-            "buy"
-        } else {
-            "sell"
-        };
+    let mut any_lot_expanded = false;
+    let cash_seed_by_acct: IndexMap<String, f64> = exec
+        .account_cash_seeds
+        .iter()
+        .map(|s| (s.account.trim().to_string(), s.available_cash_reporting))
+        .collect();
 
-        let reason = if !d.binding.is_empty() && action == "hold" {
-            format!("Held unchanged ({})", d.binding.join(", "))
-        } else if let Some(tr) = trade_by_ticker.get(&d.up) {
-            let dr_pp = (tr.optimized_risk_share - tr.current_risk_share) * 100.0;
-            if action == "add_hedge" {
+    for d in &drafts {
+        let quote_lots: &[AccountLotQuote] = exec
+            .quotes
+            .get(&d.up)
+            .map(|q| q.account_lots.as_slice())
+            .unwrap_or(&[]);
+        let needs_lot_expansion = quote_lots.len() > 1
+            || quote_lots
+                .iter()
+                .any(|l| l.is_proxy_mapped || !l.actual_ticker.eq_ignore_ascii_case(&d.ticker));
+
+        if !needs_lot_expansion {
+            let single_lot = quote_lots.first();
+            let est_cost = d.trade_amt.abs() * (tc_bps / 10_000.0);
+            if d.trade_amt.abs() > 1e-6 {
+                trade_count += 1;
+            }
+            let rw = d.target_mtm_rounded / nav;
+            let action = if d.trade_amt.abs() < 1e-6 {
+                "hold"
+            } else if d.cur_mtm.abs() < 1e-6 && d.target_mtm_rounded > 0.0 {
+                "add_hedge"
+            } else if d.cur_mtm > 1e-6 && d.target_mtm_rounded.abs() < 1e-6 {
+                "exit"
+            } else if d.trade_amt > 0.0 {
+                "buy"
+            } else {
+                "sell"
+            };
+
+            let reason = if !d.binding.is_empty() && action == "hold" {
+                format!("Held unchanged ({})", d.binding.join(", "))
+            } else if let Some(tr) = trade_by_ticker.get(&d.up) {
+                let dr_pp = (tr.optimized_risk_share - tr.current_risk_share) * 100.0;
+                if action == "add_hedge" {
+                    format!(
+                        "Introduces diversifying sleeve (target weight {:.1}%, marginal risk {:.1}%)",
+                        rw * 100.0,
+                        tr.marginal_risk * 100.0
+                    )
+                } else if dr_pp < -0.5 {
+                    format!(
+                        "Trims risk concentration ({:.1}% -> {:.1}% of portfolio risk)",
+                        tr.current_risk_share * 100.0,
+                        tr.optimized_risk_share * 100.0
+                    )
+                } else if dr_pp > 0.5 {
+                    format!(
+                        "Increases capital efficiency ({:.1}% -> {:.1}% of risk, implied return {:+.1}%)",
+                        tr.current_risk_share * 100.0,
+                        tr.optimized_risk_share * 100.0,
+                        tr.implied_return_annual * 100.0
+                    )
+                } else if action == "hold" {
+                    "Within rounding / minimum-trade threshold; no order required.".to_string()
+                } else {
+                    format!(
+                        "Rebalances weight from {:.1}% to {:.1}% to satisfy objective & constraints.",
+                        d.cw * 100.0,
+                        rw * 100.0
+                    )
+                }
+            } else {
+                "Rebalanced to target allocation.".to_string()
+            };
+
+            rows.push(ExecutableTradePlanRow {
+                ticker: d.ticker.clone(),
+                instrument_name: d.instrument_name.clone(),
+                currency: d.currency.clone(),
+                mark_price_local: d.price_local,
+                fx_rate_to_reporting: Some(d.fx),
+                lot_size: d.lot,
+                current_shares: d.current_shares,
+                target_shares_exact: d.target_shares_exact,
+                target_shares_rounded: d.target_shares_rounded,
+                delta_shares: d.delta_shares,
+                current_mtm_reporting: Some(d.cur_mtm),
+                target_mtm_reporting: Some(d.target_mtm_rounded),
+                trade_amount_reporting: Some(d.trade_amt),
+                estimated_cost_reporting: Some(est_cost),
+                current_weight: d.cw,
+                target_weight_exact: d.ow,
+                rounded_weight: rw,
+                action: action.to_string(),
+                account_scope: single_lot
+                    .map(|l| l.account.clone())
+                    .or_else(|| d.account_scope.clone()),
+                owner_scope: single_lot
+                    .and_then(|l| l.owner.clone())
+                    .or_else(|| d.owner_scope.clone()),
+                tax_wrapper: single_lot.and_then(|l| l.tax_wrapper.clone()),
+                actual_ticker: Some(
+                    single_lot
+                        .map(|l| l.actual_ticker.clone())
+                        .unwrap_or_else(|| d.ticker.clone()),
+                ),
+                instrument_id: single_lot.and_then(|l| l.instrument_id.clone()),
+                is_proxy_mapped: single_lot.map(|l| l.is_proxy_mapped),
+                risk_proxy_ticker: if single_lot.is_some_and(|l| l.is_proxy_mapped) {
+                    Some(d.ticker.clone())
+                } else {
+                    None
+                },
+                available_shares_in_account: single_lot
+                    .and_then(|l| l.current_shares)
+                    .or(d.current_shares),
+                binding_constraints: d.binding.clone(),
+                reason,
+            });
+            continue;
+        }
+
+        // Multi-account or multi-instrument (e.g. ETH-USD + ETHX-USD) lot-by-lot allocation.
+        // Never pool share counts across accounts or conflate distinct proxy-mapped instruments.
+        any_lot_expanded = true;
+        let mut ordered_lots: Vec<AccountLotQuote> = quote_lots.to_vec();
+        let sleeve_delta_amt = d.trade_amt;
+        if sleeve_delta_amt < -1e-6 {
+            // Sells: allocate across unlocked direct holdings first, largest position first.
+            ordered_lots.sort_by(|a, b| {
+                a.locked
+                    .cmp(&b.locked)
+                    .then_with(|| a.is_proxy_mapped.cmp(&b.is_proxy_mapped))
+                    .then_with(|| b.current_mtm_reporting.total_cmp(&a.current_mtm_reporting))
+                    .then_with(|| a.account.cmp(&b.account))
+                    .then_with(|| a.actual_ticker.cmp(&b.actual_ticker))
+            });
+        } else {
+            // Buys/holds: prefer unlocked direct holdings in accounts with cash availability.
+            ordered_lots.sort_by(|a, b| {
+                a.locked
+                    .cmp(&b.locked)
+                    .then_with(|| a.is_proxy_mapped.cmp(&b.is_proxy_mapped))
+                    .then_with(|| {
+                        let ca = cash_seed_by_acct.get(&a.account).copied().unwrap_or(0.0);
+                        let cb = cash_seed_by_acct.get(&b.account).copied().unwrap_or(0.0);
+                        cb.total_cmp(&ca)
+                    })
+                    .then_with(|| b.current_mtm_reporting.total_cmp(&a.current_mtm_reporting))
+                    .then_with(|| a.account.cmp(&b.account))
+                    .then_with(|| a.actual_ticker.cmp(&b.actual_ticker))
+            });
+        }
+
+        let mut remaining_amt = sleeve_delta_amt;
+        let mut sleeve_rounded_mtm = 0.0_f64;
+        for lot in &ordered_lots {
+            let lot_size = default_lot_size_for_ticker(&lot.actual_ticker, exec.rounding_mode);
+            let lot_fx = lot
+                .fx_rate_to_reporting
+                .filter(|r| r.is_finite() && *r > 0.0);
+            let lot_needs_fx = !lot.currency.eq_ignore_ascii_case(&exec.reporting_currency);
+            let lot_p_unit = if lot_needs_fx && lot_fx.is_none() {
+                None
+            } else {
+                lot.mark_price_local
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .map(|p| p * lot.unit_multiplier * lot_fx.unwrap_or(1.0))
+            };
+            let lot_cur_mtm = lot.current_mtm_reporting;
+            let lot_cur_sh = lot.current_shares;
+            let mut lot_binding = d.binding.clone();
+            if lot.locked {
+                if let Some(ref w) = lot.tax_wrapper {
+                    let msg = format!("Wrapper preserved ({w} — {})", lot.actual_ticker);
+                    if !lot_binding.contains(&msg) {
+                        lot_binding.push(msg);
+                    }
+                } else if !lot_binding.iter().any(|b| b.contains("Locked")) {
+                    lot_binding.push(format!("Locked lot ({})", lot.account));
+                }
+            }
+
+            let (lot_target_exact_sh, lot_target_sh, lot_delta_sh, lot_target_mtm, lot_trade_amt) =
+                if lot.locked || d.locked || remaining_amt.abs() <= 1e-6 {
+                    (
+                        lot_cur_sh,
+                        lot_cur_sh,
+                        lot_cur_sh.map(|_| 0.0),
+                        lot_cur_mtm,
+                        0.0,
+                    )
+                } else if remaining_amt < -1e-6 {
+                    let want_sell_amt = -remaining_amt;
+                    match (lot_cur_sh, lot_p_unit) {
+                        (Some(cs), Some(p_rep)) if p_rep > 1e-12 => {
+                            let max_sell_sh = if book_mode == OptimizationBookMode::LongOnly {
+                                cs.max(0.0)
+                            } else {
+                                f64::INFINITY
+                            };
+                            let desired_sell_sh = (want_sell_amt / p_rep).min(max_sell_sh);
+                            let mut sell_sh = round_to_lot(desired_sell_sh, lot_size);
+                            if book_mode == OptimizationBookMode::LongOnly
+                                && sell_sh > max_sell_sh + 1e-9
+                            {
+                                // Never oversell an account lot due to upward lot rounding.
+                                sell_sh = if (max_sell_sh / lot_size
+                                    - (max_sell_sh / lot_size).round())
+                                .abs()
+                                    < 1e-6
+                                {
+                                    max_sell_sh
+                                } else {
+                                    ((max_sell_sh / lot_size).floor() * lot_size).max(0.0)
+                                };
+                            }
+                            let sell_amt = sell_sh * p_rep;
+                            if sell_amt < exec.min_trade_amount_reporting {
+                                (
+                                    Some((cs - desired_sell_sh).max(0.0)),
+                                    Some(cs),
+                                    Some(0.0),
+                                    lot_cur_mtm,
+                                    0.0,
+                                )
+                            } else {
+                                let tgt_sh = (cs - sell_sh).max(0.0);
+                                remaining_amt += sell_amt;
+                                if remaining_amt > 0.0 {
+                                    remaining_amt = 0.0;
+                                }
+                                (
+                                    Some((cs - desired_sell_sh).max(0.0)),
+                                    Some(tgt_sh),
+                                    Some(-sell_sh),
+                                    tgt_sh * p_rep,
+                                    -sell_amt,
+                                )
+                            }
+                        }
+                        _ => {
+                            let sell_amt = if book_mode == OptimizationBookMode::LongOnly {
+                                want_sell_amt.min(lot_cur_mtm.max(0.0))
+                            } else {
+                                want_sell_amt
+                            };
+                            if sell_amt < exec.min_trade_amount_reporting {
+                                (None, None, None, lot_cur_mtm, 0.0)
+                            } else {
+                                remaining_amt += sell_amt;
+                                if remaining_amt > 0.0 {
+                                    remaining_amt = 0.0;
+                                }
+                                (
+                                    None,
+                                    None,
+                                    None,
+                                    (lot_cur_mtm - sell_amt).max(0.0),
+                                    -sell_amt,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    // Buy allocation: route into this unlocked lot (first eligible lot absorbs unless capped).
+                    let want_buy_amt = remaining_amt;
+                    match (lot_cur_sh, lot_p_unit) {
+                        (Some(cs), Some(p_rep)) if p_rep > 1e-12 => {
+                            let desired_buy_sh = want_buy_amt / p_rep;
+                            let buy_sh = round_to_lot(desired_buy_sh, lot_size).max(0.0);
+                            let buy_amt = buy_sh * p_rep;
+                            if buy_amt < exec.min_trade_amount_reporting {
+                                (
+                                    Some(cs + desired_buy_sh),
+                                    Some(cs),
+                                    Some(0.0),
+                                    lot_cur_mtm,
+                                    0.0,
+                                )
+                            } else {
+                                remaining_amt = (remaining_amt - buy_amt).max(0.0);
+                                let tgt_sh = cs + buy_sh;
+                                (
+                                    Some(cs + desired_buy_sh),
+                                    Some(tgt_sh),
+                                    Some(buy_sh),
+                                    tgt_sh * p_rep,
+                                    buy_amt,
+                                )
+                            }
+                        }
+                        _ => {
+                            if want_buy_amt < exec.min_trade_amount_reporting {
+                                (None, None, None, lot_cur_mtm, 0.0)
+                            } else {
+                                remaining_amt = 0.0;
+                                (None, None, None, lot_cur_mtm + want_buy_amt, want_buy_amt)
+                            }
+                        }
+                    }
+                };
+
+            sleeve_rounded_mtm += lot_target_mtm;
+            let est_cost = lot_trade_amt.abs() * (tc_bps / 10_000.0);
+            if lot_trade_amt.abs() > 1e-6 {
+                trade_count += 1;
+            }
+            let lot_cw = lot_cur_mtm / nav;
+            let lot_rw = lot_target_mtm / nav;
+            let lot_action = if lot_trade_amt.abs() < 1e-6 {
+                "hold"
+            } else if lot_cur_mtm.abs() < 1e-6 && lot_target_mtm > 0.0 {
+                "add_hedge"
+            } else if lot_cur_mtm > 1e-6 && lot_target_mtm.abs() < 1e-6 {
+                "exit"
+            } else if lot_trade_amt > 0.0 {
+                "buy"
+            } else {
+                "sell"
+            };
+            let lot_reason = if lot.locked && lot_action == "hold" {
                 format!(
-                    "Introduces diversifying sleeve (target weight {:.1}%, marginal risk {:.1}%)",
-                    rw * 100.0,
-                    tr.marginal_risk * 100.0
+                    "Held unchanged in {} ({})",
+                    lot.account,
+                    lot.tax_wrapper.as_deref().unwrap_or("locked lot")
                 )
-            } else if dr_pp < -0.5 {
+            } else if lot.is_proxy_mapped {
                 format!(
-                    "Trims risk concentration ({:.1}% -> {:.1}% of portfolio risk)",
-                    tr.current_risk_share * 100.0,
-                    tr.optimized_risk_share * 100.0
+                    "Allocated to distinct instrument {} (risk proxy {}) in {}.",
+                    lot.actual_ticker, d.ticker, lot.account
                 )
-            } else if dr_pp > 0.5 {
+            } else if lot_action == "hold" {
                 format!(
-                    "Increases capital efficiency ({:.1}% -> {:.1}% of risk, implied return {:+.1}%)",
-                    tr.current_risk_share * 100.0,
-                    tr.optimized_risk_share * 100.0,
-                    tr.implied_return_annual * 100.0
+                    "Held unchanged in {} within account lot bounds.",
+                    lot.account
                 )
-            } else if action == "hold" {
-                "Within rounding / minimum-trade threshold; no order required.".to_string()
             } else {
                 format!(
-                    "Rebalances weight from {:.1}% to {:.1}% to satisfy objective & constraints.",
-                    d.cw * 100.0,
-                    rw * 100.0
+                    "Account-allocated {} in {} (respects available lot inventory).",
+                    lot_action, lot.account
                 )
-            }
-        } else {
-            "Rebalanced to target allocation.".to_string()
-        };
+            };
 
-        rows.push(ExecutableTradePlanRow {
-            ticker: d.ticker.clone(),
-            instrument_name: d.instrument_name.clone(),
-            currency: d.currency.clone(),
-            mark_price_local: d.price_local,
-            fx_rate_to_reporting: Some(d.fx),
-            lot_size: d.lot,
-            current_shares: d.current_shares,
-            target_shares_exact: d.target_shares_exact,
-            target_shares_rounded: d.target_shares_rounded,
-            delta_shares: d.delta_shares,
-            current_mtm_reporting: Some(d.cur_mtm),
-            target_mtm_reporting: Some(d.target_mtm_rounded),
-            trade_amount_reporting: Some(d.trade_amt),
-            estimated_cost_reporting: Some(est_cost),
-            current_weight: d.cw,
-            target_weight_exact: d.ow,
-            rounded_weight: rw,
-            action: action.to_string(),
-            account_scope: d.account_scope.clone(),
-            binding_constraints: d.binding.clone(),
-            reason,
-        });
+            rows.push(ExecutableTradePlanRow {
+                ticker: lot.actual_ticker.clone(),
+                instrument_name: lot.instrument_name.clone(),
+                currency: lot.currency.clone(),
+                mark_price_local: lot.mark_price_local,
+                fx_rate_to_reporting: Some(lot_fx.unwrap_or(1.0)),
+                lot_size,
+                current_shares: lot_cur_sh,
+                target_shares_exact: lot_target_exact_sh,
+                target_shares_rounded: lot_target_sh,
+                delta_shares: lot_delta_sh,
+                current_mtm_reporting: Some(lot_cur_mtm),
+                target_mtm_reporting: Some(lot_target_mtm),
+                trade_amount_reporting: Some(lot_trade_amt),
+                estimated_cost_reporting: Some(est_cost),
+                current_weight: lot_cw,
+                target_weight_exact: lot_rw,
+                rounded_weight: lot_rw,
+                action: lot_action.to_string(),
+                account_scope: Some(lot.account.clone()),
+                owner_scope: lot.owner.clone(),
+                tax_wrapper: lot.tax_wrapper.clone(),
+                actual_ticker: Some(lot.actual_ticker.clone()),
+                instrument_id: lot.instrument_id.clone(),
+                is_proxy_mapped: Some(lot.is_proxy_mapped),
+                risk_proxy_ticker: if lot.is_proxy_mapped {
+                    Some(d.ticker.clone())
+                } else {
+                    None
+                },
+                available_shares_in_account: lot_cur_sh,
+                binding_constraints: lot_binding,
+                reason: lot_reason,
+            });
+        }
+
+        // If unlocked lots across all accounts could not absorb the requested sell (e.g. locked
+        // wrapper inventory prevented executing the continuous target), fail closed!
+        if book_mode == OptimizationBookMode::LongOnly
+            && sleeve_delta_amt < -1e-6
+            && (-remaining_amt) > exec.min_trade_amount_reporting.max(1.0)
+        {
+            rounded_ok = false;
+            let shortfall_amt = -remaining_amt;
+            rounding_diagnostics.push(OptimizerConstraintDiagnostic {
+                constraint: format!("account_inventory:{}", d.ticker),
+                status: "violated".to_string(),
+                target: "sell <= unlocked account inventory".to_string(),
+                achieved: format!("unallocated sell {:.2} {}", shortfall_amt, exec.reporting_currency),
+                message: format!(
+                    "Unlocked account inventory for {} cannot execute the full target sale ({:.2} {} unallocated due to per-account share limits or preserved wrappers).",
+                    d.ticker, shortfall_amt, exec.reporting_currency
+                ),
+                requested_limit: Some(0.0),
+                effective_limit: Some(0.0),
+                achieved_value: Some(-shortfall_amt),
+                slack: Some(-shortfall_amt),
+                units: Some("currency".to_string()),
+                stage: Some("account_allocation".to_string()),
+                reason: Some("sell_exceeds_unlocked_account_inventory".to_string()),
+            });
+        }
+        w_rounded[d.idx] = sleeve_rounded_mtm / nav;
+    }
+
+    if any_lot_expanded {
+        // Reconcile sleeve totals, residual cash, and turnover strictly from the emitted lot rows.
+        let mut alloc = 0.0_f64;
+        let mut buys = 0.0_f64;
+        let mut sells = 0.0_f64;
+        let mut cost = 0.0_f64;
+        for r in &rows {
+            alloc += r.target_mtm_reporting.unwrap_or(0.0);
+            let amt = r.trade_amount_reporting.unwrap_or(0.0);
+            let c = r.estimated_cost_reporting.unwrap_or(0.0);
+            if amt > 1e-6 {
+                buys += amt;
+                cost += c;
+            } else if amt < -1e-6 {
+                sells += -amt;
+                cost += c;
+            }
+        }
+        total_buy = buys;
+        total_sell = sells;
+        total_cost = cost;
+        residual_cash = nav - alloc - cost;
+        let cash_delta_w = if let Some(ci) = cash_idx {
+            w_rounded[ci] = residual_cash / nav;
+            0.0
+        } else {
+            (residual_cash / nav).abs()
+        };
+        rounded_turnover =
+            0.5 * ((&w_rounded - w0).iter().map(|x| x.abs()).sum::<f64>() + cash_delta_w);
+    }
+
+    // Fail-closed per-account share inventory check on EVERY emitted non-cash row:
+    // never allow a LongOnly order to sell more units than that specific account holds.
+    if book_mode == OptimizationBookMode::LongOnly {
+        for r in &rows {
+            let acct_label = r.account_scope.as_deref().unwrap_or("Unassigned");
+            if let Some(tgt_sh) = r.target_shares_rounded {
+                if tgt_sh < -1e-6 {
+                    rounded_ok = false;
+                    rounding_diagnostics.push(OptimizerConstraintDiagnostic {
+                        constraint: format!("account_inventory:{acct_label}:{}", r.ticker),
+                        status: "violated".to_string(),
+                        target: ">= 0 shares in account".to_string(),
+                        achieved: format!("{tgt_sh:.4} shares"),
+                        message: format!(
+                            "Long-only order for {} in '{}' would leave negative balance ({tgt_sh:.4} shares).",
+                            r.ticker, acct_label
+                        ),
+                        requested_limit: Some(0.0),
+                        effective_limit: Some(0.0),
+                        achieved_value: Some(tgt_sh),
+                        slack: Some(tgt_sh),
+                        units: Some("shares".to_string()),
+                        stage: Some("account_allocation".to_string()),
+                        reason: Some("sell_exceeds_account_inventory".to_string()),
+                    });
+                }
+            }
+            if let (Some(avail), Some(delta)) = (r.available_shares_in_account, r.delta_shares) {
+                if delta < -(avail + 1e-6) {
+                    rounded_ok = false;
+                    let excess = (-delta) - avail;
+                    rounding_diagnostics.push(OptimizerConstraintDiagnostic {
+                        constraint: format!("account_inventory:{acct_label}:{}", r.ticker),
+                        status: "violated".to_string(),
+                        target: format!("sell <= {avail:.4} shares in '{acct_label}'"),
+                        achieved: format!("sell {:.4} shares", -delta),
+                        message: format!(
+                            "Order assigns sale of {:.4} units of {} to '{}' which only holds {:.4} units (oversold by {:.4}).",
+                            -delta, r.ticker, acct_label, avail, excess
+                        ),
+                        requested_limit: Some(avail),
+                        effective_limit: Some(avail),
+                        achieved_value: Some(-delta),
+                        slack: Some(-excess),
+                        units: Some("shares".to_string()),
+                        stage: Some("account_allocation".to_string()),
+                        reason: Some("sell_exceeds_account_inventory".to_string()),
+                    });
+                }
+            }
+        }
     }
 
     if let Some(ci) = cash_idx {
@@ -4247,6 +4733,13 @@ fn build_executable_trade_plan_internal(
                 "deploy_cash".to_string()
             },
             account_scope: None,
+            owner_scope: None,
+            tax_wrapper: None,
+            actual_ticker: None,
+            instrument_id: None,
+            is_proxy_mapped: None,
+            risk_proxy_ticker: None,
+            available_shares_in_account: None,
             binding_constraints: Vec::new(),
             reason: "Absorbs share-rounding residual and estimated trading costs.".to_string(),
         });
@@ -4261,8 +4754,6 @@ fn build_executable_trade_plan_internal(
 
     // Independent post-rounding constraint validation (checking residual cash, bounds,
     // turnover, linear inequalities, AND per-account cash/FX funding without cross-account netting).
-    let mut rounding_diagnostics: Vec<OptimizerConstraintDiagnostic> = Vec::new();
-    let mut rounded_ok = continuous_feasible;
 
     // For rounded validation, budget check accounts for explicit trading costs deducted from NAV.
     let mut rounded_box = orig_box.clone();
@@ -4439,52 +4930,57 @@ fn build_executable_trade_plan_internal(
         entry.start_cash += seed.available_cash_reporting;
     }
     let mut unassigned_candidate_buys: Vec<(f64, f64, String, Option<String>)> = Vec::new();
-    for d in &drafts {
-        let fee = d.trade_amt.abs() * (tc_bps / 10_000.0);
-        if let Some(ref acct) = d.account_scope {
+    // Compute per-account funding strictly from the actual emitted per-account trade rows
+    // (NOT pooled sleeve drafts), so multi-account sells credit each exact selling account!
+    for r in &rows {
+        let up = r.ticker.to_ascii_uppercase();
+        if up == CASH_TICKER || up.starts_with("CASH-") || up.starts_with("CASH:") {
+            continue;
+        }
+        let trade_amt = r.trade_amount_reporting.unwrap_or(0.0);
+        let fee = r
+            .estimated_cost_reporting
+            .unwrap_or_else(|| trade_amt.abs() * (tc_bps / 10_000.0));
+        if let Some(ref acct) = r.account_scope {
             let entry = account_map
                 .entry(acct.clone())
                 .or_insert_with(|| AccountFundingAccum {
-                    owner: d.owner_scope.clone(),
-                    currency: d.currency.clone(),
+                    owner: r.owner_scope.clone(),
+                    currency: r.currency.clone(),
                     start_cash: 0.0,
                     sells: 0.0,
                     buys: 0.0,
                     fees: 0.0,
                 });
-            if entry.owner.is_none() && d.owner_scope.is_some() {
-                entry.owner = d.owner_scope.clone();
+            if entry.owner.is_none() && r.owner_scope.is_some() {
+                entry.owner = r.owner_scope.clone();
             }
-            if d.trade_amt > 1e-6 {
-                entry.buys += d.trade_amt;
+            if trade_amt > 1e-6 {
+                entry.buys += trade_amt;
                 entry.fees += fee;
-            } else if d.trade_amt < -1e-6 {
-                entry.sells += -d.trade_amt;
+            } else if trade_amt < -1e-6 {
+                entry.sells += -trade_amt;
                 entry.fees += fee;
             }
-        } else if d.trade_amt > 1e-6 {
-            // New candidate sleeves (e.g., SHY/GLD hedges not yet held in any account) are funded
-            // from existing accounts with positive remaining cash/proceeds (never crossing owners
-            // when `owner_isolation` is enabled). Any unfunded remainder falls into
-            // "Unassigned / New Sleeve" and triggers a shortfall diagnostic.
+        } else if trade_amt > 1e-6 {
             unassigned_candidate_buys.push((
-                d.trade_amt,
+                trade_amt,
                 fee,
-                d.currency.clone(),
-                d.owner_scope.clone(),
+                r.currency.clone(),
+                r.owner_scope.clone(),
             ));
-        } else if d.trade_amt < -1e-6 {
+        } else if trade_amt < -1e-6 {
             let entry = account_map
                 .entry("Unassigned / New Sleeve".to_string())
                 .or_insert_with(|| AccountFundingAccum {
-                    owner: d.owner_scope.clone(),
-                    currency: d.currency.clone(),
+                    owner: r.owner_scope.clone(),
+                    currency: r.currency.clone(),
                     start_cash: 0.0,
                     sells: 0.0,
                     buys: 0.0,
                     fees: 0.0,
                 });
-            entry.sells += -d.trade_amt;
+            entry.sells += -trade_amt;
             entry.fees += fee;
         }
     }
@@ -4787,15 +5283,16 @@ pub fn revalidate_saved_optimization(resp: &mut PortfolioOptimizeResponse) -> bo
         if plan.rounded_feasible == Some(false) {
             rounded_ok = false;
             issues.push("Saved executable rounded plan failed post-rounding checks.".to_string());
-        } else if resp.book_mode == OptimizationBookMode::LongOnly
-            && plan.residual_cash_reporting < -1e-2
+        }
+        if resp.book_mode == OptimizationBookMode::LongOnly && plan.residual_cash_reporting < -1e-2
         {
             rounded_ok = false;
             issues.push(format!(
                 "Saved executable plan has negative residual cash ({:.2} {}).",
                 plan.residual_cash_reporting, plan.reporting_currency
             ));
-        } else if let (Some(cap), Some(rto)) = (saved_to_cap, plan.rounded_turnover_one_way) {
+        }
+        if let (Some(cap), Some(rto)) = (saved_to_cap, plan.rounded_turnover_one_way) {
             if rto > cap + TOL_TURNOVER {
                 rounded_ok = false;
                 issues.push(format!(
@@ -4803,6 +5300,39 @@ pub fn revalidate_saved_optimization(resp: &mut PortfolioOptimizeResponse) -> bo
                     rto * 100.0,
                     cap * 100.0
                 ));
+            }
+        }
+        if resp.book_mode == OptimizationBookMode::LongOnly {
+            for r in &plan.rows {
+                let acct = r.account_scope.as_deref().unwrap_or("Unassigned");
+                if r.target_shares_rounded.is_some_and(|s| s < -1e-6) {
+                    rounded_ok = false;
+                    issues.push(format!(
+                        "Saved executable plan oversells {} in '{}' (negative target shares).",
+                        r.ticker, acct
+                    ));
+                }
+                let avail = r.available_shares_in_account.or(r.current_shares);
+                if let (Some(av), Some(ds)) = (avail, r.delta_shares) {
+                    if ds < -(av + 1e-6) {
+                        rounded_ok = false;
+                        issues.push(format!(
+                            "Saved executable plan assigns sale of {:.4} units of {} to '{}' holding {:.4} units.",
+                            -ds, r.ticker, acct, av
+                        ));
+                    }
+                }
+            }
+            if plan.account_funding_checks.len() > 1 {
+                for chk in &plan.account_funding_checks {
+                    if !chk.funding_ok {
+                        rounded_ok = false;
+                        issues.push(format!(
+                            "Saved executable plan has per-account funding shortfall in '{}' ({:.2} {}).",
+                            chk.account, chk.shortfall_reporting, chk.currency
+                        ));
+                    }
+                }
             }
         }
     }
@@ -5698,6 +6228,7 @@ mod tests {
                 account_scope: Some("Taxable".to_string()),
                 owner_scope: Some("Personal".to_string()),
                 binding_constraints: vec!["Tag: Semiconductors <= 30%".to_string()],
+                account_lots: Vec::new(),
             },
         );
         quotes.insert(
@@ -5714,6 +6245,7 @@ mod tests {
                 account_scope: Some("Taxable".to_string()),
                 owner_scope: Some("Personal".to_string()),
                 binding_constraints: vec![],
+                account_lots: Vec::new(),
             },
         );
         quotes.insert(
@@ -5730,6 +6262,7 @@ mod tests {
                 account_scope: Some("Taxable".to_string()),
                 owner_scope: Some("Personal".to_string()),
                 binding_constraints: vec![],
+                account_lots: Vec::new(),
             },
         );
         quotes.insert(
@@ -5746,12 +6279,14 @@ mod tests {
                 account_scope: None,
                 owner_scope: None,
                 binding_constraints: vec![],
+                account_lots: Vec::new(),
             },
         );
 
         let exec_in = ExecutablePlanInput {
             reporting_currency: "USD".to_string(),
             current_nav_reporting: 100_000.0,
+            usd_to_reporting_rate: Some(1.0),
             rounding_mode: ShareRoundingMode::Integer,
             min_trade_amount_reporting: 50.0,
             quotes,
@@ -6451,6 +6986,7 @@ mod tests {
                 account_scope: Some("Account-A".to_string()),
                 owner_scope: Some("Owner-A".to_string()),
                 binding_constraints: vec![],
+                account_lots: Vec::new(),
             },
         );
         acct_quotes.insert(
@@ -6467,6 +7003,7 @@ mod tests {
                 account_scope: Some("Account-B".to_string()),
                 owner_scope: Some("Owner-B".to_string()),
                 binding_constraints: vec![],
+                account_lots: Vec::new(),
             },
         );
         acct_quotes.insert(
@@ -6483,6 +7020,7 @@ mod tests {
                 account_scope: Some("Account-B".to_string()),
                 owner_scope: Some("Owner-B".to_string()),
                 binding_constraints: vec![],
+                account_lots: Vec::new(),
             },
         );
         acct_quotes.insert(
@@ -6499,11 +7037,13 @@ mod tests {
                 account_scope: Some("Account-B".to_string()),
                 owner_scope: Some("Owner-B".to_string()),
                 binding_constraints: vec![],
+                account_lots: Vec::new(),
             },
         );
         let acct_exec = ExecutablePlanInput {
             reporting_currency: "USD".to_string(),
             current_nav_reporting: 100_000.0,
+            usd_to_reporting_rate: Some(1.0),
             rounding_mode: ShareRoundingMode::Integer,
             min_trade_amount_reporting: 10.0,
             quotes: acct_quotes,
@@ -6595,11 +7135,13 @@ mod tests {
                 account_scope: Some("JP-NISA".to_string()),
                 owner_scope: Some("Personal".to_string()),
                 binding_constraints: vec![],
+                account_lots: Vec::new(),
             },
         );
         let jp_exec = ExecutablePlanInput {
             reporting_currency: "JPY".to_string(),
             current_nav_reporting: 1_000_000.0,
+            usd_to_reporting_rate: Some(150.0),
             rounding_mode: ShareRoundingMode::Integer,
             min_trade_amount_reporting: 100.0,
             quotes: jp_quotes,
@@ -7179,6 +7721,7 @@ mod tests {
                         account_scope: Some("Main".to_string()),
                         owner_scope: Some("Personal".to_string()),
                         binding_constraints: Vec::new(),
+                        account_lots: Vec::new(),
                     },
                 );
                 quotes.insert(
@@ -7195,11 +7738,13 @@ mod tests {
                         account_scope: Some("Main".to_string()),
                         owner_scope: Some("Personal".to_string()),
                         binding_constraints: Vec::new(),
+                        account_lots: Vec::new(),
                     },
                 );
                 let exec_in = ExecutablePlanInput {
                     reporting_currency: "USD".to_string(),
                     current_nav_reporting: 1000.0,
+                    usd_to_reporting_rate: Some(1.0),
                     rounding_mode: ShareRoundingMode::Integer,
                     min_trade_amount_reporting: 0.0,
                     quotes,
@@ -7317,5 +7862,409 @@ mod tests {
             miss_fx.executable_plan.as_ref().unwrap().rounded_feasible,
             Some(false)
         );
+    }
+
+    #[test]
+    fn phase73_blocker_a_multi_account_order_allocation_eth_ethx_proxy_and_ceil_turnover() {
+        // 1. Ceiling turnover rounding: 11.9925% MUST suggest 12.00%, never 11.99%.
+        assert!((ceil_pct_2dp(0.119925) - 12.00).abs() < 1e-12);
+        assert!((ceil_pct_2dp(0.12) - 12.00).abs() < 1e-12);
+        assert!((ceil_pct_2dp(0.120001) - 12.01).abs() < 1e-12);
+
+        // 2. Multi-account 425-unit sell (208 + 107 + 110) must NEVER assign a 260-unit sell to Account-1.
+        let (_tickers, betas_rel, basis, cov_1w, stats, scenarios) = synthetic_fixture();
+        let mut current = IndexMap::new();
+        current.insert("NVDA".to_string(), 0.55);
+        current.insert("JNJ".to_string(), 0.25);
+        current.insert("TLT".to_string(), 0.20);
+        let tickers = vec!["NVDA".to_string(), "JNJ".to_string(), "TLT".to_string()];
+        let cands = HashSet::new();
+        let empty_fb = IndexMap::new();
+        let empty_tb = IndexMap::new();
+
+        // NAV = $77,272.73 -> NVDA = 425 shares @ $100 ($42,500 = 55%) across 3 accounts (208, 107, 110).
+        let nav = 42_500.0 / 0.55;
+        let mut quotes = IndexMap::new();
+        quotes.insert(
+            "NVDA".to_string(),
+            ExecutablePositionQuote {
+                ticker: "NVDA".to_string(),
+                instrument_name: "NVIDIA Corp".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(100.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: Some(425.0),
+                current_mtm_reporting: Some(42_500.0),
+                account_scope: Some("Acct-1".to_string()),
+                owner_scope: Some("Personal".to_string()),
+                binding_constraints: Vec::new(),
+                account_lots: vec![
+                    AccountLotQuote {
+                        account: "Acct-1".to_string(),
+                        owner: Some("Personal".to_string()),
+                        tax_wrapper: Some("Taxable".to_string()),
+                        instrument_id: Some("eq_nvda".to_string()),
+                        actual_ticker: "NVDA".to_string(),
+                        instrument_name: "NVIDIA Corp".to_string(),
+                        currency: "USD".to_string(),
+                        mark_price_local: Some(100.0),
+                        fx_rate_to_reporting: Some(1.0),
+                        unit_multiplier: 1.0,
+                        current_shares: Some(208.0),
+                        current_mtm_reporting: 20_800.0,
+                        locked: false,
+                        is_proxy_mapped: false,
+                        proxy_weight: 1.0,
+                    },
+                    AccountLotQuote {
+                        account: "Acct-2".to_string(),
+                        owner: Some("Personal".to_string()),
+                        tax_wrapper: Some("Taxable".to_string()),
+                        instrument_id: Some("eq_nvda".to_string()),
+                        actual_ticker: "NVDA".to_string(),
+                        instrument_name: "NVIDIA Corp".to_string(),
+                        currency: "USD".to_string(),
+                        mark_price_local: Some(100.0),
+                        fx_rate_to_reporting: Some(1.0),
+                        unit_multiplier: 1.0,
+                        current_shares: Some(107.0),
+                        current_mtm_reporting: 10_700.0,
+                        locked: false,
+                        is_proxy_mapped: false,
+                        proxy_weight: 1.0,
+                    },
+                    AccountLotQuote {
+                        account: "Acct-3".to_string(),
+                        owner: Some("Personal".to_string()),
+                        tax_wrapper: Some("Taxable".to_string()),
+                        instrument_id: Some("eq_nvda".to_string()),
+                        actual_ticker: "NVDA".to_string(),
+                        instrument_name: "NVIDIA Corp".to_string(),
+                        currency: "USD".to_string(),
+                        mark_price_local: Some(100.0),
+                        fx_rate_to_reporting: Some(1.0),
+                        unit_multiplier: 1.0,
+                        current_shares: Some(110.0),
+                        current_mtm_reporting: 11_000.0,
+                        locked: false,
+                        is_proxy_mapped: false,
+                        proxy_weight: 1.0,
+                    },
+                ],
+            },
+        );
+        // Distinct instruments ETH-USD + ETHX-USD sharing a single risk sleeve (`JNJ` in synthetic model)
+        // must never be pooled into one token quantity or price!
+        quotes.insert(
+            "JNJ".to_string(),
+            ExecutablePositionQuote {
+                ticker: "JNJ".to_string(),
+                instrument_name: "ETH Exposure Sleeve".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(3000.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: None,
+                current_mtm_reporting: Some(nav * 0.25),
+                account_scope: None,
+                owner_scope: None,
+                binding_constraints: Vec::new(),
+                account_lots: vec![
+                    AccountLotQuote {
+                        account: "Exchange".to_string(),
+                        owner: Some("Personal".to_string()),
+                        tax_wrapper: Some("Taxable".to_string()),
+                        instrument_id: Some("crypto_eth".to_string()),
+                        actual_ticker: "ETH-USD".to_string(),
+                        instrument_name: "Ethereum".to_string(),
+                        currency: "USD".to_string(),
+                        mark_price_local: Some(3000.0),
+                        fx_rate_to_reporting: Some(1.0),
+                        unit_multiplier: 1.0,
+                        current_shares: Some((nav * 0.15) / 3000.0),
+                        current_mtm_reporting: nav * 0.15,
+                        locked: false,
+                        is_proxy_mapped: false,
+                        proxy_weight: 1.0,
+                    },
+                    AccountLotQuote {
+                        account: "Cold Wallet".to_string(),
+                        owner: Some("Personal".to_string()),
+                        tax_wrapper: Some("Taxable".to_string()),
+                        instrument_id: Some("crypto_stader_ethx".to_string()),
+                        actual_ticker: "ETHX-USD".to_string(),
+                        instrument_name: "Stader ETHx".to_string(),
+                        currency: "USD".to_string(),
+                        mark_price_local: Some(3180.0),
+                        fx_rate_to_reporting: Some(1.0),
+                        unit_multiplier: 1.0,
+                        current_shares: Some((nav * 0.10) / 3180.0),
+                        current_mtm_reporting: nav * 0.10,
+                        locked: false,
+                        is_proxy_mapped: true,
+                        proxy_weight: 1.0,
+                    },
+                ],
+            },
+        );
+        quotes.insert(
+            "TLT".to_string(),
+            ExecutablePositionQuote {
+                ticker: "TLT".to_string(),
+                instrument_name: "20+ Yr Treasury ETF".to_string(),
+                currency: "USD".to_string(),
+                mark_price_local: Some(100.0),
+                fx_rate_to_reporting: Some(1.0),
+                unit_multiplier: 1.0,
+                current_shares: Some((nav * 0.20) / 100.0),
+                current_mtm_reporting: Some(nav * 0.20),
+                account_scope: Some("Acct-1".to_string()),
+                owner_scope: Some("Personal".to_string()),
+                binding_constraints: Vec::new(),
+                account_lots: Vec::new(),
+            },
+        );
+
+        let exec_in = ExecutablePlanInput {
+            reporting_currency: "USD".to_string(),
+            current_nav_reporting: nav,
+            usd_to_reporting_rate: Some(1.0),
+            rounding_mode: ShareRoundingMode::Integer,
+            min_trade_amount_reporting: 10.0,
+            quotes,
+            household_notes: Vec::new(),
+            account_cash_seeds: vec![
+                AccountCashSeed {
+                    account: "Acct-1".to_string(),
+                    owner: Some("Personal".to_string()),
+                    currency: "USD".to_string(),
+                    available_cash_reporting: 25_000.0,
+                },
+                AccountCashSeed {
+                    account: "Acct-2".to_string(),
+                    owner: Some("Personal".to_string()),
+                    currency: "USD".to_string(),
+                    available_cash_reporting: 0.0,
+                },
+                AccountCashSeed {
+                    account: "Acct-3".to_string(),
+                    owner: Some("Personal".to_string()),
+                    currency: "USD".to_string(),
+                    available_cash_reporting: 0.0,
+                },
+                AccountCashSeed {
+                    account: "Exchange".to_string(),
+                    owner: Some("Personal".to_string()),
+                    currency: "USD".to_string(),
+                    available_cash_reporting: 25_000.0,
+                },
+                AccountCashSeed {
+                    account: "Cold Wallet".to_string(),
+                    owner: Some("Personal".to_string()),
+                    currency: "USD".to_string(),
+                    available_cash_reporting: 0.0,
+                },
+            ],
+            available_cash_only: false,
+            owner_isolation: false,
+            proxy_mappings: Vec::new(),
+            is_hypothetical_weights: false,
+            has_declared_nav: true,
+        };
+        let mut resp = optimize_portfolio_math_extended(
+            &OptimizePortfolioInput {
+                portfolio_name: "MultiAcctBlockerA",
+                as_of: "2026-12-13",
+                current_holdings: &current,
+                universe_tickers: &tickers,
+                candidate_tickers: &cands,
+                betas_rel: &betas_rel,
+                basis: &basis,
+                cov_1w_abs: &cov_1w,
+                stats: &stats,
+                benchmark_ticker: None,
+                benchmark_betas_rel: None,
+                benchmark_idio_weekly: None,
+                portfolio_nav: Some(nav),
+                scenarios: &scenarios,
+                goal: OptimizationGoal::MinVolatility,
+                book_mode: OptimizationBookMode::LongOnly,
+                max_weight: Some(0.50),
+                min_weight: Some(0.0),
+                max_gross_exposure: None,
+                max_turnover: Some(0.30),
+                min_position_weight: 0.0,
+                transaction_cost_bps: 10.0,
+                risk_aversion: None,
+                factor_bounds: &empty_fb,
+                ticker_bounds: &empty_tb,
+                locked_tickers: &[],
+                excluded_tickers: &[],
+                max_stress_loss: None,
+                views: &[],
+                include_frontier: false,
+            },
+            &[],
+            Some(&exec_in),
+        )
+        .unwrap();
+        let plan = resp.executable_plan.as_ref().unwrap();
+        let nvda_rows: Vec<_> = plan.rows.iter().filter(|r| r.ticker == "NVDA").collect();
+        assert_eq!(
+            nvda_rows.len(),
+            3,
+            "NVDA must emit one row per actual account"
+        );
+        for r in &nvda_rows {
+            let avail = r.available_shares_in_account.unwrap();
+            let tgt = r.target_shares_rounded.unwrap();
+            let ds = r.delta_shares.unwrap();
+            assert!(
+                tgt >= -1e-6 && ds >= -(avail + 1e-6),
+                "Account {:?} oversold: avail={avail}, delta={ds}, target={tgt}",
+                r.account_scope
+            );
+        }
+        // ETH-USD and ETHX-USD must appear as separate rows with distinct instrument IDs & prices!
+        let eth_row = plan
+            .rows
+            .iter()
+            .find(|r| r.instrument_id.as_deref() == Some("crypto_eth"))
+            .expect("ETH-USD row missing");
+        let ethx_row = plan
+            .rows
+            .iter()
+            .find(|r| r.instrument_id.as_deref() == Some("crypto_stader_ethx"))
+            .expect("ETHX-USD row missing");
+        assert_eq!(eth_row.ticker, "ETH-USD");
+        assert_eq!(ethx_row.ticker, "ETHX-USD");
+        assert_eq!(ethx_row.is_proxy_mapped, Some(true));
+        assert_ne!(eth_row.mark_price_local, ethx_row.mark_price_local);
+
+        // Tamper one row to simulate the legacy bug (selling 260 from Acct-1 holding 208):
+        // revalidate_saved_optimization MUST reject it!
+        if let Some(p) = resp.executable_plan.as_mut() {
+            if let Some(r) = p
+                .rows
+                .iter_mut()
+                .find(|r| r.account_scope.as_deref() == Some("Acct-1") && r.ticker == "NVDA")
+            {
+                r.delta_shares = Some(-260.0);
+                r.target_shares_rounded = Some(-52.0);
+            }
+        }
+        assert!(
+            !revalidate_saved_optimization(&mut resp),
+            "Oversold account plan must fail server-side revalidation"
+        );
+        assert_eq!(resp.trade_ready, Some(false));
+    }
+
+    #[test]
+    fn phase73_blocker_d1_estimated_cost_usd_stays_in_usd_across_all_nine_currencies() {
+        let (_tickers, betas_rel, basis, cov_1w, stats, scenarios) = synthetic_fixture();
+        let mut current = IndexMap::new();
+        current.insert("NVDA".to_string(), 0.60);
+        current.insert("JNJ".to_string(), 0.25);
+        current.insert("TLT".to_string(), 0.15);
+        let tickers = vec!["NVDA".to_string(), "JNJ".to_string(), "TLT".to_string()];
+        let cands = HashSet::new();
+        let empty_fb = IndexMap::new();
+        let empty_tb = IndexMap::new();
+
+        let nav_usd = 200_000.0;
+        let rates: [(&str, f64); 9] = [
+            ("USD", 1.0),
+            ("SGD", 1.2976),
+            ("JPY", 161.55),
+            ("HKD", 7.78),
+            ("EUR", 0.92),
+            ("GBP", 0.79),
+            ("CAD", 1.41),
+            ("AUD", 1.56),
+            ("CHF", 0.89),
+        ];
+        let mut baseline_cost_usd: Option<f64> = None;
+        for (ccy, usd_to_rep) in rates {
+            let nav_rep = nav_usd * usd_to_rep;
+            let exec_in = ExecutablePlanInput {
+                reporting_currency: ccy.to_string(),
+                current_nav_reporting: nav_rep,
+                usd_to_reporting_rate: Some(usd_to_rep),
+                rounding_mode: ShareRoundingMode::Fractional,
+                min_trade_amount_reporting: 0.0,
+                quotes: IndexMap::new(),
+                household_notes: Vec::new(),
+                account_cash_seeds: Vec::new(),
+                available_cash_only: false,
+                owner_isolation: false,
+                proxy_mappings: Vec::new(),
+                is_hypothetical_weights: true,
+                has_declared_nav: true,
+            };
+            let resp = optimize_portfolio_math_extended(
+                &OptimizePortfolioInput {
+                    portfolio_name: "NineCcyCostParity",
+                    as_of: "2026-12-13",
+                    current_holdings: &current,
+                    universe_tickers: &tickers,
+                    candidate_tickers: &cands,
+                    betas_rel: &betas_rel,
+                    basis: &basis,
+                    cov_1w_abs: &cov_1w,
+                    stats: &stats,
+                    benchmark_ticker: None,
+                    benchmark_betas_rel: None,
+                    benchmark_idio_weekly: None,
+                    portfolio_nav: Some(nav_rep),
+                    scenarios: &scenarios,
+                    goal: OptimizationGoal::MinVolatility,
+                    book_mode: OptimizationBookMode::LongOnly,
+                    max_weight: Some(0.45),
+                    min_weight: Some(0.0),
+                    max_gross_exposure: None,
+                    max_turnover: Some(0.25),
+                    min_position_weight: 0.0,
+                    transaction_cost_bps: 10.0,
+                    risk_aversion: None,
+                    factor_bounds: &empty_fb,
+                    ticker_bounds: &empty_tb,
+                    locked_tickers: &[],
+                    excluded_tickers: &[],
+                    max_stress_loss: None,
+                    views: &[],
+                    include_frontier: false,
+                },
+                &[],
+                Some(&exec_in),
+            )
+            .unwrap();
+            let c_usd = resp.estimated_cost_usd.expect("estimated_cost_usd present");
+            let c_rep = resp
+                .estimated_cost_reporting
+                .expect("estimated_cost_reporting present");
+            assert!(
+                (c_rep - c_usd * usd_to_rep).abs() < 1e-6,
+                "{ccy}: reporting cost {c_rep} != usd {c_usd} * {usd_to_rep}"
+            );
+            if let Some(base) = baseline_cost_usd {
+                assert!(
+                    (c_usd - base).abs() < 1e-6,
+                    "{ccy}: estimated_cost_usd drifted ({c_usd} vs USD baseline {base})"
+                );
+            } else {
+                baseline_cost_usd = Some(c_usd);
+            }
+            for row in &resp.trades {
+                let d_usd = row.notional_delta_usd.unwrap();
+                let d_rep = row.notional_delta_reporting.unwrap();
+                assert!(
+                    (d_rep - d_usd * usd_to_rep).abs() < 1e-5,
+                    "{ccy} {}: notional_delta_reporting {d_rep} != usd {d_usd} * {usd_to_rep}",
+                    row.ticker
+                );
+            }
+        }
     }
 }

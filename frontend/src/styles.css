@@ -7205,4 +7205,12 @@ th.sortable.num button {
   .area-tabs .tablist [role="tab"] { padding: 4px 2px; font-size: .86rem; }
   .stress-subnav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
   .stress-subnav .wm-tab { flex: 0 0 auto; min-height: 44px; }
+  .ask-btn-label { display: none; }
+}
+.ask-btn { gap: 5px; padding: 0 9px; font-size: .78rem; font-weight: 600; }
+.ask-btn.is-active { border-color: var(--accent); color: var(--accent-ink); background: var(--accent-soft); }
+.ask-dock { position: sticky; top: 0; height: 100dvh; overflow-y: auto; border-left: 1px solid var(--line); background: var(--surface); padding: 14px; }
+@media (min-width: 1080px) {
+  .app-shell.ask-dock-open { grid-template-columns: clamp(260px, 20vw, 336px) minmax(520px, 1fr) clamp(360px, 31vw, 460px); }
+  .ask-dock { grid-column: 3; }
 }

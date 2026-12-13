@@ -3,6 +3,7 @@ import { scaleLinear } from "d3-scale";
 import { AlertTriangle, Play, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api";
+import { formatFactorShock } from "../factors";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
 import type {
@@ -14,7 +15,7 @@ import type {
   UnifiedPortfolioSelector
 } from "../types";
 import { evaluateRiskAnalytics, runReverseStress, runStressMatrix } from "../wealthApi";
-import { filterDisplayTags, fmtMoney, fmtPct, fmtSignedMoney } from "../wealthFormat";
+import { filterDisplayTags, fmtCoveragePct, fmtMoney, fmtPct, fmtSignedMoney } from "../wealthFormat";
 
 export function AdminRiskTab({
   selector,
@@ -88,7 +89,7 @@ export function AdminRiskTab({
       const res = await runReverseStress({
         selector,
         target_loss_pct: pct,
-        horizon_weeks: 4.0
+        horizon_weeks: varHorizonWeeks
       });
       setRevResult(res);
     } catch (exc) {
@@ -130,7 +131,7 @@ export function AdminRiskTab({
   const corrTickers = risk?.correlation?.tickers ?? [];
   const corrMat = risk?.correlation?.matrix ?? [];
 
-  const horizonLabel = varHorizonWeeks === 1 ? "1W" : varHorizonWeeks === 13 ? "3M" : "1M";
+  const horizonLabel = varHorizonWeeks === 1 ? "1W" : varHorizonWeeks === 13 ? "3M (13W)" : "1M (4W)";
 
   const breakdownRows = useMemo(() => {
     if (!risk) return [];
@@ -256,10 +257,23 @@ export function AdminRiskTab({
               </span>
               <span>
                 {lang === "ja" ? "直接/プロキシ/未モデル" : "Direct / Proxy / Unmodeled"}:{" "}
-                <strong>{fmtPct(risk.coverage.direct_modeled_weight, 0)}</strong> /{" "}
-                <strong>{fmtPct(risk.coverage.proxy_modeled_weight, 0)}</strong> /{" "}
-                <strong>{fmtPct(risk.coverage.unmodeled_weight, 0)}</strong>
+                <strong>{fmtCoveragePct(risk.coverage.direct_modeled_weight)}</strong> /{" "}
+                <strong>{fmtCoveragePct(risk.coverage.proxy_modeled_weight)}</strong> /{" "}
+                <strong>{fmtCoveragePct(risk.coverage.unmodeled_weight)}</strong>
               </span>
+              {risk.valuation_unresolved ? (
+                <span className="down">
+                  <strong>
+                    {lang === "ja" ? "未解決の集計重複あり" : "Unresolved household overlap"}
+                  </strong>
+                </span>
+              ) : null}
+              {(risk.run_manifest?.affected_instruments?.length ?? 0) > 0 ? (
+                <span className="muted">
+                  {lang === "ja" ? "注意銘柄" : "Affected"}:{" "}
+                  {risk.run_manifest!.affected_instruments!.map((n) => n.ticker).join(", ")}
+                </span>
+              ) : null}
             </div>
           ) : null}
           <div className="wm-strip">
@@ -267,7 +281,9 @@ export function AdminRiskTab({
               <span className="wm-kpi-label">{lang === "ja" ? "年率ボラティリティ" : "Annualized Vol"}</span>
               <span className="wm-kpi-val">{fmtPct(risk.annualized_vol, 1)}</span>
               <span className="wm-kpi-sub">
-                Factor {fmtPct(risk.systematic_variance_share, 0)} · Idio {fmtPct(risk.specific_vol, 1)}
+                {lang === "ja"
+                  ? `分散比率: 要因 ${fmtPct(risk.systematic_variance_share, 0)} / 固有 ${fmtPct(risk.idiosyncratic_variance_share, 0)} (固有ボラ ${fmtPct(risk.specific_vol, 1)})`
+                  : `Var share: Factor ${fmtPct(risk.systematic_variance_share, 0)} · Idio ${fmtPct(risk.idiosyncratic_variance_share, 0)} (spec vol ${fmtPct(risk.specific_vol, 1)})`}
               </span>
             </div>
             <div className="wm-kpi">
@@ -293,7 +309,7 @@ export function AdminRiskTab({
               <span className="wm-kpi-label">{lang === "ja" ? "分散倍率 / カバー率" : "Diversification / Cov"}</span>
               <span className="wm-kpi-val">{risk.diversification_ratio.toFixed(2)}×</span>
               <span className="wm-kpi-sub">
-                Model cov: {fmtPct(risk.coverage.direct_modeled_weight + risk.coverage.proxy_modeled_weight, 0)}
+                Model cov: {fmtCoveragePct(risk.coverage.direct_modeled_weight + risk.coverage.proxy_modeled_weight)}
               </span>
             </div>
           </div>
@@ -773,6 +789,9 @@ export function AdminRiskTab({
                 </strong>
               </span>
               <span>
+                {lang === "ja" ? "期間" : "Horizon"}: <strong>{revResult.horizon_weeks}W</strong>
+              </span>
+              <span>
                 Mahalanobis: <strong>{revResult.mahalanobis_distance.toFixed(2)}σ</strong> (
                 {revResult.plausibility_label})
               </span>
@@ -788,7 +807,7 @@ export function AdminRiskTab({
                 .slice(0, 8)
                 .map(([factor, shock]) => (
                   <span key={factor} className="wm-tag-pill">
-                    <code>{factor}</code> {fmtPct(shock, 1, true)} (P&L{" "}
+                    <code>{factor}</code> {formatFactorShock(factor, shock, undefined, 1)} (P&L{" "}
                     {fmtPct(revResult.factor_pnl_contributions[factor] ?? 0, 1, true)})
                   </span>
                 ))}

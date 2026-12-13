@@ -29,7 +29,14 @@ pub fn build_access_log_payload(
     latency_ms: f64,
 ) -> Map<String, Value> {
     let mut payload = Map::new();
-    payload.insert("severity".to_string(), Value::String("INFO".to_string()));
+    let severity = if status >= 500 {
+        "ERROR"
+    } else if status >= 400 {
+        "WARNING"
+    } else {
+        "INFO"
+    };
+    payload.insert("severity".to_string(), Value::String(severity.to_string()));
     payload.insert("message".to_string(), Value::String("request".to_string()));
     payload.insert(
         "logger".to_string(),

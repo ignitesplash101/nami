@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, BookOpen, ChevronDown, Command, Menu, Moon, Sun, Table2 } from "lucide-react";
+import { Activity, BookOpen, ChevronDown, Command, Menu, Moon, Sparkles, Sun, Table2 } from "lucide-react";
 import { useTheme } from "./theme";
 import { useLanguage } from "./i18n";
 import {
@@ -155,6 +155,9 @@ const WealthArea = lazy(() =>
   import("./personalWealth/WealthArea").then((m) => ({
     default: m.WealthArea
   }))
+);
+const AskNamiDock = lazy(() =>
+  import("./ask/AskNamiDock").then((m) => ({ default: m.AskNamiDock }))
 );
 
 /** Top-level workbench areas. Persistent chrome (topbar, disclaimer, banners,
@@ -502,6 +505,21 @@ export default function App() {
   const [adminDataEpoch, setAdminDataEpoch] = useState(0);
   const isMobileOrTablet = useMediaQuery("(max-width: 1079.98px)");
   useCloseRailOnDesktop(isMobileOrTablet, railDrawer.close);
+  const [askDeepLink] = useState<{ analysisId?: string | null; runId?: string | null; chartId?: string | null } | null>(() => {
+    if (typeof window === "undefined") return null;
+    const p = new URLSearchParams(window.location.search);
+    const analysisId = p.get("analysis");
+    return analysisId ? { analysisId, runId: p.get("run"), chartId: p.get("chart") } : null;
+  });
+  const [askDockOpen, setAskDockOpen] = useState(false);
+  const interactiveAnalysisEnabled = Boolean(isAdmin && access?.interactive_analysis_enabled !== false);
+  useEffect(() => {
+    if (!isAdmin) {
+      setAskDockOpen(false);
+    } else if (askDeepLink?.analysisId && access?.interactive_analysis_enabled !== false) {
+      setAskDockOpen(true);
+    }
+  }, [isAdmin, askDeepLink, access?.interactive_analysis_enabled]);
 
   useBootRecovery({
     enabled: bootFailed && lastFailedActionRef.current === "boot",
@@ -1559,6 +1577,13 @@ export default function App() {
       });
     }
     if (isAdmin) {
+      if (access?.interactive_analysis_enabled !== false) {
+        list.push({
+          id: "ask-nami",
+          label: lang === "ja" ? "Ask Nami 対話型分析を開く" : "Open Ask Nami interactive analysis",
+          run: () => setAskDockOpen(true)
+        });
+      }
       list.push({
         id: "area-var",
         label: lang === "ja" ? "リスク・VaRへ移動" : "Go to Risk & VaR",
@@ -1606,6 +1631,7 @@ export default function App() {
     return list;
   }, [
     paletteMounted,
+    access?.interactive_analysis_enabled,
     navigateArea,
     t,
     lang,
@@ -2896,7 +2922,7 @@ export default function App() {
   );
 
   return (
-    <main className="app-shell">
+    <main className={askDockOpen && interactiveAnalysisEnabled && !isMobileOrTablet ? "app-shell ask-dock-open" : "app-shell"}>
       <a className="skip-link" href="#workbench">
         {t("Skip to workbench")}
       </a>
@@ -2937,6 +2963,18 @@ export default function App() {
             >
               <span className="lang-btn-code">{lang === "en" ? "日本語" : "EN"}</span>
             </button>
+            {interactiveAnalysisEnabled ? (
+              <button
+                className={`methodology-btn ask-btn${askDockOpen ? " is-active" : ""}`}
+                onClick={() => setAskDockOpen((v) => !v)}
+                title={lang === "ja" ? "Ask Nami 対話型ポートフォリオ分析" : "Ask Nami interactive analysis"}
+                aria-label={lang === "ja" ? "Ask Nami 対話型分析を開く" : "Toggle Ask Nami interactive analysis"}
+                aria-pressed={askDockOpen}
+              >
+                <Sparkles size={15} aria-hidden="true" />
+                <span className="ask-btn-label">Ask</span>
+              </button>
+            ) : null}
             {isAdmin ? (
               <button
                 className="methodology-btn ops-btn"
@@ -3182,6 +3220,34 @@ export default function App() {
             reproducibility={resultEnvelope.reproducibility}
           />
         </Suspense>
+      ) : null}
+
+      {interactiveAnalysisEnabled && askDockOpen ? (
+        <PanelErrorBoundary
+          panelName="Ask Nami"
+          onReturnOverview={() => {
+            setAskDockOpen(false);
+            navigateArea("book");
+          }}
+        >
+          <Suspense fallback={null}>
+            <AskNamiDock
+              isOpen={askDockOpen}
+              isDesktop={!isMobileOrTablet}
+              onClose={() => setAskDockOpen(false)}
+              activeScopeLabel={activePortfolioDisplayName}
+              activeSelector={varSelector}
+              activeHoldings={
+                portfolioMode === "custom"
+                  ? customHoldingsMemo
+                  : selectedPortfolio?.holdings ?? null
+              }
+              activeNav={activeMtmValuation?.nav ?? activeNotionalNav}
+              currency={activeMtmValuation?.reporting_currency ?? adminCurrency}
+              initialDeepLink={askDeepLink}
+            />
+          </Suspense>
+        </PanelErrorBoundary>
       ) : null}
 
       <RailDrawer isOpen={isMobileOrTablet && railDrawer.isOpen} onClose={railDrawer.close}>

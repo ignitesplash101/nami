@@ -412,6 +412,8 @@ pub struct AccessResponse {
     pub predictive_stress_enabled: bool,
     #[serde(default)]
     pub personal_wealth_enabled: bool,
+    #[serde(default)]
+    pub interactive_analysis_enabled: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1117,9 +1119,47 @@ pub struct OAuthAuthCodeRecord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SnapshotCashFlow {
+    pub date: NaiveDate,
+    /// `"deposit" | "withdrawal" | "dividend" | "interest" | "fee" | "tax" | "transfer"`.
+    pub kind: String,
+    pub amount: f64,
+    #[serde(default = "default_usd_currency")]
+    pub currency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+fn default_usd_currency() -> String {
+    "USD".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PortfolioSnapshotRequest {
     pub as_of_date: NaiveDate,
+    #[serde(default)]
     pub holdings: IndexMap<String, f64>,
+    #[serde(default)]
+    pub holdings_mode: PortfolioHoldingsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_quantities: Option<IndexMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positions: Vec<crate::wealth::PositionRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporting_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gross_assets: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_liabilities: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_prices: Option<IndexMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_rates: Option<IndexMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cash_flows: Vec<SnapshotCashFlow>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -1132,7 +1172,30 @@ pub struct PortfolioSnapshotRecord {
     pub id: String,
     pub portfolio_id: String,
     pub as_of_date: NaiveDate,
+    #[serde(default)]
     pub holdings: IndexMap<String, f64>,
+    #[serde(default)]
+    pub holdings_mode: PortfolioHoldingsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_quantities: Option<IndexMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positions: Vec<crate::wealth::PositionRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporting_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gross_assets: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_liabilities: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_prices: Option<IndexMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_rates: Option<IndexMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cash_flows: Vec<SnapshotCashFlow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valuation_manifest: Option<crate::wealth::RunManifest>,
     #[serde(default)]
     pub notes: String,
     pub created_at: DateTime<Utc>,
@@ -1334,11 +1397,35 @@ pub struct MetricsInterestCount {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct MetricsRouteStats {
+    pub route: String,
+    pub requests: usize,
+    pub validation_errors: usize,
+    pub auth_rate_limit_errors: usize,
+    pub provider_errors: usize,
+    pub server_errors: usize,
+    pub latency_p50_ms: Option<f64>,
+    pub latency_p95_ms: Option<f64>,
+    pub cache_hits: usize,
+    pub cache_observed: usize,
+    pub cache_hit_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetricsTotals {
     pub requests: usize,
     pub unique_visitors: usize,
     pub runs: usize,
     pub errors: usize,
+    #[serde(default)]
+    pub validation_errors: usize,
+    #[serde(default)]
+    pub auth_rate_limit_errors: usize,
+    #[serde(default)]
+    pub provider_errors: usize,
+    #[serde(default)]
+    pub server_errors: usize,
     pub visitor_runs: usize,
     pub admin_runs: usize,
     pub cache_hits: usize,
@@ -1377,6 +1464,8 @@ pub struct MetricsResponse {
     pub logs_error: Option<String>,
     pub daily: Vec<MetricsDay>,
     pub top_paths: Vec<MetricsPathCount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<MetricsRouteStats>,
     pub scenario_runs: Vec<MetricsKeyCount>,
     pub portfolio_runs: Vec<MetricsKeyCount>,
     #[serde(default)]
@@ -1986,6 +2075,8 @@ pub struct OptimizerTradeRow {
     pub implied_return_annual: f64,
     #[serde(default)]
     pub notional_delta_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notional_delta_reporting: Option<f64>,
     /// `"buy" | "sell" | "add_hedge" | "exit" | "short" | "cover" | "hold"`.
     pub action: String,
     pub is_candidate: bool,
@@ -2062,6 +2153,8 @@ pub struct PortfolioOptimizeResponse {
     pub estimated_cost_bps: f64,
     #[serde(default)]
     pub estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_reporting: Option<f64>,
     pub stress_comparison: Vec<OptimizerStressComparisonRow>,
     #[serde(default)]
     pub frontier: Vec<OptimizerFrontierPoint>,
@@ -2081,6 +2174,9 @@ pub struct PortfolioOptimizeResponse {
     pub is_relaxed_illustration: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_required_turnover: Option<f64>,
+    /// Input-precision upward-rounded turnover suggestion (e.g. `0.119925` -> `0.1200` = `12.00%`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_min_turnover: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicting_constraints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

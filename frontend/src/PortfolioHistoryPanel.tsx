@@ -218,7 +218,8 @@ export function PortfolioHistoryPanel({
       setError("Select a saved portfolio first.");
       return;
     }
-    if (Object.keys(currentHoldings).length === 0) {
+    const isShares = currentMode === "shares" && Object.keys(currentQuantities ?? {}).length > 0;
+    if (!isShares && Object.keys(currentHoldings).length === 0) {
       setError("Active portfolio editor is empty; nothing to snapshot.");
       return;
     }
@@ -227,7 +228,9 @@ export function PortfolioHistoryPanel({
     try {
       const snap = await createPortfolioSnapshot(targetPortfolioId, {
         as_of_date: snapDate,
-        holdings: currentHoldings,
+        holdings: isShares ? {} : currentHoldings,
+        holdings_mode: isShares ? "shares" : "weights",
+        position_quantities: isShares ? currentQuantities : null,
         notes: snapNotes,
         owner_label: null
       });

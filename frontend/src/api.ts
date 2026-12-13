@@ -984,6 +984,12 @@ export function createPortfolioSnapshot(
   payload: {
     as_of_date: string;
     holdings: Record<string, number>;
+    holdings_mode?: "weights" | "shares";
+    position_quantities?: Record<string, number> | null;
+    reporting_currency?: string | null;
+    nav?: number | null;
+    mark_prices?: Record<string, number> | null;
+    fx_rates?: Record<string, number> | null;
     notes: string;
     owner_label: string | null;
   }

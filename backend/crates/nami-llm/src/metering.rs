@@ -291,6 +291,71 @@ impl GeminiTransport for MeteredGeminiTransport {
         Ok(response)
     }
 
+    async fn generate_content_single_attempt(
+        &self,
+        req: &GenerateContentRequest,
+    ) -> Result<GenerateContentResponse> {
+        let should_count_run = self.claim_run_count();
+        let did_reserve = match self
+            .store
+            .reserve_budget(&self.day, self.estimate, self.cap, should_count_run)
+            .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                if should_count_run {
+                    self.release_run_count();
+                }
+                return Err(NamiError::BudgetExceeded(
+                    "Daily LLM budget cap reached; try again tomorrow.".to_string(),
+                ));
+            }
+            Err(err @ NamiError::BudgetExceeded(_)) => {
+                if should_count_run {
+                    self.release_run_count();
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                // Fail closed on single-attempt metered calls so unknown budget cannot spend blindly.
+                if should_count_run {
+                    self.release_run_count();
+                }
+                return Err(NamiError::StoreUnavailable(format!(
+                    "Budget store unavailable; refusing unbudgeted Gemini call: {err}"
+                )));
+            }
+        };
+
+        let reserved_amt = if did_reserve { self.estimate } else { 0.0 };
+        let mut cancel_guard =
+            BudgetReservationGuard::new(Arc::clone(&self.store), self.day.clone(), reserved_amt);
+
+        let response = match self.inner.generate_content_single_attempt(req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                cancel_guard.disarm();
+                let _ = self
+                    .store
+                    .settle_budget(&self.day, reserved_amt, self.estimate, 0, 0)
+                    .await;
+                self.telemetry.record(0, 0, self.estimate);
+                return Err(err);
+            }
+        };
+
+        cancel_guard.disarm();
+        let tokens_in = response.usage.tokens_in;
+        let tokens_out = response.usage.tokens_out;
+        let actual = cost_usd(tokens_in, tokens_out, &self.config);
+        let _ = self
+            .store
+            .settle_budget(&self.day, reserved_amt, actual, tokens_in, tokens_out)
+            .await;
+        self.telemetry.record(tokens_in, tokens_out, actual);
+        Ok(response)
+    }
+
     async fn verify_ready(&self) -> Result<()> {
         self.inner.verify_ready().await
     }

@@ -761,6 +761,8 @@ impl PsHarness {
             metrics_fetcher,
             predictive_refresh_sf: Arc::new(PredictiveRefreshSingleFlight::new()),
             predictive_jobs: Arc::new(Mutex::new(HashMap::new())),
+            analysis_review_cache: Arc::new(nami_llm::AnalysisReviewCache::new()),
+            analysis_run_reviews: Arc::new(Mutex::new(HashMap::new())),
         };
         let app = build_router(state);
         Self {

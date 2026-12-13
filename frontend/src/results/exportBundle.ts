@@ -12,6 +12,7 @@ interface BuildResultsCsvBundleInput {
   envelope: ScenarioRunResponse;
   factorMeta: FactorMetadataMap;
   nav: number | null;
+  currency?: string;
 }
 
 function scalar(value: unknown): CsvCell {
@@ -29,7 +30,8 @@ function attributionValue(
 function baseFiles({
   envelope,
   factorMeta,
-  nav
+  nav,
+  currency
 }: BuildResultsCsvBundleInput): CsvBundleFile[] {
   const result = envelope.result;
   const pnl = result.portfolio_pnl;
@@ -47,7 +49,7 @@ function baseFiles({
       ["portfolio_pnl", pnl.total_pnl],
       ["portfolio_nav", nav],
       ["stressed_nav", nav == null ? null : nav * (1 + pnl.total_pnl)],
-      ["reporting_currency", result.reporting_currency ?? "USD"],
+      ["reporting_currency", currency ?? result.reporting_currency ?? "USD"],
       ["benchmark_ticker", result.benchmark_ticker ?? null],
       ["benchmark_pnl", benchmarkTotal],
       ["active_return", result.active_return ?? null],

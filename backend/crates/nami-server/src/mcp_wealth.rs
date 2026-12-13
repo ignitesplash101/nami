@@ -97,6 +97,14 @@ pub fn check_tool_scope(
     if crate::mcp_personal_wealth::is_personal_wealth_tool(tool_name) {
         return crate::mcp_personal_wealth::check_personal_wealth_scope(caller, tool_name, args);
     }
+    if let Some(needed) = crate::mcp_analysis::required_scope(tool_name) {
+        if caller.has_scope(needed) {
+            return Ok(());
+        }
+        return Err(format!(
+            "Insufficient OAuth scope: tool '{tool_name}' requires '{needed}'."
+        ));
+    }
     let needed = required_scope_for_tool(tool_name, args);
     if caller.has_scope(needed) {
         Ok(())
@@ -1091,18 +1099,85 @@ async fn tool_get_mtm_valuation(
             val.daily_fx_pnl.unwrap_or(0.0)
         );
     }
+    let fmt_cov = |v: f64| -> String {
+        let p = v * 100.0;
+        if p > 0.0 && p < 0.1 {
+            "<0.1%".to_string()
+        } else {
+            format!("{p:.1}%")
+        }
+    };
     let _ = writeln!(
         md,
-        "- **Liquidity:** Immediate cash {:.2}, Liquid investments {:.2}, Retirement {:.2}\n- **Coverage:** Direct priced {:.0}%, Manual {:.0}%, Risk modeled {:.0}% (Direct {:.0}% + Proxy {:.0}%)\n\n_{DISCLAIMER_SHORT}_",
+        "- **Liquidity:** Immediate native cash {:.2}, Liquid investments {:.2}, Retirement {:.2}\n- **Valued-Row Coverage:** Direct priced {}, Manual {}, Cash par {}, Risk modeled {} (Direct {} + Proxy {}, Unmodeled {})",
         val.liquidity.immediate_cash,
         val.liquidity.liquid_investments,
         val.liquidity.retirement_assets,
-        val.coverage.directly_priced_weight * 100.0,
-        val.coverage.manually_valued_weight * 100.0,
-        (val.coverage.direct_modeled_weight + val.coverage.proxy_modeled_weight) * 100.0,
-        val.coverage.direct_modeled_weight * 100.0,
-        val.coverage.proxy_modeled_weight * 100.0,
+        fmt_cov(val.coverage.directly_priced_weight),
+        fmt_cov(val.coverage.manually_valued_weight),
+        fmt_cov(val.coverage.cash_par_weight),
+        fmt_cov(val.coverage.direct_modeled_weight + val.coverage.proxy_modeled_weight),
+        fmt_cov(val.coverage.direct_modeled_weight),
+        fmt_cov(val.coverage.proxy_modeled_weight),
+        fmt_cov(val.coverage.unmodeled_weight),
     );
+    if val.valuation_unresolved {
+        let _ = writeln!(
+            md,
+            "- **UNRESOLVED HOUSEHOLD OVERLAP:** {} conflict(s) detected; totals may double-count until lineage is resolved.",
+            val.aggregation_conflicts.len()
+        );
+    }
+    if val.coverage.unknown_value_count > 0 || val.coverage.missing_price_count > 0 {
+        let missing_tickers: Vec<&str> = val
+            .positions
+            .iter()
+            .filter(|p| p.pricing_status == nami_core::wealth::PricingStatus::Missing)
+            .map(|p| p.ticker.as_str())
+            .collect();
+        let _ = writeln!(
+            md,
+            "- **Incomplete Household Valuation:** {} unknown-value / {} missing-price position(s) excluded from valued-row weights{}.",
+            val.coverage.unknown_value_count,
+            val.coverage.missing_price_count,
+            if missing_tickers.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", missing_tickers.join(", "))
+            }
+        );
+    }
+    if val.coverage.stale_price_count > 0 {
+        let stale_tickers: Vec<&str> = val
+            .positions
+            .iter()
+            .filter(|p| p.pricing_status == nami_core::wealth::PricingStatus::Stale)
+            .map(|p| p.ticker.as_str())
+            .collect();
+        let _ = writeln!(
+            md,
+            "- **Stale Marks ({}):** {}",
+            val.coverage.stale_price_count,
+            if stale_tickers.is_empty() {
+                "see run manifest".to_string()
+            } else {
+                stale_tickers.join(", ")
+            }
+        );
+    }
+    if let Some(ref m) = val.run_manifest {
+        let _ = writeln!(
+            md,
+            "- **Provenance:** Pricing `{}` · FX `{}` · Basis `{}`",
+            m.effective_pricing_date.as_deref().unwrap_or("n/a"),
+            m.effective_fx_date.as_deref().unwrap_or("n/a"),
+            m.holdings_basis
+        );
+    }
+    for w in &val.warnings {
+        let _ = writeln!(md, "- **Warning:** {w}");
+    }
+    let _ = writeln!(md, "\n_{DISCLAIMER_SHORT}_");
     Ok((md, serde_json::to_value(&val).map_err(|e| e.to_string())?))
 }
 
@@ -1371,14 +1446,23 @@ async fn tool_get_risk_analytics(
     let resp = wealth_service::compute_selector_risk(state, &sel, var_h)
         .await
         .map_err(api_err_str)?;
+    let fmt_cov = |v: f64| -> String {
+        let p = v * 100.0;
+        if p > 0.0 && p < 0.1 {
+            "<0.1%".to_string()
+        } else {
+            format!("{p:.1}%")
+        }
+    };
     let mut md = format!(
-        "### Risk Analytics — {} ({})\n- **Annualized Vol:** {:.2}% (Factor {:.2}% / Specific {:.2}%, {:.0}% systematic)\n- **Diversification Ratio:** {:.2}x · **Effective N (weights / risk):** {:.1} / {:.1}\n- **{:.0}W VaR / ES (95%):** -{:.2}% / -{:.2}% · **(99%):** -{:.2}% / -{:.2}%\n",
+        "### Risk Analytics — {} ({})\n- **Annualized Vol:** {:.2}% (Factor {:.2}% / Specific {:.2}%) · **Variance Share:** {:.1}% systematic / {:.1}% idiosyncratic\n- **Diversification Ratio:** {:.2}x · **Effective N (weights / risk):** {:.1} / {:.1}\n- **{:.0}W VaR / ES (95%):** -{:.2}% / -{:.2}% · **(99%):** -{:.2}% / -{:.2}%\n- **Coverage:** Direct modeled {} · Proxy modeled {} · Unmodeled {} · Unknown-value {}\n",
         resp.scope_label,
         resp.reporting_currency,
         resp.annualized_vol * 100.0,
         resp.factor_vol * 100.0,
         resp.specific_vol * 100.0,
         resp.systematic_variance_share * 100.0,
+        resp.idiosyncratic_variance_share * 100.0,
         resp.diversification_ratio,
         resp.concentration.effective_n_weights,
         resp.concentration.effective_n_risk,
@@ -1387,7 +1471,38 @@ async fn tool_get_risk_analytics(
         resp.var_es.es_95_pct * 100.0,
         resp.var_es.var_99_pct * 100.0,
         resp.var_es.es_99_pct * 100.0,
+        fmt_cov(resp.coverage.direct_modeled_weight),
+        fmt_cov(resp.coverage.proxy_modeled_weight),
+        fmt_cov(resp.coverage.unmodeled_weight),
+        resp.coverage.unknown_value_count,
     );
+    if resp.valuation_unresolved {
+        let _ = writeln!(
+            md,
+            "- **UNRESOLVED HOUSEHOLD OVERLAP:** {} conflict(s) detected.",
+            resp.aggregation_conflicts.len()
+        );
+    }
+    if let Some(ref m) = resp.run_manifest {
+        let _ = writeln!(
+            md,
+            "- **Provenance:** Pricing `{}` · FX `{}` · Factor `{}` · Stale/Affected {}",
+            m.effective_pricing_date.as_deref().unwrap_or("n/a"),
+            m.effective_fx_date.as_deref().unwrap_or("n/a"),
+            m.effective_factor_date
+                .as_deref()
+                .unwrap_or(&resp.as_of_date),
+            if m.affected_instruments.is_empty() {
+                "none".to_string()
+            } else {
+                m.affected_instruments
+                    .iter()
+                    .map(|n| format!("{} ({})", n.ticker, n.status))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+    }
     if !resp.risk_vs_capital.is_empty() {
         let _ = writeln!(
             md,
@@ -1467,9 +1582,10 @@ async fn tool_run_reverse_stress(
         .await
         .map_err(api_err_str)?;
     let md = format!(
-        "### Reverse Stress Test — {} ({})\n{}\n- **Target / Achieved:** {:+.2}% ({})\n- **Mahalanobis Distance:** {:.2} (`{}`)\n- **Remaining Liquid Assets:** {}\n\n_{DISCLAIMER_SHORT}_",
+        "### Reverse Stress Test — {} ({}, {:.0}W horizon)\n{}\n- **Target / Achieved:** {:+.2}% ({})\n- **Mahalanobis Distance:** {:.2} (`{}`)\n- **Remaining Liquid Assets:** {}\n\n_{DISCLAIMER_SHORT}_",
         resp.scope_label,
         resp.reporting_currency,
+        resp.horizon_weeks,
         resp.explanation,
         resp.achieved_loss_pct * 100.0,
         resp.achieved_loss_reporting

@@ -650,6 +650,8 @@ pub fn reconcile_positions_with_catalog(
                 tax_lots: Vec::new(),
                 is_liability: asset_class == AssetClass::Liability,
                 source_portfolio_id: None,
+                source_portfolio_ids: Vec::new(),
+                source_position_ids: Vec::new(),
                 lineage_key: None,
                 updated_at: now,
             };

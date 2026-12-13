@@ -47,7 +47,6 @@ export function CompareArea({
   localScenarios,
   onNewRun,
   factorMeta,
-  nav,
   currency: displayCurrency,
   onOpenEnvelope,
   localLibraryNode
@@ -56,7 +55,7 @@ export function CompareArea({
   localScenarios?: LocalSavedScenario[];
   onNewRun?: () => void;
   factorMeta: FactorMetadataMap;
-  nav: number | null;
+  nav?: number | null;
   currency?: string;
   onOpenEnvelope: (envelope: ScenarioRunResponse, canonical?: ScenarioResult | null) => void;
   localLibraryNode?: ReactNode;
@@ -64,6 +63,7 @@ export function CompareArea({
   const { lang, ja, t } = useLanguage();
   const [selectedA, setSelectedA] = useState<string>("");
   const [selectedB, setSelectedB] = useState<string>("");
+  const [hypoNotionalText, setHypoNotionalText] = useState<string>("");
 
   // Unify active session runs + browser-saved scenarios so side-by-side comparison
   // works seamlessly across page reloads without forcing re-runs.
@@ -161,18 +161,29 @@ export function CompareArea({
   const pnlA = resA.portfolio_pnl.total_pnl;
   const pnlB = resB.portfolio_pnl.total_pnl;
   const deltaPnl = pnlB - pnlA;
-  const ccyA = resA.reporting_currency ?? displayCurrency ?? "USD";
-  const ccyB = resB.reporting_currency ?? displayCurrency ?? "USD";
+  const ccyA = resA.reporting_currency ?? "USD";
+  const ccyB = resB.reporting_currency ?? "USD";
   const sameBook =
     resA.portfolio_key === resB.portfolio_key &&
     resA.portfolio_name === resB.portfolio_name;
   const sameDate = resA.market_date === resB.market_date;
   const sameCurrency = ccyA === ccyB;
-  // Never multiply Run A's return by Run B's NAV or an unrelated active-scope NAV.
-  const navA = resA.portfolio_nav ?? (sameBook ? nav : null);
-  const navB = resB.portfolio_nav ?? (sameBook ? nav : null);
+  // Strictly bind each run to its own pinned NAV — NEVER inherit the live sidebar NAV.
+  // Optional user-entered hypothetical notional applies ONLY to unpinned runs and is labeled separately.
+  const parsedHypo = Number(hypoNotionalText.replace(/[,\s]/g, ""));
+  const hypoNotional = Number.isFinite(parsedHypo) && parsedHypo > 0 ? parsedHypo : null;
+  const pinnedNavA = resA.portfolio_nav ?? null;
+  const pinnedNavB = resB.portfolio_nav ?? null;
+  const navA = pinnedNavA ?? hypoNotional;
+  const navB = pinnedNavB ?? hypoNotional;
+  const isHypoA = pinnedNavA == null && hypoNotional != null;
+  const isHypoB = pinnedNavB == null && hypoNotional != null;
   const comparableNav =
-    sameCurrency && navA != null && navB != null && Math.abs(navA - navB) <= Math.max(1, navA * 1e-4)
+    sameCurrency &&
+    navA != null &&
+    navB != null &&
+    isHypoA === isHypoB &&
+    Math.abs(navA - navB) <= Math.max(1, navA * 1e-4)
       ? navA
       : null;
 
@@ -265,8 +276,13 @@ export function CompareArea({
             {navA != null ? (
               <span className="muted">
                 {formatSignedCurrency(pnlA * navA, ccyA)} → {formatCurrency(navA * (1 + pnlA), ccyA)}
+                {isHypoA ? ` (${lang === "ja" ? "仮想元本" : "hypothetical notional"})` : ""}
               </span>
-            ) : null}
+            ) : (
+              <span className="muted">
+                {lang === "ja" ? "元NAV未記録（再実行で金額確定）" : "Original NAV unavailable — rerun to pin"}
+              </span>
+            )}
           </div>
           <div className="compare-kpi">
             <span className="compare-kpi-label">
@@ -276,8 +292,13 @@ export function CompareArea({
             {navB != null ? (
               <span className="muted">
                 {formatSignedCurrency(pnlB * navB, ccyB)} → {formatCurrency(navB * (1 + pnlB), ccyB)}
+                {isHypoB ? ` (${lang === "ja" ? "仮想元本" : "hypothetical notional"})` : ""}
               </span>
-            ) : null}
+            ) : (
+              <span className="muted">
+                {lang === "ja" ? "元NAV未記録（再実行で金額確定）" : "Original NAV unavailable — rerun to pin"}
+              </span>
+            )}
           </div>
           <div className="compare-kpi is-delta">
             <span className="compare-kpi-label">{t("Delta (B − A)")}</span>
@@ -285,7 +306,10 @@ export function CompareArea({
               {signedPp(deltaPnl)}
             </strong>
             {comparableNav != null ? (
-              <span className="muted">{formatSignedCurrency(deltaPnl * comparableNav, ccyA)}</span>
+              <span className="muted">
+                {formatSignedCurrency(deltaPnl * comparableNav, ccyA)}
+                {isHypoA ? ` (${lang === "ja" ? "仮想元本" : "hypothetical"})` : ""}
+              </span>
             ) : (
               <span className="muted">
                 {lang === "ja" ? "パーセントポイント差" : "Percentage-point spread"}
@@ -304,6 +328,30 @@ export function CompareArea({
             </span>
           </div>
         </div>
+        {(pinnedNavA == null || pinnedNavB == null) ? (
+          <div className="wm-inline-row" style={{ marginTop: 8, fontSize: "0.76rem", gap: 8, alignItems: "center" }}>
+            <label className="wm-inline-row" style={{ gap: 6, alignItems: "center" }}>
+              <span className="muted">
+                {lang === "ja"
+                  ? "未固定ラン用 仮想元本（任意・サイドバーとは独立）:"
+                  : "Optional hypothetical notional for unpinned runs (independent of sidebar):"}
+              </span>
+              <input
+                type="text"
+                inputMode="decimal"
+                placeholder={lang === "ja" ? "例: 100000" : "e.g. 100000"}
+                value={hypoNotionalText}
+                onChange={(e) => setHypoNotionalText(e.target.value)}
+                style={{ width: 112 }}
+              />
+            </label>
+            {hypoNotionalText ? (
+              <button type="button" className="ghost-button" onClick={() => setHypoNotionalText("")}>
+                {lang === "ja" ? "クリア" : "Clear"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         {(ccyA !== "USD" || ccyB !== "USD") ? (
           <p className="muted" style={{ marginTop: 8, fontSize: "0.75rem" }}>
             {lang === "ja"

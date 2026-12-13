@@ -243,6 +243,9 @@ where
 
     let method = req.method().to_string();
     let path = req.uri().path().to_string();
+    if let Some(matched) = req.extensions().get::<axum::extract::MatchedPath>() {
+        ctx.tag_route(matched.as_str());
+    }
     req.extensions_mut().insert(ctx.clone());
 
     let start = Instant::now();
@@ -303,6 +306,17 @@ where
     }
 
     let status = parts.status.as_u16();
+    if status >= 400 && ctx.snapshot_tags().error_class.is_none() {
+        let cls = match status {
+            401 | 403 => "auth",
+            429 => "rate_limit",
+            400 | 404 | 405 | 409 | 410 | 413 | 415 | 422 => "validation",
+            502..=504 => "provider",
+            500..=599 => "server",
+            _ => "validation",
+        };
+        ctx.tag_error_class(cls);
+    }
     let guard = AccessLogGuard {
         ctx,
         method,

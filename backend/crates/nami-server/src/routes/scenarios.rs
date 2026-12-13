@@ -285,10 +285,15 @@ async fn resolve_mtm_and_portfolio(
             .clone()
             .or_else(|| saved.portfolio.benchmark.clone());
         if let Some(qtys) = saved.position_quantities {
+            let ccy = body
+                .reporting_currency
+                .clone()
+                .or_else(|| saved.reporting_currency.clone())
+                .unwrap_or_else(|| "USD".to_string());
             return Ok(ResolvedMtmPortfolio {
                 quantities: Some(qtys),
                 nav: None,
-                currency: Some("USD".to_string()),
+                currency: Some(ccy),
                 benchmark,
                 portfolio: saved.portfolio,
                 portfolio_key: saved.portfolio_key,
@@ -305,7 +310,12 @@ async fn resolve_mtm_and_portfolio(
             None => None,
         };
         let currency = if nav.is_some() {
-            Some("USD".to_string())
+            Some(
+                body.reporting_currency
+                    .clone()
+                    .or_else(|| saved.reporting_currency.clone())
+                    .unwrap_or_else(|| "USD".to_string()),
+            )
         } else {
             None
         };

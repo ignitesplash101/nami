@@ -12,6 +12,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use nami_core::analysis::{AnalysisRunRecord, AnalysisThreadRecord};
 use nami_core::errors::{NamiError, Result};
 use nami_core::personal_wealth::{
     migrate_personal_wealth_payload, PersonalWealthCollection, PersonalWealthRestoreSummary,
@@ -805,6 +806,58 @@ impl PersistenceStore for FileBackedPersistenceStore {
             .await?;
         self.flush_to_disk()?;
         Ok(summary)
+    }
+
+    async fn save_analysis_run(&self, record: &AnalysisRunRecord) -> Result<String> {
+        self.inner.save_analysis_run(record).await
+    }
+
+    async fn get_analysis_run(
+        &self,
+        owner_id: &str,
+        run_id: &str,
+    ) -> Result<Option<AnalysisRunRecord>> {
+        self.inner.get_analysis_run(owner_id, run_id).await
+    }
+
+    async fn list_analysis_runs(
+        &self,
+        owner_id: &str,
+        analysis_id: Option<&str>,
+    ) -> Result<Vec<AnalysisRunRecord>> {
+        self.inner.list_analysis_runs(owner_id, analysis_id).await
+    }
+
+    async fn delete_analysis_run(&self, owner_id: &str, run_id: &str) -> Result<()> {
+        self.inner.delete_analysis_run(owner_id, run_id).await
+    }
+
+    async fn save_analysis_thread(
+        &self,
+        record: &AnalysisThreadRecord,
+        expected_version: Option<u64>,
+    ) -> Result<AnalysisThreadRecord> {
+        self.inner
+            .save_analysis_thread(record, expected_version)
+            .await
+    }
+
+    async fn get_analysis_thread(
+        &self,
+        owner_id: &str,
+        analysis_id: &str,
+    ) -> Result<Option<AnalysisThreadRecord>> {
+        self.inner.get_analysis_thread(owner_id, analysis_id).await
+    }
+
+    async fn list_analysis_threads(&self, owner_id: &str) -> Result<Vec<AnalysisThreadRecord>> {
+        self.inner.list_analysis_threads(owner_id).await
+    }
+
+    async fn delete_analysis_thread(&self, owner_id: &str, analysis_id: &str) -> Result<()> {
+        self.inner
+            .delete_analysis_thread(owner_id, analysis_id)
+            .await
     }
 }
 

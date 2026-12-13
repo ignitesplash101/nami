@@ -1,0 +1,685 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Nami Interactive Analysis</title>
+<style>
+  :root {
+    --bg: #0f1419;
+    --surface: #171e26;
+    --surface-2: #1f2933;
+    --ink: #eef2f6;
+    --muted: #9aa7b4;
+    --line: rgba(255, 255, 255, 0.12);
+    --line-strong: rgba(255, 255, 255, 0.24);
+    --accent: #38bdf8;
+    --gain: #34d399;
+    --loss: #f87171;
+    --warn: #fbbf24;
+    --ref: #a78bfa;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  [data-theme="light"] {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --ink: #0f172a;
+    --muted: #475569;
+    --line: rgba(15, 23, 42, 0.12);
+    --line-strong: rgba(15, 23, 42, 0.25);
+    --accent: #0284c7;
+    --gain: #059669;
+    --loss: #dc2626;
+    --warn: #d97706;
+    --ref: #7c3aed;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 13px/1.45 var(--font);
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px;
+  }
+  .head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .title { margin: 0; font-size: 15px; font-weight: 600; }
+  .subtitle { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  button, select {
+    font: 12px/1.2 var(--font);
+    color: var(--ink);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 5px 8px;
+    cursor: pointer;
+  }
+  button:hover, select:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #06131c; border-color: transparent; font-weight: 600; }
+  button.active { border-color: var(--accent); color: var(--accent); }
+  .meta-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .pill {
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+  }
+  .pill.warn { border-color: var(--warn); color: var(--warn); }
+  .stage {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--bg);
+    padding: 8px;
+    min-height: 210px;
+  }
+  svg.chart-svg { width: 100%; height: auto; display: block; }
+  .mark { cursor: pointer; transition: opacity 120ms ease; }
+  .mark:hover, .mark:focus { opacity: 0.85; outline: 2px solid var(--accent); }
+  .sel-bar {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .table-wrap { margin-top: 10px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  td.num, th.num { text-align: right; font-family: var(--mono); }
+  .foot {
+    margin-top: 10px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .hm-cell { cursor: pointer; }
+  .hm-cell:focus { outline: 2px solid var(--accent); }
+  .status-line { font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="card" id="app" role="region" aria-label="Nami interactive portfolio chart">
+  <div class="head">
+    <div>
+      <h1 class="title" id="chart-title">Nami Interactive Analysis</h1>
+      <p class="subtitle" id="chart-subtitle">Waiting for chart specification...</p>
+    </div>
+    <div class="toolbar">
+      <select id="ccy-select" aria-label="Display currency">
+        <option value="">Pinned CCY</option>
+        <option value="USD">USD</option>
+        <option value="JPY">JPY</option>
+        <option value="SGD">SGD</option>
+        <option value="HKD">HKD</option>
+        <option value="EUR">EUR</option>
+        <option value="GBP">GBP</option>
+      </select>
+      <button type="button" id="btn-top5" title="Show Top 5 + Other">Top 5</button>
+      <button type="button" id="btn-table">Table</button>
+      <button type="button" id="btn-png">PNG</button>
+      <button type="button" id="btn-csv">CSV</button>
+      <button type="button" id="btn-expand">Fullscreen</button>
+      <button type="button" id="btn-open" class="primary">Open in Nami</button>
+    </div>
+  </div>
+  <div class="meta-strip" id="meta-strip"></div>
+  <div class="stage" id="chart-stage"></div>
+  <div class="sel-bar hidden" id="selection-bar" aria-live="polite">
+    <span id="selection-text"></span>
+    <div class="toolbar">
+      <button type="button" id="btn-explain-sel" class="primary">Explain selection</button>
+      <button type="button" id="btn-branch-cell" class="hidden">Create branch from cell</button>
+    </div>
+  </div>
+  <div class="table-wrap hidden" id="table-wrap"></div>
+  <div class="status-line" id="status-line"></div>
+  <div class="foot">
+    <span id="disclaimer">Hypothetical stress explorer; educational/research use only, not investment advice.</span>
+    <span id="run-ref"></span>
+  </div>
+</div>
+
+<script>
+(function() {
+  "use strict";
+  let currentSpec = null;
+  let openInNamiUrl = null;
+  let selectedItem = null;
+  let showTable = false;
+  let isFullscreen = false;
+  let nextRpcId = 1;
+  const pendingRpc = new Map();
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function sendRpc(method, params) {
+    const id = nextRpcId++;
+    return new Promise((resolve, reject) => {
+      pendingRpc.set(id, { resolve, reject });
+      try {
+        window.parent.postMessage({ jsonrpc: "2.0", id, method, params: params || {} }, "*");
+      } catch (e) {
+        pendingRpc.delete(id);
+        reject(e);
+      }
+      setTimeout(() => {
+        if (pendingRpc.has(id)) {
+          pendingRpc.delete(id);
+          reject(new Error("RPC timeout: " + method));
+        }
+      }, 15000);
+    });
+  }
+
+  function sendNotify(method, params) {
+    try {
+      window.parent.postMessage({ jsonrpc: "2.0", method, params: params || {} }, "*");
+    } catch (_) {}
+  }
+
+  function reportSize() {
+    const h = Math.ceil(document.documentElement.scrollHeight);
+    sendNotify("ui/notifications/size-changed", { height: h });
+  }
+
+  function applyTheme(theme) {
+    if (theme === "light" || theme === "dark") {
+      document.documentElement.setAttribute("data-theme", theme);
+    }
+  }
+
+  async function callHostTool(name, args) {
+    setStatus("Calling " + name + "...");
+    try {
+      if (window.openai && typeof window.openai.callTool === "function") {
+        const res = await window.openai.callTool(name, args);
+        ingestToolResult(res);
+        setStatus("Updated via " + name);
+        return res;
+      }
+      const res = await sendRpc("tools/call", { name, arguments: args });
+      ingestToolResult(res);
+      setStatus("Updated via " + name);
+      return res;
+    } catch (err) {
+      setStatus("Action note: " + (err && err.message ? err.message : String(err)));
+      return null;
+    }
+  }
+
+  async function sendFollowUp(text) {
+    try {
+      if (window.openai && typeof window.openai.sendFollowUpMessage === "function") {
+        await window.openai.sendFollowUpMessage({ prompt: text });
+        return;
+      }
+      await sendRpc("ui/message", {
+        role: "user",
+        content: [{ type: "text", text }]
+      });
+    } catch (_) {}
+  }
+
+  function setStatus(msg) {
+    const el = document.getElementById("status-line");
+    if (el) el.textContent = msg || "";
+  }
+
+  function ingestToolResult(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const meta = payload._meta || payload.meta || (window.openai && window.openai.toolResponseMetadata) || null;
+    const sc = payload.structuredContent || payload.structured_content || payload;
+    const spec = (meta && meta.chart_spec) || (sc && sc.chart_spec) || (sc && sc.spec_version ? sc : null);
+    if (meta && meta.theme) applyTheme(meta.theme);
+    if (meta && meta.open_in_nami_url) openInNamiUrl = meta.open_in_nami_url;
+    else if (sc && sc.deep_link_url) openInNamiUrl = sc.deep_link_url;
+    else if (spec && spec.deep_link_path) openInNamiUrl = spec.deep_link_path;
+    if (spec) {
+      currentSpec = spec;
+      selectedItem = null;
+      renderAll();
+    }
+  }
+
+  function updateSelection(item) {
+    selectedItem = item;
+    const bar = document.getElementById("selection-bar");
+    const txt = document.getElementById("selection-text");
+    const branchBtn = document.getElementById("btn-branch-cell");
+    if (!item) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    txt.textContent = item.summary;
+    if (item.kind === "heatmap_cell") branchBtn.classList.remove("hidden");
+    else branchBtn.classList.add("hidden");
+
+    // Push structured selection context to host model (MCP Apps ui/update-model-context)
+    sendRpc("ui/update-model-context", {
+      content: [{ type: "text", text: "User selected chart item: " + item.summary }]
+    }).catch(() => {});
+    reportSize();
+  }
+
+  function renderWaterfall(spec) {
+    const bars = spec.waterfall_bars || [];
+    if (!bars.length) return "<p class='subtitle'>No waterfall bars available.</p>";
+    const W = 680;
+    const rowH = 26;
+    const H = Math.max(180, bars.length * rowH + 34);
+    const padL = 148;
+    const padR = 136;
+    const trackW = W - padL - padR;
+    const lo = Math.min(0, spec.value_domain[0] || -0.05);
+    const hi = Math.max(0.005, spec.value_domain[1] || 0.05);
+    const span = Math.max(1e-6, hi - lo);
+    const toX = (v) => padL + ((v - lo) / span) * trackW;
+    const zeroX = toX(0);
+
+    let svg = '<svg class="chart-svg" id="nami-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(spec.title) + '">';
+    svg += '<line x1="' + zeroX.toFixed(1) + '" y1="10" x2="' + zeroX.toFixed(1) + '" y2="' + (H - 12) + '" stroke="var(--line-strong)" stroke-dasharray="3 3" />';
+    bars.forEach((b, idx) => {
+      const y = 14 + idx * rowH;
+      const x1 = toX(Math.min(b.start_pct, b.end_pct));
+      const x2 = toX(Math.max(b.start_pct, b.end_pct));
+      const w = Math.max(3, x2 - x1);
+      const fill = b.is_total ? "var(--accent)" : b.is_residual ? "var(--warn)" : b.delta_pct < 0 ? "var(--loss)" : "var(--gain)";
+      const pctTxt = (b.delta_pct >= 0 ? "+" : "") + (b.delta_pct * 100).toFixed(2) + "%";
+      const valTxt = b.delta_reporting != null ? pctTxt + " · " + fmtShort(b.delta_reporting, spec.reporting_currency) : pctTxt;
+      svg += '<g class="mark" tabindex="0" data-kind="bar" data-id="' + esc(b.id) + '" data-label="' + esc(b.label) + '" data-summary="' + esc(b.label + ": " + valTxt) + '">';
+      svg += '<text x="' + (padL - 8) + '" y="' + (y + 13) + '" text-anchor="end" fill="var(--ink)" font-size="11">' + esc(b.label.slice(0, 20)) + '</text>';
+      svg += '<rect x="' + x1.toFixed(1) + '" y="' + y + '" width="' + w.toFixed(1) + '" height="18" rx="3" fill="' + fill + '" />';
+      svg += '<text x="' + (W - padR + 8) + '" y="' + (y + 13) + '" text-anchor="start" fill="var(--muted)" font-size="11" font-family="var(--mono)">' + esc(valTxt) + '</text>';
+      svg += '</g>';
+    });
+    svg += "</svg>";
+    return svg;
+  }
+
+  function renderScatter(spec) {
+    const pts = spec.scatter_points || [];
+    if (!pts.length) return "<p class='subtitle'>No risk-vs-capital points available.</p>";
+    const W = 680, H = 300, padL = 54, padR = 24, padT = 18, padB = 38;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const maxV = Math.max(0.05, ...pts.map(p => Math.max(Math.abs(p.capital_weight), Math.abs(p.risk_share)))) * 1.12;
+    const toX = (v) => padL + (Math.max(0, v) / maxV) * plotW;
+    const toY = (v) => padT + plotH - (Math.max(0, v) / maxV) * plotH;
+
+    let svg = '<svg class="chart-svg" id="nami-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(spec.title) + '">';
+    svg += '<rect x="' + padL + '" y="' + padT + '" width="' + plotW + '" height="' + plotH + '" fill="none" stroke="var(--line)" />';
+    svg += '<line x1="' + toX(0) + '" y1="' + toY(0) + '" x2="' + toX(maxV) + '" y2="' + toY(maxV) + '" stroke="var(--line-strong)" stroke-dasharray="4 4" />';
+    svg += '<text x="' + (padL + plotW / 2) + '" y="' + (H - 8) + '" text-anchor="middle" fill="var(--muted)" font-size="11">Capital Weight (%)</text>';
+    svg += '<text x="14" y="' + (padT + plotH / 2) + '" text-anchor="middle" fill="var(--muted)" font-size="11" transform="rotate(-90 14 ' + (padT + plotH / 2) + ')">Risk Share (%)</text>';
+    pts.forEach((p) => {
+      const cx = toX(p.capital_weight), cy = toY(p.risk_share);
+      const col = p.risk_to_capital_ratio > 1.15 ? "var(--loss)" : p.risk_to_capital_ratio < 0.85 ? "var(--gain)" : "var(--accent)";
+      const sum = p.ticker + ": weight " + (p.capital_weight * 100).toFixed(2) + "%, risk " + (p.risk_share * 100).toFixed(2) + "% (" + p.risk_to_capital_ratio.toFixed(2) + "x)";
+      svg += '<g class="mark" tabindex="0" data-kind="ticker" data-id="' + esc(p.ticker) + '" data-label="' + esc(p.ticker) + '" data-summary="' + esc(sum) + '">';
+      svg += '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="6" fill="' + col + '" fill-opacity="0.88" stroke="var(--bg)" stroke-width="1.5" />';
+      svg += '<text x="' + (cx + 8).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" fill="var(--ink)" font-size="10.5">' + esc(p.ticker) + '</text>';
+      svg += '</g>';
+    });
+    svg += "</svg>";
+    return svg;
+  }
+
+  function renderHeatmap(spec) {
+    const hm = spec.heatmap;
+    if (!hm || !hm.cells || !hm.cells.length) return "<p class='subtitle'>No heatmap grid available.</p>";
+    const cols = hm.x_steps_label.length;
+    const rows = hm.y_steps_label.length;
+    const cellW = 92, cellH = 44, padL = 88, padT = 42;
+    const W = padL + cols * cellW + 16;
+    const H = padT + rows * cellH + 24;
+    const maxAbs = Math.max(0.02, ...hm.cells.map(c => Math.abs(c.pnl_pct)));
+
+    let svg = '<svg class="chart-svg" id="nami-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(spec.title) + '">';
+    svg += '<text x="' + (padL + (cols * cellW) / 2) + '" y="16" text-anchor="middle" fill="var(--muted)" font-size="11.5" font-weight="600">' + esc(hm.x_factor) + ' (' + esc(hm.x_factor_label) + ')</text>';
+    hm.x_steps_label.forEach((lbl, ci) => {
+      svg += '<text x="' + (padL + ci * cellW + cellW / 2) + '" y="34" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--mono)">' + esc(lbl) + '</text>';
+    });
+    hm.y_steps_label.forEach((lbl, ri) => {
+      svg += '<text x="' + (padL - 8) + '" y="' + (padT + ri * cellH + cellH / 2 + 4) + '" text-anchor="end" fill="var(--ink)" font-size="11" font-family="var(--mono)">' + esc(hm.y_factor + " " + lbl) + '</text>';
+    });
+    hm.cells.forEach((c) => {
+      const x = padL + c.col_idx * cellW + 2;
+      const y = padT + c.row_idx * cellH + 2;
+      const intensity = Math.min(0.85, 0.14 + (Math.abs(c.pnl_pct) / maxAbs) * 0.68);
+      const fill = c.pnl_pct < 0 ? "rgba(248,113,113," + intensity.toFixed(2) + ")" : "rgba(52,211,153," + intensity.toFixed(2) + ")";
+      const stroke = c.is_worst ? "var(--loss)" : c.is_reference ? "var(--accent)" : "var(--line)";
+      const sw = (c.is_worst || c.is_reference) ? 2.2 : 1;
+      const pct = (c.pnl_pct >= 0 ? "+" : "") + (c.pnl_pct * 100).toFixed(2) + "%";
+      const sub = c.pnl_reporting != null ? fmtShort(c.pnl_reporting, spec.reporting_currency) : (c.top_driver_ticker || "");
+      const badge = c.is_worst ? " [WORST]" : c.is_reference ? " [REF]" : "";
+      const sum = hm.x_factor + " " + c.x_label + ", " + hm.y_factor + " " + c.y_label + ": " + pct + (sub ? " (" + sub + ")" : "") + badge;
+      svg += '<g class="hm-cell mark" tabindex="0" data-kind="heatmap_cell" data-row="' + c.row_idx + '" data-col="' + c.col_idx + '" data-xf="' + esc(c.x_factor) + '" data-xv="' + c.x_shock_native + '" data-yf="' + esc(c.y_factor) + '" data-yv="' + c.y_shock_native + '" data-summary="' + esc(sum) + '">';
+      svg += '<rect x="' + x + '" y="' + y + '" width="' + (cellW - 4) + '" height="' + (cellH - 4) + '" rx="5" fill="' + fill + '" stroke="' + stroke + '" stroke-width="' + sw + '" />';
+      svg += '<text x="' + (x + (cellW - 4) / 2) + '" y="' + (y + 18) + '" text-anchor="middle" fill="var(--ink)" font-size="11.5" font-weight="600" font-family="var(--mono)">' + esc(pct) + '</text>';
+      svg += '<text x="' + (x + (cellW - 4) / 2) + '" y="' + (y + 32) + '" text-anchor="middle" fill="var(--ink)" font-size="9.5" opacity="0.88">' + esc(sub + (c.is_worst ? " ★" : c.is_reference ? " ●" : "")) + '</text>';
+      svg += '</g>';
+    });
+    svg += "</svg>";
+    return svg;
+  }
+
+  function renderSeriesBars(spec) {
+    const ser = (spec.series && spec.series[0]) || null;
+    const pts = ser ? ser.points : [];
+    if (!pts.length) return "<p class='subtitle'>No series data available.</p>";
+    const W = 680, rowH = 32, H = Math.max(160, pts.length * rowH + 30);
+    const padL = 172, padR = 148, trackW = W - padL - padR;
+    const lo = Math.min(0, ...pts.map(p => p.value));
+    const hi = Math.max(0.01, ...pts.map(p => p.value));
+    const span = Math.max(1e-6, hi - lo);
+    const toX = (v) => padL + ((v - lo) / span) * trackW;
+    const zeroX = toX(0);
+
+    let svg = '<svg class="chart-svg" id="nami-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(spec.title) + '">';
+    svg += '<line x1="' + zeroX.toFixed(1) + '" y1="8" x2="' + zeroX.toFixed(1) + '" y2="' + (H - 10) + '" stroke="var(--line-strong)" />';
+    pts.forEach((p, idx) => {
+      const y = 14 + idx * rowH;
+      const x1 = Math.min(zeroX, toX(p.value));
+      const x2 = Math.max(zeroX, toX(p.value));
+      const w = Math.max(4, x2 - x1);
+      const fill = p.infeasible ? "var(--warn)" : p.is_reference ? "var(--ref)" : p.color_role === "loss" ? "var(--loss)" : p.color_role === "gain" ? "var(--gain)" : "var(--accent)";
+      const label = p.detail || ((p.value * 100).toFixed(2) + "%");
+      svg += '<g class="mark" tabindex="0" data-kind="series" data-id="' + esc(p.id) + '" data-label="' + esc(p.label) + '" data-summary="' + esc(p.label + ": " + label) + '">';
+      svg += '<text x="' + (padL - 8) + '" y="' + (y + 15) + '" text-anchor="end" fill="var(--ink)" font-size="11.5">' + esc(p.label.slice(0, 24)) + '</text>';
+      svg += '<rect x="' + x1.toFixed(1) + '" y="' + y + '" width="' + w.toFixed(1) + '" height="20" rx="4" fill="' + fill + '"' + (p.infeasible ? ' stroke="var(--loss)" stroke-dasharray="3 2"' : '') + ' />';
+      svg += '<text x="' + (W - padR + 8) + '" y="' + (y + 15) + '" text-anchor="start" fill="var(--muted)" font-size="11" font-family="var(--mono)">' + esc(label) + '</text>';
+      svg += '</g>';
+    });
+    svg += "</svg>";
+    return svg;
+  }
+
+  function fmtShort(val, ccy) {
+    const sym = ccy === "JPY" ? "¥" : ccy === "SGD" ? "S$" : ccy === "HKD" ? "HK$" : ccy === "EUR" ? "€" : ccy === "GBP" ? "£" : "$";
+    const s = val < 0 ? "-" : val > 0 ? "+" : "";
+    const a = Math.abs(val);
+    if (a >= 1e6) return s + sym + (a / 1e6).toFixed(2) + "M";
+    if (a >= 1e3) return s + sym + (a / 1e3).toFixed(1) + "k";
+    return s + sym + a.toFixed(ccy === "JPY" ? 0 : 0);
+  }
+
+  function renderTable(spec) {
+    const cols = spec.table_columns || [];
+    const rows = spec.table_rows || [];
+    if (!cols.length) return "";
+    let h = "<table><thead><tr>" + cols.map((c, i) => '<th class="' + (i > 0 ? "num" : "") + '">' + esc(c) + "</th>").join("") + "</tr></thead><tbody>";
+    rows.forEach((r) => {
+      h += "<tr>" + r.map((v, i) => '<td class="' + (i > 0 ? "num" : "") + '">' + esc(v) + "</td>").join("") + "</tr>";
+    });
+    h += "</tbody></table>";
+    return h;
+  }
+
+  function renderAll() {
+    if (!currentSpec) return;
+    document.getElementById("chart-title").textContent = currentSpec.title || "Nami Chart";
+    document.getElementById("chart-subtitle").textContent = currentSpec.subtitle || "";
+    const p = currentSpec.provenance || {};
+    const pills = [];
+    if (p.scope_label) pills.push('<span class="pill">' + esc(p.scope_label) + "</span>");
+    if (currentSpec.reporting_currency) pills.push('<span class="pill">' + esc(currentSpec.reporting_currency) + (p.presentation_only_fx_translated ? " (FX translated)" : "") + "</span>");
+    if (p.effective_pricing_date) pills.push('<span class="pill">Px ' + esc(p.effective_pricing_date) + "</span>");
+    if (p.effective_factor_date) pills.push('<span class="pill">Factor ' + esc(p.effective_factor_date) + "</span>");
+    if (p.valuation_unresolved) pills.push('<span class="pill warn">Unresolved overlap</span>');
+    if (p.unknown_value_count > 0) pills.push('<span class="pill warn">' + p.unknown_value_count + " unknown-value</span>");
+    if (p.proxy_coverage_pct > 0) pills.push('<span class="pill">Proxy ' + (p.proxy_coverage_pct * 100).toFixed(1) + "%</span>");
+    document.getElementById("meta-strip").innerHTML = pills.join("");
+
+    const stage = document.getElementById("chart-stage");
+    if (currentSpec.chart_type === "pnl_waterfall") stage.innerHTML = renderWaterfall(currentSpec);
+    else if (currentSpec.chart_type === "risk_vs_capital_scatter") stage.innerHTML = renderScatter(currentSpec);
+    else if (currentSpec.chart_type === "sensitivity_heatmap") stage.innerHTML = renderHeatmap(currentSpec);
+    else stage.innerHTML = renderSeriesBars(currentSpec);
+
+    stage.querySelectorAll(".mark").forEach((el) => {
+      const select = () => {
+        const kind = el.getAttribute("data-kind");
+        updateSelection({
+          kind,
+          id: el.getAttribute("data-id"),
+          label: el.getAttribute("data-label"),
+          summary: el.getAttribute("data-summary"),
+          row: el.hasAttribute("data-row") ? Number(el.getAttribute("data-row")) : null,
+          col: el.hasAttribute("data-col") ? Number(el.getAttribute("data-col")) : null,
+          xf: el.getAttribute("data-xf"),
+          xv: el.hasAttribute("data-xv") ? Number(el.getAttribute("data-xv")) : null,
+          yf: el.getAttribute("data-yf"),
+          yv: el.hasAttribute("data-yv") ? Number(el.getAttribute("data-yv")) : null
+        });
+      };
+      el.addEventListener("click", select);
+      el.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); select(); }
+      });
+    });
+
+    const tw = document.getElementById("table-wrap");
+    tw.innerHTML = renderTable(currentSpec);
+    tw.classList.toggle("hidden", !showTable);
+    document.getElementById("disclaimer").textContent = p.disclaimer || "Hypothetical stress explorer; educational/research use only.";
+    document.getElementById("run-ref").textContent = (currentSpec.run_id || "") + " · " + (currentSpec.spec_version || "");
+    reportSize();
+  }
+
+  function exportCsv() {
+    if (!currentSpec || !currentSpec.table_columns) return;
+    const lines = [currentSpec.table_columns.join(",")];
+    (currentSpec.table_rows || []).forEach((r) => {
+      lines.push(r.map((cell) => '"' + String(cell).replace(/"/g, '""') + '"').join(","));
+    });
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = (currentSpec.run_id || "nami-chart") + ".csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  function exportPng() {
+    const svgEl = document.getElementById("nami-svg");
+    if (!svgEl) return;
+    const clone = svgEl.cloneNode(true);
+    const cs = getComputedStyle(document.documentElement);
+    const vars = ["--bg", "--surface", "--ink", "--muted", "--line", "--line-strong", "--accent", "--gain", "--loss", "--warn", "--ref"];
+    let xml = new XMLSerializer().serializeToString(clone);
+    vars.forEach((v) => {
+      const resolved = cs.getPropertyValue(v).trim();
+      if (resolved) xml = xml.split("var(" + v + ")").join(resolved);
+    });
+    const vb = (svgEl.getAttribute("viewBox") || "0 0 680 300").split(/\s+/).map(Number);
+    const w = vb[2] || 680, h = vb[3] || 300;
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = w * 2;
+      canvas.height = h * 2;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = cs.getPropertyValue("--bg").trim() || "#0f1419";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.scale(2, 2);
+      ctx.drawImage(img, 0, 0, w, h);
+      const a = document.createElement("a");
+      a.href = canvas.toDataURL("image/png");
+      a.download = (currentSpec.run_id || "nami-chart") + ".png";
+      a.click();
+    };
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(xml);
+  }
+
+  document.getElementById("btn-table").addEventListener("click", () => {
+    showTable = !showTable;
+    document.getElementById("btn-table").classList.toggle("active", showTable);
+    renderAll();
+  });
+  document.getElementById("btn-csv").addEventListener("click", exportCsv);
+  document.getElementById("btn-png").addEventListener("click", exportPng);
+  document.getElementById("btn-expand").addEventListener("click", () => {
+    isFullscreen = !isFullscreen;
+    const mode = isFullscreen ? "fullscreen" : "inline";
+    if (window.openai && typeof window.openai.requestDisplayMode === "function") {
+      window.openai.requestDisplayMode({ mode });
+    } else {
+      sendRpc("ui/request-display-mode", { mode }).catch(() => {});
+    }
+  });
+  document.getElementById("btn-open").addEventListener("click", () => {
+    if (!openInNamiUrl) return;
+    if (window.openai && typeof window.openai.openExternal === "function") {
+      window.openai.openExternal({ href: openInNamiUrl });
+    } else {
+      sendRpc("ui/open-link", { url: openInNamiUrl }).catch(() => {
+        try { window.open(openInNamiUrl, "_blank", "noopener,noreferrer"); } catch (_) {}
+      });
+    }
+  });
+  document.getElementById("ccy-select").addEventListener("change", (ev) => {
+    const ccy = ev.target.value;
+    if (!currentSpec || !ccy) return;
+    callHostTool("visualize_analysis", {
+      run_id: currentSpec.run_id,
+      chart_type: currentSpec.chart_type,
+      reporting_currency: ccy
+    });
+  });
+  document.getElementById("btn-top5").addEventListener("click", () => {
+    if (!currentSpec) return;
+    callHostTool("visualize_analysis", {
+      run_id: currentSpec.run_id,
+      chart_type: currentSpec.chart_type,
+      top_n: 5
+    });
+  });
+  document.getElementById("btn-explain-sel").addEventListener("click", () => {
+    if (!currentSpec || !selectedItem) return;
+    const q = selectedItem.kind === "heatmap_cell"
+      ? "Explain cell (" + selectedItem.row + "," + selectedItem.col + "): " + selectedItem.summary
+      : "Explain " + (selectedItem.label || selectedItem.id) + " and show me the calculation.";
+    callHostTool("ask_analysis", {
+      run_id: currentSpec.run_id,
+      prompt: q,
+      selected_id: selectedItem.id || undefined,
+      selected_cell: selectedItem.row != null ? [selectedItem.row, selectedItem.col] : undefined
+    });
+    sendFollowUp(q);
+  });
+  document.getElementById("btn-branch-cell").addEventListener("click", () => {
+    if (!currentSpec || !selectedItem || selectedItem.kind !== "heatmap_cell") return;
+    const overrides = {};
+    overrides[selectedItem.xf] = selectedItem.xv;
+    overrides[selectedItem.yf] = selectedItem.yv;
+    callHostTool("rerun_analysis", {
+      run_id: currentSpec.run_id,
+      mode: "branch",
+      factor_overrides: overrides,
+      branch_label: selectedItem.xf + " & " + selectedItem.yf + " cell"
+    });
+  });
+
+  // Official MCP Apps postMessage JSON-RPC listener
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== "2.0") return;
+    if (msg.id != null && pendingRpc.has(msg.id)) {
+      const h = pendingRpc.get(msg.id);
+      pendingRpc.delete(msg.id);
+      if (msg.error) h.reject(new Error(msg.error.message || "RPC error"));
+      else h.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-result") {
+      ingestToolResult(msg.params);
+    } else if (msg.method === "ui/notifications/host-context-changed") {
+      if (msg.params && msg.params.theme) applyTheme(msg.params.theme);
+    } else if (msg.method === "ui/resource-teardown") {
+      if (msg.id != null) {
+        window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+      }
+    }
+  });
+
+  // Fallback for window.openai hosts
+  window.addEventListener("openai:set_globals", (ev) => {
+    const g = ev && ev.detail && ev.detail.globals;
+    if (g && g.theme) applyTheme(g.theme);
+    if (g && (g.toolResponseMetadata || g.toolOutput)) {
+      ingestToolResult({ _meta: g.toolResponseMetadata, structuredContent: g.toolOutput });
+    }
+  });
+
+  // Perform MCP Apps ui/initialize handshake
+  sendRpc("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appInfo: { name: "nami-analysis-chart", version: "1.0.0" },
+    appCapabilities: {}
+  }).then((res) => {
+    if (res && res.hostContext && res.hostContext.theme) applyTheme(res.hostContext.theme);
+    sendNotify("ui/notifications/initialized", {});
+    reportSize();
+  }).catch(() => {
+    // Non-iframe or window.openai host bootstrap
+    if (window.openai) {
+      if (window.openai.theme) applyTheme(window.openai.theme);
+      if (window.openai.toolResponseMetadata || window.openai.toolOutput) {
+        ingestToolResult({
+          _meta: window.openai.toolResponseMetadata,
+          structuredContent: window.openai.toolOutput
+        });
+      }
+    }
+  });
+})();
+</script>
+</body>
+</html>

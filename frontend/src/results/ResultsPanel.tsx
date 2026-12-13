@@ -258,21 +258,35 @@ export const ResultsPanel = memo(function ResultsPanel({
   // edits cannot invalidate chart data until dollar display is active. Note
   // `mainAttribution`, `factorRows` and `readoutMethod` do not depend on nav.
   const pending = envelope?.result ?? null;
+  const pinnedBaseCcy = (pending?.reporting_currency ?? "USD").toUpperCase() as DisplayCurrency;
   const modeCurrency = currencyFromDisplayMode(displayMode);
-  const requestedCurrency: DisplayCurrency = selectedCurrency ?? modeCurrency ?? "USD";
+  const requestedCurrency: DisplayCurrency = selectedCurrency ?? modeCurrency ?? pinnedBaseCcy;
   const resolvedFx = resolveFxRate(requestedCurrency, fxRates);
-  const activeCurrency: DisplayCurrency = resolvedFx ? requestedCurrency : "USD";
-  const fxScale = resolvedFx?.scale ?? 1;
-  const currency =
-    activeCurrency !== "USD" ? activeCurrency : pending?.reporting_currency ?? "USD";
+  const baseFx = resolveFxRate(pinnedBaseCcy, fxRates);
+  // Pin authoritative NAV to the result itself (covers both shares books AND group/snapshot runs).
+  // Never double-scale a non-USD pinned NAV by a USD->display rate.
+  const isMarked = pending?.portfolio_nav != null;
+  const canCrossConvert =
+    !isMarked || requestedCurrency === pinnedBaseCcy || (resolvedFx != null && baseFx != null && baseFx.scale > 0);
+  const activeCurrency: DisplayCurrency = canCrossConvert
+    ? resolvedFx
+      ? requestedCurrency
+      : pinnedBaseCcy
+    : pinnedBaseCcy;
+  const fxScale =
+    isMarked && pending?.portfolio_nav != null
+      ? activeCurrency === pinnedBaseCcy
+        ? 1
+        : baseFx && baseFx.scale > 0 && resolvedFx
+          ? resolvedFx.scale / baseFx.scale
+          : 1
+      : resolvedFx?.scale ?? 1;
+  const currency = activeCurrency;
   const ccySymbol = currencySymbol(currency);
   const moneyModeKey = displayModeForCurrency(activeCurrency);
-  // Shares (MTM) results carry an authoritative marked NAV (read-only); otherwise
-  // NAV is a client-side notional knob — instant what-if, no re-run.
-  const isMarked = Boolean(pending?.position_quantities);
-  const navUsd = isMarked ? pending?.portfolio_nav ?? null : parseNav(navInput);
-  const nav = navUsd != null ? navUsd * fxScale : null;
-  const showDollars = nav != null && displayMode !== "pct" && resolvedFx != null;
+  const navBase = isMarked ? pending?.portfolio_nav ?? null : parseNav(navInput);
+  const nav = navBase != null ? navBase * fxScale : null;
+  const showDollars = nav != null && displayMode !== "pct" && (activeCurrency === pinnedBaseCcy || resolvedFx != null);
   const chartNav = showDollars ? nav : null;
   const fxNote = formatFxProvenance(activeCurrency, fxRates, lang);
   const maxWaterfallSteps = isPhone ? 9 : 14;
@@ -413,7 +427,7 @@ export const ResultsPanel = memo(function ResultsPanel({
         await Promise.all([import("./exportBundle"), import("../csv")]);
       await downloadCsvZip(
         resultsZipFilename(result),
-        buildResultsCsvBundle({ envelope: committedEnvelope, factorMeta, nav })
+        buildResultsCsvBundle({ envelope: committedEnvelope, factorMeta, nav, currency })
       );
     } catch {
       // Download / dynamic-import failure — avoid unhandled rejection; button resets below.
@@ -913,8 +927,10 @@ export const ResultsPanel = memo(function ResultsPanel({
             <label className="nav-knob">
               <span>
                 {activeCurrency !== "USD"
-                  ? `${t("Portfolio value")} (USD)`
-                  : t("Portfolio value")}
+                  ? `${lang === "ja" ? "仮想元本" : "Hypothetical notional"} (USD)`
+                  : lang === "ja"
+                    ? "仮想元本"
+                    : "Hypothetical notional"}
               </span>
               <input
                 value={navInput}

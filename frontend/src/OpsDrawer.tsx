@@ -214,8 +214,9 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
 
             {!metrics.logs_available ? (
               <p className="muted">
-                Traffic unavailable — the runtime service account needs{" "}
-                <code>roles/logging.viewer</code>. Cost and quota below still apply.
+                {metrics.logs_error
+                  ? `Traffic unavailable — ${metrics.logs_error}. Cost and quota below still apply.`
+                  : "Traffic unavailable — the runtime service account needs roles/logging.viewer. Cost and quota below still apply."}
               </p>
             ) : (
               <>
@@ -240,9 +241,76 @@ export function OpsDrawer({ isOpen, onClose, onRequestPurge, onForbidden }: OpsD
                   </div>
                 ) : null}
                 <div className="ops-metric">
-                  <span>Errors</span>
+                  <span>Errors (total)</span>
                   <strong>{Number(metrics.totals.errors ?? 0).toLocaleString("en-US")}</strong>
                 </div>
+                {(Number(metrics.totals.validation_errors ?? 0) > 0 ||
+                  Number(metrics.totals.auth_rate_limit_errors ?? 0) > 0 ||
+                  Number(metrics.totals.provider_errors ?? 0) > 0 ||
+                  Number(metrics.totals.server_errors ?? 0) > 0) ? (
+                  <p className="muted ops-status-line">
+                    validation {Number(metrics.totals.validation_errors ?? 0)} · auth/429{" "}
+                    {Number(metrics.totals.auth_rate_limit_errors ?? 0)} · provider{" "}
+                    {Number(metrics.totals.provider_errors ?? 0)} · server{" "}
+                    {Number(metrics.totals.server_errors ?? 0)}
+                  </p>
+                ) : null}
+                {metrics.top_errors.length > 0 ? (
+                  <>
+                    <p className="eyebrow ops-subhead">Top error routes</p>
+                    <TableScroll>
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Route</th>
+                            <th className="num">Status</th>
+                            <th className="num">Count</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {metrics.top_errors.slice(0, 6).map((row) => (
+                            <tr key={`${row.path}-${row.status}`}>
+                              <td><code>{row.path}</code></td>
+                              <td className="num">{row.status}</td>
+                              <td className="num">{row.count}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </TableScroll>
+                  </>
+                ) : null}
+                {metrics.routes && metrics.routes.length > 0 ? (
+                  <>
+                    <p className="eyebrow ops-subhead">Route health (p50 / p95)</p>
+                    <TableScroll>
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Route</th>
+                            <th className="num">Req</th>
+                            <th className="num">Err</th>
+                            <th className="num">p50/p95</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {metrics.routes.slice(0, 8).map((r) => (
+                            <tr key={r.route}>
+                              <td><code>{r.route}</code></td>
+                              <td className="num">{r.requests}</td>
+                              <td className="num">{r.errors}</td>
+                              <td className="num">
+                                {r.latency_p50_ms != null && r.latency_p95_ms != null
+                                  ? `${r.latency_p50_ms}/${r.latency_p95_ms}ms`
+                                  : "—"}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </TableScroll>
+                  </>
+                ) : null}
                 {metrics.totals.latency_p95_ms != null ? (
                   <div className="ops-metric">
                     <span>Latency p50 / p95</span>

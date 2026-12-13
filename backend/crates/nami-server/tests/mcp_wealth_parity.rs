@@ -355,6 +355,8 @@ impl ParityHarness {
             metrics_fetcher,
             predictive_refresh_sf: Arc::new(PredictiveRefreshSingleFlight::new()),
             predictive_jobs: Arc::new(Mutex::new(HashMap::new())),
+            analysis_review_cache: Arc::new(nami_llm::AnalysisReviewCache::new()),
+            analysis_run_reviews: Arc::new(Mutex::new(HashMap::new())),
         };
         let app = build_router(state);
         Self {
@@ -2877,6 +2879,8 @@ async fn serve_local_synthetic_demo() {
         metrics_fetcher,
         predictive_refresh_sf: Arc::new(PredictiveRefreshSingleFlight::new()),
         predictive_jobs: Arc::new(Mutex::new(HashMap::new())),
+        analysis_review_cache: Arc::new(nami_llm::AnalysisReviewCache::new()),
+        analysis_run_reviews: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let router = build_router(state);
@@ -2899,4 +2903,468 @@ async fn serve_local_synthetic_demo() {
     })
     .await
     .expect("serve local demo");
+}
+
+// ===========================================================================
+// Phase 73 Release Blocker Integration Proofs (B, D2, Private Resource Auth, Dated Snapshots)
+// ===========================================================================
+
+struct ExactFlatSgdMarket;
+
+#[async_trait]
+impl MarketDataProvider for ExactFlatSgdMarket {
+    async fn fetch_weekly_prices(
+        &self,
+        tickers: &[String],
+        _start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+        _lookback_weeks: Option<usize>,
+    ) -> Result<TimeSeriesMatrix> {
+        let end_d = end
+            .map(|d| d - ChronoDuration::days(1))
+            .unwrap_or_else(latest_market_date);
+        let dates: Vec<NaiveDate> = (0..12)
+            .rev()
+            .map(|w| end_d - ChronoDuration::weeks(w))
+            .collect();
+        let rows: Vec<Vec<f64>> = dates
+            .iter()
+            .map(|_| {
+                tickers
+                    .iter()
+                    .map(|tk| match tk.as_str() {
+                        "USDJPY=X" => 150.0,
+                        "USDSGD=X" => 1.2586006,
+                        _ => 100.0,
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(TimeSeriesMatrix {
+            dates,
+            columns: tickers.to_vec(),
+            rows,
+        })
+    }
+
+    async fn fetch_daily_prices(
+        &self,
+        tickers: &[String],
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+        _lookback_days: Option<usize>,
+        _auto_adjust: bool,
+    ) -> Result<TimeSeriesMatrix> {
+        let last = end
+            .map(|d| d - ChronoDuration::days(1))
+            .unwrap_or_else(latest_market_date);
+        let d0 = start.unwrap_or(last - ChronoDuration::days(1));
+        let dates = if d0 < last {
+            vec![d0, last]
+        } else {
+            vec![last]
+        };
+        let rows: Vec<Vec<f64>> = dates
+            .iter()
+            .map(|_| {
+                tickers
+                    .iter()
+                    .map(|tk| match tk.as_str() {
+                        "USDJPY=X" => 150.0,
+                        "USDSGD=X" => 1.2586006,
+                        _ => 100.0,
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(TimeSeriesMatrix {
+            dates,
+            columns: tickers.to_vec(),
+            rows,
+        })
+    }
+}
+
+#[tokio::test]
+async fn phase73_blocker_b_multi_account_reconciliation_exact_sgd_nav_uncertain_idempotent_rollback(
+) {
+    let h = ParityHarness::with_market(false, Arc::new(ExactFlatSgdMarket));
+    let cookie = h.unlock_admin_cookie().await;
+
+    // Build 22 positions across 3 source accounts (10 overlapping across accounts + 12 distinct)
+    // totaling exactly SGD 373,220.896 (rounds to SGD 373,220.90), plus 1 unique JPY cash deposit
+    // of 1,500,000 JPY (= SGD 12,586.006 -> rounds to SGD 12,586.01) => total SGD 385,806.902 (SGD 385,806.90).
+    let tickers: Vec<String> = (1..=22).map(|i| format!("SYN{i:02}")).collect();
+    // 22 positions, each valued in SGD via manual price in SGD = 1.00 SGD/unit so exact cents hold.
+    // Total source SGD = 373,220.896: 21 * 17,000.00 = 357,000.00 + 16,220.896 = 373,220.896.
+    let mut acct1_pos = Vec::new();
+    let mut acct2_pos = Vec::new();
+    let mut acct3_pos = Vec::new();
+    let mut snap_pos = Vec::new();
+
+    for (idx, tk) in tickers.iter().enumerate() {
+        let total_qty = if idx == 21 { 16_220.896 } else { 17_000.0 };
+        let mk = |pid: &str, acct: &str, qty: f64| {
+            json!({
+                "position_id": pid,
+                "instrument_id": format!("inst_{tk}"),
+                "instrument_name": format!("Synthetic {tk}"),
+                "ticker": tk,
+                "asset_class": "sg_equity",
+                "input_mode": "shares",
+                "quantity": qty,
+                "unit_multiplier": 1.0,
+                "currency": "SGD",
+                "manual_price": 1.0,
+                "valuation_method": "manual_price",
+                "account": acct,
+                "owner_label": "Household"
+            })
+        };
+        if idx < 10 {
+            // Split across all 3 accounts so matching against any single account would fail!
+            acct1_pos.push(mk(&format!("a1_{tk}"), "Acct-JP-A", total_qty * 0.5));
+            acct2_pos.push(mk(&format!("a2_{tk}"), "Acct-JP-B", total_qty * 0.3));
+            acct3_pos.push(mk(&format!("a3_{tk}"), "Acct-SG-1", total_qty * 0.2));
+        } else if idx < 16 {
+            acct1_pos.push(mk(&format!("a1_{tk}"), "Acct-JP-A", total_qty));
+        } else {
+            acct3_pos.push(mk(&format!("a3_{tk}"), "Acct-SG-1", total_qty));
+        }
+        snap_pos.push(mk(&format!("snap_{tk}"), "Consolidated", total_qty));
+    }
+    // Add the 1 unique JPY cash deposit: 1,500,000 JPY * (1.2586006 / 150.0) = SGD 12,586.006
+    snap_pos.push(json!({
+        "position_id": "snap_jpy_cash",
+        "instrument_name": "Standalone JPY Deposit",
+        "ticker": "CASH-JPY",
+        "asset_class": "cash",
+        "input_mode": "monetary_balance",
+        "quantity": 1_500_000.0,
+        "unit_multiplier": 1.0,
+        "currency": "JPY",
+        "valuation_method": "cash_par",
+        "account": "JP-Bank",
+        "owner_label": "Household"
+    }));
+
+    for (name, role, pos) in [
+        ("Acct-JP-A", "source_account", acct1_pos),
+        ("Acct-JP-B", "source_account", acct2_pos),
+        ("Acct-SG-1", "source_account", acct3_pos),
+        ("Consolidated Snapshot", "source_account", snap_pos),
+    ] {
+        let (st, created) = h
+            .api(
+                Method::POST,
+                "/api/portfolios",
+                Some(&cookie),
+                Some(json!({
+                    "name": name,
+                    "holdings_mode": "shares",
+                    "reporting_currency": "SGD",
+                    "portfolio_role": role,
+                    "positions": pos
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "create {name} failed: {created}");
+    }
+
+    // 1. Dry-run migration preview: MUST reconcile 22 matches + 1 unique JPY deposit and exact SGD NAV!
+    let (st_dry, dry) = h
+        .api(
+            Method::POST,
+            "/api/wealth/migration/preview",
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st_dry, StatusCode::OK, "dry_run failed: {dry}");
+    assert_eq!(
+        dry["duplicate_positions_detected"].as_u64(),
+        Some(22),
+        "{dry}"
+    );
+    assert_eq!(
+        dry["unique_snapshot_positions_preserved"].as_u64(),
+        Some(1),
+        "{dry}"
+    );
+    assert!(
+        dry.get("uncertain_rows")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.is_empty()),
+        "Clean 22+1 fixture must have zero uncertain rows: {dry}"
+    );
+    let src_nav = dry["source_nav_reporting"]
+        .as_f64()
+        .expect("source_nav_reporting");
+    let uniq_nav = dry["unique_snapshot_nav_reporting"]
+        .as_f64()
+        .expect("unique_snapshot_nav_reporting");
+    let after_nav = dry["after_reconciled_nav_reporting"]
+        .as_f64()
+        .expect("after_reconciled_nav_reporting");
+    let before_naive = dry["before_naive_nav_reporting"]
+        .as_f64()
+        .expect("before_naive_nav_reporting");
+    assert!((src_nav - 373_220.90).abs() < 0.02, "src_nav={src_nav}");
+    assert!((uniq_nav - 12_586.01).abs() < 0.02, "uniq_nav={uniq_nav}");
+    assert!(
+        (after_nav - 385_806.90).abs() < 0.02,
+        "after_nav={after_nav}"
+    );
+    assert!(
+        (before_naive - (2.0 * src_nav + uniq_nav)).abs() < 0.05,
+        "before_naive={before_naive} vs expected {}",
+        2.0 * src_nav + uniq_nav
+    );
+
+    // 2. Apply migration, verify idempotency on second dry-run, then rollback cleanly.
+    let (st_apply, applied) = h
+        .api(
+            Method::POST,
+            "/api/wealth/migration/apply",
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st_apply, StatusCode::OK, "apply failed: {applied}");
+    let backup_id = applied["backup_id"]
+        .as_str()
+        .expect("backup_id must be returned")
+        .to_string();
+
+    let (st_again, again) = h
+        .api(
+            Method::POST,
+            "/api/wealth/migration/preview",
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st_again, StatusCode::OK);
+    assert_eq!(
+        again["already_clean"].as_bool(),
+        Some(true),
+        "Migration must be idempotent: {again}"
+    );
+
+    let (st_rb, rb) = h
+        .api(
+            Method::POST,
+            "/api/wealth/migration/revert",
+            Some(&cookie),
+            Some(json!({ "backup_id": backup_id })),
+        )
+        .await;
+    assert_eq!(st_rb, StatusCode::OK, "rollback failed: {rb}");
+
+    // 3. Ambiguous overlap test: perturb SYN01 quantity in the snapshot so it matches NEITHER any
+    // single account NOR the 3-account aggregate -> MUST be surfaced in `uncertain_rows`!
+    let (_, list_pfs) = h
+        .api(Method::GET, "/api/portfolios", Some(&cookie), None)
+        .await;
+    let snap_pf = list_pfs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Consolidated Snapshot")
+        .unwrap()
+        .clone();
+    let snap_id = snap_pf["id"].as_str().unwrap().to_string();
+    let mut perturbed = snap_pf["positions"].as_array().unwrap().clone();
+    perturbed[0]["quantity"] = json!(17_555.0);
+    let (st_upd, upd) = h
+        .api(
+            Method::PUT,
+            &format!("/api/portfolios/{snap_id}"),
+            Some(&cookie),
+            Some(json!({
+                "name": "Consolidated Snapshot",
+                "holdings_mode": "shares",
+                "reporting_currency": "SGD",
+                "positions": perturbed
+            })),
+        )
+        .await;
+    assert_eq!(st_upd, StatusCode::OK, "perturb update failed: {upd}");
+
+    let (st_unc, unc) = h
+        .api(
+            Method::POST,
+            "/api/wealth/migration/preview",
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st_unc, StatusCode::OK);
+    let uncertain = unc["uncertain_rows"]
+        .as_array()
+        .expect("uncertain_rows array");
+    assert!(
+        !uncertain.is_empty(),
+        "Ambiguous mismatched quantity MUST appear in uncertain_rows for explicit review: {unc}"
+    );
+}
+
+#[tokio::test]
+async fn phase73_blocker_d2_factor_group_fx_private_resource_auth_and_dated_snapshots() {
+    let h = ParityHarness::new(false);
+    let cookie = h.unlock_admin_cookie().await;
+
+    // 1. MCP list_factors_and_samples(group="fx") -> DXY & USDJPY; invalid group -> explicit error.
+    let token_full = h
+        .mint_oauth_token("portfolio:read portfolio:write market:read analytics:run")
+        .await;
+    let (_, fx_res) = h
+        .mcp_call(
+            Some(&token_full),
+            "tools/call",
+            json!({
+                "name": "list_factors_and_samples",
+                "arguments": { "group": "fx" }
+            }),
+        )
+        .await;
+    let fx_text = fx_res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        fx_text.contains("DXY") && fx_text.contains("USDJPY"),
+        "group='fx' must return DXY & USDJPY: {fx_text}"
+    );
+
+    let (_, bad_res) = h
+        .mcp_call(
+            Some(&token_full),
+            "tools/call",
+            json!({
+                "name": "list_factors_and_samples",
+                "arguments": { "group": "nonexistent_group" }
+            }),
+        )
+        .await;
+    assert_eq!(
+        bad_res["result"]["isError"].as_bool(),
+        Some(true),
+        "Unsupported group filter must fail explicitly: {bad_res}"
+    );
+    let bad_text = bad_res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        bad_text.contains("fx") && bad_text.contains("macro"),
+        "Error must list supported groups: {bad_text}"
+    );
+
+    // 2. Private `nami://portfolios` resource requires `portfolio:read` scope.
+    let token_market_only = h.mint_oauth_token("market:read").await;
+    let (_, res_denied) = h
+        .mcp_call(
+            Some(&token_market_only),
+            "resources/read",
+            json!({ "uri": "nami://portfolios" }),
+        )
+        .await;
+    assert!(
+        res_denied.get("error").is_some(),
+        "Token without portfolio:read must be denied on nami://portfolios: {res_denied}"
+    );
+    let (_, res_allowed) = h
+        .mcp_call(
+            Some(&token_full),
+            "resources/read",
+            json!({ "uri": "nami://portfolios" }),
+        )
+        .await;
+    assert!(
+        res_allowed["result"]["contents"].is_array(),
+        "Token with portfolio:read must succeed on nami://portfolios: {res_allowed}"
+    );
+
+    // 3. Dated share-based portfolio snapshots with prices, FX & cash flows feed performance history.
+    let (st_pf, pf) = h
+        .api(
+            Method::POST,
+            "/api/portfolios",
+            Some(&cookie),
+            Some(json!({
+                "name": "Snapshot Performance Book",
+                "holdings_mode": "shares",
+                "reporting_currency": "USD",
+                "position_quantities": { "NVDA": 100.0, "AAPL": 50.0 }
+            })),
+        )
+        .await;
+    assert_eq!(st_pf, StatusCode::OK, "create pf failed: {pf}");
+    let pid = pf["id"].as_str().unwrap().to_string();
+
+    let d1 = latest_market_date() - ChronoDuration::days(30);
+    let d2 = latest_market_date() - ChronoDuration::days(7);
+    let (st_s1, s1) = h
+        .api(
+            Method::POST,
+            &format!("/api/portfolios/{pid}/snapshots"),
+            Some(&cookie),
+            Some(json!({
+                "as_of_date": d1.format("%Y-%m-%d").to_string(),
+                "holdings_mode": "shares",
+                "position_quantities": { "NVDA": 80.0, "AAPL": 50.0 },
+                "reporting_currency": "USD",
+                "nav": 20_000.0,
+                "mark_prices": { "NVDA": 120.0, "AAPL": 208.0 },
+                "fx_rates": { "USD": 1.0 },
+                "notes": "Month-start share snapshot"
+            })),
+        )
+        .await;
+    assert_eq!(st_s1, StatusCode::OK, "snap1 failed: {s1}");
+    assert_eq!(s1["nav"].as_f64(), Some(20_000.0));
+
+    let (st_s2, s2) = h
+        .api(
+            Method::POST,
+            &format!("/api/portfolios/{pid}/snapshots"),
+            Some(&cookie),
+            Some(json!({
+                "as_of_date": d2.format("%Y-%m-%d").to_string(),
+                "holdings_mode": "shares",
+                "position_quantities": { "NVDA": 100.0, "AAPL": 50.0 },
+                "reporting_currency": "USD",
+                "nav": 25_000.0,
+                "mark_prices": { "NVDA": 135.0, "AAPL": 230.0 },
+                "fx_rates": { "USD": 1.0 },
+                "cash_flows": [{
+                    "date": d2.format("%Y-%m-%d").to_string(),
+                    "kind": "deposit",
+                    "amount": 2_500.0,
+                    "currency": "USD",
+                    "notes": "Fresh deposit"
+                }],
+                "notes": "Post-deposit share snapshot"
+            })),
+        )
+        .await;
+    assert_eq!(st_s2, StatusCode::OK, "snap2 failed: {s2}");
+    assert_eq!(s2["cash_flows"].as_array().map(|a| a.len()), Some(1));
+
+    let (st_perf, perf) = h
+        .api(
+            Method::POST,
+            "/api/performance",
+            Some(&cookie),
+            Some(json!({ "portfolio_id": pid, "reporting_currency": "USD" })),
+        )
+        .await;
+    assert_eq!(st_perf, StatusCode::OK, "perf failed: {perf}");
+    assert!(
+        perf["nav_history"].as_array().is_some_and(|a| a.len() >= 2),
+        "Dated share snapshots must populate nav_history without fabricating holdings: {perf}"
+    );
+    assert!(
+        perf["net_external_cashflows"].as_f64().unwrap_or(0.0) >= 2_499.0,
+        "Snapshot-recorded deposit cash flow must flow into performance net_external_cashflows: {perf}"
+    );
 }

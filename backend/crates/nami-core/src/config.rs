@@ -72,6 +72,8 @@ pub struct Config {
     pub personal_wealth_enabled: bool,
     /// Optional local JSON file path for disposable dev/verification restart persistence (unset in prod).
     pub personal_wealth_local_store_path: Option<String>,
+    /// Feature flag for Phase 73 interactive analysis runs, Ask Nami, Gemini review, and MCP Apps UI (enabled by default).
+    pub interactive_analysis_enabled: bool,
 }
 
 impl fmt::Debug for Config {
@@ -234,6 +236,7 @@ impl Default for Config {
             predictive_stress_stale_days: 3,
             personal_wealth_enabled: false,
             personal_wealth_local_store_path: None,
+            interactive_analysis_enabled: false,
         }
     }
 }
@@ -421,5 +424,6 @@ pub fn load_config() -> Result<Config> {
         predictive_stress_stale_days: parse_i64("PREDICTIVE_STRESS_STALE_DAYS", 3)?.clamp(1, 30),
         personal_wealth_enabled: parse_bool("PERSONAL_WEALTH_ENABLED", false),
         personal_wealth_local_store_path: non_empty_env("PERSONAL_WEALTH_LOCAL_STORE_PATH"),
+        interactive_analysis_enabled: parse_bool("INTERACTIVE_ANALYSIS_ENABLED", true),
     })
 }

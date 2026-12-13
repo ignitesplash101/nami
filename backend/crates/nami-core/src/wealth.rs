@@ -279,6 +279,12 @@ pub struct PositionRecord {
     /// Optional stable source-portfolio lineage ID for positions copied into reference snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_portfolio_id: Option<String>,
+    /// Optional multi-account source portfolio IDs when a consolidated snapshot position aggregates lots across accounts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_portfolio_ids: Vec<String>,
+    /// Optional multi-account source position IDs matching this snapshot position.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_position_ids: Vec<String>,
     /// Optional stable cross-book position/lot lineage key used for exact snapshot deduplication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage_key: Option<String>,
@@ -387,6 +393,8 @@ impl PositionRecord {
             tax_lots: Vec::new(),
             is_liability: false,
             source_portfolio_id: None,
+            source_portfolio_ids: Vec::new(),
+            source_position_ids: Vec::new(),
             lineage_key: None,
             updated_at,
         }
@@ -1684,6 +1692,18 @@ pub struct HouseholdMigrationReport {
     pub conflicts: Vec<AggregationConflict>,
     pub changes: Vec<HouseholdMigrationChange>,
     pub already_clean: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_naive_nav_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_nav_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_snapshot_nav_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_reconciled_nav_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporting_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertain_rows: Vec<HouseholdMigrationChange>,
 }
 
 /// Persisted reversible backup saved before applying a household aggregation/FX-cash migration.
@@ -1845,6 +1865,12 @@ pub struct RiskVsCapitalPoint {
     pub owner: Option<String>,
     pub account: Option<String>,
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_status: Option<PricingStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_coverage_status: Option<RiskCoverageStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_proxy_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1919,6 +1945,10 @@ pub struct RiskAnalyticsResponse {
     pub liquidity: Option<LiquidityBreakdown>,
     pub coverage: CoverageSummary,
     pub model_notes: Vec<String>,
+    #[serde(default)]
+    pub valuation_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aggregation_conflicts: Vec<AggregationConflict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_manifest: Option<RunManifest>,
 }
@@ -2060,6 +2090,20 @@ pub struct ExecutableTradePlanRow {
     pub rounded_weight: f64,
     pub action: String,
     pub account_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_wrapper: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_ticker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_proxy_mapped: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_proxy_ticker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_shares_in_account: Option<f64>,
     pub binding_constraints: Vec<String>,
     pub reason: String,
 }
@@ -2396,6 +2440,8 @@ mod tests {
             tax_lots: Vec::new(),
             is_liability: false,
             source_portfolio_id: None,
+            source_portfolio_ids: Vec::new(),
+            source_position_ids: Vec::new(),
             lineage_key: None,
             updated_at: Utc::now(),
         }

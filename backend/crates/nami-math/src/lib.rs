@@ -42,11 +42,11 @@ pub use horizon::{
     MIN_HORIZON_CHECKPOINTS,
 };
 pub use optimizer::{
-    build_universe_fitting_portfolio, compute_allocation_drift, default_lot_size_for_ticker,
-    optimize_portfolio_math, optimize_portfolio_math_extended, revalidate_saved_optimization,
-    scenario_inputs_from_stress_pack, AccountCashSeed, ExecutablePlanInput,
-    ExecutablePositionQuote, GroupWeightBound, OptimizePortfolioInput, OptimizerScenarioInput,
-    TOL_TURNOVER,
+    build_universe_fitting_portfolio, ceil_pct_2dp, compute_allocation_drift,
+    default_lot_size_for_ticker, optimize_portfolio_math, optimize_portfolio_math_extended,
+    revalidate_saved_optimization, scenario_inputs_from_stress_pack, AccountCashSeed,
+    AccountLotQuote, ExecutablePlanInput, ExecutablePositionQuote, GroupWeightBound,
+    OptimizePortfolioInput, OptimizerScenarioInput, TOL_TURNOVER,
 };
 pub use performance::{compute_performance_analytics, compute_xirr, PerformanceInput};
 pub use predictive_stress::{

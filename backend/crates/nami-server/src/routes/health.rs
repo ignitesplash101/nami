@@ -243,6 +243,7 @@ pub async fn metrics(
         logs_error,
         daily: window.daily,
         top_paths: window.top_paths,
+        routes: window.routes,
         scenario_runs: window.scenario_runs,
         portfolio_runs: window.portfolio_runs,
         interest_signals: window.interest_signals,

@@ -8,7 +8,7 @@ use nami_core::schemas::UnlockRequest;
 
 use crate::context::RequestContext;
 use crate::errors::{ApiError, AppJson};
-use crate::routes::{build_access_response_with_flags, extract_context};
+use crate::routes::{build_access_response_all_flags, extract_context};
 use crate::security;
 use crate::state::AppState;
 
@@ -38,12 +38,13 @@ pub async fn access(
         .admin_totp_secret
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let payload = build_access_response_with_flags(
+    let payload = build_access_response_all_flags(
         mode,
         state.passcode().is_some(),
         mfa_required,
         state.config.predictive_stress_enabled,
         state.config.personal_wealth_enabled,
+        state.config.interactive_analysis_enabled,
     );
     let mut response = Json(payload).into_response();
     response
@@ -136,12 +137,13 @@ pub async fn unlock(
 
     state.audit("auth.unlock", "auth", None, Some(&ctx)).await;
 
-    let payload = build_access_response_with_flags(
+    let payload = build_access_response_all_flags(
         "admin",
         true,
         mfa_required,
         state.config.predictive_stress_enabled,
         state.config.personal_wealth_enabled,
+        state.config.interactive_analysis_enabled,
     );
     let mut response = Json(payload).into_response();
     response.headers_mut().append(SET_COOKIE, cookie_header);
@@ -158,10 +160,11 @@ pub async fn lock(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -
         .admin_totp_secret
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let payload = build_access_response_with_flags(
+    let payload = build_access_response_all_flags(
         "visitor",
         state.passcode().is_some(),
         mfa_required,
+        false,
         false,
         false,
     );

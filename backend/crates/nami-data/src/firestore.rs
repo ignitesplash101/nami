@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
+use nami_core::analysis::{AnalysisRunRecord, AnalysisThreadRecord};
 use nami_core::errors::{NamiError, Result};
 use nami_core::personal_wealth::{
     PersonalWealthCollection, PersonalWealthRestoreSummary, PersonalWealthStoredDoc,
@@ -72,6 +73,8 @@ const COL_PS_RUN_BACKUPS: &str = "predictive_stress_run_backups";
 const COL_HOUSEHOLD_MIGRATION_BACKUPS: &str = "household_migration_backups";
 const COL_PS_FORECASTS: &str = "predictive_stress_forecasts";
 const COL_PS_USAGE: &str = "predictive_stress_usage";
+const COL_ANALYSIS_RUNS: &str = "analysis_runs";
+const COL_ANALYSIS_THREADS: &str = "analysis_threads";
 /// Tagged single-key Firestore map sentinel preserving unsigned 64-bit integers strictly
 /// greater than `i64::MAX` (`9,223,372,036,854,775,807`) losslessly across Firestore REST v1
 /// without lossy IEEE-754 `doubleValue` conversion.
@@ -83,9 +86,30 @@ const PORTFOLIO_SENSITIVE_FIELDS: &[&str] = &[
     "positions",
     "description",
 ];
+const SNAPSHOT_SENSITIVE_FIELDS: &[&str] = &[
+    "holdings",
+    "position_quantities",
+    "positions",
+    "mark_prices",
+    "fx_rates",
+    "nav",
+    "gross_assets",
+    "total_liabilities",
+    "cash_flows",
+    "notes",
+];
 const TX_SENSITIVE_FIELDS: &[&str] = &["quantity", "price", "amount", "fees", "taxes", "notes"];
 const OPT_SENSITIVE_FIELDS: &[&str] = &["notes", "executable_plan"];
 const WHAT_IF_SENSITIVE_FIELDS: &[&str] = &["actions", "notes"];
+const ANALYSIS_RUN_SENSITIVE_FIELDS: &[&str] = &[
+    "resolved_positions",
+    "holdings_weights",
+    "nav_reporting",
+    "payload",
+    "charts",
+    "reviews",
+];
+const ANALYSIS_THREAD_SENSITIVE_FIELDS: &[&str] = &["turns"];
 
 const TIMESTAMP_FIELD_NAMES: &[&str] = &[
     "created_at",
@@ -938,6 +962,7 @@ impl PersistenceStore for FirestoreRestStore {
             return Ok(None);
         };
         let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
         map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
         let rec: SavedScenarioRecord = serde_json::from_value(Value::Object(map)).map_err(|e| {
             NamiError::StoreUnavailable(format!("Failed to decode saved scenario '{id}': {e}"))
@@ -968,6 +993,7 @@ impl PersistenceStore for FirestoreRestStore {
         let mut items = Vec::with_capacity(docs.len());
         for doc in docs {
             let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
             map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
             if let Ok(rec) = serde_json::from_value::<SavedScenarioRecord>(Value::Object(map)) {
                 items.push(to_list_item(&rec));
@@ -1131,6 +1157,7 @@ impl PersistenceStore for FirestoreRestStore {
             .as_object_mut()
             .ok_or_else(|| NamiError::Internal("Expected snapshot JSON object".to_string()))?;
         obj.remove("id");
+        self.encrypt_sensitive_fields(COL_SNAPSHOTS, obj, SNAPSHOT_SENSITIVE_FIELDS)?;
         check_doc_size(&Value::Object(obj.clone()), "Portfolio snapshot")?;
         let col = format!(
             "{COL_PORTFOLIOS}/{}/{COL_SNAPSHOTS}",
@@ -1157,6 +1184,7 @@ impl PersistenceStore for FirestoreRestStore {
             return Ok(None);
         };
         let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
         map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
         map.insert(
             "portfolio_id".to_string(),
@@ -1188,6 +1216,7 @@ impl PersistenceStore for FirestoreRestStore {
         let mut out = Vec::with_capacity(docs.len());
         for doc in docs {
             let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
             map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
             map.insert(
                 "portfolio_id".to_string(),
@@ -1672,6 +1701,7 @@ impl PersistenceStore for FirestoreRestStore {
             let mut snaps = Vec::with_capacity(snap_docs.len());
             for sdoc in snap_docs {
                 let mut smap = firestore_fields_to_json(&sdoc.fields);
+                self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut smap, SNAPSHOT_SENSITIVE_FIELDS)?;
                 smap.insert(
                     "id".to_string(),
                     Value::String(doc_id_from_name(&sdoc.name)),
@@ -1799,6 +1829,8 @@ impl PersistenceStore for FirestoreRestStore {
             COL_PS_SCENARIO_SETS,
             COL_PS_RUNS,
             COL_PS_FORECASTS,
+            COL_ANALYSIS_RUNS,
+            COL_ANALYSIS_THREADS,
             "pw_households",
             "pw_accounts",
             "pw_snapshots",
@@ -1876,6 +1908,7 @@ impl PersistenceStore for FirestoreRestStore {
             return Ok(None);
         };
         let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
         map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
         let rec: PortfolioGroupRecord =
             serde_json::from_value(Value::Object(map)).map_err(|e| {
@@ -1889,6 +1922,7 @@ impl PersistenceStore for FirestoreRestStore {
         let mut out = Vec::with_capacity(docs.len());
         for doc in docs {
             let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
             map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
             let rec: PortfolioGroupRecord = serde_json::from_value(Value::Object(map))
                 .map_err(|e| NamiError::StoreUnavailable(format!("Failed to decode group: {e}")))?;
@@ -1982,6 +2016,7 @@ impl PersistenceStore for FirestoreRestStore {
         let mut out = Vec::with_capacity(docs.len());
         for doc in docs {
             let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
             map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
             map.insert("group_id".to_string(), Value::String(group_id.to_string()));
             let rec: GroupSnapshotRecord =
@@ -2021,6 +2056,7 @@ impl PersistenceStore for FirestoreRestStore {
         let mut out = Vec::with_capacity(docs.len());
         for doc in docs {
             let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
             map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
             let rec: TagDefinition = serde_json::from_value(Value::Object(map))
                 .map_err(|e| NamiError::StoreUnavailable(format!("Failed to decode tag: {e}")))?;
@@ -2059,6 +2095,7 @@ impl PersistenceStore for FirestoreRestStore {
         let mut out = Vec::with_capacity(docs.len());
         for doc in docs {
             let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
             map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
             let rec: TagRuleRecord = serde_json::from_value(Value::Object(map)).map_err(|e| {
                 NamiError::StoreUnavailable(format!("Failed to decode tag rule: {e}"))
@@ -2370,6 +2407,7 @@ impl PersistenceStore for FirestoreRestStore {
             return Ok(None);
         };
         let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
         map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
         let rec: PredictiveScenarioSetRecord =
             serde_json::from_value(Value::Object(map)).map_err(|e| {
@@ -2392,6 +2430,7 @@ impl PersistenceStore for FirestoreRestStore {
         let mut out = Vec::new();
         for doc in docs {
             let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
             map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
             let rec: PredictiveScenarioSetRecord = serde_json::from_value(Value::Object(map))
                 .map_err(|e| {
@@ -2458,6 +2497,7 @@ impl PersistenceStore for FirestoreRestStore {
             return Ok(None);
         };
         let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
         map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
         match decode_predictive_run_json(Value::Object(map)) {
             Ok(rec) => {
@@ -2705,6 +2745,7 @@ impl PersistenceStore for FirestoreRestStore {
         let mut out = Vec::new();
         for doc in docs {
             let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
             map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
             let rec: PredictiveForecastRecord = serde_json::from_value(Value::Object(map))
                 .map_err(|e| {
@@ -2742,6 +2783,7 @@ impl PersistenceStore for FirestoreRestStore {
             return Ok(None);
         };
         let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(COL_SNAPSHOTS, &mut map, SNAPSHOT_SENSITIVE_FIELDS)?;
         map.insert("id".to_string(), Value::String(doc_id_from_name(&doc.name)));
         let mut rec: PredictiveForecastRecord = serde_json::from_value(Value::Object(map))
             .map_err(|e| {
@@ -3259,6 +3301,208 @@ impl PersistenceStore for FirestoreRestStore {
         }
         Ok(summary)
     }
+
+    async fn save_analysis_run(&self, record: &AnalysisRunRecord) -> Result<String> {
+        validate_document_id(&record.run_id)?;
+        let rel = format!(
+            "{COL_ANALYSIS_RUNS}/{}",
+            percent_encode_component(&record.run_id)
+        );
+        // Analysis runs are immutable once stored; reject silent mutation of an existing run_id.
+        if self.get_document_raw(&rel, None).await?.is_some() {
+            return Err(NamiError::Validation(format!(
+                "Analysis run '{}' already exists and is immutable; create a child branch instead.",
+                record.run_id
+            )));
+        }
+        let mut val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize analysis run: {e}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| NamiError::Internal("Expected analysis run JSON object".to_string()))?;
+        self.encrypt_sensitive_fields(COL_ANALYSIS_RUNS, obj, ANALYSIS_RUN_SENSITIVE_FIELDS)?;
+        check_doc_size(&Value::Object(obj.clone()), "Analysis run")?;
+        self.upsert_document(&rel, obj).await?;
+        Ok(record.run_id.clone())
+    }
+
+    async fn get_analysis_run(
+        &self,
+        owner_id: &str,
+        run_id: &str,
+    ) -> Result<Option<AnalysisRunRecord>> {
+        if validate_document_id(run_id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!("{COL_ANALYSIS_RUNS}/{}", percent_encode_component(run_id));
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(COL_ANALYSIS_RUNS, &mut map, ANALYSIS_RUN_SENSITIVE_FIELDS)?;
+        let rec: AnalysisRunRecord = serde_json::from_value(Value::Object(map)).map_err(|e| {
+            NamiError::StoreUnavailable(format!("Failed to decode analysis run '{run_id}': {e}"))
+        })?;
+        if rec.owner_id != owner_id {
+            return Ok(None);
+        }
+        if rec.expires_at.is_some_and(|exp| exp <= Utc::now()) {
+            return Ok(None);
+        }
+        Ok(Some(rec))
+    }
+
+    async fn list_analysis_runs(
+        &self,
+        owner_id: &str,
+        analysis_id: Option<&str>,
+    ) -> Result<Vec<AnalysisRunRecord>> {
+        let docs = self.list_all_documents(COL_ANALYSIS_RUNS).await?;
+        let now = Utc::now();
+        let mut out = Vec::new();
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(
+                COL_ANALYSIS_RUNS,
+                &mut map,
+                ANALYSIS_RUN_SENSITIVE_FIELDS,
+            )?;
+            let Ok(rec) = serde_json::from_value::<AnalysisRunRecord>(Value::Object(map)) else {
+                continue;
+            };
+            if rec.owner_id != owner_id {
+                continue;
+            }
+            if rec.expires_at.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            if let Some(aid) = analysis_id {
+                if rec.analysis_id != aid {
+                    continue;
+                }
+            }
+            out.push(rec);
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(out)
+    }
+
+    async fn delete_analysis_run(&self, owner_id: &str, run_id: &str) -> Result<()> {
+        if self.get_analysis_run(owner_id, run_id).await?.is_none() {
+            return Ok(());
+        }
+        let rel = format!("{COL_ANALYSIS_RUNS}/{}", percent_encode_component(run_id));
+        self.delete_document(&rel).await
+    }
+
+    async fn save_analysis_thread(
+        &self,
+        record: &AnalysisThreadRecord,
+        expected_version: Option<u64>,
+    ) -> Result<AnalysisThreadRecord> {
+        validate_document_id(&record.analysis_id)?;
+        let existing = self
+            .get_analysis_thread(&record.owner_id, &record.analysis_id)
+            .await?;
+        if let Some(exp) = expected_version {
+            let current_ver = existing.as_ref().map(|e| e.version).unwrap_or(0);
+            if current_ver != exp {
+                return Err(NamiError::Validation(format!(
+                    "Analysis thread '{}' was updated in another tab or client (expected version {}, current {}). Reload or specify the latest parent run.",
+                    record.analysis_id, exp, current_ver
+                )));
+            }
+        }
+        let mut next = record.clone();
+        next.version = existing
+            .map(|e| e.version + 1)
+            .unwrap_or(record.version.max(1));
+        next.updated_at = Utc::now();
+        let rel = format!(
+            "{COL_ANALYSIS_THREADS}/{}",
+            percent_encode_component(&next.analysis_id)
+        );
+        let mut val = serde_json::to_value(&next).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize analysis thread: {e}"))
+        })?;
+        let obj = val.as_object_mut().ok_or_else(|| {
+            NamiError::Internal("Expected analysis thread JSON object".to_string())
+        })?;
+        self.encrypt_sensitive_fields(COL_ANALYSIS_THREADS, obj, ANALYSIS_THREAD_SENSITIVE_FIELDS)?;
+        check_doc_size(&Value::Object(obj.clone()), "Analysis thread")?;
+        self.upsert_document(&rel, obj).await?;
+        Ok(next)
+    }
+
+    async fn get_analysis_thread(
+        &self,
+        owner_id: &str,
+        analysis_id: &str,
+    ) -> Result<Option<AnalysisThreadRecord>> {
+        if validate_document_id(analysis_id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!(
+            "{COL_ANALYSIS_THREADS}/{}",
+            percent_encode_component(analysis_id)
+        );
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(
+            COL_ANALYSIS_THREADS,
+            &mut map,
+            ANALYSIS_THREAD_SENSITIVE_FIELDS,
+        )?;
+        let rec: AnalysisThreadRecord =
+            serde_json::from_value(Value::Object(map)).map_err(|e| {
+                NamiError::StoreUnavailable(format!(
+                    "Failed to decode analysis thread '{analysis_id}': {e}"
+                ))
+            })?;
+        if rec.owner_id != owner_id {
+            return Ok(None);
+        }
+        Ok(Some(rec))
+    }
+
+    async fn list_analysis_threads(&self, owner_id: &str) -> Result<Vec<AnalysisThreadRecord>> {
+        let docs = self.list_all_documents(COL_ANALYSIS_THREADS).await?;
+        let mut out = Vec::new();
+        for doc in docs {
+            let mut map = firestore_fields_to_json(&doc.fields);
+            self.decrypt_sensitive_fields(
+                COL_ANALYSIS_THREADS,
+                &mut map,
+                ANALYSIS_THREAD_SENSITIVE_FIELDS,
+            )?;
+            let Ok(rec) = serde_json::from_value::<AnalysisThreadRecord>(Value::Object(map)) else {
+                continue;
+            };
+            if rec.owner_id != owner_id {
+                continue;
+            }
+            out.push(rec);
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        Ok(out)
+    }
+
+    async fn delete_analysis_thread(&self, owner_id: &str, analysis_id: &str) -> Result<()> {
+        if self
+            .get_analysis_thread(owner_id, analysis_id)
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let rel = format!(
+            "{COL_ANALYSIS_THREADS}/{}",
+            percent_encode_component(analysis_id)
+        );
+        self.delete_document(&rel).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3300,6 +3544,8 @@ struct InMemoryState {
     ps_forecasts: IndexMap<String, PredictiveForecastRecord>,
     ps_usage: HashMap<String, PredictiveMonthlyUsageDoc>,
     pw_docs: IndexMap<(PersonalWealthCollection, String, String, String), PersonalWealthStoredDoc>,
+    analysis_runs: IndexMap<String, AnalysisRunRecord>,
+    analysis_threads: IndexMap<String, AnalysisThreadRecord>,
 }
 
 impl InMemoryState {
@@ -3834,6 +4080,8 @@ impl PersistenceStore for InMemoryFirestoreStore {
         st.household_migration_backups.clear();
         st.ps_forecasts.clear();
         st.pw_docs.clear();
+        st.analysis_runs.clear();
+        st.analysis_threads.clear();
         // Deliberately preserve `audit` log and spend ledgers across purges!
         Ok(resp)
     }
@@ -4695,6 +4943,138 @@ impl PersistenceStore for InMemoryFirestoreStore {
         }
         Ok(summary)
     }
+
+    async fn save_analysis_run(&self, record: &AnalysisRunRecord) -> Result<String> {
+        validate_document_id(&record.run_id)?;
+        let val = serde_json::to_value(record)
+            .map_err(|e| NamiError::Internal(format!("Failed to serialize analysis run: {e}")))?;
+        check_doc_size(&val, "Analysis run")?;
+        let mut st = self.state.lock().expect("in-memory store lock");
+        if st.analysis_runs.contains_key(&record.run_id) {
+            return Err(NamiError::Validation(format!(
+                "Analysis run '{}' already exists and is immutable; create a child branch instead.",
+                record.run_id
+            )));
+        }
+        st.analysis_runs
+            .insert(record.run_id.clone(), record.clone());
+        Ok(record.run_id.clone())
+    }
+
+    async fn get_analysis_run(
+        &self,
+        owner_id: &str,
+        run_id: &str,
+    ) -> Result<Option<AnalysisRunRecord>> {
+        let st = self.state.lock().expect("in-memory store lock");
+        let now = Utc::now();
+        Ok(st
+            .analysis_runs
+            .get(run_id)
+            .filter(|r| r.owner_id == owner_id && r.expires_at.is_none_or(|e| e > now))
+            .cloned())
+    }
+
+    async fn list_analysis_runs(
+        &self,
+        owner_id: &str,
+        analysis_id: Option<&str>,
+    ) -> Result<Vec<AnalysisRunRecord>> {
+        let st = self.state.lock().expect("in-memory store lock");
+        let now = Utc::now();
+        let mut out: Vec<AnalysisRunRecord> = st
+            .analysis_runs
+            .values()
+            .filter(|r| {
+                r.owner_id == owner_id
+                    && r.expires_at.is_none_or(|e| e > now)
+                    && analysis_id.is_none_or(|aid| r.analysis_id == aid)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(out)
+    }
+
+    async fn delete_analysis_run(&self, owner_id: &str, run_id: &str) -> Result<()> {
+        let mut st = self.state.lock().expect("in-memory store lock");
+        if st
+            .analysis_runs
+            .get(run_id)
+            .is_some_and(|r| r.owner_id == owner_id)
+        {
+            st.analysis_runs.shift_remove(run_id);
+        }
+        Ok(())
+    }
+
+    async fn save_analysis_thread(
+        &self,
+        record: &AnalysisThreadRecord,
+        expected_version: Option<u64>,
+    ) -> Result<AnalysisThreadRecord> {
+        validate_document_id(&record.analysis_id)?;
+        let mut st = self.state.lock().expect("in-memory store lock");
+        let existing = st
+            .analysis_threads
+            .get(&record.analysis_id)
+            .filter(|t| t.owner_id == record.owner_id)
+            .cloned();
+        if let Some(exp) = expected_version {
+            let current_ver = existing.as_ref().map(|e| e.version).unwrap_or(0);
+            if current_ver != exp {
+                return Err(NamiError::Validation(format!(
+                    "Analysis thread '{}' was updated in another tab or client (expected version {}, current {}). Reload or specify the latest parent run.",
+                    record.analysis_id, exp, current_ver
+                )));
+            }
+        }
+        let mut next = record.clone();
+        next.version = existing
+            .map(|e| e.version + 1)
+            .unwrap_or(record.version.max(1));
+        next.updated_at = Utc::now();
+        st.analysis_threads
+            .insert(next.analysis_id.clone(), next.clone());
+        Ok(next)
+    }
+
+    async fn get_analysis_thread(
+        &self,
+        owner_id: &str,
+        analysis_id: &str,
+    ) -> Result<Option<AnalysisThreadRecord>> {
+        let st = self.state.lock().expect("in-memory store lock");
+        Ok(st
+            .analysis_threads
+            .get(analysis_id)
+            .filter(|t| t.owner_id == owner_id)
+            .cloned())
+    }
+
+    async fn list_analysis_threads(&self, owner_id: &str) -> Result<Vec<AnalysisThreadRecord>> {
+        let st = self.state.lock().expect("in-memory store lock");
+        let mut out: Vec<AnalysisThreadRecord> = st
+            .analysis_threads
+            .values()
+            .filter(|t| t.owner_id == owner_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        Ok(out)
+    }
+
+    async fn delete_analysis_thread(&self, owner_id: &str, analysis_id: &str) -> Result<()> {
+        let mut st = self.state.lock().expect("in-memory store lock");
+        if st
+            .analysis_threads
+            .get(analysis_id)
+            .is_some_and(|t| t.owner_id == owner_id)
+        {
+            st.analysis_threads.shift_remove(analysis_id);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -4964,6 +5344,17 @@ mod tests {
                     portfolio_id: pid.clone(),
                     as_of_date: d(2026, 5, 29),
                     holdings: h,
+                    holdings_mode: nami_core::schemas::PortfolioHoldingsMode::Weights,
+                    position_quantities: None,
+                    positions: Vec::new(),
+                    reporting_currency: None,
+                    nav: None,
+                    gross_assets: None,
+                    total_liabilities: None,
+                    mark_prices: None,
+                    fx_rates: None,
+                    cash_flows: Vec::new(),
+                    valuation_manifest: None,
                     notes: String::new(),
                     created_at: Utc::now(),
                     created_by: "admin".to_string(),

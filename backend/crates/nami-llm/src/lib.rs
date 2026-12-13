@@ -1,3 +1,4 @@
+pub mod analysis_review;
 pub mod decomposition;
 pub mod gemini_client;
 pub mod metering;
@@ -6,6 +7,12 @@ pub mod predictive_stress;
 pub mod prompts;
 pub mod scenario;
 
+pub use analysis_review::{
+    analysis_review_schema, analysis_review_system_prompt, build_redacted_review_context,
+    estimate_review_cost, execute_gemini_assumption_review, format_review_user_message,
+    review_dedup_key, run_deterministic_diagnostics, AnalysisReviewCache, ExecuteReviewRequest,
+    RedactedReviewContext, REVIEW_MAX_COST_USD_CAP, REVIEW_MAX_OUTPUT_TOKENS,
+};
 pub use decomposition::{decompose_scenario, DEFAULT_DECOMPOSITION_TTL_HOURS};
 pub use gemini_client::{
     build_vertex_request_body, call_shape, extract_citations, has_grounding,
@@ -41,9 +48,10 @@ pub use scenario::{
     compute_book_reverse_stress, compute_book_risk_analytics, compute_events_replay,
     compute_events_replay_as_of, compute_horizon_cache_key, compute_horizon_path_free,
     compute_scenario_cache_key, compute_shock_completion, compute_stress_pack,
-    compute_stress_pack_as_of, default_tactical_horizons, optimize_portfolio,
-    optimize_portfolio_extended, resolve_benchmark, run_horizon_scenario, run_scenario,
-    AdjustScenarioRequest, OptimizePortfolioEngineRequest, RunHorizonScenarioRequest,
+    compute_stress_pack_as_of, default_tactical_horizons, evaluate_shocks_for_portfolio,
+    evaluate_two_factor_grid_for_portfolio, optimize_portfolio, optimize_portfolio_extended,
+    resolve_benchmark, run_horizon_scenario, run_scenario, AdjustScenarioRequest,
+    EvaluatedShockOutcome, OptimizePortfolioEngineRequest, RunHorizonScenarioRequest,
     RunScenarioRequest, ScenarioEngineDeps, ScenarioSingleFlight, SingleFlightGuard,
     MAX_INFLIGHT_KEYS, MAX_SELECTED_ANALOGS, MIN_ELIGIBLE_ANALOG_EVENTS, MIN_SELECTED_ANALOGS,
 };

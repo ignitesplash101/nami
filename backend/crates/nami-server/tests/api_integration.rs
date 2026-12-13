@@ -811,6 +811,8 @@ impl TestHarness {
             metrics_fetcher,
             predictive_refresh_sf: Arc::new(nami_llm::PredictiveRefreshSingleFlight::new()),
             predictive_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            analysis_review_cache: Arc::new(nami_llm::AnalysisReviewCache::new()),
+            analysis_run_reviews: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         };
 
         let app = build_router(state);
@@ -2330,7 +2332,9 @@ async fn status_usage_and_metrics_gating_and_independent_degradation() {
         LogEntry {
             day: today_key(),
             path: "/api/scenarios/run".to_string(),
+            route: Some("/api/scenarios/run".to_string()),
             status: 200,
+            error_class: None,
             latency_ms: 45.2,
             ip_hash: "deadbeefcafebabe".to_string(),
             access_mode: Some("visitor".to_string()),
@@ -2343,7 +2347,9 @@ async fn status_usage_and_metrics_gating_and_independent_degradation() {
         LogEntry {
             day: today_key(),
             path: "/api/interest".to_string(),
+            route: Some("/api/interest".to_string()),
             status: 200,
+            error_class: None,
             latency_ms: 1.2,
             ip_hash: "deadbeefcafebabe".to_string(),
             access_mode: Some("visitor".to_string()),
@@ -2356,7 +2362,9 @@ async fn status_usage_and_metrics_gating_and_independent_degradation() {
         LogEntry {
             day: today_key(),
             path: "/api/health".to_string(),
+            route: Some("/api/health".to_string()),
             status: 200,
+            error_class: None,
             latency_ms: 1.5,
             ip_hash: "1122334455667788".to_string(),
             access_mode: None,

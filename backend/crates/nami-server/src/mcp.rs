@@ -81,8 +81,8 @@ const MAX_MCP_BODY_BYTES: usize = 1_048_576; // 1 MiB
 const MAX_MCP_BATCH_LEN: usize = 16;
 const SSE_HEARTBEAT_SECS: u64 = 5;
 const GET_SSE_KEEPALIVE_SECS: u64 = 15;
-const GET_SSE_MAX_TICKS: usize = 8; // 120s finite lifetime so idle GET /mcp streams never pin server slots
-const MAX_CONCURRENT_MCP_GET_SSE: usize = 4;
+const GET_SSE_MAX_TICKS: usize = 4; // 60s finite lifetime so idle GET /mcp reconnects don't pile up
+const MAX_CONCURRENT_MCP_GET_SSE: usize = 16;
 
 fn mcp_get_sse_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -327,6 +327,10 @@ async fn mcp_get(
             })),
         )
             .into_response();
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            HeaderValue::from_static("5"),
+        );
         apply_mcp_headers(resp.headers_mut(), None, validated_origin.as_deref());
         return resp;
     };
@@ -698,10 +702,14 @@ async fn dispatch_jsonrpc(
         "tools/list" => Ok(handle_tools_list(&state.config, &params)),
         "tools/call" => handle_tools_call(state, ctx, caller, origin, &params).await,
         "resources/list" => Ok(json!({
-            "resources": static_resource_definitions_for(state.config.personal_wealth_enabled)
+            "resources": static_resource_definitions_for(
+                state.config.personal_wealth_enabled,
+                state.config.interactive_analysis_enabled,
+                origin,
+            )
         })),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": resource_templates() })),
-        "resources/read" => handle_resources_read(state, caller, &params).await,
+        "resources/read" => handle_resources_read(state, caller, origin, &params).await,
         "prompts/list" => Ok(json!({
             "prompts": prompt_definitions_for_flags(
                 state.config.predictive_stress_enabled,
@@ -1626,6 +1634,7 @@ fn tool_definitions() -> Vec<Value> {
 fn tool_definitions_for_flags(
     predictive_stress_enabled: bool,
     personal_wealth_enabled: bool,
+    interactive_analysis_enabled: bool,
 ) -> Vec<Value> {
     let mut all_tools = tool_definitions();
     all_tools.extend(
@@ -1634,6 +1643,9 @@ fn tool_definitions_for_flags(
     all_tools.extend(
         crate::mcp_personal_wealth::personal_wealth_tool_definitions(personal_wealth_enabled),
     );
+    if interactive_analysis_enabled {
+        all_tools.extend(crate::mcp_analysis::interactive_analysis_tool_definitions());
+    }
     all_tools
 }
 
@@ -1641,6 +1653,7 @@ fn handle_tools_list(config: &nami_core::config::Config, params: &Value) -> Valu
     let all_tools = tool_definitions_for_flags(
         config.predictive_stress_enabled,
         config.personal_wealth_enabled,
+        config.interactive_analysis_enabled,
     );
     let cursor = params.get("cursor").and_then(Value::as_str);
     let page_size = params.get("pageSize").and_then(Value::as_u64);
@@ -2247,6 +2260,43 @@ async fn handle_tools_call(
         return Ok(tool_err(scope_err));
     }
 
+    if crate::mcp_analysis::is_interactive_analysis_tool(name) {
+        if !state.config.interactive_analysis_enabled {
+            return Ok(tool_err(
+                "[feature_disabled / HTTP 404] Interactive portfolio analysis is disabled (INTERACTIVE_ANALYSIS_ENABLED=false)."
+                    .to_string(),
+            ));
+        }
+        let total_tools = tool_definitions_for_flags(
+            state.config.predictive_stress_enabled,
+            state.config.personal_wealth_enabled,
+            state.config.interactive_analysis_enabled,
+        )
+        .len();
+        let outcome = Box::pin(crate::mcp_analysis::dispatch_interactive_analysis_tool(
+            state,
+            origin,
+            name,
+            &Value::Object(args.clone()),
+            total_tools,
+        ))
+        .await;
+        let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
+        state
+            .audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx))
+            .await;
+        return Ok(match outcome {
+            Ok(out) => {
+                let mut payload = tool_ok(out.text, out.structured);
+                if let (Some(meta), Some(obj)) = (out.meta, payload.as_object_mut()) {
+                    obj.insert("_meta".to_string(), meta);
+                }
+                payload
+            }
+            Err(msg) => tool_err(msg),
+        });
+    }
+
     if crate::mcp_predictive_stress::is_predictive_stress_tool(name) {
         let resp = crate::mcp_predictive_stress::dispatch_predictive_stress_tool(
             state,
@@ -2678,6 +2728,16 @@ async fn tool_update_portfolio(
         let snap_req = PortfolioSnapshotRequest {
             as_of_date: snap_date,
             holdings: updated.holdings.clone(),
+            holdings_mode: updated.holdings_mode,
+            position_quantities: updated.position_quantities.clone(),
+            positions: updated.positions.clone(),
+            reporting_currency: updated.reporting_currency.clone(),
+            nav: None,
+            gross_assets: None,
+            total_liabilities: None,
+            mark_prices: None,
+            fx_rates: None,
+            cash_flows: Vec::new(),
             notes: snap_notes,
             owner_label: updated.owner_label.clone(),
         };
@@ -2774,28 +2834,80 @@ async fn tool_save_portfolio_snapshot(
         .to_string();
 
     let as_of_date = opt_date(args, "as_of_date")?.unwrap_or_else(latest_market_date);
-    let holdings = match opt_f64_map(args, "holdings")? {
-        Some(h) if !h.is_empty() => h,
-        _ => {
-            let existing = state
-                .store
-                .get_portfolio(&portfolio_id)
-                .await
-                .map_err(|e| api_error_text(map_store_error(e)))?
-                .ok_or_else(|| format!("Saved portfolio '{portfolio_id}' not found."))?;
-            if existing.holdings.is_empty() {
-                return Err(
-                    "Provide `holdings` weight map (this portfolio has no inline weight holdings to snapshot)."
-                        .to_string(),
-                );
-            }
-            existing.holdings
+    let existing = state
+        .store
+        .get_portfolio(&portfolio_id)
+        .await
+        .map_err(|e| api_error_text(map_store_error(e)))?
+        .ok_or_else(|| format!("Saved portfolio '{portfolio_id}' not found."))?;
+
+    let explicit_holdings = opt_f64_map(args, "holdings")?.unwrap_or_default();
+    let explicit_qtys = opt_f64_map(args, "position_quantities")?;
+    let explicit_positions: Vec<nami_core::wealth::PositionRecord> = match args.get("positions") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            serde_json::from_value(v.clone()).map_err(|e| format!("Invalid 'positions': {e}"))?
         }
     };
+    let explicit_cash_flows: Vec<nami_core::schemas::SnapshotCashFlow> =
+        match args.get("cash_flows") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| format!("Invalid 'cash_flows': {e}"))?,
+        };
+    let is_shares = !explicit_positions.is_empty()
+        || explicit_qtys.as_ref().is_some_and(|q| !q.is_empty())
+        || (explicit_holdings.is_empty()
+            && (existing.holdings_mode == PortfolioHoldingsMode::Shares
+                || !existing.positions.is_empty()
+                || existing
+                    .position_quantities
+                    .as_ref()
+                    .is_some_and(|q| !q.is_empty())));
 
     let req = PortfolioSnapshotRequest {
         as_of_date,
-        holdings,
+        holdings: if !explicit_holdings.is_empty() {
+            explicit_holdings
+        } else if !is_shares {
+            if existing.holdings.is_empty() {
+                return Err(
+                    "Provide `holdings`, `position_quantities`, or `positions` to snapshot."
+                        .to_string(),
+                );
+            }
+            existing.holdings.clone()
+        } else {
+            IndexMap::new()
+        },
+        holdings_mode: if is_shares {
+            PortfolioHoldingsMode::Shares
+        } else {
+            PortfolioHoldingsMode::Weights
+        },
+        position_quantities: explicit_qtys.or_else(|| {
+            if is_shares {
+                existing.position_quantities.clone()
+            } else {
+                None
+            }
+        }),
+        positions: if !explicit_positions.is_empty() {
+            explicit_positions
+        } else if is_shares {
+            existing.positions.clone()
+        } else {
+            Vec::new()
+        },
+        reporting_currency: opt_str(args, "reporting_currency")
+            .map(str::to_string)
+            .or_else(|| existing.reporting_currency.clone()),
+        nav: args.get("nav").and_then(Value::as_f64),
+        gross_assets: args.get("gross_assets").and_then(Value::as_f64),
+        total_liabilities: args.get("total_liabilities").and_then(Value::as_f64),
+        mark_prices: opt_f64_map(args, "mark_prices")?,
+        fx_rates: opt_f64_map(args, "fx_rates")?,
+        cash_flows: explicit_cash_flows,
         notes: opt_str(args, "notes").unwrap_or("").to_string(),
         owner_label: opt_str(args, "owner_label").map(str::to_string),
     };
@@ -2805,11 +2917,19 @@ async fn tool_save_portfolio_snapshot(
 
     Ok(ToolOutcome {
         text: format!(
-            "Saved snapshot `{}` for portfolio `{}` as of {} ({} holdings).",
+            "Saved {:?} snapshot `{}` for portfolio `{}` as of {} ({} holdings{}).",
+            snap.holdings_mode,
             snap.id,
             portfolio_id,
             snap.as_of_date.format("%Y-%m-%d"),
-            snap.holdings.len()
+            snap.positions.len().max(snap.holdings.len()),
+            snap.nav
+                .map(|n| format!(
+                    ", NAV {:.2} {}",
+                    n,
+                    snap.reporting_currency.as_deref().unwrap_or("USD")
+                ))
+                .unwrap_or_default()
         ),
         structured: json!({ "snapshot": snap }),
     })
@@ -3251,19 +3371,23 @@ fn format_optimize_summary(
         resp.turnover_one_way * 100.0,
         cap_str,
         resp.estimated_cost_bps,
-        resp.estimated_cost_usd
-            .map(|c| {
-                let ccy = resp
-                    .reporting_currency
-                    .as_deref()
-                    .unwrap_or("USD");
+        {
+            let ccy = resp.reporting_currency.as_deref().unwrap_or("USD");
+            let rep_cost = resp.estimated_cost_reporting.or_else(|| {
                 if ccy.eq_ignore_ascii_case("USD") {
-                    format!(", {}", fmt_usd(-c))
+                    resp.estimated_cost_usd
                 } else {
-                    format!(", -{c:.2} {ccy}")
+                    None
                 }
-            })
-            .unwrap_or_default()
+            });
+            match (rep_cost, resp.estimated_cost_usd) {
+                (Some(c), _) if ccy.eq_ignore_ascii_case("USD") => format!(", {}", fmt_usd(-c)),
+                (Some(c), Some(usd)) => format!(", -{c:.2} {ccy} ({})", fmt_usd(-usd)),
+                (Some(c), None) => format!(", -{c:.2} {ccy}"),
+                (None, Some(usd)) => format!(", {}", fmt_usd(-usd)),
+                (None, None) => String::new(),
+            }
+        }
     );
     if let Some(ref m) = resp.run_manifest {
         let _ = writeln!(
@@ -3275,20 +3399,56 @@ fn format_optimize_summary(
             m.holdings_basis,
             m.market_timezone
         );
+        if m.proxy_coverage_pct.unwrap_or(0.0) > 0.0
+            || m.unmodeled_exposure_pct.unwrap_or(0.0) > 0.0
+            || m.unknown_value_count > 0
+            || !m.affected_instruments.is_empty()
+        {
+            let _ = writeln!(
+                md,
+                "**Completeness:** Proxy {:.1}% · Unmodeled {:.1}% · Unknown-value {} · Affected/Stale {}",
+                m.proxy_coverage_pct.unwrap_or(0.0) * 100.0,
+                m.unmodeled_exposure_pct.unwrap_or(0.0) * 100.0,
+                m.unknown_value_count,
+                if m.affected_instruments.is_empty() {
+                    "none".to_string()
+                } else {
+                    m.affected_instruments
+                        .iter()
+                        .map(|n| format!("{} ({})", n.ticker, n.status))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
+        }
     }
     let is_relaxed = resp.is_relaxed_illustration.unwrap_or(false);
     if !trade_ready || is_relaxed {
         let min_gap_msg = match (resp.min_required_turnover, req_to_cap) {
-            (Some(min_to), Some(cap)) if min_to > cap + 1e-8 => format!(
-                "Effective position limits require at least {:.2}% one-way turnover (gap: +{:.2} percentage points above the {:.2}% cap).",
-                min_to * 100.0,
-                (min_to - cap) * 100.0,
-                cap * 100.0
-            ),
-            (Some(min_to), _) => format!(
-                "Minimum required one-way turnover is {:.2}%.",
-                min_to * 100.0
-            ),
+            (Some(min_to), Some(cap)) if min_to > cap + 1e-8 => {
+                let sug = resp
+                    .suggested_min_turnover
+                    .map(|s| s * 100.0)
+                    .unwrap_or_else(|| nami_math::ceil_pct_2dp(min_to));
+                format!(
+                    "Effective position limits require at least {:.4}% one-way turnover (suggested cap >= {:.2}%, gap: +{:.2} percentage points above the {:.2}% cap).",
+                    min_to * 100.0,
+                    sug,
+                    (min_to - cap) * 100.0,
+                    cap * 100.0
+                )
+            }
+            (Some(min_to), _) => {
+                let sug = resp
+                    .suggested_min_turnover
+                    .map(|s| s * 100.0)
+                    .unwrap_or_else(|| nami_math::ceil_pct_2dp(min_to));
+                format!(
+                    "Minimum required one-way turnover is {:.4}% (suggested cap >= {:.2}%).",
+                    min_to * 100.0,
+                    sug
+                )
+            }
             _ => String::new(),
         };
         let _ = writeln!(
@@ -3467,7 +3627,19 @@ fn format_optimize_summary(
         }
     } else if !resp.trades.is_empty() {
         md.push_str("\n**Top Rebalance Trades:**\n| Ticker | Action | Current | Optimized | Delta | Risk Share |\n| --- | --- | ---: | ---: | ---: | ---: |\n");
+        let ccy = resp.reporting_currency.as_deref().unwrap_or("USD");
         for row in resp.trades.iter().take(15) {
+            let notional_str = if let Some(rep) = row.notional_delta_reporting {
+                if ccy.eq_ignore_ascii_case("USD") {
+                    format!(" ({})", fmt_usd(rep))
+                } else {
+                    format!(" ({rep:+.2} {ccy})")
+                }
+            } else if let Some(u) = row.notional_delta_usd {
+                format!(" ({})", fmt_usd(u))
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 md,
                 "| `{}` | {} | {:.1}% | {:.1}% | {:+.1}%{} | {:.1}% -> {:.1}% |",
@@ -3476,9 +3648,7 @@ fn format_optimize_summary(
                 row.current_weight * 100.0,
                 row.optimized_weight * 100.0,
                 row.delta_weight * 100.0,
-                row.notional_delta_usd
-                    .map(|u| format!(" ({})", fmt_usd(u)))
-                    .unwrap_or_default(),
+                notional_str,
                 row.current_risk_share * 100.0,
                 row.optimized_risk_share * 100.0
             );
@@ -3854,11 +4024,13 @@ fn format_scenario_summary(resp: &ScenarioRunResponse) -> String {
         fmt_pct(r.portfolio_pnl.total_pnl)
     );
     if let Some(nav) = r.portfolio_nav {
-        let _ = write!(
-            md,
-            " ({} on ${nav:.0} NAV)",
-            fmt_usd(nav * r.portfolio_pnl.total_pnl)
-        );
+        let ccy = r.reporting_currency.as_deref().unwrap_or("USD");
+        let pnl_amt = nav * r.portfolio_pnl.total_pnl;
+        if ccy.eq_ignore_ascii_case("USD") {
+            let _ = write!(md, " ({} on ${nav:.0} NAV)", fmt_usd(pnl_amt));
+        } else {
+            let _ = write!(md, " ({pnl_amt:+.2} {ccy} on {nav:.2} {ccy} NAV)");
+        }
     }
     if let (Some(ref b), Some(active)) = (&r.benchmark_ticker, r.active_return) {
         let _ = write!(md, " · **Active vs {b}:** {}", fmt_pct(active));
@@ -4296,10 +4468,41 @@ async fn tool_run_horizon_scenario(
 // ---------------------------------------------------------------------------
 
 fn tool_list_factors_and_samples(args: &Map<String, Value>) -> Result<ToolOutcome, String> {
-    let group_filter = opt_str(args, "group").map(|g| g.to_ascii_lowercase());
+    const CANONICAL_GROUPS: &[&str] = &["market", "sector", "style", "macro"];
+    const SUBGROUP_ALIASES: &[(&str, &[&str])] = &[
+        ("fx", &["DXY", "USDJPY"]),
+        ("rates", &["TNX", "SHY"]),
+        ("credit", &["HYG"]),
+        ("commodity", &["OIL", "GLD"]),
+        ("volatility", &["VIX"]),
+    ];
+    let valid_groups: Vec<&str> = CANONICAL_GROUPS
+        .iter()
+        .copied()
+        .chain(SUBGROUP_ALIASES.iter().map(|(k, _)| *k))
+        .collect();
+
+    let group_filter = opt_str(args, "group").map(|g| g.trim().to_ascii_lowercase());
     let mut factors = factor_metadata();
+    let mut resolved_alias: Option<&str> = None;
     if let Some(ref g) = group_filter {
-        factors.retain(|f| f.group.to_ascii_lowercase() == *g);
+        if CANONICAL_GROUPS.contains(&g.as_str()) {
+            factors.retain(|f| f.group.eq_ignore_ascii_case(g));
+        } else if let Some((_, keys)) = SUBGROUP_ALIASES.iter().find(|(k, _)| *k == g.as_str()) {
+            resolved_alias = Some(g.as_str());
+            factors.retain(|f| keys.iter().any(|k| f.key.eq_ignore_ascii_case(k)));
+        } else {
+            return Err(format!(
+                "Unsupported factor group '{}'. Supported canonical groups: {}; macro sub-group aliases: {}.",
+                g,
+                CANONICAL_GROUPS.join(", "),
+                SUBGROUP_ALIASES
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
     }
 
     let scenarios: Vec<Value> = SAMPLE_SCENARIOS
@@ -4353,6 +4556,9 @@ fn tool_list_factors_and_samples(args: &Map<String, Value>) -> Result<ToolOutcom
         text: md,
         structured: json!({
             "factors": factors,
+            "valid_groups": valid_groups,
+            "canonical_groups": CANONICAL_GROUPS,
+            "resolved_alias": resolved_alias,
             "sample_scenarios": scenarios,
             "historical_events": event_list,
         }),
@@ -4738,11 +4944,18 @@ fn static_resource_definitions() -> Vec<Value> {
     all
 }
 
-fn static_resource_definitions_for(personal_wealth_enabled: bool) -> Vec<Value> {
+fn static_resource_definitions_for(
+    personal_wealth_enabled: bool,
+    interactive_analysis_enabled: bool,
+    origin: &str,
+) -> Vec<Value> {
     let mut all = static_resource_definitions();
     all.extend(
         crate::mcp_personal_wealth::personal_wealth_static_resources(personal_wealth_enabled),
     );
+    if interactive_analysis_enabled {
+        all.push(crate::mcp_analysis::ui_resource_descriptor(origin));
+    }
     all
 }
 
@@ -4766,6 +4979,7 @@ fn resource_templates() -> Vec<Value> {
 async fn handle_resources_read(
     state: &AppState,
     caller: &McpCaller,
+    origin: &str,
     params: &Value,
 ) -> Result<Value, (i64, String)> {
     let Some(uri) = params.get("uri").and_then(Value::as_str) else {
@@ -4775,7 +4989,24 @@ async fn handle_resources_read(
         ));
     };
 
+    if uri == crate::mcp_analysis::MCP_APP_CHART_URI {
+        if !state.config.interactive_analysis_enabled {
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                "Interactive portfolio analysis UI resource is disabled.".to_string(),
+            ));
+        }
+        return Ok(crate::mcp_analysis::ui_resource_read_response(origin));
+    }
+
     if uri == "nami://portfolios" {
+        if !caller.has_scope(nami_core::security::SCOPE_PORTFOLIO_READ) {
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                "Insufficient OAuth scope: reading 'nami://portfolios' requires 'portfolio:read'."
+                    .to_string(),
+            ));
+        }
         let saved = state
             .store
             .list_portfolios()
@@ -4797,6 +5028,13 @@ async fn handle_resources_read(
     }
 
     if let Some(pid) = uri.strip_prefix("nami://portfolios/") {
+        if !caller.has_scope(nami_core::security::SCOPE_PORTFOLIO_READ) {
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                "Insufficient OAuth scope: reading portfolio resources requires 'portfolio:read'."
+                    .to_string(),
+            ));
+        }
         let rec = state
             .store
             .get_portfolio(pid)
@@ -4869,6 +5107,18 @@ async fn handle_resources_read(
         }));
     }
 
+    if (uri.starts_with("nami://groups")
+        || uri == "nami://tags"
+        || uri == "nami://instruments"
+        || uri == "nami://optimizations"
+        || uri == "nami://household/balance-sheet")
+        && !caller.has_scope(nami_core::security::SCOPE_PORTFOLIO_READ)
+    {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            format!("Insufficient OAuth scope: reading '{uri}' requires 'portfolio:read'."),
+        ));
+    }
     if let Some(res) = crate::mcp_wealth::read_wealth_resource(state, uri).await {
         return res;
     }

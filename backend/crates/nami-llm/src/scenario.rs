@@ -2707,6 +2707,186 @@ pub async fn compute_book_risk_analytics(
     Ok(resp)
 }
 
+/// Evaluated deterministic factor-shock outcome for interactive branching / replay (Phase 73).
+/// Reuses the exact `ridge-rel-v4` factor regression + `portfolio_pnl_direct_relative` /
+/// `portfolio_pnl_completed` engine with zero second pricing model.
+#[derive(Debug, Clone)]
+pub struct EvaluatedShockOutcome {
+    pub pnl: nami_core::schemas::PortfolioPnL,
+    pub completed_shocks: IndexMap<String, f64>,
+    pub factor_date: String,
+    pub ticker_betas_rel: IndexMap<String, IndexMap<String, f64>>,
+    pub shrinkage_delta: f64,
+}
+
+/// Evaluate an explicit native-unit factor-shock vector (either keeping unspecified shocks fixed
+/// via `portfolio_pnl_direct_relative`, or completing unspecified shocks conditionally via
+/// `portfolio_pnl_completed`) on a pinned portfolio at `as_of_date`.
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_shocks_for_portfolio(
+    deps: &ScenarioEngineDeps,
+    portfolio: &Portfolio,
+    explicit_shocks: &IndexMap<String, f64>,
+    periphery_shocks: Option<&IndexMap<String, f64>>,
+    complete_unspecified: bool,
+    horizon_weeks: f64,
+    as_of_date: Option<NaiveDate>,
+) -> Result<EvaluatedShockOutcome> {
+    let live_as_of = latest_market_date();
+    let yf_end = match as_of_date {
+        Some(d) => {
+            nami_core::calendar::validate_market_date(d, live_as_of)?;
+            let eff = resolve_effective_market_date(d, live_as_of);
+            if eff < live_as_of {
+                Some(checked_next_day(eff)?)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let (model_res, cov_res, fr_res) = tokio::join!(
+        book_betas_as_of(deps, portfolio, as_of_date),
+        deps.warm_cache.get_factor_covariance_for_vintage(
+            deps.config.beta_lookback_weeks,
+            yf_end,
+            deps.market.as_ref(),
+            shrunk_covariance,
+        ),
+        async {
+            if let Some(cutoff) = yf_end {
+                deps.warm_cache
+                    .get_vintage_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        cutoff,
+                        deps.market.as_ref(),
+                    )
+                    .await
+            } else {
+                deps.warm_cache
+                    .get_factor_returns_with_history(
+                        deps.config.beta_lookback_weeks,
+                        deps.market.as_ref(),
+                    )
+                    .await
+            }
+        },
+    );
+    let (model, factor_date) = model_res?;
+    let (cov_1w, shrinkage_delta) = match cov_res {
+        Ok((c, d)) => (Some(c), d),
+        Err(_) => (None, 0.0),
+    };
+    let factor_returns_opt = fr_res.ok().map(|(fr, hist)| hist.unwrap_or(fr));
+
+    let completed = if complete_unspecified {
+        let Some(ref cov) = cov_1w else {
+            return Err(NamiError::Unavailable(
+                "Factor covariance unavailable for conditional shock completion.".to_string(),
+            ));
+        };
+        nami_math::shocks::portfolio_pnl_completed(
+            portfolio,
+            &model.betas_rel,
+            &model.basis,
+            explicit_shocks,
+            periphery_shocks,
+            factor_returns_opt.as_ref(),
+            cov,
+            shrinkage_delta,
+            horizon_weeks.max(1.0),
+        )?
+    } else {
+        nami_math::shocks::portfolio_pnl_direct_relative(
+            portfolio,
+            &model.betas_rel,
+            &model.basis,
+            explicit_shocks,
+            periphery_shocks,
+            factor_returns_opt.as_ref(),
+            cov_1w.as_ref(),
+            shrinkage_delta,
+            horizon_weeks.max(1.0),
+        )?
+    };
+
+    let mut ticker_betas_rel = IndexMap::new();
+    for (ti, tk) in model.betas_rel.tickers.iter().enumerate() {
+        let mut row = IndexMap::new();
+        for (fi, fac) in model.betas_rel.factors.iter().enumerate() {
+            let b = model.betas_rel.rows[ti][fi];
+            if b.abs() > 1e-6 {
+                row.insert(fac.clone(), b);
+            }
+        }
+        ticker_betas_rel.insert(tk.clone(), row);
+    }
+
+    Ok(EvaluatedShockOutcome {
+        pnl: completed.pnl,
+        completed_shocks: completed
+            .completion
+            .map(|c| c.completed_shocks)
+            .unwrap_or_else(|| explicit_shocks.clone()),
+        factor_date,
+        ticker_betas_rel,
+        shrinkage_delta,
+    })
+}
+
+/// Exact two-factor sensitivity grid evaluation: fits `book_betas_as_of` ONCE and reprices
+/// EVERY `(x_val, y_val)` cell in memory via `portfolio_pnl_direct_relative` (zero network
+/// calls inside the grid loop, bounded <= 7×7 = 49 cells).
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_two_factor_grid_for_portfolio(
+    deps: &ScenarioEngineDeps,
+    portfolio: &Portfolio,
+    base_shocks: &IndexMap<String, f64>,
+    periphery_shocks: Option<&IndexMap<String, f64>>,
+    x_factor: &str,
+    x_values_native: &[f64],
+    y_factor: &str,
+    y_values_native: &[f64],
+    horizon_weeks: f64,
+    as_of_date: Option<NaiveDate>,
+) -> Result<(
+    String,
+    Vec<(usize, usize, nami_core::schemas::PortfolioPnL)>,
+)> {
+    if x_values_native.is_empty()
+        || y_values_native.is_empty()
+        || x_values_native.len() > 7
+        || y_values_native.len() > 7
+    {
+        return Err(NamiError::Validation(
+            "Sensitivity heatmap axes must each have between 1 and 7 steps (max 7x7 = 49 cells)."
+                .to_string(),
+        ));
+    }
+    let (model, factor_date) = book_betas_as_of(deps, portfolio, as_of_date).await?;
+    let mut results = Vec::with_capacity(x_values_native.len() * y_values_native.len());
+    for (ri, &yv) in y_values_native.iter().enumerate() {
+        for (ci, &xv) in x_values_native.iter().enumerate() {
+            let mut shocks = base_shocks.clone();
+            shocks.insert(x_factor.to_string(), xv);
+            shocks.insert(y_factor.to_string(), yv);
+            let res = nami_math::shocks::portfolio_pnl_direct_relative(
+                portfolio,
+                &model.betas_rel,
+                &model.basis,
+                &shocks,
+                periphery_shocks,
+                None,
+                None,
+                0.0,
+                horizon_weeks.max(1.0),
+            )?;
+            results.push((ri, ci, res.pnl));
+        }
+    }
+    Ok((factor_date, results))
+}
+
 /// Zero-LLM closed-form minimum-Mahalanobis reverse stress test.
 #[allow(clippy::too_many_arguments)]
 pub async fn compute_book_reverse_stress(

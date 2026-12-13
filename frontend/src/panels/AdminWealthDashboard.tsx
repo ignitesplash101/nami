@@ -30,6 +30,7 @@ import {
 import {
   ADMIN_CURRENCIES,
   filterDisplayTags,
+  fmtCoveragePct,
   fmtMoney,
   fmtPct,
   fmtShares,
@@ -1122,17 +1123,16 @@ export function AdminWealthDashboard({
           <div className="wm-kpi">
             <span className="wm-kpi-label">{lang === "ja" ? "時価 / リスクカバー率" : "Pricing & Risk Coverage"}</span>
             <span className="wm-kpi-val">
-              {fmtPct(
+              {fmtCoveragePct(
                 valuation.coverage.directly_priced_weight +
                   valuation.coverage.manually_valued_weight +
-                  valuation.coverage.cash_par_weight,
-                0
+                  valuation.coverage.cash_par_weight
               )}{" "}
-              / {fmtPct(valuation.coverage.direct_modeled_weight + valuation.coverage.proxy_modeled_weight, 0)}
+              / {fmtCoveragePct(valuation.coverage.direct_modeled_weight + valuation.coverage.proxy_modeled_weight)}
             </span>
             <span className="wm-kpi-sub">
               {valuation.coverage.directly_priced_count} live · {valuation.coverage.manually_valued_count} manual ·{" "}
-              {fmtPct(valuation.coverage.proxy_modeled_weight, 0)} proxy
+              {fmtCoveragePct(valuation.coverage.proxy_modeled_weight)} proxy
               {(valuation.coverage.unknown_value_count ?? 0) > 0
                 ? ` · ${valuation.coverage.unknown_value_count} unknown`
                 : ""}
@@ -1531,7 +1531,9 @@ export function AdminWealthDashboard({
                   const accts = (valuation.by_account ?? []).filter((b) => Math.abs(b.value_reporting) > 1e-6);
                   const steps: Array<{ key: string; label: string; start: number; end: number; delta: number; kind: "acct" | "liab" | "total" }> = [];
                   let running = 0;
-                  for (const a of accts.slice(0, 7)) {
+                  const headAccts = accts.slice(0, 7);
+                  const tailAccts = accts.slice(7);
+                  for (const a of headAccts) {
                     const start = running;
                     running += a.value_reporting;
                     steps.push({
@@ -1542,6 +1544,24 @@ export function AdminWealthDashboard({
                       delta: a.value_reporting,
                       kind: "acct"
                     });
+                  }
+                  if (tailAccts.length > 0) {
+                    const otherSum = tailAccts.reduce((acc, a) => acc + a.value_reporting, 0);
+                    if (Math.abs(otherSum) > 1e-6) {
+                      const start = running;
+                      running += otherSum;
+                      steps.push({
+                        key: "__other_accts__",
+                        label:
+                          lang === "ja"
+                            ? `その他口座 (${tailAccts.length})`
+                            : `Other accounts (${tailAccts.length})`,
+                        start,
+                        end: running,
+                        delta: otherSum,
+                        kind: "acct"
+                      });
+                    }
                   }
                   if (valuation.total_liabilities > 1e-6) {
                     const start = running;

@@ -13,6 +13,7 @@ export interface AccessResponse {
   mfa_required?: boolean;
   predictive_stress_enabled?: boolean;
   personal_wealth_enabled?: boolean;
+  interactive_analysis_enabled?: boolean;
   permissions: Permissions;
   // Latest NYSE regular-close date (YYYY-MM-DD); seeds the as-of picker default.
   latest_market_date: string;
@@ -379,11 +380,30 @@ export interface UpdatePortfolioPayload {
   is_default?: boolean;
 }
 
+export interface SnapshotCashFlow {
+  date: string;
+  kind: string;
+  amount: number;
+  currency: string;
+  notes?: string | null;
+}
+
 export interface PortfolioSnapshotRecord {
   id: string;
   portfolio_id: string;
   as_of_date: string;
   holdings: Record<string, number>;
+  holdings_mode?: "weights" | "shares";
+  position_quantities?: Record<string, number> | null;
+  positions?: PositionRecord[];
+  reporting_currency?: string | null;
+  nav?: number | null;
+  gross_assets?: number | null;
+  total_liabilities?: number | null;
+  mark_prices?: Record<string, number> | null;
+  fx_rates?: Record<string, number> | null;
+  cash_flows?: SnapshotCashFlow[];
+  valuation_manifest?: RunManifest | null;
   notes: string;
   created_at: string;
   created_by: string;
@@ -533,6 +553,19 @@ export interface MetricsInterestCount {
   unique_visitors: number;
 }
 
+export interface MetricsRouteStats {
+  route: string;
+  requests: number;
+  errors: number;
+  validation_errors: number;
+  auth_rate_limit_errors: number;
+  provider_errors: number;
+  server_errors: number;
+  latency_p50_ms: number | null;
+  latency_p95_ms: number | null;
+  cache_hit_rate: number | null;
+}
+
 export interface MetricsResponse {
   days: number;
   entries_scanned: number;
@@ -551,6 +584,7 @@ export interface MetricsResponse {
   interest_signals?: MetricsInterestCount[];
   status_counts: Record<string, number>;
   top_errors: { path: string; status: number; count: number }[];
+  routes?: MetricsRouteStats[];
   totals: Record<string, number | string[] | null>;
   cost_daily: {
     day: string;
@@ -997,6 +1031,7 @@ export interface OptimizerTradeRow {
   marginal_risk: number;
   implied_return_annual: number;
   notional_delta_usd: number | null;
+  notional_delta_reporting?: number | null;
   action: "buy" | "sell" | "add_hedge" | "exit" | "short" | "cover" | "hold" | string;
   is_candidate: boolean;
 }
@@ -1047,6 +1082,7 @@ export interface PortfolioOptimizeResponse {
   turnover_one_way: number;
   estimated_cost_bps: number;
   estimated_cost_usd: number | null;
+  estimated_cost_reporting?: number | null;
   stress_comparison: OptimizerStressComparisonRow[];
   frontier: OptimizerFrontierPoint[];
   reporting_currency?: string | null;
@@ -1058,6 +1094,7 @@ export interface PortfolioOptimizeResponse {
   trade_ready?: boolean | null;
   is_relaxed_illustration?: boolean | null;
   min_required_turnover?: number | null;
+  suggested_min_turnover?: number | null;
   conflicting_constraints?: string[];
   requested_constraints?: OptimizerConstraintSummary | null;
   effective_constraints?: OptimizerConstraintSummary | null;
@@ -1172,6 +1209,8 @@ export interface PositionRecord {
   risk_proxy?: RiskProxyConfig | null;
   is_liability?: boolean;
   source_portfolio_id?: string | null;
+  source_portfolio_ids?: string[];
+  source_position_ids?: string[];
   lineage_key?: string | null;
   updated_at?: string;
 }
@@ -1481,6 +1520,12 @@ export interface HouseholdMigrationReport {
   conflicts: AggregationConflict[];
   changes: HouseholdMigrationChange[];
   already_clean: boolean;
+  reporting_currency?: string | null;
+  before_naive_nav_reporting?: number | null;
+  source_nav_reporting?: number | null;
+  unique_snapshot_nav_reporting?: number | null;
+  after_reconciled_nav_reporting?: number | null;
+  uncertain_rows?: HouseholdMigrationChange[];
 }
 
 export interface InstrumentRecord {
@@ -1605,6 +1650,9 @@ export interface RiskVsCapitalPoint {
   owner?: string | null;
   account?: string | null;
   tags: string[];
+  pricing_status?: string | null;
+  risk_coverage_status?: string | null;
+  risk_proxy_summary?: string | null;
 }
 
 export interface RiskAnalyticsResponse {
@@ -1662,6 +1710,8 @@ export interface RiskAnalyticsResponse {
   coverage: CoverageSummary;
   model_notes: string[];
   run_manifest?: RunManifest | null;
+  valuation_unresolved?: boolean;
+  aggregation_conflicts?: AggregationConflict[];
 }
 
 export interface ReverseStressResponse {
@@ -1733,6 +1783,13 @@ export interface ExecutableTradePlanRow {
   rounded_weight: number;
   action: string;
   account_scope?: string | null;
+  owner_scope?: string | null;
+  tax_wrapper?: string | null;
+  actual_ticker?: string | null;
+  instrument_id?: string | null;
+  is_proxy_mapped?: boolean;
+  risk_proxy_ticker?: string | null;
+  available_shares_in_account?: number | null;
   binding_constraints: string[];
   reason: string;
 }

@@ -1,7 +1,10 @@
+pub mod analysis_nl;
+pub mod analysis_service;
 pub mod context;
 pub mod errors;
 pub mod logging;
 pub mod mcp;
+pub mod mcp_analysis;
 pub mod mcp_personal_wealth;
 pub mod mcp_predictive_stress;
 pub mod mcp_wealth;
@@ -39,7 +42,8 @@ use nami_data::{
     MARKET_CACHE_PREFIX,
 };
 use nami_llm::{
-    PredictiveRefreshSingleFlight, ScenarioEngineDeps, ScenarioSingleFlight, VertexGeminiTransport,
+    AnalysisReviewCache, PredictiveRefreshSingleFlight, ScenarioEngineDeps, ScenarioSingleFlight,
+    VertexGeminiTransport,
 };
 
 use crate::logging::emit_json_log;
@@ -225,6 +229,8 @@ pub fn build_production_state(config: Config) -> Result<AppState> {
         metrics_fetcher,
         predictive_refresh_sf: Arc::new(PredictiveRefreshSingleFlight::new()),
         predictive_jobs: Arc::new(Mutex::new(HashMap::new())),
+        analysis_review_cache: Arc::new(AnalysisReviewCache::new()),
+        analysis_run_reviews: Arc::new(Mutex::new(HashMap::new())),
     })
 }
 

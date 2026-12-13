@@ -312,6 +312,9 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
             account: Option<String>,
             tags: Vec<String>,
             proxy_mv: HashMap<String, f64>,
+            pricing_status: Option<nami_core::wealth::PricingStatus>,
+            risk_coverage_status: Option<nami_core::wealth::RiskCoverageStatus>,
+            risk_proxy_summary: Option<String>,
         }
         let mut by_inst: IndexMap<String, InstAgg> = IndexMap::new();
         for p in &val.positions {
@@ -339,8 +342,23 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
                 account: p.account.clone(),
                 tags: Vec::new(),
                 proxy_mv: HashMap::new(),
+                pricing_status: Some(p.pricing_status),
+                risk_coverage_status: Some(p.risk_coverage_status),
+                risk_proxy_summary: p.risk_proxy_summary.clone(),
             });
             entry.mtm += mv;
+            // Preserve the most cautious pricing/coverage flag across lots of the same instrument.
+            if p.pricing_status == nami_core::wealth::PricingStatus::Missing
+                || p.pricing_status == nami_core::wealth::PricingStatus::Stale
+            {
+                entry.pricing_status = Some(p.pricing_status);
+            }
+            if p.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::ProxyModeled {
+                entry.risk_coverage_status = Some(p.risk_coverage_status);
+                if entry.risk_proxy_summary.is_none() {
+                    entry.risk_proxy_summary = p.risk_proxy_summary.clone();
+                }
+            }
             for t in &p.tags {
                 if !entry.tags.contains(t) {
                     entry.tags.push(t.clone());
@@ -404,6 +422,9 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
                 owner: agg.owner.clone(),
                 account: agg.account.clone(),
                 tags: agg.tags.clone(),
+                pricing_status: agg.pricing_status,
+                risk_coverage_status: agg.risk_coverage_status,
+                risk_proxy_summary: agg.risk_proxy_summary.clone(),
             });
         }
         // Any remaining risk-book proxy tickers not attributed back to valuation positions
@@ -431,6 +452,9 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
                 owner: None,
                 account: None,
                 tags: Vec::new(),
+                pricing_status: None,
+                risk_coverage_status: None,
+                risk_proxy_summary: None,
             });
         }
     } else {
@@ -454,6 +478,9 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
                 owner: None,
                 account: None,
                 tags: Vec::new(),
+                pricing_status: None,
+                risk_coverage_status: None,
+                risk_proxy_summary: None,
             });
         }
     }
@@ -655,6 +682,11 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
             .map(|v| v.coverage.clone())
             .unwrap_or_default(),
         model_notes,
+        valuation_unresolved: input.valuation.is_some_and(|v| v.valuation_unresolved),
+        aggregation_conflicts: input
+            .valuation
+            .map(|v| v.aggregation_conflicts.clone())
+            .unwrap_or_default(),
         run_manifest: None,
     })
 }
