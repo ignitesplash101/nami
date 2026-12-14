@@ -54,9 +54,21 @@ export function buildChartCsvContent(spec: AnalysisChartSpec): string {
   if (spec.comparison_bridge) {
     const b = spec.comparison_bridge;
     meta.push(
-      `# Comparison: ${b.comparison_id} | Baseline A: ${b.baseline_label} (${b.baseline_run_id}) | Target B: ${b.target_label} (${b.target_run_id})`,
+      `# Comparison: ${b.comparison_id} | Mode: ${b.comparison_mode ?? "pairwise"} | Runs: ${(b.ordered_run_ids ?? [b.baseline_run_id, b.target_run_id]).join(", ")}`,
+      `# Active Pair: Baseline A: ${b.baseline_label} (${b.baseline_run_id}) -> Target B: ${b.target_label} (${b.target_run_id})`,
       `# Change (B - A): ${(b.delta_pnl_pct * 100).toFixed(6)} pp${b.delta_pnl_reporting != null ? ` (${b.delta_pnl_reporting.toFixed(2)} ${spec.reporting_currency})` : ""} | View: ${b.active_group_by}${b.active_factor_method ? `/${b.active_factor_method}` : ""} | ${b.direction_note}`
     );
+    if (b.matrix?.interaction) {
+      const it = b.matrix.interaction;
+      meta.push(
+        `# Interaction ((D-B)-(C-A)): ${(it.delta_pct * 100).toFixed(6)} pp${it.delta_reporting != null ? ` (${it.delta_reporting.toFixed(2)} ${spec.reporting_currency})` : ""} | Col0 Trim: ${(it.trim_under_col0_pct * 100).toFixed(6)} pp | Col1 Trim: ${(it.trim_under_col1_pct * 100).toFixed(6)} pp`
+      );
+    }
+    if (b.ranking) {
+      meta.push(
+        `# Ranking (${b.ranking.metric}): #1 ${b.ranking.winner_label} (${b.ranking.winner_run_id})${b.ranking.runner_up_label ? ` over #2 ${b.ranking.runner_up_label} by ${b.ranking.lead_over_runner_up_reporting != null ? `${b.ranking.lead_over_runner_up_reporting.toFixed(2)} ${spec.reporting_currency}` : `${((b.ranking.lead_over_runner_up_pct ?? 0) * 100).toFixed(4)} pp`}` : ""}`
+      );
+    }
   }
   if (spec.warnings.length > 0) {
     meta.push(`# Warnings: ${spec.warnings.join(" | ")}`);

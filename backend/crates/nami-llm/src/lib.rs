@@ -10,8 +10,8 @@ pub mod scenario;
 pub use analysis_review::{
     analysis_review_schema, analysis_review_system_prompt, build_redacted_review_context,
     estimate_review_cost, execute_gemini_assumption_review, format_review_user_message,
-    review_dedup_key, run_deterministic_diagnostics, AnalysisReviewCache, ExecuteReviewRequest,
-    RedactedReviewContext, REVIEW_MAX_COST_USD_CAP, REVIEW_MAX_OUTPUT_TOKENS,
+    merge_review_locks, review_dedup_key, run_deterministic_diagnostics, AnalysisReviewCache,
+    ExecuteReviewRequest, RedactedReviewContext, REVIEW_MAX_COST_USD_CAP, REVIEW_MAX_OUTPUT_TOKENS,
 };
 pub use decomposition::{decompose_scenario, DEFAULT_DECOMPOSITION_TTL_HOURS};
 pub use gemini_client::{

@@ -1245,7 +1245,27 @@ async fn comparison_edge_invariants_self_zero_offsets_added_exited_and_nav_bridg
     assert!(!comp.same_holdings);
     assert!(comp.nav_size_effect_reporting.is_some());
     assert!(comp.common_nav_delta_reporting.is_some());
-    assert!(comp.allocation_effect_pct.is_some());
+    // Phase 76 honesty invariant: when BOTH shocks and holdings change AND an added/exited holding
+    // (GLD/VTI) lacks an observed counterfactual return, Nami must NEVER substitute 0.0 to fabricate
+    // an allocation/shock split — it marks attribution_status="partial" and names the missing tickers.
+    assert_eq!(comp.attribution_status, "partial");
+    assert!(comp.unknown_return_tickers.contains(&"GLD".to_string()));
+    assert!(comp.unavailable_reason.is_some());
+    // When shocks are identical, full exit/entry attribution IS exact with 0 shock & 0 interaction:
+    let mut run_b_same_shocks = run_b.clone();
+    run_b_same_shocks.factor_shocks = run_a.factor_shocks.clone();
+    let same_shock_diff = compute_ordered_comparison(
+        &run_a,
+        &run_b_same_shocks,
+        &[],
+        &CompareRequestOptions::default(),
+    )
+    .unwrap();
+    let comp_same = same_shock_diff.comparability.as_ref().unwrap();
+    assert_eq!(comp_same.attribution_status, "exact");
+    assert!(comp_same.allocation_effect_pct.is_some());
+    assert_eq!(comp_same.shock_effect_pct, Some(0.0));
+    assert_eq!(comp_same.interaction_residual_pct, Some(0.0));
     let rows = &diff_cmp.holdings_breakdown.as_ref().unwrap().all_rows;
     assert_eq!(
         rows.iter().find(|r| r.key == "GLD").unwrap().status,

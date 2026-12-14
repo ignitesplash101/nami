@@ -250,6 +250,7 @@
     </div>
   </div>
   <div class="view-tabs hidden" id="view-tabs" role="tablist" aria-label="Chart views"></div>
+  <div class="bridge-hero hidden" id="multi-panel"></div>
   <div class="bridge-hero hidden" id="bridge-hero"></div>
   <div class="meta-strip" id="meta-strip"></div>
   <div class="baseline-note hidden" id="baseline-note"></div>
@@ -290,6 +291,8 @@
   let openInNamiUrl = null;
   let selectedItem = null;
   let showTable = false;
+  let showInteraction = false;
+  let multiSubView = "matrix";
   let isFullscreen = false;
   let nextRpcId = 1;
   const pendingRpc = new Map();
@@ -739,6 +742,7 @@
       const fill = p.infeasible ? "var(--warn)" : p.is_reference ? "var(--ref)" : p.color_role === "loss" ? "var(--loss)" : p.color_role === "gain" ? "var(--gain)" : "var(--accent)";
       const label = p.detail || ((p.value * 100).toFixed(2) + "%");
       svg += '<g class="mark" tabindex="0" role="button" aria-selected="false" data-kind="' + markKind + '" data-id="' + esc(p.id) + '" data-label="' + esc(p.label) + '" data-summary="' + esc(p.label + ": " + label) + '">';
+      svg += '<rect x="0" y="' + (y - 3) + '" width="' + W + '" height="' + (rowH - 2) + '" rx="4" fill="transparent" />';
       svg += '<text x="' + (padL - 8) + '" y="' + (y + 15) + '" text-anchor="end" fill="var(--ink)" font-size="11.5">' + esc(p.label.slice(0, 24)) + '</text>';
       svg += '<rect x="' + x1.toFixed(1) + '" y="' + y + '" width="' + w.toFixed(1) + '" height="20" rx="4" fill="' + fill + '"' + (p.infeasible ? ' stroke="var(--loss)" stroke-dasharray="3 2"' : '') + ' />';
       svg += '<text x="' + (W - padR + 8) + '" y="' + (y + 15) + '" text-anchor="start" fill="var(--muted)" font-size="11" font-family="var(--mono)">' + esc(label) + '</text>';
@@ -791,6 +795,19 @@
 
   function renderAll() {
     if (!currentSpec) return;
+    const isJa = currentSpec.language === "ja";
+    document.documentElement.lang = isJa ? "ja" : "en";
+    const ccySel = document.getElementById("ccy-select");
+    if (ccySel && currentSpec.reporting_currency) {
+      ccySel.value = currentSpec.reporting_currency;
+    }
+    document.getElementById("btn-top5").textContent = isJa ? "上位5" : "Top 5";
+    document.getElementById("btn-table").textContent = isJa ? "表" : "Table";
+    document.getElementById("btn-expand").textContent = isJa ? "拡大" : "Fullscreen";
+    document.getElementById("btn-open").textContent = isJa ? "Namiで開く" : "Open in Nami";
+    document.getElementById("btn-explain-sel").textContent = isJa ? "説明" : "Explain";
+    document.getElementById("btn-compare-sel").textContent = isJa ? "比較" : "Compare";
+    document.getElementById("btn-review-sel").textContent = isJa ? "レビュー ($0)" : "Review ($0)";
     renderViewTabs();
     document.getElementById("chart-title").textContent = currentSpec.title || "Nami Chart";
     document.getElementById("chart-subtitle").textContent = currentSpec.subtitle || "";
@@ -825,24 +842,170 @@
       scaleLeg.classList.add("hidden");
     }
 
+    const multiPanel = document.getElementById("multi-panel");
     const bridgeHero = document.getElementById("bridge-hero");
     const detailsBox = document.getElementById("assumption-details");
     if (currentSpec.comparison_bridge) {
       const br = currentSpec.comparison_bridge;
+      const matrix = (currentComparison && currentComparison.matrix) || br.matrix || null;
+      const ranking = (currentComparison && currentComparison.ranking) || br.ranking || null;
+      const missingOffers = (currentComparison && currentComparison.missing_case_offers) || br.missing_case_offers || [];
+      const staleIds = (currentComparison && currentComparison.stale_or_missing_run_ids) || [];
+      const orderedRunIds = (currentComparison && currentComparison.ordered_run_ids) || br.ordered_run_ids || [br.baseline_run_id, br.target_run_id];
+      const baseCmpArgs = () => ({
+        run_ids: orderedRunIds.length >= 2 ? orderedRunIds : undefined,
+        baseline_run_id: br.baseline_run_id,
+        target_run_id: br.target_run_id,
+        comparison_id: br.comparison_id,
+        analysis_id: currentAnalysisId || undefined,
+        reporting_currency: currentSpec.reporting_currency,
+        group_by: br.active_group_by === "factor" ? "factor" : "holding",
+        factor_method: br.active_factor_method === "shapley" ? "shapley" : "direct",
+        comparison_mode: br.comparison_mode || (currentComparison && currentComparison.comparison_mode) || undefined,
+        expand_other: Boolean(br.other_expanded),
+        language: isJa ? "ja" : "en"
+      });
+
+      const fmtCell = (rep, pct) => {
+        if (rep != null) return fmtExact(rep, currentSpec.reporting_currency) + (pct != null ? " (" + (pct * 100).toFixed(2) + "%)" : "");
+        return pct != null ? (pct >= 0 ? "+" : "") + (pct * 100).toFixed(2) + "%" : "—";
+      };
+
+      if (matrix || (ranking && ranking.rows && ranking.rows.length >= 3) || staleIds.length > 0) {
+        const effSub = (multiSubView === "matrix" && !matrix) ? "ranked" : multiSubView;
+        let mHtml = "";
+        if (staleIds.length > 0) {
+          mHtml += '<div class="pill warn" style="align-self:flex-start">' + esc((isJa ? "欠落ケース（自動置換なし）: " : "Missing/expired runs (no substitution): ") + staleIds.join(", ")) + "</div>";
+        }
+        mHtml += '<div class="bridge-top"><div><span class="pill" style="margin-right:6px">' + (isJa ? "仮説試算" : "Hypothetical") + '</span><strong>' +
+          esc(matrix ? (isJa ? matrix.rows.length + "×" + matrix.cols.length + " マッチド比較 (" + currentSpec.reporting_currency + ")" : matrix.rows.length + "×" + matrix.cols.length + " Matched Portfolio × Assumptions (" + currentSpec.reporting_currency + ")") : (isJa ? "最小損失: " + ranking.winner_label : "Smallest loss: " + ranking.winner_label)) +
+          '</strong></div><div class="toolbar">' +
+          (matrix ? '<button type="button" id="mp-tab-matrix" class="' + (effSub === "matrix" ? "active" : "") + '">' + (isJa ? "マトリクス" : "Matrix") + '</button>' : '') +
+          (ranking ? '<button type="button" id="mp-tab-ranked" class="' + (effSub === "ranked" ? "active" : "") + '">' + (isJa ? "順位表" : "Ranked") + '</button>' : '') +
+          ((currentSpec.series && currentSpec.series[0] && currentSpec.series[0].points && currentSpec.series[0].points.length >= 2) ? '<button type="button" id="mp-tab-bars" class="' + (effSub === "bars" ? "active" : "") + '">' + (isJa ? "比較バー" : "Paired Bars") + '</button>' : '') +
+          '</div></div>';
+
+        if (matrix && matrix.portfolio_effects_by_col && matrix.portfolio_effects_by_col.length) {
+          mHtml += '<div class="toolbar">';
+          matrix.portfolio_effects_by_col.forEach((ef, idx) => {
+            const valS = ef.available ? (ef.delta_reporting != null ? fmtExact(ef.delta_reporting, currentSpec.reporting_currency) : ((ef.delta_pct >= 0 ? "+" : "") + (ef.delta_pct * 100).toFixed(2) + " pp")) : (isJa ? "未計算" : "Unavailable");
+            const cls = ef.available ? ((ef.delta_pct || 0) >= 0 ? "gain" : "loss") : "";
+            mHtml += '<button type="button" class="pill ' + cls + '" data-mp-from="' + esc(ef.from_run_id || "") + '" data-mp-to="' + esc(ef.to_run_id || "") + '" id="mp-ef-' + idx + '">' + esc(ef.label + ": " + valS) + '</button>';
+          });
+          if (matrix.interaction) {
+            const iv = matrix.interaction.delta_reporting != null ? fmtExact(matrix.interaction.delta_reporting, currentSpec.reporting_currency) : ((matrix.interaction.delta_pct * 100).toFixed(2) + " pp");
+            mHtml += '<button type="button" id="mp-btn-inter">' + esc(isJa ? "なぜ変更後の前提では効果が小さい？ ($0 · " + iv + ")" : "Why is the trim less effective here? ($0 · " + iv + ")") + '</button>';
+          }
+          mHtml += '</div>';
+          if (showInteraction && matrix.interaction) {
+            const it = matrix.interaction;
+            mHtml += '<div style="padding:7px 9px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:11.5px">' +
+              '<div><strong>' + (isJa ? "交互作用 (D−B) − (C−A): " : "Interaction (D−B) − (C−A): ") + '</strong>' + esc(it.delta_reporting != null ? fmtExact(it.delta_reporting, currentSpec.reporting_currency) : "") + ' (' + (it.delta_pct >= 0 ? "+" : "") + (it.delta_pct * 100).toFixed(4) + ' pp)</div>' +
+              '<div style="margin-top:3px">' + esc(it.explanation_markdown) + '</div>' +
+              (it.key_ticker ? '<div style="margin-top:3px;color:var(--muted)"><code>' + esc(it.key_ticker) + '</code>: ' + esc(fmtCell(it.key_ticker_col0_reporting, it.key_ticker_col0_pct)) + ' → ' + esc(fmtCell(it.key_ticker_col1_reporting, it.key_ticker_col1_pct)) + '</div>' : '') +
+              '</div>';
+          }
+        }
+
+        if (effSub === "matrix" && matrix) {
+          mHtml += '<div class="table-wrap" style="margin-top:2px"><table><thead><tr><th>' + esc(matrix.row_dimension_label + " \\ " + matrix.col_dimension_label) + '</th>' +
+            matrix.cols.map((c) => '<th class="num">' + esc(c.label) + '</th>').join("") +
+            '<th class="num">' + (isJa ? "ショック差" : "Shock effect") + '</th></tr></thead><tbody>';
+          matrix.rows.forEach((row, rIdx) => {
+            const rDiff = matrix.shock_effects_by_row && matrix.shock_effects_by_row[rIdx];
+            mHtml += '<tr><td><strong>' + esc(row.label) + '</strong></td>';
+            matrix.cols.forEach((col, cIdx) => {
+              const cell = (matrix.cells || []).find((x) => x.row_idx === rIdx && x.col_idx === cIdx);
+              if (!cell || !cell.available) {
+                const offer = (cell && cell.missing_offer) || missingOffers[0];
+                mHtml += '<td class="num"><span class="pill">' + (isJa ? "未計算" : "Missing") + '</span>' +
+                  (offer ? ' <button type="button" class="primary" id="mp-run-missing" data-parent="' + esc(offer.parent_run_id) + '" data-port="' + esc(offer.portfolio_source_run_id) + '">' + (isJa ? "不足ケースを実行 ($0)" : "Run missing case ($0)") + '</button>' : '') +
+                  '</td>';
+              } else {
+                const act = cell.run_id === br.baseline_run_id || cell.run_id === br.target_run_id;
+                mHtml += '<td class="num"><button type="button" class="' + (act ? "active" : "") + '" data-mp-cell="' + esc(cell.run_id || "") + '">' + esc(fmtCell(cell.pnl_reporting, cell.pnl_pct)) + '</button></td>';
+              }
+            });
+            mHtml += '<td class="num">' + (rDiff && rDiff.available ? '<button type="button" data-mp-from="' + esc(rDiff.from_run_id || "") + '" data-mp-to="' + esc(rDiff.to_run_id || "") + '">' + esc(rDiff.delta_reporting != null ? fmtExact(rDiff.delta_reporting, currentSpec.reporting_currency) : ((rDiff.delta_pct * 100).toFixed(2) + " pp")) + '</button>' : '—') + '</td></tr>';
+          });
+          mHtml += '<tr><td><strong>' + (isJa ? "ポートフォリオ差" : "Trim / allocation effect") + '</strong></td>';
+          matrix.cols.forEach((col, cIdx) => {
+            const cDiff = matrix.portfolio_effects_by_col && matrix.portfolio_effects_by_col[cIdx];
+            mHtml += '<td class="num">' + (cDiff && cDiff.available ? '<button type="button" data-mp-from="' + esc(cDiff.from_run_id || "") + '" data-mp-to="' + esc(cDiff.to_run_id || "") + '"><strong>' + esc(cDiff.delta_reporting != null ? fmtExact(cDiff.delta_reporting, currentSpec.reporting_currency) : ((cDiff.delta_pct * 100).toFixed(2) + " pp")) + '</strong></button>' : (isJa ? "未計算" : "Unavailable")) + '</td>';
+          });
+          mHtml += '<td class="num">' + (matrix.interaction ? '<strong>' + esc(matrix.interaction.delta_reporting != null ? fmtExact(matrix.interaction.delta_reporting, currentSpec.reporting_currency) : ((matrix.interaction.delta_pct * 100).toFixed(2) + " pp")) + '</strong>' : '—') + '</td></tr></tbody></table></div>';
+        } else if (effSub === "ranked" && ranking) {
+          mHtml += '<div style="font-size:11.5px;color:var(--muted)">' + esc(ranking.winner_vs_runner_up_diff_summary || "") + '</div>';
+          mHtml += '<div class="table-wrap" style="margin-top:2px"><table><thead><tr><th>#</th><th>' + (isJa ? "ケース" : "Case") + '</th><th class="num">' + esc((isJa ? "損益" : "P&L") + " (" + currentSpec.reporting_currency + ")") + '</th><th class="num">' + (isJa ? "1位との差" : "Gap vs #1") + '</th></tr></thead><tbody>' +
+            (ranking.rows || []).map((r) =>
+              '<tr><td>' + r.rank + (r.is_tied_with_prev ? "=" : "") + '</td><td><button type="button" data-mp-cell="' + esc(r.run_id) + '">' + esc(r.distinguishable_label) + '</button></td><td class="num">' + esc(fmtCell(r.pnl_reporting, r.pnl_pct)) + '</td><td class="num">' + esc(r.rank === 1 ? (isJa ? "最良" : "Best") : (r.gap_vs_best_reporting != null ? fmtExact(r.gap_vs_best_reporting, currentSpec.reporting_currency) : ((r.gap_vs_best_pct * 100).toFixed(2) + " pp"))) + '</td></tr>'
+            ).join("") + '</tbody></table></div>';
+        } else if (effSub === "bars") {
+          mHtml += renderSeriesBars(currentSpec);
+        }
+
+        multiPanel.innerHTML = mHtml;
+        multiPanel.classList.remove("hidden");
+        const bindSub = (id, v) => {
+          const el = document.getElementById(id);
+          if (el) el.addEventListener("click", () => { multiSubView = v; renderAll(); });
+        };
+        bindSub("mp-tab-matrix", "matrix");
+        bindSub("mp-tab-ranked", "ranked");
+        bindSub("mp-tab-bars", "bars");
+        const btnInter = document.getElementById("mp-btn-inter");
+        if (btnInter) btnInter.addEventListener("click", () => { showInteraction = !showInteraction; renderAll(); });
+        const btnMiss = document.getElementById("mp-run-missing");
+        if (btnMiss) {
+          btnMiss.addEventListener("click", () => {
+            const pId = btnMiss.getAttribute("data-parent");
+            const sId = btnMiss.getAttribute("data-port");
+            if (!pId || !sId) return;
+            callHostTool("rerun_analysis", {
+              run_id: pId,
+              mode: "complete_matrix_cell",
+              portfolio_source_run_id: sId,
+              reporting_currency: currentSpec.reporting_currency,
+              request_id: "cell_" + pId + "_" + sId,
+              language: isJa ? "ja" : "en"
+            });
+          });
+        }
+        multiPanel.querySelectorAll("[data-mp-from][data-mp-to]").forEach((el) => {
+          el.addEventListener("click", () => {
+            const f = el.getAttribute("data-mp-from");
+            const t = el.getAttribute("data-mp-to");
+            if (!f || !t) return;
+            callHostTool("compare_analyses", Object.assign(baseCmpArgs(), { baseline_run_id: f, target_run_id: t }));
+          });
+        });
+        multiPanel.querySelectorAll("[data-mp-cell]").forEach((el) => {
+          el.addEventListener("click", () => {
+            const t = el.getAttribute("data-mp-cell");
+            if (!t || t === br.baseline_run_id) return;
+            callHostTool("compare_analyses", Object.assign(baseCmpArgs(), { baseline_run_id: br.baseline_run_id, target_run_id: t }));
+          });
+        });
+      } else {
+        multiPanel.classList.add("hidden");
+      }
+
       const aStr = br.baseline_pnl_reporting != null ? fmtExact(br.baseline_pnl_reporting, currentSpec.reporting_currency) : ((br.baseline_pnl_pct * 100).toFixed(2) + "%");
       const bStr = br.target_pnl_reporting != null ? fmtExact(br.target_pnl_reporting, currentSpec.reporting_currency) : ((br.target_pnl_pct * 100).toFixed(2) + "%");
       const dStr = (br.delta_pnl_reporting != null ? fmtExact(br.delta_pnl_reporting, currentSpec.reporting_currency) + " · " : "") + (br.delta_pnl_pct >= 0 ? "+" : "") + (br.delta_pnl_pct * 100).toFixed(4) + " pp";
       const dCls = br.delta_pnl_pct > 1e-8 ? "gain" : br.delta_pnl_pct < -1e-8 ? "loss" : "";
-      const expandLbl = br.other_expanded ? "Collapse Other" : ("Expand Other (" + (br.other_children ? br.other_children.length : 0) + ")");
+      const expandLbl = br.other_expanded
+        ? (isJa ? "その他を折りたたむ" : "Collapse Other")
+        : (isJa ? "その他を展開 (" + (br.other_children ? br.other_children.length : 0) + ")" : "Expand Other (" + (br.other_children ? br.other_children.length : 0) + ")");
       bridgeHero.innerHTML =
         '<div class="bridge-top"><div><strong>' + esc(br.baseline_label) + '</strong> (' + esc(aStr) + ') → <strong>' + esc(br.target_label) + '</strong> (' + esc(bStr) + ')</div>' +
         '<span class="pill ' + dCls + '">' + esc(dStr) + '</span></div>' +
         '<div class="bridge-top"><span style="font-size:11.5px;color:var(--muted)">' + esc(br.direction_note) + '</span>' +
         '<div class="toolbar">' +
-        '<button type="button" id="br-tab-holding" class="' + (br.active_group_by !== "factor" ? "active" : "") + '">Holdings</button>' +
-        '<button type="button" id="br-tab-factor" class="' + (br.active_group_by === "factor" ? "active" : "") + '">Factors</button>' +
+        '<button type="button" id="br-tab-holding" class="' + (br.active_group_by !== "factor" ? "active" : "") + '">' + (isJa ? "銘柄別" : "Holdings") + '</button>' +
+        '<button type="button" id="br-tab-factor" class="' + (br.active_group_by === "factor" ? "active" : "") + '">' + (isJa ? "ファクター別" : "Factors") + '</button>' +
         (br.has_shapley && br.active_group_by === "factor" ? '<button type="button" id="br-tab-shapley" class="' + (br.active_factor_method === "shapley" ? "active" : "") + '">Shapley</button>' : '') +
-        '<button type="button" id="br-swap">Swap A ↔ B</button>' +
+        '<button type="button" id="br-swap">' + (isJa ? "A↔B入替" : "Swap A ↔ B") + '</button>' +
         ((br.other_children && br.other_children.length > 0) || br.other_expanded ? '<button type="button" id="br-expand">' + esc(expandLbl) + '</button>' : '') +
         '</div></div>';
       bridgeHero.classList.remove("hidden");
@@ -850,15 +1013,8 @@
         const el = document.getElementById(id);
         if (!el) return;
         el.addEventListener("click", () => {
-          callHostTool("compare_analyses", Object.assign({
-            baseline_run_id: br.baseline_run_id,
-            target_run_id: br.target_run_id,
-            comparison_id: patch.swap ? undefined : br.comparison_id,
-            analysis_id: currentAnalysisId || undefined,
-            reporting_currency: currentSpec.reporting_currency,
-            group_by: br.active_group_by === "factor" ? "factor" : "holding",
-            factor_method: br.active_factor_method === "shapley" ? "shapley" : "direct",
-            expand_other: Boolean(br.other_expanded)
+          callHostTool("compare_analyses", Object.assign(baseCmpArgs(), {
+            comparison_id: patch.swap ? undefined : br.comparison_id
           }, patch));
         });
       };
@@ -870,12 +1026,14 @@
 
       if (currentComparison && Array.isArray(currentComparison.driver_differences)) {
         const diffs = currentComparison.driver_differences;
-        document.getElementById("assumption-summary").textContent = "Assumption diff & calculation details (" + diffs.length + " shock change" + (diffs.length === 1 ? "" : "s") + ")";
+        document.getElementById("assumption-summary").textContent = isJa
+          ? "前提の差分と計算詳細 (" + diffs.length + "件)"
+          : "Assumption diff & calculation details (" + diffs.length + " shock change" + (diffs.length === 1 ? "" : "s") + ")";
         let dHtml = diffs.length
-          ? "<ul>" + diffs.map((d) => "<li><code>" + esc(d.key) + "</code> (" + esc(d.label) + "): " + esc(d.before_display) + " → <strong>" + esc(d.after_display) + "</strong>" + (d.locked ? " [LOCKED]" : "") + "</li>").join("") + "</ul>"
-          : '<p style="margin:4px 0;color:var(--muted)">No factor shocks differed between A and B.</p>';
+          ? "<ul>" + diffs.map((d) => "<li><code>" + esc(d.key) + "</code> (" + esc(d.label) + "): " + esc(d.before_display) + " → <strong>" + esc(d.after_display) + "</strong>" + (d.locked ? (isJa ? " [固定]" : " [LOCKED]") : "") + "</li>").join("") + "</ul>"
+          : '<p style="margin:4px 0;color:var(--muted)">' + (isJa ? "AとBの間でファクターショックの差はありません。" : "No factor shocks differed between A and B.") + "</p>";
         if (currentComparison.comparability && Array.isArray(currentComparison.comparability.differences) && currentComparison.comparability.differences.length) {
-          dHtml += '<p style="margin:6px 0 2px;font-weight:600">Comparability notes:</p><ul>' + currentComparison.comparability.differences.map((n) => "<li>" + esc(n) + "</li>").join("") + "</ul>";
+          dHtml += '<p style="margin:6px 0 2px;font-weight:600">' + (isJa ? "比較可能性に関する注記:" : "Comparability notes:") + "</p><ul>" + currentComparison.comparability.differences.map((n) => "<li>" + esc(n) + "</li>").join("") + "</ul>";
         }
         document.getElementById("assumption-body").innerHTML = dHtml;
         detailsBox.classList.remove("hidden");
@@ -883,6 +1041,7 @@
         detailsBox.classList.add("hidden");
       }
     } else {
+      multiPanel.classList.add("hidden");
       bridgeHero.classList.add("hidden");
       detailsBox.classList.add("hidden");
     }
@@ -1054,41 +1213,56 @@
   document.getElementById("ccy-select").addEventListener("change", (ev) => {
     const ccy = ev.target.value;
     if (!currentSpec || !ccy) return;
+    const lang = currentSpec.language === "ja" ? "ja" : "en";
     if (currentSpec.comparison_bridge) {
       const br = currentSpec.comparison_bridge;
+      const runIds = (currentComparison && currentComparison.ordered_run_ids) || br.ordered_run_ids || undefined;
       callHostTool("compare_analyses", {
+        run_ids: runIds && runIds.length >= 2 ? runIds : undefined,
         baseline_run_id: br.baseline_run_id,
         target_run_id: br.target_run_id,
         comparison_id: br.comparison_id,
         analysis_id: currentAnalysisId || undefined,
         reporting_currency: ccy,
         group_by: br.active_group_by === "factor" ? "factor" : "holding",
-        expand_other: Boolean(br.other_expanded)
+        factor_method: br.active_factor_method === "shapley" ? "shapley" : "direct",
+        comparison_mode: br.comparison_mode || (currentComparison && currentComparison.comparison_mode) || undefined,
+        expand_other: Boolean(br.other_expanded),
+        language: lang
       });
     } else {
       callHostTool("visualize_analysis", {
         run_id: currentSpec.run_id,
         chart_type: currentSpec.chart_type,
-        reporting_currency: ccy
+        reporting_currency: ccy,
+        language: lang
       });
     }
   });
   document.getElementById("btn-top5").addEventListener("click", () => {
     if (!currentSpec) return;
+    const lang = currentSpec.language === "ja" ? "ja" : "en";
     if (currentSpec.comparison_bridge) {
       const br = currentSpec.comparison_bridge;
+      const runIds = (currentComparison && currentComparison.ordered_run_ids) || br.ordered_run_ids || undefined;
       callHostTool("compare_analyses", {
+        run_ids: runIds && runIds.length >= 2 ? runIds : undefined,
         baseline_run_id: br.baseline_run_id,
         target_run_id: br.target_run_id,
+        comparison_id: br.comparison_id,
         analysis_id: currentAnalysisId || undefined,
         reporting_currency: currentSpec.reporting_currency,
-        top_n: 5
+        group_by: br.active_group_by === "factor" ? "factor" : "holding",
+        factor_method: br.active_factor_method === "shapley" ? "shapley" : "direct",
+        top_n: 5,
+        language: lang
       });
     } else {
       callHostTool("visualize_analysis", {
         run_id: currentSpec.run_id,
         chart_type: currentSpec.chart_type,
-        top_n: 5
+        top_n: 5,
+        language: lang
       });
     }
   });

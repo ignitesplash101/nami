@@ -121,12 +121,125 @@ pub fn extract_proceeds_cash_currency(text: &str) -> Option<String> {
     None
 }
 
+/// Detect explicit user instructions to keep the current display currency / units unchanged.
+pub fn detects_keep_display_currency(norm: &str, lower: &str) -> bool {
+    lower.contains("keep the current display currency")
+        || lower.contains("keep current display currency")
+        || lower.contains("keep the display currency")
+        || lower.contains("keep display currency")
+        || lower.contains("keep the current currency")
+        || lower.contains("keep current currency")
+        || lower.contains("keep current units")
+        || lower.contains("keep the current units")
+        || lower.contains("display currency unchanged")
+        || lower.contains("don't change the display currency")
+        || lower.contains("do not change the display currency")
+        || lower.contains("don't change the currency")
+        || lower.contains("do not change the currency")
+        || lower.contains("without changing currency")
+        || lower.contains("without changing the currency")
+        || norm.contains("表示通貨は変えない")
+        || norm.contains("表示通貨は変えず")
+        || norm.contains("表示通貨を変えない")
+        || norm.contains("表示通貨を変えず")
+        || norm.contains("表示通貨を維持")
+        || norm.contains("通貨は変えない")
+        || norm.contains("通貨は変えず")
+        || norm.contains("通貨を変えない")
+        || norm.contains("通貨を変えず")
+}
+
+/// Match a standalone currency code token that is NOT adjacent to `/`, `-`, or `=`
+/// (preventing FX pairs like `USD/JPY` or tickers like `CASH-USD` / `ETH-USD` from matching).
+fn contains_standalone_ccy(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.is_empty() || bytes.len() < nbytes.len() {
+        return false;
+    }
+    for i in 0..=(bytes.len() - nbytes.len()) {
+        if &bytes[i..i + nbytes.len()] == nbytes {
+            let left_ok = i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'/'
+                    && bytes[i - 1] != b'-'
+                    && bytes[i - 1] != b'=');
+            let right_idx = i + nbytes.len();
+            let right_ok = right_idx == bytes.len()
+                || (!bytes[right_idx].is_ascii_alphanumeric()
+                    && bytes[right_idx] != b'/'
+                    && bytes[right_idx] != b'-'
+                    && bytes[right_idx] != b'=');
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Role-aware extraction of an EXPLICIT requested display/reporting currency.
+/// Never mistakes FX pair names (`USD/JPY`, `USDJPY`, `ドル円`), hyphenated tickers
+/// (`CASH-USD`, `ETH-USD`), proceeds-cash destinations (`USD cash`, `米ドル現金`), or
+/// `keep the current display currency` instructions for a reporting-currency switch.
 pub fn extract_currency(text: &str) -> Option<String> {
     let norm = normalize_prompt_text(text);
-    let mut lower = norm.to_ascii_lowercase();
-    // Strip explicit proceeds-cash phrases so "keep the proceeds as USD cash" is not mistaken
-    // for a display-currency switch.
+    let lower_raw = norm.to_ascii_lowercase();
+
+    // Strip non-display currency roles BEFORE scanning for a requested display currency:
+    // 1) FX pairs & factor symbols (slash, concatenated, Yahoo =X, and Japanese pair names)
+    // 2) Hyphenated cash & crypto tickers
+    // 3) Proceeds-cash destination phrases
+    let mut lower = lower_raw.clone();
     for strip in [
+        "usd/jpy",
+        "jpy/usd",
+        "eur/usd",
+        "usd/eur",
+        "gbp/usd",
+        "usd/gbp",
+        "usd/sgd",
+        "sgd/usd",
+        "usd/hkd",
+        "hkd/usd",
+        "usd/cad",
+        "cad/usd",
+        "aud/usd",
+        "usd/aud",
+        "usd/chf",
+        "chf/usd",
+        "jpy/sgd",
+        "sgd/jpy",
+        "eur/jpy",
+        "gbp/jpy",
+        "usdjpy=x",
+        "jpyusd=x",
+        "usdsgd=x",
+        "usdhkd=x",
+        "eurusd=x",
+        "gbpusd=x",
+        "usdjpy",
+        "jpyusd",
+        "eurusd",
+        "gbpusd",
+        "usdsgd",
+        "usdhkd",
+        "usdcad",
+        "audusd",
+        "usdchf",
+        "cash-usd",
+        "cash-jpy",
+        "cash-sgd",
+        "cash-hkd",
+        "cash-eur",
+        "cash-gbp",
+        "cash-cad",
+        "cash-aud",
+        "cash-chf",
+        "eth-usd",
+        "ethx-usd",
+        "btc-usd",
+        "sol-usd",
         "usd cash",
         "us dollar cash",
         "jpy cash",
@@ -152,51 +265,158 @@ pub fn extract_currency(text: &str) -> Option<String> {
             lower = lower.replace(strip, " ");
         }
     }
-    let norm_no_cash = norm
-        .replace("米ドル現金", " ")
-        .replace("ドル現金", " ")
-        .replace("円現金", " ")
-        .replace("シンガポールドル現金", " ");
+    let mut norm_clean = norm.clone();
+    for strip_ja in [
+        "米ドル/円",
+        "ドル/円",
+        "米ドル円",
+        "ドル円",
+        "ユーロ/ドル",
+        "ユーロドル",
+        "ポンド/ドル",
+        "ポンドドル",
+        "ユーロ円",
+        "ポンド円",
+        "シンガポールドル/円",
+        "米ドル現金",
+        "ドル現金",
+        "USD現金",
+        "usd現金",
+        "円現金",
+        "JPY現金",
+        "jpy現金",
+        "シンガポールドル現金",
+        "SGD現金",
+        "sgd現金",
+        "ユーロ現金",
+        "ポンド現金",
+    ] {
+        if norm_clean.contains(strip_ja) {
+            norm_clean = norm_clean.replace(strip_ja, " ");
+        }
+    }
+
+    // If user explicitly asked to keep the current display currency AND did not separately name
+    // a new explicit display currency (e.g. "in yen" / "show in SGD"), honor the keep request.
+    let explicit_display_ccy = {
+        if norm_clean.contains("シンガポールドルで")
+            || norm_clean.contains("シンガポールドル建て")
+            || norm_clean.contains("シンガポールドル表示")
+            || lower.contains("in singapore dollar")
+            || lower.contains("in sgd")
+            || lower.contains("show in sgd")
+            || lower.contains("display in sgd")
+            || lower.contains("sgd表示")
+        {
+            Some("SGD".to_string())
+        } else if norm_clean.contains("円建て")
+            || norm_clean.contains("日本円で")
+            || norm_clean.contains("円で表示")
+            || norm_clean.contains("円で見せて")
+            || norm_clean.contains("円表示")
+            || lower.contains("in yen")
+            || lower.contains("to yen")
+            || lower.contains("into yen")
+            || lower.contains("in jpy")
+            || lower.contains("show in jpy")
+            || lower.contains("display in jpy")
+        {
+            Some("JPY".to_string())
+        } else if norm_clean.contains("香港ドルで")
+            || norm_clean.contains("香港ドル建て")
+            || lower.contains("in hkd")
+            || lower.contains("show in hkd")
+        {
+            Some("HKD".to_string())
+        } else if norm_clean.contains("カナダドルで")
+            || norm_clean.contains("カナダドル建て")
+            || lower.contains("in cad")
+            || lower.contains("show in cad")
+        {
+            Some("CAD".to_string())
+        } else if norm_clean.contains("豪ドルで")
+            || norm_clean.contains("豪ドル建て")
+            || lower.contains("in aud")
+            || lower.contains("show in aud")
+        {
+            Some("AUD".to_string())
+        } else if norm_clean.contains("米ドルで")
+            || norm_clean.contains("ドル建て")
+            || lower.contains("in usd")
+            || lower.contains("show in usd")
+            || lower.contains("display in usd")
+        {
+            Some("USD".to_string())
+        } else if norm_clean.contains("ユーロで")
+            || norm_clean.contains("ユーロ建て")
+            || lower.contains("in eur")
+            || lower.contains("show in eur")
+        {
+            Some("EUR".to_string())
+        } else if norm_clean.contains("ポンドで")
+            || norm_clean.contains("ポンド建て")
+            || lower.contains("in gbp")
+            || lower.contains("show in gbp")
+        {
+            Some("GBP".to_string())
+        } else if norm_clean.contains("スイスフランで")
+            || norm_clean.contains("スイスフラン建て")
+            || lower.contains("in chf")
+            || lower.contains("show in chf")
+        {
+            Some("CHF".to_string())
+        } else {
+            None
+        }
+    };
+    if explicit_display_ccy.is_some() {
+        return explicit_display_ccy;
+    }
+    if detects_keep_display_currency(&norm, &lower_raw) {
+        return None;
+    }
+
+    // Fallback standalone display-currency scan on role-cleaned text (FX pairs & cash already stripped).
     // Check SGD before USD so "Singapore dollars" or "シンガポールドル" never triggers USD.
-    if norm_no_cash.contains("シンガポールドル")
+    if norm_clean.contains("シンガポールドル")
         || lower.contains("singapore dollar")
-        || contains_word(&lower, "sgd")
+        || contains_standalone_ccy(&lower, "sgd")
     {
         return Some("SGD".to_string());
     }
-    if norm_no_cash.contains("円建て")
-        || norm_no_cash.contains("日本円")
-        || norm_no_cash.contains("円で")
-        || norm_no_cash.contains("円表示")
-        || contains_word(&lower, "jpy")
+    if norm_clean.contains("円建て")
+        || norm_clean.contains("日本円")
+        || norm_clean.contains("円で")
+        || norm_clean.contains("円表示")
+        || contains_standalone_ccy(&lower, "jpy")
         || lower.contains("in yen")
         || lower.contains("to yen")
         || lower.contains("into yen")
     {
         return Some("JPY".to_string());
     }
-    if norm_no_cash.contains("香港ドル") || contains_word(&lower, "hkd") {
+    if norm_clean.contains("香港ドル") || contains_standalone_ccy(&lower, "hkd") {
         return Some("HKD".to_string());
     }
-    if norm_no_cash.contains("カナダドル") || contains_word(&lower, "cad") {
+    if norm_clean.contains("カナダドル") || contains_standalone_ccy(&lower, "cad") {
         return Some("CAD".to_string());
     }
-    if norm_no_cash.contains("豪ドル") || contains_word(&lower, "aud") {
+    if norm_clean.contains("豪ドル") || contains_standalone_ccy(&lower, "aud") {
         return Some("AUD".to_string());
     }
-    if norm_no_cash.contains("米ドル")
-        || norm_no_cash.contains("ドル建て")
-        || contains_word(&lower, "usd")
+    if norm_clean.contains("米ドル")
+        || norm_clean.contains("ドル建て")
+        || contains_standalone_ccy(&lower, "usd")
     {
         return Some("USD".to_string());
     }
-    if norm_no_cash.contains("ユーロ") || contains_word(&lower, "eur") {
+    if norm_clean.contains("ユーロ") || contains_standalone_ccy(&lower, "eur") {
         return Some("EUR".to_string());
     }
-    if norm_no_cash.contains("ポンド") || contains_word(&lower, "gbp") {
+    if norm_clean.contains("ポンド") || contains_standalone_ccy(&lower, "gbp") {
         return Some("GBP".to_string());
     }
-    if norm_no_cash.contains("スイスフラン") || contains_word(&lower, "chf") {
+    if norm_clean.contains("スイスフラン") || contains_standalone_ccy(&lower, "chf") {
         return Some("CHF".to_string());
     }
     None
@@ -483,6 +703,159 @@ fn parse_ranking_mode(norm: &str, lower: &str) -> Option<String> {
     None
 }
 
+fn extract_mentioned_factors(norm: &str, lower: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |k: &str| {
+        if !out.iter().any(|x| x == k) {
+            out.push(k.to_string());
+        }
+    };
+    if lower.contains("usd/jpy")
+        || contains_word(lower, "usdjpy")
+        || norm.contains("ドル円")
+        || norm.contains("米ドル円")
+    {
+        push("USDJPY");
+    }
+    if lower.contains("us 10y")
+        || lower.contains("us 10-year")
+        || lower.contains("10-year yield")
+        || lower.contains("10y yield")
+        || contains_word(lower, "tnx")
+        || norm.contains("米10年")
+        || norm.contains("10年債利回り")
+    {
+        push("TNX");
+    }
+    for (pat, key) in [
+        ("spy", "SPY"),
+        ("xlk", "XLK"),
+        ("smh", "SMH"),
+        ("qqq", "QQQ"),
+        ("vix", "VIX"),
+        ("hyg", "HYG"),
+        ("gld", "GLD"),
+        ("oil", "OIL"),
+        ("dxy", "DXY"),
+        ("ewj", "EWJ"),
+        ("efa", "EFA"),
+        ("mtum", "MTUM"),
+        ("xlc", "XLC"),
+        ("acwi", "ACWI"),
+        ("shy", "SHY"),
+    ] {
+        if contains_word(lower, pat) {
+            push(key);
+        }
+    }
+    out
+}
+
+fn detects_case_ranking_prompt(norm: &str, lower: &str) -> Option<(String, Option<usize>)> {
+    let asks_smallest_loss = lower.contains("smallest loss")
+        || lower.contains("lowest loss")
+        || lower.contains("least loss")
+        || lower.contains("best case")
+        || lower.contains("best of the")
+        || lower.contains("which of the")
+            && (lower.contains("smallest")
+                || lower.contains("best")
+                || lower.contains("lowest")
+                || lower.contains("runner-up")
+                || lower.contains("second best"))
+        || norm.contains("損失が一番小さい")
+        || norm.contains("損失が最も小さい")
+        || norm.contains("一番損失が小さい")
+        || norm.contains("最も損失が小さい")
+        || norm.contains("2番目との差")
+        || norm.contains("2番目の差")
+        || norm.contains("一番良いケース")
+        || norm.contains("最も良いケース");
+    let asks_largest_loss_case = (lower.contains("largest loss")
+        || lower.contains("worst case")
+        || norm.contains("損失が一番大きい")
+        || norm.contains("最悪のケース"))
+        && (lower.contains("which of")
+            || lower.contains("cases")
+            || lower.contains("runner-up")
+            || norm.contains("ケース"));
+    if !asks_smallest_loss && !asks_largest_loss_case {
+        return None;
+    }
+    let metric = if asks_largest_loss_case && !asks_smallest_loss {
+        "largest_loss".to_string()
+    } else {
+        "smallest_loss".to_string()
+    };
+    let count = if lower.contains("three cases")
+        || lower.contains("3 cases")
+        || norm.contains("3ケース")
+        || norm.contains("3つのケース")
+    {
+        Some(3)
+    } else if lower.contains("four cases")
+        || lower.contains("4 cases")
+        || norm.contains("4ケース")
+        || norm.contains("4つのケース")
+    {
+        Some(4)
+    } else {
+        None
+    };
+    Some((metric, count))
+}
+
+fn detects_matched_matrix_prompt(norm: &str, lower: &str) -> bool {
+    let en = lower.contains("still help under different market")
+        || lower.contains("still help under")
+        || lower.contains("under each set of shocks")
+        || lower.contains("under both sets of")
+        || lower.contains("under different market assumptions")
+        || lower.contains("help in each case")
+        || lower.contains("compare the")
+            && (lower.contains("trim") || lower.contains("position") || lower.contains("full"))
+            && (lower.contains("shocks")
+                || lower.contains("assumptions")
+                || lower.contains("each case"))
+        || lower.contains("existing runs only")
+        || lower.contains("four existing runs");
+    let ja = norm.contains("元の前提と変更後の前提で")
+        || norm.contains("別の市場前提でも")
+        || norm.contains("それぞれの前提で")
+        || norm.contains("両方の前提で")
+        || norm.contains("既存の4ケース")
+        || norm.contains("既存のケースだけ")
+        || (norm.contains("減らすと") && (norm.contains("それぞれ") || norm.contains("前提で")));
+    en || ja
+}
+
+fn detects_why_interaction_prompt(norm: &str, lower: &str) -> bool {
+    let en = lower.contains("why is the trim less effective")
+        || lower.contains("why did the trim help less")
+        || lower.contains("why is the benefit smaller")
+        || lower.contains("why does the trim help less")
+        || lower.contains("why is it less effective")
+        || lower.contains("why did the benefit shrink")
+        || lower.contains("explain the interaction");
+    let ja = norm.contains("なぜ変更後の前提では")
+        || norm.contains("削減効果が小さい")
+        || norm.contains("効果が小さくなった")
+        || norm.contains("効果が減った理由")
+        || norm.contains("交互作用を説明");
+    en || ja
+}
+
+fn detects_complete_missing_case_prompt(norm: &str, lower: &str) -> bool {
+    lower.contains("run the missing case")
+        || lower.contains("compute the missing case")
+        || lower.contains("run the missing cell")
+        || lower.contains("complete the missing cell")
+        || lower.contains("fill in the missing case")
+        || norm.contains("不足しているケースを実行")
+        || norm.contains("欠けているケースを実行")
+        || norm.contains("未計算のケースを実行")
+}
+
 fn parse_group_by(norm: &str, lower: &str) -> Option<String> {
     if lower.contains("by account")
         || lower.contains("group the rest by account")
@@ -494,9 +867,14 @@ fn parse_group_by(norm: &str, lower: &str) -> Option<String> {
         || lower.contains("factor breakdown")
         || lower.contains("which factor")
         || lower.contains("which assumption mattered")
+        || lower.contains("due to usd/jpy")
+        || lower.contains("due to usdjpy")
+        || lower.contains("due to tnx")
+        || lower.contains("due to us 10y")
         || norm.contains("ファクター別")
         || norm.contains("要因別")
         || norm.contains("どの前提が")
+        || norm.contains("ドル円の変化は")
     {
         return Some("factor".to_string());
     }
@@ -525,6 +903,7 @@ fn detects_why_changed_prompt(norm: &str, lower: &str) -> bool {
         || lower.contains("get worse even though")
         || lower.contains("while the whole book improved")
         || lower.contains("even though total p&l improved")
+        || lower.contains("how much of the change")
         || lower.contains("how much smaller")
         || lower.contains("how much larger")
         || lower.contains("how much better")
@@ -556,6 +935,7 @@ fn detects_why_changed_prompt(norm: &str, lower: &str) -> bool {
                 || lower.contains("larger")
                 || lower.contains("change")
                 || lower.contains("difference")
+                || lower.contains("due to")
                 || lower.contains("rank")
                 || lower.contains("helped")
                 || lower.contains("hurt")));
@@ -568,6 +948,9 @@ fn detects_why_changed_prompt(norm: &str, lower: &str) -> bool {
         || norm.contains("損失が大きく")
         || norm.contains("改善した理由")
         || norm.contains("悪化した理由")
+        || norm.contains("損益改善にいくら寄与")
+        || norm.contains("損益変化にいくら寄与")
+        || norm.contains("変化は損益")
         || norm.contains("寄与度の変化")
         || norm.contains("差分を説明")
         || norm.contains("変化を説明")
@@ -883,10 +1266,11 @@ fn parse_history_navigation(
             let ja_match = norm.contains(&format!("{label}と"))
                 || norm.contains(&format!("と{label}"))
                 || norm.contains(&format!("ケース{label}"));
-            let en_match = (contains_word(lower, &pat_en) && label != "A")
-                || lower.contains("compare a ")
-                || lower.contains("case a")
-                || lower.contains("with a");
+            let en_match = if label == "A" {
+                lower.contains("compare a ") || lower.contains("case a") || lower.contains("with a")
+            } else {
+                contains_word(lower, &pat_en)
+            };
             if (en_match || ja_match) && !compare_refs.iter().any(|x| x == label) {
                 compare_refs.push(label.to_string());
             }
@@ -1667,6 +2051,33 @@ pub fn parse_analysis_prompt(
         None
     };
 
+    let keep_display_currency = detects_keep_display_currency(&norm, &lower);
+    let selected_factors = extract_mentioned_factors(&norm, &lower);
+    let case_ranking_match = detects_case_ranking_prompt(&norm, &lower);
+    let asks_matched_matrix = detects_matched_matrix_prompt(&norm, &lower);
+    let asks_why_interaction = detects_why_interaction_prompt(&norm, &lower);
+    let use_existing_runs_only = lower.contains("existing runs only")
+        || lower.contains("four existing runs")
+        || lower.contains("existing cases only")
+        || norm.contains("既存の4ケース")
+        || norm.contains("既存のケースだけ")
+        || norm.contains("既存ケースのみ");
+    let requested_case_count = case_ranking_match
+        .as_ref()
+        .and_then(|(_, n)| *n)
+        .or_else(|| {
+            if lower.contains("four existing runs")
+                || lower.contains("4 existing runs")
+                || norm.contains("既存の4ケース")
+            {
+                Some(4)
+            } else if lower.contains("three cases") || norm.contains("3ケース") {
+                Some(3)
+            } else {
+                None
+            }
+        });
+
     let mut base = ParsedAnalysisAction {
         kind: AnalysisActionKind::ExplainResult,
         target_run_id: None,
@@ -1678,6 +2089,13 @@ pub fn parse_analysis_prompt(
         target_branch_hint: branch_hint.clone(),
         baseline_branch_hint,
         presentation_currency: mentions_currency_all.clone(),
+        keep_display_currency,
+        selected_factors,
+        comparison_mode: None,
+        sort_metric: case_ranking_match.as_ref().map(|(m, _)| m.clone()),
+        asks_why_interaction,
+        use_existing_runs_only,
+        requested_case_count,
         top_n: parse_top_n(&norm),
         ranking_mode,
         group_by,
@@ -1756,6 +2174,14 @@ pub fn parse_analysis_prompt(
         return base;
     }
 
+    // 0b-1. Explicit "Run the missing case" to complete a 2×2 comparison grid at $0
+    if detects_complete_missing_case_prompt(&norm, &lower) {
+        base.kind = AnalysisActionKind::CompleteMatrixCell;
+        base.comparison_mode = Some("matrix_2x2".to_string());
+        base.summary = "Create the single missing 2×2 comparison cell using the matched shock parent and portfolio diff at $0 (preserving locks).".to_string();
+        return base;
+    }
+
     // 0b-2. Free presentation actions on active comparison ("swap cases", "expand Other")
     if (base.swap_comparison || base.expand_other)
         && !lower.contains("rerun")
@@ -1774,11 +2200,40 @@ pub fn parse_analysis_prompt(
         return base;
     }
 
-    // 0b-3. Quote-only cost check (MUST precede explain & review so price/quote questions NEVER spend!)
+    // 0b-3. Quote-only cost check (MUST precede explain, matrix, & review so price/quote questions NEVER spend!)
     if is_quote_only_prompt(&norm, &lower) {
         base.kind = AnalysisActionKind::QuoteReviewCost;
         base.quote_only = true;
         base.summary = "Return $0 preflight cost quote and remaining budget without dispatching any paid model call.".to_string();
+        return base;
+    }
+
+    // 0b-4. Read-only Matched 2×2 Portfolio-vs-Assumptions Matrix, Multi-Case Ranking,
+    // and Interaction Drill-Down (MUST precede Step 8 shock edits & Step 9 position edits
+    // so "Compare the 10% PLTR trim... Use the four existing runs only" NEVER mutates state!).
+    if asks_why_interaction {
+        base.kind = AnalysisActionKind::CompareRuns;
+        base.comparison_mode = Some("matrix_2x2".to_string());
+        base.asks_why_interaction = true;
+        base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
+        base.target_chart_types = vec![AnalysisChartType::ScenarioComparison];
+        base.summary = "Explain the portfolio-by-shock interaction across matched cases at $0 (zero new runs).".to_string();
+        return base;
+    }
+    if asks_matched_matrix {
+        base.kind = AnalysisActionKind::CompareRuns;
+        base.comparison_mode = Some("matrix_2x2".to_string());
+        base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
+        base.target_chart_types = vec![AnalysisChartType::ScenarioComparison];
+        base.summary = "Compare matched portfolio versions across market-assumption sets at $0 (zero new runs).".to_string();
+        return base;
+    }
+    if case_ranking_match.is_some() {
+        base.kind = AnalysisActionKind::CompareRuns;
+        base.comparison_mode = Some("multi_case".to_string());
+        base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
+        base.target_chart_types = vec![AnalysisChartType::ScenarioComparison];
+        base.summary = "Rank all requested cases by signed P&L, report the lead over runner-up, and explain what changed between those two at $0.".to_string();
         return base;
     }
 

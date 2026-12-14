@@ -34,12 +34,16 @@ use nami_data::fx::SUPPORTED_CURRENCIES;
 use nami_llm::{
     build_redacted_review_context, compute_book_risk_analytics, estimate_review_cost,
     evaluate_shocks_for_portfolio, evaluate_two_factor_grid_for_portfolio,
-    execute_gemini_assumption_review, run_deterministic_diagnostics, ExecuteReviewRequest,
+    execute_gemini_assumption_review, merge_review_locks, run_deterministic_diagnostics,
+    ExecuteReviewRequest,
 };
 
 use crate::analysis_compare::{
-    compute_ordered_comparison, explain_comparison_mark, explain_single_run_ranked,
-    CompareRequestOptions,
+    compute_comparison_set, compute_ordered_comparison, explain_comparison_mark,
+    explain_single_run_ranked, CompareRequestOptions,
+};
+use crate::analysis_matrix::{
+    build_matched_matrix, holdings_economically_equal, shocks_economically_equal,
 };
 use crate::analysis_nl::{
     detect_language, parse_analysis_prompt, resolve_canonical_scenario_match, ScenarioMatch,
@@ -161,12 +165,14 @@ pub(crate) fn format_money(val: f64, ccy: &str) -> String {
         "CHF" => "CHF ",
         _ => "$",
     };
-    let sign = if val < 0.0 { "-" } else { "" };
     let abs = val.abs();
     if ccy == "JPY" {
-        format!("{sign}{sym}{}", format_commas_int(abs.round() as i64))
+        let rounded = abs.round() as i64;
+        let sign = if rounded > 0 && val < 0.0 { "-" } else { "" };
+        format!("{sign}{sym}{}", format_commas_int(rounded))
     } else {
         let cents = (abs * 100.0).round() as i64;
+        let sign = if cents > 0 && val < 0.0 { "-" } else { "" };
         format!(
             "{sign}{sym}{}.{:02}",
             format_commas_int(cents / 100),
@@ -176,7 +182,14 @@ pub(crate) fn format_money(val: f64, ccy: &str) -> String {
 }
 
 pub(crate) fn format_signed_money(val: f64, ccy: &str) -> String {
-    if val > 0.0 {
+    let is_zero = if ccy == "JPY" {
+        (val.abs().round() as i64) == 0
+    } else {
+        ((val.abs() * 100.0).round() as i64) == 0
+    };
+    if is_zero {
+        format_money(0.0, ccy)
+    } else if val > 0.0 {
         format!("+{}", format_money(val, ccy))
     } else {
         format_money(val, ccy)
@@ -1098,11 +1111,23 @@ fn build_waterfall_chart_spec(
                     .map(|v| format_signed_money(v, ccy))
                     .unwrap_or_else(|| "—".to_string()),
                 if b.is_total {
-                    "Reconciled Total".to_string()
+                    if lang == "ja" {
+                        "調整後合計".to_string()
+                    } else {
+                        "Reconciled Total".to_string()
+                    }
                 } else if b.is_residual {
-                    "Residual".to_string()
+                    if lang == "ja" {
+                        "残差".to_string()
+                    } else {
+                        "Residual".to_string()
+                    }
                 } else if b.is_proxy {
-                    "Proxy-mapped".to_string()
+                    if lang == "ja" {
+                        "プロキシ適用".to_string()
+                    } else {
+                        "Proxy-mapped".to_string()
+                    }
                 } else {
                     String::new()
                 },
@@ -1119,8 +1144,9 @@ fn build_waterfall_chart_spec(
         format!("P&L Waterfall — {} ({})", run.branch_label, run.scope_label)
     };
     let subtitle = format!(
-        "{} · Total {:+.2}%{}",
+        "{} · {} {:+.2}%{}",
         run.horizon_label,
+        if lang == "ja" { "合計" } else { "Total" },
         total_pnl * 100.0,
         nav_disp
             .map(|n| format!(" ({})", format_signed_money(total_pnl * n, ccy)))
@@ -2703,6 +2729,7 @@ async fn branch_stress_run_inner(
     let pinned_date = parent
         .requested_as_of_date
         .as_deref()
+        .or(parent.effective_pricing_date.as_deref())
         .or(parent.effective_factor_date.as_deref())
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
 
@@ -2896,6 +2923,7 @@ pub async fn generate_sensitivity_heatmap_run(
     let pinned_date = parent
         .requested_as_of_date
         .as_deref()
+        .or(parent.effective_pricing_date.as_deref())
         .or(parent.effective_factor_date.as_deref())
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
 
@@ -3404,6 +3432,252 @@ pub(crate) fn upsert_thread_comparison(
             thread.comparisons.drain(0..drop_n);
         }
     }
+}
+
+/// Outcome of an explicit, idempotent missing-matrix-cell completion ($0, no AI).
+pub struct CompleteMatrixCellOutcome {
+    pub child: Box<AnalysisRunRecord>,
+    pub diff: Vec<AssumptionDiffRow>,
+    pub idempotent_hit: bool,
+}
+
+/// Explicitly create (or deduplicate/reuse) the single missing cell in a 2×2 Portfolio × Shocks
+/// comparison matrix by combining `portfolio_source`'s holdings with `shock_parent`'s shocks,
+/// locks, and valuation basis. Strictly $0 and idempotent via `request_id` or matching signature.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_matrix_cell_run(
+    state: &AppState,
+    owner_id: &str,
+    shock_parent: &AnalysisRunRecord,
+    portfolio_source: &AnalysisRunRecord,
+    request_id: Option<&str>,
+    branch_label: Option<String>,
+    lang: &str,
+) -> std::result::Result<CompleteMatrixCellOutcome, ApiError> {
+    if let Some(req_id) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(existing_id) = state
+            .analysis_review_cache
+            .get_run_id_for_request(owner_id, req_id)
+        {
+            if let Some(existing) = get_cached_analysis_run(state, owner_id, &existing_id).await? {
+                return Ok(CompleteMatrixCellOutcome {
+                    diff: existing.assumption_diff.clone(),
+                    child: Box::new(existing),
+                    idempotent_hit: true,
+                });
+            }
+        }
+    }
+
+    // Deduplicate against any already-existing run in the same thread matching BOTH
+    // `portfolio_source`'s holdings and `shock_parent`'s shocks on the same date basis!
+    if let Ok(Some(th)) = state
+        .store
+        .get_analysis_thread(owner_id, &shock_parent.analysis_id)
+        .await
+    {
+        let existing_runs = load_thread_runs(state, owner_id, &th.run_ids).await;
+        for r in existing_runs {
+            if holdings_economically_equal(&r.holdings_weights, &portfolio_source.holdings_weights)
+                && shocks_economically_equal(&r.factor_shocks, &shock_parent.factor_shocks)
+                && r.effective_pricing_date == shock_parent.effective_pricing_date
+                && r.effective_factor_date == shock_parent.effective_factor_date
+            {
+                return Ok(CompleteMatrixCellOutcome {
+                    diff: r.assumption_diff.clone(),
+                    child: Box::new(r),
+                    idempotent_hit: true,
+                });
+            }
+        }
+    }
+
+    let pf = Portfolio::new(
+        &shock_parent.run_id,
+        &portfolio_source.scope_label,
+        portfolio_source.holdings_weights.clone(),
+        shock_parent
+            .benchmark_ticker
+            .clone()
+            .or_else(|| portfolio_source.benchmark_ticker.clone()),
+    )
+    .map_err(map_free_engine_error)?;
+
+    let pinned_date = shock_parent
+        .requested_as_of_date
+        .as_deref()
+        .or(shock_parent.effective_pricing_date.as_deref())
+        .or(shock_parent.effective_factor_date.as_deref())
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+
+    let outcome = Box::pin(evaluate_shocks_for_portfolio(
+        &state.deps,
+        &pf,
+        &shock_parent.factor_shocks,
+        None,
+        false,
+        4.0,
+        pinned_date,
+    ))
+    .await
+    .map_err(map_free_engine_error)?;
+
+    let mut diff = Vec::new();
+    let mut all_tks: Vec<String> = shock_parent
+        .holdings_weights
+        .keys()
+        .chain(portfolio_source.holdings_weights.keys())
+        .cloned()
+        .collect();
+    all_tks.sort();
+    all_tks.dedup();
+    for tk in all_tks {
+        let w_before = shock_parent
+            .holdings_weights
+            .get(&tk)
+            .copied()
+            .unwrap_or(0.0);
+        let w_after = portfolio_source
+            .holdings_weights
+            .get(&tk)
+            .copied()
+            .unwrap_or(0.0);
+        if (w_after - w_before).abs() > 1e-6 {
+            diff.push(AssumptionDiffRow {
+                key: tk.clone(),
+                label: format!("{tk} weight (hypothetical)"),
+                unit: "weight".to_string(),
+                before: Some(w_before),
+                after: Some(w_after),
+                delta: Some(w_after - w_before),
+                before_display: format!("{:.2}%", w_before * 100.0),
+                after_display: format!("{:.2}%", w_after * 100.0),
+                locked: false,
+                source: "complete_matrix_cell".to_string(),
+            });
+        }
+    }
+
+    let run_id = make_opaque_id(
+        "anrun",
+        &format!("{}:cell:{}", shock_parent.run_id, portfolio_source.run_id),
+    );
+    let mut next_payload = shock_parent.payload.clone();
+    if let Some(obj) = next_payload.as_object_mut() {
+        obj.insert("portfolio_pnl".to_string(), json!(outcome.pnl));
+        obj.insert(
+            "ticker_betas_rel".to_string(),
+            json!(outcome.ticker_betas_rel),
+        );
+    }
+    let lbl = branch_label.unwrap_or_else(|| {
+        format!(
+            "{} · {}",
+            portfolio_source.branch_label, shock_parent.branch_label
+        )
+    });
+
+    let mut child = AnalysisRunRecord {
+        run_id,
+        analysis_id: shock_parent.analysis_id.clone(),
+        parent_run_id: Some(shock_parent.run_id.clone()),
+        owner_id: owner_id.to_string(),
+        branch_label: lbl,
+        operation_kind: AnalysisOperationKind::Branch,
+        analysis_kind: AnalysisKind::WhatIf,
+        scope_label: portfolio_source.scope_label.clone(),
+        selector: portfolio_source.selector.clone(),
+        resolved_positions: portfolio_source.resolved_positions.clone(),
+        holdings_weights: portfolio_source.holdings_weights.clone(),
+        holdings_basis: portfolio_source.holdings_basis.clone(),
+        nav_reporting: portfolio_source
+            .nav_reporting
+            .or(shock_parent.nav_reporting),
+        reporting_currency: shock_parent.reporting_currency.clone(),
+        fx_rates_to_reporting: shock_parent.fx_rates_to_reporting.clone(),
+        fx_snapshot: shock_parent.fx_snapshot.clone(),
+        request_id: request_id.map(str::to_string),
+        data_complete: shock_parent.data_complete,
+        excluded_balance_count: shock_parent.excluded_balance_count,
+        requested_as_of_date: shock_parent.requested_as_of_date.clone(),
+        effective_pricing_date: shock_parent.effective_pricing_date.clone(),
+        effective_fx_date: shock_parent.effective_fx_date.clone(),
+        effective_factor_date: Some(outcome.factor_date),
+        horizon_label: shock_parent.horizon_label.clone(),
+        benchmark_ticker: shock_parent.benchmark_ticker.clone(),
+        factor_shocks: shock_parent.factor_shocks.clone(),
+        factor_units: shock_parent.factor_units.clone(),
+        locked_factors: shock_parent.locked_factors.clone(),
+        assumptions_summary: vec![
+            format!(
+                "Completed matched case: holdings from {} + shocks/locks from {}",
+                portfolio_source.run_id, shock_parent.run_id
+            ),
+            if shock_parent.locked_factors.is_empty() {
+                "Locks: none".to_string()
+            } else {
+                format!(
+                    "Preserved locks: {}",
+                    shock_parent.locked_factors.join(", ")
+                )
+            },
+        ],
+        assumption_diff: diff.clone(),
+        model_version: NAMI_ENGINE_VERSION.to_string(),
+        seed: None,
+        sampler_version: None,
+        seed_exact: true,
+        cache_key: None,
+        input_pin_hash: compute_input_pin_hash(
+            &portfolio_source.holdings_weights,
+            &shock_parent.factor_shocks,
+            shock_parent.effective_pricing_date.as_deref(),
+            shock_parent.effective_factor_date.as_deref(),
+            &shock_parent.reporting_currency,
+            AnalysisKind::WhatIf,
+        ),
+        run_manifest: shock_parent.run_manifest.clone(),
+        coverage: portfolio_source
+            .coverage
+            .clone()
+            .or_else(|| shock_parent.coverage.clone()),
+        warnings: shock_parent.warnings.clone(),
+        payload: next_payload,
+        default_chart_id: None,
+        charts: Vec::new(),
+        reviews: Vec::new(),
+        created_at: Utc::now(),
+        expires_at: Some(Utc::now() + ChronoDuration::days(ANALYSIS_RUN_TTL_DAYS)),
+    };
+    let wf = build_chart_spec_for_run(
+        &child,
+        AnalysisChartType::PnlWaterfall,
+        Some(&child.reporting_currency),
+        Some(8),
+        Some("holding"),
+        None,
+        lang,
+        &[],
+    );
+    child.default_chart_id = Some(wf.chart_id.clone());
+    child.charts = vec![wf];
+    save_and_cache_run(state, &child).await?;
+    Ok(CompleteMatrixCellOutcome {
+        child: Box::new(child),
+        diff,
+        idempotent_hit: false,
+    })
+}
+
+/// Compare an ordered set of 2–6 runs (`[A, B, ...]`) with automatic 2×2 matched matrix,
+/// multi-case ranking, distinguishable branch captions, missing-cell offers, and A -> B bridge.
+pub fn compare_analysis_set_with_options(
+    runs: &[AnalysisRunRecord],
+    explicit_baseline_id: Option<&str>,
+    explicit_target_id: Option<&str>,
+    opts: &CompareRequestOptions,
+) -> std::result::Result<AnalysisComparisonResponse, ApiError> {
+    compute_comparison_set(runs, explicit_baseline_id, explicit_target_id, opts)
 }
 
 /// Compare two ordered runs (`baseline` -> `target`) plus optional extra runs with full Phase 75
@@ -4109,7 +4383,7 @@ async fn ask_analysis_inner(
     let mut chart_out: Option<AnalysisChartSpec> = None;
     let mut charts_out: Vec<AnalysisChartSpec> = Vec::new();
     let mut review_out: Option<AnalysisReviewRecord> = None;
-    let mut comparison_out: Option<AnalysisComparisonResponse> = None;
+    let mut comparison_out: Option<Box<AnalysisComparisonResponse>> = None;
     let mut clarification_out = parsed.clarification.clone();
     let mut cost_quote_out: Option<AnalysisCostQuote> = None;
     let mut actual_cost_usd = 0.0_f64;
@@ -4133,8 +4407,29 @@ async fn ask_analysis_inner(
         }
         AnalysisActionKind::QuoteReviewCost => {
             // Strictly $0 preflight cost quote + deterministic diagnostics — NEVER dispatches paid model call!
-            let diags = run_deterministic_diagnostics(&active_run);
-            let ctx = build_redacted_review_context(&active_run, Some(prompt), &diags);
+            // If user explicitly asks about edited shocks and the current active run has no locks,
+            // resolve the edited-shocks case in the active comparison / thread so the right run and its locks are quoted!
+            let mut review_target = active_run.clone();
+            let lp_q = prompt.to_ascii_lowercase();
+            let asks_edited_case = lp_q.contains("edited shock")
+                || lp_q.contains("smaller benefit")
+                || lp_q.contains("modified shock")
+                || prompt.contains("変更後の前提")
+                || prompt.contains("変更後ショック");
+            if asks_edited_case && review_target.locked_factors.is_empty() {
+                let th_runs = load_thread_runs(state, owner_id, &thread.run_ids).await;
+                if let Some(locked_run) = th_runs
+                    .iter()
+                    .rev()
+                    .find(|r| !r.locked_factors.is_empty())
+                {
+                    review_target = locked_run.clone();
+                }
+            }
+            let diags = run_deterministic_diagnostics(&review_target);
+            let merged_locks = merge_review_locks(&review_target.locked_factors, &parsed.locked_factors);
+            let mut ctx = build_redacted_review_context(&review_target, Some(prompt), &diags);
+            ctx.locked_factors = merged_locks.clone();
             let quote = estimate_review_cost(
                 state.store.as_ref(),
                 &state.config,
@@ -4143,35 +4438,37 @@ async fn ask_analysis_inner(
             )
             .await;
             cost_quote_out = Some(quote.clone());
-            let cutoff = active_run
+            let px_cutoff = review_target
+                .effective_pricing_date
+                .as_deref()
+                .unwrap_or("pinned");
+            let fac_cutoff = review_target
                 .effective_factor_date
                 .as_deref()
-                .or(active_run.effective_pricing_date.as_deref())
                 .unwrap_or("pinned");
-            let mut locks_display: Vec<String> = active_run.locked_factors.clone();
-            for lf in &parsed.locked_factors {
-                if !locks_display.iter().any(|x| x.eq_ignore_ascii_case(lf)) {
-                    locks_display.push(lf.clone());
-                }
-            }
-            let locks_str = if locks_display.is_empty() {
+            let locks_str = if merged_locks.is_empty() {
                 if lang == "ja" { "なし".to_string() } else { "None".to_string() }
             } else {
-                locks_display.join(", ")
+                merged_locks.join(", ")
             };
             answer_md = format_deterministic_diagnostics_markdown(&diags, &quote, &lang);
             if lang == "ja" {
                 answer_md.push_str(&format!(
-                    "\n- **レビュー条件:** 基準日 `{cutoff}` · 固定ロック: `{locks_str}` · 検索: `OFF` · 送信範囲: 匿名化ファクター/市場統計のみ（保有銘柄・数量・個人情報なし）\n\
-                    *※ 見積もり表示のみ実行しました（有料AI呼び出し 0 回・実費 $0.00）。実行するには明示的に「Ask Gemini」または「Check and rerun」を承認してください。*\n"
+                    "\n- **レビュー対象ケース:** **{}**（`{}`）\n\
+                    - **レビュー条件:** 原基準日（価格/為替 `{px_cutoff}` · ファクター `{fac_cutoff}`） · 固定ロック: `{locks_str}` · 検索: `OFF` · 送信範囲: 匿名化ファクター/市場統計のみ（保有銘柄・数量・個人情報なし）\n\
+                    *※ 見積もり表示のみ実行しました（有料AI呼び出し 0 回・実費 $0.00）。実行するには明示的に「Ask Gemini」または「Check and rerun」を承認してください。*\n",
+                    review_target.branch_label, review_target.run_id
                 ));
             } else {
                 answer_md.push_str(&format!(
-                    "\n- **Review Scope & Guardrails:** Data cutoff `{cutoff}` · Preserved locks: `{locks_str}` · Web search: `OFF` · Permitted context: redacted factor shocks & market statistics only (zero holdings, quantities, or PII).\n\
-                    *Quote only — zero paid model calls dispatched ($0.00 spend). Confirm 'Ask Gemini' (review-only) or 'Check and rerun' explicitly to authorize spend.*\n"
+                    "\n- **Selected Case to Challenge:** **{}** (`{}`)\n\
+                    - **Review Scope & Guardrails:** Original cutoff (pricing/FX `{px_cutoff}` · factor bar `{fac_cutoff}`) · Preserved locks: `{locks_str}` · Web search: `OFF` · Permitted context: redacted factor shocks & market statistics only (zero holdings, quantities, or PII).\n\
+                    *Quote only — zero paid model calls dispatched ($0.00 spend). Confirm 'Ask Gemini' (review-only) or 'Check and rerun' explicitly to authorize spend.*\n",
+                    review_target.branch_label, review_target.run_id
                 ));
             }
-            chart_out = active_run.charts.first().cloned();
+            result_run = review_target.clone();
+            chart_out = review_target.charts.first().cloned();
         }
         AnalysisActionKind::SwitchPresentationCurrency => Box::pin(async {
             // Presentation-only switch: NEVER alter holdings, quantities, or shocks!
@@ -4182,8 +4479,9 @@ async fn ask_analysis_inner(
                 .clone()
                 .unwrap_or_else(|| turn_disp_ccy.clone());
 
-            // If currently inspecting a comparison (and NOT reverting to original), re-render that
-            // comparison in the requested display currency without changing any financial inputs!
+            // If currently inspecting a comparison (and NOT reverting to original), re-render the
+            // ENTIRE persisted comparison set (all run_ids, matrix, ranking, active pair) in the
+            // requested display currency without changing any financial inputs!
             let active_cmp_view = if !wants_original {
                 input
                     .selection_context
@@ -4206,14 +4504,28 @@ async fn ask_analysis_inner(
                 None
             };
             if let Some(prev_view) = active_cmp_view {
-                if let (Some(base_r), Some(targ_r)) = (
-                    get_cached_analysis_run(state, owner_id, &prev_view.baseline_run_id).await?,
-                    get_cached_analysis_run(state, owner_id, &prev_view.target_run_id).await?,
-                ) {
-                    let cmp = compute_ordered_comparison(
-                        &base_r,
-                        &targ_r,
-                        &[],
+                let ids_to_load: Vec<String> = if prev_view.run_ids.len() >= 2 {
+                    prev_view.run_ids.clone()
+                } else {
+                    vec![
+                        prev_view.baseline_run_id.clone(),
+                        prev_view.target_run_id.clone(),
+                    ]
+                };
+                let mut loaded = Vec::new();
+                let mut stale_missing = Vec::new();
+                for rid in &ids_to_load {
+                    if let Some(r) = get_cached_analysis_run(state, owner_id, rid).await? {
+                        loaded.push(r);
+                    } else {
+                        stale_missing.push(rid.clone());
+                    }
+                }
+                if loaded.len() >= 2 {
+                    let cmp = compute_comparison_set(
+                        &loaded,
+                        Some(&prev_view.baseline_run_id),
+                        Some(&prev_view.target_run_id),
                         &CompareRequestOptions {
                             display_currency: Some(new_ccy.clone()),
                             top_n: prev_view.top_n,
@@ -4226,11 +4538,18 @@ async fn ask_analysis_inner(
                             } else {
                                 "holding".to_string()
                             },
-                            factor_method: "direct".to_string(),
+                            factor_method: prev_view
+                                .factor_method
+                                .clone()
+                                .unwrap_or_else(|| "direct".to_string()),
                             expand_other: prev_view.expand_other,
                             swap: false,
                             selected_mark_id: prev_view.selected_mark_id.clone(),
                             existing_comparison_id: Some(prev_view.comparison_id.clone()),
+                            comparison_mode: prev_view.comparison_mode.clone(),
+                            sort_metric: prev_view.sort_metric.clone(),
+                            asks_why_interaction: false,
+                            stale_or_missing_run_ids: stale_missing,
                             lang: lang.clone(),
                         },
                     )?;
@@ -4248,7 +4567,7 @@ async fn ask_analysis_inner(
                     }
                     chart_out = out_charts.first().cloned().or(Some(cmp.chart.clone()));
                     charts_out = out_charts;
-                    comparison_out = Some(cmp);
+                    comparison_out = Some(Box::new(cmp));
                     thread.active_currency = new_ccy;
                     return Ok::<(), ApiError>(());
                 }
@@ -4659,7 +4978,7 @@ async fn ask_analysis_inner(
                     };
                     facts = cmp.facts.clone();
                     chart_out = child.charts.first().cloned().or(Some(cmp.chart.clone()));
-                    comparison_out = Some(cmp);
+                    comparison_out = Some(Box::new(cmp));
                 }
                 BranchCellOutcome::LockedAxes { locked_axes, cell } => {
                     op_kind = AnalysisOperationKind::ExplainOrVisualize;
@@ -4868,6 +5187,7 @@ async fn ask_analysis_inner(
                 let pinned_date = base_run
                     .requested_as_of_date
                     .as_deref()
+                    .or(base_run.effective_pricing_date.as_deref())
                     .or(base_run.effective_factor_date.as_deref())
                     .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
                 let outcome = Box::pin(evaluate_shocks_for_portfolio(
@@ -5050,7 +5370,7 @@ async fn ask_analysis_inner(
                 }
                 chart_out = Some(primary_chart);
                 charts_out = out_charts;
-                comparison_out = Some(cmp);
+                comparison_out = Some(Box::new(cmp));
             }
             Ok::<(), ApiError>(())
         })
@@ -5433,6 +5753,16 @@ async fn ask_analysis_inner(
                 }
 
                 if let Some(baseline_run) = baseline_opt {
+                    let eff_group_by = if !parsed.selected_factors.is_empty()
+                        && parsed.group_by.is_none()
+                    {
+                        "factor".to_string()
+                    } else {
+                        parsed
+                            .group_by
+                            .clone()
+                            .unwrap_or_else(|| "holding".to_string())
+                    };
                     let cmp_opts = CompareRequestOptions {
                         display_currency: Some(disp_ccy.clone()),
                         top_n: parsed.top_n,
@@ -5440,10 +5770,7 @@ async fn ask_analysis_inner(
                             .ranking_mode
                             .clone()
                             .unwrap_or_else(|| "abs_delta".to_string()),
-                        group_by: parsed
-                            .group_by
-                            .clone()
-                            .unwrap_or_else(|| "holding".to_string()),
+                        group_by: eff_group_by.clone(),
                         factor_method: parsed
                             .factor_method
                             .clone()
@@ -5452,6 +5779,10 @@ async fn ask_analysis_inner(
                         swap: parsed.swap_comparison,
                         selected_mark_id: eff_selected_id.clone(),
                         existing_comparison_id: existing_cmp_id,
+                        comparison_mode: parsed.comparison_mode.clone(),
+                        sort_metric: parsed.sort_metric.clone(),
+                        asks_why_interaction: parsed.asks_why_interaction,
+                        stale_or_missing_run_ids: Vec::new(),
                         lang: lang.clone(),
                     };
                     let cmp =
@@ -5460,8 +5791,14 @@ async fn ask_analysis_inner(
                         upsert_thread_comparison(&mut thread, pv.clone());
                     }
 
-                    // Single-mark drilldown (e.g., clicking NVDA -> "Why did NVDA get worse while the whole book improved?")
-                    let single_mark_target: Option<String> = if input
+                    // Single-mark drilldown (e.g., clicking NVDA -> "Why did NVDA get worse?", or
+                    // asking "How much of the change vs original was due to USD/JPY?")
+                    let single_mark_target: Option<String> = if !parsed.selected_factors.is_empty()
+                        && parsed.top_n.is_none()
+                        && !parsed.include_other
+                    {
+                        Some(format!("factor:{}", parsed.selected_factors[0]))
+                    } else if input
                         .selection_context
                         .as_ref()
                         .and_then(|sc| sc.mark_type.as_deref())
@@ -5580,7 +5917,7 @@ async fn ask_analysis_inner(
                     result_run = target_run;
                     chart_out = out_charts.first().cloned();
                     charts_out = out_charts;
-                    comparison_out = Some(cmp);
+                    comparison_out = Some(Box::new(cmp));
                 }
             }
 
@@ -5660,7 +5997,7 @@ async fn ask_analysis_inner(
             Ok::<(), ApiError>(())
         })
         .await?,
-        AnalysisActionKind::EditShocks => {
+        AnalysisActionKind::EditShocks => Box::pin(async {
             op_kind = AnalysisOperationKind::Branch;
             let mut overrides = parsed.factor_overrides.clone();
             let deltas = parsed.factor_deltas.clone();
@@ -5777,13 +6114,15 @@ async fn ask_analysis_inner(
                 }
                 chart_out = out_charts.first().cloned().or(Some(cmp.chart.clone()));
                 charts_out = out_charts;
-                comparison_out = Some(cmp);
+                comparison_out = Some(Box::new(cmp));
             } else {
                 chart_out = child.charts.first().cloned();
                 answer_md = format!("Created immutable child branch `{}`.", child.run_id);
             }
-        }
-        AnalysisActionKind::GenerateSensitivityHeatmap => {
+            Ok::<(), ApiError>(())
+        })
+        .await?,
+        AnalysisActionKind::GenerateSensitivityHeatmap => Box::pin(async {
             op_kind = AnalysisOperationKind::Branch;
             let xf = parsed.heatmap_x_factor.as_deref().unwrap_or("USDJPY");
             let xr = parsed.heatmap_x_range_pct.unwrap_or((-10.0, 10.0, 5.0));
@@ -5811,7 +6150,141 @@ async fn ask_analysis_inner(
             );
             result_run = child;
             chart_out = Some(hm_chart);
-        }
+            Ok::<(), ApiError>(())
+        })
+        .await?,
+        AnalysisActionKind::CompleteMatrixCell => Box::pin(async {
+            // Explicitly create the single missing cell in a 2×2 Portfolio × Market-Assumptions
+            // comparison grid (strictly $0, idempotent via request_id or signature match).
+            let prev_view = input
+                .selection_context
+                .as_ref()
+                .and_then(|sc| sc.comparison_id.as_deref())
+                .and_then(|cid| thread.comparisons.iter().find(|c| c.comparison_id == cid))
+                .or_else(|| thread.comparisons.last())
+                .cloned();
+            let base_runs: Vec<AnalysisRunRecord> = if let Some(ref pv) = prev_view {
+                let ids = if pv.run_ids.len() >= 2 {
+                    pv.run_ids.clone()
+                } else {
+                    vec![pv.baseline_run_id.clone(), pv.target_run_id.clone()]
+                };
+                load_thread_runs(state, owner_id, &ids).await
+            } else {
+                load_thread_runs(state, owner_id, &thread.run_ids)
+                    .await
+                    .into_iter()
+                    .filter(|r| {
+                        matches!(r.analysis_kind, AnalysisKind::Stress | AnalysisKind::WhatIf)
+                    })
+                    .collect()
+            };
+            let matrix_opt = build_matched_matrix(&base_runs, &turn_disp_ccy, &lang);
+            let missing_offer = matrix_opt.as_ref().and_then(|m| {
+                m.cells
+                    .iter()
+                    .find_map(|c| c.missing_offer.as_ref())
+                    .cloned()
+            });
+            if let Some(offer) = missing_offer {
+                let shock_parent =
+                    get_cached_analysis_run(state, owner_id, &offer.parent_run_id).await?;
+                let port_source =
+                    get_cached_analysis_run(state, owner_id, &offer.portfolio_source_run_id)
+                        .await?;
+                if let (Some(sp), Some(ps)) = (shock_parent, port_source) {
+                    op_kind = AnalysisOperationKind::Branch;
+                    let completed = Box::pin(complete_matrix_cell_run(
+                        state,
+                        owner_id,
+                        &sp,
+                        &ps,
+                        input.request_id.as_deref(),
+                        None,
+                        &lang,
+                    ))
+                    .await?;
+                    let child = *completed.child;
+                    assumption_diff = completed.diff;
+                    result_run = child.clone();
+                    let mut all_runs = base_runs;
+                    if !all_runs.iter().any(|r| r.run_id == child.run_id) {
+                        all_runs.push(child.clone());
+                    }
+                    let cmp = compute_comparison_set(
+                        &all_runs,
+                        None,
+                        None,
+                        &CompareRequestOptions {
+                            display_currency: Some(turn_disp_ccy.clone()),
+                            comparison_mode: Some("matrix_2x2".to_string()),
+                            existing_comparison_id: prev_view.map(|p| p.comparison_id),
+                            lang: lang.clone(),
+                            ..Default::default()
+                        },
+                    )?;
+                    if let Some(ref pv) = cmp.persisted_view {
+                        upsert_thread_comparison(&mut thread, pv.clone());
+                    }
+                    let prefix = if lang == "ja" {
+                        format!(
+                            "欠損ケース **{}**（`{}`）を{}しました（$0・ロック維持: `{}`）。\n\n",
+                            child.branch_label,
+                            child.run_id,
+                            if completed.idempotent_hit {
+                                "既存の一致ランから再利用"
+                            } else {
+                                "作成"
+                            },
+                            if child.locked_factors.is_empty() {
+                                "なし".to_string()
+                            } else {
+                                child.locked_factors.join(", ")
+                            }
+                        )
+                    } else {
+                        format!(
+                            "{} missing matched case **{}** (`{}`, $0, preserved locks: `{}`).\n\n",
+                            if completed.idempotent_hit {
+                                "Reused existing matching run for"
+                            } else {
+                                "Created single missing matched case"
+                            },
+                            child.branch_label,
+                            child.run_id,
+                            if child.locked_factors.is_empty() {
+                                "none".to_string()
+                            } else {
+                                child.locked_factors.join(", ")
+                            }
+                        )
+                    };
+                    answer_md = format!("{prefix}{}", cmp.summary_markdown);
+                    facts = cmp.facts.clone();
+                    let primary = cmp
+                        .holdings_chart
+                        .clone()
+                        .unwrap_or_else(|| cmp.chart.clone());
+                    chart_out = Some(primary.clone());
+                    charts_out = vec![primary];
+                    comparison_out = Some(Box::new(cmp));
+                } else {
+                    answer_md = if lang == "ja" {
+                        "欠損ケースの作成元となる親ランが見つかりませんでした。".to_string()
+                    } else {
+                        "Could not locate the source portfolio and shock runs required to complete the missing cell.".to_string()
+                    };
+                }
+            } else {
+                answer_md = if lang == "ja" {
+                    "現在の比較マトリクスに欠損セルはありません（新規ラン作成なし・$0）。".to_string()
+                } else {
+                    "No missing cell remains in the active comparison matrix (0 runs created, $0).".to_string()
+                };
+            }
+            Ok::<(), ApiError>(())
+        })
+        .await?,
         AnalysisActionKind::CompareRuns => Box::pin(async {
             let all_stress: Vec<AnalysisRunRecord> =
                 load_thread_runs(state, owner_id, &thread.run_ids)
@@ -5822,70 +6295,119 @@ async fn ask_analysis_inner(
                     })
                     .collect();
 
-            // Free follow-ups on an existing persisted comparison: "swap cases", "expand Other"
-            let mut base_target_pair: Option<(AnalysisRunRecord, AnalysisRunRecord, Vec<AnalysisRunRecord>, Option<String>)> = None;
-            if (parsed.swap_comparison || parsed.expand_other) && parsed.secondary_run_ids.is_empty() {
-                let prev_view = input
-                    .selection_context
-                    .as_ref()
-                    .and_then(|sc| sc.comparison_id.as_deref())
-                    .and_then(|cid| thread.comparisons.iter().find(|c| c.comparison_id == cid))
-                    .or_else(|| thread.comparisons.last())
-                    .cloned();
-                if let Some(pv) = prev_view {
-                    if let (Some(b), Some(t)) = (
-                        get_cached_analysis_run(state, owner_id, &pv.baseline_run_id).await?,
-                        get_cached_analysis_run(state, owner_id, &pv.target_run_id).await?,
-                    ) {
-                        base_target_pair = Some((b, t, Vec::new(), Some(pv.comparison_id)));
+            // Resolve persisted comparison view first when user swaps, expands Other, asks about
+            // interaction, passes comparison_id, or asks a follow-up ranking/matrix question so
+            // a newer branch (like E) NEVER silently joins the user's chosen comparison set!
+            let prev_view = input
+                .selection_context
+                .as_ref()
+                .and_then(|sc| sc.comparison_id.as_deref())
+                .and_then(|cid| thread.comparisons.iter().find(|c| c.comparison_id == cid))
+                .or_else(|| {
+                    if parsed.swap_comparison
+                        || parsed.expand_other
+                        || parsed.asks_why_interaction
+                    {
+                        thread.comparisons.last()
+                    } else if let Some(req_n) = parsed.requested_case_count {
+                        thread
+                            .comparisons
+                            .iter()
+                            .rev()
+                            .find(|c| c.run_ids.len() == req_n)
+                    } else if parsed.comparison_mode.as_deref() == Some("matrix_2x2") {
+                        thread
+                            .comparisons
+                            .iter()
+                            .rev()
+                            .find(|c| c.run_ids.len() == 4 || c.comparison_mode.as_deref() == Some("matrix_2x2"))
+                    } else {
+                        None
                     }
-                }
-            }
+                })
+                .cloned();
 
-            if base_target_pair.is_none() {
-                let mut cmp_runs: Vec<AnalysisRunRecord> = Vec::new();
-                if !parsed.secondary_run_ids.is_empty() {
-                    for label in &parsed.secondary_run_ids {
-                        let picked = match label.as_str() {
-                            "A" | "original" => all_stress.first().cloned(),
-                            "B" | "last_edit" => all_stress.get(1).cloned(),
-                            "C" | "gemini" => all_stress
-                                .iter()
-                                .rev()
-                                .find(|r| {
-                                    let l = r.branch_label.to_ascii_lowercase();
-                                    l.contains("gemini") || l.contains("review")
-                                })
-                                .cloned()
-                                .or_else(|| all_stress.get(2).cloned()),
-                            "D" => all_stress.get(3).cloned(),
-                            _ => all_stress.iter().find(|r| &r.run_id == label).cloned(),
-                        };
-                        if let Some(r) = picked {
+            let mut cmp_runs: Vec<AnalysisRunRecord> = Vec::new();
+            let mut explicit_base_id: Option<String> = None;
+            let mut explicit_targ_id: Option<String> = None;
+            let mut existing_cmp_id: Option<String> = None;
+            let mut stale_missing: Vec<String> = Vec::new();
+
+            if !parsed.secondary_run_ids.is_empty() {
+                for label in &parsed.secondary_run_ids {
+                    let picked = match label.as_str() {
+                        "A" | "original" => all_stress.first().cloned(),
+                        "B" | "last_edit" => all_stress.get(1).cloned(),
+                        "C" | "gemini" => all_stress
+                            .iter()
+                            .rev()
+                            .find(|r| {
+                                let l = r.branch_label.to_ascii_lowercase();
+                                l.contains("gemini") || l.contains("review")
+                            })
+                            .cloned()
+                            .or_else(|| all_stress.get(2).cloned()),
+                        "D" => all_stress.get(3).cloned(),
+                        _ => all_stress.iter().find(|r| &r.run_id == label).cloned(),
+                    };
+                    if let Some(r) = picked {
+                        if !cmp_runs.iter().any(|x| x.run_id == r.run_id) {
                             cmp_runs.push(r);
                         }
                     }
                 }
-                if cmp_runs.len() < 2 {
-                    cmp_runs = all_stress;
+                if cmp_runs.len() == 2 {
+                    explicit_base_id = Some(cmp_runs[0].run_id.clone());
+                    explicit_targ_id = Some(cmp_runs[1].run_id.clone());
                 }
-                if cmp_runs.len() >= 2 {
-                    let b = cmp_runs[0].clone();
-                    let t = cmp_runs.last().unwrap().clone();
-                    let extras = if cmp_runs.len() > 2 {
-                        cmp_runs[1..cmp_runs.len() - 1].to_vec()
+            } else if let Some(ref pv) = prev_view {
+                existing_cmp_id = Some(pv.comparison_id.clone());
+                let ids = if pv.run_ids.len() >= 2 {
+                    pv.run_ids.clone()
+                } else {
+                    vec![pv.baseline_run_id.clone(), pv.target_run_id.clone()]
+                };
+                for rid in &ids {
+                    if let Some(r) = get_cached_analysis_run(state, owner_id, rid).await? {
+                        cmp_runs.push(r);
                     } else {
-                        Vec::new()
-                    };
-                    base_target_pair = Some((b, t, extras, None));
+                        stale_missing.push(rid.clone());
+                    }
+                }
+                if parsed.swap_comparison || parsed.expand_other {
+                    explicit_base_id = Some(pv.baseline_run_id.clone());
+                    explicit_targ_id = Some(pv.target_run_id.clone());
                 }
             }
 
-            if let Some((base_r, targ_r, extras, existing_id)) = base_target_pair {
-                let cmp = compute_ordered_comparison(
-                    &base_r,
-                    &targ_r,
-                    &extras,
+            if cmp_runs.len() < 2 {
+                if let Some(req_n) = parsed.requested_case_count {
+                    if all_stress.len() >= req_n && req_n >= 2 {
+                        cmp_runs = all_stress.iter().take(req_n).cloned().collect();
+                    } else {
+                        cmp_runs = all_stress.clone();
+                    }
+                } else if parsed.comparison_mode.as_deref() == Some("matrix_2x2")
+                    && all_stress.len() > 4
+                {
+                    // Prefer the primary 4-case matched grid (A..D) rather than absorbing a 5th exit branch E!
+                    let first_four: Vec<AnalysisRunRecord> =
+                        all_stress.iter().take(4).cloned().collect();
+                    if build_matched_matrix(&first_four, &turn_disp_ccy, &lang).is_some() {
+                        cmp_runs = first_four;
+                    } else {
+                        cmp_runs = all_stress.iter().take(6).cloned().collect();
+                    }
+                } else {
+                    cmp_runs = all_stress.iter().take(6).cloned().collect();
+                }
+            }
+
+            if cmp_runs.len() >= 2 {
+                let cmp = compute_comparison_set(
+                    &cmp_runs,
+                    explicit_base_id.as_deref(),
+                    explicit_targ_id.as_deref(),
                     &CompareRequestOptions {
                         display_currency: Some(turn_disp_ccy.clone()),
                         top_n: parsed.top_n,
@@ -5904,7 +6426,20 @@ async fn ask_analysis_inner(
                         expand_other: parsed.expand_other,
                         swap: parsed.swap_comparison,
                         selected_mark_id: eff_selected_id.clone(),
-                        existing_comparison_id: if parsed.swap_comparison { None } else { existing_id },
+                        existing_comparison_id: if parsed.swap_comparison {
+                            None
+                        } else {
+                            existing_cmp_id
+                        },
+                        comparison_mode: parsed.comparison_mode.clone().or_else(|| {
+                            prev_view.as_ref().and_then(|p| p.comparison_mode.clone())
+                        }),
+                        sort_metric: parsed
+                            .sort_metric
+                            .clone()
+                            .or_else(|| prev_view.as_ref().and_then(|p| p.sort_metric.clone())),
+                        asks_why_interaction: parsed.asks_why_interaction,
+                        stale_or_missing_run_ids: stale_missing,
                         lang: lang.clone(),
                     },
                 )?;
@@ -5934,7 +6469,7 @@ async fn ask_analysis_inner(
                 }
                 chart_out = out_charts.first().cloned();
                 charts_out = out_charts;
-                comparison_out = Some(cmp);
+                comparison_out = Some(Box::new(cmp));
             } else {
                 answer_md = if lang == "ja" {
                     "比較するには少なくとも2つのストレス分岐ランが必要です。".to_string()
@@ -5981,7 +6516,7 @@ async fn ask_analysis_inner(
                 answer_md = format_deterministic_diagnostics_markdown(&diags, &quote, &lang);
             }
         }
-        AnalysisActionKind::ReviewAndRerun => {
+        AnalysisActionKind::ReviewAndRerun => Box::pin(async {
             op_kind = AnalysisOperationKind::ReviewAndRerun;
             let (rev, child_opt, cmp_opt) = Box::pin(execute_review_and_rerun(
                 state,
@@ -5991,12 +6526,36 @@ async fn ask_analysis_inner(
                 &parsed.locked_factors,
                 input.allow_search,
                 input.max_approved_cost_usd,
+                Some(&turn_disp_ccy),
                 &lang,
             ))
             .await?;
             actual_cost_usd = rev.actual_cost_usd;
             state.remember_run_review(&active_run.run_id, rev.clone());
             if let Some(child) = child_opt {
+                // Check whether another portfolio variant exists in this thread so we honestly
+                // explain that a new matched pair would be needed to compare across books under
+                // this newly reviewed shock set (never overwriting the original 2×2 grid!).
+                let th_runs = load_thread_runs(state, owner_id, &thread.run_ids).await;
+                let other_port_run = th_runs.iter().find(|r| {
+                    matches!(r.analysis_kind, AnalysisKind::Stress | AnalysisKind::WhatIf)
+                        && !holdings_economically_equal(&r.holdings_weights, &child.holdings_weights)
+                });
+                let missing_pair_note = if let Some(other) = other_port_run {
+                    if lang == "ja" {
+                        format!(
+                            "\n> *注記（マッチド比較）:* このレビュー代替案（`{}`）は元の2×2グリッドを上書きせず独立した分岐として保存しました。別のポートフォリオ構成（**{}**、`{}`）とこの新ショック前提で並べて比較するには、対応する1件の欠損ケースを追加実行する必要があります（$0）。\n",
+                            child.run_id, other.branch_label, other.run_id
+                        )
+                    } else {
+                        format!(
+                            "\n> *Matched-pair note:* This reviewed alternative (`{}`) is saved as a separate labeled branch without replacing your original comparison grid. Because another portfolio version (**{}**, `{}`) exists in this thread, a new matched pair under these reviewed shocks is currently missing and can be run separately ($0, zero AI).\n",
+                            child.run_id, other.branch_label, other.run_id
+                        )
+                    }
+                } else {
+                    String::new()
+                };
                 result_run = child.clone();
                 assumption_diff = child.assumption_diff.clone();
                 if let Some(cmp) = cmp_opt {
@@ -6004,7 +6563,7 @@ async fn ask_analysis_inner(
                         upsert_thread_comparison(&mut thread, pv.clone());
                     }
                     answer_md = format!(
-                        "{}\n\n### One-Step Rerun Outcome (`{}`)\n{}",
+                        "{}\n\n### One-Step Rerun Outcome (`{}`)\n{}{missing_pair_note}",
                         format_review_markdown(&rev, &lang),
                         child.run_id,
                         cmp.summary_markdown
@@ -6019,7 +6578,7 @@ async fn ask_analysis_inner(
                     }
                     chart_out = out_charts.first().cloned().or(Some(cmp.chart.clone()));
                     charts_out = out_charts;
-                    comparison_out = Some(cmp);
+                    comparison_out = Some(Box::new(cmp));
                 }
             } else {
                 answer_md = format!(
@@ -6029,7 +6588,9 @@ async fn ask_analysis_inner(
                 );
             }
             review_out = Some(rev);
-        }
+            Ok::<(), ApiError>(())
+        })
+        .await?,
         AnalysisActionKind::RunOptimization | AnalysisActionKind::RelaxOptimizationHypothetical => Box::pin(async {
             op_kind = AnalysisOperationKind::Branch;
             let goal = match parsed.goal.as_deref().unwrap_or("min_volatility") {
@@ -6494,6 +7055,7 @@ pub async fn execute_review_and_rerun(
     extra_locks: &[String],
     allow_search: bool,
     max_approved_cost_usd: Option<f64>,
+    display_currency: Option<&str>,
     lang: &str,
 ) -> std::result::Result<
     (
@@ -6533,7 +7095,9 @@ pub async fn execute_review_and_rerun(
                     lang,
                 ))
                 .await?;
-                let cmp = compare_analysis_runs_impl(&[parent.clone(), child.clone()], None, lang)?;
+                let eff_ccy = display_currency.or(Some(parent.reporting_currency.as_str()));
+                let cmp =
+                    compare_analysis_runs_impl(&[parent.clone(), child.clone()], eff_ccy, lang)?;
                 return Ok((rev, Some(child), Some(cmp)));
             }
         }

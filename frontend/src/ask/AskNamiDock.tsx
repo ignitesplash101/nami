@@ -42,6 +42,7 @@ import {
   type AnalysisThreadRecord,
   type AskAnalysisResponse,
   type DeterministicDiagnostic,
+  type MissingCaseOffer,
   type SelectionContext,
   type SensitivityHeatmapCell
 } from "./askApi";
@@ -54,8 +55,12 @@ export interface AskDeepLinkSpec {
   cmpId?: string | null;
   baseRunId?: string | null;
   targetRunId?: string | null;
+  runIds?: string[] | null;
   ccy?: string | null;
   cmpTab?: string | null;
+  cmpFm?: string | null;
+  cmpMode?: string | null;
+  cmpMetric?: string | null;
   expandOther?: boolean;
   markId?: string | null;
 }
@@ -84,6 +89,16 @@ export interface AskNamiDockProps {
 }
 
 function scenarioHoldingsWeights(res: ScenarioResult): Record<string, number> {
+  const fromRes = (res as unknown as { portfolio_holdings?: Record<string, number> | null }).portfolio_holdings;
+  if (fromRes && typeof fromRes === "object") {
+    const valid: Record<string, number> = {};
+    for (const [k, v] of Object.entries(fromRes)) {
+      if (k && typeof v === "number" && Number.isFinite(v) && Math.abs(v) > 1e-9) {
+        valid[k] = v;
+      }
+    }
+    if (Object.keys(valid).length > 0) return valid;
+  }
   const out: Record<string, number> = {};
   const byTk = res.portfolio_pnl?.by_ticker_total ?? {};
   const keys = Object.keys(byTk).filter((k) => k && !k.startsWith("__"));
@@ -142,6 +157,8 @@ export function AskNamiDock({
   const reqSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const handledLaunchRef = useRef<number>(0);
+  const restoredDeepLinkKeyRef = useRef<string | null>(null);
+  const prevLangRef = useRef(lang);
 
   const beginRequest = useCallback(() => {
     abortRef.current?.abort();
@@ -209,16 +226,36 @@ export function AskNamiDock({
           setOrDel("cmp", cmp.comparison_id);
           setOrDel("base", cmp.baseline_run_id);
           setOrDel("target", cmp.target_run_id);
+          const allIds = cmp.ordered_run_ids && cmp.ordered_run_ids.length >= 2 ? cmp.ordered_run_ids : null;
+          setOrDel("runs", allIds && allIds.length >= 3 ? allIds.join(",") : null);
           setOrDel("ccy", cmp.reporting_currency);
           setOrDel("cmp_tab", cmp.persisted_view?.active_tab ?? "holdings");
+          setOrDel(
+            "cmp_fm",
+            cmp.persisted_view?.factor_method === "shapley" ? "shapley" : null
+          );
+          setOrDel(
+            "cmp_mode",
+            cmp.comparison_mode && cmp.comparison_mode !== "pairwise" ? cmp.comparison_mode : null
+          );
+          setOrDel(
+            "cmp_metric",
+            cmp.persisted_view?.sort_metric && cmp.persisted_view.sort_metric !== "smallest_loss"
+              ? cmp.persisted_view.sort_metric
+              : null
+          );
           setOrDel("expand", cmp.persisted_view?.expand_other ? "1" : null);
           setOrDel("mark", selectedMark ?? cmp.persisted_view?.selected_mark_id ?? null);
         } else {
           setOrDel("cmp", null);
           setOrDel("base", null);
           setOrDel("target", null);
+          setOrDel("runs", null);
           setOrDel("ccy", null);
           setOrDel("cmp_tab", null);
+          setOrDel("cmp_fm", null);
+          setOrDel("cmp_mode", null);
+          setOrDel("cmp_metric", null);
           setOrDel("expand", null);
           setOrDel("mark", null);
         }
@@ -321,7 +358,7 @@ export function AskNamiDock({
     [beginRequest, syncUrlParams]
   );
 
-  // Sync browser Back/Forward navigation on ?analysis=&run=&chart=
+  // Sync browser Back/Forward navigation on ?analysis=&run=&chart=&cmp=&runs=...
   useEffect(() => {
     if (!isOpen) return;
     const onPop = () => {
@@ -329,11 +366,43 @@ export function AskNamiDock({
       const a = params.get("analysis");
       const r = params.get("run");
       const c = params.get("chart");
-      if (a) void hydrateThread(a, r, c, false);
+      const cmpId = params.get("cmp");
+      const base = params.get("base");
+      const target = params.get("target");
+      const runsRaw = params.get("runs");
+      const runIds = runsRaw ? runsRaw.split(",").filter(Boolean) : undefined;
+      const cmpTab = params.get("cmp_tab");
+      const exp = params.get("expand");
+      void (async () => {
+        if (a) await hydrateThread(a, r, c, false);
+        if (cmpId || (base && target) || (runIds && runIds.length >= 2)) {
+          try {
+            const cmp = await compareAnalysesApi({
+              comparison_id: cmpId ?? null,
+              baseline_run_id: base ?? null,
+              target_run_id: target ?? null,
+              run_ids: runIds,
+              analysis_id: a ?? null,
+              reporting_currency: params.get("ccy") ?? null,
+              group_by: cmpTab === "factors" ? "factor" : "holding",
+              factor_method: params.get("cmp_fm") === "shapley" ? "shapley" : "direct",
+              comparison_mode: (params.get("cmp_mode") as "pairwise" | "multi_case" | "matrix_2x2" | null) ?? null,
+              sort_metric: (params.get("cmp_metric") as "smallest_loss" | "largest_loss" | "signed_pnl" | null) ?? null,
+              expand_other: exp === "1" || exp === "other",
+              selected_mark_id: params.get("mark") ?? null,
+              persist: false,
+              language: lang
+            });
+            applyComparisonResponse(cmp, cmpTab === "factors", false);
+          } catch {
+            // Leave thread state intact if comparison expired
+          }
+        }
+      })();
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [isOpen, hydrateThread]);
+  }, [isOpen, hydrateThread, applyComparisonResponse, lang]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -342,25 +411,49 @@ export function AskNamiDock({
       .catch(() => {});
   }, [isOpen]);
 
+  // Restore boot deep-link ONCE per distinct URL spec so creating new branches or toggling language
+  // never re-runs initial restore and clobbers the user's current view!
   useEffect(() => {
     if (!isOpen || !initialDeepLink) return;
-    const { analysisId, runId, chartId, cmpId, baseRunId, targetRunId, ccy, cmpTab, expandOther, markId } = initialDeepLink;
-    if (!analysisId && !cmpId && !(baseRunId && targetRunId)) return;
+    const {
+      analysisId,
+      runId,
+      chartId,
+      cmpId,
+      baseRunId,
+      targetRunId,
+      runIds,
+      ccy,
+      cmpTab,
+      cmpFm,
+      cmpMode,
+      cmpMetric,
+      expandOther,
+      markId
+    } = initialDeepLink;
+    if (!analysisId && !cmpId && !(baseRunId && targetRunId) && !(runIds && runIds.length >= 2)) return;
+    const dlKey = JSON.stringify([analysisId, runId, chartId, cmpId, baseRunId, targetRunId, runIds, ccy, cmpTab, cmpFm, cmpMode, cmpMetric, expandOther, markId]);
+    if (restoredDeepLinkKeyRef.current === dlKey) return;
+    restoredDeepLinkKeyRef.current = dlKey;
     let cancelled = false;
     void (async () => {
       if (analysisId) {
         await hydrateThread(analysisId, runId, chartId, false);
       }
       if (cancelled) return;
-      if (cmpId || (baseRunId && targetRunId)) {
+      if (cmpId || (baseRunId && targetRunId) || (runIds && runIds.length >= 2)) {
         try {
           const cmp = await compareAnalysesApi({
             comparison_id: cmpId ?? null,
             baseline_run_id: baseRunId ?? null,
             target_run_id: targetRunId ?? null,
+            run_ids: runIds ?? undefined,
             analysis_id: analysisId ?? null,
             reporting_currency: ccy ?? null,
             group_by: cmpTab === "factors" ? "factor" : "holding",
+            factor_method: cmpFm === "shapley" ? "shapley" : "direct",
+            comparison_mode: (cmpMode as "pairwise" | "multi_case" | "matrix_2x2" | null) ?? null,
+            sort_metric: (cmpMetric as "smallest_loss" | "largest_loss" | "signed_pnl" | null) ?? null,
             expand_other: Boolean(expandOther),
             selected_mark_id: markId ?? null,
             persist: false,
@@ -380,6 +473,51 @@ export function AskNamiDock({
       cancelled = true;
     };
   }, [isOpen, initialDeepLink, hydrateThread, applyComparisonResponse, lang]);
+
+  const latestComparisonRef = useRef(activeComparison);
+  latestComparisonRef.current = activeComparison;
+  const latestChartRef = useRef(activeChart);
+  latestChartRef.current = activeChart;
+  const applyComparisonRef = useRef(applyComparisonResponse);
+  applyComparisonRef.current = applyComparisonResponse;
+
+  // Re-localize active persisted comparison cleanly at $0 when UI language toggles (EN <-> JA)
+  useEffect(() => {
+    if (!isOpen) return;
+    if (prevLangRef.current === lang) return;
+    prevLangRef.current = lang;
+    const curCmp = latestComparisonRef.current;
+    if (!curCmp) return;
+    const br = latestChartRef.current?.comparison_bridge;
+    let cancelled = false;
+    void compareAnalysesApi({
+      comparison_id: curCmp.comparison_id ?? null,
+      run_ids:
+        curCmp.ordered_run_ids && curCmp.ordered_run_ids.length >= 2
+          ? curCmp.ordered_run_ids
+          : undefined,
+      baseline_run_id: curCmp.baseline_run_id ?? null,
+      target_run_id: curCmp.target_run_id ?? null,
+      analysis_id: curCmp.analysis_id,
+      reporting_currency: curCmp.reporting_currency,
+      group_by: br?.active_group_by === "factor" ? "factor" : "holding",
+      factor_method: br?.active_factor_method === "shapley" ? "shapley" : "direct",
+      expand_other: Boolean(br?.other_expanded),
+      comparison_mode: (curCmp.comparison_mode as "pairwise" | "multi_case" | "matrix_2x2" | null) ?? null,
+      sort_metric:
+        (curCmp.persisted_view?.sort_metric as "smallest_loss" | "largest_loss" | "signed_pnl" | null) ??
+        null,
+      persist: false,
+      language: lang
+    })
+      .then((cmp) => {
+        if (!cancelled) applyComparisonRef.current(cmp, br?.active_group_by === "factor", false);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [lang, isOpen]);
 
   // Promote client-side CompareArea / ResultsPanel "Explain change" launch into durable server comparison
   useEffect(() => {
@@ -532,9 +670,21 @@ export function AskNamiDock({
     setError(null);
     setPendingQuote(null);
     setPendingLockBranch(null);
-    // Attach currently selected mark context automatically when prompt asks to explain/inspect without explicit override
+    // Attach currently selected mark context OR active persisted comparison context automatically
+    // so follow-up questions stay anchored to the user's chosen comparison set!
     const selCtx =
-      opts?.selectionContext !== undefined ? opts.selectionContext : activeSelection?.selectionContext ?? null;
+      opts?.selectionContext !== undefined
+        ? opts.selectionContext
+        : activeSelection?.selectionContext ??
+          (activeComparison
+            ? {
+                analysis_id: activeThread?.analysis_id ?? activeComparison.analysis_id,
+                run_id: activeRunId ?? activeComparison.target_run_id ?? null,
+                comparison_id: activeComparison.comparison_id ?? null,
+                baseline_run_id: activeComparison.baseline_run_id ?? null,
+                target_run_id: activeComparison.target_run_id ?? null
+              }
+            : null);
     const selCell =
       opts?.selectedCell ??
       (activeSelection?.cell ? ([activeSelection.cell.row_idx, activeSelection.cell.col_idx] as [number, number]) : null);
@@ -581,12 +731,14 @@ export function AskNamiDock({
       if (reqSeqRef.current !== seq) return;
       setActiveThread(updated.thread);
       setThreadRuns(updated.runs);
+      const keptCmp =
+        resp.comparison ?? (resp.operation_kind === "explain_or_visualize" ? activeComparison : null);
       syncUrlParams(
         resp.analysis_id,
         resp.run_id,
         nextCharts[0]?.chart_id ?? resp.chart_id ?? null,
         true,
-        resp.comparison ?? null,
+        keptCmp,
         resp.selection_context?.mark_id ?? null
       );
       const all = await listAnalyses();
@@ -825,8 +977,14 @@ export function AskNamiDock({
 
   async function handleComparisonViewChange(change: ComparisonViewChange) {
     const br = activeChart?.comparison_bridge;
-    const baseId = br?.baseline_run_id ?? activeComparison?.baseline_run_id;
-    const targId = br?.target_run_id ?? activeComparison?.target_run_id;
+    const baseId = change.baselineRunId ?? br?.baseline_run_id ?? activeComparison?.baseline_run_id;
+    const targId = change.targetRunId ?? br?.target_run_id ?? activeComparison?.target_run_id;
+    const orderedIds =
+      activeComparison?.ordered_run_ids && activeComparison.ordered_run_ids.length >= 2
+        ? activeComparison.ordered_run_ids
+        : br?.ordered_run_ids && br.ordered_run_ids.length >= 2
+          ? br.ordered_run_ids
+          : undefined;
     if (!baseId || !targId || busy) return;
     const { seq, signal } = beginRequest();
     setBusy(true);
@@ -838,9 +996,26 @@ export function AskNamiDock({
       (br?.active_factor_method === "shapley" ? "shapley" : "direct");
     const nextExpand = change.expandOther ?? Boolean(br?.other_expanded);
     const nextCcy = change.currency ?? activeChart?.reporting_currency ?? pinnedCurrency;
+    const nextMode =
+      change.comparisonMode ??
+      ((activeComparison?.comparison_mode ?? br?.comparison_mode) as
+        | "pairwise"
+        | "multi_case"
+        | "matrix_2x2"
+        | undefined) ??
+      null;
+    const nextMetric =
+      change.sortMetric ??
+      (activeComparison?.persisted_view?.sort_metric as
+        | "smallest_loss"
+        | "largest_loss"
+        | "signed_pnl"
+        | undefined) ??
+      null;
     try {
       const cmp = await compareAnalysesApi(
         {
+          run_ids: orderedIds,
           baseline_run_id: baseId,
           target_run_id: targId,
           comparison_id: change.swap ? null : br?.comparison_id ?? activeComparison?.comparison_id ?? null,
@@ -850,6 +1025,8 @@ export function AskNamiDock({
           factor_method: nextMethod,
           expand_other: nextExpand,
           swap: Boolean(change.swap),
+          comparison_mode: nextMode,
+          sort_metric: nextMetric,
           persist: true,
           language: lang
         },
@@ -860,6 +1037,69 @@ export function AskNamiDock({
     } catch (e) {
       if (signal.aborted || reqSeqRef.current !== seq) return;
       setError(e instanceof Error ? e.message : "Failed to update comparison view.");
+    } finally {
+      if (reqSeqRef.current === seq) setBusy(false);
+    }
+  }
+
+  async function handleRunMissingCase(offer: MissingCaseOffer) {
+    if (busy) return;
+    const { seq, signal } = beginRequest();
+    setBusy(true);
+    setError(null);
+    const reqId = `cell_${offer.parent_run_id}_${offer.portfolio_source_run_id}`;
+    try {
+      const res = await rerunAnalysisApi(
+        {
+          run_id: offer.parent_run_id,
+          mode: "complete_matrix_cell",
+          portfolio_source_run_id: offer.portfolio_source_run_id,
+          reporting_currency: pinnedCurrency,
+          request_id: reqId,
+          language: lang
+        },
+        signal
+      );
+      if (reqSeqRef.current !== seq) return;
+      const newRun = res.run;
+      const aid = newRun?.analysis_id ?? activeThread?.analysis_id ?? activeComparison?.analysis_id;
+      if (aid) {
+        const updated = await getAnalysisThread(aid, signal);
+        if (reqSeqRef.current !== seq) return;
+        setActiveThread(updated.thread);
+        setThreadRuns(updated.runs);
+      }
+      if (newRun) {
+        const prevIds =
+          (activeComparison?.ordered_run_ids && activeComparison.ordered_run_ids.length >= 2
+            ? activeComparison.ordered_run_ids
+            : null) ??
+          (activeChart?.comparison_bridge?.ordered_run_ids &&
+          activeChart.comparison_bridge.ordered_run_ids.length >= 2
+            ? activeChart.comparison_bridge.ordered_run_ids
+            : null) ??
+          (activeChart?.compared_run_ids && activeChart.compared_run_ids.length >= 2
+            ? activeChart.compared_run_ids
+            : null) ?? [offer.parent_run_id, offer.portfolio_source_run_id];
+        const nextIds = prevIds.includes(newRun.run_id) ? prevIds : [...prevIds, newRun.run_id];
+        const cmp = await compareAnalysesApi(
+          {
+            run_ids: nextIds,
+            comparison_id: activeComparison?.comparison_id ?? null,
+            analysis_id: aid ?? null,
+            reporting_currency: pinnedCurrency,
+            comparison_mode: "matrix_2x2",
+            persist: true,
+            language: lang
+          },
+          signal
+        );
+        if (reqSeqRef.current !== seq) return;
+        applyComparisonResponse(cmp, false, true);
+      }
+    } catch (e) {
+      if (signal.aborted || reqSeqRef.current !== seq) return;
+      setError(e instanceof Error ? e.message : "Failed to compute missing comparison case.");
     } finally {
       if (reqSeqRef.current === seq) setBusy(false);
     }
@@ -1144,7 +1384,13 @@ export function AskNamiDock({
                 onClick={() => {
                   setActiveChartIdx(idx);
                   setActiveSelection(null);
-                  syncUrlParams(activeThread?.analysis_id ?? null, activeRunId, ch.chart_id, false);
+                  syncUrlParams(
+                    activeThread?.analysis_id ?? null,
+                    activeRunId,
+                    ch.chart_id,
+                    false,
+                    activeComparison
+                  );
                 }}
               >
                 {ch.title.length > 26 ? `${ch.title.slice(0, 26)}…` : ch.title}
@@ -1167,6 +1413,7 @@ export function AskNamiDock({
             onCompareSelection={() => void submitPrompt("Why did my result change versus the original? Don't change my assumptions.")}
             onReviewSelection={() => void handleEstimateReview()}
             onChangeComparisonView={(ch) => void handleComparisonViewChange(ch)}
+            onRunMissingCase={(offer) => void handleRunMissingCase(offer)}
           />
         ) : null}
 

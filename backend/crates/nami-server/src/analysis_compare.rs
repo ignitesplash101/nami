@@ -11,12 +11,17 @@ use nami_core::analysis::{
     AnalysisChartSpec, AnalysisChartType, AnalysisComparisonResponse, AnalysisRunRecord,
     AnalysisRunSummary, AssumptionDiffRow, ChartDataPoint, ChartSeries, ComparisonBreakdownView,
     ComparisonBridgeChartMeta, ComparisonBridgeRow, ComparisonComparability, ComparisonFactorTerm,
-    PersistedComparisonView, TraceableCalculationRow, TraceableFact, WaterfallBarPoint,
-    ANALYSIS_CHART_SPEC_VERSION,
+    ComparisonMatrixView, ComparisonRankingSummary, MissingCaseOffer, PersistedComparisonView,
+    TraceableCalculationRow, TraceableFact, WaterfallBarPoint, ANALYSIS_CHART_SPEC_VERSION,
 };
+use nami_core::portfolio::is_usd_cash_ticker;
 use nami_core::universe::factor_by_name;
 use serde_json::Value;
 
+use crate::analysis_matrix::{
+    build_distinguishable_labels, build_matched_matrix, build_multi_case_headline_markdown,
+    build_ranking_summary, holdings_economically_equal, shocks_economically_equal,
+};
 use crate::analysis_service::{
     build_chart_spec_for_run, build_provenance, format_factor_val, format_money,
     format_signed_money, make_opaque_id, translate_run_amount,
@@ -29,7 +34,7 @@ pub struct CompareRequestOptions {
     pub top_n: Option<usize>,
     /// `"abs_delta" | "helped_most" | "hurt_most"`
     pub ranking_mode: String,
-    /// `"holding" | "factor"`
+    /// `"holding" | "factor" | "account"`
     pub group_by: String,
     /// `"direct" | "shapley"`
     pub factor_method: String,
@@ -37,6 +42,12 @@ pub struct CompareRequestOptions {
     pub swap: bool,
     pub selected_mark_id: Option<String>,
     pub existing_comparison_id: Option<String>,
+    /// `"pairwise" | "multi_case" | "matrix_2x2"` (auto-detected if None)
+    pub comparison_mode: Option<String>,
+    /// `"smallest_loss" | "largest_loss" | "signed_pnl"`
+    pub sort_metric: Option<String>,
+    pub asks_why_interaction: bool,
+    pub stale_or_missing_run_ids: Vec<String>,
     pub lang: String,
 }
 
@@ -52,8 +63,25 @@ impl Default for CompareRequestOptions {
             swap: false,
             selected_mark_id: None,
             existing_comparison_id: None,
+            comparison_mode: None,
+            sort_metric: None,
+            asks_why_interaction: false,
+            stale_or_missing_run_ids: Vec::new(),
             lang: "en".to_string(),
         }
+    }
+}
+
+/// True when a holding/factor delta is material at display precision (never flags sub-cent
+/// re-estimation noise or signed zero as a directional driver or contrarian mover).
+fn is_material_delta(delta_pct: f64, delta_reporting: Option<f64>, ccy: &str) -> bool {
+    if delta_pct.abs() < 1e-6 {
+        return false;
+    }
+    if let Some(rep) = delta_reporting {
+        rep.abs() >= minor_unit(ccy) * 0.5
+    } else {
+        true
     }
 }
 
@@ -133,17 +161,10 @@ fn build_run_summary(run: &AnalysisRunRecord, ccy: &str) -> AnalysisRunSummary {
     }
 }
 
-fn holdings_equal(a: &IndexMap<String, f64>, b: &IndexMap<String, f64>) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter()
-        .all(|(k, &va)| b.get(k).is_some_and(|&vb| (va - vb).abs() <= 1e-7))
-}
-
 struct ComparabilityContext<'a> {
     baseline: &'a AnalysisRunRecord,
     target: &'a AnalysisRunRecord,
+    extra_runs: &'a [AnalysisRunRecord],
     pnl_a: Option<f64>,
     pnl_b: Option<f64>,
     nav_a: Option<f64>,
@@ -152,15 +173,62 @@ struct ComparabilityContext<'a> {
     by_tk_b: &'a IndexMap<String, f64>,
     by_fac_a: &'a IndexMap<String, f64>,
     by_fac_b: &'a IndexMap<String, f64>,
+    matrix: Option<&'a ComparisonMatrixView>,
     lang: &'a str,
 }
 
 type PositionMetaTriple = (Option<String>, Option<String>, Option<String>);
 
+fn estimate_standalone_return_from_betas(
+    run: &AnalysisRunRecord,
+    ticker: &str,
+    target_shocks: &IndexMap<String, f64>,
+) -> Option<f64> {
+    let betas = run
+        .payload
+        .get("ticker_betas_rel")
+        .and_then(Value::as_object)?
+        .get(ticker)
+        .and_then(Value::as_object)?;
+    let mut sum = 0.0_f64;
+    let mut matched = false;
+    for (fk, bval) in betas {
+        if let (Some(beta), Some(&sh)) = (bval.as_f64(), target_shocks.get(fk)) {
+            sum += beta * sh;
+            matched = true;
+        }
+    }
+    if matched {
+        Some(sum)
+    } else {
+        None
+    }
+}
+
+fn find_counterfactual_asset_return(
+    runs: &[AnalysisRunRecord],
+    ticker: &str,
+    target_shocks: &IndexMap<String, f64>,
+) -> Option<f64> {
+    for r in runs {
+        if shocks_economically_equal(&r.factor_shocks, target_shocks) {
+            let w = r.holdings_weights.get(ticker).copied().unwrap_or(0.0);
+            if w.abs() > 1e-9 {
+                let by_tk = run_map_f64(r, "by_ticker_total");
+                if let Some(&c) = by_tk.get(ticker) {
+                    return Some(c / w);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparability {
     let ComparabilityContext {
         baseline,
         target,
+        extra_runs,
         pnl_a,
         pnl_b,
         nav_a,
@@ -169,6 +237,7 @@ fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparabili
         by_tk_b,
         by_fac_a,
         by_fac_b,
+        matrix,
         lang,
     } = ctx;
     let same_scope = baseline.scope_label == target.scope_label;
@@ -177,12 +246,56 @@ fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparabili
         (None, None) => true,
         _ => false,
     };
-    let same_holdings = holdings_equal(&baseline.holdings_weights, &target.holdings_weights);
+    let same_holdings =
+        holdings_economically_equal(&baseline.holdings_weights, &target.holdings_weights);
+    let same_shocks = shocks_economically_equal(&baseline.factor_shocks, &target.factor_shocks);
     let same_pricing_date = baseline.effective_pricing_date == target.effective_pricing_date;
     let same_fx_date = baseline.effective_fx_date == target.effective_fx_date;
     let same_factor_date = baseline.effective_factor_date == target.effective_factor_date;
     let same_model_version = baseline.model_version == target.model_version;
     let same_horizon = baseline.horizon_label == target.horizon_label;
+
+    let is_identical_inputs = same_scope
+        && same_nav
+        && same_holdings
+        && same_shocks
+        && same_pricing_date
+        && same_fx_date
+        && same_factor_date
+        && same_model_version
+        && same_horizon;
+
+    // Distinguish lock-only / label-only differences from economic shock changes
+    let mut lock_only_differences = Vec::new();
+    let mut locks_a: Vec<String> = baseline
+        .locked_factors
+        .iter()
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+    let mut locks_b: Vec<String> = target
+        .locked_factors
+        .iter()
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+    locks_a.sort();
+    locks_a.dedup();
+    locks_b.sort();
+    locks_b.dedup();
+    if same_shocks && locks_a != locks_b {
+        lock_only_differences.push(if lang == "ja" {
+            format!(
+                "ロック設定のみ異なります（A: [{}] → B: [{}]、経済ショックは同一）",
+                locks_a.join(", "),
+                locks_b.join(", ")
+            )
+        } else {
+            format!(
+                "Only factor locks differ (A: [{}] → B: [{}]; economic shocks are identical).",
+                locks_a.join(", "),
+                locks_b.join(", ")
+            )
+        });
+    }
 
     let mut diffs = Vec::new();
     if !same_scope {
@@ -207,12 +320,20 @@ fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparabili
         });
     }
     if !same_holdings {
-        diffs.push(if lang == "ja" {
-            "保有銘柄または構成比が異なります（配分効果とショック効果を分離表示）".to_string()
+        if same_shocks {
+            diffs.push(if lang == "ja" {
+                "保有構成比・ポジションのみ変更（市場ショック前提は同一）".to_string()
+            } else {
+                "Only portfolio positions changed (all market shocks are identical).".to_string()
+            });
         } else {
-            "Holdings or weights differ between baseline and target (allocation vs shock bridge shown)."
-                .to_string()
-        });
+            diffs.push(if lang == "ja" {
+                "保有構成と市場ショック前提の両方が異なります（配分効果・ショック効果・交互作用を分離表示）".to_string()
+            } else {
+                "Both portfolio holdings and market shock assumptions differ (allocation, shock, and interaction separated)."
+                    .to_string()
+            });
+        }
     }
     if !same_pricing_date {
         diffs.push(format!(
@@ -245,7 +366,9 @@ fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparabili
         ));
     }
 
-    let only_shocks_changed = same_scope
+    // Phase 76: ONLY true when economic factor shocks ACTUALLY changed and everything else stayed fixed!
+    let only_shocks_changed = !same_shocks
+        && same_scope
         && same_nav
         && same_holdings
         && same_pricing_date
@@ -265,31 +388,127 @@ fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparabili
         _ => (None, None, None),
     };
 
-    // Allocation vs shock bridge when holdings differ
+    // Phase 76 economically valid allocation / shock / interaction decomposition:
+    // NEVER substitute 0.0 as the standalone asset return of an absent/exited holding!
+    let mut attribution_status = "exact".to_string();
+    let mut model_drift_pct: Option<f64> = None;
+    let mut unknown_return_tickers: Vec<String> = Vec::new();
+    let reference_book_label = Some(baseline.branch_label.clone());
+    let reference_scenario_label = Some(baseline.branch_label.clone());
+
     let (alloc_eff, shock_eff, inter_res) = if !same_holdings {
-        let mut keys: Vec<String> = baseline
-            .holdings_weights
-            .keys()
-            .chain(target.holdings_weights.keys())
-            .cloned()
-            .collect();
-        keys.sort();
-        keys.dedup();
-        let mut alloc_sum = 0.0_f64;
-        let mut shock_sum = 0.0_f64;
-        for k in keys {
-            let wa = baseline.holdings_weights.get(&k).copied().unwrap_or(0.0);
-            let wb = target.holdings_weights.get(&k).copied().unwrap_or(0.0);
-            let ca = by_tk_a.get(&k).copied().unwrap_or(0.0);
-            let cb = by_tk_b.get(&k).copied().unwrap_or(0.0);
-            let ra = if wa.abs() > 1e-9 { ca / wa } else { 0.0 };
-            let rb = if wb.abs() > 1e-9 { cb / wb } else { 0.0 };
-            alloc_sum += (wb - wa) * ra;
-            shock_sum += wa * (rb - ra);
-        }
         let total_d = pnl_b.unwrap_or(0.0) - pnl_a.unwrap_or(0.0);
-        let inter = total_d - alloc_sum - shock_sum;
-        (Some(alloc_sum), Some(shock_sum), Some(inter))
+        if same_shocks {
+            // Identical economic shocks => shock effect = 0 and position-by-shock interaction = 0
+            // for BOTH full exits (A -> E) and restores/entries (E -> A). Preserve any tiny
+            // model re-estimation drift on untouched common holdings separately.
+            let mut keys: Vec<String> = baseline
+                .holdings_weights
+                .keys()
+                .chain(target.holdings_weights.keys())
+                .cloned()
+                .collect();
+            keys.sort();
+            keys.dedup();
+            let mut alloc_sum = 0.0_f64;
+            let mut drift_sum = 0.0_f64;
+            for k in keys {
+                let wa = baseline.holdings_weights.get(&k).copied().unwrap_or(0.0);
+                let wb = target.holdings_weights.get(&k).copied().unwrap_or(0.0);
+                let ca = by_tk_a.get(&k).copied();
+                let cb = by_tk_b.get(&k).copied();
+                let ra: Option<f64> = if wa.abs() > 1e-9 {
+                    ca.map(|c| c / wa)
+                        .or_else(|| is_usd_cash_ticker(&k).then_some(0.0))
+                } else {
+                    None
+                };
+                let rb: Option<f64> = if wb.abs() > 1e-9 {
+                    cb.map(|c| c / wb)
+                        .or_else(|| is_usd_cash_ticker(&k).then_some(0.0))
+                } else {
+                    None
+                };
+                match (ra, rb) {
+                    (Some(r_a), Some(r_b)) => {
+                        alloc_sum += (wb - wa) * r_a;
+                        drift_sum += wb * (r_b - r_a);
+                    }
+                    (Some(r_a), None) => {
+                        // Full exit under identical shocks: absent side's standalone return == r_a
+                        alloc_sum += (wb - wa) * r_a;
+                    }
+                    (None, Some(r_b)) => {
+                        // Full entry/restore under identical shocks: absent side's standalone return == r_b
+                        alloc_sum += (wb - wa) * r_b;
+                    }
+                    (None, None) => {
+                        if (wb - wa).abs() > 1e-7 && !is_usd_cash_ticker(&k) {
+                            unknown_return_tickers.push(k);
+                        }
+                    }
+                }
+            }
+            if drift_sum.abs() > 1e-12 {
+                model_drift_pct = Some(drift_sum);
+            }
+            if !unknown_return_tickers.is_empty() {
+                attribution_status = "partial".to_string();
+            }
+            (Some(alloc_sum), Some(0.0), Some(0.0))
+        } else if let Some(inter) = matrix.and_then(|m| m.interaction.as_ref()) {
+            // Exact 4-cell matrix counterfactuals exist! Use exact C-A, B-A, (D-B)-(C-A) when
+            // baseline/target match the diagonal A -> D or D -> A of the 2×2 matrix.
+            let cell_id = |r: usize, c: usize| -> Option<&str> {
+                matrix.and_then(|m| {
+                    m.cells
+                        .iter()
+                        .find(|x| x.row_idx == r && x.col_idx == c)
+                        .and_then(|x| x.run_id.as_deref())
+                })
+            };
+            if cell_id(0, 0) == Some(baseline.run_id.as_str())
+                && cell_id(1, 1) == Some(target.run_id.as_str())
+            {
+                (
+                    Some(inter.trim_under_col0_pct),
+                    Some(inter.shock_under_row0_pct),
+                    Some(inter.delta_pct),
+                )
+            } else if cell_id(1, 1) == Some(baseline.run_id.as_str())
+                && cell_id(0, 0) == Some(target.run_id.as_str())
+            {
+                (
+                    Some(-inter.trim_under_col1_pct),
+                    Some(-inter.shock_under_row1_pct),
+                    Some(inter.delta_pct),
+                )
+            } else {
+                // Off-diagonal or partial mixed pair (e.g., B vs C): resolve standalone returns
+                // using pinned counterfactuals in extra_runs or stored betas; NEVER substitute 0.0!
+                compute_mixed_holdings_bridge(
+                    baseline,
+                    target,
+                    extra_runs,
+                    by_tk_a,
+                    by_tk_b,
+                    total_d,
+                    &mut attribution_status,
+                    &mut unknown_return_tickers,
+                )
+            }
+        } else {
+            compute_mixed_holdings_bridge(
+                baseline,
+                target,
+                extra_runs,
+                by_tk_a,
+                by_tk_b,
+                total_d,
+                &mut attribution_status,
+                &mut unknown_return_tickers,
+            )
+        }
     } else {
         (None, None, None)
     };
@@ -299,10 +518,23 @@ fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparabili
     let can_decompose_factors =
         pnl_a.is_some() && pnl_b.is_some() && (!by_fac_a.is_empty() || !by_fac_b.is_empty());
     let unavailable_reason = if !can_decompose_holdings && !can_decompose_factors {
+        attribution_status = "unavailable".to_string();
         Some(if lang == "ja" {
             "いずれかのランに銘柄別・ファクター別の寄与データが存在しないため、詳細な要因分解を作成できません。同一モデルで揃えた再実行をお勧めします。".to_string()
         } else {
             "One or both runs lack recorded holding/factor attribution arrays; run an aligned rerun on the current engine to inspect full bridge attribution.".to_string()
+        })
+    } else if !unknown_return_tickers.is_empty() {
+        Some(if lang == "ja" {
+            format!(
+                "未保有側での単独リターンが観測されていない銘柄（{}）があるため、配分・ショック分解は一部不完全です。不足する対照ケースの計算をお勧めします。",
+                unknown_return_tickers.join(", ")
+            )
+        } else {
+            format!(
+                "Standalone return under the other shock regime is unobserved for {}; run the missing matched counterfactual to complete exact allocation-vs-shock attribution.",
+                unknown_return_tickers.join(", ")
+            )
         })
     } else {
         None
@@ -310,6 +542,8 @@ fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparabili
 
     ComparisonComparability {
         only_shocks_changed,
+        same_shocks,
+        is_identical_inputs,
         same_scope,
         same_nav,
         same_holdings,
@@ -326,11 +560,84 @@ fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparabili
         allocation_effect_pct: alloc_eff,
         shock_effect_pct: shock_eff,
         interaction_residual_pct: inter_res,
+        model_drift_pct,
+        attribution_status,
+        reference_book_label,
+        reference_scenario_label,
+        unknown_return_tickers,
+        lock_only_differences,
         differences: diffs,
         can_decompose_holdings,
         can_decompose_factors,
         unavailable_reason,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_mixed_holdings_bridge(
+    baseline: &AnalysisRunRecord,
+    target: &AnalysisRunRecord,
+    extra_runs: &[AnalysisRunRecord],
+    by_tk_a: &IndexMap<String, f64>,
+    by_tk_b: &IndexMap<String, f64>,
+    total_d: f64,
+    attribution_status: &mut String,
+    unknown_return_tickers: &mut Vec<String>,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let mut keys: Vec<String> = baseline
+        .holdings_weights
+        .keys()
+        .chain(target.holdings_weights.keys())
+        .cloned()
+        .collect();
+    keys.sort();
+    keys.dedup();
+
+    let mut alloc_sum = 0.0_f64;
+    let mut shock_sum = 0.0_f64;
+    for k in keys {
+        let wa = baseline.holdings_weights.get(&k).copied().unwrap_or(0.0);
+        let wb = target.holdings_weights.get(&k).copied().unwrap_or(0.0);
+        let ca = by_tk_a.get(&k).copied();
+        let cb = by_tk_b.get(&k).copied();
+        let ra = if wa.abs() > 1e-9 {
+            ca.map(|c| c / wa)
+                .or_else(|| is_usd_cash_ticker(&k).then_some(0.0))
+        } else if is_usd_cash_ticker(&k) {
+            Some(0.0)
+        } else {
+            find_counterfactual_asset_return(extra_runs, &k, &baseline.factor_shocks).or_else(
+                || estimate_standalone_return_from_betas(target, &k, &baseline.factor_shocks),
+            )
+        };
+        let rb = if wb.abs() > 1e-9 {
+            cb.map(|c| c / wb)
+                .or_else(|| is_usd_cash_ticker(&k).then_some(0.0))
+        } else if is_usd_cash_ticker(&k) {
+            Some(0.0)
+        } else {
+            find_counterfactual_asset_return(extra_runs, &k, &target.factor_shocks).or_else(|| {
+                estimate_standalone_return_from_betas(baseline, &k, &target.factor_shocks)
+            })
+        };
+        match (ra, rb) {
+            (Some(r_a), Some(r_b)) => {
+                alloc_sum += (wb - wa) * r_a;
+                shock_sum += wa * (r_b - r_a);
+            }
+            _ => {
+                if (wb - wa).abs() > 1e-7 || wa.abs() > 1e-7 || wb.abs() > 1e-7 {
+                    unknown_return_tickers.push(k);
+                }
+            }
+        }
+    }
+    if !unknown_return_tickers.is_empty() {
+        *attribution_status = "partial".to_string();
+        return (None, None, None);
+    }
+    let inter = total_d - alloc_sum - shock_sum;
+    (Some(alloc_sum), Some(shock_sum), Some(inter))
 }
 
 fn sort_comparison_rows(rows: &mut [ComparisonBridgeRow], ranking_mode: &str) {
@@ -369,10 +676,11 @@ fn finalize_breakdown_view(
     ccy: &str,
     lang: &str,
 ) -> ComparisonBreakdownView {
-    // Flag contrarian movers (strictly opposite sign to meaningful net change)
+    // Flag contrarian movers ONLY when BOTH portfolio net change and this row's delta
+    // exceed display materiality (suppressing sub-cent noise without dropping rows from audit trail).
     for r in &mut all_rows {
-        r.contrarian = total_delta_pct.abs() > 1e-8
-            && r.delta_pct.abs() > 1e-8
+        r.contrarian = is_material_delta(total_delta_pct, total_delta_reporting, ccy)
+            && is_material_delta(r.delta_pct, r.delta_reporting, ccy)
             && (r.delta_pct.signum() != total_delta_pct.signum());
     }
     sort_comparison_rows(&mut all_rows, ranking_mode);
@@ -720,13 +1028,14 @@ fn build_change_waterfall_chart(
             },
         });
 
-        let dir_lbl = if row.delta_pct > 1e-9 {
+        let is_mat = is_material_delta(row.delta_pct, row.delta_reporting, ccy);
+        let dir_lbl = if is_mat && row.delta_pct > 0.0 {
             if lang == "ja" {
                 "改善 (+)"
             } else {
                 "Helped (+)"
             }
-        } else if row.delta_pct < -1e-9 {
+        } else if is_mat && row.delta_pct < 0.0 {
             if row.contrarian {
                 if lang == "ja" {
                     "悪化・逆方向 (−)"
@@ -885,8 +1194,11 @@ fn build_change_waterfall_chart(
         "/?analysis={}&cmp={}&base={}&target={}&ccy={}&cmp_tab={}",
         target.analysis_id, comparison_id, baseline.run_id, target.run_id, ccy, tab_param
     );
+    if let Some(fm) = active_factor_method.filter(|m| *m == "shapley") {
+        deep_link_path.push_str(&format!("&cmp_fm={fm}"));
+    }
     if expand_other {
-        deep_link_path.push_str("&expand=other");
+        deep_link_path.push_str("&expand=1");
     }
     if let Some(m) = selected_mark_id.filter(|s| !s.trim().is_empty()) {
         deep_link_path.push_str(&format!("&mark={m}"));
@@ -938,7 +1250,7 @@ fn build_change_waterfall_chart(
         chart_id,
         chart_version: 1,
         run_id: target.run_id.clone(),
-        compared_run_ids: compared_ids,
+        compared_run_ids: compared_ids.clone(),
         chart_type: AnalysisChartType::ScenarioComparison,
         title,
         subtitle,
@@ -972,7 +1284,7 @@ fn build_change_waterfall_chart(
         waterfall_bars: bars,
         scatter_points: Vec::new(),
         heatmap: None,
-        comparison_bridge: Some(ComparisonBridgeChartMeta {
+        comparison_bridge: Some(Box::new(ComparisonBridgeChartMeta {
             comparison_id: comparison_id.to_string(),
             baseline_run_id: baseline.run_id.clone(),
             target_run_id: target.run_id.clone(),
@@ -991,7 +1303,12 @@ fn build_change_waterfall_chart(
             other_children,
             has_shapley,
             only_shocks_changed: comparability.only_shocks_changed,
-        }),
+            comparison_mode: None,
+            ordered_run_ids: compared_ids.clone(),
+            matrix: None,
+            ranking: None,
+            missing_case_offers: Vec::new(),
+        })),
         table_columns: vec![
             if lang == "ja" {
                 "項目".into()
@@ -1027,6 +1344,133 @@ fn build_change_waterfall_chart(
     }
 }
 
+/// Phase 76 N-run comparison entry point: resolves the full ordered run set (preserving click
+/// order independently from sorted ranking and canonical 2×2 matrix matching), picks the right
+/// active bridge pair (runner-up -> winner for multi-case ranking, or matched pair for 2×2),
+/// and produces one reconciled response for Web, HTTP, MCP, Widget, Markdown, and exports.
+pub fn compute_comparison_set(
+    runs: &[AnalysisRunRecord],
+    explicit_baseline_id: Option<&str>,
+    explicit_target_id: Option<&str>,
+    opts: &CompareRequestOptions,
+) -> std::result::Result<AnalysisComparisonResponse, ApiError> {
+    if runs.len() < 2 {
+        return Err(ApiError::bad_request(
+            "At least two runs are required to compute a comparison.",
+        ));
+    }
+    // Preserve caller click order verbatim (deduplicating identical IDs only if >2 items)
+    let mut deduped: Vec<AnalysisRunRecord> = Vec::with_capacity(runs.len());
+    if runs.len() == 2 && runs[0].run_id == runs[1].run_id {
+        // Explicit self-compare A vs A
+        deduped.push(runs[0].clone());
+        deduped.push(runs[1].clone());
+    } else {
+        for r in runs {
+            if !deduped.iter().any(|x| x.run_id == r.run_id) {
+                deduped.push(r.clone());
+            }
+        }
+        if deduped.len() == 1 {
+            // Duplicate single run passed -> self-compare
+            deduped.push(deduped[0].clone());
+        }
+    }
+
+    let lang = if opts.lang == "ja" { "ja" } else { "en" };
+    let ccy = opts
+        .display_currency
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_else(|| {
+            deduped
+                .last()
+                .map(|r| r.reporting_currency.clone())
+                .unwrap_or_else(|| "USD".to_string())
+        });
+
+    let sort_metric = opts
+        .sort_metric
+        .as_deref()
+        .unwrap_or("smallest_loss")
+        .to_string();
+    let ranking = if deduped.len() >= 2 && deduped[0].run_id != deduped[1].run_id {
+        build_ranking_summary(&deduped, &ccy, &sort_metric, lang)
+    } else {
+        None
+    };
+    let matrix = build_matched_matrix(&deduped, &ccy, lang);
+    let resolved_mode = opts.comparison_mode.clone().unwrap_or_else(|| {
+        if matrix.is_some() {
+            "matrix_2x2".to_string()
+        } else if deduped.len() >= 3 {
+            "multi_case".to_string()
+        } else {
+            "pairwise".to_string()
+        }
+    });
+
+    // Resolve active bridge pair (baseline -> target) WITHOUT losing any run from `deduped`!
+    let (pair_base, pair_targ) =
+        if let (Some(bid), Some(tid)) = (explicit_baseline_id, explicit_target_id) {
+            let b = deduped
+                .iter()
+                .find(|r| r.run_id == bid)
+                .unwrap_or(&deduped[0]);
+            let t = deduped
+                .iter()
+                .find(|r| r.run_id == tid)
+                .unwrap_or_else(|| deduped.last().unwrap());
+            (b.clone(), t.clone())
+        } else if resolved_mode == "multi_case" {
+            // Ranking question (e.g., A, B, C): compare Runner-up (B) -> Winner (C) so the bridge
+            // directly explains what changed between the top two cases!
+            if let Some(rk) = &ranking {
+                let win = deduped
+                    .iter()
+                    .find(|r| r.run_id == rk.winner_run_id)
+                    .unwrap_or(&deduped[0]);
+                let ru = rk
+                    .runner_up_run_id
+                    .as_deref()
+                    .and_then(|id| deduped.iter().find(|r| r.run_id == id))
+                    .unwrap_or(&deduped[0]);
+                (ru.clone(), win.clone())
+            } else {
+                (deduped[0].clone(), deduped[1].clone())
+            }
+        } else if resolved_mode == "matrix_2x2" {
+            // Matched matrix: default active pair to primary column's matched portfolio pair (A -> C),
+            // or if unavailable fall back to Row 0 Col 0 -> Row 0 Col 1 (A -> B).
+            let find_cell = |ri: usize, ci: usize| -> Option<&AnalysisRunRecord> {
+                matrix.as_ref().and_then(|m| {
+                    m.cells
+                        .iter()
+                        .find(|c| c.row_idx == ri && c.col_idx == ci)
+                        .and_then(|c| c.run_id.as_deref())
+                        .and_then(|id| deduped.iter().find(|r| r.run_id == id))
+                })
+            };
+            if let (Some(a), Some(c)) = (find_cell(0, 0), find_cell(1, 0)) {
+                (a.clone(), c.clone())
+            } else if let (Some(b), Some(d)) = (find_cell(0, 1), find_cell(1, 1)) {
+                (b.clone(), d.clone())
+            } else if let (Some(a), Some(b)) = (find_cell(0, 0), find_cell(0, 1)) {
+                (a.clone(), b.clone())
+            } else {
+                (deduped[0].clone(), deduped[1].clone())
+            }
+        } else {
+            (deduped[0].clone(), deduped[1].clone())
+        };
+
+    let mut set_opts = opts.clone();
+    set_opts.comparison_mode = Some(resolved_mode.clone());
+    set_opts.sort_metric = Some(sort_metric);
+    compute_ordered_comparison_inner(&pair_base, &pair_targ, &deduped, &set_opts, ranking, matrix)
+}
+
 /// Core ordered comparison engine (`baseline` A -> `target` B) shared by HTTP, MCP, Web UI,
 /// MCP Apps widget, accessible tables, and exports.
 pub fn compute_ordered_comparison(
@@ -1034,6 +1478,37 @@ pub fn compute_ordered_comparison(
     target_in: &AnalysisRunRecord,
     extra_runs: &[AnalysisRunRecord],
     opts: &CompareRequestOptions,
+) -> std::result::Result<AnalysisComparisonResponse, ApiError> {
+    let mut full_set: Vec<AnalysisRunRecord> = vec![baseline_in.clone(), target_in.clone()];
+    for r in extra_runs {
+        if r.run_id != baseline_in.run_id && r.run_id != target_in.run_id {
+            full_set.push(r.clone());
+        }
+    }
+    let lang = if opts.lang == "ja" { "ja" } else { "en" };
+    let ccy = opts
+        .display_currency
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_else(|| target_in.reporting_currency.clone());
+    let sort_metric = opts.sort_metric.as_deref().unwrap_or("smallest_loss");
+    let ranking = if full_set.len() >= 2 && baseline_in.run_id != target_in.run_id {
+        build_ranking_summary(&full_set, &ccy, sort_metric, lang)
+    } else {
+        None
+    };
+    let matrix = build_matched_matrix(&full_set, &ccy, lang);
+    compute_ordered_comparison_inner(baseline_in, target_in, &full_set, opts, ranking, matrix)
+}
+
+fn compute_ordered_comparison_inner(
+    baseline_in: &AnalysisRunRecord,
+    target_in: &AnalysisRunRecord,
+    full_ordered_set: &[AnalysisRunRecord],
+    opts: &CompareRequestOptions,
+    ranking: Option<ComparisonRankingSummary>,
+    matrix: Option<ComparisonMatrixView>,
 ) -> std::result::Result<AnalysisComparisonResponse, ApiError> {
     let (baseline, target) = if opts.swap {
         (target_in, baseline_in)
@@ -1048,16 +1523,44 @@ pub fn compute_ordered_comparison(
         .map(|s| s.trim().to_ascii_uppercase())
         .unwrap_or_else(|| target.reporting_currency.clone());
 
-    let mut ordered_runs: Vec<AnalysisRunRecord> = vec![baseline.clone(), target.clone()];
-    for r in extra_runs {
-        if r.run_id != baseline.run_id && r.run_id != target.run_id {
-            ordered_runs.push(r.clone());
-        }
-    }
-    let summaries: Vec<AnalysisRunSummary> = ordered_runs
+    let ordered_run_ids: Vec<String> = full_ordered_set.iter().map(|r| r.run_id.clone()).collect();
+    let extra_runs: Vec<AnalysisRunRecord> = full_ordered_set
         .iter()
-        .map(|r| build_run_summary(r, &ccy))
+        .filter(|r| r.run_id != baseline.run_id && r.run_id != target.run_id)
+        .cloned()
         .collect();
+    let dist_labels = build_distinguishable_labels(full_ordered_set, lang);
+    let summaries: Vec<AnalysisRunSummary> = full_ordered_set
+        .iter()
+        .map(|r| {
+            let mut s = build_run_summary(r, &ccy);
+            if let Some(dl) = dist_labels.get(&r.run_id) {
+                if full_ordered_set.len() >= 3 {
+                    s.branch_label = dl.clone();
+                }
+            }
+            s
+        })
+        .collect();
+
+    let comparison_mode = opts.comparison_mode.clone().unwrap_or_else(|| {
+        if matrix.is_some() {
+            "matrix_2x2".to_string()
+        } else if full_ordered_set.len() >= 3 {
+            "multi_case".to_string()
+        } else {
+            "pairwise".to_string()
+        }
+    });
+    let missing_case_offers: Vec<MissingCaseOffer> = matrix
+        .as_ref()
+        .map(|m| {
+            m.cells
+                .iter()
+                .filter_map(|c| c.missing_offer.clone())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let pnl_a = run_total_pnl(baseline);
     let pnl_b = run_total_pnl(target);
@@ -1118,6 +1621,7 @@ pub fn compute_ordered_comparison(
     let comparability = compute_comparability(ComparabilityContext {
         baseline,
         target,
+        extra_runs: &extra_runs,
         pnl_a,
         pnl_b,
         nav_a,
@@ -1126,6 +1630,7 @@ pub fn compute_ordered_comparison(
         by_tk_b: &by_tk_b,
         by_fac_a: &by_fac_a,
         by_fac_b: &by_fac_b,
+        matrix: matrix.as_ref(),
         lang,
     });
 
@@ -1417,7 +1922,12 @@ pub fn compute_ordered_comparison(
     };
 
     let comparison_id = opts.existing_comparison_id.clone().unwrap_or_else(|| {
-        make_opaque_id("ancmp", &format!("{}:{}", baseline.run_id, target.run_id))
+        let mut id_seed = format!("{}:{}", baseline.run_id, target.run_id);
+        if ordered_run_ids.len() > 2 {
+            id_seed.push(':');
+            id_seed.push_str(&ordered_run_ids.join(","));
+        }
+        make_opaque_id("ancmp", &id_seed)
     });
 
     let active_factors_view = if opts.factor_method == "shapley" {
@@ -1428,10 +1938,10 @@ pub fn compute_ordered_comparison(
         &factors_direct_breakdown
     };
 
-    let holdings_chart = build_change_waterfall_chart(
+    let mut holdings_chart = build_change_waterfall_chart(
         baseline,
         target,
-        extra_runs,
+        &extra_runs,
         &comparison_id,
         &holdings_breakdown,
         &comparability,
@@ -1447,10 +1957,10 @@ pub fn compute_ordered_comparison(
         &ccy,
         lang,
     );
-    let factors_chart = build_change_waterfall_chart(
+    let mut factors_chart = build_change_waterfall_chart(
         baseline,
         target,
-        extra_runs,
+        &extra_runs,
         &comparison_id,
         active_factors_view,
         &comparability,
@@ -1473,14 +1983,115 @@ pub fn compute_ordered_comparison(
         lang,
     );
 
+    let runs_query = if ordered_run_ids.len() > 2 {
+        format!("&runs={}", ordered_run_ids.join(","))
+    } else {
+        String::new()
+    };
+    let mode_query = if comparison_mode != "pairwise" {
+        format!("&cmp_mode={comparison_mode}")
+    } else {
+        String::new()
+    };
+    let metric_query = opts
+        .sort_metric
+        .as_deref()
+        .filter(|m| *m != "smallest_loss")
+        .map(|m| format!("&cmp_metric={m}"))
+        .unwrap_or_default();
+    for ch in [&mut holdings_chart, &mut factors_chart] {
+        ch.compared_run_ids = ordered_run_ids.clone();
+        if !runs_query.is_empty() {
+            ch.deep_link_path.push_str(&runs_query);
+        }
+        if !mode_query.is_empty() {
+            ch.deep_link_path.push_str(&mode_query);
+        }
+        if !metric_query.is_empty() {
+            ch.deep_link_path.push_str(&metric_query);
+        }
+        if let Some(br) = ch.comparison_bridge.as_mut() {
+            if full_ordered_set.len() >= 3 {
+                if let Some(bl) = dist_labels.get(&baseline.run_id) {
+                    br.baseline_label = bl.clone();
+                }
+                if let Some(tl) = dist_labels.get(&target.run_id) {
+                    br.target_label = tl.clone();
+                }
+            }
+            br.comparison_mode = Some(comparison_mode.clone());
+            br.ordered_run_ids = ordered_run_ids.clone();
+            br.matrix = matrix.clone().map(Box::new);
+            br.ranking = ranking.clone().map(Box::new);
+            br.missing_case_offers = missing_case_offers.clone();
+        }
+        if let Some(ser) = ch.series.first_mut() {
+            ser.points = full_ordered_set
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| {
+                    let p = run_total_pnl(r).unwrap_or(0.0);
+                    let nr = run_nav_in_ccy(r, &ccy).map(|n| p * n);
+                    let lbl = if full_ordered_set.len() >= 3 {
+                        dist_labels
+                            .get(&r.run_id)
+                            .cloned()
+                            .unwrap_or_else(|| r.branch_label.clone())
+                    } else {
+                        r.branch_label.clone()
+                    };
+                    ChartDataPoint {
+                        id: r.run_id.clone(),
+                        label: lbl,
+                        value: p,
+                        secondary_value: nr,
+                        pct_value: Some(p),
+                        category: Some(if idx == 0 {
+                            "baseline".to_string()
+                        } else {
+                            "branch".to_string()
+                        }),
+                        color_role: if p < 0.0 {
+                            "loss".to_string()
+                        } else {
+                            "gain".to_string()
+                        },
+                        detail: Some(format!(
+                            "{:+.2}%{}",
+                            p * 100.0,
+                            nr.map(|v| format!(" · {}", format_signed_money(v, &ccy)))
+                                .unwrap_or_default()
+                        )),
+                        infeasible: false,
+                        is_reference: idx == 0,
+                    }
+                })
+                .collect();
+        }
+    }
+
     let primary_chart = if opts.group_by == "factor" {
         factors_chart.clone()
     } else {
         holdings_chart.clone()
     };
 
-    // Compose concise, exact, non-misleading EN/JA summary markdown
-    let md = build_comparison_summary_markdown(
+    let multi_prefix = if comparison_mode == "matrix_2x2"
+        || comparison_mode == "multi_case"
+        || opts.asks_why_interaction
+    {
+        build_multi_case_headline_markdown(
+            matrix.as_ref(),
+            ranking.as_ref(),
+            &comparison_mode,
+            opts.asks_why_interaction,
+            &ccy,
+            lang,
+        )
+    } else {
+        String::new()
+    };
+    let pair_md = build_comparison_summary_markdown(
         baseline,
         target,
         &summaries,
@@ -1496,6 +2107,11 @@ pub fn compute_ordered_comparison(
         &ccy,
         lang,
     );
+    let md = if multi_prefix.is_empty() {
+        pair_md
+    } else {
+        format!("{multi_prefix}{pair_md}")
+    };
 
     // Build strictly currency-consistent TraceableFacts
     let mut facts = Vec::new();
@@ -1604,11 +2220,26 @@ pub fn compute_ordered_comparison(
     }
 
     let now = Utc::now();
+    let fx_basis_note = target
+        .fx_snapshot
+        .as_ref()
+        .or(baseline.fx_snapshot.as_ref())
+        .map(|f| {
+            format!(
+                "{} ({})",
+                f.effective_date
+                    .as_deref()
+                    .or(f.requested_date.as_deref())
+                    .unwrap_or("dated"),
+                f.snapshot_id
+            )
+        });
     let persisted_view = PersistedComparisonView {
         comparison_id: comparison_id.clone(),
         analysis_id: target.analysis_id.clone(),
         baseline_run_id: baseline.run_id.clone(),
         target_run_id: target.run_id.clone(),
+        run_ids: ordered_run_ids.clone(),
         baseline_hash: baseline.input_pin_hash.clone(),
         target_hash: target.input_pin_hash.clone(),
         reporting_currency: ccy.clone(),
@@ -1617,6 +2248,11 @@ pub fn compute_ordered_comparison(
         } else {
             "holdings".to_string()
         },
+        factor_method: Some(opts.factor_method.clone()),
+        comparison_mode: Some(comparison_mode.clone()),
+        sort_metric: opts.sort_metric.clone(),
+        fx_basis_note,
+        language: Some(lang.to_string()),
         top_n: opts.top_n,
         ranking_mode: Some(opts.ranking_mode.clone()),
         expand_other: opts.expand_other,
@@ -1637,12 +2273,38 @@ pub fn compute_ordered_comparison(
             warnings.push(d.clone());
         }
     }
+    if let Some(m) = &matrix {
+        for w in m
+            .comparability_warnings
+            .iter()
+            .chain(m.confounding_warnings.iter())
+        {
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
+        }
+    }
+    if !opts.stale_or_missing_run_ids.is_empty() {
+        warnings.push(if lang == "ja" {
+            format!(
+                "比較セット内の一部ケースが見つかりません（期限切れまたは削除済み: {}）。代替ケースへの自動置換は行っていません。",
+                opts.stale_or_missing_run_ids.join(", ")
+            )
+        } else {
+            format!(
+                "Some runs in this saved comparison are missing or expired ({}); no substitute run was silently added.",
+                opts.stale_or_missing_run_ids.join(", ")
+            )
+        });
+    }
 
     let deep_link_path = primary_chart.deep_link_path.clone();
 
     Ok(AnalysisComparisonResponse {
         analysis_id: target.analysis_id.clone(),
         comparison_id: Some(comparison_id),
+        comparison_mode,
+        ordered_run_ids,
         baseline_run_id: Some(baseline.run_id.clone()),
         target_run_id: Some(target.run_id.clone()),
         baseline_hash: Some(baseline.input_pin_hash.clone()),
@@ -1660,6 +2322,10 @@ pub fn compute_ordered_comparison(
         target_pnl_reporting: rep_b,
         headline_delta_reporting: delta_rep,
         runs: summaries,
+        ranking: ranking.map(Box::new),
+        matrix: matrix.map(Box::new),
+        missing_case_offers,
+        stale_or_missing_run_ids: opts.stale_or_missing_run_ids.clone(),
         driver_differences,
         holdings_breakdown: Some(holdings_breakdown),
         factors_direct_breakdown: Some(factors_direct_breakdown),
@@ -1699,17 +2365,18 @@ fn build_comparison_summary_markdown(
         _ => None,
     };
 
-    // Identify true helpers (+delta) and adverse offsets (-delta) so narrative NEVER misattributes
+    // Identify ONLY material helpers (+delta) and adverse offsets (-delta) so below-precision
+    // re-estimation drift (e.g. 0.00 displayed change on NVDA/VTI) NEVER pollutes the narrative!
     let mut helpers: Vec<&ComparisonBridgeRow> = holdings
         .all_rows
         .iter()
-        .filter(|r| r.delta_pct > 1e-8)
+        .filter(|r| r.delta_pct > 0.0 && is_material_delta(r.delta_pct, r.delta_reporting, ccy))
         .collect();
     helpers.sort_by(|a, b| b.delta_pct.total_cmp(&a.delta_pct));
     let mut hurts: Vec<&ComparisonBridgeRow> = holdings
         .all_rows
         .iter()
-        .filter(|r| r.delta_pct < -1e-8)
+        .filter(|r| r.delta_pct < 0.0 && is_material_delta(r.delta_pct, r.delta_reporting, ccy))
         .collect();
     hurts.sort_by(|a, b| a.delta_pct.total_cmp(&b.delta_pct));
 
@@ -1863,7 +2530,16 @@ fn build_comparison_summary_markdown(
     }
 
     // Comparability callout
-    if comparability.only_shocks_changed {
+    if comparability.is_identical_inputs {
+        md.push_str(if lang == "ja" {
+            "- *比較前提:* 保有構成・市場ショック・NAV・日付・モデルは完全に同一で、経済的な変更はありません。\n"
+        } else {
+            "- *What changed:* No economic or assumption changes — scope, holdings, factor shocks, NAV, dates, horizon, and model are identical.\n"
+        });
+        for lock_note in &comparability.lock_only_differences {
+            md.push_str(&format!("  - {lock_note}\n"));
+        }
+    } else if comparability.only_shocks_changed {
         md.push_str(if lang == "ja" {
             "- *比較前提:* ファクターショックのみが変更されました（対象ポートフォリオ・保有比率・NAV・価格基準日・為替・ホライズン・モデルは同一）。\n"
         } else {
@@ -1896,12 +2572,34 @@ fn build_comparison_summary_markdown(
             comparability.shock_effect_pct,
             comparability.interaction_residual_pct,
         ) {
-            md.push_str(&format!(
-                "  - Holdings bridge: allocation effect {:+.4} pp + shock effect {:+.4} pp + interaction {:+.4} pp\n",
-                al * 100.0,
-                sh * 100.0,
-                ir * 100.0
-            ));
+            let drift_suffix = comparability
+                .model_drift_pct
+                .filter(|d| d.abs() > 1e-10)
+                .map(|d| {
+                    if lang == "ja" {
+                        format!(" · 再推定ドリフト {:+.6} pp", d * 100.0)
+                    } else {
+                        format!(" · model re-estimation drift {:+.6} pp", d * 100.0)
+                    }
+                })
+                .unwrap_or_default();
+            if lang == "ja" {
+                md.push_str(&format!(
+                    "  - 構成比 vs ショック分解: 配分効果 {:+.4} pp + ショック効果 {:+.4} pp + 交互作用 {:+.4} pp{drift_suffix}\n",
+                    al * 100.0,
+                    sh * 100.0,
+                    ir * 100.0
+                ));
+            } else {
+                md.push_str(&format!(
+                    "  - Holdings bridge: allocation effect {:+.4} pp + shock effect {:+.4} pp + interaction {:+.4} pp{drift_suffix}\n",
+                    al * 100.0,
+                    sh * 100.0,
+                    ir * 100.0
+                ));
+            }
+        } else if let Some(reason) = &comparability.unavailable_reason {
+            md.push_str(&format!("  - {reason}\n"));
         }
     }
 
@@ -2132,26 +2830,109 @@ pub fn explain_comparison_mark(
         }
     }
 
+    let nav_unit = if lang == "ja" { "NAV比" } else { "of NAV" };
     let mut calc_rows = vec![
         TraceableCalculationRow {
-            item: format!("{} (Case A)", row.label),
+            item: if lang == "ja" {
+                format!("{}（基準 A）", row.label)
+            } else {
+                format!("{} (Case A)", row.label)
+            },
             value: row.baseline_reporting.unwrap_or(row.baseline_pct),
             display: a_m,
-            detail: format!("{:+.4}% of NAV", row.baseline_pct * 100.0),
+            detail: format!("{:+.4}% {nav_unit}", row.baseline_pct * 100.0),
         },
         TraceableCalculationRow {
-            item: format!("{} (Case B)", row.label),
+            item: if lang == "ja" {
+                format!("{}（対象 B）", row.label)
+            } else {
+                format!("{} (Case B)", row.label)
+            },
             value: row.target_reporting.unwrap_or(row.target_pct),
             display: b_m,
-            detail: format!("{:+.4}% of NAV", row.target_pct * 100.0),
+            detail: format!("{:+.4}% {nav_unit}", row.target_pct * 100.0),
         },
         TraceableCalculationRow {
             item: format!("{} (B − A)", row.label),
             value: row.delta_reporting.unwrap_or(row.delta_pct),
             display: d_m.clone(),
-            detail: format!("{:+.6} pp of NAV", row.delta_pct * 100.0),
+            detail: format!("{:+.6} pp {nav_unit}", row.delta_pct * 100.0),
         },
     ];
+
+    if row.group_kind.starts_with("factor") {
+        if let Some(ref fb) = cmp.factors_direct_breakdown {
+            let others: Vec<&ComparisonBridgeRow> = fb
+                .all_rows
+                .iter()
+                .filter(|r| {
+                    !r.key.eq_ignore_ascii_case(&row.key)
+                        && is_material_delta(r.delta_pct, r.delta_reporting, ccy)
+                })
+                .collect();
+            if !others.is_empty() {
+                md.push_str(if lang == "ja" {
+                    "\n**その他の直接ファクター寄与（相殺・合算内訳）:**\n"
+                } else {
+                    "\n**Other Direct Factor Offsets (Reconciling to Total Change):**\n"
+                });
+                for o in &others {
+                    let om = o
+                        .delta_reporting
+                        .map(|v| format_signed_money(v, ccy))
+                        .unwrap_or_else(|| format!("{:+.4} pp", o.delta_pct * 100.0));
+                    md.push_str(&format!(
+                        "- `{}` ({}): **{om}** ({:+.4} pp)\n",
+                        o.key,
+                        o.label,
+                        o.delta_pct * 100.0
+                    ));
+                    calc_rows.push(TraceableCalculationRow {
+                        item: format!("{} ({})", o.label, o.key),
+                        value: o.delta_reporting.unwrap_or(o.delta_pct),
+                        display: om,
+                        detail: format!("{:+.6} pp {nav_unit}", o.delta_pct * 100.0),
+                    });
+                }
+                if lang == "ja" {
+                    md.push_str(&format!(
+                        "- **直接ファクター純合計:** **{book_m}**（{:+.6} pp、表示通貨 `{ccy}` 維持・前提変更なし）\n",
+                        total_d_pct * 100.0
+                    ));
+                } else {
+                    md.push_str(&format!(
+                        "- **Net Direct Factor Total:** **{book_m}** ({:+.6} pp; display currency `{ccy}` unchanged, zero assumption edits)\n",
+                        total_d_pct * 100.0
+                    ));
+                }
+            }
+        }
+        if let Some(ref sh) = cmp.factors_shapley_breakdown {
+            if let Some(sh_row) = sh
+                .all_rows
+                .iter()
+                .find(|r| r.key.eq_ignore_ascii_case(&row.key))
+            {
+                let shm = sh_row
+                    .delta_reporting
+                    .map(|v| format_signed_money(v, ccy))
+                    .unwrap_or_else(|| format!("{:+.4} pp", sh_row.delta_pct * 100.0));
+                if lang == "ja" {
+                    md.push_str(&format!(
+                        "- **条件付きShapley寄与（別枠表示）:** `{}` = **{shm}**（{:+.4} pp；相関ファクター配分を含むため直接寄与と区別）\n",
+                        sh_row.label,
+                        sh_row.delta_pct * 100.0
+                    ));
+                } else {
+                    md.push_str(&format!(
+                        "- **Conditional Shapley (Separate Correlated Attribution):** `{}` = **{shm}** ({:+.4} pp; reported separately from direct modeled shock attribution)\n",
+                        sh_row.label,
+                        sh_row.delta_pct * 100.0
+                    ));
+                }
+            }
+        }
+    }
 
     if !row.factor_terms.is_empty() {
         md.push_str(if lang == "ja" {
@@ -2274,8 +3055,14 @@ pub fn explain_single_run_ranked(
         } else {
             0.0
         };
+        let nav_lbl = if lang == "ja" { "NAV比" } else { "of NAV" };
+        let tot_lbl = if lang == "ja" {
+            "全体比"
+        } else {
+            "of total"
+        };
         md.push_str(&format!(
-            "{}. **{}**: **{}** ({:+.2}% of NAV · {:.1}% of total)\n",
+            "{}. **{}**: **{}** ({:+.2}% {nav_lbl} · {:.1}% {tot_lbl})\n",
             idx + 1,
             tk,
             m_s,
@@ -2299,7 +3086,7 @@ pub fn explain_single_run_ranked(
         let tail_names: Vec<String> = tail.iter().map(|(k, _)| k.clone()).collect();
         if lang == "ja" {
             md.push_str(&format!(
-                "{}. **その他（{}銘柄: {}）**: **{}** ({:+.2}% of NAV)\n",
+                "{}. **その他（{}銘柄: {}）**: **{}**（NAV比 {:+.2}%）\n",
                 head.len() + 1,
                 tail.len(),
                 tail_names.join(", "),

@@ -1,4 +1,5 @@
 pub mod analysis_compare;
+pub mod analysis_matrix;
 pub mod analysis_nl;
 pub mod analysis_service;
 pub mod context;

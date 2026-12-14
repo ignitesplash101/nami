@@ -257,6 +257,13 @@ function ProfileBody({
             ? `${displayBookName} · 基準日 ${profile.as_of} · ${profile.n_factors} ファクター`
             : `${displayBookName} · as of ${profile.as_of} · ${profile.n_factors} factors`}
         </p>
+        <div className="exposure-axis-row" aria-hidden="true">
+          <div className="exposure-axis-legend">
+            <span>{lang === "ja" ? "← 負（−）" : "← Negative (−)"}</span>
+            <span>0</span>
+            <span>{lang === "ja" ? "正（+）→" : "Positive (+) →"}</span>
+          </div>
+        </div>
         <div
           className="exposure-bars"
           role="list"
@@ -265,17 +272,44 @@ function ProfileBody({
           {rows.map((row) => {
             const isYield = factorUnit(factorMeta, row.key) === "yield_change";
             const mag = bookExposureSortMagnitude(row.key, row.exposure);
+            const halfPct = Math.min(50, (mag / maxAbs) * 50);
+            const isNeg = row.exposure < 0;
+            const sign = row.exposure > 0 ? "+" : isNeg ? "−" : "";
+            const valText = isYield
+              ? `${sign}${Math.abs(row.exposure).toFixed(2)}% / +100bp`
+              : `${sign}${Math.abs(row.exposure).toFixed(2)}`;
+            const dirLabel = isNeg
+              ? lang === "ja"
+                ? "負の感応度"
+                : "negative sensitivity"
+              : row.exposure > 0
+                ? lang === "ja"
+                  ? "正の感応度"
+                  : "positive sensitivity"
+                : lang === "ja"
+                  ? "中立"
+                  : "neutral";
             return (
-              <div key={row.key} className="exposure-bar-row" role="listitem">
+              <div
+                key={row.key}
+                className="exposure-bar-row"
+                role="listitem"
+                aria-label={`${row.label}: ${valText} (${dirLabel})`}
+              >
                 <span className="exposure-bar-label">{row.label}</span>
                 <span className="exposure-bar-track" aria-hidden="true">
+                  <span className="exposure-bar-zero" />
                   <span
-                    className={`exposure-bar-fill ${row.exposure < 0 ? "neg" : "pos"}`}
-                    style={{ width: `${(mag / maxAbs) * 100}%` }}
+                    className={`exposure-bar-fill ${isNeg ? "neg" : "pos"}`}
+                    style={
+                      isNeg
+                        ? { right: "50%", width: `${halfPct}%` }
+                        : { left: "50%", width: `${halfPct}%` }
+                    }
                   />
                 </span>
-                <span className="exposure-bar-value">
-                  {isYield ? `${row.exposure.toFixed(2)}% / +100bp` : row.exposure.toFixed(2)}
+                <span className={`exposure-bar-value ${isNeg ? "neg" : row.exposure > 0 ? "pos" : ""}`}>
+                  {valText}
                 </span>
               </div>
             );

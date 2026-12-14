@@ -73,6 +73,8 @@ export interface ComparisonBreakdownView {
 
 export interface ComparisonComparability {
   only_shocks_changed: boolean;
+  same_shocks?: boolean;
+  is_identical_inputs?: boolean;
   same_scope: boolean;
   same_nav: boolean;
   same_holdings: boolean;
@@ -89,10 +91,130 @@ export interface ComparisonComparability {
   allocation_effect_pct?: number | null;
   shock_effect_pct?: number | null;
   interaction_residual_pct?: number | null;
+  model_drift_pct?: number | null;
+  attribution_status?: string;
+  reference_book_label?: string | null;
+  reference_scenario_label?: string | null;
+  unknown_return_tickers?: string[];
+  lock_only_differences?: string[];
   differences: string[];
   can_decompose_holdings: boolean;
   can_decompose_factors: boolean;
   unavailable_reason?: string | null;
+}
+
+export interface ComparisonAxisEntry {
+  key: string;
+  label: string;
+}
+
+export interface MissingCaseOffer {
+  label: string;
+  parent_run_id: string;
+  parent_label: string;
+  portfolio_source_run_id: string;
+  portfolio_source_label: string;
+  position_diff_summary: string;
+  preserved_locks: string[];
+  effective_date?: string | null;
+  estimated_cost_usd: number;
+  action_mode: string;
+  action_prompt: string;
+}
+
+export interface ComparisonMatrixCell {
+  row_idx: number;
+  col_idx: number;
+  row_key: string;
+  row_label: string;
+  col_key: string;
+  col_label: string;
+  run_id?: string | null;
+  run_label?: string | null;
+  distinguishable_label?: string | null;
+  pnl_pct?: number | null;
+  pnl_reporting?: number | null;
+  available: boolean;
+  missing_offer?: MissingCaseOffer | null;
+}
+
+export interface ComparisonMatrixDiff {
+  key: string;
+  label: string;
+  from_run_id?: string | null;
+  to_run_id?: string | null;
+  delta_pct?: number | null;
+  delta_reporting?: number | null;
+  available: boolean;
+  explanation: string;
+  driver_summary?: string | null;
+}
+
+export interface ComparisonInteractionDetail {
+  delta_pct: number;
+  delta_reporting?: number | null;
+  trim_under_col0_pct: number;
+  trim_under_col0_reporting?: number | null;
+  trim_under_col1_pct: number;
+  trim_under_col1_reporting?: number | null;
+  shock_under_row0_pct: number;
+  shock_under_row0_reporting?: number | null;
+  shock_under_row1_pct: number;
+  shock_under_row1_reporting?: number | null;
+  combined_pct: number;
+  combined_reporting?: number | null;
+  key_ticker?: string | null;
+  key_ticker_col0_pct?: number | null;
+  key_ticker_col0_reporting?: number | null;
+  key_ticker_col1_pct?: number | null;
+  key_ticker_col1_reporting?: number | null;
+  explanation_markdown: string;
+}
+
+export interface ComparisonMatrixView {
+  row_dimension_label: string;
+  col_dimension_label: string;
+  rows: ComparisonAxisEntry[];
+  cols: ComparisonAxisEntry[];
+  cells: ComparisonMatrixCell[];
+  portfolio_effects_by_col: ComparisonMatrixDiff[];
+  shock_effects_by_row: ComparisonMatrixDiff[];
+  interaction?: ComparisonInteractionDetail | null;
+  comparability_warnings: string[];
+  confounding_warnings: string[];
+  missing_cells_count: number;
+}
+
+export interface ComparisonCaseRankRow {
+  rank: number;
+  run_id: string;
+  label: string;
+  distinguishable_label: string;
+  input_order_idx: number;
+  pnl_pct?: number | null;
+  pnl_reporting?: number | null;
+  gap_vs_best_pct?: number | null;
+  gap_vs_best_reporting?: number | null;
+  gap_vs_prev_pct?: number | null;
+  gap_vs_prev_reporting?: number | null;
+  is_tied_with_prev: boolean;
+  portfolio_sig: string;
+  shock_sig: string;
+}
+
+export interface ComparisonRankingSummary {
+  metric: string;
+  case_count: number;
+  winner_run_id: string;
+  winner_label: string;
+  runner_up_run_id?: string | null;
+  runner_up_label?: string | null;
+  lead_over_runner_up_pct?: number | null;
+  lead_over_runner_up_reporting?: number | null;
+  has_tie_for_first: boolean;
+  tied_winner_ids: string[];
+  winner_vs_runner_up_diff_summary: string;
+  rows: ComparisonCaseRankRow[];
 }
 
 export interface PersistedComparisonView {
@@ -100,10 +222,16 @@ export interface PersistedComparisonView {
   analysis_id: string;
   baseline_run_id: string;
   target_run_id: string;
+  run_ids?: string[];
   baseline_hash: string;
   target_hash: string;
   reporting_currency: string;
   active_tab: string;
+  factor_method?: string | null;
+  comparison_mode?: string | null;
+  sort_metric?: string | null;
+  fx_basis_note?: string | null;
+  language?: string | null;
   top_n?: number | null;
   ranking_mode?: string | null;
   expand_other: boolean;
@@ -132,6 +260,11 @@ export interface ComparisonBridgeChartMeta {
   other_children: ComparisonBridgeRow[];
   has_shapley: boolean;
   only_shocks_changed: boolean;
+  comparison_mode?: string | null;
+  ordered_run_ids?: string[];
+  matrix?: ComparisonMatrixView | null;
+  ranking?: ComparisonRankingSummary | null;
+  missing_case_offers?: MissingCaseOffer[];
 }
 
 export interface AnalysisRunSummary {
@@ -164,6 +297,8 @@ export interface AnalysisRunSummary {
 export interface AnalysisComparisonResponse {
   comparison_id?: string | null;
   analysis_id: string;
+  comparison_mode?: string;
+  ordered_run_ids?: string[];
   baseline_run_id?: string | null;
   target_run_id?: string | null;
   baseline_hash?: string | null;
@@ -178,6 +313,10 @@ export interface AnalysisComparisonResponse {
   target_pnl_reporting?: number | null;
   headline_delta_reporting?: number | null;
   runs: AnalysisRunSummary[];
+  ranking?: ComparisonRankingSummary | null;
+  matrix?: ComparisonMatrixView | null;
+  missing_case_offers?: MissingCaseOffer[];
+  stale_or_missing_run_ids?: string[];
   driver_differences: AssumptionDiffRow[];
   holdings_breakdown?: ComparisonBreakdownView | null;
   factors_direct_breakdown?: ComparisonBreakdownView | null;
@@ -727,6 +866,9 @@ export async function compareAnalysesApi(
     swap?: boolean;
     selected_mark_id?: string | null;
     persist?: boolean;
+    comparison_mode?: "pairwise" | "multi_case" | "matrix_2x2" | null;
+    sort_metric?: "smallest_loss" | "largest_loss" | "signed_pnl" | null;
+    asks_why_interaction?: boolean;
     language?: "en" | "ja";
   },
   signal?: AbortSignal
@@ -741,7 +883,16 @@ export async function compareAnalysesApi(
 export async function rerunAnalysisApi(
   payload: {
     run_id: string;
-    mode: "replay" | "branch" | "branch_from_cell" | "heatmap" | "review_and_rerun" | "refresh";
+    mode:
+      | "replay"
+      | "branch"
+      | "branch_from_cell"
+      | "complete_matrix_cell"
+      | "heatmap"
+      | "review_and_rerun"
+      | "refresh";
+    portfolio_source_run_id?: string | null;
+    reporting_currency?: string | null;
     factor_overrides?: Record<string, number>;
     factor_deltas?: Record<string, number>;
     locked_factors?: string[];
@@ -765,6 +916,7 @@ export async function rerunAnalysisApi(
   operation_kind: string;
   run?: AnalysisRunRecord | null;
   chart?: AnalysisChartSpec | null;
+  comparison?: AnalysisComparisonResponse | null;
   review?: AnalysisReviewRecord | null;
   summary_markdown?: string | null;
   actual_cost_usd?: number;

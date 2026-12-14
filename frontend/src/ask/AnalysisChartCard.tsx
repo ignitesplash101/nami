@@ -7,6 +7,7 @@ import { fmtCoveragePct, fmtSignedMoney } from "../wealthFormat";
 import type {
   AnalysisChartSpec,
   AnalysisComparisonResponse,
+  MissingCaseOffer,
   SelectionContext,
   SensitivityHeatmapCell,
   WaterfallBarPoint
@@ -31,6 +32,10 @@ export interface ComparisonViewChange {
   swap?: boolean;
   expandOther?: boolean;
   currency?: string;
+  baselineRunId?: string;
+  targetRunId?: string;
+  comparisonMode?: "pairwise" | "multi_case" | "matrix_2x2";
+  sortMetric?: "smallest_loss" | "largest_loss" | "signed_pnl";
 }
 
 const ALL_NINE_CURRENCIES = ["USD", "JPY", "SGD", "HKD", "EUR", "GBP", "CAD", "AUD", "CHF"] as const;
@@ -67,7 +72,9 @@ export function AnalysisChartCard({
   onBranchFromCell,
   onCompareSelection,
   onReviewSelection,
-  onChangeComparisonView
+  onChangeComparisonView,
+  onRunMissingCase,
+  onAskInteraction
 }: {
   spec: AnalysisChartSpec;
   analysisId?: string | null;
@@ -80,6 +87,8 @@ export function AnalysisChartCard({
   onCompareSelection?: (sel: ChartSelectionEvent) => void;
   onReviewSelection?: (sel: ChartSelectionEvent) => void;
   onChangeComparisonView?: (change: ComparisonViewChange) => void;
+  onRunMissingCase?: (offer: MissingCaseOffer) => void;
+  onAskInteraction?: () => void;
 }) {
   const { lang } = useLanguage();
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -87,6 +96,9 @@ export function AnalysisChartCard({
   const [expanded, setExpanded] = useState(false);
   const [selected, setSelected] = useState<ChartSelectionEvent | null>(null);
   const [exportErr, setExportErr] = useState<string | null>(null);
+  const [showInteraction, setShowInteraction] = useState(false);
+  const [showFullPrecision, setShowFullPrecision] = useState(false);
+  const [multiSubView, setMultiSubView] = useState<"matrix" | "ranked" | "bars">("matrix");
 
   // Clear local selection when the chart or run changes so stale marks never bleed across runs.
   useEffect(() => {
@@ -148,6 +160,14 @@ export function AnalysisChartCard({
 
     if (spec.comparison_bridge && spec.waterfall_bars.length > 0) {
       const br = spec.comparison_bridge;
+      const matrix = comparison?.matrix ?? br.matrix ?? null;
+      const ranking = comparison?.ranking ?? br.ranking ?? null;
+      const missingOffers = comparison?.missing_case_offers ?? br.missing_case_offers ?? [];
+      const staleIds = comparison?.stale_or_missing_run_ids ?? [];
+      const seriesPts = spec.series[0]?.points ?? [];
+      const isMultiCase = Boolean(matrix || (ranking && ranking.rows.length >= 3));
+      const effectiveSubView: "matrix" | "ranked" | "bars" =
+        multiSubView === "matrix" && !matrix ? "ranked" : multiSubView;
       const bars = spec.waterfall_bars;
       const W = 660;
       const rowH = 30;
@@ -160,9 +180,529 @@ export function AnalysisChartCard({
       const span = Math.max(1e-6, hi - lo);
       const toX = (v: number) => padL + ((v - lo) / span) * trackW;
       const zeroX = toX(0);
+      const fmtVal = (rep: number | null | undefined, pct: number | null | undefined, signed = true) => {
+        const ppDigits = showFullPrecision ? 4 : 2;
+        if (rep != null) {
+          const m = signed ? fmtSignedMoney(rep, ccy, false) : fmtSignedMoney(rep, ccy, false);
+          if (pct != null) {
+            return `${m} (${pct >= 0 && signed ? "+" : ""}${(pct * 100).toFixed(ppDigits)}%)`;
+          }
+          return m;
+        }
+        return pct != null ? `${pct >= 0 && signed ? "+" : ""}${(pct * 100).toFixed(ppDigits)}%` : "—";
+      };
+
+      const renderSharedScaleBars = () => {
+        if (seriesPts.length < 2) return null;
+        const maxMag = Math.max(...seriesPts.map((pt) => Math.abs(pt.value)), 0.02);
+        const minV = Math.min(0, ...seriesPts.map((pt) => pt.value)) * 1.15;
+        const maxV = Math.max(0.005, ...seriesPts.map((pt) => pt.value)) * 1.15;
+        const sp = Math.max(1e-6, maxV - minV);
+        const bw = 640;
+        const bh = Math.max(120, seriesPts.length * 32 + 32);
+        const bPadL = 178;
+        const bPadR = 148;
+        const bTrack = bw - bPadL - bPadR;
+        const bx = (v: number) => bPadL + ((v - minV) / sp) * bTrack;
+        const zX = bx(0);
+        return (
+          <svg
+            className="wm-svg"
+            viewBox={`0 0 ${bw} ${bh}`}
+            role="img"
+            aria-label={lang === "ja" ? "全ケース共通スケール比較バー" : "Shared-scale paired case comparison"}
+            style={{ marginBottom: 8 }}
+          >
+            <line x1={zX} y1={14} x2={zX} y2={bh - 8} stroke="var(--line-strong)" strokeDasharray="3 3" />
+            <text x={zX} y={10} textAnchor="middle" fill="var(--muted)" fontSize={9.5}>
+              0%
+            </text>
+            {seriesPts.map((pt, idx) => {
+              const y = 18 + idx * 32;
+              const x1 = Math.min(zX, bx(pt.value));
+              const x2 = Math.max(zX, bx(pt.value));
+              const w = Math.max(4, x2 - x1);
+              const isWinner = ranking?.winner_run_id === pt.id;
+              const isActiveSide = pt.id === br.baseline_run_id || pt.id === br.target_run_id;
+              const fill = isWinner ? "var(--accent)" : pt.value < 0 ? "var(--down)" : "var(--up)";
+              const valStr =
+                pt.secondary_value != null
+                  ? `${fmtSignedMoney(pt.secondary_value, ccy, false)} (${(pt.value * 100).toFixed(showFullPrecision ? 4 : 2)}%)`
+                  : `${(pt.value * 100).toFixed(showFullPrecision ? 4 : 2)}%`;
+              const shortL = pt.label.length > 26 ? `${pt.label.slice(0, 25)}…` : pt.label;
+              const activate = () => {
+                if (onChangeComparisonView && pt.id !== br.baseline_run_id) {
+                  onChangeComparisonView({ baselineRunId: br.baseline_run_id, targetRunId: pt.id });
+                }
+              };
+              return (
+                <g
+                  key={pt.id}
+                  tabIndex={0}
+                  role="button"
+                  aria-label={`${pt.label}: ${valStr}`}
+                  style={{ cursor: "pointer" }}
+                  onClick={activate}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      activate();
+                    }
+                  }}
+                >
+                  <rect
+                    x={0}
+                    y={y - 3}
+                    width={bw}
+                    height={28}
+                    rx={4}
+                    fill={isActiveSide ? "var(--surface-2)" : "transparent"}
+                    fillOpacity={isActiveSide ? 0.45 : 0}
+                  />
+                  <text
+                    x={bPadL - 8}
+                    y={y + 15}
+                    textAnchor="end"
+                    fill="var(--text)"
+                    fontSize={10.8}
+                    fontWeight={isWinner || isActiveSide ? 700 : 400}
+                  >
+                    {shortL}
+                  </text>
+                  <rect
+                    x={x1}
+                    y={y + 1}
+                    width={w}
+                    height={19}
+                    rx={3}
+                    fill={fill}
+                    opacity={maxMag > 0 ? 0.92 : 0.7}
+                  />
+                  <text x={bw - bPadR + 8} y={y + 15} textAnchor="start" fill="var(--muted)" fontSize={10.5}>
+                    {valStr}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        );
+      };
 
       return (
         <div>
+          {staleIds.length > 0 ? (
+            <div className="wm-alert" role="status" style={{ marginBottom: 8, fontSize: "0.75rem" }}>
+              <strong>{lang === "ja" ? "一部の保存ケースが欠落:" : "Stale / missing comparison member(s):"}</strong>{" "}
+              <code>{staleIds.join(", ")}</code>{" "}
+              {lang === "ja"
+                ? "（別のケースへ自動置換していません）"
+                : "(reported explicitly without substituting another run)."}
+            </div>
+          ) : null}
+
+          {isMultiCase ? (
+            <div
+              className="ask-multi-card"
+              data-testid="phase76-multi-comparison"
+            >
+              {/* Direct answer banner above the compact matrix / ranking */}
+              <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                <div style={{ fontSize: "0.82rem" }}>
+                  <span className="meta-pill" style={{ marginRight: 6, fontSize: "0.68rem" }}>
+                    {lang === "ja" ? "仮説試算" : "Hypothetical"}
+                  </span>
+                  {matrix ? (
+                    <strong>
+                      {lang === "ja"
+                        ? `${matrix.rows.length}×${matrix.cols.length} マッチド比較（${ccy}）`
+                        : `${matrix.rows.length}×${matrix.cols.length} Matched Portfolio × Assumptions (${ccy})`}
+                    </strong>
+                  ) : ranking ? (
+                    <strong>
+                      {lang === "ja"
+                        ? `最小損失ケース: ${ranking.winner_label}`
+                        : `Smallest loss: ${ranking.winner_label}`}
+                    </strong>
+                  ) : null}
+                </div>
+                <div className="wm-inline-row" style={{ gap: 5, flexWrap: "wrap" }}>
+                  {matrix ? (
+                    <button
+                      type="button"
+                      className={`wm-tab${effectiveSubView === "matrix" ? " is-active" : ""}`}
+                      style={{ fontSize: "0.72rem", padding: "2px 7px" }}
+                      onClick={() => setMultiSubView("matrix")}
+                    >
+                      {lang === "ja" ? "マトリクス" : "Matrix"}
+                    </button>
+                  ) : null}
+                  {ranking ? (
+                    <button
+                      type="button"
+                      className={`wm-tab${effectiveSubView === "ranked" ? " is-active" : ""}`}
+                      style={{ fontSize: "0.72rem", padding: "2px 7px" }}
+                      onClick={() => setMultiSubView("ranked")}
+                    >
+                      {lang === "ja" ? "順位表" : "Ranked"}
+                    </button>
+                  ) : null}
+                  {seriesPts.length >= 2 ? (
+                    <button
+                      type="button"
+                      className={`wm-tab${effectiveSubView === "bars" ? " is-active" : ""}`}
+                      style={{ fontSize: "0.72rem", padding: "2px 7px" }}
+                      onClick={() => setMultiSubView("bars")}
+                    >
+                      {lang === "ja" ? "比較バー" : "Paired Bars"}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    style={{ fontSize: "0.7rem", padding: "2px 6px" }}
+                    onClick={() => setShowFullPrecision((v) => !v)}
+                  >
+                    {showFullPrecision
+                      ? lang === "ja"
+                        ? "簡易桁"
+                        : "2dp"
+                      : lang === "ja"
+                        ? "高精度"
+                        : "Full precision"}
+                  </button>
+                </div>
+              </div>
+
+              {/* Direct matched answer pills */}
+              {matrix && matrix.portfolio_effects_by_col.length > 0 ? (
+                <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap", fontSize: "0.76rem" }}>
+                  {matrix.portfolio_effects_by_col.map((ef) => (
+                    <button
+                      key={ef.key}
+                      type="button"
+                      className={`meta-pill ${ef.available ? ((ef.delta_pct ?? 0) >= 0 ? "up" : "down") : ""}`}
+                      style={{ cursor: ef.available && ef.from_run_id && ef.to_run_id ? "pointer" : "default", fontWeight: 600 }}
+                      disabled={!ef.available || !ef.from_run_id || !ef.to_run_id || !onChangeComparisonView}
+                      onClick={() => {
+                        if (ef.from_run_id && ef.to_run_id && onChangeComparisonView) {
+                          onChangeComparisonView({ baselineRunId: ef.from_run_id, targetRunId: ef.to_run_id });
+                        }
+                      }}
+                    >
+                      {ef.label}:{" "}
+                      {ef.available
+                        ? ef.delta_reporting != null
+                          ? fmtSignedMoney(ef.delta_reporting, ccy, false)
+                          : `${(ef.delta_pct ?? 0) >= 0 ? "+" : ""}${((ef.delta_pct ?? 0) * 100).toFixed(showFullPrecision ? 4 : 2)} pp`
+                        : lang === "ja"
+                          ? "未計算"
+                          : "Unavailable"}
+                    </button>
+                  ))}
+                  {matrix.interaction ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      data-testid="btn-why-interaction"
+                      style={{ fontSize: "0.73rem", padding: "3px 8px" }}
+                      onClick={() => {
+                        setShowInteraction((v) => !v);
+                        onAskInteraction?.();
+                      }}
+                    >
+                      {lang === "ja"
+                        ? `なぜ変更後の前提では効果が小さい？（$0 · ${matrix.interaction.delta_reporting != null ? fmtSignedMoney(matrix.interaction.delta_reporting, ccy, false) : `${(matrix.interaction.delta_pct * 100).toFixed(2)} pp`}）`
+                        : `Why is the trim less effective here? ($0 · ${matrix.interaction.delta_reporting != null ? fmtSignedMoney(matrix.interaction.delta_reporting, ccy, false) : `${(matrix.interaction.delta_pct * 100).toFixed(2)} pp`})`}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/* Expandable interaction explanation (-S$14.83 + underlying PLTR contributions) */}
+              {showInteraction && matrix?.interaction ? (
+                <div
+                  role="region"
+                  aria-label={lang === "ja" ? "交互作用の詳細説明" : "Interaction explanation"}
+                  data-testid="interaction-detail-panel"
+                  style={{
+                    fontSize: "0.76rem",
+                    padding: "7px 9px",
+                    border: "1px solid var(--line)",
+                    borderRadius: 6,
+                    background: "var(--surface)"
+                  }}
+                >
+                  <p style={{ margin: "0 0 4px" }}>
+                    <strong>
+                      {lang === "ja" ? "交互作用 (D−B) − (C−A):" : "Interaction (D−B) − (C−A):"}
+                    </strong>{" "}
+                    {matrix.interaction.delta_reporting != null
+                      ? fmtSignedMoney(matrix.interaction.delta_reporting, ccy, false)
+                      : ""}{" "}
+                    ({`${matrix.interaction.delta_pct >= 0 ? "+" : ""}${(matrix.interaction.delta_pct * 100).toFixed(showFullPrecision ? 6 : 4)} pp`})
+                    {" · "}
+                    {lang === "ja" ? "合算効果 (D−A):" : "Combined (D−A):"}{" "}
+                    {matrix.interaction.combined_reporting != null
+                      ? fmtSignedMoney(matrix.interaction.combined_reporting, ccy, false)
+                      : `${(matrix.interaction.combined_pct * 100).toFixed(2)} pp`}
+                  </p>
+                  <p style={{ margin: "0 0 4px" }}>{matrix.interaction.explanation_markdown}</p>
+                  {matrix.interaction.key_ticker ? (
+                    <p className="muted" style={{ margin: 0 }}>
+                      <code>{matrix.interaction.key_ticker}</code>:{" "}
+                      {fmtVal(matrix.interaction.key_ticker_col0_reporting, matrix.interaction.key_ticker_col0_pct)} →{" "}
+                      {fmtVal(matrix.interaction.key_ticker_col1_reporting, matrix.interaction.key_ticker_col1_pct)}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/* Compact 2×2 Matrix View */}
+              {effectiveSubView === "matrix" && matrix ? (
+                <TableScroll>
+                  <table className="data-table" style={{ fontSize: "0.75rem" }}>
+                    <thead>
+                      <tr>
+                        <th>
+                          {matrix.row_dimension_label} \ {matrix.col_dimension_label}
+                        </th>
+                        {matrix.cols.map((col) => (
+                          <th key={col.key} className="num">
+                            {col.label}
+                          </th>
+                        ))}
+                        <th className="num">{lang === "ja" ? "ショック差 (列差)" : "Shock effect"}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {matrix.rows.map((row, rowIdx) => {
+                        const rowDiff = matrix.shock_effects_by_row[rowIdx];
+                        return (
+                          <tr key={row.key}>
+                            <td>
+                              <strong>{row.label}</strong>
+                            </td>
+                            {matrix.cols.map((col, colIdx) => {
+                              const cell = matrix.cells.find(
+                                (c) => c.row_idx === rowIdx && c.col_idx === colIdx
+                              );
+                              if (!cell || !cell.available) {
+                                const offer = cell?.missing_offer ?? missingOffers[0];
+                                return (
+                                  <td key={col.key} className="num">
+                                    <span className="meta-pill" style={{ marginRight: 4 }}>
+                                      {lang === "ja" ? "未計算" : "Missing"}
+                                    </span>
+                                    {offer && onRunMissingCase ? (
+                                      <button
+                                        type="button"
+                                        className="primary-button"
+                                        data-testid="btn-run-missing-case"
+                                        style={{ fontSize: "0.7rem", padding: "3px 7px", marginTop: 3 }}
+                                        onClick={() => onRunMissingCase(offer)}
+                                        title={`${offer.position_diff_summary} · Locks: ${offer.preserved_locks.join(", ") || "none"} · $0`}
+                                      >
+                                        {lang === "ja" ? "不足ケースを実行 ($0)" : "Run missing case ($0)"}
+                                      </button>
+                                    ) : null}
+                                  </td>
+                                );
+                              }
+                              const isActiveCell =
+                                cell.run_id === br.baseline_run_id || cell.run_id === br.target_run_id;
+                              return (
+                                <td key={col.key} className="num">
+                                  <button
+                                    type="button"
+                                    className="ghost-button"
+                                    style={{
+                                      fontSize: "0.74rem",
+                                      padding: "2px 5px",
+                                      fontWeight: isActiveCell ? 700 : 500,
+                                      borderColor: isActiveCell ? "var(--accent)" : undefined
+                                    }}
+                                    onClick={() => {
+                                      if (cell.run_id && onChangeComparisonView && cell.run_id !== br.baseline_run_id) {
+                                        onChangeComparisonView({
+                                          baselineRunId: br.baseline_run_id,
+                                          targetRunId: cell.run_id
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    {fmtVal(cell.pnl_reporting, cell.pnl_pct)}
+                                  </button>
+                                </td>
+                              );
+                            })}
+                            <td className="num">
+                              {rowDiff?.available ? (
+                                <button
+                                  type="button"
+                                  className="ghost-button"
+                                  style={{ fontSize: "0.73rem", padding: "2px 5px" }}
+                                  onClick={() => {
+                                    if (rowDiff.from_run_id && rowDiff.to_run_id && onChangeComparisonView) {
+                                      onChangeComparisonView({
+                                        baselineRunId: rowDiff.from_run_id,
+                                        targetRunId: rowDiff.to_run_id
+                                      });
+                                    }
+                                  }}
+                                >
+                                  {rowDiff.delta_reporting != null
+                                    ? fmtSignedMoney(rowDiff.delta_reporting, ccy, false)
+                                    : `${((rowDiff.delta_pct ?? 0) * 100).toFixed(2)} pp`}
+                                </button>
+                              ) : (
+                                <span className="muted">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      <tr>
+                        <td>
+                          <strong>{lang === "ja" ? "ポートフォリオ差 (行差)" : "Trim / allocation effect"}</strong>
+                        </td>
+                        {matrix.cols.map((col, colIdx) => {
+                          const colDiff = matrix.portfolio_effects_by_col[colIdx];
+                          return (
+                            <td key={col.key} className="num">
+                              {colDiff?.available ? (
+                                <button
+                                  type="button"
+                                  className="ghost-button"
+                                  style={{ fontSize: "0.73rem", padding: "2px 5px", fontWeight: 700 }}
+                                  onClick={() => {
+                                    if (colDiff.from_run_id && colDiff.to_run_id && onChangeComparisonView) {
+                                      onChangeComparisonView({
+                                        baselineRunId: colDiff.from_run_id,
+                                        targetRunId: colDiff.to_run_id
+                                      });
+                                    }
+                                  }}
+                                >
+                                  {colDiff.delta_reporting != null
+                                    ? fmtSignedMoney(colDiff.delta_reporting, ccy, false)
+                                    : `${((colDiff.delta_pct ?? 0) * 100).toFixed(2)} pp`}
+                                </button>
+                              ) : (
+                                <span className="muted">{lang === "ja" ? "未計算" : "Unavailable"}</span>
+                              )}
+                            </td>
+                          );
+                        })}
+                        <td className="num">
+                          {matrix.interaction ? (
+                            <strong>
+                              {matrix.interaction.delta_reporting != null
+                                ? fmtSignedMoney(matrix.interaction.delta_reporting, ccy, false)
+                                : `${(matrix.interaction.delta_pct * 100).toFixed(2)} pp`}
+                            </strong>
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </TableScroll>
+              ) : null}
+
+              {/* Ranked Comparison Table View */}
+              {effectiveSubView === "ranked" && ranking ? (
+                <div>
+                  <p style={{ margin: "0 0 6px", fontSize: "0.76rem" }}>
+                    <strong>
+                      {ranking.has_tie_for_first
+                        ? lang === "ja"
+                          ? `同率1位 (${ranking.tied_winner_ids.length}ケース)`
+                          : `Tied for #1 (${ranking.tied_winner_ids.length} cases)`
+                        : lang === "ja"
+                          ? `#1 ${ranking.winner_label} が2位（${ranking.runner_up_label ?? "—"}）を ${ranking.lead_over_runner_up_reporting != null ? fmtSignedMoney(ranking.lead_over_runner_up_reporting, ccy, false) : `${((ranking.lead_over_runner_up_pct ?? 0) * 100).toFixed(2)} pp`} 上回る`
+                          : `#1 ${ranking.winner_label} leads #2 ${ranking.runner_up_label ?? "—"} by ${ranking.lead_over_runner_up_reporting != null ? fmtSignedMoney(ranking.lead_over_runner_up_reporting, ccy, false) : `${((ranking.lead_over_runner_up_pct ?? 0) * 100).toFixed(2)} pp`}`}
+                    </strong>
+                    {ranking.winner_vs_runner_up_diff_summary ? (
+                      <span className="muted"> — {ranking.winner_vs_runner_up_diff_summary}</span>
+                    ) : null}
+                  </p>
+                  <TableScroll>
+                    <table className="data-table" style={{ fontSize: "0.75rem" }}>
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>{lang === "ja" ? "ケース" : "Case"}</th>
+                          <th className="num">{lang === "ja" ? `損益 (${ccy})` : `P&L (${ccy})`}</th>
+                          <th className="num">{lang === "ja" ? "1位との差" : "Gap vs #1"}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {ranking.rows.map((r) => (
+                          <tr key={r.run_id}>
+                            <td>
+                              {r.rank}
+                              {r.is_tied_with_prev ? "=" : ""}
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="ghost-button"
+                                style={{ fontSize: "0.74rem", padding: "1px 4px", textAlign: "left" }}
+                                onClick={() => {
+                                  if (onChangeComparisonView && r.run_id !== br.baseline_run_id) {
+                                    onChangeComparisonView({
+                                      baselineRunId: br.baseline_run_id,
+                                      targetRunId: r.run_id
+                                    });
+                                  }
+                                }}
+                              >
+                                {r.distinguishable_label}
+                              </button>
+                            </td>
+                            <td className="num">{fmtVal(r.pnl_reporting, r.pnl_pct)}</td>
+                            <td className="num">
+                              {r.rank === 1
+                                ? lang === "ja"
+                                  ? "最良"
+                                  : "Best"
+                                : r.gap_vs_best_reporting != null
+                                  ? fmtSignedMoney(r.gap_vs_best_reporting, ccy, false)
+                                  : `${((r.gap_vs_best_pct ?? 0) * 100).toFixed(2)} pp`}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </TableScroll>
+                </div>
+              ) : null}
+
+              {/* Shared-Scale Paired Bar View */}
+              {effectiveSubView === "bars" ? renderSharedScaleBars() : null}
+
+              {/* Missing case details banner */}
+              {missingOffers.length > 0 && effectiveSubView !== "matrix" && onRunMissingCase ? (
+                <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6, fontSize: "0.74rem" }}>
+                  <span className="muted">
+                    {lang === "ja"
+                      ? `欠損ケース: ${missingOffers[0].label}（ロック維持: ${missingOffers[0].preserved_locks.join(", ") || "なし"} · $0）`
+                      : `Missing cell: ${missingOffers[0].label} (locks: ${missingOffers[0].preserved_locks.join(", ") || "none"} · $0)`}
+                  </span>
+                  <button
+                    type="button"
+                    className="primary-button"
+                    style={{ fontSize: "0.72rem", padding: "3px 8px" }}
+                    onClick={() => onRunMissingCase(missingOffers[0])}
+                  >
+                    {lang === "ja" ? "不足ケースを実行 ($0)" : "Run the missing case ($0)"}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           <div
             className="wm-mtm-bar"
             style={{

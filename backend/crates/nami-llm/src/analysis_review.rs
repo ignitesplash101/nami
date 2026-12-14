@@ -110,6 +110,7 @@ impl AnalysisReviewCache {
 pub struct RedactedReviewContext {
     pub run_id: String,
     pub as_of_date: String,
+    pub pricing_cutoff_date: Option<String>,
     pub horizon: String,
     pub analysis_kind: String,
     pub factor_shocks: IndexMap<String, (f64, String)>,
@@ -117,6 +118,18 @@ pub struct RedactedReviewContext {
     pub deterministic_summary: Vec<String>,
     pub headline_pct_only: Option<f64>,
     pub sanitized_focus: String,
+}
+
+/// Merge run-level locked factors with explicit request-level lock additions (deduped, uppercase).
+pub fn merge_review_locks(run_locks: &[String], extra_locks: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in run_locks.iter().chain(extra_locks.iter()) {
+        let u = l.trim().to_ascii_uppercase();
+        if !u.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&u)) {
+            out.push(u);
+        }
+    }
+    out
 }
 
 /// Run $0 local deterministic diagnostics over timestamps, units/signs, overlapping
@@ -361,27 +374,39 @@ pub fn run_deterministic_diagnostics(run: &AnalysisRunRecord) -> Vec<Determinist
     diags
 }
 
-/// Sanitize an optional user review focus note so NO currency figures, account names, or
-/// prompt-injection markers are forwarded to external models.
-fn sanitize_focus_note(raw: &str) -> String {
+/// Sanitize an optional user review focus note so NO currency figures, holding tickers,
+/// account names, or prompt-injection markers are forwarded to external models.
+fn sanitize_focus_note_for_holdings(raw: &str, holding_keys: &HashSet<String>) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|c| !c.is_control() || *c == ' ')
         .take(280)
         .collect();
-    // Strip currency amounts like $123,456 or SGD 385,806.90 or ¥48,035,574
-    let mut tokens = Vec::new();
+    // Strip currency amounts like $123,456 or SGD 385,806.90 or ¥48,035,574 and non-factor holding tickers
+    let mut tokens: Vec<&str> = Vec::new();
     for tok in cleaned.split_whitespace() {
         let lower = tok.to_ascii_lowercase();
+        let trimmed_sym = tok
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.')
+            .to_ascii_uppercase();
         let has_money_prefix = tok.starts_with('$')
             || tok.starts_with('¥')
             || tok.starts_with('€')
             || tok.starts_with('£')
             || lower.starts_with("s$")
-            || lower.starts_with("hk$");
+            || lower.starts_with("hk$")
+            || lower.starts_with("-s$")
+            || lower.starts_with("+s$");
         let is_big_number = tok.trim_matches(|c: char| !c.is_ascii_digit()).len() >= 5;
+        let is_redacted_holding = !trimmed_sym.is_empty()
+            && holding_keys.contains(&trimmed_sym)
+            && !FACTORS
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(&trimmed_sym));
         if has_money_prefix || is_big_number {
             tokens.push("[REDACTED_AMOUNT]");
+        } else if is_redacted_holding {
+            tokens.push("[REDACTED_HOLDING]");
         } else {
             tokens.push(tok);
         }
@@ -417,6 +442,11 @@ pub fn build_redacted_review_context(
         .iter()
         .map(|d| format!("[{}] {}: {}", d.severity, d.code, d.title))
         .collect();
+    let holding_keys: HashSet<String> = run
+        .holdings_weights
+        .keys()
+        .map(|k| k.to_ascii_uppercase())
+        .collect();
     RedactedReviewContext {
         run_id: run.run_id.clone(),
         as_of_date: run
@@ -424,22 +454,30 @@ pub fn build_redacted_review_context(
             .clone()
             .or_else(|| run.effective_pricing_date.clone())
             .unwrap_or_else(|| "unknown".to_string()),
+        pricing_cutoff_date: run.effective_pricing_date.clone(),
         horizon: run.horizon_label.clone(),
         analysis_kind: format!("{:?}", run.analysis_kind),
         factor_shocks,
         locked_factors: run.locked_factors.clone(),
         deterministic_summary,
         headline_pct_only: headline_pct,
-        sanitized_focus: focus_note.map(sanitize_focus_note).unwrap_or_default(),
+        sanitized_focus: focus_note
+            .map(|f| sanitize_focus_note_for_holdings(f, &holding_keys))
+            .unwrap_or_default(),
     }
 }
 
 pub fn format_review_user_message(ctx: &RedactedReviewContext) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
-        "Original as-of date (do NOT use events after this date): {}",
-        ctx.as_of_date
+        "Selected run ID: {} · Original factor-bar as-of date (do NOT use events after this cutoff): {}",
+        ctx.run_id, ctx.as_of_date
     ));
+    if let Some(ref px_d) = ctx.pricing_cutoff_date {
+        lines.push(format!(
+            "Original pricing/FX cutoff date (no look-ahead beyond this date): {px_d}"
+        ));
+    }
     lines.push(format!("Horizon: {}", ctx.horizon));
     lines.push(format!("Analysis kind: {}", ctx.analysis_kind));
     if let Some(pct) = ctx.headline_pct_only {

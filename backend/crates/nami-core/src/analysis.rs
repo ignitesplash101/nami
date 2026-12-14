@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::wealth::{CoverageSummary, PositionRecord, RunManifest, UnifiedPortfolioSelector};
 
 pub const ANALYSIS_CHART_SPEC_VERSION: &str = "nami-chart-v1";
-pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-14.phase75.v1";
-pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-14.phase75.v1";
+pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-14.phase76.v1";
+pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-14.phase76.v1";
 
 /// Typed interactive chart/mark selection passed across Nami Web, MCP Apps widget callbacks,
 /// suggested prompts, and direct MCP tool calls. Server resolves row/col and raw coordinates
@@ -446,7 +446,7 @@ pub struct AnalysisChartSpec {
     #[serde(default)]
     pub heatmap: Option<SensitivityHeatmapGrid>,
     #[serde(default)]
-    pub comparison_bridge: Option<ComparisonBridgeChartMeta>,
+    pub comparison_bridge: Option<Box<ComparisonBridgeChartMeta>>,
     #[serde(default)]
     pub table_columns: Vec<String>,
     #[serde(default)]
@@ -581,6 +581,7 @@ pub enum AnalysisActionKind {
     EditShocks,
     BranchFromCell,
     EditPositionHypothetical,
+    CompleteMatrixCell,
     GenerateSensitivityHeatmap,
     QuoteReviewCost,
     ReviewAssumptions,
@@ -631,6 +632,22 @@ pub struct ParsedAnalysisAction {
     pub baseline_branch_hint: Option<String>,
     #[serde(default)]
     pub presentation_currency: Option<String>,
+    #[serde(default)]
+    pub keep_display_currency: bool,
+    #[serde(default)]
+    pub selected_factors: Vec<String>,
+    /// `"pairwise" | "multi_case" | "matrix_2x2"`
+    #[serde(default)]
+    pub comparison_mode: Option<String>,
+    /// `"smallest_loss" | "largest_loss" | "signed_pnl"`
+    #[serde(default)]
+    pub sort_metric: Option<String>,
+    #[serde(default)]
+    pub asks_why_interaction: bool,
+    #[serde(default)]
+    pub use_existing_runs_only: bool,
+    #[serde(default)]
+    pub requested_case_count: Option<usize>,
     #[serde(default)]
     pub top_n: Option<usize>,
     /// `"abs_delta" | "helped_most" | "hurt_most" | "largest_loss"`
@@ -974,6 +991,10 @@ pub struct ComparisonBreakdownView {
 #[serde(deny_unknown_fields)]
 pub struct ComparisonComparability {
     pub only_shocks_changed: bool,
+    #[serde(default)]
+    pub same_shocks: bool,
+    #[serde(default)]
+    pub is_identical_inputs: bool,
     pub same_scope: bool,
     pub same_nav: bool,
     pub same_holdings: bool,
@@ -999,6 +1020,19 @@ pub struct ComparisonComparability {
     #[serde(default)]
     pub interaction_residual_pct: Option<f64>,
     #[serde(default)]
+    pub model_drift_pct: Option<f64>,
+    /// `"exact" | "partial" | "unavailable"`
+    #[serde(default = "default_exact_status")]
+    pub attribution_status: String,
+    #[serde(default)]
+    pub reference_book_label: Option<String>,
+    #[serde(default)]
+    pub reference_scenario_label: Option<String>,
+    #[serde(default)]
+    pub unknown_return_tickers: Vec<String>,
+    #[serde(default)]
+    pub lock_only_differences: Vec<String>,
+    #[serde(default)]
     pub differences: Vec<String>,
     #[serde(default = "default_true")]
     pub can_decompose_holdings: bool,
@@ -1008,8 +1042,195 @@ pub struct ComparisonComparability {
     pub unavailable_reason: Option<String>,
 }
 
+fn default_exact_status() -> String {
+    "exact".to_string()
+}
+
+/// Phase 76 axis descriptor for Portfolio × Market Assumptions comparison matrix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonAxisEntry {
+    pub key: String,
+    pub label: String,
+}
+
+/// Explicit, zero-cost engine offer to compute the single missing cell of a 2×2 comparison grid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissingCaseOffer {
+    pub label: String,
+    pub parent_run_id: String,
+    pub parent_label: String,
+    pub portfolio_source_run_id: String,
+    pub portfolio_source_label: String,
+    pub position_diff_summary: String,
+    #[serde(default)]
+    pub preserved_locks: Vec<String>,
+    #[serde(default)]
+    pub effective_date: Option<String>,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    pub action_mode: String,
+    pub action_prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonMatrixCell {
+    pub row_idx: usize,
+    pub col_idx: usize,
+    pub row_key: String,
+    pub row_label: String,
+    pub col_key: String,
+    pub col_label: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub run_label: Option<String>,
+    #[serde(default)]
+    pub distinguishable_label: Option<String>,
+    #[serde(default)]
+    pub pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub pnl_reporting: Option<f64>,
+    /// `"present" | "missing"`
+    pub status: String,
+    #[serde(default)]
+    pub missing_offer: Option<MissingCaseOffer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonMatrixDiff {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub from_run_id: Option<String>,
+    #[serde(default)]
+    pub to_run_id: Option<String>,
+    #[serde(default)]
+    pub delta_pct: Option<f64>,
+    #[serde(default)]
+    pub delta_reporting: Option<f64>,
+    pub available: bool,
+    pub explanation: String,
+    #[serde(default)]
+    pub driver_summary: Option<String>,
+}
+
+/// Economic interaction detail `(D - B) - (C - A)` showing why a portfolio change helped
+/// more or less under edited market assumptions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonInteractionDetail {
+    pub delta_pct: f64,
+    #[serde(default)]
+    pub delta_reporting: Option<f64>,
+    pub trim_under_col0_pct: f64,
+    #[serde(default)]
+    pub trim_under_col0_reporting: Option<f64>,
+    pub trim_under_col1_pct: f64,
+    #[serde(default)]
+    pub trim_under_col1_reporting: Option<f64>,
+    pub shock_under_row0_pct: f64,
+    #[serde(default)]
+    pub shock_under_row0_reporting: Option<f64>,
+    pub shock_under_row1_pct: f64,
+    #[serde(default)]
+    pub shock_under_row1_reporting: Option<f64>,
+    pub combined_pct: f64,
+    #[serde(default)]
+    pub combined_reporting: Option<f64>,
+    #[serde(default)]
+    pub key_ticker: Option<String>,
+    #[serde(default)]
+    pub key_ticker_col0_pct: Option<f64>,
+    #[serde(default)]
+    pub key_ticker_col0_reporting: Option<f64>,
+    #[serde(default)]
+    pub key_ticker_col1_pct: Option<f64>,
+    #[serde(default)]
+    pub key_ticker_col1_reporting: Option<f64>,
+    pub explanation_markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonMatrixView {
+    pub row_dimension_label: String,
+    pub col_dimension_label: String,
+    pub rows: Vec<ComparisonAxisEntry>,
+    pub cols: Vec<ComparisonAxisEntry>,
+    pub cells: Vec<ComparisonMatrixCell>,
+    #[serde(default)]
+    pub portfolio_effects_by_col: Vec<ComparisonMatrixDiff>,
+    #[serde(default)]
+    pub shock_effects_by_row: Vec<ComparisonMatrixDiff>,
+    #[serde(default)]
+    pub interaction: Option<ComparisonInteractionDetail>,
+    #[serde(default)]
+    pub comparability_warnings: Vec<String>,
+    #[serde(default)]
+    pub confounding_warnings: Vec<String>,
+    #[serde(default)]
+    pub missing_cells_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonCaseRankRow {
+    pub rank: usize,
+    pub run_id: String,
+    pub label: String,
+    pub distinguishable_label: String,
+    pub input_order_idx: usize,
+    #[serde(default)]
+    pub pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub gap_vs_best_pct: Option<f64>,
+    #[serde(default)]
+    pub gap_vs_best_reporting: Option<f64>,
+    #[serde(default)]
+    pub gap_vs_prev_pct: Option<f64>,
+    #[serde(default)]
+    pub gap_vs_prev_reporting: Option<f64>,
+    #[serde(default)]
+    pub is_tied_with_prev: bool,
+    #[serde(default)]
+    pub portfolio_sig: String,
+    #[serde(default)]
+    pub shock_sig: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonRankingSummary {
+    pub metric: String,
+    pub case_count: usize,
+    pub winner_run_id: String,
+    pub winner_label: String,
+    #[serde(default)]
+    pub runner_up_run_id: Option<String>,
+    #[serde(default)]
+    pub runner_up_label: Option<String>,
+    #[serde(default)]
+    pub lead_over_runner_up_pct: Option<f64>,
+    #[serde(default)]
+    pub lead_over_runner_up_reporting: Option<f64>,
+    #[serde(default)]
+    pub has_tie_for_first: bool,
+    #[serde(default)]
+    pub tied_winner_ids: Vec<String>,
+    #[serde(default)]
+    pub winner_vs_runner_up_diff_summary: String,
+    pub rows: Vec<ComparisonCaseRankRow>,
+}
+
 /// Persisted comparison view state stored separately from its immutable input runs so either client
-/// can reopen the exact ordered baseline/target, currency, tab, expanded group, and selected mark.
+/// can reopen the exact ordered comparison set, active pair, currency, tab, grouping, expanded group,
+/// and selected mark even after newer branches are created.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedComparisonView {
@@ -1017,11 +1238,26 @@ pub struct PersistedComparisonView {
     pub analysis_id: String,
     pub baseline_run_id: String,
     pub target_run_id: String,
+    #[serde(default)]
+    pub run_ids: Vec<String>,
     pub baseline_hash: String,
     pub target_hash: String,
     pub reporting_currency: String,
     /// `"holdings" | "factors"`
     pub active_tab: String,
+    /// `"direct" | "shapley"`
+    #[serde(default)]
+    pub factor_method: Option<String>,
+    /// `"pairwise" | "multi_case" | "matrix_2x2"`
+    #[serde(default)]
+    pub comparison_mode: Option<String>,
+    /// `"smallest_loss" | "largest_loss" | "signed_pnl"`
+    #[serde(default)]
+    pub sort_metric: Option<String>,
+    #[serde(default)]
+    pub fx_basis_note: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
     #[serde(default)]
     pub top_n: Option<usize>,
     #[serde(default)]
@@ -1036,7 +1272,7 @@ pub struct PersistedComparisonView {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Additive metadata on `AnalysisChartSpec` powering the shared A -> B Change Waterfall UI
+/// Additive metadata on `AnalysisChartSpec` powering the shared A -> B Change Waterfall & 2×2 Matrix UI
 /// in both Nami Web and the MCP Apps widget.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1069,6 +1305,16 @@ pub struct ComparisonBridgeChartMeta {
     pub has_shapley: bool,
     #[serde(default)]
     pub only_shocks_changed: bool,
+    #[serde(default)]
+    pub comparison_mode: Option<String>,
+    #[serde(default)]
+    pub ordered_run_ids: Vec<String>,
+    #[serde(default)]
+    pub matrix: Option<Box<ComparisonMatrixView>>,
+    #[serde(default)]
+    pub ranking: Option<Box<ComparisonRankingSummary>>,
+    #[serde(default)]
+    pub missing_case_offers: Vec<MissingCaseOffer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1077,6 +1323,10 @@ pub struct AnalysisComparisonResponse {
     pub analysis_id: String,
     #[serde(default)]
     pub comparison_id: Option<String>,
+    #[serde(default = "default_pairwise_mode")]
+    pub comparison_mode: String,
+    #[serde(default)]
+    pub ordered_run_ids: Vec<String>,
     #[serde(default)]
     pub baseline_run_id: Option<String>,
     #[serde(default)]
@@ -1103,6 +1353,14 @@ pub struct AnalysisComparisonResponse {
     #[serde(default)]
     pub headline_delta_reporting: Option<f64>,
     pub runs: Vec<AnalysisRunSummary>,
+    #[serde(default)]
+    pub ranking: Option<Box<ComparisonRankingSummary>>,
+    #[serde(default)]
+    pub matrix: Option<Box<ComparisonMatrixView>>,
+    #[serde(default)]
+    pub missing_case_offers: Vec<MissingCaseOffer>,
+    #[serde(default)]
+    pub stale_or_missing_run_ids: Vec<String>,
     pub driver_differences: Vec<AssumptionDiffRow>,
     #[serde(default)]
     pub holdings_breakdown: Option<ComparisonBreakdownView>,
@@ -1123,6 +1381,10 @@ pub struct AnalysisComparisonResponse {
     pub persisted_view: Option<PersistedComparisonView>,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+fn default_pairwise_mode() -> String {
+    "pairwise".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1163,7 +1425,7 @@ pub struct AskAnalysisResponse {
     #[serde(default)]
     pub comparison_id: Option<String>,
     #[serde(default)]
-    pub comparison: Option<AnalysisComparisonResponse>,
+    pub comparison: Option<Box<AnalysisComparisonResponse>>,
     #[serde(default)]
     pub clarification: Option<ClarificationPrompt>,
     #[serde(default)]

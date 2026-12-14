@@ -513,8 +513,12 @@ export default function App() {
     cmpId?: string | null;
     baseRunId?: string | null;
     targetRunId?: string | null;
+    runIds?: string[] | null;
     ccy?: string | null;
     cmpTab?: string | null;
+    cmpFm?: string | null;
+    cmpMode?: string | null;
+    cmpMetric?: string | null;
     expandOther?: boolean;
     markId?: string | null;
   } | null>(() => {
@@ -524,7 +528,10 @@ export default function App() {
     const cmpId = p.get("cmp");
     const baseRunId = p.get("base");
     const targetRunId = p.get("target");
-    if (!analysisId && !cmpId && !(baseRunId && targetRunId)) return null;
+    const runsRaw = p.get("runs");
+    const runIds = runsRaw ? runsRaw.split(",").filter(Boolean) : null;
+    if (!analysisId && !cmpId && !(baseRunId && targetRunId) && !(runIds && runIds.length >= 2)) return null;
+    const exp = p.get("expand");
     return {
       analysisId,
       runId: p.get("run"),
@@ -532,9 +539,13 @@ export default function App() {
       cmpId,
       baseRunId,
       targetRunId,
+      runIds,
       ccy: p.get("ccy"),
       cmpTab: p.get("cmp_tab"),
-      expandOther: p.get("expand") === "1",
+      cmpFm: p.get("cmp_fm"),
+      cmpMode: p.get("cmp_mode"),
+      cmpMetric: p.get("cmp_metric"),
+      expandOther: exp === "1" || exp === "other",
       markId: p.get("mark")
     };
   });
@@ -555,7 +566,22 @@ export default function App() {
       try {
         const url = new URL(window.location.href);
         let changed = false;
-        for (const k of ["analysis", "run", "chart", "cmp", "base", "target", "ccy", "cmp_tab", "expand", "mark"]) {
+        for (const k of [
+          "analysis",
+          "run",
+          "chart",
+          "cmp",
+          "base",
+          "target",
+          "runs",
+          "ccy",
+          "cmp_tab",
+          "cmp_fm",
+          "cmp_mode",
+          "cmp_metric",
+          "expand",
+          "mark"
+        ]) {
           if (url.searchParams.has(k)) {
             url.searchParams.delete(k);
             changed = true;
@@ -567,7 +593,10 @@ export default function App() {
       }
     } else if (
       isAdmin &&
-      (askDeepLink?.analysisId || askDeepLink?.cmpId || (askDeepLink?.baseRunId && askDeepLink?.targetRunId)) &&
+      (askDeepLink?.analysisId ||
+        askDeepLink?.cmpId ||
+        (askDeepLink?.baseRunId && askDeepLink?.targetRunId) ||
+        (askDeepLink?.runIds && askDeepLink.runIds.length >= 2)) &&
       access?.interactive_analysis_enabled !== false
     ) {
       setAskDockOpen(true);
