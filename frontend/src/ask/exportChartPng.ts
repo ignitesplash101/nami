@@ -51,6 +51,13 @@ export function buildChartCsvContent(spec: AnalysisChartSpec): string {
     `# Pricing Date: ${p.effective_pricing_date ?? "n/a"} | FX Date: ${p.effective_fx_date ?? "n/a"} | Factor Date: ${p.effective_factor_date ?? "n/a"}`,
     `# FX Source: ${p.fx_source ?? "n/a"} | Data Complete: ${p.data_complete === false ? "NO" : "YES"}`
   ];
+  if (spec.comparison_bridge) {
+    const b = spec.comparison_bridge;
+    meta.push(
+      `# Comparison: ${b.comparison_id} | Baseline A: ${b.baseline_label} (${b.baseline_run_id}) | Target B: ${b.target_label} (${b.target_run_id})`,
+      `# Change (B - A): ${(b.delta_pnl_pct * 100).toFixed(6)} pp${b.delta_pnl_reporting != null ? ` (${b.delta_pnl_reporting.toFixed(2)} ${spec.reporting_currency})` : ""} | View: ${b.active_group_by}${b.active_factor_method ? `/${b.active_factor_method}` : ""} | ${b.direction_note}`
+    );
+  }
   if (spec.warnings.length > 0) {
     meta.push(`# Warnings: ${spec.warnings.join(" | ")}`);
   }

@@ -520,6 +520,8 @@ p {
 
 .topbar {
   justify-content: space-between;
+  flex-wrap: wrap;
+  row-gap: 8px;
   margin-bottom: 14px;
 }
 .topbar-nav-cluster {
@@ -527,10 +529,12 @@ p {
   align-items: center;
   gap: var(--space-3);
   min-width: 0;
+  flex: 1 1 220px;
 }
 .topbar h1 {
   font-size: var(--step-3);
-  white-space: nowrap;
+  white-space: normal;
+  line-height: 1.18;
 }
 
 .status-strip {

@@ -20,15 +20,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLanguage } from "../i18n";
 import { OverlayShell } from "../OverlayShell";
 import type { UnifiedPortfolioSelector } from "../types";
-import { AnalysisChartCard, type ChartSelectionEvent } from "./AnalysisChartCard";
+import {
+  AnalysisChartCard,
+  type ChartSelectionEvent,
+  type ComparisonViewChange
+} from "./AnalysisChartCard";
 import {
   askAnalysisApi,
+  compareAnalysesApi,
+  createAnalysisRunApi,
   getAnalysisThread,
   listAnalyses,
   rerunAnalysisApi,
   reviewAnalysisApi,
   visualizeAnalysisApi,
   type AnalysisChartSpec,
+  type AnalysisComparisonResponse,
   type AnalysisCostQuote,
   type AnalysisReviewRecord,
   type AnalysisRunRecord,
@@ -38,6 +45,29 @@ import {
   type SelectionContext,
   type SensitivityHeatmapCell
 } from "./askApi";
+import type { ScenarioResult } from "../types";
+
+export interface AskDeepLinkSpec {
+  analysisId?: string | null;
+  runId?: string | null;
+  chartId?: string | null;
+  cmpId?: string | null;
+  baseRunId?: string | null;
+  targetRunId?: string | null;
+  ccy?: string | null;
+  cmpTab?: string | null;
+  expandOther?: boolean;
+  markId?: string | null;
+}
+
+export interface AskLaunchIntent {
+  id: number;
+  baseline?: ScenarioResult | null;
+  target: ScenarioResult;
+  focusTicker?: string | null;
+  focusFactor?: string | null;
+  currency: string;
+}
 
 export interface AskNamiDockProps {
   isOpen: boolean;
@@ -48,8 +78,26 @@ export interface AskNamiDockProps {
   activeHoldings?: Record<string, number> | null;
   activeNav?: number | null;
   currency: string;
-  initialDeepLink?: { analysisId?: string | null; runId?: string | null; chartId?: string | null } | null;
+  initialDeepLink?: AskDeepLinkSpec | null;
+  launchIntent?: AskLaunchIntent | null;
   selectedMarkPrompt?: string | null;
+}
+
+function scenarioHoldingsWeights(res: ScenarioResult): Record<string, number> {
+  const out: Record<string, number> = {};
+  const byTk = res.portfolio_pnl?.by_ticker_total ?? {};
+  const keys = Object.keys(byTk).filter((k) => k && !k.startsWith("__"));
+  const n = Math.max(1, keys.length);
+  for (const k of keys) out[k] = 1 / n;
+  return out;
+}
+
+function scenarioShocksRecord(res: ScenarioResult): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const fs of res.factor_shocks ?? []) {
+    if (fs.factor && Number.isFinite(fs.shock)) out[fs.factor] = fs.shock;
+  }
+  return out;
 }
 
 export function AskNamiDock({
@@ -62,6 +110,7 @@ export function AskNamiDock({
   activeNav,
   currency,
   initialDeepLink,
+  launchIntent = null,
   selectedMarkPrompt
 }: AskNamiDockProps) {
   const { lang } = useLanguage();
@@ -73,6 +122,7 @@ export function AskNamiDock({
   const [threadRuns, setThreadRuns] = useState<AnalysisRunRecord[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [lastResponse, setLastResponse] = useState<AskAnalysisResponse | null>(null);
+  const [activeComparison, setActiveComparison] = useState<AnalysisComparisonResponse | null>(null);
   const [activeCharts, setActiveCharts] = useState<AnalysisChartSpec[]>([]);
   const [activeChartIdx, setActiveChartIdx] = useState(0);
   const [activeSelection, setActiveSelection] = useState<ChartSelectionEvent | null>(null);
@@ -91,6 +141,7 @@ export function AskNamiDock({
   // Monotonic sequence + AbortController guard so delayed responses never overwrite active selection.
   const reqSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const handledLaunchRef = useRef<number>(0);
 
   const beginRequest = useCallback(() => {
     abortRef.current?.abort();
@@ -120,7 +171,12 @@ export function AskNamiDock({
 
   // Strictly bind pinned scope/currency/dates to the active investigation — NEVER borrow workspace header!
   const pinnedScopeLabel = activeRun?.scope_label ?? lastResponse?.scope_label ?? activeScopeLabel;
-  const pinnedCurrency = activeRun?.reporting_currency ?? lastResponse?.reporting_currency ?? currency;
+  const pinnedCurrency =
+    activeComparison?.reporting_currency ??
+    activeChart?.reporting_currency ??
+    lastResponse?.reporting_currency ??
+    activeRun?.reporting_currency ??
+    currency;
   const pinnedPricingDate = activeRun?.effective_pricing_date ?? activeChart?.provenance.effective_pricing_date ?? null;
   const pinnedFactorDate = activeRun?.effective_factor_date ?? activeChart?.provenance.effective_factor_date ?? null;
   const pinnedHorizon = activeRun?.horizon_label ?? activeChart?.provenance.horizon ?? null;
@@ -131,16 +187,41 @@ export function AskNamiDock({
     pinnedScopeLabel.trim().toLowerCase() !== activeScopeLabel.trim().toLowerCase();
 
   const syncUrlParams = useCallback(
-    (analysisId: string | null, runId: string | null, chartId: string | null, push = false) => {
+    (
+      analysisId: string | null,
+      runId: string | null,
+      chartId: string | null,
+      push = false,
+      cmp?: AnalysisComparisonResponse | null,
+      selectedMark?: string | null
+    ) => {
       if (typeof window === "undefined") return;
       try {
         const url = new URL(window.location.href);
-        if (analysisId) url.searchParams.set("analysis", analysisId);
-        else url.searchParams.delete("analysis");
-        if (runId) url.searchParams.set("run", runId);
-        else url.searchParams.delete("run");
-        if (chartId) url.searchParams.set("chart", chartId);
-        else url.searchParams.delete("chart");
+        const setOrDel = (k: string, v: string | null | undefined) => {
+          if (v) url.searchParams.set(k, v);
+          else url.searchParams.delete(k);
+        };
+        setOrDel("analysis", analysisId);
+        setOrDel("run", runId);
+        setOrDel("chart", chartId);
+        if (cmp) {
+          setOrDel("cmp", cmp.comparison_id);
+          setOrDel("base", cmp.baseline_run_id);
+          setOrDel("target", cmp.target_run_id);
+          setOrDel("ccy", cmp.reporting_currency);
+          setOrDel("cmp_tab", cmp.persisted_view?.active_tab ?? "holdings");
+          setOrDel("expand", cmp.persisted_view?.expand_other ? "1" : null);
+          setOrDel("mark", selectedMark ?? cmp.persisted_view?.selected_mark_id ?? null);
+        } else {
+          setOrDel("cmp", null);
+          setOrDel("base", null);
+          setOrDel("target", null);
+          setOrDel("ccy", null);
+          setOrDel("cmp_tab", null);
+          setOrDel("expand", null);
+          setOrDel("mark", null);
+        }
         if (push) window.history.pushState(null, "", url.toString());
         else window.history.replaceState(null, "", url.toString());
       } catch {
@@ -148,6 +229,52 @@ export function AskNamiDock({
       }
     },
     []
+  );
+
+  const applyComparisonResponse = useCallback(
+    (cmp: AnalysisComparisonResponse, preferFactors = false, pushUrl = false) => {
+      setActiveComparison(cmp);
+      const specs: AnalysisChartSpec[] = [];
+      if (preferFactors) {
+        if (cmp.factors_chart) specs.push(cmp.factors_chart);
+        if (cmp.holdings_chart) specs.push(cmp.holdings_chart);
+      } else {
+        if (cmp.holdings_chart) specs.push(cmp.holdings_chart);
+        if (cmp.factors_chart) specs.push(cmp.factors_chart);
+      }
+      if (!specs.length && cmp.chart) specs.push(cmp.chart);
+      setActiveCharts(specs);
+      setActiveChartIdx(0);
+      if (cmp.target_run_id) setActiveRunId(cmp.target_run_id);
+      setLastResponse((prev) => ({
+        analysis_id: cmp.analysis_id,
+        run_id: cmp.target_run_id ?? prev?.run_id ?? "",
+        parent_run_id: cmp.baseline_run_id ?? prev?.parent_run_id ?? null,
+        chart_id: specs[0]?.chart_id ?? null,
+        comparison_id: cmp.comparison_id ?? null,
+        thread_version: prev?.thread_version ?? activeThread?.version ?? 1,
+        operation_kind: "explain_or_visualize",
+        answer_markdown: cmp.summary_markdown,
+        facts: cmp.facts,
+        assumption_diff: cmp.driver_differences,
+        chart: specs[0] ?? cmp.chart,
+        charts: specs,
+        reporting_currency: cmp.reporting_currency,
+        comparison: cmp,
+        actual_cost_usd: 0,
+        deep_link_path: cmp.deep_link_path ?? prev?.deep_link_path ?? "/",
+        warnings: cmp.warnings,
+        disclaimer: prev?.disclaimer ?? "Hypothetical stress explorer; educational/research use only."
+      }));
+      syncUrlParams(
+        cmp.analysis_id,
+        cmp.target_run_id ?? activeRunId,
+        specs[0]?.chart_id ?? null,
+        pushUrl,
+        cmp
+      );
+    },
+    [activeRunId, activeThread?.version, syncUrlParams]
   );
 
   const hydrateThread = useCallback(
@@ -216,15 +343,151 @@ export function AskNamiDock({
   }, [isOpen]);
 
   useEffect(() => {
-    if (isOpen && initialDeepLink?.analysisId) {
-      void hydrateThread(
-        initialDeepLink.analysisId,
-        initialDeepLink.runId,
-        initialDeepLink.chartId,
-        false
-      );
-    }
-  }, [isOpen, initialDeepLink?.analysisId, initialDeepLink?.runId, initialDeepLink?.chartId, hydrateThread]);
+    if (!isOpen || !initialDeepLink) return;
+    const { analysisId, runId, chartId, cmpId, baseRunId, targetRunId, ccy, cmpTab, expandOther, markId } = initialDeepLink;
+    if (!analysisId && !cmpId && !(baseRunId && targetRunId)) return;
+    let cancelled = false;
+    void (async () => {
+      if (analysisId) {
+        await hydrateThread(analysisId, runId, chartId, false);
+      }
+      if (cancelled) return;
+      if (cmpId || (baseRunId && targetRunId)) {
+        try {
+          const cmp = await compareAnalysesApi({
+            comparison_id: cmpId ?? null,
+            baseline_run_id: baseRunId ?? null,
+            target_run_id: targetRunId ?? null,
+            analysis_id: analysisId ?? null,
+            reporting_currency: ccy ?? null,
+            group_by: cmpTab === "factors" ? "factor" : "holding",
+            expand_other: Boolean(expandOther),
+            selected_mark_id: markId ?? null,
+            persist: false,
+            language: lang
+          });
+          if (!cancelled) {
+            applyComparisonResponse(cmp, cmpTab === "factors", false);
+          }
+        } catch (e) {
+          if (!cancelled) {
+            setError(e instanceof Error ? e.message : "Failed to reopen saved comparison.");
+          }
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, initialDeepLink, hydrateThread, applyComparisonResponse, lang]);
+
+  // Promote client-side CompareArea / ResultsPanel "Explain change" launch into durable server comparison
+  useEffect(() => {
+    if (!isOpen || !launchIntent || launchIntent.id === handledLaunchRef.current) return;
+    handledLaunchRef.current = launchIntent.id;
+    const { seq, signal } = beginRequest();
+    setBusy(true);
+    setError(null);
+    setActiveSelection(null);
+    void (async () => {
+      try {
+        const targ = launchIntent.target;
+        const base = launchIntent.baseline ?? null;
+        const holdingsFor = (res: ScenarioResult) =>
+          activeHoldings && Object.keys(activeHoldings).length > 0
+            ? activeHoldings
+            : scenarioHoldingsWeights(res);
+        if (base) {
+          const runA = await createAnalysisRunApi(
+            {
+              selector: activeSelector,
+              portfolio_holdings: activeSelector ? null : holdingsFor(base),
+              portfolio_name: base.portfolio_name || activeScopeLabel,
+              portfolio_nav: base.portfolio_nav ?? activeNav ?? null,
+              reporting_currency: base.reporting_currency ?? launchIntent.currency,
+              as_of_date: base.market_date || null,
+              scenario_text: base.scenario_text || "Scenario A",
+              factor_shocks: scenarioShocksRecord(base),
+              branch_label: (base.scenario_text || "Scenario A").slice(0, 48),
+              language: lang
+            },
+            signal
+          );
+          if (reqSeqRef.current !== seq) return;
+          const runB = await createAnalysisRunApi(
+            {
+              analysis_id: runA.analysis_id,
+              selector: activeSelector,
+              portfolio_holdings: activeSelector ? null : holdingsFor(targ),
+              portfolio_name: targ.portfolio_name || activeScopeLabel,
+              portfolio_nav: targ.portfolio_nav ?? activeNav ?? null,
+              reporting_currency: targ.reporting_currency ?? launchIntent.currency,
+              as_of_date: targ.market_date || null,
+              scenario_text: targ.scenario_text || "Scenario B",
+              factor_shocks: scenarioShocksRecord(targ),
+              branch_label: (targ.scenario_text || "Scenario B").slice(0, 48),
+              language: lang
+            },
+            signal
+          );
+          if (reqSeqRef.current !== seq) return;
+          const cmp = await compareAnalysesApi(
+            {
+              baseline_run_id: runA.run_id,
+              target_run_id: runB.run_id,
+              analysis_id: runA.analysis_id,
+              reporting_currency: launchIntent.currency,
+              group_by: launchIntent.focusFactor ? "factor" : "holding",
+              selected_mark_id: launchIntent.focusTicker ?? launchIntent.focusFactor ?? null,
+              persist: true,
+              language: lang
+            },
+            signal
+          );
+          if (reqSeqRef.current !== seq) return;
+          const updated = await getAnalysisThread(runA.analysis_id, signal);
+          if (reqSeqRef.current !== seq) return;
+          setActiveThread(updated.thread);
+          setThreadRuns(updated.runs);
+          applyComparisonResponse(cmp, Boolean(launchIntent.focusFactor), true);
+        } else {
+          const runOne = await createAnalysisRunApi(
+            {
+              selector: activeSelector,
+              portfolio_holdings: activeSelector ? null : holdingsFor(targ),
+              portfolio_name: targ.portfolio_name || activeScopeLabel,
+              portfolio_nav: targ.portfolio_nav ?? activeNav ?? null,
+              reporting_currency: targ.reporting_currency ?? launchIntent.currency,
+              as_of_date: targ.market_date || null,
+              scenario_text: targ.scenario_text || "Active Scenario",
+              factor_shocks: scenarioShocksRecord(targ),
+              branch_label: (targ.scenario_text || "Active Scenario").slice(0, 48),
+              language: lang
+            },
+            signal
+          );
+          if (reqSeqRef.current !== seq) return;
+          await hydrateThread(runOne.analysis_id, runOne.run_id, runOne.charts[0]?.chart_id ?? null, true);
+        }
+      } catch (e) {
+        if (signal.aborted || reqSeqRef.current !== seq) return;
+        setError(e instanceof Error ? e.message : "Failed to explain change.");
+      } finally {
+        if (reqSeqRef.current === seq) setBusy(false);
+      }
+    })();
+  }, [
+    isOpen,
+    launchIntent,
+    beginRequest,
+    activeSelector,
+    activeHoldings,
+    activeScopeLabel,
+    activeNav,
+    lang,
+    applyComparisonResponse,
+    hydrateThread
+  ]);
 
   useEffect(() => {
     if (selectedMarkPrompt) {
@@ -241,6 +504,7 @@ export function AskNamiDock({
     setActiveCharts([]);
     setActiveChartIdx(0);
     setLastResponse(null);
+    setActiveComparison(null);
     setActiveSelection(null);
     setPendingLockBranch(null);
     setLocalDiags(null);
@@ -301,6 +565,11 @@ export function AskNamiDock({
       if (reqSeqRef.current !== seq) return;
       setLastResponse(resp);
       setActiveRunId(resp.run_id);
+      if (resp.comparison) {
+        setActiveComparison(resp.comparison);
+      } else if (resp.operation_kind !== "explain_or_visualize") {
+        setActiveComparison(null);
+      }
       const nextCharts =
         resp.charts && resp.charts.length > 0 ? resp.charts : resp.chart ? [resp.chart] : activeCharts;
       setActiveCharts(nextCharts);
@@ -312,7 +581,14 @@ export function AskNamiDock({
       if (reqSeqRef.current !== seq) return;
       setActiveThread(updated.thread);
       setThreadRuns(updated.runs);
-      syncUrlParams(resp.analysis_id, resp.run_id, nextCharts[0]?.chart_id ?? resp.chart_id ?? null, true);
+      syncUrlParams(
+        resp.analysis_id,
+        resp.run_id,
+        nextCharts[0]?.chart_id ?? resp.chart_id ?? null,
+        true,
+        resp.comparison ?? null,
+        resp.selection_context?.mark_id ?? null
+      );
       const all = await listAnalyses();
       if (reqSeqRef.current === seq) setThreads(all.threads);
     } catch (e) {
@@ -547,16 +823,73 @@ export function AskNamiDock({
     }
   }
 
+  async function handleComparisonViewChange(change: ComparisonViewChange) {
+    const br = activeChart?.comparison_bridge;
+    const baseId = br?.baseline_run_id ?? activeComparison?.baseline_run_id;
+    const targId = br?.target_run_id ?? activeComparison?.target_run_id;
+    if (!baseId || !targId || busy) return;
+    const { seq, signal } = beginRequest();
+    setBusy(true);
+    setError(null);
+    setActiveSelection(null);
+    const nextGroup = change.groupBy ?? (br?.active_group_by === "factor" ? "factor" : "holding");
+    const nextMethod =
+      change.factorMethod ??
+      (br?.active_factor_method === "shapley" ? "shapley" : "direct");
+    const nextExpand = change.expandOther ?? Boolean(br?.other_expanded);
+    const nextCcy = change.currency ?? activeChart?.reporting_currency ?? pinnedCurrency;
+    try {
+      const cmp = await compareAnalysesApi(
+        {
+          baseline_run_id: baseId,
+          target_run_id: targId,
+          comparison_id: change.swap ? null : br?.comparison_id ?? activeComparison?.comparison_id ?? null,
+          analysis_id: activeThread?.analysis_id ?? activeComparison?.analysis_id ?? null,
+          reporting_currency: nextCcy,
+          group_by: nextGroup,
+          factor_method: nextMethod,
+          expand_other: nextExpand,
+          swap: Boolean(change.swap),
+          persist: true,
+          language: lang
+        },
+        signal
+      );
+      if (reqSeqRef.current !== seq) return;
+      applyComparisonResponse(cmp, nextGroup === "factor", true);
+    } catch (e) {
+      if (signal.aborted || reqSeqRef.current !== seq) return;
+      setError(e instanceof Error ? e.message : "Failed to update comparison view.");
+    } finally {
+      if (reqSeqRef.current === seq) setBusy(false);
+    }
+  }
+
   function handleExplainSelection(sel: ChartSelectionEvent) {
     // Strictly read-only explain using typed SelectionContext — zero mutations!
-    const text =
-      lang === "ja"
-        ? sel.cell
+    const br = activeChart?.comparison_bridge;
+    let text: string;
+    if (sel.kind === "comparison_delta_bar" && sel.contrarian && br) {
+      const bookImproved = br.delta_pnl_pct > 0;
+      text =
+        lang === "ja"
+          ? bookImproved
+            ? `ポートフォリオ全体が改善したのに ${sel.label} が悪化した理由を説明して。前提は変えないで。`
+            : `ポートフォリオ全体が悪化したのに ${sel.label} が改善した理由を説明して。前提は変えないで。`
+          : bookImproved
+            ? `Why did ${sel.label} get worse while the whole book improved? Don't change my assumptions.`
+            : `Why did ${sel.label} improve while the whole book worsened? Don't change my assumptions.`;
+    } else if (sel.cell) {
+      text =
+        lang === "ja"
           ? `このセル (${sel.cell.row_idx}, ${sel.cell.col_idx}) の損失が大きい理由を、銘柄別に説明して。`
-          : `${sel.label} の寄与と計算根拠を説明して。`
-        : sel.cell
-          ? "Explain this selected heatmap cell"
-          : `Explain ${sel.label} and show the calculation.`;
+          : "Explain this selected heatmap cell";
+    } else {
+      text =
+        lang === "ja"
+          ? `${sel.label} の寄与と計算根拠を説明して。前提は変えないで。`
+          : `Explain ${sel.label} and show the calculation. Don't change my assumptions.`;
+    }
     void submitPrompt(text, {
       selectedId: sel.id,
       selectedCell: sel.cell ? [sel.cell.row_idx, sel.cell.col_idx] : undefined,
@@ -566,8 +899,10 @@ export function AskNamiDock({
 
   function handleCopyLink() {
     if (!activeThread || !activeRunId) return;
-    const url = `${window.location.origin}/?analysis=${encodeURIComponent(activeThread.analysis_id)}&run=${encodeURIComponent(activeRunId)}${activeChart ? `&chart=${encodeURIComponent(activeChart.chart_id)}` : ""}`;
-    void navigator.clipboard?.writeText(url).then(() => {
+    const base = activeComparison?.deep_link_path
+      ? `${window.location.origin}${activeComparison.deep_link_path}`
+      : `${window.location.origin}/?analysis=${encodeURIComponent(activeThread.analysis_id)}&run=${encodeURIComponent(activeRunId)}${activeChart ? `&chart=${encodeURIComponent(activeChart.chart_id)}` : ""}`;
+    void navigator.clipboard?.writeText(base).then(() => {
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 1800);
     });
@@ -823,19 +1158,37 @@ export function AskNamiDock({
           <AnalysisChartCard
             spec={activeChart}
             analysisId={activeThread?.analysis_id ?? null}
+            comparison={activeComparison}
             compact={!isDesktop || dockWidth < 430}
             selectedMarkId={activeSelection?.id ?? null}
             onSelectMark={(sel) => setActiveSelection(sel)}
             onExplainSelection={handleExplainSelection}
             onBranchFromCell={(cell, ctx) => void handleBranchFromCell(cell, ctx)}
-            onCompareSelection={() => void submitPrompt("compare with original")}
-            onReviewSelection={() => void handleLocalDiagnosticsOnly()}
+            onCompareSelection={() => void submitPrompt("Why did my result change versus the original? Don't change my assumptions.")}
+            onReviewSelection={() => void handleEstimateReview()}
+            onChangeComparisonView={(ch) => void handleComparisonViewChange(ch)}
           />
         ) : null}
 
         {/* Chart switcher + 3 distinct review controls */}
         {activeRunId ? (
           <div className="wm-inline-row" style={{ gap: 5, flexWrap: "wrap", marginTop: 8, marginBottom: 8 }}>
+            {threadRuns.length >= 2 ? (
+              <button
+                type="button"
+                className="wm-tab"
+                disabled={busy}
+                onClick={() =>
+                  void submitPrompt(
+                    lang === "ja"
+                      ? "元のケースと比べて、結果が変わった理由を寄与度の変化が大きい順に説明して。前提は変えないで。"
+                      : "Why did my result change versus the original? Don't change my assumptions."
+                  )
+                }
+              >
+                {lang === "ja" ? "変化の理由 ($0)" : "Explain change ($0)"}
+              </button>
+            ) : null}
             <button type="button" className="wm-tab" disabled={busy} onClick={() => void handleSwitchChart("pnl_waterfall")}>
               {lang === "ja" ? "ウォーターフォール" : "Waterfall"}
             </button>
@@ -1110,18 +1463,24 @@ export function AskNamiDock({
             e.preventDefault();
             void submitPrompt(prompt);
           }}
-          style={{ display: "flex", gap: 6 }}
+          style={{ display: "flex", gap: 6, alignItems: "flex-end" }}
         >
-          <input
-            type="text"
+          <textarea
+            rows={prompt.length > 48 ? 2 : 1}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void submitPrompt(prompt);
+              }
+            }}
             placeholder={
               lang === "ja"
                 ? "英語または日本語で質問・仮説変更・チャート切替を入力..."
-                : "Ask a question, edit shocks, request a heatmap, or switch currency..."
+                : "Ask why it changed, edit shocks, request a heatmap, or switch currency..."
             }
-            style={{ flex: 1, minWidth: 0 }}
+            style={{ flex: 1, minWidth: 0, resize: "none", lineHeight: 1.35, padding: "6px 8px" }}
             disabled={busy}
           />
           <button type="submit" className="primary-button" disabled={busy || !prompt.trim()}>

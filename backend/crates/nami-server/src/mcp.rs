@@ -696,7 +696,7 @@ async fn dispatch_jsonrpc(
     let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
     let response = match method {
-        "initialize" => handle_initialize(&params),
+        "initialize" => handle_initialize(&state.config, &params),
         "ping" => Ok(json!({})),
         "logging/setLevel" => Ok(json!({})),
         "tools/list" => Ok(handle_tools_list(&state.config, &params)),
@@ -733,7 +733,38 @@ async fn dispatch_jsonrpc(
     })
 }
 
-fn handle_initialize(params: &Value) -> Result<Value, (i64, String)> {
+fn canonicalize_json_for_hash(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = Map::with_capacity(map.len());
+            for k in keys {
+                sorted.insert(k.clone(), canonicalize_json_for_hash(&map[k]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_for_hash).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Stable deterministic SHA-256 fingerprint over the live advertised MCP `tools/list` schema catalog.
+/// Changes whenever any tool name, description, annotation, inputSchema property, or enum changes.
+pub fn compute_tools_schema_fingerprint(defs: &[Value]) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = Value::Array(defs.iter().map(canonicalize_json_for_hash).collect());
+    let serialized = serde_json::to_string(&canonical).unwrap_or_default();
+    format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(serialized.as_bytes()))
+    )
+}
+
+fn handle_initialize(
+    config: &nami_core::config::Config,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
     let requested = params
         .get("protocolVersion")
         .and_then(Value::as_str)
@@ -744,17 +775,28 @@ fn handle_initialize(params: &Value) -> Result<Value, (i64, String)> {
         MCP_PROTOCOL_LATEST
     };
 
+    let defs = tool_definitions_for_flags(
+        config.predictive_stress_enabled,
+        config.personal_wealth_enabled,
+        config.interactive_analysis_enabled,
+    );
+    let total_tools = defs.len();
+    let schema_fp = compute_tools_schema_fingerprint(&defs);
+    let catalog_ver = nami_core::analysis::ANALYSIS_CATALOG_VERSION;
+
     let instructions = format!(
         "nami is an admin-only multi-asset household wealth analytics, hypothetical stress explorer, \
-         and factor-risk portfolio optimizer exposing 34 core/wealth MCP tools (plus 5 gated experimental \
-         predictive stress VaR/ES tools = 39 total when enabled). Capabilities include saved portfolios & \
+         interactive analysis, and factor-risk portfolio optimizer exposing {total_tools} MCP tools \
+         (catalog {catalog_ver}, schema {schema_fp}). Capabilities include saved portfolios & \
          multi-asset positions, static/nested/dynamic Boolean-tag portfolio groups, multicurrency MTM \
          valuation (USD/JPY/SGD/HKD/EUR/GBP/CAD/AUD/CHF), instrument risk proxies, transaction-aware \
          performance, Euler risk & reverse stress, 9-scenario stress pack, 31-event historical replay, \
          Ledoit-Wolf shock completion, 1W-3Y macro trajectories, validated executable-share portfolio \
-         optimization with hard constraint enforcement, What-If simulations, dry-run reconciliation, and \
-         grounded LLM stress scenarios. Start by calling `list_portfolios` or `manage_portfolio_groups` to \
-         discover saved books and groups. Always preserve nami's framing: {DISCLAIMER_SHORT}"
+         optimization with hard constraint enforcement, What-If simulations, dry-run reconciliation, \
+         reconciled 'Why did my result change?' A->B comparison bridges with interactive MCP Apps charts, \
+         and grounded LLM stress scenarios. Start by calling `list_portfolios`, `manage_portfolio_groups`, \
+         or `get_analysis(action='diagnostics')` to verify live capabilities and schema parity. \
+         Always preserve nami's framing: {DISCLAIMER_SHORT}"
     );
 
     Ok(json!({
@@ -768,6 +810,12 @@ fn handle_initialize(params: &Value) -> Result<Value, (i64, String)> {
             "name": "nami",
             "title": "nami Portfolio Stress Explorer",
             "version": NAMI_ENGINE_VERSION,
+        },
+        "_meta": {
+            "catalog_version": catalog_ver,
+            "resource_version": nami_core::analysis::ANALYSIS_WIDGET_RESOURCE_VERSION,
+            "schema_fingerprint": schema_fp,
+            "advertised_tool_count": total_tools,
         },
         "instructions": instructions,
     }))
@@ -1656,7 +1704,7 @@ fn tool_definitions() -> Vec<Value> {
     all_tools
 }
 
-fn tool_definitions_for_flags(
+pub(crate) fn tool_definitions_for_flags(
     predictive_stress_enabled: bool,
     personal_wealth_enabled: bool,
     interactive_analysis_enabled: bool,
@@ -5378,13 +5426,14 @@ mod tests {
 
     #[test]
     fn initialize_negotiates_latest_and_compat_protocol_versions() {
-        let latest = handle_initialize(&json!({ "protocolVersion": "2025-06-18" })).unwrap();
+        let cfg = nami_core::config::Config::default();
+        let latest = handle_initialize(&cfg, &json!({ "protocolVersion": "2025-06-18" })).unwrap();
         assert_eq!(latest["protocolVersion"], MCP_PROTOCOL_LATEST);
 
-        let compat = handle_initialize(&json!({ "protocolVersion": "2025-03-26" })).unwrap();
+        let compat = handle_initialize(&cfg, &json!({ "protocolVersion": "2025-03-26" })).unwrap();
         assert_eq!(compat["protocolVersion"], MCP_PROTOCOL_COMPAT);
 
-        let unknown = handle_initialize(&json!({ "protocolVersion": "2099-01-01" })).unwrap();
+        let unknown = handle_initialize(&cfg, &json!({ "protocolVersion": "2099-01-01" })).unwrap();
         assert_eq!(unknown["protocolVersion"], MCP_PROTOCOL_LATEST);
     }
 

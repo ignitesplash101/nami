@@ -13,7 +13,8 @@ use serde_json::Value;
 use crate::wealth::{CoverageSummary, PositionRecord, RunManifest, UnifiedPortfolioSelector};
 
 pub const ANALYSIS_CHART_SPEC_VERSION: &str = "nami-chart-v1";
-pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-13.phase74.v1";
+pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-14.phase75.v1";
+pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-14.phase75.v1";
 
 /// Typed interactive chart/mark selection passed across Nami Web, MCP Apps widget callbacks,
 /// suggested prompts, and direct MCP tool calls. Server resolves row/col and raw coordinates
@@ -46,6 +47,12 @@ pub struct SelectionContext {
     pub y_factor: Option<String>,
     #[serde(default)]
     pub y_shock_native: Option<f64>,
+    #[serde(default)]
+    pub comparison_id: Option<String>,
+    #[serde(default)]
+    pub baseline_run_id: Option<String>,
+    #[serde(default)]
+    pub target_run_id: Option<String>,
 }
 
 /// Dated FX leg provenance resolved from the single authoritative FX resolver.
@@ -291,6 +298,22 @@ pub struct WaterfallBarPoint {
     #[serde(default)]
     pub is_proxy: bool,
     #[serde(default)]
+    pub is_other: bool,
+    #[serde(default)]
+    pub other_count: Option<usize>,
+    #[serde(default)]
+    pub contrarian: bool,
+    #[serde(default)]
+    pub baseline_pct: Option<f64>,
+    #[serde(default)]
+    pub target_pct: Option<f64>,
+    #[serde(default)]
+    pub baseline_reporting: Option<f64>,
+    #[serde(default)]
+    pub target_reporting: Option<f64>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
     pub warning: Option<String>,
 }
 
@@ -423,6 +446,8 @@ pub struct AnalysisChartSpec {
     #[serde(default)]
     pub heatmap: Option<SensitivityHeatmapGrid>,
     #[serde(default)]
+    pub comparison_bridge: Option<ComparisonBridgeChartMeta>,
+    #[serde(default)]
     pub table_columns: Vec<String>,
     #[serde(default)]
     pub table_rows: Vec<Vec<String>>,
@@ -548,6 +573,7 @@ pub struct AnalysisReviewRecord {
 pub enum AnalysisActionKind {
     ExplainResult,
     ExplainSelection,
+    ExplainChange,
     SwitchChartView,
     SwitchPresentationCurrency,
     UndoLastEdit,
@@ -602,9 +628,30 @@ pub struct ParsedAnalysisAction {
     #[serde(default)]
     pub target_branch_hint: Option<String>,
     #[serde(default)]
+    pub baseline_branch_hint: Option<String>,
+    #[serde(default)]
     pub presentation_currency: Option<String>,
     #[serde(default)]
     pub top_n: Option<usize>,
+    /// `"abs_delta" | "helped_most" | "hurt_most" | "largest_loss"`
+    #[serde(default)]
+    pub ranking_mode: Option<String>,
+    /// `"holding" | "factor" | "account"`
+    #[serde(default)]
+    pub group_by: Option<String>,
+    /// `"direct" | "shapley"`
+    #[serde(default)]
+    pub factor_method: Option<String>,
+    #[serde(default)]
+    pub include_other: bool,
+    #[serde(default)]
+    pub expand_other: bool,
+    #[serde(default)]
+    pub swap_comparison: bool,
+    #[serde(default)]
+    pub asks_why_changed: bool,
+    #[serde(default)]
+    pub proceeds_cash_currency: Option<String>,
     #[serde(default)]
     pub factor_overrides: IndexMap<String, f64>,
     #[serde(default)]
@@ -776,6 +823,8 @@ pub struct AnalysisThreadRecord {
     pub run_ids: Vec<String>,
     #[serde(default)]
     pub turns: Vec<AnalysisTurn>,
+    #[serde(default)]
+    pub comparisons: Vec<PersistedComparisonView>,
     #[serde(default = "default_version")]
     pub version: u64,
     pub created_at: DateTime<Utc>,
@@ -809,22 +858,269 @@ pub struct AnalysisRunSummary {
     #[serde(default)]
     pub effective_pricing_date: Option<String>,
     #[serde(default)]
+    pub effective_fx_date: Option<String>,
+    #[serde(default)]
     pub effective_factor_date: Option<String>,
+    #[serde(default)]
+    pub holdings_basis: Option<String>,
+    #[serde(default)]
+    pub horizon_label: Option<String>,
+    #[serde(default)]
+    pub model_version: Option<String>,
+    #[serde(default)]
+    pub input_pin_hash: Option<String>,
+    #[serde(default)]
+    pub fx_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub data_complete: Option<bool>,
+    #[serde(default)]
+    pub excluded_balance_count: usize,
     #[serde(default)]
     pub locked_factors: Vec<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Per-factor contribution term explaining why one holding moved between A and B.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonFactorTerm {
+    pub factor: String,
+    pub label: String,
+    pub delta_pct: f64,
+    #[serde(default)]
+    pub delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub shock_before_display: Option<String>,
+    #[serde(default)]
+    pub shock_after_display: Option<String>,
+}
+
+/// One reconciled row in an ordered A -> B comparison breakdown (holding, factor, Other, residual, or rounding).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonBridgeRow {
+    pub id: String,
+    pub key: String,
+    pub label: String,
+    /// `"holding" | "factor_direct" | "factor_shapley" | "other" | "residual" | "rounding"`
+    pub group_kind: String,
+    pub baseline_pct: f64,
+    pub target_pct: f64,
+    pub delta_pct: f64,
+    #[serde(default)]
+    pub baseline_reporting: Option<f64>,
+    #[serde(default)]
+    pub target_reporting: Option<f64>,
+    #[serde(default)]
+    pub delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub baseline_weight: Option<f64>,
+    #[serde(default)]
+    pub target_weight: Option<f64>,
+    /// `"common" | "added" | "exited" | "missing_data" | "other_rollup" | "residual" | "rounding"`
+    pub status: String,
+    #[serde(default)]
+    pub contrarian: bool,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub instrument_id: Option<String>,
+    #[serde(default)]
+    pub risk_proxy: Option<String>,
+    #[serde(default)]
+    pub factor_terms: Vec<ComparisonFactorTerm>,
+    #[serde(default)]
+    pub children_count: Option<usize>,
+    #[serde(default)]
+    pub children: Vec<ComparisonBridgeRow>,
+}
+
+/// Reconciled A -> B breakdown view (Holdings, Direct Factors, or Conditional Shapley Factors).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonBreakdownView {
+    /// `"holdings" | "factors_direct" | "factors_shapley"`
+    pub kind: String,
+    pub label: String,
+    pub method_note: String,
+    /// `"abs_delta" | "helped_most" | "hurt_most"`
+    pub ranking_mode: String,
+    #[serde(default)]
+    pub top_n: Option<usize>,
+    #[serde(default)]
+    pub rows: Vec<ComparisonBridgeRow>,
+    #[serde(default)]
+    pub all_rows: Vec<ComparisonBridgeRow>,
+    pub sum_delta_pct: f64,
+    #[serde(default)]
+    pub sum_delta_reporting: Option<f64>,
+    pub residual_pct: f64,
+    #[serde(default)]
+    pub residual_reporting: Option<f64>,
+    #[serde(default)]
+    pub rounding_residual_reporting: Option<f64>,
+    pub reconciled: bool,
+    #[serde(default)]
+    pub other_count: usize,
+    #[serde(default)]
+    pub other_delta_pct: f64,
+    #[serde(default)]
+    pub other_delta_reporting: Option<f64>,
+    pub sign_explanation: String,
+}
+
+/// Explicit comparability diagnostics between ordered baseline A and target B before interpreting deltas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonComparability {
+    pub only_shocks_changed: bool,
+    pub same_scope: bool,
+    pub same_nav: bool,
+    pub same_holdings: bool,
+    pub same_pricing_date: bool,
+    pub same_fx_date: bool,
+    pub same_factor_date: bool,
+    pub same_model_version: bool,
+    pub same_horizon: bool,
+    #[serde(default)]
+    pub nav_baseline_reporting: Option<f64>,
+    #[serde(default)]
+    pub nav_target_reporting: Option<f64>,
+    #[serde(default)]
+    pub nav_size_effect_reporting: Option<f64>,
+    #[serde(default)]
+    pub return_change_effect_reporting: Option<f64>,
+    #[serde(default)]
+    pub common_nav_delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub allocation_effect_pct: Option<f64>,
+    #[serde(default)]
+    pub shock_effect_pct: Option<f64>,
+    #[serde(default)]
+    pub interaction_residual_pct: Option<f64>,
+    #[serde(default)]
+    pub differences: Vec<String>,
+    #[serde(default = "default_true")]
+    pub can_decompose_holdings: bool,
+    #[serde(default = "default_true")]
+    pub can_decompose_factors: bool,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+}
+
+/// Persisted comparison view state stored separately from its immutable input runs so either client
+/// can reopen the exact ordered baseline/target, currency, tab, expanded group, and selected mark.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedComparisonView {
+    pub comparison_id: String,
+    pub analysis_id: String,
+    pub baseline_run_id: String,
+    pub target_run_id: String,
+    pub baseline_hash: String,
+    pub target_hash: String,
+    pub reporting_currency: String,
+    /// `"holdings" | "factors"`
+    pub active_tab: String,
+    #[serde(default)]
+    pub top_n: Option<usize>,
+    #[serde(default)]
+    pub ranking_mode: Option<String>,
+    #[serde(default)]
+    pub expand_other: bool,
+    #[serde(default)]
+    pub selected_mark_id: Option<String>,
+    #[serde(default = "default_chart_version")]
+    pub chart_version: u32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Additive metadata on `AnalysisChartSpec` powering the shared A -> B Change Waterfall UI
+/// in both Nami Web and the MCP Apps widget.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonBridgeChartMeta {
+    pub comparison_id: String,
+    pub baseline_run_id: String,
+    pub target_run_id: String,
+    pub baseline_label: String,
+    pub target_label: String,
+    pub baseline_pnl_pct: f64,
+    pub target_pnl_pct: f64,
+    pub delta_pnl_pct: f64,
+    #[serde(default)]
+    pub baseline_pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub target_pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub delta_pnl_reporting: Option<f64>,
+    /// `"holding" | "factor"`
+    pub active_group_by: String,
+    /// `"direct" | "shapley"`
+    #[serde(default)]
+    pub active_factor_method: Option<String>,
+    pub direction_note: String,
+    #[serde(default)]
+    pub other_expanded: bool,
+    #[serde(default)]
+    pub other_children: Vec<ComparisonBridgeRow>,
+    #[serde(default)]
+    pub has_shapley: bool,
+    #[serde(default)]
+    pub only_shocks_changed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnalysisComparisonResponse {
     pub analysis_id: String,
+    #[serde(default)]
+    pub comparison_id: Option<String>,
+    #[serde(default)]
+    pub baseline_run_id: Option<String>,
+    #[serde(default)]
+    pub target_run_id: Option<String>,
+    #[serde(default)]
+    pub baseline_hash: Option<String>,
+    #[serde(default)]
+    pub target_hash: Option<String>,
     pub reporting_currency: String,
+    #[serde(default)]
+    pub fx_snapshot: Option<FxSnapshotMetadata>,
+    #[serde(default)]
+    pub comparability: Option<ComparisonComparability>,
+    #[serde(default)]
+    pub baseline_pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub target_pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub headline_delta_pct: Option<f64>,
+    #[serde(default)]
+    pub baseline_pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub target_pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub headline_delta_reporting: Option<f64>,
     pub runs: Vec<AnalysisRunSummary>,
     pub driver_differences: Vec<AssumptionDiffRow>,
+    #[serde(default)]
+    pub holdings_breakdown: Option<ComparisonBreakdownView>,
+    #[serde(default)]
+    pub factors_direct_breakdown: Option<ComparisonBreakdownView>,
+    #[serde(default)]
+    pub factors_shapley_breakdown: Option<ComparisonBreakdownView>,
     pub chart: AnalysisChartSpec,
+    #[serde(default)]
+    pub holdings_chart: Option<AnalysisChartSpec>,
+    #[serde(default)]
+    pub factors_chart: Option<AnalysisChartSpec>,
     pub summary_markdown: String,
     pub facts: Vec<TraceableFact>,
+    #[serde(default)]
+    pub deep_link_path: Option<String>,
+    #[serde(default)]
+    pub persisted_view: Option<PersistedComparisonView>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -864,6 +1160,8 @@ pub struct AskAnalysisResponse {
     pub data_complete: Option<bool>,
     #[serde(default)]
     pub review: Option<AnalysisReviewRecord>,
+    #[serde(default)]
+    pub comparison_id: Option<String>,
     #[serde(default)]
     pub comparison: Option<AnalysisComparisonResponse>,
     #[serde(default)]

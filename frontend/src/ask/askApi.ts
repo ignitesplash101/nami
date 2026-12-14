@@ -14,6 +14,182 @@ export interface SelectionContext {
   x_shock_native?: number | null;
   y_factor?: string | null;
   y_shock_native?: number | null;
+  comparison_id?: string | null;
+  baseline_run_id?: string | null;
+  target_run_id?: string | null;
+}
+
+export interface ComparisonFactorTerm {
+  factor: string;
+  label: string;
+  delta_pct: number;
+  delta_reporting?: number | null;
+  shock_before_display?: string | null;
+  shock_after_display?: string | null;
+}
+
+export interface ComparisonBridgeRow {
+  id: string;
+  key: string;
+  label: string;
+  group_kind: string;
+  baseline_pct: number;
+  target_pct: number;
+  delta_pct: number;
+  baseline_reporting?: number | null;
+  target_reporting?: number | null;
+  delta_reporting?: number | null;
+  baseline_weight?: number | null;
+  target_weight?: number | null;
+  status: string;
+  contrarian: boolean;
+  account?: string | null;
+  instrument_id?: string | null;
+  risk_proxy?: string | null;
+  factor_terms: ComparisonFactorTerm[];
+  children_count?: number | null;
+  children?: ComparisonBridgeRow[];
+}
+
+export interface ComparisonBreakdownView {
+  kind: string;
+  label: string;
+  method_note: string;
+  ranking_mode: string;
+  top_n?: number | null;
+  rows: ComparisonBridgeRow[];
+  all_rows: ComparisonBridgeRow[];
+  sum_delta_pct: number;
+  sum_delta_reporting?: number | null;
+  residual_pct: number;
+  residual_reporting?: number | null;
+  rounding_residual_reporting?: number | null;
+  reconciled: boolean;
+  other_count: number;
+  other_delta_pct: number;
+  other_delta_reporting?: number | null;
+  sign_explanation: string;
+}
+
+export interface ComparisonComparability {
+  only_shocks_changed: boolean;
+  same_scope: boolean;
+  same_nav: boolean;
+  same_holdings: boolean;
+  same_pricing_date: boolean;
+  same_fx_date: boolean;
+  same_factor_date: boolean;
+  same_model_version: boolean;
+  same_horizon: boolean;
+  nav_baseline_reporting?: number | null;
+  nav_target_reporting?: number | null;
+  nav_size_effect_reporting?: number | null;
+  return_change_effect_reporting?: number | null;
+  common_nav_delta_reporting?: number | null;
+  allocation_effect_pct?: number | null;
+  shock_effect_pct?: number | null;
+  interaction_residual_pct?: number | null;
+  differences: string[];
+  can_decompose_holdings: boolean;
+  can_decompose_factors: boolean;
+  unavailable_reason?: string | null;
+}
+
+export interface PersistedComparisonView {
+  comparison_id: string;
+  analysis_id: string;
+  baseline_run_id: string;
+  target_run_id: string;
+  baseline_hash: string;
+  target_hash: string;
+  reporting_currency: string;
+  active_tab: string;
+  top_n?: number | null;
+  ranking_mode?: string | null;
+  expand_other: boolean;
+  selected_mark_id?: string | null;
+  chart_version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ComparisonBridgeChartMeta {
+  comparison_id: string;
+  baseline_run_id: string;
+  target_run_id: string;
+  baseline_label: string;
+  target_label: string;
+  baseline_pnl_pct: number;
+  target_pnl_pct: number;
+  delta_pnl_pct: number;
+  baseline_pnl_reporting?: number | null;
+  target_pnl_reporting?: number | null;
+  delta_pnl_reporting?: number | null;
+  active_group_by: string;
+  active_factor_method?: string | null;
+  direction_note: string;
+  other_expanded: boolean;
+  other_children: ComparisonBridgeRow[];
+  has_shapley: boolean;
+  only_shocks_changed: boolean;
+}
+
+export interface AnalysisRunSummary {
+  run_id: string;
+  analysis_id: string;
+  parent_run_id?: string | null;
+  branch_label: string;
+  operation_kind: string;
+  analysis_kind: string;
+  scope_label: string;
+  reporting_currency: string;
+  nav_reporting?: number | null;
+  headline_metric_label: string;
+  headline_pct?: number | null;
+  headline_reporting?: number | null;
+  effective_pricing_date?: string | null;
+  effective_fx_date?: string | null;
+  effective_factor_date?: string | null;
+  holdings_basis?: string;
+  horizon_label?: string;
+  model_version?: string;
+  input_pin_hash?: string;
+  fx_snapshot_id?: string | null;
+  data_complete?: boolean | null;
+  excluded_balance_count?: number;
+  locked_factors: string[];
+  created_at: string;
+}
+
+export interface AnalysisComparisonResponse {
+  comparison_id?: string | null;
+  analysis_id: string;
+  baseline_run_id?: string | null;
+  target_run_id?: string | null;
+  baseline_hash?: string | null;
+  target_hash?: string | null;
+  reporting_currency: string;
+  fx_snapshot?: FxSnapshotMetadata | null;
+  comparability?: ComparisonComparability | null;
+  baseline_pnl_pct?: number | null;
+  target_pnl_pct?: number | null;
+  headline_delta_pct?: number | null;
+  baseline_pnl_reporting?: number | null;
+  target_pnl_reporting?: number | null;
+  headline_delta_reporting?: number | null;
+  runs: AnalysisRunSummary[];
+  driver_differences: AssumptionDiffRow[];
+  holdings_breakdown?: ComparisonBreakdownView | null;
+  factors_direct_breakdown?: ComparisonBreakdownView | null;
+  factors_shapley_breakdown?: ComparisonBreakdownView | null;
+  chart: AnalysisChartSpec;
+  holdings_chart?: AnalysisChartSpec | null;
+  factors_chart?: AnalysisChartSpec | null;
+  summary_markdown: string;
+  facts: TraceableFact[];
+  deep_link_path?: string | null;
+  persisted_view?: PersistedComparisonView | null;
+  warnings: string[];
 }
 
 export interface FxLegMetadata {
@@ -84,6 +260,14 @@ export interface WaterfallBarPoint {
   is_residual: boolean;
   is_total: boolean;
   is_proxy: boolean;
+  is_other?: boolean;
+  other_count?: number | null;
+  contrarian?: boolean;
+  baseline_pct?: number | null;
+  target_pct?: number | null;
+  baseline_reporting?: number | null;
+  target_reporting?: number | null;
+  status?: string | null;
 }
 
 export interface ScatterPoint {
@@ -221,6 +405,7 @@ export interface AnalysisChartSpec {
   waterfall_bars: WaterfallBarPoint[];
   scatter_points: ScatterPoint[];
   heatmap?: SensitivityHeatmapGrid | null;
+  comparison_bridge?: ComparisonBridgeChartMeta | null;
   table_columns: string[];
   table_rows: string[][];
   data_requirement?: string | null;
@@ -339,6 +524,7 @@ export interface AnalysisThreadRecord {
   active_currency: string;
   run_ids: string[];
   turns: AnalysisTurn[];
+  comparisons?: PersistedComparisonView[];
   version: number;
   updated_at: string;
 }
@@ -348,6 +534,7 @@ export interface AskAnalysisResponse {
   run_id: string;
   parent_run_id?: string | null;
   chart_id?: string | null;
+  comparison_id?: string | null;
   thread_version: number;
   operation_kind: string;
   answer_markdown: string;
@@ -362,6 +549,7 @@ export interface AskAnalysisResponse {
   input_pin_hash?: string | null;
   data_complete?: boolean;
   review?: AnalysisReviewRecord | null;
+  comparison?: AnalysisComparisonResponse | null;
   clarification?: ClarificationPrompt | null;
   cost_quote?: AnalysisCostQuote | null;
   actual_cost_usd: number;
@@ -491,6 +679,59 @@ export async function reviewAnalysisApi(
   review?: AnalysisReviewRecord;
 }> {
   return reqJson("/api/analysis/review", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    signal
+  });
+}
+
+export async function createAnalysisRunApi(
+  payload: {
+    analysis_id?: string | null;
+    selector?: UnifiedPortfolioSelector | null;
+    portfolio_holdings?: Record<string, number> | null;
+    portfolio_name?: string | null;
+    portfolio_nav?: number | null;
+    reporting_currency?: string | null;
+    as_of_date?: string | null;
+    scenario_key?: string | null;
+    scenario_text?: string | null;
+    factor_shocks?: Record<string, number> | null;
+    locked_factors?: string[];
+    branch_label?: string | null;
+    language?: "en" | "ja";
+    benchmark?: string | null;
+  },
+  signal?: AbortSignal
+): Promise<AnalysisRunRecord> {
+  return reqJson<AnalysisRunRecord>("/api/analysis/runs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    signal
+  });
+}
+
+export async function compareAnalysesApi(
+  payload: {
+    run_ids?: string[];
+    baseline_run_id?: string | null;
+    target_run_id?: string | null;
+    comparison_id?: string | null;
+    analysis_id?: string | null;
+    reporting_currency?: string | null;
+    top_n?: number | null;
+    ranking_mode?: "abs_delta" | "helped_most" | "hurt_most";
+    group_by?: "holding" | "factor" | "account";
+    factor_method?: "direct" | "shapley";
+    expand_other?: boolean;
+    swap?: boolean;
+    selected_mark_id?: string | null;
+    persist?: boolean;
+    language?: "en" | "ja";
+  },
+  signal?: AbortSignal
+): Promise<AnalysisComparisonResponse> {
+  return reqJson<AnalysisComparisonResponse>("/api/analysis/compare", {
     method: "POST",
     body: JSON.stringify(payload),
     signal

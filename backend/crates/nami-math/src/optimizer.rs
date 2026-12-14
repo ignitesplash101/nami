@@ -279,7 +279,10 @@ fn build_risk_model(
         .map(|(i, f)| (f.as_str(), i))
         .collect();
 
-    let is_cash: Vec<bool> = tickers.iter().map(|t| t == CASH_TICKER).collect();
+    let is_cash: Vec<bool> = tickers
+        .iter()
+        .map(|t| nami_core::portfolio::is_usd_cash_ticker(t))
+        .collect();
     let mut b_rel = DMatrix::<f64>::zeros(k, n);
     let mut specific_var_ann = DVector::<f64>::zeros(n);
 

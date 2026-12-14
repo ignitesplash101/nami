@@ -9,9 +9,18 @@ use crate::errors::{NamiError, Result};
 use crate::events::locate_data_file;
 
 pub const CASH_TICKER: &str = "CASH";
+pub const CASH_USD_TICKER: &str = "CASH-USD";
 pub const MAX_PORTFOLIO_POSITIONS: usize = 100;
 pub const MAX_GROSS_EXPOSURE: f64 = 5.0;
 pub const MIN_NEUTRAL_GROSS_EXPOSURE: f64 = 0.10;
+
+/// True for USD-numeraire zero-beta cash sleeves (`CASH` and explicitly denominated `CASH-USD`).
+/// Non-USD cash (e.g. `CASH-JPY`, `CASH-SGD`) is deliberately excluded so it is never silently
+/// collapsed into a zero-return USD placeholder without explicit FX-factor treatment.
+pub fn is_usd_cash_ticker(ticker: &str) -> bool {
+    let u = ticker.trim().to_ascii_uppercase();
+    u == CASH_TICKER || u == CASH_USD_TICKER
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Portfolio {
@@ -88,7 +97,7 @@ impl Portfolio {
     pub fn market_tickers(&self) -> Vec<String> {
         self.holdings
             .keys()
-            .filter(|t| t.as_str() != CASH_TICKER)
+            .filter(|t| !is_usd_cash_ticker(t))
             .cloned()
             .collect()
     }
@@ -193,7 +202,7 @@ pub fn validate_holdings(raw: &IndexMap<String, f64>) -> (IndexMap<String, f64>,
 
     let market_gross: f64 = normalized
         .iter()
-        .filter(|(t, _)| t.as_str() != CASH_TICKER)
+        .filter(|(t, _)| !is_usd_cash_ticker(t))
         .map(|(_, &w)| w.abs())
         .sum();
     if market_gross <= 0.0 {
@@ -247,7 +256,7 @@ pub fn validate_quantities(raw: &IndexMap<String, f64>) -> (IndexMap<String, f64
     if errors.is_empty() {
         let market_qty: f64 = normalized
             .iter()
-            .filter(|(t, _)| t.as_str() != CASH_TICKER)
+            .filter(|(t, _)| !is_usd_cash_ticker(t))
             .map(|(_, &q)| q)
             .sum();
         if market_qty <= 0.0 {

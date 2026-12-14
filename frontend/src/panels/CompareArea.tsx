@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { ArrowLeftRight, ExternalLink } from "lucide-react";
+import { ArrowLeftRight, ExternalLink, Sparkles } from "lucide-react";
 import {
   formatCurrency,
   formatPercent,
@@ -49,6 +49,7 @@ export function CompareArea({
   factorMeta,
   currency: displayCurrency,
   onOpenEnvelope,
+  onExplainChange,
   localLibraryNode
 }: {
   history: SessionRunEntry[];
@@ -58,6 +59,13 @@ export function CompareArea({
   nav?: number | null;
   currency?: string;
   onOpenEnvelope: (envelope: ScenarioRunResponse, canonical?: ScenarioResult | null) => void;
+  onExplainChange?: (req: {
+    baseline: ScenarioResult;
+    target: ScenarioResult;
+    focusTicker?: string;
+    focusFactor?: string;
+    currency: string;
+  }) => void;
   localLibraryNode?: ReactNode;
 }) {
   const { lang, ja, t } = useLanguage();
@@ -197,18 +205,36 @@ export function CompareArea({
               {lang === "ja" ? "今回の実行結果とブラウザに保存したシナリオから選んでください。リターン差はパーセントポイント（pp）表示です。" : "Choose two runs from this session or saved library. Return differences are shown in percentage points (pp)."}
             </p>
           </div>
-          <button
-            type="button"
-            className="ghost-button"
-            onClick={() => {
-              const prevA = entryA.id;
-              const prevB = entryB.id;
-              setSelectedA(prevB);
-              setSelectedB(prevA);
-            }}
-          >
-            <ArrowLeftRight size={14} aria-hidden="true" /> {t("Swap A ↔ B")}
-          </button>
+          <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap" }}>
+            {onExplainChange ? (
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() =>
+                  onExplainChange({
+                    baseline: resA,
+                    target: resB,
+                    currency: ccyB || displayCurrency || "USD"
+                  })
+                }
+              >
+                <Sparkles size={14} aria-hidden="true" />{" "}
+                {lang === "ja" ? "変化の理由を説明" : "Explain change"}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => {
+                const prevA = entryA.id;
+                const prevB = entryB.id;
+                setSelectedA(prevB);
+                setSelectedB(prevA);
+              }}
+            >
+              <ArrowLeftRight size={14} aria-hidden="true" /> {t("Swap A ↔ B")}
+            </button>
+          </div>
         </div>
 
         <div className="compare-selectors">
@@ -413,7 +439,27 @@ export function CompareArea({
               <tbody>
                 {holdingDiffs.map((row) => (
                   <tr key={row.ticker}>
-                    <td>{row.ticker}</td>
+                    <td>
+                      {onExplainChange ? (
+                        <button
+                          type="button"
+                          className="ghost-button"
+                          style={{ padding: "1px 6px", fontSize: "0.78rem" }}
+                          onClick={() =>
+                            onExplainChange({
+                              baseline: resA,
+                              target: resB,
+                              focusTicker: row.ticker,
+                              currency: ccyB || displayCurrency || "USD"
+                            })
+                          }
+                        >
+                          {row.ticker}
+                        </button>
+                      ) : (
+                        row.ticker
+                      )}
+                    </td>
                     <td className="num">{signedPct(row.a)}</td>
                     <td className="num">{signedPct(row.b)}</td>
                     <td className={`num ${row.delta < 0 ? "loss" : row.delta > 0 ? "gain" : ""}`}>

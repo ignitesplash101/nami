@@ -10,7 +10,8 @@ import {
   RefreshCw,
   Save,
   Share2,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Sparkles
 } from "lucide-react";
 import {
   buildWaterfallData,
@@ -136,7 +137,8 @@ export const ResultsPanel = memo(function ResultsPanel({
   onSave,
   onSaveLocal,
   onShare,
-  onEditRerun
+  onEditRerun,
+  onExplainInAskNami
 }: {
   envelope: ScenarioRunResponse | null;
   factorMeta: FactorMetadataMap;
@@ -182,6 +184,11 @@ export const ResultsPanel = memo(function ResultsPanel({
   // Rebuilds the composer from this result (the saved-scenario iteration path,
   // since saved results carry no cache_key and so have no Adjust tab).
   onEditRerun?: (result: ScenarioResult) => void;
+  onExplainInAskNami?: (req: {
+    baseline?: ScenarioResult | null;
+    target: ScenarioResult;
+    currency: string;
+  }) => void;
 }) {
   // Hooks live ABOVE the empty-state early return so the hook list is stable
   // across the null→result transition (the old in-App version relied on the
@@ -894,6 +901,29 @@ export const ResultsPanel = memo(function ResultsPanel({
           {showAdjust && safeTab !== "adjust" ? (
             <button type="button" className="ghost-button" onClick={() => changeTab("adjust")}>
               <SlidersHorizontal size={14} /> {t("Adjust shocks")}
+            </button>
+          ) : null}
+          {onExplainInAskNami ? (
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() =>
+                onExplainInAskNami({
+                  baseline:
+                    canonicalSnapshot && canonicalSnapshot !== result ? canonicalSnapshot : null,
+                  target: result,
+                  currency
+                })
+              }
+            >
+              <Sparkles size={14} aria-hidden="true" />{" "}
+              {canonicalSnapshot && canonicalSnapshot !== result
+                ? lang === "ja"
+                  ? "変化の理由を説明"
+                  : "Explain change"
+                : lang === "ja"
+                  ? "Ask Namiで分析"
+                  : "Explain in Ask Nami"}
             </button>
           ) : null}
           {onEditRerun ? (

@@ -1,20 +1,39 @@
 /** Shared interactive SVG chart renderer for `nami-chart-v1` specs inside Nami Web (Phase 74). */
-import { Download, GitBranch, Maximize2, MessageSquare, ShieldAlert, Table as TableIcon, X } from "lucide-react";
+import { ArrowLeftRight, Download, GitBranch, Maximize2, MessageSquare, ShieldAlert, Table as TableIcon, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
 import { fmtCoveragePct, fmtSignedMoney } from "../wealthFormat";
-import type { AnalysisChartSpec, SelectionContext, SensitivityHeatmapCell } from "./askApi";
+import type {
+  AnalysisChartSpec,
+  AnalysisComparisonResponse,
+  SelectionContext,
+  SensitivityHeatmapCell,
+  WaterfallBarPoint
+} from "./askApi";
 import { exportChartSpecToCsv, exportChartSvgToPng } from "./exportChartPng";
 
 export interface ChartSelectionEvent {
-  kind: "bar" | "ticker" | "heatmap_cell" | "series";
+  kind: "bar" | "ticker" | "heatmap_cell" | "series" | "comparison_delta_bar";
   id: string;
   label: string;
   summary: string;
+  contrarian?: boolean;
+  isOther?: boolean;
   cell?: SensitivityHeatmapCell;
+  bar?: WaterfallBarPoint;
   selectionContext: SelectionContext;
 }
+
+export interface ComparisonViewChange {
+  groupBy?: "holding" | "factor";
+  factorMethod?: "direct" | "shapley";
+  swap?: boolean;
+  expandOther?: boolean;
+  currency?: string;
+}
+
+const ALL_NINE_CURRENCIES = ["USD", "JPY", "SGD", "HKD", "EUR", "GBP", "CAD", "AUD", "CHF"] as const;
 
 /** Adaptive AA-contrast heatmap palette: always pairs dark saturated fills with #ffffff text
  * and light pastel fills with #0f172a text — never dark labels on dark red in either theme. */
@@ -40,16 +59,19 @@ export function heatmapCellStyle(pnlPct: number, maxAbs: number): { fill: string
 export function AnalysisChartCard({
   spec,
   analysisId,
+  comparison = null,
   compact = false,
   selectedMarkId,
   onSelectMark,
   onExplainSelection,
   onBranchFromCell,
   onCompareSelection,
-  onReviewSelection
+  onReviewSelection,
+  onChangeComparisonView
 }: {
   spec: AnalysisChartSpec;
   analysisId?: string | null;
+  comparison?: AnalysisComparisonResponse | null;
   compact?: boolean;
   selectedMarkId?: string | null;
   onSelectMark?: (sel: ChartSelectionEvent) => void;
@@ -57,6 +79,7 @@ export function AnalysisChartCard({
   onBranchFromCell?: (cell: SensitivityHeatmapCell, ctx: SelectionContext) => void;
   onCompareSelection?: (sel: ChartSelectionEvent) => void;
   onReviewSelection?: (sel: ChartSelectionEvent) => void;
+  onChangeComparisonView?: (change: ComparisonViewChange) => void;
 }) {
   const { lang } = useLanguage();
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -75,6 +98,7 @@ export function AnalysisChartCard({
     markId: string,
     cell?: SensitivityHeatmapCell
   ): SelectionContext {
+    const br = spec.comparison_bridge;
     return {
       analysis_id: analysisId ?? null,
       run_id: spec.run_id,
@@ -87,7 +111,10 @@ export function AnalysisChartCard({
       x_factor: cell ? cell.x_factor : null,
       x_shock_native: cell ? cell.x_shock_native : null,
       y_factor: cell ? cell.y_factor : null,
-      y_shock_native: cell ? cell.y_shock_native : null
+      y_shock_native: cell ? cell.y_shock_native : null,
+      comparison_id: br?.comparison_id ?? comparison?.comparison_id ?? null,
+      baseline_run_id: br?.baseline_run_id ?? comparison?.baseline_run_id ?? null,
+      target_run_id: br?.target_run_id ?? comparison?.target_run_id ?? null
     };
   }
 
@@ -115,6 +142,264 @@ export function AnalysisChartCard({
       return (
         <div className="wm-alert" role="status" style={{ marginTop: 8, fontSize: "0.8rem" }}>
           <strong>{lang === "ja" ? "データ要件" : "Data required"}:</strong> {spec.data_requirement}
+        </div>
+      );
+    }
+
+    if (spec.comparison_bridge && spec.waterfall_bars.length > 0) {
+      const br = spec.comparison_bridge;
+      const bars = spec.waterfall_bars;
+      const W = 660;
+      const rowH = 30;
+      const H = Math.max(185, bars.length * rowH + 38);
+      const padL = 148;
+      const padR = 164;
+      const trackW = W - padL - padR;
+      const lo = Math.min(0, spec.value_domain[0] ?? -0.05);
+      const hi = Math.max(0.005, spec.value_domain[1] ?? 0.05);
+      const span = Math.max(1e-6, hi - lo);
+      const toX = (v: number) => padL + ((v - lo) / span) * trackW;
+      const zeroX = toX(0);
+
+      return (
+        <div>
+          <div
+            className="wm-mtm-bar"
+            style={{
+              marginBottom: 8,
+              padding: "8px 10px",
+              flexDirection: "column",
+              alignItems: "stretch",
+              gap: 6
+            }}
+          >
+            <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+              <div style={{ fontSize: "0.82rem" }}>
+                <strong>{br.baseline_label}</strong>{" "}
+                <span className="muted">
+                  ({br.baseline_pnl_reporting != null
+                    ? fmtSignedMoney(br.baseline_pnl_reporting, ccy, false)
+                    : `${(br.baseline_pnl_pct * 100).toFixed(2)}%`})
+                </span>{" "}
+                → <strong>{br.target_label}</strong>{" "}
+                <span className="muted">
+                  ({br.target_pnl_reporting != null
+                    ? fmtSignedMoney(br.target_pnl_reporting, ccy, false)
+                    : `${(br.target_pnl_pct * 100).toFixed(2)}%`})
+                </span>
+              </div>
+              <span
+                className={`meta-pill ${br.delta_pnl_pct > 1e-8 ? "up" : br.delta_pnl_pct < -1e-8 ? "down" : ""}`}
+                style={{ fontWeight: 700, fontSize: "0.78rem" }}
+              >
+                {br.delta_pnl_reporting != null ? `${fmtSignedMoney(br.delta_pnl_reporting, ccy, false)} · ` : ""}
+                {`${br.delta_pnl_pct >= 0 ? "+" : ""}${(br.delta_pnl_pct * 100).toFixed(4)} pp`}
+              </span>
+            </div>
+            <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6, fontSize: "0.73rem" }}>
+              <span className="muted">{br.direction_note}</span>
+              {br.only_shocks_changed ? (
+                <span className="meta-pill">
+                  {lang === "ja" ? "ショックのみ変更（保有・日付・為替同一）" : "Only shocks changed (scope, dates & FX fixed)"}
+                </span>
+              ) : null}
+            </div>
+
+            {onChangeComparisonView ? (
+              <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap", marginTop: 2 }}>
+                <button
+                  type="button"
+                  className={`wm-tab${br.active_group_by !== "factor" ? " is-active" : ""}`}
+                  style={{ fontSize: "0.74rem", padding: "3px 8px" }}
+                  onClick={() => onChangeComparisonView({ groupBy: "holding" })}
+                >
+                  {lang === "ja" ? "銘柄別" : "Holdings"}
+                </button>
+                <button
+                  type="button"
+                  className={`wm-tab${br.active_group_by === "factor" ? " is-active" : ""}`}
+                  style={{ fontSize: "0.74rem", padding: "3px 8px" }}
+                  onClick={() => onChangeComparisonView({ groupBy: "factor", factorMethod: "direct" })}
+                >
+                  {lang === "ja" ? "ファクター別" : "Factors"}
+                </button>
+                {br.active_group_by === "factor" && br.has_shapley ? (
+                  <button
+                    type="button"
+                    className={`wm-tab${br.active_factor_method === "shapley" ? " is-active" : ""}`}
+                    style={{ fontSize: "0.74rem", padding: "3px 8px" }}
+                    onClick={() =>
+                      onChangeComparisonView({
+                        groupBy: "factor",
+                        factorMethod: br.active_factor_method === "shapley" ? "direct" : "shapley"
+                      })
+                    }
+                  >
+                    {br.active_factor_method === "shapley"
+                      ? lang === "ja"
+                        ? "直接寄与へ切替"
+                        : "Direct delta"
+                      : "Shapley"}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="ghost-button"
+                  style={{ fontSize: "0.74rem", padding: "3px 8px" }}
+                  onClick={() => onChangeComparisonView({ swap: true })}
+                >
+                  <ArrowLeftRight size={12} aria-hidden="true" /> {lang === "ja" ? "A↔B入替" : "Swap A ↔ B"}
+                </button>
+                {br.other_children.length > 0 || br.other_expanded ? (
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    style={{ fontSize: "0.74rem", padding: "3px 8px" }}
+                    onClick={() => onChangeComparisonView({ expandOther: !br.other_expanded })}
+                  >
+                    {br.other_expanded
+                      ? lang === "ja"
+                        ? "その他を折りたたむ"
+                        : "Collapse Other"
+                      : lang === "ja"
+                        ? `その他を展開 (${br.other_children.length})`
+                        : `Expand Other (${br.other_children.length})`}
+                  </button>
+                ) : null}
+                <select
+                  aria-label={lang === "ja" ? "比較表示通貨" : "Comparison display currency"}
+                  value={ccy}
+                  onChange={(e) => onChangeComparisonView({ currency: e.target.value })}
+                  style={{ fontSize: "0.74rem", padding: "3px 6px", width: "auto" }}
+                >
+                  {ALL_NINE_CURRENCIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
+          </div>
+
+          <svg
+            ref={isExpandedView ? undefined : svgRef}
+            className="wm-svg"
+            viewBox={`0 0 ${W} ${H}`}
+            role="img"
+            aria-label={spec.title}
+          >
+            <line x1={zeroX} y1={16} x2={zeroX} y2={H - 10} stroke="var(--line-strong)" strokeDasharray="3 3" />
+            <text x={zeroX} y={11} textAnchor="middle" fill="var(--muted)" fontSize={10}>
+              0%
+            </text>
+            {bars.map((b, idx) => {
+              const y = 20 + idx * rowH;
+              const x1 = toX(Math.min(b.start_pct, b.end_pct));
+              const x2 = toX(Math.max(b.start_pct, b.end_pct));
+              const w = Math.max(4, x2 - x1);
+              const prev = idx > 0 ? bars[idx - 1] : null;
+              const connX = !b.is_total && prev ? toX(b.start_pct) : null;
+              const fill = b.is_total
+                ? "var(--accent)"
+                : b.is_residual
+                  ? "var(--warn)"
+                  : b.delta_pct > 1e-9
+                    ? "var(--up)"
+                    : b.delta_pct < -1e-9
+                      ? "var(--down)"
+                      : "var(--muted)";
+              const ppTxt = b.is_total
+                ? `${b.delta_pct >= 0 ? "+" : ""}${(b.delta_pct * 100).toFixed(2)}%`
+                : `${b.delta_pct >= 0 ? "+" : ""}${(b.delta_pct * 100).toFixed(2)} pp`;
+              const valTxt =
+                b.delta_reporting != null
+                  ? `${fmtSignedMoney(b.delta_reporting, ccy, false)} (${ppTxt})`
+                  : ppTxt;
+              const isSel = activeSelId === b.id;
+              const shortLbl = b.label.length > 18 ? `${b.label.slice(0, 17)}…` : b.label;
+              const displayLabel = `${shortLbl}${b.contrarian ? " ↕" : ""}`;
+              const detailSummary =
+                !b.is_total && b.baseline_reporting != null && b.target_reporting != null
+                  ? `${b.label}: A ${fmtSignedMoney(b.baseline_reporting, ccy, false)} → B ${fmtSignedMoney(b.target_reporting, ccy, false)} (Δ ${valTxt})${b.contrarian ? " [contrarian offset]" : ""}`
+                  : `${b.label}: ${valTxt}`;
+              const selectBar = () => {
+                if (b.is_total) return;
+                pick({
+                  kind: "comparison_delta_bar",
+                  id: b.id,
+                  label: b.label,
+                  summary: detailSummary,
+                  contrarian: Boolean(b.contrarian),
+                  isOther: Boolean(b.is_other),
+                  bar: b,
+                  selectionContext: makeContext("comparison_delta_bar", b.id)
+                });
+              };
+              return (
+                <g
+                  key={b.id}
+                  tabIndex={b.is_total ? -1 : 0}
+                  role={b.is_total ? undefined : "button"}
+                  aria-pressed={b.is_total ? undefined : isSel}
+                  aria-label={detailSummary}
+                  style={{ cursor: b.is_total ? "default" : "pointer" }}
+                  onClick={selectBar}
+                  onKeyDown={(e) => {
+                    if (!b.is_total && (e.key === "Enter" || e.key === " ")) {
+                      e.preventDefault();
+                      selectBar();
+                    }
+                  }}
+                >
+                  <rect
+                    x={0}
+                    y={y - 3}
+                    width={W}
+                    height={rowH - 2}
+                    rx={4}
+                    fill={isSel ? "var(--surface-2)" : "transparent"}
+                    fillOpacity={isSel ? 0.55 : 0}
+                  />
+                  {connX != null ? (
+                    <line
+                      x1={connX}
+                      y1={y - 10}
+                      x2={connX}
+                      y2={y + 2}
+                      stroke="var(--line)"
+                      strokeDasharray="2 2"
+                    />
+                  ) : null}
+                  <text
+                    x={padL - 8}
+                    y={y + 14}
+                    textAnchor="end"
+                    fill={b.is_total ? "var(--text)" : b.contrarian ? "var(--down)" : "var(--text)"}
+                    fontSize={11}
+                    fontWeight={isSel || b.is_total || b.contrarian ? 700 : 400}
+                  >
+                    {displayLabel}
+                  </text>
+                  <rect
+                    x={x1}
+                    y={y}
+                    width={w}
+                    height={19}
+                    rx={3}
+                    fill={fill}
+                    opacity={b.is_total ? 0.88 : 1}
+                    stroke={isSel ? "var(--text)" : b.contrarian ? "var(--text)" : "none"}
+                    strokeWidth={isSel ? 2 : b.contrarian ? 1 : 0}
+                    strokeDasharray={b.contrarian && !isSel ? "3 2" : undefined}
+                  />
+                  <text x={W - padR + 8} y={y + 14} textAnchor="start" fill="var(--muted)" fontSize={10.8}>
+                    {valTxt}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
         </div>
       );
     }
@@ -175,6 +460,15 @@ export function AnalysisChartCard({
                   }
                 }}
               >
+                <rect
+                  x={0}
+                  y={y - 3}
+                  width={W}
+                  height={rowH - 2}
+                  rx={4}
+                  fill={isSel ? "var(--surface-2)" : "transparent"}
+                  fillOpacity={isSel ? 0.55 : 0}
+                />
                 <text x={padL - 8} y={y + 13} textAnchor="end" fill="var(--text)" fontSize={11} fontWeight={isSel ? 700 : 400}>
                   {b.label.slice(0, 19)}
                 </text>
@@ -691,7 +985,23 @@ export function AnalysisChartCard({
                 onClick={() => onExplainSelection(selected)}
               >
                 <MessageSquare size={12} aria-hidden="true" />{" "}
-                {lang === "ja" ? "説明 ($0・変更なし)" : "Explain ($0, read-only)"}
+                {selected.contrarian
+                  ? lang === "ja"
+                    ? `${selected.label} が逆方向に動いた理由 ($0)`
+                    : `Why did ${selected.label} move opposite? ($0)`
+                  : lang === "ja"
+                    ? "説明 ($0・変更なし)"
+                    : "Explain ($0, read-only)"}
+              </button>
+            ) : null}
+            {selected.isOther && onChangeComparisonView ? (
+              <button
+                type="button"
+                className="ghost-button"
+                style={{ fontSize: "0.74rem", padding: "4px 9px" }}
+                onClick={() => onChangeComparisonView({ expandOther: true })}
+              >
+                {lang === "ja" ? "その他を展開 ($0)" : "Expand Other ($0)"}
               </button>
             ) : null}
             {selected.cell && onBranchFromCell ? (
@@ -728,6 +1038,64 @@ export function AnalysisChartCard({
             ) : null}
           </div>
         </div>
+      ) : null}
+
+      {spec.comparison_bridge && comparison ? (
+        <details style={{ marginTop: 8, fontSize: "0.76rem" }}>
+          <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+            {lang === "ja"
+              ? `前提の差分と計算詳細（変更 ${comparison.driver_differences.length} 件）`
+              : `Assumption diff & calculation details (${comparison.driver_differences.length} shock change${comparison.driver_differences.length === 1 ? "" : "s"})`}
+          </summary>
+          <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+            {comparison.driver_differences.length > 0 ? (
+              <div>
+                <strong>{lang === "ja" ? "変更されたショック:" : "Changed factor shocks:"}</strong>
+                <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
+                  {comparison.driver_differences.map((d) => (
+                    <li key={d.key}>
+                      <code>{d.key}</code> ({d.label}): {d.before_display} → <strong>{d.after_display}</strong>
+                      {d.locked ? " [LOCKED]" : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <p className="muted" style={{ margin: 0 }}>
+                {lang === "ja" ? "ファクターショックに変更はありません。" : "No factor shocks differed between Case A and Case B."}
+              </p>
+            )}
+            {comparison.comparability && comparison.comparability.differences.length > 0 ? (
+              <div>
+                <strong>{lang === "ja" ? "比較条件の差異:" : "Comparability notes:"}</strong>
+                <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
+                  {comparison.comparability.differences.map((note, i) => (
+                    <li key={i}>{note}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {comparison.holdings_breakdown ? (
+              <div className="muted">
+                {lang === "ja" ? "照合:" : "Reconciliation:"}{" "}
+                {comparison.holdings_breakdown.reconciled
+                  ? lang === "ja"
+                    ? "表示最小単位以内で一致"
+                    : "Reconciled within 1 display minor unit"
+                  : lang === "ja"
+                    ? "残差あり"
+                    : "Residual present"}
+                {Math.abs(comparison.holdings_breakdown.residual_pct) > 1e-7
+                  ? ` · Residual ${(comparison.holdings_breakdown.residual_pct * 100).toFixed(4)} pp`
+                  : ""}
+                {comparison.holdings_breakdown.rounding_residual_reporting != null &&
+                Math.abs(comparison.holdings_breakdown.rounding_residual_reporting) > 1e-6
+                  ? ` · Display rounding ${fmtSignedMoney(comparison.holdings_breakdown.rounding_residual_reporting, ccy, false)}`
+                  : ""}
+              </div>
+            ) : null}
+          </div>
+        </details>
       ) : null}
 
       {exportErr ? <p className="down" style={{ fontSize: "0.76rem", marginTop: 6 }}>{exportErr}</p> : null}

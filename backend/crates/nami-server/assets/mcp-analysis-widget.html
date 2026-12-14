@@ -126,6 +126,35 @@
     margin: 0 6px;
     border: 1px solid var(--line);
   }
+  .bridge-hero {
+    margin-bottom: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .bridge-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .pill.gain { border-color: var(--gain); color: var(--gain); font-weight: 700; }
+  .pill.loss { border-color: var(--loss); color: var(--loss); font-weight: 700; }
+  .details-box {
+    margin-top: 8px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    font-size: 11.5px;
+  }
+  .details-box summary { cursor: pointer; font-weight: 600; }
+  .details-box ul { margin: 4px 0 0 16px; padding: 0; }
   .stage {
     width: 100%;
     overflow-x: auto;
@@ -144,10 +173,12 @@
     font-size: 12.5px;
   }
   svg.chart-svg { width: 100%; height: auto; display: block; }
-  .mark { cursor: pointer; transition: opacity 120ms ease; }
-  .mark:hover, .mark:focus { opacity: 0.9; outline: 2px solid var(--accent); outline-offset: 1px; }
-  .hm-cell { cursor: pointer; }
-  .hm-cell:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .mark { cursor: pointer; transition: opacity 120ms ease; outline: none; }
+  .mark:hover { opacity: 0.92; }
+  .mark:focus-visible > rect:first-child,
+  .mark[aria-selected="true"] > rect:first-child { fill: var(--accent); fill-opacity: 0.12; stroke: var(--accent); stroke-width: 1; }
+  .hm-cell { cursor: pointer; outline: none; }
+  .hm-cell:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .sel-bar {
     margin-top: 8px;
     padding: 8px 10px;
@@ -219,6 +250,7 @@
     </div>
   </div>
   <div class="view-tabs hidden" id="view-tabs" role="tablist" aria-label="Chart views"></div>
+  <div class="bridge-hero hidden" id="bridge-hero"></div>
   <div class="meta-strip" id="meta-strip"></div>
   <div class="baseline-note hidden" id="baseline-note"></div>
   <div class="scale-legend hidden" id="scale-legend"></div>
@@ -235,6 +267,10 @@
     </div>
     <div class="sel-drivers hidden" id="selection-drivers"></div>
   </div>
+  <details class="details-box hidden" id="assumption-details">
+    <summary id="assumption-summary">Assumption diff &amp; calculation details</summary>
+    <div id="assumption-body"></div>
+  </details>
   <div class="table-wrap hidden" id="table-wrap"></div>
   <div class="status-line" id="status-line"></div>
   <div class="foot">
@@ -249,6 +285,7 @@
   let currentSpecs = [];
   let activeSpecIdx = 0;
   let currentSpec = null;
+  let currentComparison = null;
   let currentAnalysisId = null;
   let openInNamiUrl = null;
   let selectedItem = null;
@@ -365,6 +402,11 @@
       return;
     }
 
+    if (meta && meta.comparison) currentComparison = meta.comparison;
+    else if (sc && sc.comparison && sc.comparison.comparison_id) currentComparison = sc.comparison;
+    else if (sc && sc.comparison_id) currentComparison = sc;
+    else if (specs[0] && !specs[0].comparison_bridge) currentComparison = null;
+
     if (specs.length) {
       currentSpecs = specs;
       activeSpecIdx = 0;
@@ -376,6 +418,7 @@
 
   function buildSelectionContext(item) {
     if (!currentSpec || !item) return undefined;
+    const br = currentSpec.comparison_bridge || null;
     return {
       analysis_id: currentAnalysisId || undefined,
       run_id: currentSpec.run_id,
@@ -388,7 +431,10 @@
       x_factor: item.xf || undefined,
       x_shock_native: item.xv != null ? item.xv : undefined,
       y_factor: item.yf || undefined,
-      y_shock_native: item.yv != null ? item.yv : undefined
+      y_shock_native: item.yv != null ? item.yv : undefined,
+      comparison_id: br ? br.comparison_id : (currentComparison ? currentComparison.comparison_id : undefined),
+      baseline_run_id: br ? br.baseline_run_id : (currentComparison ? currentComparison.baseline_run_id : undefined),
+      target_run_id: br ? br.target_run_id : (currentComparison ? currentComparison.target_run_id : undefined)
     };
   }
 
@@ -398,6 +444,7 @@
     const txt = document.getElementById("selection-text");
     const drv = document.getElementById("selection-drivers");
     const branchBtn = document.getElementById("btn-branch-cell");
+    const explainBtn = document.getElementById("btn-explain-sel");
     if (!item) {
       bar.classList.add("hidden");
       return;
@@ -409,6 +456,11 @@
       drv.classList.remove("hidden");
     } else {
       drv.classList.add("hidden");
+    }
+    if (item.kind === "comparison_delta_bar" && item.contrarian) {
+      explainBtn.textContent = "Why did " + (item.label || item.id) + " move opposite? ($0)";
+    } else {
+      explainBtn.textContent = "Explain ($0)";
     }
     if (item.kind === "heatmap_cell") {
       branchBtn.classList.remove("hidden");
@@ -481,6 +533,72 @@
     };
   }
 
+  function fmtExact(val, ccy) {
+    const sym = ccy === "JPY" ? "¥"
+      : ccy === "SGD" ? "S$"
+      : ccy === "HKD" ? "HK$"
+      : ccy === "EUR" ? "€"
+      : ccy === "GBP" ? "£"
+      : ccy === "CAD" ? "C$"
+      : ccy === "AUD" ? "A$"
+      : ccy === "CHF" ? "CHF "
+      : "$";
+    const s = val < 0 ? "-" : val > 0 ? "+" : "";
+    const a = Math.abs(val);
+    return s + sym + a.toLocaleString("en-US", {
+      minimumFractionDigits: ccy === "JPY" ? 0 : 2,
+      maximumFractionDigits: ccy === "JPY" ? 0 : 2
+    });
+  }
+
+  function renderComparisonBridge(spec) {
+    const bars = spec.waterfall_bars || [];
+    if (!bars.length) return "";
+    const W = 680, rowH = 30, H = Math.max(185, bars.length * rowH + 38);
+    const padL = 152, padR = 168, trackW = W - padL - padR;
+    const lo = Math.min(0, spec.value_domain[0] || -0.05);
+    const hi = Math.max(0.005, spec.value_domain[1] || 0.05);
+    const span = Math.max(1e-6, hi - lo);
+    const toX = (v) => padL + ((v - lo) / span) * trackW;
+    const zeroX = toX(0);
+
+    let svg = '<svg class="chart-svg" id="nami-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(spec.title) + '">';
+    svg += '<line x1="' + zeroX.toFixed(1) + '" y1="16" x2="' + zeroX.toFixed(1) + '" y2="' + (H - 10) + '" stroke="var(--line-strong)" stroke-dasharray="3 3" />';
+    svg += '<text x="' + zeroX.toFixed(1) + '" y="11" text-anchor="middle" fill="var(--muted)" font-size="10">0%</text>';
+    bars.forEach((b, idx) => {
+      const y = 20 + idx * rowH;
+      const x1 = toX(Math.min(b.start_pct, b.end_pct));
+      const x2 = toX(Math.max(b.start_pct, b.end_pct));
+      const w = Math.max(4, x2 - x1);
+      if (!b.is_total && idx > 0) {
+        const cx = toX(b.start_pct);
+        svg += '<line x1="' + cx.toFixed(1) + '" y1="' + (y - 10) + '" x2="' + cx.toFixed(1) + '" y2="' + (y + 2) + '" stroke="var(--line)" stroke-dasharray="2 2" />';
+      }
+      const fill = b.is_total ? "var(--accent)" : b.is_residual ? "var(--warn)" : b.delta_pct > 1e-9 ? "var(--gain)" : b.delta_pct < -1e-9 ? "var(--loss)" : "var(--muted)";
+      const ppTxt = b.is_total
+        ? ((b.delta_pct >= 0 ? "+" : "") + (b.delta_pct * 100).toFixed(2) + "%")
+        : ((b.delta_pct >= 0 ? "+" : "") + (b.delta_pct * 100).toFixed(2) + " pp");
+      const valTxt = b.delta_reporting != null ? fmtExact(b.delta_reporting, spec.reporting_currency) + " (" + ppTxt + ")" : ppTxt;
+      const shortLbl = b.label.length > 19 ? (b.label.slice(0, 18) + "…") : b.label;
+      const lbl = shortLbl + (b.contrarian ? " ↕" : "");
+      const sum = (!b.is_total && b.baseline_reporting != null && b.target_reporting != null)
+        ? (b.label + ": A " + fmtExact(b.baseline_reporting, spec.reporting_currency) + " → B " + fmtExact(b.target_reporting, spec.reporting_currency) + " (Δ " + valTxt + ")" + (b.contrarian ? " [contrarian offset]" : ""))
+        : (b.label + ": " + valTxt);
+      if (b.is_total) {
+        svg += '<g>';
+      } else {
+        svg += '<g class="mark" tabindex="0" role="button" aria-selected="false" data-kind="comparison_delta_bar" data-id="' + esc(b.id) + '" data-label="' + esc(b.label) + '" data-contrarian="' + (b.contrarian ? "1" : "0") + '" data-summary="' + esc(sum) + '">';
+        svg += '<rect x="0" y="' + (y - 3) + '" width="' + W + '" height="' + (rowH - 2) + '" rx="4" fill="transparent" />';
+      }
+      svg += '<text x="' + (padL - 8) + '" y="' + (y + 14) + '" text-anchor="end" fill="' + (b.contrarian ? "var(--loss)" : "var(--ink)") + '" font-size="11" font-weight="' + ((b.is_total || b.contrarian) ? "700" : "400") + '">' + esc(lbl) + '</text>';
+      svg += '<rect x="' + x1.toFixed(1) + '" y="' + y + '" width="' + w.toFixed(1) + '" height="19" rx="3" fill="' + fill + '"' + (b.contrarian ? ' stroke="var(--ink)" stroke-dasharray="3 2"' : '') + ' />';
+      svg += '<text x="' + (W - padR + 8) + '" y="' + (y + 14) + '" text-anchor="start" fill="var(--muted)" font-size="10.8" font-family="var(--mono)">' + esc(valTxt) + '</text>';
+      svg += '</g>';
+    });
+    svg += "</svg>";
+    return svg;
+  }
+
   function renderWaterfall(spec) {
     const bars = spec.waterfall_bars || [];
     if (!bars.length) return "";
@@ -503,6 +621,7 @@
       const pctTxt = (b.delta_pct >= 0 ? "+" : "") + (b.delta_pct * 100).toFixed(2) + "%";
       const valTxt = b.delta_reporting != null ? pctTxt + " · " + fmtShort(b.delta_reporting, spec.reporting_currency) : pctTxt;
       svg += '<g class="mark" tabindex="0" role="button" aria-selected="false" data-kind="waterfall_bar" data-id="' + esc(b.id) + '" data-label="' + esc(b.label) + '" data-summary="' + esc(b.label + ": " + valTxt) + '">';
+      svg += '<rect x="0" y="' + (y - 3) + '" width="' + W + '" height="' + (rowH - 2) + '" rx="4" fill="transparent" />';
       svg += '<text x="' + (padL - 8) + '" y="' + (y + 13) + '" text-anchor="end" fill="var(--ink)" font-size="11">' + esc(b.label.slice(0, 20)) + '</text>';
       svg += '<rect x="' + x1.toFixed(1) + '" y="' + y + '" width="' + w.toFixed(1) + '" height="18" rx="3" fill="' + fill + '" />';
       svg += '<text x="' + (W - padR + 8) + '" y="' + (y + 13) + '" text-anchor="start" fill="var(--muted)" font-size="11" font-family="var(--mono)">' + esc(valTxt) + '</text>';
@@ -649,9 +768,17 @@
       return;
     }
     vt.classList.remove("hidden");
-    vt.innerHTML = currentSpecs.map((s, idx) =>
-      '<button type="button" role="tab" aria-selected="' + (idx === activeSpecIdx ? "true" : "false") + '" class="' + (idx === activeSpecIdx ? "active" : "") + '" data-idx="' + idx + '">' + esc(s.chart_type.replace(/_/g, " ")) + "</button>"
-    ).join("");
+    vt.innerHTML = currentSpecs.map((s, idx) => {
+      let tabLabel = s.chart_type.replace(/_/g, " ");
+      if (s.comparison_bridge) {
+        tabLabel = s.comparison_bridge.active_group_by === "factor"
+          ? (s.comparison_bridge.active_factor_method === "shapley" ? "Factors (Shapley)" : "Factors Bridge")
+          : "Holdings Bridge";
+      } else if (s.title && s.title.length <= 28) {
+        tabLabel = s.title;
+      }
+      return '<button type="button" role="tab" aria-selected="' + (idx === activeSpecIdx ? "true" : "false") + '" class="' + (idx === activeSpecIdx ? "active" : "") + '" data-idx="' + idx + '">' + esc(tabLabel) + "</button>";
+    }).join("");
     vt.querySelectorAll("button").forEach((b) => {
       b.addEventListener("click", () => {
         activeSpecIdx = Number(b.getAttribute("data-idx"));
@@ -698,12 +825,75 @@
       scaleLeg.classList.add("hidden");
     }
 
+    const bridgeHero = document.getElementById("bridge-hero");
+    const detailsBox = document.getElementById("assumption-details");
+    if (currentSpec.comparison_bridge) {
+      const br = currentSpec.comparison_bridge;
+      const aStr = br.baseline_pnl_reporting != null ? fmtExact(br.baseline_pnl_reporting, currentSpec.reporting_currency) : ((br.baseline_pnl_pct * 100).toFixed(2) + "%");
+      const bStr = br.target_pnl_reporting != null ? fmtExact(br.target_pnl_reporting, currentSpec.reporting_currency) : ((br.target_pnl_pct * 100).toFixed(2) + "%");
+      const dStr = (br.delta_pnl_reporting != null ? fmtExact(br.delta_pnl_reporting, currentSpec.reporting_currency) + " · " : "") + (br.delta_pnl_pct >= 0 ? "+" : "") + (br.delta_pnl_pct * 100).toFixed(4) + " pp";
+      const dCls = br.delta_pnl_pct > 1e-8 ? "gain" : br.delta_pnl_pct < -1e-8 ? "loss" : "";
+      const expandLbl = br.other_expanded ? "Collapse Other" : ("Expand Other (" + (br.other_children ? br.other_children.length : 0) + ")");
+      bridgeHero.innerHTML =
+        '<div class="bridge-top"><div><strong>' + esc(br.baseline_label) + '</strong> (' + esc(aStr) + ') → <strong>' + esc(br.target_label) + '</strong> (' + esc(bStr) + ')</div>' +
+        '<span class="pill ' + dCls + '">' + esc(dStr) + '</span></div>' +
+        '<div class="bridge-top"><span style="font-size:11.5px;color:var(--muted)">' + esc(br.direction_note) + '</span>' +
+        '<div class="toolbar">' +
+        '<button type="button" id="br-tab-holding" class="' + (br.active_group_by !== "factor" ? "active" : "") + '">Holdings</button>' +
+        '<button type="button" id="br-tab-factor" class="' + (br.active_group_by === "factor" ? "active" : "") + '">Factors</button>' +
+        (br.has_shapley && br.active_group_by === "factor" ? '<button type="button" id="br-tab-shapley" class="' + (br.active_factor_method === "shapley" ? "active" : "") + '">Shapley</button>' : '') +
+        '<button type="button" id="br-swap">Swap A ↔ B</button>' +
+        ((br.other_children && br.other_children.length > 0) || br.other_expanded ? '<button type="button" id="br-expand">' + esc(expandLbl) + '</button>' : '') +
+        '</div></div>';
+      bridgeHero.classList.remove("hidden");
+      const bindCmpBtn = (id, patch) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener("click", () => {
+          callHostTool("compare_analyses", Object.assign({
+            baseline_run_id: br.baseline_run_id,
+            target_run_id: br.target_run_id,
+            comparison_id: patch.swap ? undefined : br.comparison_id,
+            analysis_id: currentAnalysisId || undefined,
+            reporting_currency: currentSpec.reporting_currency,
+            group_by: br.active_group_by === "factor" ? "factor" : "holding",
+            factor_method: br.active_factor_method === "shapley" ? "shapley" : "direct",
+            expand_other: Boolean(br.other_expanded)
+          }, patch));
+        });
+      };
+      bindCmpBtn("br-tab-holding", { group_by: "holding" });
+      bindCmpBtn("br-tab-factor", { group_by: "factor", factor_method: "direct" });
+      bindCmpBtn("br-tab-shapley", { group_by: "factor", factor_method: br.active_factor_method === "shapley" ? "direct" : "shapley" });
+      bindCmpBtn("br-swap", { swap: true });
+      bindCmpBtn("br-expand", { expand_other: !br.other_expanded });
+
+      if (currentComparison && Array.isArray(currentComparison.driver_differences)) {
+        const diffs = currentComparison.driver_differences;
+        document.getElementById("assumption-summary").textContent = "Assumption diff & calculation details (" + diffs.length + " shock change" + (diffs.length === 1 ? "" : "s") + ")";
+        let dHtml = diffs.length
+          ? "<ul>" + diffs.map((d) => "<li><code>" + esc(d.key) + "</code> (" + esc(d.label) + "): " + esc(d.before_display) + " → <strong>" + esc(d.after_display) + "</strong>" + (d.locked ? " [LOCKED]" : "") + "</li>").join("") + "</ul>"
+          : '<p style="margin:4px 0;color:var(--muted)">No factor shocks differed between A and B.</p>';
+        if (currentComparison.comparability && Array.isArray(currentComparison.comparability.differences) && currentComparison.comparability.differences.length) {
+          dHtml += '<p style="margin:6px 0 2px;font-weight:600">Comparability notes:</p><ul>' + currentComparison.comparability.differences.map((n) => "<li>" + esc(n) + "</li>").join("") + "</ul>";
+        }
+        document.getElementById("assumption-body").innerHTML = dHtml;
+        detailsBox.classList.remove("hidden");
+      } else {
+        detailsBox.classList.add("hidden");
+      }
+    } else {
+      bridgeHero.classList.add("hidden");
+      detailsBox.classList.add("hidden");
+    }
+
     const stage = document.getElementById("chart-stage");
     if (currentSpec.data_requirement) {
       stage.innerHTML = '<div class="req-box" role="status">' + esc(currentSpec.data_requirement) + "</div>";
     } else {
       let html = "";
-      if (currentSpec.chart_type === "pnl_waterfall") html = renderWaterfall(currentSpec);
+      if (currentSpec.comparison_bridge && currentSpec.waterfall_bars && currentSpec.waterfall_bars.length) html = renderComparisonBridge(currentSpec);
+      else if (currentSpec.chart_type === "pnl_waterfall") html = renderWaterfall(currentSpec);
       else if (currentSpec.chart_type === "risk_vs_capital_scatter") html = renderScatter(currentSpec);
       else if (currentSpec.chart_type === "sensitivity_heatmap") html = renderHeatmap(currentSpec);
       else html = renderSeriesBars(currentSpec);
@@ -716,6 +906,7 @@
           kind: el.getAttribute("data-kind"),
           id: el.getAttribute("data-id"),
           label: el.getAttribute("data-label"),
+          contrarian: el.getAttribute("data-contrarian") === "1",
           summary: el.getAttribute("data-summary"),
           driversText: el.getAttribute("data-drivers") || "",
           row: el.hasAttribute("data-row") ? Number(el.getAttribute("data-row")) : null,
@@ -772,9 +963,18 @@
       "# currency," + JSON.stringify(currentSpec.reporting_currency || ""),
       "# pricing_date," + JSON.stringify(p.effective_pricing_date || ""),
       "# factor_date," + JSON.stringify(p.effective_factor_date || ""),
-      "# warnings," + JSON.stringify((currentSpec.warnings || []).join("; ")),
-      currentSpec.table_columns.join(",")
+      "# warnings," + JSON.stringify((currentSpec.warnings || []).join("; "))
     ];
+    if (currentSpec.comparison_bridge) {
+      const br = currentSpec.comparison_bridge;
+      lines.push(
+        "# comparison_id," + JSON.stringify(br.comparison_id || ""),
+        "# baseline," + JSON.stringify((br.baseline_label || "") + " (" + (br.baseline_run_id || "") + ")"),
+        "# target," + JSON.stringify((br.target_label || "") + " (" + (br.target_run_id || "") + ")"),
+        "# delta_pp," + JSON.stringify((br.delta_pnl_pct * 100).toFixed(6))
+      );
+    }
+    lines.push(currentSpec.table_columns.join(","));
     (currentSpec.table_rows || []).forEach((r) => {
       lines.push(r.map((cell) => '"' + String(cell).replace(/"/g, '""') + '"').join(","));
     });
@@ -854,29 +1054,59 @@
   document.getElementById("ccy-select").addEventListener("change", (ev) => {
     const ccy = ev.target.value;
     if (!currentSpec || !ccy) return;
-    callHostTool("visualize_analysis", {
-      run_id: currentSpec.run_id,
-      chart_type: currentSpec.chart_type,
-      reporting_currency: ccy
-    });
+    if (currentSpec.comparison_bridge) {
+      const br = currentSpec.comparison_bridge;
+      callHostTool("compare_analyses", {
+        baseline_run_id: br.baseline_run_id,
+        target_run_id: br.target_run_id,
+        comparison_id: br.comparison_id,
+        analysis_id: currentAnalysisId || undefined,
+        reporting_currency: ccy,
+        group_by: br.active_group_by === "factor" ? "factor" : "holding",
+        expand_other: Boolean(br.other_expanded)
+      });
+    } else {
+      callHostTool("visualize_analysis", {
+        run_id: currentSpec.run_id,
+        chart_type: currentSpec.chart_type,
+        reporting_currency: ccy
+      });
+    }
   });
   document.getElementById("btn-top5").addEventListener("click", () => {
     if (!currentSpec) return;
-    callHostTool("visualize_analysis", {
-      run_id: currentSpec.run_id,
-      chart_type: currentSpec.chart_type,
-      top_n: 5
-    });
+    if (currentSpec.comparison_bridge) {
+      const br = currentSpec.comparison_bridge;
+      callHostTool("compare_analyses", {
+        baseline_run_id: br.baseline_run_id,
+        target_run_id: br.target_run_id,
+        analysis_id: currentAnalysisId || undefined,
+        reporting_currency: currentSpec.reporting_currency,
+        top_n: 5
+      });
+    } else {
+      callHostTool("visualize_analysis", {
+        run_id: currentSpec.run_id,
+        chart_type: currentSpec.chart_type,
+        top_n: 5
+      });
+    }
   });
   document.getElementById("btn-explain-sel").addEventListener("click", () => {
     if (!currentSpec || !selectedItem) return;
     const ctx = buildSelectionContext(selectedItem);
+    const br = currentSpec.comparison_bridge || null;
     const q = selectedItem.kind === "heatmap_cell"
       ? "Explain this selected heatmap cell"
-      : "Explain " + (selectedItem.label || selectedItem.id) + " and show me the calculation.";
+      : (selectedItem.kind === "comparison_delta_bar" && selectedItem.contrarian && br)
+        ? (br.delta_pnl_pct > 0
+            ? ("Why did " + (selectedItem.label || selectedItem.id) + " get worse while the whole book improved? Don't change my assumptions.")
+            : ("Why did " + (selectedItem.label || selectedItem.id) + " improve while the whole book worsened? Don't change my assumptions."))
+        : "Explain " + (selectedItem.label || selectedItem.id) + " and show me the calculation. Don't change my assumptions.";
     callHostTool("ask_analysis", {
       run_id: currentSpec.run_id,
       analysis_id: currentAnalysisId || undefined,
+      reporting_currency: currentSpec.reporting_currency,
       prompt: q,
       selected_id: selectedItem.id || undefined,
       selected_cell: selectedItem.row != null ? [selectedItem.row, selectedItem.col] : undefined,

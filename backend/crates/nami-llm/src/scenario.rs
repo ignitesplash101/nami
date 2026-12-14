@@ -545,11 +545,14 @@ fn estimate_betas_cash_aware(
         )));
     }
 
-    if portfolio.holdings.contains_key(CASH_TICKER) && betas.ticker_index(CASH_TICKER).is_none() {
-        // Inject all-zero CASH beta row; stats and residuals deliberately carry NO entry for CASH.
-        let n_factors = betas.factors.len();
-        betas.tickers.push(CASH_TICKER.to_string());
-        betas.rows.push(vec![0.0_f64; n_factors]);
+    let n_factors = betas.factors.len();
+    for tk in portfolio.holdings.keys() {
+        if nami_core::portfolio::is_usd_cash_ticker(tk) && betas.ticker_index(tk).is_none() {
+            // Inject all-zero USD-numeraire cash beta row (`CASH` or `CASH-USD`);
+            // stats and residuals deliberately carry NO entry for USD cash sleeves.
+            betas.tickers.push(tk.clone());
+            betas.rows.push(vec![0.0_f64; n_factors]);
+        }
     }
 
     Ok((betas, stats, residuals))

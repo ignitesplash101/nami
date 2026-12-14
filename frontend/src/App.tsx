@@ -506,21 +506,73 @@ export default function App() {
   const [adminDataEpoch, setAdminDataEpoch] = useState(0);
   const isMobileOrTablet = useMediaQuery("(max-width: 1079.98px)");
   useCloseRailOnDesktop(isMobileOrTablet, railDrawer.close);
-  const [askDeepLink] = useState<{ analysisId?: string | null; runId?: string | null; chartId?: string | null } | null>(() => {
+  const [askDeepLink] = useState<{
+    analysisId?: string | null;
+    runId?: string | null;
+    chartId?: string | null;
+    cmpId?: string | null;
+    baseRunId?: string | null;
+    targetRunId?: string | null;
+    ccy?: string | null;
+    cmpTab?: string | null;
+    expandOther?: boolean;
+    markId?: string | null;
+  } | null>(() => {
     if (typeof window === "undefined") return null;
     const p = new URLSearchParams(window.location.search);
     const analysisId = p.get("analysis");
-    return analysisId ? { analysisId, runId: p.get("run"), chartId: p.get("chart") } : null;
+    const cmpId = p.get("cmp");
+    const baseRunId = p.get("base");
+    const targetRunId = p.get("target");
+    if (!analysisId && !cmpId && !(baseRunId && targetRunId)) return null;
+    return {
+      analysisId,
+      runId: p.get("run"),
+      chartId: p.get("chart"),
+      cmpId,
+      baseRunId,
+      targetRunId,
+      ccy: p.get("ccy"),
+      cmpTab: p.get("cmp_tab"),
+      expandOther: p.get("expand") === "1",
+      markId: p.get("mark")
+    };
   });
+  const [askLaunchIntent, setAskLaunchIntent] = useState<{
+    id: number;
+    baseline?: ScenarioResult | null;
+    target: ScenarioResult;
+    focusTicker?: string | null;
+    focusFactor?: string | null;
+    currency: string;
+  } | null>(null);
   const [askDockOpen, setAskDockOpen] = useState(false);
   const interactiveAnalysisEnabled = Boolean(isAdmin && access?.interactive_analysis_enabled !== false);
   useEffect(() => {
-    if (!isAdmin) {
+    if (access && !isAdmin) {
       setAskDockOpen(false);
-    } else if (askDeepLink?.analysisId && access?.interactive_analysis_enabled !== false) {
+      setAskLaunchIntent(null);
+      try {
+        const url = new URL(window.location.href);
+        let changed = false;
+        for (const k of ["analysis", "run", "chart", "cmp", "base", "target", "ccy", "cmp_tab", "expand", "mark"]) {
+          if (url.searchParams.has(k)) {
+            url.searchParams.delete(k);
+            changed = true;
+          }
+        }
+        if (changed) window.history.replaceState(null, "", url.toString());
+      } catch {
+        // ignore sandboxed history restrictions
+      }
+    } else if (
+      isAdmin &&
+      (askDeepLink?.analysisId || askDeepLink?.cmpId || (askDeepLink?.baseRunId && askDeepLink?.targetRunId)) &&
+      access?.interactive_analysis_enabled !== false
+    ) {
       setAskDockOpen(true);
     }
-  }, [isAdmin, askDeepLink, access?.interactive_analysis_enabled]);
+  }, [access, isAdmin, askDeepLink]);
 
   useBootRecovery({
     enabled: bootFailed && lastFailedActionRef.current === "boot",
@@ -2246,6 +2298,14 @@ export default function App() {
       onSaveLocal={resultEnvelope ? handleSaveLocalScenario : undefined}
       onShare={isAdmin && resultEnvelope?.reproducibility ? handleShareSnapshot : undefined}
       onEditRerun={canEditAndRerun(resultOrigin) ? (res) => void handleEditRerun(res) : undefined}
+      onExplainInAskNami={
+        interactiveAnalysisEnabled
+          ? (req) => {
+              setAskLaunchIntent({ id: Date.now(), ...req });
+              setAskDockOpen(true);
+            }
+          : undefined
+      }
     />
     </Suspense>
   );
@@ -2568,6 +2628,14 @@ export default function App() {
         factorMeta={factorMeta}
         nav={isAdmin && activeMtmValuation ? activeMtmValuation.nav : activeNotionalNav}
         currency={isAdmin && activeMtmValuation ? activeMtmValuation.reporting_currency : activeCurrency}
+        onExplainChange={
+          interactiveAnalysisEnabled
+            ? (req) => {
+                setAskLaunchIntent({ id: Date.now(), ...req });
+                setAskDockOpen(true);
+              }
+            : undefined
+        }
         onOpenEnvelope={(env, canonical) => {
           setResultEnvelope(env);
           setResultOrigin(env.cache_key ? "live" : "saved");
@@ -3126,7 +3194,7 @@ export default function App() {
               <span className="wm-tag-pill down" role="status">
                 ! {lang === "ja" ? "重複コンフリクトあり" : "Aggregation conflict"}
               </span>
-            ) : activeMtmValuation ? (
+            ) : activeMtmValuation?.coverage ? (
               <span className="muted">
                 {lang === "ja" ? "時価" : "Priced"}{" "}
                 {formatPercent(
@@ -3301,6 +3369,7 @@ export default function App() {
               activeNav={activeMtmValuation?.nav ?? activeNotionalNav}
               currency={activeMtmValuation?.reporting_currency ?? adminCurrency}
               initialDeepLink={askDeepLink}
+              launchIntent={askLaunchIntent}
             />
           </Suspense>
         </PanelErrorBoundary>

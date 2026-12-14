@@ -6,7 +6,7 @@ use nalgebra::{DMatrix, SymmetricEigen};
 
 use nami_core::errors::{NamiError, Result};
 use nami_core::matrix::{BetaMatrix, TickerRegressionStats, TimeSeriesMatrix};
-use nami_core::portfolio::{Portfolio, CASH_TICKER};
+use nami_core::portfolio::Portfolio;
 
 /// Result of one standardized ridge regression solve over a group of tickers sharing
 /// the same non-NaN observation mask.
@@ -563,7 +563,7 @@ pub fn empirical_portfolio_idio_vol_weekly(
     let mut p_eff_abs_weight = 0.0_f64;
 
     for (ticker, &w) in holdings {
-        if ticker == CASH_TICKER || !w.is_finite() || w.abs() <= 1e-12 {
+        if nami_core::portfolio::is_usd_cash_ticker(ticker) || !w.is_finite() || w.abs() <= 1e-12 {
             continue;
         }
         let col_idx = residuals.col_index(ticker)?;
