@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use nami_core::analysis::{
     AnalysisChartSpec, AnalysisChartType, AnalysisComparisonResponse, AnalysisOperationKind,
-    AnalysisRunRecord, SelectionContext, ANALYSIS_CATALOG_VERSION,
+    ComparisonThresholdRule, SelectionContext, ANALYSIS_CATALOG_VERSION,
     ANALYSIS_WIDGET_RESOURCE_VERSION,
 };
 use nami_core::security::{SCOPE_ANALYTICS_RUN, SCOPE_PORTFOLIO_READ};
@@ -23,12 +23,14 @@ use nami_llm::{
 
 use crate::analysis_compare::CompareRequestOptions;
 use crate::analysis_service::{
-    ask_analysis, branch_from_heatmap_cell, branch_stress_run, build_chart_spec_for_run,
-    compare_analysis_runs_impl, compare_analysis_set_with_options, complete_matrix_cell_run,
-    create_analysis_run, execute_review_and_rerun, format_deterministic_diagnostics_markdown,
-    format_review_markdown, generate_sensitivity_heatmap_run, get_cached_analysis_run,
-    load_thread_runs, refresh_analysis_run, replay_analysis_run, upsert_thread_comparison,
-    AskAnalysisInput, BranchCellOutcome, CreateAnalysisRunInput, DEFAULT_ANALYSIS_OWNER,
+    ask_analysis, branch_from_heatmap_cell, branch_stress_run_with_request_id,
+    build_chart_spec_for_run_with_baseline, compare_analysis_runs_impl,
+    compare_analysis_set_with_options, complete_matrix_cell_run, create_analysis_run,
+    execute_review_and_rerun, format_deterministic_diagnostics_markdown, format_review_markdown,
+    generate_sensitivity_heatmap_run, get_cached_analysis_run, load_reconciled_thread_with_runs,
+    load_thread_runs, mutate_thread_atomic, refresh_analysis_run, replay_analysis_run,
+    resolve_comparison_view, upsert_thread_comparison, AskAnalysisInput, BranchCellOutcome,
+    CreateAnalysisRunInput, ResolveComparisonInput, DEFAULT_ANALYSIS_OWNER,
 };
 use crate::errors::ApiError;
 use crate::state::AppState;
@@ -153,6 +155,7 @@ fn compact_comparison_structured(cmp: &AnalysisComparisonResponse, open_url: &st
         "analysis_id": cmp.analysis_id,
         "comparison_mode": cmp.comparison_mode,
         "ordered_run_ids": cmp.ordered_run_ids,
+        "reference_run_id": cmp.reference_run_id,
         "baseline_run_id": cmp.baseline_run_id,
         "target_run_id": cmp.target_run_id,
         "baseline_hash": cmp.baseline_hash,
@@ -169,8 +172,10 @@ fn compact_comparison_structured(cmp: &AnalysisComparisonResponse, open_url: &st
         "runs": cmp.runs,
         "ranking": cmp.ranking,
         "matrix": cmp.matrix,
+        "threshold_evaluation": cmp.threshold_evaluation,
         "missing_case_offers": cmp.missing_case_offers,
         "stale_or_missing_run_ids": cmp.stale_or_missing_run_ids,
+        "coverage_warnings": cmp.coverage_warnings,
         "driver_differences": cmp.driver_differences,
         "holdings_breakdown": cmp.holdings_breakdown,
         "factors_direct_breakdown": cmp.factors_direct_breakdown,
@@ -178,6 +183,43 @@ fn compact_comparison_structured(cmp: &AnalysisComparisonResponse, open_url: &st
         "facts": cmp.facts,
         "deep_link_url": open_url,
         "warnings": cmp.warnings,
+    })
+}
+
+fn parse_optional_threshold_rules(
+    args: &Value,
+) -> Result<Option<Vec<ComparisonThresholdRule>>, String> {
+    let Some(raw) = args.get("threshold_rules") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value::<Vec<ComparisonThresholdRule>>(raw.clone())
+        .map(Some)
+        .map_err(|e| format!("Invalid 'threshold_rules': {e}"))
+}
+
+fn threshold_rules_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "Optional user-defined protection & upside-cost rules (never defaulted). Each rule binds kind ('min_savings', 'max_upside_cost', 'min_delta_vs_baseline', 'max_drag_vs_baseline', 'min_absolute_pnl', 'max_regret'), threshold_value, unit ('reporting_money', 'pct_points', 'fraction'), optional currency, and market_role ('selloff', 'rebound', 'all') or explicit market_run_ids/market_col_keys.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "rule_id": { "type": "string" },
+                "label": { "type": "string" },
+                "kind": { "type": "string", "enum": ["min_savings", "max_upside_cost", "min_delta_vs_baseline", "max_drag_vs_baseline", "min_absolute_pnl", "max_regret"] },
+                "market_run_ids": { "type": "array", "items": { "type": "string" } },
+                "market_col_keys": { "type": "array", "items": { "type": "string" } },
+                "market_role": { "type": "string", "enum": ["selloff", "rebound", "all"] },
+                "portfolio_row_key": { "type": "string" },
+                "threshold_value": { "type": "number" },
+                "currency": { "type": "string" },
+                "unit": { "type": "string", "enum": ["reporting_money", "pct_points", "fraction"] }
+            },
+            "required": ["rule_id", "label", "kind", "threshold_value"]
+        }
     })
 }
 
@@ -313,9 +355,13 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "run_id": { "type": "string", "description": "Durable analysis run ID (anrun_...)." },
                     "analysis_id": { "type": "string", "description": "Durable analysis thread ID (an_...)." },
-                    "comparison_id": { "type": "string", "description": "Persisted comparison ID (cmp_...) to re-render." },
-                    "baseline_run_id": { "type": "string", "description": "Explicit baseline run A for A->B change waterfall." },
+                    "comparison_id": { "type": "string", "description": "Persisted comparison ID (ancmp_...) to re-render with full saved membership." },
+                    "baseline_run_id": { "type": "string", "description": "Explicit baseline run A for A->B change waterfall or scenario_comparison baseline precedence." },
                     "target_run_id": { "type": "string", "description": "Explicit target run B for A->B change waterfall." },
+                    "reference_run_id": { "type": "string", "description": "Explicit reference portfolio run for multi-market matched matrix diffs." },
+                    "comparison_mode": { "type": "string", "enum": ["pairwise", "multi_case", "matrix", "matrix_2x2"] },
+                    "sort_metric": { "type": "string", "enum": ["smallest_loss", "largest_loss", "signed_pnl"], "default": "smallest_loss" },
+                    "threshold_rules": threshold_rules_schema(),
                     "chart_type": {
                         "type": "string",
                         "enum": [
@@ -454,7 +500,8 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "baseline_run_id": { "type": "string", "description": "Explicit ordered baseline run ID (Case A)." },
                     "target_run_id": { "type": "string", "description": "Explicit ordered target run ID (Case B)." },
-                    "comparison_id": { "type": "string", "description": "Persisted comparison ID (ancmp_...) to reopen or pivot." },
+                    "reference_run_id": { "type": "string", "description": "Explicit reference portfolio run for matched multi-market diffs." },
+                    "comparison_id": { "type": "string", "description": "Persisted comparison ID (ancmp_...) to reopen or pivot without losing saved membership." },
                     "run_ids": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 6 },
                     "analysis_id": { "type": "string" },
                     "reporting_currency": { "type": "string", "enum": ["USD","JPY","SGD","HKD","EUR","GBP","CAD","AUD","CHF"] },
@@ -464,9 +511,10 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                     "factor_method": { "type": "string", "enum": ["direct", "shapley"], "default": "direct" },
                     "expand_other": { "type": "boolean", "default": false },
                     "swap": { "type": "boolean", "default": false },
-                    "comparison_mode": { "type": "string", "enum": ["pairwise", "multi_case", "matrix_2x2"] },
+                    "comparison_mode": { "type": "string", "enum": ["pairwise", "multi_case", "matrix", "matrix_2x2"] },
                     "sort_metric": { "type": "string", "enum": ["smallest_loss", "largest_loss", "signed_pnl"], "default": "smallest_loss" },
                     "asks_why_interaction": { "type": "boolean", "default": false },
+                    "threshold_rules": threshold_rules_schema(),
                     "selected_mark_id": { "type": "string" },
                     "persist": { "type": "boolean", "default": true },
                     "selection_context": selection_context_schema(),
@@ -752,106 +800,91 @@ pub async fn dispatch_interactive_analysis_tool(
         .await,
 
         "visualize_analysis" => Box::pin(async {
-            let lang = args.get("language").and_then(Value::as_str).unwrap_or("en");
-            // Phase 75: Allow visualizing an ordered comparison directly via comparison_id or baseline_run_id + target_run_id
+            let lang_opt = args.get("language").and_then(Value::as_str).map(str::to_string);
+            let lang = lang_opt.as_deref().unwrap_or("en");
+            // Phase 75–77: Resolve saved comparison views with FULL ordered membership via the
+            // shared comparison service (`persist: false`, never overwriting saved run_ids!).
             let cmp_id_arg = args.get("comparison_id").and_then(Value::as_str);
             let base_id_arg = args.get("baseline_run_id").and_then(Value::as_str);
             let targ_id_arg = args.get("target_run_id").and_then(Value::as_str);
             if cmp_id_arg.is_some() || (base_id_arg.is_some() && targ_id_arg.is_some()) {
-                let mut persisted_view = None;
-                if let Some(cid) = cmp_id_arg {
-                    let threads = state
-                        .store
-                        .list_analysis_threads(DEFAULT_ANALYSIS_OWNER)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    for th in threads {
-                        if let Some(found) = th.comparisons.into_iter().find(|c| c.comparison_id == cid) {
-                            persisted_view = Some(found);
-                            break;
-                        }
-                    }
-                    if persisted_view.is_none() && (base_id_arg.is_none() || targ_id_arg.is_none()) {
-                        return Err(format!("Persisted comparison '{cid}' not found or expired."));
-                    }
-                }
-                let bid = base_id_arg
-                    .map(str::to_string)
-                    .or_else(|| persisted_view.as_ref().map(|p| p.baseline_run_id.clone()))
-                    .ok_or_else(|| "Missing baseline_run_id for comparison visualization.".to_string())?;
-                let tid = targ_id_arg
-                    .map(str::to_string)
-                    .or_else(|| persisted_view.as_ref().map(|p| p.target_run_id.clone()))
-                    .ok_or_else(|| "Missing target_run_id for comparison visualization.".to_string())?;
-                let base_r = get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, &bid)
-                    .await
-                    .map_err(map_api_err)?
-                    .ok_or_else(|| format!("Baseline run '{bid}' not found."))?;
-                let targ_r = get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, &tid)
-                    .await
-                    .map_err(map_api_err)?
-                    .ok_or_else(|| format!("Target run '{tid}' not found."))?;
-                let group_by = args
+                let extra_ids: Vec<String> = args
+                    .get("compare_run_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let threshold_rules = parse_optional_threshold_rules(args)?;
+                let group_by_arg = args
                     .get("group_by")
                     .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| {
-                        persisted_view.as_ref().map(|p| {
-                            if p.active_tab == "factors" {
-                                "factor".to_string()
-                            } else {
-                                "holding".to_string()
-                            }
-                        })
-                    })
-                    .unwrap_or_else(|| "holding".to_string());
-                let opts = CompareRequestOptions {
-                    display_currency: args
-                        .get("reporting_currency")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| persisted_view.as_ref().map(|p| p.reporting_currency.clone())),
-                    top_n: args
-                        .get("top_n")
-                        .and_then(Value::as_u64)
-                        .map(|n| n as usize)
-                        .or_else(|| persisted_view.as_ref().and_then(|p| p.top_n)),
-                    ranking_mode: args
-                        .get("ranking_mode")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| persisted_view.as_ref().and_then(|p| p.ranking_mode.clone()))
-                        .unwrap_or_else(|| "abs_delta".to_string()),
-                    group_by: group_by.clone(),
-                    factor_method: args
-                        .get("factor_method")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| "direct".to_string()),
-                    expand_other: args
-                        .get("expand_other")
-                        .and_then(Value::as_bool)
-                        .unwrap_or_else(|| persisted_view.as_ref().is_some_and(|p| p.expand_other)),
-                    swap: args.get("swap").and_then(Value::as_bool).unwrap_or(false),
-                    selected_mark_id: args
-                        .get("selected_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    existing_comparison_id: cmp_id_arg.map(str::to_string),
-                    comparison_mode: None,
-                    sort_metric: None,
-                    asks_why_interaction: false,
-                    stale_or_missing_run_ids: Vec::new(),
-                    lang: lang.to_string(),
-                };
-                let cmp = compare_analysis_set_with_options(
-                    &[base_r.clone(), targ_r.clone()],
-                    Some(&base_r.run_id),
-                    Some(&targ_r.run_id),
-                    &opts,
+                    .map(str::to_string);
+                let cmp = resolve_comparison_view(
+                    state,
+                    DEFAULT_ANALYSIS_OWNER,
+                    ResolveComparisonInput {
+                        comparison_id: cmp_id_arg.map(str::to_string),
+                        analysis_id: args
+                            .get("analysis_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        run_ids: extra_ids,
+                        baseline_run_id: base_id_arg.map(str::to_string),
+                        target_run_id: targ_id_arg.map(str::to_string),
+                        reference_run_id: args
+                            .get("reference_run_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        reporting_currency: args
+                            .get("reporting_currency")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        top_n: args
+                            .get("top_n")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize),
+                        ranking_mode: args
+                            .get("ranking_mode")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        group_by: group_by_arg.clone(),
+                        factor_method: args
+                            .get("factor_method")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        expand_other: args.get("expand_other").and_then(Value::as_bool),
+                        swap: args.get("swap").and_then(Value::as_bool).unwrap_or(false),
+                        selected_mark_id: args
+                            .get("selected_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        comparison_mode: args
+                            .get("comparison_mode")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        sort_metric: args
+                            .get("sort_metric")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        asks_why_interaction: false,
+                        threshold_rules,
+                        language: lang_opt,
+                        persist: false,
+                    },
                 )
+                .await
                 .map_err(map_api_err)?;
-                let specs = comparison_chart_specs(&cmp, group_by == "factor");
+                let prefer_factors = group_by_arg.as_deref() == Some("factor")
+                    || (group_by_arg.is_none()
+                        && cmp
+                            .persisted_view
+                            .as_ref()
+                            .is_some_and(|p| p.active_tab == "factors"));
+                let specs = comparison_chart_specs(&cmp, prefer_factors);
                 let primary_spec = specs[0].clone();
                 let open_url = format!(
                     "{public_origin}{}",
@@ -864,20 +897,16 @@ pub async fn dispatch_interactive_analysis_tool(
                     cmp.summary_markdown,
                     format_chart_markdown_table(&primary_spec, &open_url)
                 );
-                let structured = json!({
-                    "analysis_id": cmp.analysis_id,
-                    "run_id": primary_spec.run_id,
-                    "chart_id": primary_spec.chart_id,
-                    "comparison_id": cmp.comparison_id,
-                    "spec_version": primary_spec.spec_version,
-                    "chart_type": primary_spec.chart_type,
-                    "title": primary_spec.title,
-                    "subtitle": primary_spec.subtitle,
-                    "reporting_currency": primary_spec.reporting_currency,
-                    "deep_link_url": open_url,
-                    "provenance": primary_spec.provenance,
-                    "warnings": primary_spec.warnings,
-                });
+                let mut structured = compact_comparison_structured(&cmp, &open_url);
+                if let Some(obj) = structured.as_object_mut() {
+                    obj.insert("run_id".to_string(), json!(primary_spec.run_id));
+                    obj.insert("chart_id".to_string(), json!(primary_spec.chart_id));
+                    obj.insert("spec_version".to_string(), json!(primary_spec.spec_version));
+                    obj.insert("chart_type".to_string(), json!(primary_spec.chart_type));
+                    obj.insert("title".to_string(), json!(primary_spec.title));
+                    obj.insert("subtitle".to_string(), json!(primary_spec.subtitle));
+                    obj.insert("provenance".to_string(), json!(primary_spec.provenance));
+                }
                 let meta = Some(json!({
                     "chart_spec": primary_spec,
                     "chart_specs": specs,
@@ -943,20 +972,23 @@ pub async fn dispatch_interactive_analysis_tool(
             };
 
             let mut compared = Vec::new();
+            let mut missing_compare_ids = Vec::new();
             if let Some(arr) = args.get("compare_run_ids").and_then(Value::as_array) {
                 for v in arr {
                     if let Some(cid) = v.as_str() {
-                        if let Ok(Some(r)) = state
-                            .store
-                            .get_analysis_run(DEFAULT_ANALYSIS_OWNER, cid)
-                            .await
+                        if let Some(r) =
+                            get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, cid)
+                                .await
+                                .map_err(map_api_err)?
                         {
                             compared.push(r);
+                        } else {
+                            missing_compare_ids.push(cid.to_string());
                         }
                     }
                 }
             }
-            let spec = build_chart_spec_for_run(
+            let mut spec = build_chart_spec_for_run_with_baseline(
                 &run,
                 ctype,
                 args.get("reporting_currency").and_then(Value::as_str),
@@ -965,14 +997,24 @@ pub async fn dispatch_interactive_analysis_tool(
                     .map(|n| n as usize),
                 args.get("group_by").and_then(Value::as_str),
                 args.get("selected_id").and_then(Value::as_str),
+                base_id_arg,
                 lang,
                 &compared,
             );
+            if !missing_compare_ids.is_empty() {
+                spec.warnings.push(format!(
+                    "Requested compare_run_ids not found or expired: {} (never silently substituted).",
+                    missing_compare_ids.join(", ")
+                ));
+            }
             let open_url = format!("{public_origin}{}", spec.deep_link_path);
             let text = format_chart_markdown_table(&spec, &open_url);
             let structured = json!({
                 "analysis_id": run.analysis_id,
                 "run_id": spec.run_id,
+                "baseline_run_id": base_id_arg.or_else(|| spec.compared_run_ids.first().map(String::as_str)),
+                "ordered_run_ids": spec.compared_run_ids,
+                "stale_or_missing_run_ids": missing_compare_ids,
                 "chart_id": spec.chart_id,
                 "spec_version": spec.spec_version,
                 "chart_type": spec.chart_type,
@@ -1111,7 +1153,7 @@ pub async fn dispatch_interactive_analysis_tool(
 
             match mode {
                 "replay" => {
-                    let (replayed, md) =
+                    let (replayed, md, verification) =
                         replay_analysis_run(state, DEFAULT_ANALYSIS_OWNER, &parent)
                             .await
                             .map_err(map_api_err)?;
@@ -1121,6 +1163,7 @@ pub async fn dispatch_interactive_analysis_tool(
                             "operation_kind": "replay",
                             "run_id": replayed.run_id,
                             "input_pin_hash": replayed.input_pin_hash,
+                            "replay_verification": verification,
                             "actual_cost_usd": 0.0,
                         }),
                         meta: None,
@@ -1177,7 +1220,7 @@ pub async fn dispatch_interactive_analysis_tool(
                             return Err("No validated review patch found on parent run.".to_string());
                         }
                     }
-                    let (child, diff) = Box::pin(branch_stress_run(
+                    let (child, diff) = Box::pin(branch_stress_run_with_request_id(
                         state,
                         DEFAULT_ANALYSIS_OWNER,
                         &parent,
@@ -1190,6 +1233,7 @@ pub async fn dispatch_interactive_analysis_tool(
                         lbl,
                         AnalysisOperationKind::Branch,
                         lang,
+                        args.get("request_id").and_then(Value::as_str),
                     ))
                     .await
                     .map_err(map_api_err)?;
@@ -1300,21 +1344,20 @@ pub async fn dispatch_interactive_analysis_tool(
                     .map_err(map_api_err)?;
                     state.remember_run_review(&parent.run_id, rev.clone());
                     if let Some(ref ch) = child_opt {
-                        if let Ok(Some(mut th)) = state
-                            .store
-                            .get_analysis_thread(DEFAULT_ANALYSIS_OWNER, &ch.analysis_id)
-                            .await
-                        {
-                            if !th.run_ids.contains(&ch.run_id) {
-                                th.run_ids.push(ch.run_id.clone());
+                        if let Some(ref c) = cmp_opt {
+                            if let Some(ref pv) = c.persisted_view {
+                                let pv_clone = pv.clone();
+                                let _ = mutate_thread_atomic(
+                                    state,
+                                    DEFAULT_ANALYSIS_OWNER,
+                                    &ch.analysis_id,
+                                    |th| {
+                                        upsert_thread_comparison(th, pv_clone.clone());
+                                    },
+                                )
+                                .await
+                                .map_err(map_api_err)?;
                             }
-                            th.active_run_id = ch.run_id.clone();
-                            if let Some(ref c) = cmp_opt {
-                                if let Some(ref pv) = c.persisted_view {
-                                    upsert_thread_comparison(&mut th, pv.clone());
-                                }
-                            }
-                            let _ = state.store.save_analysis_thread(&th, None).await;
                         }
                     }
                     let mut text = format_review_markdown(&rev, lang);
@@ -1383,53 +1426,80 @@ pub async fn dispatch_interactive_analysis_tool(
                         .get("reporting_currency")
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    if let Ok(Some(mut th)) = state
+                    let target_cmp_id = args
+                        .get("comparison_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let mut existing_pv_for_cmp = None;
+                    if let Ok(Some(th)) = state
                         .store
                         .get_analysis_thread(DEFAULT_ANALYSIS_OWNER, &child.analysis_id)
                         .await
                     {
-                        if !th.run_ids.contains(&child.run_id) {
-                            th.run_ids.push(child.run_id.clone());
-                        }
-                        th.active_run_id = child.run_id.clone();
-                        th.active_chart_id = child.default_chart_id.clone();
-                        if let Some(last_pv) = th.comparisons.last() {
-                            let ids = if last_pv.run_ids.len() >= 2 {
-                                last_pv.run_ids.clone()
+                        let matched_pv = target_cmp_id
+                            .as_deref()
+                            .and_then(|cid| th.comparisons.iter().find(|c| c.comparison_id == cid))
+                            .or_else(|| {
+                                th.comparisons.iter().rev().find(|c| {
+                                    c.run_ids.contains(&parent.run_id)
+                                        && c.run_ids.contains(&port_source.run_id)
+                                })
+                            })
+                            .cloned();
+                        if let Some(pv) = matched_pv {
+                            let ids = if pv.run_ids.len() >= 2 {
+                                pv.run_ids.clone()
                             } else {
-                                vec![last_pv.baseline_run_id.clone(), last_pv.target_run_id.clone()]
+                                vec![pv.baseline_run_id.clone(), pv.target_run_id.clone()]
                             };
-                            let mut expanded = load_thread_runs(state, DEFAULT_ANALYSIS_OWNER, &ids).await;
-                            if !expanded.iter().any(|r| r.run_id == child.run_id) {
+                            let mut expanded =
+                                load_thread_runs(state, DEFAULT_ANALYSIS_OWNER, &ids).await;
+                            if !expanded.iter().any(|r| r.run_id == child.run_id)
+                                && expanded.len() < 6
+                            {
                                 expanded.push(child.clone());
                             }
                             if expanded.len() >= 3 {
                                 all_for_cmp = expanded;
                             }
+                            existing_pv_for_cmp = Some(pv);
                         }
-                        let _ = state.store.save_analysis_thread(&th, None).await;
                     }
                     let cmp = compare_analysis_set_with_options(
                         &all_for_cmp,
                         None,
                         None,
                         &CompareRequestOptions {
-                            display_currency: req_ccy,
-                            comparison_mode: Some("matrix_2x2".to_string()),
+                            display_currency: req_ccy.or_else(|| {
+                                existing_pv_for_cmp
+                                    .as_ref()
+                                    .map(|p| p.reporting_currency.clone())
+                            }),
+                            comparison_mode: Some("matrix".to_string()),
+                            reference_run_id: existing_pv_for_cmp
+                                .as_ref()
+                                .and_then(|p| p.reference_run_id.clone()),
+                            threshold_rules: existing_pv_for_cmp
+                                .as_ref()
+                                .map(|p| p.threshold_rules.clone())
+                                .unwrap_or_default(),
                             lang: lang.to_string(),
                             ..Default::default()
                         },
                     )
                     .map_err(map_api_err)?;
                     if let Some(ref pv) = cmp.persisted_view {
-                        if let Ok(Some(mut th)) = state
-                            .store
-                            .get_analysis_thread(DEFAULT_ANALYSIS_OWNER, &cmp.analysis_id)
-                            .await
-                        {
-                            upsert_thread_comparison(&mut th, pv.clone());
-                            let _ = state.store.save_analysis_thread(&th, None).await;
-                        }
+                        let pv_clone = pv.clone();
+                        let _ = mutate_thread_atomic(
+                            state,
+                            DEFAULT_ANALYSIS_OWNER,
+                            &cmp.analysis_id,
+                            |th| {
+                                upsert_thread_comparison(th, pv_clone.clone());
+                            },
+                        )
+                        .await
+                        .map_err(map_api_err)?;
                     }
                     let specs = comparison_chart_specs(&cmp, false);
                     let primary_spec = specs[0].clone();
@@ -1520,18 +1590,6 @@ pub async fn dispatch_interactive_analysis_tool(
                             idempotent_hit,
                         } => {
                             let child = *child;
-                            if let Ok(Some(mut th)) = state
-                                .store
-                                .get_analysis_thread(DEFAULT_ANALYSIS_OWNER, &child.analysis_id)
-                                .await
-                            {
-                                if !th.run_ids.contains(&child.run_id) {
-                                    th.run_ids.push(child.run_id.clone());
-                                }
-                                th.active_run_id = child.run_id.clone();
-                                th.active_chart_id = child.default_chart_id.clone();
-                                let _ = state.store.save_analysis_thread(&th, None).await;
-                            }
                             let cmp =
                                 compare_analysis_runs_impl(&[parent, child.clone()], None, lang)
                                     .map_err(map_api_err)?;
@@ -1675,6 +1733,14 @@ pub async fn dispatch_interactive_analysis_tool(
                         "branch_from_cell": true,
                         "complete_matrix_cell": true,
                         "matched_2x2_matrix": true,
+                        "generalized_rxc_matrix": true,
+                        "threshold_evaluation": true,
+                        "portfolio_max_regret": true,
+                        "honest_replay_verification": true,
+                        "request_id_conflict_409": true,
+                        "atomic_thread_membership": true,
+                        "lookahead_free_factor_cutoff": true,
+                        "legacy_client_fallback": true,
                         "multi_case_ranking": true,
                         "role_aware_currency_nl": true,
                         "full_exit_economic_attribution": true,
@@ -1725,21 +1791,10 @@ pub async fn dispatch_interactive_analysis_tool(
                 });
             }
             if let Some(aid) = args.get("analysis_id").and_then(Value::as_str) {
-                let th = state
-                    .store
-                    .get_analysis_thread(DEFAULT_ANALYSIS_OWNER, aid)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("Analysis thread '{aid}' not found."))?;
-                let runs = if !th.run_ids.is_empty() {
-                    load_thread_runs(state, DEFAULT_ANALYSIS_OWNER, &th.run_ids).await
-                } else {
-                    state
-                        .store
-                        .list_analysis_runs(DEFAULT_ANALYSIS_OWNER, Some(aid))
+                let (th, runs) =
+                    load_reconciled_thread_with_runs(state, DEFAULT_ANALYSIS_OWNER, aid)
                         .await
-                        .map_err(|e| e.to_string())?
-                };
+                        .map_err(map_api_err)?;
                 return Ok(AnalysisMcpOutcome {
                     text: format!(
                         "Analysis thread `{}` (**{}**, v{}): {} run(s), {} turn(s), active run `{}`.",
@@ -1774,46 +1829,6 @@ pub async fn dispatch_interactive_analysis_tool(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| sel_ctx.as_ref().and_then(|s| s.comparison_id.clone()));
-            let mut persisted_defaults = None;
-            if let Some(ref cid) = cmp_id_arg {
-                if let Some(aid) = args.get("analysis_id").and_then(Value::as_str) {
-                    if let Some(th) = state
-                        .store
-                        .get_analysis_thread(DEFAULT_ANALYSIS_OWNER, aid)
-                        .await
-                        .map_err(|e| e.to_string())?
-                    {
-                        persisted_defaults = th.comparisons.into_iter().find(|c| c.comparison_id == *cid);
-                    }
-                }
-                if persisted_defaults.is_none() {
-                    let threads = state
-                        .store
-                        .list_analysis_threads(DEFAULT_ANALYSIS_OWNER)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    for th in threads {
-                        if let Some(found) = th.comparisons.into_iter().find(|c| c.comparison_id == *cid) {
-                            persisted_defaults = Some(found);
-                            break;
-                        }
-                    }
-                }
-                if persisted_defaults.is_none()
-                    && args.get("baseline_run_id").is_none()
-                    && args.get("target_run_id").is_none()
-                    && args.get("run_ids").is_none()
-                {
-                    return Err(format!("Persisted comparison '{cid}' not found or expired."));
-                }
-            }
-
-            let lang = args
-                .get("language")
-                .and_then(Value::as_str)
-                .or_else(|| persisted_defaults.as_ref().and_then(|p| p.language.as_deref()))
-                .unwrap_or("en");
-
             let explicit_base = args
                 .get("baseline_run_id")
                 .and_then(Value::as_str)
@@ -1824,217 +1839,90 @@ pub async fn dispatch_interactive_analysis_tool(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| sel_ctx.as_ref().and_then(|s| s.target_run_id.clone()));
-            let mut resolved_base_id = explicit_base.clone();
-            let mut resolved_targ_id = explicit_targ.clone();
-
-            let mut runs: Vec<AnalysisRunRecord> = Vec::new();
-            let mut stale_missing: Vec<String> = Vec::new();
+            let mut run_ids = Vec::new();
             if let Some(arr) = args.get("run_ids").and_then(Value::as_array) {
                 for v in arr.iter().take(6) {
                     let rid = v
                         .as_str()
                         .ok_or_else(|| "Each entry in 'run_ids' must be a run ID string.".to_string())?;
-                    if let Some(r) = get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, rid)
-                        .await
-                        .map_err(map_api_err)?
-                    {
-                        runs.push(r);
-                    } else {
-                        stale_missing.push(rid.to_string());
-                    }
-                }
-                if let Some(ref bid) = explicit_base {
-                    if !runs.iter().any(|r| &r.run_id == bid) {
-                        if let Some(b) = get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, bid)
-                            .await
-                            .map_err(map_api_err)?
-                        {
-                            runs.insert(0, b);
-                        } else if !stale_missing.contains(bid) {
-                            stale_missing.push(bid.clone());
-                        }
-                    }
-                }
-                if let Some(ref tid) = explicit_targ {
-                    if !runs.iter().any(|r| &r.run_id == tid) {
-                        if let Some(t) = get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, tid)
-                            .await
-                            .map_err(map_api_err)?
-                        {
-                            runs.push(t);
-                        } else if !stale_missing.contains(tid) {
-                            stale_missing.push(tid.clone());
-                        }
-                    }
-                }
-            } else if let (Some(bid), Some(tid)) = (&explicit_base, &explicit_targ) {
-                let b = get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, bid)
-                    .await
-                    .map_err(map_api_err)?
-                    .ok_or_else(|| format!("Baseline run '{bid}' not found or inaccessible."))?;
-                let t = get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, tid)
-                    .await
-                    .map_err(map_api_err)?
-                    .ok_or_else(|| format!("Target run '{tid}' not found or inaccessible."))?;
-                runs.push(b);
-                runs.push(t);
-                if let Some(ref pv) = persisted_defaults {
-                    for rid in &pv.run_ids {
-                        if rid != bid && rid != tid && !runs.iter().any(|r| &r.run_id == rid) {
-                            if let Some(r) =
-                                get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, rid)
-                                    .await
-                                    .map_err(map_api_err)?
-                            {
-                                runs.push(r);
-                            } else {
-                                stale_missing.push(rid.clone());
-                            }
-                        }
-                    }
-                }
-            } else if let Some(ref pv) = persisted_defaults {
-                let ids_to_load: Vec<String> = if pv.run_ids.len() >= 2 {
-                    pv.run_ids.clone()
-                } else {
-                    vec![pv.baseline_run_id.clone(), pv.target_run_id.clone()]
-                };
-                for rid in &ids_to_load {
-                    if let Some(r) = get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, rid)
-                        .await
-                        .map_err(map_api_err)?
-                    {
-                        runs.push(r);
-                    } else {
-                        stale_missing.push(rid.clone());
-                    }
-                }
-                resolved_base_id = Some(pv.baseline_run_id.clone());
-                resolved_targ_id = Some(pv.target_run_id.clone());
-            } else if let Some(aid) = args.get("analysis_id").and_then(Value::as_str) {
-                let th = state
-                    .store
-                    .get_analysis_thread(DEFAULT_ANALYSIS_OWNER, aid)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("Analysis thread '{aid}' not found."))?;
-                let all = load_thread_runs(state, DEFAULT_ANALYSIS_OWNER, &th.run_ids).await;
-                for r in all.into_iter().take(6) {
-                    runs.push(r);
+                    run_ids.push(rid.to_string());
                 }
             }
-
-            if runs.len() < 2 {
-                let stale_msg = if stale_missing.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " Missing or expired run ID(s): {} (never silently substituted).",
-                        stale_missing.join(", ")
-                    )
-                };
-                return Err(format!(
-                    "Comparison requires at least 2 accessible analysis runs.{stale_msg}"
-                ));
-            }
-
-            let group_by = args
+            let threshold_rules = parse_optional_threshold_rules(args)?;
+            let group_by_arg = args
                 .get("group_by")
                 .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| {
-                    persisted_defaults.as_ref().map(|p| {
-                        if p.active_tab == "factors" {
-                            "factor".to_string()
-                        } else {
-                            "holding".to_string()
-                        }
-                    })
-                })
-                .unwrap_or_else(|| "holding".to_string());
-            let swap = args.get("swap").and_then(Value::as_bool).unwrap_or(false);
+                .map(str::to_string);
             let persist = args.get("persist").and_then(Value::as_bool).unwrap_or(true);
-            let opts = CompareRequestOptions {
-                display_currency: args
-                    .get("reporting_currency")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| persisted_defaults.as_ref().map(|p| p.reporting_currency.clone())),
-                top_n: args
-                    .get("top_n")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                    .or_else(|| persisted_defaults.as_ref().and_then(|p| p.top_n)),
-                ranking_mode: args
-                    .get("ranking_mode")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| {
-                        persisted_defaults
-                            .as_ref()
-                            .and_then(|p| p.ranking_mode.clone())
-                    })
-                    .unwrap_or_else(|| "abs_delta".to_string()),
-                group_by: group_by.clone(),
-                factor_method: args
-                    .get("factor_method")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| {
-                        persisted_defaults
-                            .as_ref()
-                            .and_then(|p| p.factor_method.clone())
-                    })
-                    .unwrap_or_else(|| "direct".to_string()),
-                expand_other: args
-                    .get("expand_other")
-                    .and_then(Value::as_bool)
-                    .unwrap_or_else(|| persisted_defaults.as_ref().is_some_and(|p| p.expand_other && !swap)),
-                swap,
-                selected_mark_id: args
-                    .get("selected_mark_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| sel_ctx.as_ref().and_then(|s| s.mark_id.clone()))
-                    .or_else(|| persisted_defaults.as_ref().and_then(|p| p.selected_mark_id.clone())),
-                existing_comparison_id: if swap { None } else { cmp_id_arg },
-                comparison_mode: args
-                    .get("comparison_mode")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| persisted_defaults.as_ref().and_then(|p| p.comparison_mode.clone())),
-                sort_metric: args
-                    .get("sort_metric")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| persisted_defaults.as_ref().and_then(|p| p.sort_metric.clone())),
-                asks_why_interaction: args
-                    .get("asks_why_interaction")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                stale_or_missing_run_ids: stale_missing,
-                lang: lang.to_string(),
-            };
-            let cmp = compare_analysis_set_with_options(
-                &runs,
-                resolved_base_id.as_deref(),
-                resolved_targ_id.as_deref(),
-                &opts,
+            let cmp = resolve_comparison_view(
+                state,
+                DEFAULT_ANALYSIS_OWNER,
+                ResolveComparisonInput {
+                    comparison_id: cmp_id_arg,
+                    analysis_id: args
+                        .get("analysis_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    run_ids,
+                    baseline_run_id: explicit_base,
+                    target_run_id: explicit_targ,
+                    reference_run_id: args
+                        .get("reference_run_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    reporting_currency: args
+                        .get("reporting_currency")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    top_n: args
+                        .get("top_n")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
+                    ranking_mode: args
+                        .get("ranking_mode")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    group_by: group_by_arg.clone(),
+                    factor_method: args
+                        .get("factor_method")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    expand_other: args.get("expand_other").and_then(Value::as_bool),
+                    swap: args.get("swap").and_then(Value::as_bool).unwrap_or(false),
+                    selected_mark_id: args
+                        .get("selected_mark_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| sel_ctx.as_ref().and_then(|s| s.mark_id.clone())),
+                    comparison_mode: args
+                        .get("comparison_mode")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    sort_metric: args
+                        .get("sort_metric")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    asks_why_interaction: args
+                        .get("asks_why_interaction")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    threshold_rules,
+                    language: args
+                        .get("language")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    persist,
+                },
             )
+            .await
             .map_err(map_api_err)?;
-            if persist {
-                if let Some(ref pv) = cmp.persisted_view {
-                    if let Ok(Some(mut th)) = state
-                        .store
-                        .get_analysis_thread(DEFAULT_ANALYSIS_OWNER, &cmp.analysis_id)
-                        .await
-                    {
-                        upsert_thread_comparison(&mut th, pv.clone());
-                        let _ = state.store.save_analysis_thread(&th, None).await;
-                    }
-                }
-            }
-            let specs = comparison_chart_specs(&cmp, group_by == "factor");
+            let prefer_factors = group_by_arg.as_deref() == Some("factor")
+                || (group_by_arg.is_none()
+                    && cmp
+                        .persisted_view
+                        .as_ref()
+                        .is_some_and(|p| p.active_tab == "factors"));
+            let specs = comparison_chart_specs(&cmp, prefer_factors);
             let primary_spec = specs[0].clone();
             let open_url = format!(
                 "{public_origin}{}",

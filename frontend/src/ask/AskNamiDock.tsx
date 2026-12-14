@@ -411,8 +411,14 @@ export function AskNamiDock({
       .catch(() => {});
   }, [isOpen]);
 
-  // Restore boot deep-link ONCE per distinct URL spec so creating new branches or toggling language
-  // never re-runs initial restore and clobbers the user's current view!
+  const hydrateThreadRef = useRef(hydrateThread);
+  hydrateThreadRef.current = hydrateThread;
+  const langRef = useRef(lang);
+  langRef.current = lang;
+
+  // Restore boot deep-link ONCE per distinct URL spec.
+  // Only mark `restoredDeepLinkKeyRef` AFTER successful hydration so React StrictMode
+  // double-invocation / abort-on-unmount NEVER leaves the dock empty!
   useEffect(() => {
     if (!isOpen || !initialDeepLink) return;
     const {
@@ -434,11 +440,10 @@ export function AskNamiDock({
     if (!analysisId && !cmpId && !(baseRunId && targetRunId) && !(runIds && runIds.length >= 2)) return;
     const dlKey = JSON.stringify([analysisId, runId, chartId, cmpId, baseRunId, targetRunId, runIds, ccy, cmpTab, cmpFm, cmpMode, cmpMetric, expandOther, markId]);
     if (restoredDeepLinkKeyRef.current === dlKey) return;
-    restoredDeepLinkKeyRef.current = dlKey;
     let cancelled = false;
     void (async () => {
       if (analysisId) {
-        await hydrateThread(analysisId, runId, chartId, false);
+        await hydrateThreadRef.current(analysisId, runId, chartId, false);
       }
       if (cancelled) return;
       if (cmpId || (baseRunId && targetRunId) || (runIds && runIds.length >= 2)) {
@@ -452,15 +457,15 @@ export function AskNamiDock({
             reporting_currency: ccy ?? null,
             group_by: cmpTab === "factors" ? "factor" : "holding",
             factor_method: cmpFm === "shapley" ? "shapley" : "direct",
-            comparison_mode: (cmpMode as "pairwise" | "multi_case" | "matrix_2x2" | null) ?? null,
+            comparison_mode: (cmpMode as "pairwise" | "multi_case" | "matrix" | "matrix_2x2" | null) ?? null,
             sort_metric: (cmpMetric as "smallest_loss" | "largest_loss" | "signed_pnl" | null) ?? null,
             expand_other: Boolean(expandOther),
             selected_mark_id: markId ?? null,
             persist: false,
-            language: lang
+            language: langRef.current
           });
           if (!cancelled) {
-            applyComparisonResponse(cmp, cmpTab === "factors", false);
+            applyComparisonRef.current(cmp, cmpTab === "factors", false);
           }
         } catch (e) {
           if (!cancelled) {
@@ -468,11 +473,14 @@ export function AskNamiDock({
           }
         }
       }
+      if (!cancelled) {
+        restoredDeepLinkKeyRef.current = dlKey;
+      }
     })();
     return () => {
       cancelled = true;
     };
-  }, [isOpen, initialDeepLink, hydrateThread, applyComparisonResponse, lang]);
+  }, [isOpen, initialDeepLink]);
 
   const latestComparisonRef = useRef(activeComparison);
   latestComparisonRef.current = activeComparison;
@@ -503,10 +511,13 @@ export function AskNamiDock({
       group_by: br?.active_group_by === "factor" ? "factor" : "holding",
       factor_method: br?.active_factor_method === "shapley" ? "shapley" : "direct",
       expand_other: Boolean(br?.other_expanded),
-      comparison_mode: (curCmp.comparison_mode as "pairwise" | "multi_case" | "matrix_2x2" | null) ?? null,
+      comparison_mode: (curCmp.comparison_mode as "pairwise" | "multi_case" | "matrix" | "matrix_2x2" | null) ?? null,
       sort_metric:
         (curCmp.persisted_view?.sort_metric as "smallest_loss" | "largest_loss" | "signed_pnl" | null) ??
         null,
+      reference_run_id: curCmp.reference_run_id ?? curCmp.persisted_view?.reference_run_id ?? null,
+      threshold_rules:
+        curCmp.threshold_evaluation?.rules ?? curCmp.persisted_view?.threshold_rules ?? undefined,
       persist: false,
       language: lang
     })
@@ -870,9 +881,10 @@ export function AskNamiDock({
         signal
       );
       if (reqSeqRef.current !== seq) return;
+      setActiveComparison(null);
       setActiveCharts([spec]);
       setActiveChartIdx(0);
-      syncUrlParams(activeThread?.analysis_id ?? null, activeRunId, spec.chart_id, false);
+      syncUrlParams(activeThread?.analysis_id ?? null, activeRunId, spec.chart_id, false, null);
     } catch (e) {
       if (signal.aborted || reqSeqRef.current !== seq) return;
       setError(e instanceof Error ? e.message : "Chart update failed.");
@@ -1001,6 +1013,7 @@ export function AskNamiDock({
       ((activeComparison?.comparison_mode ?? br?.comparison_mode) as
         | "pairwise"
         | "multi_case"
+        | "matrix"
         | "matrix_2x2"
         | undefined) ??
       null;
@@ -1012,12 +1025,26 @@ export function AskNamiDock({
         | "signed_pnl"
         | undefined) ??
       null;
+    const nextRefRunId =
+      change.referenceRunId ??
+      activeComparison?.reference_run_id ??
+      br?.reference_run_id ??
+      activeComparison?.persisted_view?.reference_run_id ??
+      null;
+    const nextRules =
+      change.thresholdRules !== undefined
+        ? change.thresholdRules
+        : activeComparison?.threshold_evaluation?.rules ??
+          br?.threshold_evaluation?.rules ??
+          activeComparison?.persisted_view?.threshold_rules ??
+          undefined;
     try {
       const cmp = await compareAnalysesApi(
         {
           run_ids: orderedIds,
           baseline_run_id: baseId,
           target_run_id: targId,
+          reference_run_id: nextRefRunId,
           comparison_id: change.swap ? null : br?.comparison_id ?? activeComparison?.comparison_id ?? null,
           analysis_id: activeThread?.analysis_id ?? activeComparison?.analysis_id ?? null,
           reporting_currency: nextCcy,
@@ -1027,7 +1054,8 @@ export function AskNamiDock({
           swap: Boolean(change.swap),
           comparison_mode: nextMode,
           sort_metric: nextMetric,
-          persist: true,
+          threshold_rules: nextRules,
+          persist: change.persist ?? false,
           language: lang
         },
         signal
@@ -1088,7 +1116,9 @@ export function AskNamiDock({
             comparison_id: activeComparison?.comparison_id ?? null,
             analysis_id: aid ?? null,
             reporting_currency: pinnedCurrency,
-            comparison_mode: "matrix_2x2",
+            comparison_mode: "matrix",
+            reference_run_id: activeComparison?.reference_run_id ?? null,
+            threshold_rules: activeComparison?.threshold_evaluation?.rules ?? undefined,
             persist: true,
             language: lang
           },
@@ -1280,12 +1310,13 @@ export function AskNamiDock({
                 className="ghost-button"
                 style={{ fontSize: "0.73rem", padding: "3px 7px" }}
                 onClick={() => {
+                  setActiveComparison(null);
                   setActiveRunId(parentRun.run_id);
                   setActiveCharts(parentRun.charts);
                   setActiveChartIdx(0);
                   setActiveSelection(null);
                   setActiveReview(parentRun.reviews[parentRun.reviews.length - 1] ?? null);
-                  syncUrlParams(activeThread?.analysis_id ?? null, parentRun.run_id, parentRun.charts[0]?.chart_id ?? null, true);
+                  syncUrlParams(activeThread?.analysis_id ?? null, parentRun.run_id, parentRun.charts[0]?.chart_id ?? null, true, null);
                 }}
               >
                 <ArrowLeft size={12} aria-hidden="true" /> {lang === "ja" ? "前の結果へ" : "Previous"}
@@ -1300,12 +1331,13 @@ export function AskNamiDock({
                   type="button"
                   className={`wm-tab${r.run_id === activeRunId ? " is-active" : ""}`}
                   onClick={() => {
+                    setActiveComparison(null);
                     setActiveRunId(r.run_id);
                     setActiveCharts(r.charts);
                     setActiveChartIdx(0);
                     setActiveSelection(null);
                     setActiveReview(r.reviews[r.reviews.length - 1] ?? null);
-                    syncUrlParams(activeThread?.analysis_id ?? null, r.run_id, r.charts[0]?.chart_id ?? null, true);
+                    syncUrlParams(activeThread?.analysis_id ?? null, r.run_id, r.charts[0]?.chart_id ?? null, true, null);
                   }}
                 >
                   {r.branch_label}

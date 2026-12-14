@@ -16,7 +16,7 @@ use indexmap::IndexMap;
 
 use nami_core::analysis::{
     AnalysisActionKind, AnalysisChartType, ClarificationOption, ClarificationPrompt,
-    ParsedAnalysisAction,
+    ComparisonThresholdRule, ParsedAnalysisAction,
 };
 use nami_core::universe::{FactorReturnUnit, FACTORS};
 
@@ -812,12 +812,23 @@ fn detects_matched_matrix_prompt(norm: &str, lower: &str) -> bool {
         || lower.contains("under both sets of")
         || lower.contains("under different market assumptions")
         || lower.contains("help in each case")
+        || lower.contains("what does this portfolio change protect")
+        || lower.contains("what upside does it cost")
+        || lower.contains("meet my limits")
+        || lower.contains("meet these limits")
+        || lower.contains("return to all markets")
+        || lower.contains("back to all markets")
+        || lower.contains("all markets")
+        || lower.contains("these six cases")
+        || lower.contains("6 cases only")
+        || lower.contains("six cases only")
         || lower.contains("compare the")
             && (lower.contains("trim") || lower.contains("position") || lower.contains("full"))
             && (lower.contains("shocks")
                 || lower.contains("assumptions")
                 || lower.contains("each case"))
         || lower.contains("existing runs only")
+        || lower.contains("existing cases only")
         || lower.contains("four existing runs");
     let ja = norm.contains("元の前提と変更後の前提で")
         || norm.contains("別の市場前提でも")
@@ -825,7 +836,18 @@ fn detects_matched_matrix_prompt(norm: &str, lower: &str) -> bool {
         || norm.contains("両方の前提で")
         || norm.contains("既存の4ケース")
         || norm.contains("既存のケースだけ")
-        || (norm.contains("減らすと") && (norm.contains("それぞれ") || norm.contains("前提で")));
+        || norm.contains("選択した6ケース")
+        || norm.contains("選択したケースだけ")
+        || norm.contains("全市場に戻る")
+        || norm.contains("全ての市場")
+        || norm.contains("すべての市場")
+        || norm.contains("何を守り")
+        || norm.contains("反発時に失う")
+        || (norm.contains("減らすと")
+            && (norm.contains("それぞれ")
+                || norm.contains("前提で")
+                || norm.contains("シナリオ")
+                || norm.contains("反発")));
     en || ja
 }
 
@@ -836,13 +858,290 @@ fn detects_why_interaction_prompt(norm: &str, lower: &str) -> bool {
         || lower.contains("why does the trim help less")
         || lower.contains("why is it less effective")
         || lower.contains("why did the benefit shrink")
+        || lower.contains("what changed between markets")
         || lower.contains("explain the interaction");
     let ja = norm.contains("なぜ変更後の前提では")
         || norm.contains("削減効果が小さい")
         || norm.contains("効果が小さくなった")
         || norm.contains("効果が減った理由")
+        || norm.contains("市場間で何が変わった")
         || norm.contains("交互作用を説明");
     en || ja
+}
+
+/// Parse a numeric amount (supporting commas like `1,250.50`) and optional attached currency or unit
+/// from a short clause segment (e.g. `"S$650 in each sell-off"`, `"650シンガポールドル"`, `"300 USD"`).
+fn extract_threshold_amount_and_unit(segment: &str) -> Option<(f64, Option<String>, &'static str)> {
+    let norm = normalize_prompt_text(segment);
+    let chars: Vec<char> = norm.chars().collect();
+    let mut num_span: Option<(usize, usize, f64)> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            let mut has_dot = false;
+            let mut buf = String::new();
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch.is_ascii_digit() {
+                    buf.push(ch);
+                    i += 1;
+                } else if ch == ',' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                    i += 1;
+                } else if ch == '.' && !has_dot {
+                    has_dot = true;
+                    buf.push(ch);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Ok(v) = buf.parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    num_span = Some((start, i, v));
+                    break;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let (start, end, val) = num_span?;
+    let before: String = chars[start.saturating_sub(8)..start].iter().collect();
+    let after: String = chars[end..(end + 16).min(chars.len())].iter().collect();
+    let before_u = before.trim_end().to_ascii_uppercase();
+    let after_u = after.trim_start().to_ascii_uppercase();
+    let after_trim = after.trim_start();
+
+    if after_trim.starts_with('%')
+        || after_u.starts_with("PP")
+        || after_u.starts_with("PCT")
+        || after_u.starts_with("PERCENT")
+        || after_trim.starts_with("ポイント")
+    {
+        return Some((val, None, "pct_points"));
+    }
+
+    let ccy = if before_u.ends_with("S$")
+        || before_u.ends_with("SGD")
+        || after_u.starts_with("SGD")
+        || after_trim.starts_with("シンガポールドル")
+    {
+        Some("SGD".to_string())
+    } else if before_u.ends_with("HK$")
+        || before_u.ends_with("HKD")
+        || after_u.starts_with("HKD")
+        || after_trim.starts_with("香港ドル")
+    {
+        Some("HKD".to_string())
+    } else if before_u.ends_with("A$")
+        || before_u.ends_with("AUD")
+        || after_u.starts_with("AUD")
+        || after_trim.starts_with("豪ドル")
+    {
+        Some("AUD".to_string())
+    } else if before_u.ends_with("C$")
+        || before_u.ends_with("CAD")
+        || after_u.starts_with("CAD")
+        || after_trim.starts_with("カナダドル")
+    {
+        Some("CAD".to_string())
+    } else if before_u.ends_with("CHF")
+        || after_u.starts_with("CHF")
+        || after_trim.starts_with("スイスフラン")
+    {
+        Some("CHF".to_string())
+    } else if before_u.ends_with("¥")
+        || before_u.ends_with("￥")
+        || before_u.ends_with("JPY")
+        || after_u.starts_with("JPY")
+        || after_trim.starts_with("円")
+        || after_trim.starts_with("日本円")
+    {
+        Some("JPY".to_string())
+    } else if before_u.ends_with("€")
+        || before_u.ends_with("EUR")
+        || after_u.starts_with("EUR")
+        || after_trim.starts_with("ユーロ")
+    {
+        Some("EUR".to_string())
+    } else if before_u.ends_with("£")
+        || before_u.ends_with("GBP")
+        || after_u.starts_with("GBP")
+        || after_trim.starts_with("ポンド")
+    {
+        Some("GBP".to_string())
+    } else if before_u.ends_with("US$")
+        || before_u.ends_with("USD")
+        || before_u.ends_with('$')
+        || after_u.starts_with("USD")
+        || after_trim.starts_with("米ドル")
+    {
+        Some("USD".to_string())
+    } else {
+        None
+    };
+    Some((val, ccy, "reporting_money"))
+}
+
+/// Parse user-supplied sell-off protection minimums and rebound upside-cost caps in EN and JA.
+/// Thresholds are strictly parsed from user input — never defaulted or recommended.
+pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThresholdRule> {
+    let mut rules = Vec::new();
+    let fallback_ccy = extract_currency(norm);
+
+    // 1. Minimum sell-off protection rule (EN & JA)
+    let mut selloff_match: Option<(f64, Option<String>, &'static str)> = None;
+    for anchor in [
+        "save at least",
+        "saves at least",
+        "avoid at least",
+        "avoids at least",
+        "protect at least",
+        "protects at least",
+        "reduce loss by at least",
+        "cut loss by at least",
+        "savings of at least",
+    ] {
+        if let Some(pos) = lower.find(anchor) {
+            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 48);
+            if let Some(parsed) = extract_threshold_amount_and_unit(tail) {
+                selloff_match = Some(parsed);
+                break;
+            }
+        }
+    }
+    if selloff_match.is_none() {
+        for anchor in [
+            "以上抑え",
+            "以上削減",
+            "以上軽減",
+            "以上回避",
+            "以上減ら",
+            "以上守",
+            "以上改善",
+        ] {
+            if let Some(pos) = norm.find(anchor) {
+                let window = safe_slice(norm, pos.saturating_sub(42), pos);
+                if let Some(parsed) = extract_threshold_amount_and_unit(window) {
+                    selloff_match = Some(parsed);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((limit, ccy, unit)) = selloff_match {
+        rules.push(ComparisonThresholdRule {
+            rule_id: "selloff_protection".to_string(),
+            label: "Minimum sell-off loss avoided".to_string(),
+            kind: "min_savings".to_string(),
+            market_run_ids: Vec::new(),
+            market_col_keys: Vec::new(),
+            market_role: Some("selloff".to_string()),
+            portfolio_row_key: None,
+            threshold_value: limit,
+            currency: ccy.or_else(|| fallback_ccy.clone()),
+            unit: unit.to_string(),
+        });
+    }
+
+    // 2. Maximum rebound upside-cost cap rule (EN & JA)
+    let mut upside_match: Option<(f64, Option<String>, &'static str)> = None;
+    for anchor in [
+        "giving up at most",
+        "give up at most",
+        "gives up at most",
+        "cost at most",
+        "costs at most",
+        "costing at most",
+        "sacrifice at most",
+        "forfeit at most",
+        "lose at most",
+        "no more than",
+        "cap to ",
+        "cap at ",
+        "limit to ",
+        "limit of ",
+        "at most ",
+    ] {
+        if let Some(pos) = lower.find(anchor) {
+            let context = safe_slice(norm, pos.saturating_sub(36), pos + anchor.len() + 64)
+                .to_ascii_lowercase();
+            let mentions_rebound = context.contains("rebound")
+                || context.contains("upside")
+                || context.contains("rally")
+                || context.contains("gain")
+                || anchor.contains("giving up")
+                || anchor.contains("give up")
+                || anchor.contains("cost")
+                || anchor.contains("sacrifice")
+                || anchor.contains("forfeit");
+            if mentions_rebound {
+                let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 48);
+                if let Some(parsed) = extract_threshold_amount_and_unit(tail) {
+                    upside_match = Some(parsed);
+                    break;
+                }
+            }
+        }
+    }
+    if upside_match.is_none() {
+        for anchor in ["以内", "以下"] {
+            let mut search_start = 0;
+            while let Some(rel) = norm[search_start..].find(anchor) {
+                let pos = search_start + rel;
+                search_start = pos + anchor.len();
+                let window = safe_slice(norm, pos.saturating_sub(64), pos);
+                if window.contains("反発")
+                    || window.contains("上昇")
+                    || window.contains("利益")
+                    || window.contains("リバウンド")
+                    || window.contains("失う")
+                {
+                    // Take the last numeric span immediately before 以内/以下
+                    let tight = safe_slice(norm, pos.saturating_sub(38), pos);
+                    if let Some(parsed) = extract_threshold_amount_and_unit(tight) {
+                        upside_match = Some(parsed);
+                        break;
+                    }
+                }
+            }
+            if upside_match.is_some() {
+                break;
+            }
+        }
+    }
+    if let Some((limit, ccy, unit)) = upside_match {
+        rules.push(ComparisonThresholdRule {
+            rule_id: "rebound_upside_cap".to_string(),
+            label: "Maximum rebound upside given up".to_string(),
+            kind: "max_upside_cost".to_string(),
+            market_run_ids: Vec::new(),
+            market_col_keys: Vec::new(),
+            market_role: Some("rebound".to_string()),
+            portfolio_row_key: None,
+            threshold_value: limit,
+            currency: ccy.or_else(|| fallback_ccy.clone()),
+            unit: unit.to_string(),
+        });
+    }
+
+    rules
+}
+
+fn detects_show_math_prompt(norm: &str, lower: &str) -> bool {
+    lower.contains("show the math")
+        || lower.contains("show math")
+        || lower.contains("show me the math")
+        || lower.contains("show me the calculation")
+        || lower.contains("show the calculation")
+        || lower.contains("show the breakdown")
+        || lower.contains("show the formula")
+        || norm.contains("計算の内訳")
+        || norm.contains("計算を見せて")
+        || norm.contains("計算式を見せて")
+        || norm.contains("内訳も見せて")
+        || norm.contains("内訳を見せて")
 }
 
 fn detects_complete_missing_case_prompt(norm: &str, lower: &str) -> bool {
@@ -2056,19 +2355,46 @@ pub fn parse_analysis_prompt(
     let case_ranking_match = detects_case_ranking_prompt(&norm, &lower);
     let asks_matched_matrix = detects_matched_matrix_prompt(&norm, &lower);
     let asks_why_interaction = detects_why_interaction_prompt(&norm, &lower);
+    let threshold_rules = parse_threshold_rules(&norm, &lower);
+    let show_math = detects_show_math_prompt(&norm, &lower);
     let use_existing_runs_only = lower.contains("existing runs only")
         || lower.contains("four existing runs")
         || lower.contains("existing cases only")
+        || lower.contains("these six cases only")
+        || lower.contains("six cases only")
+        || lower.contains("6 cases only")
+        || lower.contains("no new runs")
+        || lower.contains("do not run")
+        || lower.contains("don't run")
         || norm.contains("既存の4ケース")
         || norm.contains("既存のケースだけ")
-        || norm.contains("既存ケースのみ");
+        || norm.contains("既存ケースのみ")
+        || norm.contains("選択した6ケースだけで")
+        || norm.contains("選択したケースだけで")
+        || norm.contains("再計算はしないで")
+        || norm.contains("再計算しないで")
+        || norm.contains("新規実行なし");
     let requested_case_count = case_ranking_match
         .as_ref()
         .and_then(|(_, n)| *n)
         .or_else(|| {
-            if lower.contains("four existing runs")
+            if lower.contains("six cases")
+                || lower.contains("6 cases")
+                || norm.contains("6ケース")
+                || norm.contains("6つのケース")
+            {
+                Some(6)
+            } else if lower.contains("five cases")
+                || lower.contains("5 cases")
+                || norm.contains("5ケース")
+            {
+                Some(5)
+            } else if lower.contains("four existing runs")
                 || lower.contains("4 existing runs")
+                || lower.contains("four cases")
+                || lower.contains("4 cases")
                 || norm.contains("既存の4ケース")
+                || norm.contains("4ケース")
             {
                 Some(4)
             } else if lower.contains("three cases") || norm.contains("3ケース") {
@@ -2096,6 +2422,8 @@ pub fn parse_analysis_prompt(
         asks_why_interaction,
         use_existing_runs_only,
         requested_case_count,
+        show_math,
+        threshold_rules,
         top_n: parse_top_n(&norm),
         ranking_mode,
         group_by,
@@ -2208,21 +2536,33 @@ pub fn parse_analysis_prompt(
         return base;
     }
 
-    // 0b-4. Read-only Matched 2×2 Portfolio-vs-Assumptions Matrix, Multi-Case Ranking,
-    // and Interaction Drill-Down (MUST precede Step 8 shock edits & Step 9 position edits
-    // so "Compare the 10% PLTR trim... Use the four existing runs only" NEVER mutates state!).
+    // 0b-4. Read-only Matched R×C Portfolio-vs-Market Matrix, Protection-vs-Upside Thresholds,
+    // Multi-Case Ranking, and Interaction Drill-Down (MUST precede Step 8 shock edits & Step 9
+    // position edits so "Using these six cases only, does cutting PLTR by 10% ... No new runs."
+    // NEVER mutates state!).
+    if !base.threshold_rules.is_empty() {
+        base.kind = AnalysisActionKind::CompareRuns;
+        base.comparison_mode = Some("matrix".to_string());
+        base.use_existing_runs_only = true;
+        base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
+        base.target_chart_types = vec![AnalysisChartType::ScenarioComparison];
+        base.summary = "Evaluate user-defined sell-off protection and rebound upside-cost limits across all matched cases at $0 (zero new runs).".to_string();
+        return base;
+    }
     if asks_why_interaction {
         base.kind = AnalysisActionKind::CompareRuns;
-        base.comparison_mode = Some("matrix_2x2".to_string());
+        base.comparison_mode = Some("matrix".to_string());
         base.asks_why_interaction = true;
         base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
         base.target_chart_types = vec![AnalysisChartType::ScenarioComparison];
-        base.summary = "Explain the portfolio-by-shock interaction across matched cases at $0 (zero new runs).".to_string();
+        base.summary =
+            "Explain how the portfolio change varies across market regimes at $0 (zero new runs)."
+                .to_string();
         return base;
     }
     if asks_matched_matrix {
         base.kind = AnalysisActionKind::CompareRuns;
-        base.comparison_mode = Some("matrix_2x2".to_string());
+        base.comparison_mode = Some("matrix".to_string());
         base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
         base.target_chart_types = vec![AnalysisChartType::ScenarioComparison];
         base.summary = "Compare matched portfolio versions across market-assumption sets at $0 (zero new runs).".to_string();
@@ -2824,5 +3164,54 @@ mod tests {
         assert_eq!(ja_fw.kind, AnalysisActionKind::EditShocks);
         assert!((ja_fw.factor_overrides["USDJPY"] - 0.92_f64.ln()).abs() < 1e-12);
         assert!((ja_fw.factor_deltas["TNX"] - 0.0050).abs() < 1e-12);
+    }
+
+    #[test]
+    fn parses_phase77_en_and_ja_threshold_tradeoff_prompts_as_read_only() {
+        let en = parse_analysis_prompt(
+            "Using these six cases only, does cutting PLTR by 10% of the position save at least S$650 in each sell-off while giving up at most S$300 in the rebound? Show the math. No new runs.",
+            &["PLTR".into(), "NVDA".into()],
+            None,
+            None,
+        );
+        assert_eq!(en.kind, AnalysisActionKind::CompareRuns);
+        assert_eq!(en.comparison_mode.as_deref(), Some("matrix"));
+        assert!(en.use_existing_runs_only);
+        assert!(en.show_math);
+        assert_eq!(en.requested_case_count, Some(6));
+        assert_eq!(en.threshold_rules.len(), 2);
+        assert_eq!(en.threshold_rules[0].kind, "min_savings");
+        assert!((en.threshold_rules[0].threshold_value - 650.0).abs() < 1e-9);
+        assert_eq!(en.threshold_rules[0].currency.as_deref(), Some("SGD"));
+        assert_eq!(
+            en.threshold_rules[0].market_role.as_deref(),
+            Some("selloff")
+        );
+        assert_eq!(en.threshold_rules[1].kind, "max_upside_cost");
+        assert!((en.threshold_rules[1].threshold_value - 300.0).abs() < 1e-9);
+        assert_eq!(en.threshold_rules[1].currency.as_deref(), Some("SGD"));
+        assert_eq!(
+            en.threshold_rules[1].market_role.as_deref(),
+            Some("rebound")
+        );
+
+        let ja = parse_analysis_prompt(
+            "選択した6ケースだけで、PLTRの保有量を10％減らすと、2つの下落シナリオでそれぞれ損失を650シンガポールドル以上抑え、反発時に失う利益を300シンガポールドル以内にできますか？ 計算の内訳も見せて。再計算はしないで。",
+            &["PLTR".into(), "NVDA".into()],
+            None,
+            None,
+        );
+        assert_eq!(ja.kind, AnalysisActionKind::CompareRuns);
+        assert_eq!(ja.language, "ja");
+        assert!(ja.use_existing_runs_only);
+        assert!(ja.show_math);
+        assert_eq!(ja.requested_case_count, Some(6));
+        assert_eq!(ja.threshold_rules.len(), 2);
+        assert_eq!(ja.threshold_rules[0].kind, "min_savings");
+        assert!((ja.threshold_rules[0].threshold_value - 650.0).abs() < 1e-9);
+        assert_eq!(ja.threshold_rules[0].currency.as_deref(), Some("SGD"));
+        assert_eq!(ja.threshold_rules[1].kind, "max_upside_cost");
+        assert!((ja.threshold_rules[1].threshold_value - 300.0).abs() < 1e-9);
+        assert_eq!(ja.threshold_rules[1].currency.as_deref(), Some("SGD"));
     }
 }

@@ -2027,26 +2027,25 @@ async fn book_betas_as_of(
     as_of_date: Option<NaiveDate>,
 ) -> Result<(FittedBookModel, String)> {
     let live_as_of = latest_market_date();
-    let yf_end = match as_of_date {
+    let eff = match as_of_date {
         Some(d) => {
             nami_core::calendar::validate_market_date(d, live_as_of)?;
-            let eff = resolve_effective_market_date(d, live_as_of);
-            if eff < live_as_of {
-                Some(checked_next_day(eff)?)
-            } else {
-                None
-            }
+            resolve_effective_market_date(d, live_as_of)
         }
-        None => None,
+        None => live_as_of,
     };
+    // Always enforce an explicit exclusive upper bound (`eff + 1 day`) on weekly price, FX,
+    // and factor fetches so live Monday/holiday open bars past `eff` can never leak into
+    // fitted betas or stamp a future `effective_factor_date` (e.g. Dec 14 on a Dec 11 close).
+    let yf_end_date = checked_next_day(eff)?;
+    let yf_end = Some(yf_end_date);
+    let is_backdated = eff < live_as_of;
 
     let market_tickers = book.market_tickers();
     let cache_key = {
         let mut raw = format!(
             "book_model|{}|{}|{:x}",
-            yf_end
-                .map(|d| d.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| live_as_of.format("%Y-%m-%d").to_string()),
+            eff.format("%Y-%m-%d"),
             deps.config.beta_lookback_weeks,
             deps.config.ridge_alpha.to_bits(),
         );
@@ -2069,18 +2068,19 @@ async fn book_betas_as_of(
             Some(deps.config.beta_lookback_weeks),
         ),
         async {
-            if let Some(cutoff) = yf_end {
+            if is_backdated {
                 deps.warm_cache
                     .get_vintage_factor_returns_with_history(
                         deps.config.beta_lookback_weeks,
-                        cutoff,
+                        yf_end_date,
                         deps.market.as_ref(),
                     )
                     .await
             } else {
                 deps.warm_cache
-                    .get_factor_returns_with_history(
+                    .get_factor_returns_with_history_for_date(
                         deps.config.beta_lookback_weeks,
+                        eff,
                         deps.market.as_ref(),
                     )
                     .await
@@ -2092,17 +2092,37 @@ async fn book_betas_as_of(
     let local_returns = prices.pct_change_weekly();
     let ticker_returns =
         convert_weekly_returns_to_usd(&local_returns, deps.market.as_ref(), yf_end).await?;
-    let as_of = ticker_returns
+
+    // Derive `as_of` from the ACTUAL overlapping weekly observations `<= eff` used in the fit
+    // (never blindly from an unconstrained `ticker_returns.dates.max()`).
+    let factor_date_set: std::collections::HashSet<NaiveDate> = factor_returns
         .dates
         .iter()
+        .copied()
+        .filter(|d| *d <= eff)
+        .collect();
+    let fallback_overlap_max = ticker_returns
+        .dates
+        .iter()
+        .copied()
+        .filter(|d| *d <= eff && factor_date_set.contains(d))
         .max()
-        .ok_or_else(|| {
-            NamiError::InsufficientHistory(
-                "No weekly return dates available for portfolio.".to_string(),
-            )
-        })?
-        .format("%Y-%m-%d")
-        .to_string();
+        .or_else(|| {
+            factor_returns
+                .dates
+                .iter()
+                .copied()
+                .filter(|d| *d <= eff)
+                .max()
+        })
+        .or_else(|| {
+            ticker_returns
+                .dates
+                .iter()
+                .copied()
+                .filter(|d| *d <= eff)
+                .max()
+        });
 
     let book_owned = book.clone();
     let config_owned = deps.config.clone();
@@ -2116,6 +2136,21 @@ async fn book_betas_as_of(
     })
     .await
     .map_err(|e| NamiError::Internal(format!("Book betas task failed: {e}")))??;
+
+    let fitted_max = model
+        .residuals
+        .dates
+        .iter()
+        .copied()
+        .filter(|d| *d <= eff)
+        .max()
+        .or(fallback_overlap_max)
+        .ok_or_else(|| {
+            NamiError::InsufficientHistory(
+                "No weekly return dates available on or before effective market date.".to_string(),
+            )
+        })?;
+    let as_of = fitted_max.format("%Y-%m-%d").to_string();
 
     deps.single_flight
         .put_cached_book_model(cache_key, model.clone(), as_of.clone());
@@ -2679,18 +2714,14 @@ pub async fn compute_book_risk_analytics(
     var_horizon_weeks: f64,
 ) -> Result<RiskAnalyticsResponse> {
     let live_as_of = latest_market_date();
-    let yf_end = match as_of_date {
+    let eff = match as_of_date {
         Some(d) => {
             nami_core::calendar::validate_market_date(d, live_as_of)?;
-            let eff = resolve_effective_market_date(d, live_as_of);
-            if eff < live_as_of {
-                Some(checked_next_day(eff)?)
-            } else {
-                None
-            }
+            resolve_effective_market_date(d, live_as_of)
         }
-        None => None,
+        None => live_as_of,
     };
+    let yf_end = Some(checked_next_day(eff)?);
 
     let (model_res, cov_res, fr_res) = tokio::join!(
         book_betas_as_of(deps, portfolio, as_of_date),
@@ -2789,39 +2820,38 @@ pub async fn evaluate_shocks_for_portfolio(
     as_of_date: Option<NaiveDate>,
 ) -> Result<EvaluatedShockOutcome> {
     let live_as_of = latest_market_date();
-    let yf_end = match as_of_date {
+    let eff = match as_of_date {
         Some(d) => {
             nami_core::calendar::validate_market_date(d, live_as_of)?;
-            let eff = resolve_effective_market_date(d, live_as_of);
-            if eff < live_as_of {
-                Some(checked_next_day(eff)?)
-            } else {
-                None
-            }
+            resolve_effective_market_date(d, live_as_of)
         }
-        None => None,
+        None => live_as_of,
     };
+    let yf_end_date = checked_next_day(eff)?;
+    let yf_end = Some(yf_end_date);
+    let is_backdated = eff < live_as_of;
     let (model_res, cov_res, fr_res) = tokio::join!(
         book_betas_as_of(deps, portfolio, as_of_date),
         deps.warm_cache.get_factor_covariance_for_vintage(
             deps.config.beta_lookback_weeks,
-            yf_end,
+            if is_backdated { yf_end } else { None },
             deps.market.as_ref(),
             shrunk_covariance,
         ),
         async {
-            if let Some(cutoff) = yf_end {
+            if is_backdated {
                 deps.warm_cache
                     .get_vintage_factor_returns_with_history(
                         deps.config.beta_lookback_weeks,
-                        cutoff,
+                        yf_end_date,
                         deps.market.as_ref(),
                     )
                     .await
             } else {
                 deps.warm_cache
-                    .get_factor_returns_with_history(
+                    .get_factor_returns_with_history_for_date(
                         deps.config.beta_lookback_weeks,
+                        eff,
                         deps.market.as_ref(),
                     )
                     .await
@@ -2958,18 +2988,14 @@ pub async fn compute_book_reverse_stress(
     as_of_date: Option<NaiveDate>,
 ) -> Result<ReverseStressResponse> {
     let live_as_of = latest_market_date();
-    let yf_end = match as_of_date {
+    let eff = match as_of_date {
         Some(d) => {
             nami_core::calendar::validate_market_date(d, live_as_of)?;
-            let eff = resolve_effective_market_date(d, live_as_of);
-            if eff < live_as_of {
-                Some(checked_next_day(eff)?)
-            } else {
-                None
-            }
+            resolve_effective_market_date(d, live_as_of)
         }
-        None => None,
+        None => live_as_of,
     };
+    let yf_end = Some(checked_next_day(eff)?);
 
     let (model_res, cov_res) = tokio::join!(
         book_betas_as_of(deps, portfolio, as_of_date),

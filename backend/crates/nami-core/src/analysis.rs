@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::wealth::{CoverageSummary, PositionRecord, RunManifest, UnifiedPortfolioSelector};
 
 pub const ANALYSIS_CHART_SPEC_VERSION: &str = "nami-chart-v1";
-pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-14.phase76.v1";
-pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-14.phase76.v1";
+pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-15.phase77.v1";
+pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-15.phase77.v1";
 
 /// Typed interactive chart/mark selection passed across Nami Web, MCP Apps widget callbacks,
 /// suggested prompts, and direct MCP tool calls. Server resolves row/col and raw coordinates
@@ -706,6 +706,10 @@ pub struct ParsedAnalysisAction {
     #[serde(default)]
     pub quote_only: bool,
     #[serde(default)]
+    pub show_math: bool,
+    #[serde(default)]
+    pub threshold_rules: Vec<ComparisonThresholdRule>,
+    #[serde(default)]
     pub parse_rejection_reason: Option<String>,
     #[serde(default)]
     pub language: String,
@@ -744,6 +748,8 @@ pub struct AnalysisRunRecord {
     #[serde(default)]
     pub request_id: Option<String>,
     #[serde(default)]
+    pub request_fingerprint: Option<String>,
+    #[serde(default)]
     pub data_complete: Option<bool>,
     #[serde(default)]
     pub excluded_balance_count: usize,
@@ -755,6 +761,10 @@ pub struct AnalysisRunRecord {
     pub effective_fx_date: Option<String>,
     #[serde(default)]
     pub effective_factor_date: Option<String>,
+    #[serde(default)]
+    pub effective_factor_observation_end: Option<String>,
+    #[serde(default)]
+    pub completion_enabled: Option<bool>,
     #[serde(default)]
     pub horizon_label: String,
     #[serde(default)]
@@ -1093,8 +1103,12 @@ pub struct ComparisonMatrixCell {
     pub pnl_pct: Option<f64>,
     #[serde(default)]
     pub pnl_reporting: Option<f64>,
-    /// `"present" | "missing"`
+    /// `"present" | "missing" | "conflict"`
     pub status: String,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub conflict_run_ids: Vec<String>,
     #[serde(default)]
     pub missing_offer: Option<MissingCaseOffer>,
 }
@@ -1105,24 +1119,60 @@ pub struct ComparisonMatrixDiff {
     pub key: String,
     pub label: String,
     #[serde(default)]
+    pub row_idx: Option<usize>,
+    #[serde(default)]
+    pub col_idx: Option<usize>,
+    #[serde(default)]
+    pub baseline_row_idx: Option<usize>,
+    #[serde(default)]
+    pub baseline_col_idx: Option<usize>,
+    #[serde(default)]
     pub from_run_id: Option<String>,
     #[serde(default)]
     pub to_run_id: Option<String>,
+    #[serde(default)]
+    pub baseline_pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub baseline_pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub target_pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub target_pnl_reporting: Option<f64>,
     #[serde(default)]
     pub delta_pct: Option<f64>,
     #[serde(default)]
     pub delta_reporting: Option<f64>,
     pub available: bool,
+    /// `"improved" | "worsened" | "unchanged" | "unavailable"`
+    #[serde(default)]
+    pub direction: Option<String>,
+    /// `"loss" | "gain" | "zero_crossing" | "flat" | "unknown"`
+    #[serde(default)]
+    pub market_regime: Option<String>,
     pub explanation: String,
+    #[serde(default)]
+    pub formula: Option<String>,
     #[serde(default)]
     pub driver_summary: Option<String>,
 }
 
-/// Economic interaction detail `(D - B) - (C - A)` showing why a portfolio change helped
-/// more or less under edited market assumptions.
+/// Economic interaction detail `(D - B) - (C - A)` showing how a portfolio change's effect
+/// differs across two market regimes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComparisonInteractionDetail {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub row_idx: Option<usize>,
+    #[serde(default)]
+    pub col0_idx: Option<usize>,
+    #[serde(default)]
+    pub col1_idx: Option<usize>,
+    #[serde(default)]
+    pub col0_label: Option<String>,
+    #[serde(default)]
+    pub col1_label: Option<String>,
     pub delta_pct: f64,
     #[serde(default)]
     pub delta_reporting: Option<f64>,
@@ -1154,6 +1204,173 @@ pub struct ComparisonInteractionDetail {
     pub explanation_markdown: String,
 }
 
+/// User-supplied protection or upside-cost threshold rule bound to explicit market(s) and currency.
+/// Thresholds are always user inputs — never inferred defaults or investment recommendations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonThresholdRule {
+    pub rule_id: String,
+    pub label: String,
+    /// `"min_savings" | "max_upside_cost" | "min_delta_vs_baseline" | "max_drag_vs_baseline" | "min_absolute_pnl" | "max_regret"`
+    pub kind: String,
+    #[serde(default)]
+    pub market_run_ids: Vec<String>,
+    #[serde(default)]
+    pub market_col_keys: Vec<String>,
+    /// Optional semantic market selector (`"selloff" | "rebound" | "all"`) resolved to explicit
+    /// market columns when user asks in natural language.
+    #[serde(default)]
+    pub market_role: Option<String>,
+    #[serde(default)]
+    pub portfolio_row_key: Option<String>,
+    pub threshold_value: f64,
+    /// Original currency of `threshold_value` when `unit == "reporting_money"`.
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// `"reporting_money" | "pct_points" | "fraction"`
+    #[serde(default = "default_reporting_money_unit")]
+    pub unit: String,
+}
+
+fn default_reporting_money_unit() -> String {
+    "reporting_money".to_string()
+}
+
+/// Single evaluated check of one user-supplied threshold rule on one matched market.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonThresholdCheck {
+    pub rule_id: String,
+    pub label: String,
+    pub kind: String,
+    pub market_col_key: String,
+    pub market_label: String,
+    #[serde(default)]
+    pub baseline_run_id: Option<String>,
+    #[serde(default)]
+    pub alternate_run_id: Option<String>,
+    /// `"pass" | "fail" | "not_evaluable"`
+    pub status: String,
+    #[serde(default)]
+    pub observed_value: Option<f64>,
+    pub threshold_value: f64,
+    /// Signed margin: `>= 0` means limit satisfied (headroom); `< 0` means shortfall / excess.
+    #[serde(default)]
+    pub margin: Option<f64>,
+    pub unit: String,
+    #[serde(default)]
+    pub currency: Option<String>,
+    pub original_threshold_value: f64,
+    #[serde(default)]
+    pub original_currency: Option<String>,
+    pub observed_display: String,
+    pub threshold_display: String,
+    pub margin_display: String,
+    #[serde(default)]
+    pub missing_reason: Option<String>,
+    #[serde(default)]
+    pub formula: Option<String>,
+}
+
+/// Aggregated verdict for user-defined protection/upside limits across a matched comparison.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonThresholdEvaluation {
+    /// `"pass" | "fail" | "incomplete"`
+    pub overall_status: String,
+    pub headline: String,
+    pub reference_portfolio_label: String,
+    pub alternate_portfolio_label: String,
+    #[serde(default)]
+    pub rules: Vec<ComparisonThresholdRule>,
+    #[serde(default)]
+    pub checks: Vec<ComparisonThresholdCheck>,
+    #[serde(default)]
+    pub missing_cases: Vec<MissingCaseOffer>,
+    pub currency: String,
+    #[serde(default)]
+    pub base_threshold_currency: Option<String>,
+    #[serde(default)]
+    pub borderline_notes: Vec<String>,
+}
+
+/// Portfolio-level summary across matched markets (distinct from single-case ranking).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioCrossMarketSummary {
+    pub row_idx: usize,
+    pub portfolio_key: String,
+    pub portfolio_label: String,
+    pub is_reference: bool,
+    pub present_markets: usize,
+    pub total_markets: usize,
+    pub missing_markets: usize,
+    pub matched_markets: usize,
+    pub wins: usize,
+    pub ties: usize,
+    pub losses: usize,
+    #[serde(default)]
+    pub best_pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub best_pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub best_market_label: Option<String>,
+    #[serde(default)]
+    pub worst_pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub worst_pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub worst_market_label: Option<String>,
+    #[serde(default)]
+    pub max_regret_pct: Option<f64>,
+    #[serde(default)]
+    pub max_regret_reporting: Option<f64>,
+    #[serde(default)]
+    pub max_regret_market_key: Option<String>,
+    #[serde(default)]
+    pub max_regret_market_label: Option<String>,
+    #[serde(default)]
+    pub partial_regret_coverage: bool,
+    #[serde(default)]
+    pub shared_subset_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictingDuplicateCell {
+    pub row_idx: usize,
+    pub col_idx: usize,
+    pub row_label: String,
+    pub col_label: String,
+    pub run_ids: Vec<String>,
+    pub reasons: Vec<String>,
+}
+
+/// Machine-readable verification outcome returned by `replay_analysis_run`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayVerificationResult {
+    /// `"verified_recomputation" | "within_tolerance" | "stored_only" | "unavailable_inputs" | "mismatch"`
+    pub status: String,
+    pub recomputed: bool,
+    #[serde(default)]
+    pub stored_pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub replayed_pnl_pct: Option<f64>,
+    #[serde(default)]
+    pub abs_diff_pct: Option<f64>,
+    #[serde(default)]
+    pub max_ticker_diff_pct: Option<f64>,
+    pub tolerance_pct: f64,
+    #[serde(default)]
+    pub input_hash_matched: Option<bool>,
+    #[serde(default)]
+    pub factor_date_stored: Option<String>,
+    #[serde(default)]
+    pub factor_date_replayed: Option<String>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComparisonMatrixView {
@@ -1163,11 +1380,25 @@ pub struct ComparisonMatrixView {
     pub cols: Vec<ComparisonAxisEntry>,
     pub cells: Vec<ComparisonMatrixCell>,
     #[serde(default)]
+    pub reference_row_idx: usize,
+    #[serde(default)]
     pub portfolio_effects_by_col: Vec<ComparisonMatrixDiff>,
     #[serde(default)]
     pub shock_effects_by_row: Vec<ComparisonMatrixDiff>,
     #[serde(default)]
     pub interaction: Option<ComparisonInteractionDetail>,
+    #[serde(default)]
+    pub interactions: Vec<ComparisonInteractionDetail>,
+    #[serde(default)]
+    pub portfolio_summaries: Vec<PortfolioCrossMarketSummary>,
+    #[serde(default)]
+    pub minimax_regret_row_idx: Option<usize>,
+    #[serde(default)]
+    pub dominance_summary: Option<String>,
+    #[serde(default)]
+    pub conflicting_duplicates: Vec<ConflictingDuplicateCell>,
+    #[serde(default)]
+    pub threshold_evaluation: Option<Box<ComparisonThresholdEvaluation>>,
     #[serde(default)]
     pub comparability_warnings: Vec<String>,
     #[serde(default)]
@@ -1240,6 +1471,10 @@ pub struct PersistedComparisonView {
     pub target_run_id: String,
     #[serde(default)]
     pub run_ids: Vec<String>,
+    #[serde(default)]
+    pub reference_run_id: Option<String>,
+    #[serde(default)]
+    pub threshold_rules: Vec<ComparisonThresholdRule>,
     pub baseline_hash: String,
     pub target_hash: String,
     pub reporting_currency: String,
@@ -1310,9 +1545,13 @@ pub struct ComparisonBridgeChartMeta {
     #[serde(default)]
     pub ordered_run_ids: Vec<String>,
     #[serde(default)]
+    pub reference_run_id: Option<String>,
+    #[serde(default)]
     pub matrix: Option<Box<ComparisonMatrixView>>,
     #[serde(default)]
     pub ranking: Option<Box<ComparisonRankingSummary>>,
+    #[serde(default)]
+    pub threshold_evaluation: Option<Box<ComparisonThresholdEvaluation>>,
     #[serde(default)]
     pub missing_case_offers: Vec<MissingCaseOffer>,
 }
@@ -1327,6 +1566,8 @@ pub struct AnalysisComparisonResponse {
     pub comparison_mode: String,
     #[serde(default)]
     pub ordered_run_ids: Vec<String>,
+    #[serde(default)]
+    pub reference_run_id: Option<String>,
     #[serde(default)]
     pub baseline_run_id: Option<String>,
     #[serde(default)]
@@ -1357,6 +1598,10 @@ pub struct AnalysisComparisonResponse {
     pub ranking: Option<Box<ComparisonRankingSummary>>,
     #[serde(default)]
     pub matrix: Option<Box<ComparisonMatrixView>>,
+    #[serde(default)]
+    pub threshold_evaluation: Option<Box<ComparisonThresholdEvaluation>>,
+    #[serde(default)]
+    pub coverage_warnings: Vec<String>,
     #[serde(default)]
     pub missing_case_offers: Vec<MissingCaseOffer>,
     #[serde(default)]

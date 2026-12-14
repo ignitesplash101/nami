@@ -157,7 +157,10 @@ impl MarketDataProvider for FrozenPhase74Market {
         end: Option<NaiveDate>,
         lookback_weeks: Option<usize>,
     ) -> Result<TimeSeriesMatrix> {
-        let end_d = end.unwrap_or_else(latest_market_date);
+        // `fetch_daily_prices` takes an exclusive `end` date (matching Yahoo Finance & `valuation.rs`).
+        let end_d = end
+            .map(|e| e - ChronoDuration::days(1))
+            .unwrap_or_else(latest_market_date);
         let mon_end = end_d - ChronoDuration::days(end_d.weekday().num_days_from_monday() as i64);
         let weeks = lookback_weeks.unwrap_or(160).max(80);
         let start_d = start.unwrap_or(mon_end - ChronoDuration::weeks(weeks as i64));
@@ -201,7 +204,10 @@ impl MarketDataProvider for FrozenPhase74Market {
         lookback_days: Option<usize>,
         _auto_adjust: bool,
     ) -> Result<TimeSeriesMatrix> {
-        let end_d = end.unwrap_or_else(latest_market_date);
+        // `fetch_daily_prices` takes an exclusive `end` date (matching Yahoo Finance & `valuation.rs`).
+        let end_d = end
+            .map(|e| e - ChronoDuration::days(1))
+            .unwrap_or_else(latest_market_date);
         let start_d =
             start.unwrap_or(end_d - ChronoDuration::days(lookback_days.unwrap_or(30) as i64));
         let mut dates = Vec::new();

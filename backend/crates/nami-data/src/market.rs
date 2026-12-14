@@ -208,7 +208,7 @@ fn parse_chart_series(
         };
         let aligned_date = normalize_bar_date(local_date, interval);
         if let Some(end_date) = end {
-            if aligned_date >= end_date {
+            if local_date >= end_date || aligned_date >= end_date {
                 continue;
             }
         }

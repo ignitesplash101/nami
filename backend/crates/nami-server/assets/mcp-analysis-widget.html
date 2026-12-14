@@ -92,6 +92,8 @@
     color: var(--muted);
   }
   .pill {
+    display: inline-block;
+    white-space: nowrap;
     padding: 2px 7px;
     border-radius: 999px;
     background: var(--surface-2);
@@ -292,6 +294,8 @@
   let selectedItem = null;
   let showTable = false;
   let showInteraction = false;
+  let showMathDrawer = false;
+  let focusedPairLabel = null;
   let multiSubView = "matrix";
   let isFullscreen = false;
   let nextRpcId = 1;
@@ -536,7 +540,12 @@
     };
   }
 
+  function cleanZero(v) {
+    return Math.abs(v) < 1e-9 ? 0 : v;
+  }
+
   function fmtExact(val, ccy) {
+    const v = cleanZero(val);
     const sym = ccy === "JPY" ? "¥"
       : ccy === "SGD" ? "S$"
       : ccy === "HKD" ? "HK$"
@@ -546,12 +555,73 @@
       : ccy === "AUD" ? "A$"
       : ccy === "CHF" ? "CHF "
       : "$";
-    const s = val < 0 ? "-" : val > 0 ? "+" : "";
-    const a = Math.abs(val);
+    const s = v < 0 ? "-" : v > 0 ? "+" : "";
+    const a = Math.abs(v);
     return s + sym + a.toLocaleString("en-US", {
       minimumFractionDigits: ccy === "JPY" ? 0 : 2,
       maximumFractionDigits: ccy === "JPY" ? 0 : 2
     });
+  }
+
+  function renderTradeoffEffectsSvg(matrix, br, thresholdEval, ccy, isJa) {
+    const effects = (matrix && matrix.portfolio_effects_by_col) || [];
+    if (!effects.length) return "";
+    const usesMoney = effects.some((e) => e.available && e.delta_reporting != null);
+    const vals = effects.map((e) => e.available ? cleanZero(usesMoney ? (e.delta_reporting || 0) : ((e.delta_pct || 0) * 100)) : 0);
+    const limitVals = [];
+    if (thresholdEval && Array.isArray(thresholdEval.rules)) {
+      thresholdEval.rules.forEach((rule) => {
+        if (rule.kind === "min_savings") limitVals.push(rule.threshold_value);
+        if (rule.kind === "max_upside_cost") limitVals.push(-rule.threshold_value);
+      });
+    }
+    const rawMin = Math.min(0, ...vals, ...limitVals);
+    const rawMax = Math.max(0, ...vals, ...limitVals);
+    const pad = Math.max(usesMoney ? 100 : 0.1, (rawMax - rawMin) * 0.16);
+    const minV = rawMin - pad;
+    const maxV = rawMax + pad;
+    const span = Math.max(1e-6, maxV - minV);
+    const W = 640, rH = 34, H = Math.max(96, effects.length * rH + 32);
+    const padL = 178, padR = 166, trackW = W - padL - padR;
+    const toX = (v) => padL + ((v - minV) / span) * trackW;
+    const zeroX = toX(0);
+
+    let svg = '<svg class="chart-svg" id="nami-tradeoff-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' +
+      esc(isJa ? "各市場におけるポートフォリオ変更の符号付き効果（共通ゼロ軸）" : "Signed portfolio-change effect across matched markets on a common zero axis") + '">';
+    svg += '<line x1="' + zeroX.toFixed(1) + '" y1="14" x2="' + zeroX.toFixed(1) + '" y2="' + (H - 8) + '" stroke="var(--line-strong)" stroke-width="1.4" />';
+    svg += '<text x="' + zeroX.toFixed(1) + '" y="10" text-anchor="middle" fill="var(--muted)" font-size="9.5">0</text>';
+    limitVals.forEach((lv) => {
+      const lx = toX(lv);
+      svg += '<line x1="' + lx.toFixed(1) + '" y1="14" x2="' + lx.toFixed(1) + '" y2="' + (H - 8) + '" stroke="var(--warn)" stroke-dasharray="3 2" stroke-width="1.2" />';
+    });
+    effects.forEach((ef, idx) => {
+      const y = 18 + idx * rH;
+      const v = ef.available ? cleanZero(usesMoney ? (ef.delta_reporting || 0) : ((ef.delta_pct || 0) * 100)) : 0;
+      const x1 = Math.min(zeroX, toX(v));
+      const x2 = Math.max(zeroX, toX(v));
+      const w = ef.available ? Math.max(4, x2 - x1) : 0;
+      const fill = !ef.available ? "var(--muted)" : v > 1e-8 ? "var(--gain)" : v < -1e-8 ? "var(--loss)" : "var(--muted)";
+      const marker = !ef.available ? "◯ " : v > 1e-8 ? "▲ " : v < -1e-8 ? "▼ " : "— ";
+      const ppTxt = ((ef.delta_pct || 0) >= 0 ? "+" : "") + ((ef.delta_pct || 0) * 100).toFixed(2) + " pp";
+      const valStr = ef.available
+        ? (ef.delta_reporting != null ? fmtExact(ef.delta_reporting, ccy) + " (" + ppTxt + ")" : ppTxt)
+        : (isJa ? "未計算" : "Missing");
+      const shortL = ef.label.length > 26 ? (ef.label.slice(0, 25) + "…") : ef.label;
+      const focused = ef.from_run_id === br.baseline_run_id && ef.to_run_id === br.target_run_id;
+      const clickable = ef.available && ef.from_run_id && ef.to_run_id;
+      svg += '<g' + (clickable ? ' class="mark" tabindex="0" role="button" data-mp-from="' + esc(ef.from_run_id) + '" data-mp-to="' + esc(ef.to_run_id) + '" data-mp-label="' + esc(ef.label) + '"' : '') + ' aria-label="' + esc(ef.label + ": " + valStr) + '">';
+      svg += '<rect x="0" y="' + (y - 3) + '" width="' + W + '" height="30" rx="4" fill="' + (focused ? "var(--surface-2)" : "transparent") + '" fill-opacity="' + (focused ? "0.55" : "0") + '" />';
+      svg += '<text x="' + (padL - 8) + '" y="' + (y + 15) + '" text-anchor="end" fill="var(--ink)" font-size="10.8" font-weight="' + (focused ? "700" : "500") + '">' + esc(shortL) + '</text>';
+      if (ef.available) {
+        svg += '<rect x="' + x1.toFixed(1) + '" y="' + (y + 2) + '" width="' + w.toFixed(1) + '" height="19" rx="3" fill="' + fill + '" />';
+      } else {
+        svg += '<rect x="' + (zeroX - 18).toFixed(1) + '" y="' + (y + 3) + '" width="36" height="17" rx="3" fill="none" stroke="var(--line-strong)" stroke-dasharray="3 2" />';
+      }
+      svg += '<text x="' + (W - padR + 8) + '" y="' + (y + 15) + '" text-anchor="start" fill="' + fill + '" font-size="10.4" font-family="var(--mono)">' + esc(marker + valStr) + '</text>';
+      svg += '</g>';
+    });
+    svg += "</svg>";
+    return svg;
   }
 
   function renderComparisonBridge(spec) {
@@ -717,7 +787,7 @@
     return svg;
   }
 
-  function renderSeriesBars(spec) {
+  function renderSeriesBars(spec, svgId) {
     const ser = (spec.series && spec.series[0]) || null;
     const pts = ser ? ser.points : [];
     if (!pts.length) return "";
@@ -732,7 +802,7 @@
       : spec.chart_type === "loss_distribution" ? "distribution_bin"
       : "comparison_row";
 
-    let svg = '<svg class="chart-svg" id="nami-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(spec.title) + '">';
+    let svg = '<svg class="chart-svg" id="' + esc(svgId || "nami-svg") + '" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(spec.title) + '">';
     svg += '<line x1="' + zeroX.toFixed(1) + '" y1="8" x2="' + zeroX.toFixed(1) + '" y2="' + (H - 10) + '" stroke="var(--line-strong)" />';
     pts.forEach((p, idx) => {
       const y = 14 + idx * rowH;
@@ -849,99 +919,181 @@
       const br = currentSpec.comparison_bridge;
       const matrix = (currentComparison && currentComparison.matrix) || br.matrix || null;
       const ranking = (currentComparison && currentComparison.ranking) || br.ranking || null;
-      const missingOffers = (currentComparison && currentComparison.missing_case_offers) || br.missing_case_offers || [];
+      const thresholdEval = (currentComparison && currentComparison.threshold_evaluation) || br.threshold_evaluation || (matrix && matrix.threshold_evaluation) || null;
       const staleIds = (currentComparison && currentComparison.stale_or_missing_run_ids) || [];
+      const coverageWarnings = (currentComparison && currentComparison.coverage_warnings) || [];
       const orderedRunIds = (currentComparison && currentComparison.ordered_run_ids) || br.ordered_run_ids || [br.baseline_run_id, br.target_run_id];
+      const activeSortMetric = (ranking && ranking.metric) || undefined;
+      const activeRefRunId = (currentComparison && currentComparison.reference_run_id) || br.reference_run_id || undefined;
+      const activeThresholds = (currentComparison && currentComparison.threshold_rules) || (thresholdEval && thresholdEval.rules) || undefined;
       const baseCmpArgs = () => ({
         run_ids: orderedRunIds.length >= 2 ? orderedRunIds : undefined,
         baseline_run_id: br.baseline_run_id,
         target_run_id: br.target_run_id,
+        reference_run_id: activeRefRunId,
         comparison_id: br.comparison_id,
         analysis_id: currentAnalysisId || undefined,
         reporting_currency: currentSpec.reporting_currency,
         group_by: br.active_group_by === "factor" ? "factor" : "holding",
         factor_method: br.active_factor_method === "shapley" ? "shapley" : "direct",
         comparison_mode: br.comparison_mode || (currentComparison && currentComparison.comparison_mode) || undefined,
+        sort_metric: activeSortMetric,
+        threshold_rules: activeThresholds && activeThresholds.length ? activeThresholds : undefined,
         expand_other: Boolean(br.other_expanded),
+        persist: false,
         language: isJa ? "ja" : "en"
       });
 
       const fmtCell = (rep, pct) => {
-        if (rep != null) return fmtExact(rep, currentSpec.reporting_currency) + (pct != null ? " (" + (pct * 100).toFixed(2) + "%)" : "");
-        return pct != null ? (pct >= 0 ? "+" : "") + (pct * 100).toFixed(2) + "%" : "—";
+        if (rep != null) return fmtExact(rep, currentSpec.reporting_currency) + (pct != null ? " (" + (cleanZero(pct) >= 0 ? "+" : "") + (cleanZero(pct) * 100).toFixed(2) + "%)" : "");
+        return pct != null ? (cleanZero(pct) >= 0 ? "+" : "") + (cleanZero(pct) * 100).toFixed(2) + "%" : "—";
       };
+      const cellIsPresent = (c) => c && (typeof c.status === "string" ? c.status === "present" : Boolean(c.available));
 
-      if (matrix || (ranking && ranking.rows && ranking.rows.length >= 3) || staleIds.length > 0) {
+      if (matrix || (ranking && ranking.rows && ranking.rows.length >= 3) || staleIds.length > 0 || thresholdEval) {
         const effSub = (multiSubView === "matrix" && !matrix) ? "ranked" : multiSubView;
         let mHtml = "";
         if (staleIds.length > 0) {
           mHtml += '<div class="pill warn" style="align-self:flex-start">' + esc((isJa ? "欠落ケース（自動置換なし）: " : "Missing/expired runs (no substitution): ") + staleIds.join(", ")) + "</div>";
         }
+        if (coverageWarnings.length > 0) {
+          mHtml += '<div class="pill warn" style="align-self:flex-start">' + esc(coverageWarnings.join(" · ")) + "</div>";
+        }
+        if (thresholdEval) {
+          const st = thresholdEval.overall_status || "incomplete";
+          const vCls = st === "pass" ? "gain" : st === "fail" ? "loss" : "warn";
+          const vLbl = st === "pass" ? (isJa ? "条件達成" : "PASS") : st === "fail" ? (isJa ? "上限超過" : "FAIL") : (isJa ? "未完結" : "INCOMPLETE");
+          mHtml += '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface)">' +
+            '<span class="pill ' + vCls + '">' + esc(vLbl) + '</span>' +
+            '<strong>' + esc(thresholdEval.headline) + '</strong></div>';
+        } else if (matrix && matrix.dominance_summary) {
+          mHtml += '<div style="font-size:12px;font-weight:600">' + esc(matrix.dominance_summary) + '</div>';
+        }
         mHtml += '<div class="bridge-top"><div><span class="pill" style="margin-right:6px">' + (isJa ? "仮説試算" : "Hypothetical") + '</span><strong>' +
-          esc(matrix ? (isJa ? matrix.rows.length + "×" + matrix.cols.length + " マッチド比較 (" + currentSpec.reporting_currency + ")" : matrix.rows.length + "×" + matrix.cols.length + " Matched Portfolio × Assumptions (" + currentSpec.reporting_currency + ")") : (isJa ? "最小損失: " + ranking.winner_label : "Smallest loss: " + ranking.winner_label)) +
+          esc(matrix ? (isJa ? matrix.rows.length + "×" + matrix.cols.length + " ポートフォリオ×市場比較 (" + currentSpec.reporting_currency + ")" : matrix.rows.length + "×" + matrix.cols.length + " Matched Portfolio × Markets (" + currentSpec.reporting_currency + ")") : (isJa ? "1位: " + ranking.winner_label : "#1: " + ranking.winner_label)) +
           '</strong></div><div class="toolbar">' +
           (matrix ? '<button type="button" id="mp-tab-matrix" class="' + (effSub === "matrix" ? "active" : "") + '">' + (isJa ? "マトリクス" : "Matrix") + '</button>' : '') +
           (ranking ? '<button type="button" id="mp-tab-ranked" class="' + (effSub === "ranked" ? "active" : "") + '">' + (isJa ? "順位表" : "Ranked") + '</button>' : '') +
           ((currentSpec.series && currentSpec.series[0] && currentSpec.series[0].points && currentSpec.series[0].points.length >= 2) ? '<button type="button" id="mp-tab-bars" class="' + (effSub === "bars" ? "active" : "") + '">' + (isJa ? "比較バー" : "Paired Bars") + '</button>' : '') +
+          '<button type="button" id="mp-btn-math" class="' + (showMathDrawer ? "active" : "") + '">' + (isJa ? "計算根拠 ($0)" : "Show math ($0)") + '</button>' +
+          (focusedPairLabel ? '<button type="button" id="mp-btn-return-all">' + (isJa ? "全市場へ戻る" : "Return to all markets") + '</button>' : '') +
           '</div></div>';
 
         if (matrix && matrix.portfolio_effects_by_col && matrix.portfolio_effects_by_col.length) {
+          mHtml += renderTradeoffEffectsSvg(matrix, br, thresholdEval, currentSpec.reporting_currency, isJa);
           mHtml += '<div class="toolbar">';
           matrix.portfolio_effects_by_col.forEach((ef, idx) => {
-            const valS = ef.available ? (ef.delta_reporting != null ? fmtExact(ef.delta_reporting, currentSpec.reporting_currency) : ((ef.delta_pct >= 0 ? "+" : "") + (ef.delta_pct * 100).toFixed(2) + " pp")) : (isJa ? "未計算" : "Unavailable");
-            const cls = ef.available ? ((ef.delta_pct || 0) >= 0 ? "gain" : "loss") : "";
-            mHtml += '<button type="button" class="pill ' + cls + '" data-mp-from="' + esc(ef.from_run_id || "") + '" data-mp-to="' + esc(ef.to_run_id || "") + '" id="mp-ef-' + idx + '">' + esc(ef.label + ": " + valS) + '</button>';
+            const valS = ef.available ? (ef.delta_reporting != null ? fmtExact(ef.delta_reporting, currentSpec.reporting_currency) : ((cleanZero(ef.delta_pct || 0) >= 0 ? "+" : "") + (cleanZero(ef.delta_pct || 0) * 100).toFixed(2) + " pp")) : (isJa ? "未計算" : "Unavailable");
+            const cls = ef.available ? ((ef.delta_pct || 0) > 1e-8 ? "gain" : (ef.delta_pct || 0) < -1e-8 ? "loss" : "") : "";
+            mHtml += '<button type="button" class="pill ' + cls + '" data-mp-from="' + esc(ef.from_run_id || "") + '" data-mp-to="' + esc(ef.to_run_id || "") + '" data-mp-label="' + esc(ef.label) + '" id="mp-ef-' + idx + '">' + esc(ef.label + ": " + valS) + '</button>';
           });
-          if (matrix.interaction) {
-            const iv = matrix.interaction.delta_reporting != null ? fmtExact(matrix.interaction.delta_reporting, currentSpec.reporting_currency) : ((matrix.interaction.delta_pct * 100).toFixed(2) + " pp");
-            mHtml += '<button type="button" id="mp-btn-inter">' + esc(isJa ? "なぜ変更後の前提では効果が小さい？ ($0 · " + iv + ")" : "Why is the trim less effective here? ($0 · " + iv + ")") + '</button>';
+          const allInteractions = (matrix.interactions && matrix.interactions.length) ? matrix.interactions : (matrix.interaction ? [matrix.interaction] : []);
+          if (allInteractions.length > 0) {
+            const it0 = allInteractions[0];
+            const iv = it0.delta_reporting != null ? fmtExact(it0.delta_reporting, currentSpec.reporting_currency) : ((cleanZero(it0.delta_pct) * 100).toFixed(2) + " pp");
+            mHtml += '<button type="button" id="mp-btn-inter">' + esc(isJa ? "市場間で何が変化した？ ($0 · " + iv + ")" : "What changed between markets? ($0 · " + iv + ")") + '</button>';
           }
           mHtml += '</div>';
-          if (showInteraction && matrix.interaction) {
-            const it = matrix.interaction;
+          if (showInteraction && allInteractions.length > 0) {
             mHtml += '<div style="padding:7px 9px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:11.5px">' +
-              '<div><strong>' + (isJa ? "交互作用 (D−B) − (C−A): " : "Interaction (D−B) − (C−A): ") + '</strong>' + esc(it.delta_reporting != null ? fmtExact(it.delta_reporting, currentSpec.reporting_currency) : "") + ' (' + (it.delta_pct >= 0 ? "+" : "") + (it.delta_pct * 100).toFixed(4) + ' pp)</div>' +
-              '<div style="margin-top:3px">' + esc(it.explanation_markdown) + '</div>' +
-              (it.key_ticker ? '<div style="margin-top:3px;color:var(--muted)"><code>' + esc(it.key_ticker) + '</code>: ' + esc(fmtCell(it.key_ticker_col0_reporting, it.key_ticker_col0_pct)) + ' → ' + esc(fmtCell(it.key_ticker_col1_reporting, it.key_ticker_col1_pct)) + '</div>' : '') +
-              '</div>';
+              allInteractions.map((it) =>
+                '<div style="margin-bottom:4px"><strong>' + esc(it.label || (isJa ? "市場間交互作用: " : "Cross-market interaction: ")) + '</strong> ' +
+                esc(it.delta_reporting != null ? fmtExact(it.delta_reporting, currentSpec.reporting_currency) : "") + ' (' + (cleanZero(it.delta_pct) >= 0 ? "+" : "") + (cleanZero(it.delta_pct) * 100).toFixed(4) + ' pp)' +
+                '<div style="margin-top:2px">' + esc(it.explanation_markdown) + '</div>' +
+                (it.key_ticker ? '<div style="margin-top:2px;color:var(--muted)"><code>' + esc(it.key_ticker) + '</code>: ' + esc(fmtCell(it.key_ticker_col0_reporting, it.key_ticker_col0_pct)) + ' → ' + esc(fmtCell(it.key_ticker_col1_reporting, it.key_ticker_col1_pct)) + '</div>' : '') +
+                '</div>'
+              ).join("") + '</div>';
           }
         }
 
+        if (thresholdEval && Array.isArray(thresholdEval.checks) && thresholdEval.checks.length > 0) {
+          mHtml += '<div class="table-wrap" style="margin-top:2px"><table><thead><tr><th>' + (isJa ? "市場" : "Market") + '</th><th>' + (isJa ? "条件" : "Rule") + '</th><th class="num">' + (isJa ? "実績" : "Observed") + '</th><th class="num">' + (isJa ? "基準" : "Limit") + '</th><th class="num">' + (isJa ? "余裕 / 超過" : "Margin") + '</th><th>' + (isJa ? "判定" : "Status") + '</th></tr></thead><tbody>' +
+            thresholdEval.checks.map((ch) => {
+              const sCls = ch.status === "pass" ? "gain" : ch.status === "fail" ? "loss" : "warn";
+              return '<tr><td>' + esc(ch.market_label) + '</td><td>' + esc(ch.label || "") + '</td><td class="num">' +
+                esc(ch.observed_display || "—") + '</td><td class="num">' +
+                esc(ch.threshold_display || "") + '</td><td class="num">' +
+                esc(ch.margin_display || "—") + '</td><td><span class="pill ' + sCls + '">' + esc((ch.status || "").toUpperCase()) + '</span></td></tr>';
+            }).join("") + '</tbody></table></div>';
+        }
+
         if (effSub === "matrix" && matrix) {
+          const showShockCol = matrix.cols.length === 2;
           mHtml += '<div class="table-wrap" style="margin-top:2px"><table><thead><tr><th>' + esc(matrix.row_dimension_label + " \\ " + matrix.col_dimension_label) + '</th>' +
             matrix.cols.map((c) => '<th class="num">' + esc(c.label) + '</th>').join("") +
-            '<th class="num">' + (isJa ? "ショック差" : "Shock effect") + '</th></tr></thead><tbody>';
+            (showShockCol ? '<th class="num">' + (isJa ? "市場差" : "Market diff") + '</th>' : '') + '</tr></thead><tbody>';
           matrix.rows.forEach((row, rIdx) => {
             const rDiff = matrix.shock_effects_by_row && matrix.shock_effects_by_row[rIdx];
             mHtml += '<tr><td><strong>' + esc(row.label) + '</strong></td>';
             matrix.cols.forEach((col, cIdx) => {
               const cell = (matrix.cells || []).find((x) => x.row_idx === rIdx && x.col_idx === cIdx);
-              if (!cell || !cell.available) {
-                const offer = (cell && cell.missing_offer) || missingOffers[0];
+              if (cell && cell.status === "conflict") {
+                const cCnt = Array.isArray(cell.conflict_run_ids) ? cell.conflict_run_ids.length : 2;
+                mHtml += '<td class="num"><span class="pill warn">' + esc((isJa ? "重複競合 (" : "Conflict (") + cCnt + ")") + '</span></td>';
+              } else if (!cellIsPresent(cell)) {
+                const offer = cell && cell.missing_offer ? cell.missing_offer : null;
                 mHtml += '<td class="num"><span class="pill">' + (isJa ? "未計算" : "Missing") + '</span>' +
-                  (offer ? ' <button type="button" class="primary" id="mp-run-missing" data-parent="' + esc(offer.parent_run_id) + '" data-port="' + esc(offer.portfolio_source_run_id) + '">' + (isJa ? "不足ケースを実行 ($0)" : "Run missing case ($0)") + '</button>' : '') +
+                  (offer ? ' <button type="button" class="primary" data-mp-missing="1" data-parent="' + esc(offer.parent_run_id) + '" data-port="' + esc(offer.portfolio_source_run_id) + '">' + (isJa ? "不足ケースを実行 ($0)" : "Run missing case ($0)") + '</button>' : '') +
                   '</td>';
               } else {
                 const act = cell.run_id === br.baseline_run_id || cell.run_id === br.target_run_id;
                 mHtml += '<td class="num"><button type="button" class="' + (act ? "active" : "") + '" data-mp-cell="' + esc(cell.run_id || "") + '">' + esc(fmtCell(cell.pnl_reporting, cell.pnl_pct)) + '</button></td>';
               }
             });
-            mHtml += '<td class="num">' + (rDiff && rDiff.available ? '<button type="button" data-mp-from="' + esc(rDiff.from_run_id || "") + '" data-mp-to="' + esc(rDiff.to_run_id || "") + '">' + esc(rDiff.delta_reporting != null ? fmtExact(rDiff.delta_reporting, currentSpec.reporting_currency) : ((rDiff.delta_pct * 100).toFixed(2) + " pp")) + '</button>' : '—') + '</td></tr>';
+            if (showShockCol) {
+              mHtml += '<td class="num">' + (rDiff && rDiff.available ? '<button type="button" data-mp-from="' + esc(rDiff.from_run_id || "") + '" data-mp-to="' + esc(rDiff.to_run_id || "") + '" data-mp-label="' + esc(rDiff.label) + '">' + esc(rDiff.delta_reporting != null ? fmtExact(rDiff.delta_reporting, currentSpec.reporting_currency) : ((cleanZero(rDiff.delta_pct || 0) * 100).toFixed(2) + " pp")) + '</button>' : '—') + '</td>';
+            }
+            mHtml += '</tr>';
           });
-          mHtml += '<tr><td><strong>' + (isJa ? "ポートフォリオ差" : "Trim / allocation effect") + '</strong></td>';
+          mHtml += '<tr><td><strong>' + (isJa ? "ポートフォリオ差 (変更後 − 基準)" : "Portfolio diff (Alt − Ref)") + '</strong></td>';
           matrix.cols.forEach((col, cIdx) => {
             const cDiff = matrix.portfolio_effects_by_col && matrix.portfolio_effects_by_col[cIdx];
-            mHtml += '<td class="num">' + (cDiff && cDiff.available ? '<button type="button" data-mp-from="' + esc(cDiff.from_run_id || "") + '" data-mp-to="' + esc(cDiff.to_run_id || "") + '"><strong>' + esc(cDiff.delta_reporting != null ? fmtExact(cDiff.delta_reporting, currentSpec.reporting_currency) : ((cDiff.delta_pct * 100).toFixed(2) + " pp")) + '</strong></button>' : (isJa ? "未計算" : "Unavailable")) + '</td>';
+            mHtml += '<td class="num">' + (cDiff && cDiff.available ? '<button type="button" data-mp-from="' + esc(cDiff.from_run_id || "") + '" data-mp-to="' + esc(cDiff.to_run_id || "") + '" data-mp-label="' + esc(cDiff.label) + '"><strong>' + esc(cDiff.delta_reporting != null ? fmtExact(cDiff.delta_reporting, currentSpec.reporting_currency) : ((cleanZero(cDiff.delta_pct || 0) * 100).toFixed(2) + " pp")) + '</strong></button>' : (isJa ? "未計算" : "Unavailable")) + '</td>';
           });
-          mHtml += '<td class="num">' + (matrix.interaction ? '<strong>' + esc(matrix.interaction.delta_reporting != null ? fmtExact(matrix.interaction.delta_reporting, currentSpec.reporting_currency) : ((matrix.interaction.delta_pct * 100).toFixed(2) + " pp")) + '</strong>' : '—') + '</td></tr></tbody></table></div>';
+          if (showShockCol) {
+            mHtml += '<td class="num">' + (matrix.interaction ? '<strong>' + esc(matrix.interaction.delta_reporting != null ? fmtExact(matrix.interaction.delta_reporting, currentSpec.reporting_currency) : ((cleanZero(matrix.interaction.delta_pct) * 100).toFixed(2) + " pp")) + '</strong>' : '—') + '</td>';
+          }
+          mHtml += '</tr></tbody></table></div>';
+          if (Array.isArray(matrix.portfolio_summaries) && matrix.portfolio_summaries.length >= 2) {
+            mHtml += '<div class="table-wrap" style="margin-top:4px"><table><thead><tr><th>' + (isJa ? "ポートフォリオ" : "Portfolio") + '</th><th class="num">' + (isJa ? "勝 / 分 / 負" : "W / T / L") + '</th><th class="num">' + (isJa ? "最悪市場" : "Worst market") + '</th><th class="num">' + (isJa ? "最大後悔 (Max Regret)" : "Max regret") + '</th><th class="num">' + (isJa ? "カバー率" : "Coverage") + '</th></tr></thead><tbody>' +
+              matrix.portfolio_summaries.map((ps) => {
+                const isMm = matrix.minimax_regret_row_idx != null && ps.row_idx === matrix.minimax_regret_row_idx;
+                return '<tr><td><strong>' + esc(ps.portfolio_label) + '</strong>' + (isMm ? ' <span class="pill gain">' + (isJa ? "最小最大後悔" : "Minimax regret") + '</span>' : '') + '</td>' +
+                  '<td class="num">' + ps.wins + ' / ' + ps.ties + ' / ' + ps.losses + '</td>' +
+                  '<td class="num">' + esc(ps.worst_market_label || "—") + ' (' + esc(fmtCell(ps.worst_pnl_reporting, ps.worst_pnl_pct)) + ')</td>' +
+                  '<td class="num">' + esc(ps.max_regret_reporting != null ? fmtExact(ps.max_regret_reporting, currentSpec.reporting_currency) : (ps.max_regret_pct != null ? (ps.max_regret_pct * 100).toFixed(2) + " pp" : "—")) + (ps.max_regret_market_label ? ' (' + esc(ps.max_regret_market_label) + ')' : '') + '</td>' +
+                  '<td class="num">' + ps.present_markets + ' / ' + ps.total_markets + '</td></tr>';
+              }).join("") + '</tbody></table></div>';
+          }
         } else if (effSub === "ranked" && ranking) {
           mHtml += '<div style="font-size:11.5px;color:var(--muted)">' + esc(ranking.winner_vs_runner_up_diff_summary || "") + '</div>';
           mHtml += '<div class="table-wrap" style="margin-top:2px"><table><thead><tr><th>#</th><th>' + (isJa ? "ケース" : "Case") + '</th><th class="num">' + esc((isJa ? "損益" : "P&L") + " (" + currentSpec.reporting_currency + ")") + '</th><th class="num">' + (isJa ? "1位との差" : "Gap vs #1") + '</th></tr></thead><tbody>' +
             (ranking.rows || []).map((r) =>
-              '<tr><td>' + r.rank + (r.is_tied_with_prev ? "=" : "") + '</td><td><button type="button" data-mp-cell="' + esc(r.run_id) + '">' + esc(r.distinguishable_label) + '</button></td><td class="num">' + esc(fmtCell(r.pnl_reporting, r.pnl_pct)) + '</td><td class="num">' + esc(r.rank === 1 ? (isJa ? "最良" : "Best") : (r.gap_vs_best_reporting != null ? fmtExact(r.gap_vs_best_reporting, currentSpec.reporting_currency) : ((r.gap_vs_best_pct * 100).toFixed(2) + " pp"))) + '</td></tr>'
+              '<tr><td>' + r.rank + (r.is_tied_with_prev ? "=" : "") + '</td><td><button type="button" data-mp-cell="' + esc(r.run_id) + '">' + esc(r.distinguishable_label) + '</button></td><td class="num">' + esc(fmtCell(r.pnl_reporting, r.pnl_pct)) + '</td><td class="num">' + esc(r.rank === 1 ? (isJa ? "1位" : "#1") : (r.gap_vs_best_reporting != null ? fmtExact(r.gap_vs_best_reporting, currentSpec.reporting_currency) : (r.gap_vs_best_pct != null ? (cleanZero(r.gap_vs_best_pct) * 100).toFixed(2) + " pp" : "—"))) + '</td></tr>'
             ).join("") + '</tbody></table></div>';
         } else if (effSub === "bars") {
-          mHtml += renderSeriesBars(currentSpec);
+          mHtml += renderSeriesBars(currentSpec, "nami-multi-bars-svg");
+        }
+
+        if (showMathDrawer) {
+          const mathLines = [];
+          if (matrix && Array.isArray(matrix.portfolio_effects_by_col)) {
+            matrix.portfolio_effects_by_col.forEach((ef) => {
+              if (ef.available && ef.delta_reporting != null) {
+                mathLines.push(ef.label + ": " + fmtExact(ef.delta_reporting, currentSpec.reporting_currency) + " (" + ((ef.delta_pct || 0) >= 0 ? "+" : "") + ((ef.delta_pct || 0) * 100).toFixed(6) + " pp)");
+              }
+            });
+          }
+          if (currentComparison && currentComparison.reconciliation_note) mathLines.push(currentComparison.reconciliation_note);
+          if (thresholdEval && Array.isArray(thresholdEval.checks)) {
+            thresholdEval.checks.forEach((ch) => {
+              if (ch.formula) mathLines.push(ch.market_label + " · " + ch.formula);
+            });
+          }
+          mHtml += '<div id="mp-math-drawer" style="padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:11.5px;font-family:var(--mono)">' +
+            '<div style="font-family:var(--font);font-weight:600;margin-bottom:4px">' + (isJa ? "計算根拠（全桁精度）" : "Calculation breakdown (full precision)") + '</div>' +
+            (mathLines.length ? '<ul>' + mathLines.map((l) => '<li>' + esc(l) + '</li>').join("") + '</ul>' : '<div>—</div>') +
+            '</div>';
         }
 
         multiPanel.innerHTML = mHtml;
@@ -955,8 +1107,20 @@
         bindSub("mp-tab-bars", "bars");
         const btnInter = document.getElementById("mp-btn-inter");
         if (btnInter) btnInter.addEventListener("click", () => { showInteraction = !showInteraction; renderAll(); });
-        const btnMiss = document.getElementById("mp-run-missing");
-        if (btnMiss) {
+        const btnMath = document.getElementById("mp-btn-math");
+        if (btnMath) btnMath.addEventListener("click", () => { showMathDrawer = !showMathDrawer; renderAll(); });
+        const btnRet = document.getElementById("mp-btn-return-all");
+        if (btnRet) {
+          btnRet.addEventListener("click", () => {
+            focusedPairLabel = null;
+            callHostTool("compare_analyses", Object.assign(baseCmpArgs(), {
+              comparison_mode: "matrix",
+              baseline_run_id: orderedRunIds[0],
+              target_run_id: orderedRunIds[1]
+            }));
+          });
+        }
+        multiPanel.querySelectorAll("[data-mp-missing]").forEach((btnMiss) => {
           btnMiss.addEventListener("click", () => {
             const pId = btnMiss.getAttribute("data-parent");
             const sId = btnMiss.getAttribute("data-port");
@@ -970,20 +1134,26 @@
               language: isJa ? "ja" : "en"
             });
           });
-        }
+        });
         multiPanel.querySelectorAll("[data-mp-from][data-mp-to]").forEach((el) => {
-          el.addEventListener("click", () => {
+          const go = () => {
             const f = el.getAttribute("data-mp-from");
             const t = el.getAttribute("data-mp-to");
             if (!f || !t) return;
-            callHostTool("compare_analyses", Object.assign(baseCmpArgs(), { baseline_run_id: f, target_run_id: t }));
+            focusedPairLabel = el.getAttribute("data-mp-label") || null;
+            callHostTool("compare_analyses", Object.assign(baseCmpArgs(), { baseline_run_id: f, target_run_id: t, persist: false }));
+          };
+          el.addEventListener("click", go);
+          el.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(); }
           });
         });
         multiPanel.querySelectorAll("[data-mp-cell]").forEach((el) => {
           el.addEventListener("click", () => {
             const t = el.getAttribute("data-mp-cell");
             if (!t || t === br.baseline_run_id) return;
-            callHostTool("compare_analyses", Object.assign(baseCmpArgs(), { baseline_run_id: br.baseline_run_id, target_run_id: t }));
+            focusedPairLabel = null;
+            callHostTool("compare_analyses", Object.assign(baseCmpArgs(), { baseline_run_id: br.baseline_run_id, target_run_id: t, persist: false }));
           });
         });
       } else {
@@ -1014,7 +1184,7 @@
         if (!el) return;
         el.addEventListener("click", () => {
           callHostTool("compare_analyses", Object.assign(baseCmpArgs(), {
-            comparison_id: patch.swap ? undefined : br.comparison_id
+            comparison_id: (patch.swap && orderedRunIds.length <= 2) ? undefined : br.comparison_id
           }, patch));
         });
       };
@@ -1126,12 +1296,30 @@
     ];
     if (currentSpec.comparison_bridge) {
       const br = currentSpec.comparison_bridge;
+      const matrix = (currentComparison && currentComparison.matrix) || br.matrix || null;
+      const thresholdEval = (currentComparison && currentComparison.threshold_evaluation) || br.threshold_evaluation || (matrix && matrix.threshold_evaluation) || null;
       lines.push(
         "# comparison_id," + JSON.stringify(br.comparison_id || ""),
         "# baseline," + JSON.stringify((br.baseline_label || "") + " (" + (br.baseline_run_id || "") + ")"),
         "# target," + JSON.stringify((br.target_label || "") + " (" + (br.target_run_id || "") + ")"),
         "# delta_pp," + JSON.stringify((br.delta_pnl_pct * 100).toFixed(6))
       );
+      if (matrix && Array.isArray(matrix.portfolio_effects_by_col)) {
+        matrix.portfolio_effects_by_col.forEach((ef) => {
+          lines.push("# market_effect," + JSON.stringify(ef.label) + "," + JSON.stringify(ef.available ? (ef.delta_reporting != null ? ef.delta_reporting.toFixed(6) : "") : "missing"));
+        });
+      }
+      if (matrix && Array.isArray(matrix.portfolio_summaries)) {
+        matrix.portfolio_summaries.forEach((ps) => {
+          lines.push("# portfolio_max_regret," + JSON.stringify(ps.portfolio_label) + "," + JSON.stringify(ps.max_regret_reporting != null ? ps.max_regret_reporting.toFixed(6) : "") + "," + JSON.stringify(ps.max_regret_market_label || ""));
+        });
+      }
+      if (thresholdEval) {
+        lines.push("# threshold_status," + JSON.stringify(thresholdEval.overall_status) + "," + JSON.stringify(thresholdEval.headline || ""));
+        (thresholdEval.checks || []).forEach((ch) => {
+          lines.push("# threshold_check," + JSON.stringify(ch.market_label) + "," + JSON.stringify(ch.label || "") + "," + JSON.stringify(ch.status) + "," + JSON.stringify(ch.observed_display || "") + "," + JSON.stringify(ch.margin_display || ""));
+        });
+      }
     }
     lines.push(currentSpec.table_columns.join(","));
     (currentSpec.table_rows || []).forEach((r) => {
@@ -1221,13 +1409,17 @@
         run_ids: runIds && runIds.length >= 2 ? runIds : undefined,
         baseline_run_id: br.baseline_run_id,
         target_run_id: br.target_run_id,
+        reference_run_id: (currentComparison && currentComparison.reference_run_id) || br.reference_run_id || undefined,
         comparison_id: br.comparison_id,
         analysis_id: currentAnalysisId || undefined,
         reporting_currency: ccy,
         group_by: br.active_group_by === "factor" ? "factor" : "holding",
         factor_method: br.active_factor_method === "shapley" ? "shapley" : "direct",
         comparison_mode: br.comparison_mode || (currentComparison && currentComparison.comparison_mode) || undefined,
+        sort_metric: (currentComparison && currentComparison.ranking && currentComparison.ranking.metric) || undefined,
+        threshold_rules: (currentComparison && currentComparison.threshold_rules) || undefined,
         expand_other: Boolean(br.other_expanded),
+        persist: false,
         language: lang
       });
     } else {
@@ -1249,12 +1441,17 @@
         run_ids: runIds && runIds.length >= 2 ? runIds : undefined,
         baseline_run_id: br.baseline_run_id,
         target_run_id: br.target_run_id,
+        reference_run_id: (currentComparison && currentComparison.reference_run_id) || br.reference_run_id || undefined,
         comparison_id: br.comparison_id,
         analysis_id: currentAnalysisId || undefined,
         reporting_currency: currentSpec.reporting_currency,
         group_by: br.active_group_by === "factor" ? "factor" : "holding",
         factor_method: br.active_factor_method === "shapley" ? "shapley" : "direct",
+        comparison_mode: br.comparison_mode || (currentComparison && currentComparison.comparison_mode) || undefined,
+        sort_metric: (currentComparison && currentComparison.ranking && currentComparison.ranking.metric) || undefined,
+        threshold_rules: (currentComparison && currentComparison.threshold_rules) || undefined,
         top_n: 5,
+        persist: false,
         language: lang
       });
     } else {

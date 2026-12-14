@@ -36,6 +36,9 @@ use crate::metering::{cost_usd, today_key, MeteredGeminiTransport, RunTelemetry}
 pub const REVIEW_MAX_OUTPUT_TOKENS: u64 = 2_400;
 pub const REVIEW_MAX_COST_USD_CAP: f64 = 0.08;
 
+type RequestIdMap = HashMap<(String, String), (String, Option<String>)>;
+type ThreadLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
 /// Thread-safe deduplication & owner-scoped hot run cache so identical review requests
 /// (double-click, MCP retry) never double-charge and repeat explain / chart-switch / branch
 /// calls avoid redundant Firestore reads while enforcing strict owner isolation.
@@ -43,7 +46,12 @@ pub const REVIEW_MAX_COST_USD_CAP: f64 = 0.08;
 pub struct AnalysisReviewCache {
     entries: Mutex<HashMap<String, AnalysisReviewRecord>>,
     hot_runs: Mutex<HashMap<(String, String), AnalysisRunRecord>>,
-    request_ids: Mutex<HashMap<(String, String), String>>,
+    /// Maps `(owner_id, request_id) -> (run_id, optional_request_fingerprint)` so
+    /// reusing a `request_id` with different financial inputs is detected as a conflict.
+    request_ids: Mutex<RequestIdMap>,
+    /// Per-`(owner_id, analysis_id)` async locks serializing concurrent thread updates
+    /// so parallel branches or comparison saves can never drop `run_ids` or views.
+    thread_locks: Mutex<ThreadLockMap>,
 }
 
 impl AnalysisReviewCache {
@@ -86,13 +94,18 @@ impl AnalysisReviewCache {
             if rguard.len() >= 512 {
                 rguard.clear();
             }
-            rguard.insert((run.owner_id.clone(), req_id.clone()), run.run_id.clone());
+            rguard.insert(
+                (run.owner_id.clone(), req_id.clone()),
+                (run.run_id.clone(), run.request_fingerprint.clone()),
+            );
         }
     }
 
     pub fn evict_run(&self, owner_id: &str, run_id: &str) {
         let mut guard = self.hot_runs.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&(owner_id.to_string(), run_id.to_string()));
+        let mut rguard = self.request_ids.lock().unwrap_or_else(|e| e.into_inner());
+        rguard.retain(|(o, _), (rid, _)| !(o == owner_id && rid == run_id));
     }
 
     pub fn get_run_id_for_request(&self, owner_id: &str, request_id: &str) -> Option<String> {
@@ -100,7 +113,34 @@ impl AnalysisReviewCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(owner_id.to_string(), request_id.to_string()))
+            .map(|(rid, _)| rid.clone())
+    }
+
+    pub fn get_request_entry(
+        &self,
+        owner_id: &str,
+        request_id: &str,
+    ) -> Option<(String, Option<String>)> {
+        self.request_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(owner_id.to_string(), request_id.to_string()))
             .cloned()
+    }
+
+    /// Acquire or create an owner- and thread-scoped async lock to serialize read-modify-write
+    /// mutations to `AnalysisThreadRecord` across concurrent requests.
+    pub fn thread_lock(&self, owner_id: &str, analysis_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.thread_locks.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (owner_id.to_string(), analysis_id.to_string());
+        if guard.len() >= 1024 && !guard.contains_key(&key) {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 }
 
@@ -1023,8 +1063,11 @@ mod tests {
             created_at: Utc::now(),
             expires_at: None,
             request_id: None,
+            request_fingerprint: None,
             data_complete: Some(true),
             excluded_balance_count: 0,
+            effective_factor_observation_end: Some("2026-12-07".to_string()),
+            completion_enabled: Some(false),
         }
     }
 

@@ -525,14 +525,14 @@ test.describe("Phase 73 Interactive Portfolio Analysis & MCP Apps UI", () => {
     await expect(page.locator("#workbench")).toBeVisible();
 
     // Run $0 preflight estimate -> shows quote & Review buttons
-    await dock.getByRole("button", { name: /Check Assumptions \(\$0\)/i }).click();
-    await expect(dock.getByText(/Local Checks \(\$0\) & Gemini Preflight Quote/i)).toBeVisible();
+    await dock.getByRole("button", { name: /Ask Gemini \(Quote\)/i }).click();
+    await expect(dock.getByText(/Gemini Preflight Quote \(\$0\)/i)).toBeVisible();
     if (SHOT_DIR) {
       await page.screenshot({ path: path.join(SHOT_DIR, "phase73-web-ask-dock-1440-dark.png") });
     }
 
     // Switch to Heatmap prompt -> renders 5x5 SVG heatmap inside dock
-    await dock.locator('input[type="text"]').fill("Show heatmap of USD/JPY -10% to +10% and SPY -20% to 0%");
+    await dock.getByRole("textbox").fill("Show heatmap of USD/JPY -10% to +10% and SPY -20% to 0%");
     await dock.getByRole("button", { name: /^Ask$/i }).click();
     await expect(dock.getByText("Two-Factor Sensitivity Heatmap: USDJPY × SPY")).toBeVisible();
 

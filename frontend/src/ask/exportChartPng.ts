@@ -6,6 +6,7 @@ const THEME_TOKEN_VARS = [
   "--surface",
   "--surface-2",
   "--ink",
+  "--text",
   "--ink-muted",
   "--muted",
   "--line",
@@ -61,8 +62,31 @@ export function buildChartCsvContent(spec: AnalysisChartSpec): string {
     if (b.matrix?.interaction) {
       const it = b.matrix.interaction;
       meta.push(
-        `# Interaction ((D-B)-(C-A)): ${(it.delta_pct * 100).toFixed(6)} pp${it.delta_reporting != null ? ` (${it.delta_reporting.toFixed(2)} ${spec.reporting_currency})` : ""} | Col0 Trim: ${(it.trim_under_col0_pct * 100).toFixed(6)} pp | Col1 Trim: ${(it.trim_under_col1_pct * 100).toFixed(6)} pp`
+        `# Interaction (${it.label ?? "(D-B)-(C-A)"}): ${(it.delta_pct * 100).toFixed(6)} pp${it.delta_reporting != null ? ` (${it.delta_reporting.toFixed(2)} ${spec.reporting_currency})` : ""} | Col0: ${(it.trim_under_col0_pct * 100).toFixed(6)} pp | Col1: ${(it.trim_under_col1_pct * 100).toFixed(6)} pp`
       );
+    }
+    if (b.matrix?.portfolio_summaries && b.matrix.portfolio_summaries.length > 0) {
+      for (const ps of b.matrix.portfolio_summaries) {
+        meta.push(
+          `# Portfolio Summary | ${ps.portfolio_label} (${ps.is_reference ? "Reference" : "Alternate"}): ${ps.present_markets}/${ps.total_markets} markets | W/T/L ${ps.wins}/${ps.ties}/${ps.losses} | Max Regret: ${ps.max_regret_reporting != null ? `${ps.max_regret_reporting.toFixed(2)} ${spec.reporting_currency}` : ps.max_regret_pct != null ? `${(ps.max_regret_pct * 100).toFixed(4)} pp` : "n/a"}${ps.max_regret_market_label ? ` (${ps.max_regret_market_label})` : ""}`
+        );
+      }
+    }
+    const te = b.threshold_evaluation ?? b.matrix?.threshold_evaluation;
+    if (te) {
+      meta.push(`# Threshold Verdict (${te.overall_status.toUpperCase()}): ${te.headline}`);
+      for (const chk of te.checks) {
+        meta.push(
+          `# Limit Check [${chk.status.toUpperCase()}] ${chk.market_label} (${chk.kind}): observed ${chk.observed_display} vs limit ${chk.threshold_display} (margin ${chk.margin_display})`
+        );
+      }
+    }
+    if (b.matrix && b.matrix.portfolio_effects_by_col.length > 0) {
+      for (const ef of b.matrix.portfolio_effects_by_col) {
+        meta.push(
+          `# Market Effect | ${ef.label}: ${ef.available ? (ef.delta_reporting != null ? `${ef.delta_reporting.toFixed(2)} ${spec.reporting_currency} (${((ef.delta_pct ?? 0) * 100).toFixed(6)} pp)` : `${((ef.delta_pct ?? 0) * 100).toFixed(6)} pp`) : "Unavailable"}${ef.formula ? ` | ${ef.formula}` : ""}`
+        );
+      }
     }
     if (b.ranking) {
       meta.push(

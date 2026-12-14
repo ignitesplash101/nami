@@ -704,7 +704,10 @@ impl WarmCache {
             }
         }
 
-        // Curated-first read for live (end=None) requests when the snapshot is fresh.
+        let cutoff_exclusive = market_date.checked_add_days(chrono::Days::new(1));
+
+        // Curated-first read capped strictly at `< market_date + 1 day` so Monday/holiday
+        // open bars past the effective market close can never poison the warm factor cache.
         if let Some(store) = self.curated_store.as_ref() {
             if let Some(manifest) = self.get_curated_manifest_for_date(market_date).await {
                 if manifest.is_fresh_for(market_date) {
@@ -712,7 +715,7 @@ impl WarmCache {
                         Ok(Some(full_returns)) => {
                             let (raw, hist_opt) = slice_curated_factor_returns_with_history(
                                 &full_returns,
-                                None,
+                                cutoff_exclusive,
                                 lookback_weeks,
                             );
                             if raw.n_cols() >= FACTORS.len() {
@@ -747,7 +750,7 @@ impl WarmCache {
         let (raw, history_opt) = fetch_factor_returns_with_history(
             market,
             lookback_weeks,
-            None,
+            cutoff_exclusive,
             DEFAULT_MIN_COMPLETE_HISTORY_ROWS,
         )
         .await?;
@@ -1195,25 +1198,33 @@ impl WarmCache {
             }
         }
 
-        let today = latest_market_date();
-        let is_backdated = market_date < today;
-        // Curated-first read ONLY for live/non-backdated requests when the snapshot is fresh.
-        if !is_backdated {
-            if let Some(store) = self.curated_store.as_ref() {
-                if let Some(manifest) = self.get_curated_manifest_for_date(market_date).await {
-                    if manifest.is_fresh_for(market_date) {
-                        match store.load_regime_indicators(&manifest.as_of_date).await {
-                            Ok(Some(mat)) if !mat.is_empty() => {
-                                let sliced = if lookback_weeks > 0 && mat.n_rows() > lookback_weeks
-                                {
-                                    let start = mat.n_rows() - lookback_weeks;
-                                    TimeSeriesMatrix {
-                                        dates: mat.dates[start..].to_vec(),
-                                        columns: mat.columns,
-                                        rows: mat.rows[start..].to_vec(),
-                                    }
-                                } else {
-                                    mat
+        // Curated-first read whenever the curated manifest is fresh for `market_date`
+        // (`as_of_date <= market_date` within freshness window), strictly slicing rows `<= market_date`
+        // so there is never look-ahead leakage and date-pinned calls stay wall-clock deterministic.
+        if let Some(store) = self.curated_store.as_ref() {
+            if let Some(manifest) = self.get_curated_manifest_for_date(market_date).await {
+                if manifest.is_fresh_for(market_date) {
+                    match store.load_regime_indicators(&manifest.as_of_date).await {
+                        Ok(Some(mat)) if !mat.is_empty() => {
+                            let mut kept_dates = Vec::with_capacity(mat.dates.len());
+                            let mut kept_rows = Vec::with_capacity(mat.rows.len());
+                            for (d, r) in mat.dates.into_iter().zip(mat.rows) {
+                                if d <= market_date {
+                                    kept_dates.push(d);
+                                    kept_rows.push(r);
+                                }
+                            }
+                            if !kept_dates.is_empty() {
+                                let start =
+                                    if lookback_weeks > 0 && kept_dates.len() > lookback_weeks {
+                                        kept_dates.len() - lookback_weeks
+                                    } else {
+                                        0
+                                    };
+                                let sliced = TimeSeriesMatrix {
+                                    dates: kept_dates[start..].to_vec(),
+                                    columns: mat.columns,
+                                    rows: kept_rows[start..].to_vec(),
                                 };
                                 let mut guard =
                                     self.regime_cache.write().unwrap_or_else(|e| e.into_inner());
@@ -1223,21 +1234,19 @@ impl WarmCache {
                                 guard.insert(key, sliced.clone());
                                 return Some(sliced);
                             }
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::warn!(
-                                    "Curated regime_indicators load failed ({err}) — falling back to live fetch"
-                                );
-                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                "Curated regime_indicators load failed ({err}) — falling back to live fetch"
+                            );
                         }
                     }
                 }
             }
         }
 
-        let end_exclusive = is_backdated
-            .then(|| market_date.checked_add_days(chrono::Days::new(1)))
-            .flatten();
+        let end_exclusive = market_date.checked_add_days(chrono::Days::new(1));
         let prices = fetch_regime_indicators(end_exclusive, lookback_weeks, market).await;
         if let Some(ref mat) = prices {
             if !mat.is_empty() {

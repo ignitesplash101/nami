@@ -7,12 +7,20 @@ import { fmtCoveragePct, fmtSignedMoney } from "../wealthFormat";
 import type {
   AnalysisChartSpec,
   AnalysisComparisonResponse,
+  ComparisonMatrixCell,
+  ComparisonThresholdRule,
   MissingCaseOffer,
   SelectionContext,
   SensitivityHeatmapCell,
   WaterfallBarPoint
 } from "./askApi";
 import { exportChartSpecToCsv, exportChartSvgToPng } from "./exportChartPng";
+
+function isCellPresent(cell: ComparisonMatrixCell | undefined): boolean {
+  if (!cell) return false;
+  if (typeof cell.status === "string") return cell.status === "present";
+  return Boolean(cell.available);
+}
 
 export interface ChartSelectionEvent {
   kind: "bar" | "ticker" | "heatmap_cell" | "series" | "comparison_delta_bar";
@@ -34,8 +42,11 @@ export interface ComparisonViewChange {
   currency?: string;
   baselineRunId?: string;
   targetRunId?: string;
-  comparisonMode?: "pairwise" | "multi_case" | "matrix_2x2";
+  referenceRunId?: string;
+  comparisonMode?: "pairwise" | "multi_case" | "matrix" | "matrix_2x2";
   sortMetric?: "smallest_loss" | "largest_loss" | "signed_pnl";
+  thresholdRules?: ComparisonThresholdRule[];
+  persist?: boolean;
 }
 
 const ALL_NINE_CURRENCIES = ["USD", "JPY", "SGD", "HKD", "EUR", "GBP", "CAD", "AUD", "CHF"] as const;
@@ -98,6 +109,11 @@ export function AnalysisChartCard({
   const [exportErr, setExportErr] = useState<string | null>(null);
   const [showInteraction, setShowInteraction] = useState(false);
   const [showFullPrecision, setShowFullPrecision] = useState(false);
+  const [showMathDrawer, setShowMathDrawer] = useState(false);
+  const [showLimitsForm, setShowLimitsForm] = useState(false);
+  const [minSaveInput, setMinSaveInput] = useState("");
+  const [maxCostInput, setMaxCostInput] = useState("");
+  const [focusedPair, setFocusedPair] = useState<string | null>(null);
   const [multiSubView, setMultiSubView] = useState<"matrix" | "ranked" | "bars">("matrix");
 
   // Clear local selection when the chart or run changes so stale marks never bleed across runs.
@@ -162,8 +178,14 @@ export function AnalysisChartCard({
       const br = spec.comparison_bridge;
       const matrix = comparison?.matrix ?? br.matrix ?? null;
       const ranking = comparison?.ranking ?? br.ranking ?? null;
+      const thresholdEval =
+        comparison?.threshold_evaluation ??
+        br.threshold_evaluation ??
+        matrix?.threshold_evaluation ??
+        null;
       const missingOffers = comparison?.missing_case_offers ?? br.missing_case_offers ?? [];
       const staleIds = comparison?.stale_or_missing_run_ids ?? [];
+      const coverageWarnings = comparison?.coverage_warnings ?? [];
       const seriesPts = spec.series[0]?.points ?? [];
       const isMultiCase = Boolean(matrix || (ranking && ranking.rows.length >= 3));
       const effectiveSubView: "matrix" | "ranked" | "bars" =
@@ -180,16 +202,162 @@ export function AnalysisChartCard({
       const span = Math.max(1e-6, hi - lo);
       const toX = (v: number) => padL + ((v - lo) / span) * trackW;
       const zeroX = toX(0);
+      const cleanZero = (v: number) => (Math.abs(v) < 1e-9 ? 0 : v);
       const fmtVal = (rep: number | null | undefined, pct: number | null | undefined, signed = true) => {
-        const ppDigits = showFullPrecision ? 4 : 2;
+        const ppDigits = showFullPrecision ? 6 : 2;
         if (rep != null) {
-          const m = signed ? fmtSignedMoney(rep, ccy, false) : fmtSignedMoney(rep, ccy, false);
+          const r = cleanZero(rep);
+          const m = fmtSignedMoney(r, ccy, false);
           if (pct != null) {
-            return `${m} (${pct >= 0 && signed ? "+" : ""}${(pct * 100).toFixed(ppDigits)}%)`;
+            const p0 = cleanZero(pct);
+            return `${m} (${p0 > 0 && signed ? "+" : ""}${(p0 * 100).toFixed(ppDigits)}%)`;
           }
           return m;
         }
-        return pct != null ? `${pct >= 0 && signed ? "+" : ""}${(pct * 100).toFixed(ppDigits)}%` : "—";
+        if (pct != null) {
+          const p0 = cleanZero(pct);
+          return `${p0 > 0 && signed ? "+" : ""}${(p0 * 100).toFixed(ppDigits)}%`;
+        }
+        return "—";
+      };
+
+      const renderTradeoffEffectsSvg = () => {
+        if (!matrix || matrix.portfolio_effects_by_col.length === 0) return null;
+        const effects = matrix.portfolio_effects_by_col;
+        const vals = effects.map((e) =>
+          e.available ? cleanZero(e.delta_reporting ?? (e.delta_pct ?? 0) * 100) : 0
+        );
+        const usesMoney = effects.some((e) => e.available && e.delta_reporting != null);
+        const limitVals: number[] = [];
+        if (thresholdEval) {
+          for (const rule of thresholdEval.rules) {
+            if (rule.kind === "min_savings") limitVals.push(rule.threshold_value);
+            if (rule.kind === "max_upside_cost") limitVals.push(-rule.threshold_value);
+          }
+        }
+        const rawMin = Math.min(0, ...vals, ...limitVals);
+        const rawMax = Math.max(0, ...vals, ...limitVals);
+        const pad = Math.max(usesMoney ? 100 : 0.1, (rawMax - rawMin) * 0.16);
+        const minV = rawMin - pad;
+        const maxV = rawMax + pad;
+        const sp = Math.max(1e-6, maxV - minV);
+        const bw = 640;
+        const rH = 34;
+        const bh = Math.max(96, effects.length * rH + 32);
+        const bPadL = 178;
+        const bPadR = 166;
+        const bTrack = bw - bPadL - bPadR;
+        const bx = (v: number) => bPadL + ((v - minV) / sp) * bTrack;
+        const zX = bx(0);
+
+        return (
+          <svg
+            className="wm-svg"
+            viewBox={`0 0 ${bw} ${bh}`}
+            role="img"
+            data-testid="tradeoff-effects-svg"
+            aria-label={
+              lang === "ja"
+                ? "各市場におけるポートフォリオ変更の符号付き効果（共通ゼロ軸）"
+                : "Signed portfolio-change effect across matched markets on a common zero axis"
+            }
+            style={{ marginBottom: 6 }}
+          >
+            <line x1={zX} y1={14} x2={zX} y2={bh - 8} stroke="var(--line-strong)" strokeWidth={1.4} />
+            <text x={zX} y={10} textAnchor="middle" fill="var(--muted)" fontSize={9.5}>
+              0
+            </text>
+            {effects.map((ef, idx) => {
+              const y = 18 + idx * rH;
+              const v = ef.available ? cleanZero(usesMoney ? (ef.delta_reporting ?? 0) : (ef.delta_pct ?? 0) * 100) : 0;
+              const x1 = Math.min(zX, bx(v));
+              const x2 = Math.max(zX, bx(v));
+              const w = ef.available ? Math.max(4, x2 - x1) : 0;
+              const fill = !ef.available
+                ? "var(--muted)"
+                : v > 1e-8
+                  ? "var(--up)"
+                  : v < -1e-8
+                    ? "var(--down)"
+                    : "var(--muted)";
+              const marker = !ef.available ? "◯ " : v > 1e-8 ? "▲ " : v < -1e-8 ? "▼ " : "— ";
+              const valStr = ef.available
+                ? ef.delta_reporting != null
+                  ? `${fmtSignedMoney(cleanZero(ef.delta_reporting), ccy, false)} (${(ef.delta_pct ?? 0) >= 0 ? "+" : ""}${((ef.delta_pct ?? 0) * 100).toFixed(showFullPrecision ? 6 : 2)} pp)`
+                  : `${(ef.delta_pct ?? 0) >= 0 ? "+" : ""}${((ef.delta_pct ?? 0) * 100).toFixed(showFullPrecision ? 6 : 2)} pp`
+                : lang === "ja"
+                  ? "未計算"
+                  : "Missing";
+              const shortL = ef.label.length > 26 ? `${ef.label.slice(0, 25)}…` : ef.label;
+              const isFocused =
+                ef.from_run_id === br.baseline_run_id && ef.to_run_id === br.target_run_id;
+              const activate = () => {
+                if (ef.available && ef.from_run_id && ef.to_run_id && onChangeComparisonView) {
+                  setFocusedPair(ef.label);
+                  onChangeComparisonView({
+                    baselineRunId: ef.from_run_id,
+                    targetRunId: ef.to_run_id,
+                    persist: false
+                  });
+                }
+              };
+              return (
+                <g
+                  key={ef.key}
+                  tabIndex={ef.available ? 0 : -1}
+                  role={ef.available ? "button" : undefined}
+                  aria-label={`${ef.label}: ${valStr}`}
+                  style={{ cursor: ef.available ? "pointer" : "default" }}
+                  onClick={activate}
+                  onKeyDown={(e) => {
+                    if (ef.available && (e.key === "Enter" || e.key === " ")) {
+                      e.preventDefault();
+                      activate();
+                    }
+                  }}
+                >
+                  <rect
+                    x={0}
+                    y={y - 3}
+                    width={bw}
+                    height={30}
+                    rx={4}
+                    fill={isFocused ? "var(--surface-2)" : "transparent"}
+                    fillOpacity={isFocused ? 0.55 : 0}
+                  />
+                  <text
+                    x={bPadL - 8}
+                    y={y + 15}
+                    textAnchor="end"
+                    fill="var(--text)"
+                    fontSize={10.8}
+                    fontWeight={isFocused ? 700 : 500}
+                  >
+                    {shortL}
+                  </text>
+                  {ef.available ? (
+                    <rect x={x1} y={y + 2} width={w} height={19} rx={3} fill={fill} />
+                  ) : (
+                    <rect
+                      x={zX - 18}
+                      y={y + 3}
+                      width={36}
+                      height={17}
+                      rx={3}
+                      fill="none"
+                      stroke="var(--muted)"
+                      strokeDasharray="3 2"
+                    />
+                  )}
+                  <text x={bw - bPadR + 8} y={y + 15} textAnchor="start" fill="var(--text)" fontSize={10.4}>
+                    {marker}
+                    {valStr}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        );
       };
 
       const renderSharedScaleBars = () => {
@@ -300,12 +468,57 @@ export function AnalysisChartCard({
             </div>
           ) : null}
 
+          {coverageWarnings.length > 0 ? (
+            <div className="wm-alert" role="status" style={{ marginBottom: 6, fontSize: "0.74rem" }}>
+              <strong>{lang === "ja" ? "カバレッジ / 整合性注記:" : "Coverage & comparability:"}</strong>{" "}
+              {coverageWarnings.join(" · ")}
+            </div>
+          ) : null}
+
           {isMultiCase ? (
             <div
               className="ask-multi-card"
               data-testid="phase76-multi-comparison"
             >
-              {/* Direct answer banner above the compact matrix / ranking */}
+              {/* Lead single-sentence outcome banner (threshold verdict or neutral trade-off summary) */}
+              {thresholdEval ? (
+                <div
+                  className={`wm-alert${thresholdEval.overall_status === "fail" ? " wm-alert-danger" : ""}`}
+                  role="status"
+                  data-testid="threshold-verdict-banner"
+                  style={{ marginBottom: 6, fontSize: "0.78rem" }}
+                >
+                  <span
+                    className={`meta-pill ${
+                      thresholdEval.overall_status === "pass"
+                        ? "up"
+                        : thresholdEval.overall_status === "fail"
+                          ? "down"
+                          : ""
+                    }`}
+                    style={{ marginRight: 6, fontWeight: 700 }}
+                  >
+                    {thresholdEval.overall_status === "pass"
+                      ? lang === "ja"
+                        ? "条件達成 (PASS)"
+                        : "PASS"
+                      : thresholdEval.overall_status === "fail"
+                        ? lang === "ja"
+                          ? "基準超過 (FAIL)"
+                          : "FAIL"
+                        : lang === "ja"
+                          ? "データ不足 (INCOMPLETE)"
+                          : "INCOMPLETE"}
+                  </span>
+                  <strong>{thresholdEval.headline}</strong>
+                </div>
+              ) : matrix?.dominance_summary ? (
+                <p style={{ margin: "0 0 6px", fontSize: "0.79rem", fontWeight: 600 }}>
+                  {matrix.dominance_summary}
+                </p>
+              ) : null}
+
+              {/* Header bar & view switchers */}
               <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                 <div style={{ fontSize: "0.82rem" }}>
                   <span className="meta-pill" style={{ marginRight: 6, fontSize: "0.68rem" }}>
@@ -314,14 +527,14 @@ export function AnalysisChartCard({
                   {matrix ? (
                     <strong>
                       {lang === "ja"
-                        ? `${matrix.rows.length}×${matrix.cols.length} マッチド比較（${ccy}）`
-                        : `${matrix.rows.length}×${matrix.cols.length} Matched Portfolio × Assumptions (${ccy})`}
+                        ? `${matrix.rows.length}×${matrix.cols.length} 市場トレードオフ比較（${ccy}）`
+                        : `${matrix.rows.length}×${matrix.cols.length} Market Trade-Off Matrix (${ccy})`}
                     </strong>
                   ) : ranking ? (
                     <strong>
                       {lang === "ja"
-                        ? `最小損失ケース: ${ranking.winner_label}`
-                        : `Smallest loss: ${ranking.winner_label}`}
+                        ? `順位比較 (#1 ${ranking.winner_label})`
+                        : `Case ranking (#1 ${ranking.winner_label})`}
                     </strong>
                   ) : null}
                 </div>
@@ -356,6 +569,47 @@ export function AnalysisChartCard({
                       {lang === "ja" ? "比較バー" : "Paired Bars"}
                     </button>
                   ) : null}
+                  {focusedPair && matrix && onChangeComparisonView ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      data-testid="btn-return-all-markets"
+                      style={{ fontSize: "0.7rem", padding: "2px 6px" }}
+                      onClick={() => {
+                        setFocusedPair(null);
+                        setMultiSubView("matrix");
+                        onChangeComparisonView({ comparisonMode: "matrix", persist: false });
+                      }}
+                    >
+                      {lang === "ja" ? "全市場に戻る" : "Return to all markets"}
+                    </button>
+                  ) : null}
+                  {matrix && onChangeComparisonView ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      data-testid="btn-toggle-limits"
+                      style={{ fontSize: "0.7rem", padding: "2px 6px" }}
+                      onClick={() => setShowLimitsForm((v) => !v)}
+                    >
+                      {lang === "ja" ? "基準チェック ($0)" : "Check limits ($0)"}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    data-testid="btn-show-math"
+                    style={{ fontSize: "0.7rem", padding: "2px 6px" }}
+                    onClick={() => setShowMathDrawer((v) => !v)}
+                  >
+                    {showMathDrawer
+                      ? lang === "ja"
+                        ? "計算式を閉じる"
+                        : "Hide math"
+                      : lang === "ja"
+                        ? "計算式"
+                        : "Show math"}
+                  </button>
                   <button
                     type="button"
                     className="ghost-button"
@@ -373,33 +627,133 @@ export function AnalysisChartCard({
                 </div>
               </div>
 
-              {/* Direct matched answer pills */}
+              {/* Optional user-defined protection & upside limit inputs (ZERO defaults/recommendations) */}
+              {showLimitsForm && matrix && onChangeComparisonView ? (
+                <div
+                  data-testid="user-limits-form"
+                  style={{
+                    padding: "7px 9px",
+                    border: "1px solid var(--line)",
+                    borderRadius: 6,
+                    background: "var(--surface)",
+                    fontSize: "0.74rem",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: 6,
+                    alignItems: "center"
+                  }}
+                >
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <span>{lang === "ja" ? `下落回避下限 (${ccy}):` : `Min sell-off saved (${ccy}):`}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="any"
+                      placeholder={lang === "ja" ? "例: 650" : "e.g. 650"}
+                      value={minSaveInput}
+                      onChange={(e) => setMinSaveInput(e.target.value)}
+                      style={{ width: 78, padding: "2px 5px", fontSize: "0.74rem" }}
+                    />
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <span>{lang === "ja" ? `反発コスト上限 (${ccy}):` : `Max rebound cost (${ccy}):`}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="any"
+                      placeholder={lang === "ja" ? "例: 300" : "e.g. 300"}
+                      value={maxCostInput}
+                      onChange={(e) => setMaxCostInput(e.target.value)}
+                      style={{ width: 78, padding: "2px 5px", fontSize: "0.74rem" }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="primary-button"
+                    style={{ fontSize: "0.72rem", padding: "3px 8px" }}
+                    onClick={() => {
+                      const rules: ComparisonThresholdRule[] = [];
+                      const sVal = Number(minSaveInput);
+                      if (minSaveInput.trim() && Number.isFinite(sVal) && sVal > 0) {
+                        rules.push({
+                          rule_id: "user_min_savings",
+                          label: lang === "ja" ? "下落時の損失回避下限" : "Minimum sell-off loss avoided",
+                          kind: "min_savings",
+                          market_role: "selloff",
+                          threshold_value: sVal,
+                          currency: ccy,
+                          unit: "reporting_money"
+                        });
+                      }
+                      const cVal = Number(maxCostInput);
+                      if (maxCostInput.trim() && Number.isFinite(cVal) && cVal > 0) {
+                        rules.push({
+                          rule_id: "user_max_upside_cost",
+                          label: lang === "ja" ? "反発時の利益放棄上限" : "Maximum rebound upside given up",
+                          kind: "max_upside_cost",
+                          market_role: "rebound",
+                          threshold_value: cVal,
+                          currency: ccy,
+                          unit: "reporting_money"
+                        });
+                      }
+                      onChangeComparisonView({ thresholdRules: rules, comparisonMode: "matrix", persist: false });
+                    }}
+                  >
+                    {lang === "ja" ? "適用 ($0)" : "Evaluate ($0)"}
+                  </button>
+                  {thresholdEval ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      style={{ fontSize: "0.72rem", padding: "3px 7px" }}
+                      onClick={() => {
+                        setMinSaveInput("");
+                        setMaxCostInput("");
+                        onChangeComparisonView({ thresholdRules: [], comparisonMode: "matrix", persist: false });
+                      }}
+                    >
+                      {lang === "ja" ? "クリア" : "Clear"}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/* Common zero-axis signed-effect SVG across all matched markets */}
+              {effectiveSubView === "matrix" && matrix ? renderTradeoffEffectsSvg() : null}
+
+              {/* Direct matched market-effect chips + neutral interaction button */}
               {matrix && matrix.portfolio_effects_by_col.length > 0 ? (
                 <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap", fontSize: "0.76rem" }}>
                   {matrix.portfolio_effects_by_col.map((ef) => (
                     <button
                       key={ef.key}
                       type="button"
-                      className={`meta-pill ${ef.available ? ((ef.delta_pct ?? 0) >= 0 ? "up" : "down") : ""}`}
+                      className={`meta-pill ${ef.available ? ((ef.delta_pct ?? 0) > 1e-8 ? "up" : (ef.delta_pct ?? 0) < -1e-8 ? "down" : "") : ""}`}
                       style={{ cursor: ef.available && ef.from_run_id && ef.to_run_id ? "pointer" : "default", fontWeight: 600 }}
                       disabled={!ef.available || !ef.from_run_id || !ef.to_run_id || !onChangeComparisonView}
                       onClick={() => {
                         if (ef.from_run_id && ef.to_run_id && onChangeComparisonView) {
-                          onChangeComparisonView({ baselineRunId: ef.from_run_id, targetRunId: ef.to_run_id });
+                          setFocusedPair(ef.label);
+                          onChangeComparisonView({
+                            baselineRunId: ef.from_run_id,
+                            targetRunId: ef.to_run_id,
+                            persist: false
+                          });
                         }
                       }}
                     >
                       {ef.label}:{" "}
                       {ef.available
                         ? ef.delta_reporting != null
-                          ? fmtSignedMoney(ef.delta_reporting, ccy, false)
-                          : `${(ef.delta_pct ?? 0) >= 0 ? "+" : ""}${((ef.delta_pct ?? 0) * 100).toFixed(showFullPrecision ? 4 : 2)} pp`
+                          ? fmtSignedMoney(cleanZero(ef.delta_reporting), ccy, false)
+                          : `${(ef.delta_pct ?? 0) >= 0 ? "+" : ""}${((ef.delta_pct ?? 0) * 100).toFixed(showFullPrecision ? 6 : 2)} pp`
                         : lang === "ja"
                           ? "未計算"
                           : "Unavailable"}
                     </button>
                   ))}
-                  {matrix.interaction ? (
+                  {(matrix.interactions && matrix.interactions.length > 0) || matrix.interaction ? (
                     <button
                       type="button"
                       className="ghost-button"
@@ -410,54 +764,134 @@ export function AnalysisChartCard({
                         onAskInteraction?.();
                       }}
                     >
-                      {lang === "ja"
-                        ? `なぜ変更後の前提では効果が小さい？（$0 · ${matrix.interaction.delta_reporting != null ? fmtSignedMoney(matrix.interaction.delta_reporting, ccy, false) : `${(matrix.interaction.delta_pct * 100).toFixed(2)} pp`}）`
-                        : `Why is the trim less effective here? ($0 · ${matrix.interaction.delta_reporting != null ? fmtSignedMoney(matrix.interaction.delta_reporting, ccy, false) : `${(matrix.interaction.delta_pct * 100).toFixed(2)} pp`})`}
+                      {lang === "ja" ? "市場間で何が変わった？ ($0)" : "What changed between markets? ($0)"}
                     </button>
                   ) : null}
                 </div>
               ) : null}
 
-              {/* Expandable interaction explanation (-S$14.83 + underlying PLTR contributions) */}
-              {showInteraction && matrix?.interaction ? (
+              {/* Expandable cross-market interaction breakdown (keeps downturn-to-downturn distinct from downturn-to-rebound) */}
+              {showInteraction && matrix && ((matrix.interactions && matrix.interactions.length > 0) || matrix.interaction) ? (
                 <div
                   role="region"
-                  aria-label={lang === "ja" ? "交互作用の詳細説明" : "Interaction explanation"}
+                  aria-label={lang === "ja" ? "市場間の変化と交互作用" : "Cross-market interaction breakdown"}
                   data-testid="interaction-detail-panel"
                   style={{
-                    fontSize: "0.76rem",
+                    fontSize: "0.75rem",
+                    padding: "7px 9px",
+                    border: "1px solid var(--line)",
+                    borderRadius: 6,
+                    background: "var(--surface)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6
+                  }}
+                >
+                  {(matrix.interactions && matrix.interactions.length > 0
+                    ? matrix.interactions
+                    : matrix.interaction
+                      ? [matrix.interaction]
+                      : []
+                  ).map((it, idx) => (
+                    <div key={idx} style={{ borderTop: idx > 0 ? "1px solid var(--line)" : undefined, paddingTop: idx > 0 ? 5 : 0 }}>
+                      <p style={{ margin: "0 0 3px" }}>
+                        <strong>{it.label ?? (lang === "ja" ? "交互作用 (D−B) − (C−A)" : "Interaction (D−B) − (C−A)")}:</strong>{" "}
+                        {it.delta_reporting != null ? fmtSignedMoney(cleanZero(it.delta_reporting), ccy, false) : ""}{" "}
+                        ({`${cleanZero(it.delta_pct) >= 0 ? "+" : ""}${(cleanZero(it.delta_pct) * 100).toFixed(showFullPrecision ? 6 : 4)} pp`})
+                      </p>
+                      <p style={{ margin: "0 0 2px" }}>{it.explanation_markdown}</p>
+                      {it.key_ticker ? (
+                        <p className="muted" style={{ margin: 0 }}>
+                          <code>{it.key_ticker}</code>:{" "}
+                          {fmtVal(it.key_ticker_col0_reporting, it.key_ticker_col0_pct)} →{" "}
+                          {fmtVal(it.key_ticker_col1_reporting, it.key_ticker_col1_pct)}
+                        </p>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {/* Threshold Checks Table when user limits are active */}
+              {thresholdEval && thresholdEval.checks.length > 0 ? (
+                <TableScroll>
+                  <table className="data-table" data-testid="threshold-checks-table" style={{ fontSize: "0.74rem", marginTop: 4 }}>
+                    <thead>
+                      <tr>
+                        <th>{lang === "ja" ? "市場" : "Market"}</th>
+                        <th>{lang === "ja" ? "基準" : "Rule"}</th>
+                        <th className="num">{lang === "ja" ? "実績" : "Observed"}</th>
+                        <th className="num">{lang === "ja" ? "上限/下限" : "Limit"}</th>
+                        <th className="num">{lang === "ja" ? "余裕 / 超過" : "Margin"}</th>
+                        <th>{lang === "ja" ? "判定" : "Status"}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {thresholdEval.checks.map((chk, idx) => (
+                        <tr key={`${chk.rule_id}_${chk.market_col_key}_${idx}`}>
+                          <td>{chk.market_label}</td>
+                          <td>{chk.label}</td>
+                          <td className="num">{chk.observed_display}</td>
+                          <td className="num">{chk.threshold_display}</td>
+                          <td className="num">{chk.margin_display}</td>
+                          <td>
+                            <span className={`meta-pill ${chk.status === "pass" ? "up" : chk.status === "fail" ? "down" : ""}`}>
+                              {chk.status === "pass"
+                                ? lang === "ja"
+                                  ? "達成"
+                                  : "Pass"
+                                : chk.status === "fail"
+                                  ? lang === "ja"
+                                    ? "未達"
+                                    : "Fail"
+                                  : lang === "ja"
+                                    ? "不足"
+                                    : "Missing"}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </TableScroll>
+              ) : null}
+
+              {/* Show Math Drawer: full-precision formulas per market + recorded comparison facts */}
+              {showMathDrawer ? (
+                <div
+                  data-testid="show-math-drawer"
+                  style={{
+                    fontSize: "0.74rem",
                     padding: "7px 9px",
                     border: "1px solid var(--line)",
                     borderRadius: 6,
                     background: "var(--surface)"
                   }}
                 >
-                  <p style={{ margin: "0 0 4px" }}>
-                    <strong>
-                      {lang === "ja" ? "交互作用 (D−B) − (C−A):" : "Interaction (D−B) − (C−A):"}
-                    </strong>{" "}
-                    {matrix.interaction.delta_reporting != null
-                      ? fmtSignedMoney(matrix.interaction.delta_reporting, ccy, false)
-                      : ""}{" "}
-                    ({`${matrix.interaction.delta_pct >= 0 ? "+" : ""}${(matrix.interaction.delta_pct * 100).toFixed(showFullPrecision ? 6 : 4)} pp`})
-                    {" · "}
-                    {lang === "ja" ? "合算効果 (D−A):" : "Combined (D−A):"}{" "}
-                    {matrix.interaction.combined_reporting != null
-                      ? fmtSignedMoney(matrix.interaction.combined_reporting, ccy, false)
-                      : `${(matrix.interaction.combined_pct * 100).toFixed(2)} pp`}
-                  </p>
-                  <p style={{ margin: "0 0 4px" }}>{matrix.interaction.explanation_markdown}</p>
-                  {matrix.interaction.key_ticker ? (
-                    <p className="muted" style={{ margin: 0 }}>
-                      <code>{matrix.interaction.key_ticker}</code>:{" "}
-                      {fmtVal(matrix.interaction.key_ticker_col0_reporting, matrix.interaction.key_ticker_col0_pct)} →{" "}
-                      {fmtVal(matrix.interaction.key_ticker_col1_reporting, matrix.interaction.key_ticker_col1_pct)}
-                    </p>
-                  ) : null}
+                  <strong>{lang === "ja" ? "計算内訳（フル精度）" : "Calculation Breakdown (Full Precision)"}</strong>
+                  <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+                    {matrix?.portfolio_effects_by_col.map((ef) => (
+                      <li key={ef.key}>
+                        <strong>{ef.label}:</strong> {ef.formula ?? ef.explanation}
+                      </li>
+                    ))}
+                    {thresholdEval?.checks.map((chk, idx) =>
+                      chk.formula ? (
+                        <li key={`th_${idx}`}>
+                          <strong>{chk.market_label} ({chk.rule_id}):</strong> {chk.formula}
+                        </li>
+                      ) : null
+                    )}
+                    {comparison?.facts.map((f, idx) => (
+                      <li key={`fact_${idx}`}>
+                        <strong>{f.label}:</strong> {f.value_display} · <code>{f.formula}</code>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               ) : null}
 
-              {/* Compact 2×2 Matrix View */}
+              {/* Dynamic R×C Matrix View (2×2, 2×3, 3×2, sparse; conflict-aware) */}
               {effectiveSubView === "matrix" && matrix ? (
                 <TableScroll>
                   <table className="data-table" style={{ fontSize: "0.75rem" }}>
@@ -471,7 +905,9 @@ export function AnalysisChartCard({
                             {col.label}
                           </th>
                         ))}
-                        <th className="num">{lang === "ja" ? "ショック差 (列差)" : "Shock effect"}</th>
+                        {matrix.cols.length === 2 ? (
+                          <th className="num">{lang === "ja" ? "市場間差" : "Market diff"}</th>
+                        ) : null}
                       </tr>
                     </thead>
                     <tbody>
@@ -481,13 +917,27 @@ export function AnalysisChartCard({
                           <tr key={row.key}>
                             <td>
                               <strong>{row.label}</strong>
+                              {rowIdx === (matrix.reference_row_idx ?? 0) ? (
+                                <span className="meta-pill" style={{ marginLeft: 4, fontSize: "0.65rem" }}>
+                                  {lang === "ja" ? "基準" : "Ref"}
+                                </span>
+                              ) : null}
                             </td>
                             {matrix.cols.map((col, colIdx) => {
                               const cell = matrix.cells.find(
                                 (c) => c.row_idx === rowIdx && c.col_idx === colIdx
                               );
-                              if (!cell || !cell.available) {
-                                const offer = cell?.missing_offer ?? missingOffers[0];
+                              if (cell?.status === "conflict") {
+                                return (
+                                  <td key={col.key} className="num">
+                                    <span className="meta-pill down" title={cell.conflict_run_ids?.join(", ")}>
+                                      {lang === "ja" ? "重複矛盾" : "Conflict"} ({cell.conflict_run_ids?.length ?? 2})
+                                    </span>
+                                  </td>
+                                );
+                              }
+                              if (!cell || !isCellPresent(cell)) {
+                                const offer = cell?.missing_offer ?? null;
                                 return (
                                   <td key={col.key} className="num">
                                     <span className="meta-pill" style={{ marginRight: 4 }}>
@@ -523,9 +973,11 @@ export function AnalysisChartCard({
                                     }}
                                     onClick={() => {
                                       if (cell.run_id && onChangeComparisonView && cell.run_id !== br.baseline_run_id) {
+                                        setFocusedPair(col.label);
                                         onChangeComparisonView({
                                           baselineRunId: br.baseline_run_id,
-                                          targetRunId: cell.run_id
+                                          targetRunId: cell.run_id,
+                                          persist: false
                                         });
                                       }
                                     }}
@@ -535,38 +987,44 @@ export function AnalysisChartCard({
                                 </td>
                               );
                             })}
-                            <td className="num">
-                              {rowDiff?.available ? (
-                                <button
-                                  type="button"
-                                  className="ghost-button"
-                                  style={{ fontSize: "0.73rem", padding: "2px 5px" }}
-                                  onClick={() => {
-                                    if (rowDiff.from_run_id && rowDiff.to_run_id && onChangeComparisonView) {
-                                      onChangeComparisonView({
-                                        baselineRunId: rowDiff.from_run_id,
-                                        targetRunId: rowDiff.to_run_id
-                                      });
-                                    }
-                                  }}
-                                >
-                                  {rowDiff.delta_reporting != null
-                                    ? fmtSignedMoney(rowDiff.delta_reporting, ccy, false)
-                                    : `${((rowDiff.delta_pct ?? 0) * 100).toFixed(2)} pp`}
-                                </button>
-                              ) : (
-                                <span className="muted">—</span>
-                              )}
-                            </td>
+                            {matrix.cols.length === 2 ? (
+                              <td className="num">
+                                {rowDiff?.available ? (
+                                  <button
+                                    type="button"
+                                    className="ghost-button"
+                                    style={{ fontSize: "0.73rem", padding: "2px 5px" }}
+                                    onClick={() => {
+                                      if (rowDiff.from_run_id && rowDiff.to_run_id && onChangeComparisonView) {
+                                        setFocusedPair(rowDiff.label);
+                                        onChangeComparisonView({
+                                          baselineRunId: rowDiff.from_run_id,
+                                          targetRunId: rowDiff.to_run_id,
+                                          persist: false
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    {rowDiff.delta_reporting != null
+                                      ? fmtSignedMoney(cleanZero(rowDiff.delta_reporting), ccy, false)
+                                      : `${((rowDiff.delta_pct ?? 0) * 100).toFixed(2)} pp`}
+                                  </button>
+                                ) : (
+                                  <span className="muted">—</span>
+                                )}
+                              </td>
+                            ) : null}
                           </tr>
                         );
                       })}
                       <tr>
                         <td>
-                          <strong>{lang === "ja" ? "ポートフォリオ差 (行差)" : "Trim / allocation effect"}</strong>
+                          <strong>
+                            {lang === "ja" ? "ポートフォリオ差 (変更 − 基準)" : "Portfolio diff (Alt − Ref)"}
+                          </strong>
                         </td>
                         {matrix.cols.map((col, colIdx) => {
-                          const colDiff = matrix.portfolio_effects_by_col[colIdx];
+                          const colDiff = matrix.portfolio_effects_by_col.find((d) => d.col_idx === colIdx) ?? matrix.portfolio_effects_by_col[colIdx];
                           return (
                             <td key={col.key} className="num">
                               {colDiff?.available ? (
@@ -576,15 +1034,17 @@ export function AnalysisChartCard({
                                   style={{ fontSize: "0.73rem", padding: "2px 5px", fontWeight: 700 }}
                                   onClick={() => {
                                     if (colDiff.from_run_id && colDiff.to_run_id && onChangeComparisonView) {
+                                      setFocusedPair(col.label);
                                       onChangeComparisonView({
                                         baselineRunId: colDiff.from_run_id,
-                                        targetRunId: colDiff.to_run_id
+                                        targetRunId: colDiff.to_run_id,
+                                        persist: false
                                       });
                                     }
                                   }}
                                 >
                                   {colDiff.delta_reporting != null
-                                    ? fmtSignedMoney(colDiff.delta_reporting, ccy, false)
+                                    ? fmtSignedMoney(cleanZero(colDiff.delta_reporting), ccy, false)
                                     : `${((colDiff.delta_pct ?? 0) * 100).toFixed(2)} pp`}
                                 </button>
                               ) : (
@@ -593,21 +1053,76 @@ export function AnalysisChartCard({
                             </td>
                           );
                         })}
-                        <td className="num">
-                          {matrix.interaction ? (
-                            <strong>
-                              {matrix.interaction.delta_reporting != null
-                                ? fmtSignedMoney(matrix.interaction.delta_reporting, ccy, false)
-                                : `${(matrix.interaction.delta_pct * 100).toFixed(2)} pp`}
-                            </strong>
-                          ) : (
-                            <span className="muted">—</span>
-                          )}
-                        </td>
+                        {matrix.cols.length === 2 ? (
+                          <td className="num">
+                            {matrix.interaction ? (
+                              <strong>
+                                {matrix.interaction.delta_reporting != null
+                                  ? fmtSignedMoney(cleanZero(matrix.interaction.delta_reporting), ccy, false)
+                                  : `${(matrix.interaction.delta_pct * 100).toFixed(2)} pp`}
+                              </strong>
+                            ) : (
+                              <span className="muted">—</span>
+                            )}
+                          </td>
+                        ) : null}
                       </tr>
                     </tbody>
                   </table>
                 </TableScroll>
+              ) : null}
+
+              {/* Separate Portfolio Cross-Market Summary (Max Regret, W/T/L, Coverage — distinct from single-case ranking) */}
+              {effectiveSubView === "matrix" && matrix?.portfolio_summaries && matrix.portfolio_summaries.length > 0 ? (
+                <div style={{ marginTop: 6 }} data-testid="portfolio-cross-market-summary">
+                  <div style={{ fontSize: "0.73rem", fontWeight: 600, marginBottom: 3 }}>
+                    {lang === "ja"
+                      ? "ポートフォリオ別クロス市場サマリー（最大リグレット・勝敗・カバレッジ）"
+                      : "Portfolio Cross-Market Summary (Max Regret, Wins/Losses & Coverage)"}
+                  </div>
+                  <TableScroll>
+                    <table className="data-table" style={{ fontSize: "0.73rem" }}>
+                      <thead>
+                        <tr>
+                          <th>{lang === "ja" ? "ポートフォリオ" : "Portfolio"}</th>
+                          <th className="num">{lang === "ja" ? "対象市場" : "Coverage"}</th>
+                          <th className="num">{lang === "ja" ? "勝/分/負" : "W/T/L"}</th>
+                          <th className="num">{lang === "ja" ? "最悪市場" : "Worst"}</th>
+                          <th className="num">{lang === "ja" ? "最大リグレット" : "Max regret"}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {matrix.portfolio_summaries.map((ps) => (
+                          <tr key={ps.portfolio_key}>
+                            <td>
+                              <strong>{ps.portfolio_label}</strong>
+                              {ps.row_idx === matrix.minimax_regret_row_idx ? (
+                                <span className="meta-pill up" style={{ marginLeft: 4, fontSize: "0.64rem" }}>
+                                  {lang === "ja" ? "最小最大リグレット" : "Minimax regret"}
+                                </span>
+                              ) : null}
+                            </td>
+                            <td className="num">
+                              {ps.present_markets}/{ps.total_markets}
+                              {ps.shared_subset_only ? (lang === "ja" ? " (共通)" : " (shared)") : ""}
+                            </td>
+                            <td className="num">
+                              {ps.wins}/{ps.ties}/{ps.losses}
+                            </td>
+                            <td className="num">{fmtVal(ps.worst_pnl_reporting, ps.worst_pnl_pct)}</td>
+                            <td className="num">
+                              {ps.max_regret_reporting != null
+                                ? `${fmtSignedMoney(-Math.abs(ps.max_regret_reporting), ccy, false).replace("-", "")} (${ps.max_regret_market_label ?? ""})`
+                                : ps.max_regret_pct != null
+                                  ? `${(Math.abs(ps.max_regret_pct) * 100).toFixed(2)} pp`
+                                  : "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </TableScroll>
+                </div>
               ) : null}
 
               {/* Ranked Comparison Table View */}
@@ -665,11 +1180,13 @@ export function AnalysisChartCard({
                             <td className="num">
                               {r.rank === 1
                                 ? lang === "ja"
-                                  ? "最良"
-                                  : "Best"
+                                  ? "1位"
+                                  : "#1"
                                 : r.gap_vs_best_reporting != null
                                   ? fmtSignedMoney(r.gap_vs_best_reporting, ccy, false)
-                                  : `${((r.gap_vs_best_pct ?? 0) * 100).toFixed(2)} pp`}
+                                  : r.gap_vs_best_pct != null
+                                    ? `${(r.gap_vs_best_pct * 100).toFixed(2)} pp`
+                                    : "—"}
                             </td>
                           </tr>
                         ))}
