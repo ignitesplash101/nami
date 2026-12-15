@@ -74,10 +74,58 @@ export function buildChartCsvContent(spec: AnalysisChartSpec): string {
     }
     const te = b.threshold_evaluation ?? b.matrix?.threshold_evaluation;
     if (te) {
-      meta.push(`# Threshold Verdict (${te.overall_status.toUpperCase()}): ${te.headline}`);
+      meta.push(
+        `# Threshold Verdict (${te.overall_status.toUpperCase()}): ${te.headline}`
+      );
+      meta.push(
+        `# Threshold State: ${te.is_preview ? "PREVIEW" : `SAVED v${te.settings_version ?? 1}`}`
+      );
+      if (te.limit_changes && te.limit_changes.length > 0) {
+        const edits = te.limit_changes.filter((c) => c.action !== "unchanged");
+        for (const ch of edits) {
+          meta.push(
+            `# Limit Change [${ch.action.toUpperCase()}] ${ch.label}: ${ch.before_display ?? "—"} -> ${ch.after_display ?? "—"}`
+          );
+        }
+      }
       for (const chk of te.checks) {
         meta.push(
           `# Limit Check [${chk.status.toUpperCase()}] ${chk.market_label} (${chk.kind}): observed ${chk.observed_display} vs limit ${chk.threshold_display} (margin ${chk.margin_display})`
+        );
+      }
+    }
+    const ps = b.position_sizing;
+    if (ps) {
+      meta.push(
+        `# Feasible Sizing (${ps.status.toUpperCase()} | ${ps.ticker} -> ${ps.proceeds_ticker} | unit=${ps.size_unit} | inc=${ps.increment} | basis=${ps.verification_basis}): ${ps.headline}`
+      );
+      if (ps.discrete_min != null && ps.discrete_max != null) {
+        meta.push(
+          `# Feasible Range: discrete ${ps.discrete_min.toFixed(2)}–${ps.discrete_max.toFixed(2)} | continuous ${ps.continuous_min?.toFixed(6) ?? "n/a"}–${ps.continuous_max?.toFixed(6) ?? "n/a"}`
+        );
+      }
+      if (ps.lower_binding_constraint) {
+        meta.push(
+          `# Lower Binding Constraint: ${ps.lower_binding_constraint.market_label} (${ps.lower_binding_constraint.rule_label}) | ${ps.lower_binding_constraint.equation}`
+        );
+      }
+      if (ps.upper_binding_constraint) {
+        meta.push(
+          `# Upper Binding Constraint: ${ps.upper_binding_constraint.market_label} (${ps.upper_binding_constraint.rule_label}) | ${ps.upper_binding_constraint.equation}`
+        );
+      }
+      const focusPt = ps.selected_preview ?? ps.recommended_point;
+      if (focusPt) {
+        meta.push(
+          `# Sizing Candidate (${focusPt.label} ${focusPt.size_display} | ${focusPt.feasible ? "FEASIBLE" : "INFEASIBLE"}): ${ps.ticker} ${focusPt.new_ticker_weight_pct.toFixed(3)}%, ${ps.proceeds_ticker} ${focusPt.new_proceeds_weight_pct.toFixed(3)}% | ${focusPt.per_market_effects.map((e) => `${e.market_label}: ${e.delta_display}`).join(" ; ")}`
+        );
+      }
+      for (const adj of ps.adjacent_excluded ?? []) {
+        meta.push(`# Adjacent Excluded (${adj.size_display}): ${adj.failed_reasons.join(" ; ")}`);
+      }
+      for (const rel of ps.relaxation_suggestions ?? []) {
+        meta.push(
+          `# Relaxation Suggestion (${rel.rule_label}): ${rel.current_limit_display} -> ${rel.suggested_limit_display} (${rel.delta_display}) at ${rel.resulting_size_display}`
         );
       }
     }

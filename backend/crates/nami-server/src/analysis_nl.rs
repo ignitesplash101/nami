@@ -16,7 +16,7 @@ use indexmap::IndexMap;
 
 use nami_core::analysis::{
     AnalysisActionKind, AnalysisChartType, ClarificationOption, ClarificationPrompt,
-    ComparisonThresholdRule, ParsedAnalysisAction,
+    ComparisonThresholdRule, ParsedAnalysisAction, PositionSizingRequest, ThresholdRuleMutation,
 };
 use nami_core::universe::{FactorReturnUnit, FACTORS};
 
@@ -897,7 +897,7 @@ fn extract_threshold_amount_and_unit(segment: &str) -> Option<(f64, Option<Strin
                 }
             }
             if let Ok(v) = buf.parse::<f64>() {
-                if v.is_finite() && v > 0.0 {
+                if v.is_finite() && v >= 0.0 {
                     num_span = Some((start, i, v));
                     break;
                 }
@@ -1002,6 +1002,12 @@ pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThreshold
         "reduce loss by at least",
         "cut loss by at least",
         "savings of at least",
+        "protection floor to ",
+        "sell-off floor to ",
+        "selloff floor to ",
+        "downturn floor to ",
+        "floor to ",
+        "floor at ",
     ] {
         if let Some(pos) = lower.find(anchor) {
             let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 48);
@@ -1030,6 +1036,17 @@ pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThreshold
             }
         }
     }
+    if selloff_match.is_none() {
+        for anchor in ["下限だけを", "下限のみを", "下限を", "保護ラインを"] {
+            if let Some(pos) = norm.find(anchor) {
+                let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 48);
+                if let Some(parsed) = extract_threshold_amount_and_unit(tail) {
+                    selloff_match = Some(parsed);
+                    break;
+                }
+            }
+        }
+    }
     if let Some((limit, ccy, unit)) = selloff_match {
         rules.push(ComparisonThresholdRule {
             rule_id: "selloff_protection".to_string(),
@@ -1042,6 +1059,11 @@ pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThreshold
             threshold_value: limit,
             currency: ccy.or_else(|| fallback_ccy.clone()),
             unit: unit.to_string(),
+            comparator: Some(">=".to_string()),
+            metric: Some("signed_portfolio_effect".to_string()),
+            reference_portfolio_key: None,
+            alternate_portfolio_key: None,
+            enabled: true,
         });
     }
 
@@ -1058,6 +1080,8 @@ pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThreshold
         "forfeit at most",
         "lose at most",
         "no more than",
+        "rebound cap to ",
+        "upside cap to ",
         "cap to ",
         "cap at ",
         "limit to ",
@@ -1065,7 +1089,7 @@ pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThreshold
         "at most ",
     ] {
         if let Some(pos) = lower.find(anchor) {
-            let context = safe_slice(norm, pos.saturating_sub(36), pos + anchor.len() + 64)
+            let context = safe_slice(norm, pos.saturating_sub(42), pos + anchor.len() + 64)
                 .to_ascii_lowercase();
             let mentions_rebound = context.contains("rebound")
                 || context.contains("upside")
@@ -1075,12 +1099,33 @@ pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThreshold
                 || anchor.contains("give up")
                 || anchor.contains("cost")
                 || anchor.contains("sacrifice")
-                || anchor.contains("forfeit");
+                || anchor.contains("forfeit")
+                || anchor.contains("cap");
             if mentions_rebound {
                 let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 48);
                 if let Some(parsed) = extract_threshold_amount_and_unit(tail) {
                     upside_match = Some(parsed);
                     break;
+                }
+            }
+        }
+    }
+    if upside_match.is_none() {
+        for anchor in ["上限だけを", "上限のみを", "上限を"] {
+            if let Some(pos) = norm.find(anchor) {
+                let context = safe_slice(norm, pos.saturating_sub(36), pos + anchor.len() + 48);
+                if context.contains("反発")
+                    || context.contains("上昇")
+                    || context.contains("利益")
+                    || context.contains("リバウンド")
+                    || context.contains("アップサイド")
+                    || !context.contains("下落")
+                {
+                    let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 48);
+                    if let Some(parsed) = extract_threshold_amount_and_unit(tail) {
+                        upside_match = Some(parsed);
+                        break;
+                    }
                 }
             }
         }
@@ -1098,7 +1143,6 @@ pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThreshold
                     || window.contains("リバウンド")
                     || window.contains("失う")
                 {
-                    // Take the last numeric span immediately before 以内/以下
                     let tight = safe_slice(norm, pos.saturating_sub(38), pos);
                     if let Some(parsed) = extract_threshold_amount_and_unit(tight) {
                         upside_match = Some(parsed);
@@ -1123,10 +1167,386 @@ pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThreshold
             threshold_value: limit,
             currency: ccy.or_else(|| fallback_ccy.clone()),
             unit: unit.to_string(),
+            comparator: Some("<=".to_string()),
+            metric: Some("upside_cost".to_string()),
+            reference_portfolio_key: None,
+            alternate_portfolio_key: None,
+            enabled: true,
         });
     }
 
     rules
+}
+
+/// Resolve an explicit limit mutation (`add`, `update`, `remove`, `clear_all`, `replace_all`,
+/// `undo`) OR return a concise clarification prompt for ambiguous limit edits without modifying
+/// existing saved limits.
+pub fn parse_threshold_mutation(
+    norm: &str,
+    lower: &str,
+    parsed_rules: &[ComparisonThresholdRule],
+    lang: &str,
+) -> (Option<ThresholdRuleMutation>, Option<ClarificationPrompt>) {
+    let is_preview = lower.contains("preview")
+        || lower.contains("without saving")
+        || lower.contains("don't save")
+        || lower.contains("do not save")
+        || norm.contains("プレビュー")
+        || norm.contains("保存せずに");
+
+    // 1. Undo
+    if lower.contains("undo limit")
+        || lower.contains("undo the limit")
+        || lower.contains("undo my limit")
+        || lower.contains("undo the last limit")
+        || norm.contains("条件を元に戻")
+        || norm.contains("上限を元に戻")
+        || norm.contains("下限を元に戻")
+    {
+        return (
+            Some(ThresholdRuleMutation {
+                op: "undo".to_string(),
+                rule_id: None,
+                rules: Vec::new(),
+                expected_settings_version: None,
+                is_preview,
+            }),
+            None,
+        );
+    }
+
+    // 2. Clear all / reset all limits
+    if lower.contains("clear all limits")
+        || lower.contains("clear limits")
+        || lower.contains("reset all limits")
+        || lower.contains("reset limits")
+        || lower.contains("remove all limits")
+        || lower.contains("delete all limits")
+        || norm.contains("条件をすべて解除")
+        || norm.contains("条件を全て解除")
+        || norm.contains("条件をリセット")
+        || norm.contains("すべての条件を削除")
+        || norm.contains("条件をクリア")
+    {
+        return (
+            Some(ThresholdRuleMutation {
+                op: "clear_all".to_string(),
+                rule_id: None,
+                rules: Vec::new(),
+                expected_settings_version: None,
+                is_preview,
+            }),
+            None,
+        );
+    }
+
+    // 3. Remove a single named limit (preserving all others!)
+    let wants_remove = lower.contains("remove ")
+        || lower.contains("drop ")
+        || lower.contains("delete ")
+        || lower.contains("clear the ")
+        || norm.contains("削除")
+        || norm.contains("解除");
+    if wants_remove && parsed_rules.is_empty() {
+        let targets_rebound = lower.contains("rebound")
+            || lower.contains("upside")
+            || lower.contains("cap")
+            || norm.contains("反発")
+            || norm.contains("上限");
+        let targets_selloff = lower.contains("sell-off")
+            || lower.contains("selloff")
+            || lower.contains("protection")
+            || lower.contains("floor")
+            || lower.contains("downturn")
+            || norm.contains("下落")
+            || norm.contains("下限");
+        if targets_rebound && !targets_selloff {
+            return (
+                Some(ThresholdRuleMutation {
+                    op: "remove".to_string(),
+                    rule_id: Some("rebound_upside_cap".to_string()),
+                    rules: Vec::new(),
+                    expected_settings_version: None,
+                    is_preview,
+                }),
+                None,
+            );
+        }
+        if targets_selloff && !targets_rebound {
+            return (
+                Some(ThresholdRuleMutation {
+                    op: "remove".to_string(),
+                    rule_id: Some("selloff_protection".to_string()),
+                    rules: Vec::new(),
+                    expected_settings_version: None,
+                    is_preview,
+                }),
+                None,
+            );
+        }
+    }
+
+    // 4. Explicit rule updates / full replacements
+    if !parsed_rules.is_empty() {
+        let explicit_partial = parsed_rules.len() == 1
+            || lower.contains("only ")
+            || lower.contains("keep the ")
+            || lower.contains("unchanged")
+            || lower.contains("keep my ")
+            || norm.contains("だけ")
+            || norm.contains("のみ")
+            || norm.contains("そのまま");
+        let op = if explicit_partial {
+            "update"
+        } else {
+            "replace_all"
+        };
+        return (
+            Some(ThresholdRuleMutation {
+                op: op.to_string(),
+                rule_id: None,
+                rules: parsed_rules.to_vec(),
+                expected_settings_version: None,
+                is_preview,
+            }),
+            None,
+        );
+    }
+
+    // 5. Ambiguous limit edit (e.g. "change the limit to S$360" without saying floor vs cap) ->
+    // clarify WITHOUT modifying stored limits!
+    let mentions_generic_limit_edit = (lower.contains("change the limit")
+        || lower.contains("change my limit")
+        || lower.contains("set the limit")
+        || lower.contains("update the limit")
+        || lower.contains("raise the limit")
+        || lower.contains("lower the limit")
+        || norm.contains("条件を")
+        || norm.contains("制限を"))
+        && (norm.contains("変更")
+            || norm.contains("引き上げ")
+            || norm.contains("引き下げ")
+            || lower.contains(" to ")
+            || lower.contains(" at "));
+    if mentions_generic_limit_edit {
+        if let Some((amt, ccy_opt, _)) = extract_threshold_amount_and_unit(norm) {
+            let ccy_str = ccy_opt.as_deref().unwrap_or("SGD");
+            let val_s = if ccy_str == "SGD" {
+                format!("S${amt:.0}")
+            } else if ccy_str == "JPY" {
+                format!("¥{amt:.0}")
+            } else {
+                format!("{ccy_str} {amt:.0}")
+            };
+            let clar = if lang == "ja" {
+                ClarificationPrompt {
+                    question: format!(
+                        "{val_s} へ変更する対象が不明確です。どちらの条件を更新しますか？（現在の保存条件は変更していません）"
+                    ),
+                    options: vec![
+                        ClarificationOption {
+                            id: "update_rebound_cap".to_string(),
+                            label: format!("反発時の利益減少上限のみを {val_s} に変更"),
+                            description: "下落時の保護下限は現在の値のまま維持します。".to_string(),
+                            follow_up_prompt: format!("反発時の上限だけを{val_s}に変更して。下落時の条件はそのままで、全部の条件を満たす？"),
+                        },
+                        ClarificationOption {
+                            id: "update_selloff_floor".to_string(),
+                            label: format!("下落時の保護下限のみを {val_s} に変更"),
+                            description: "反発時の利益減少上限は現在の値のまま維持します。".to_string(),
+                            follow_up_prompt: format!("下落時の下限だけを{val_s}に変更して。反発時の上限はそのままで、全部の条件を満たす？"),
+                        },
+                    ],
+                }
+            } else {
+                ClarificationPrompt {
+                    question: format!(
+                        "Which limit should be updated to {val_s}? Your current saved limits have not been modified."
+                    ),
+                    options: vec![
+                        ClarificationOption {
+                            id: "update_rebound_cap".to_string(),
+                            label: format!("Update rebound upside cap only to {val_s}"),
+                            description: "Keeps the sell-off protection floor unchanged.".to_string(),
+                            follow_up_prompt: format!("Raise only the rebound cap to {val_s}. Keep the protection floor unchanged. Do I pass now?"),
+                        },
+                        ClarificationOption {
+                            id: "update_selloff_floor".to_string(),
+                            label: format!("Update sell-off protection floor only to {val_s}"),
+                            description: "Keeps the rebound upside cap unchanged.".to_string(),
+                            follow_up_prompt: format!("Set only the protection floor to {val_s}. Keep the rebound cap unchanged. Do I pass now?"),
+                        },
+                    ],
+                }
+            };
+            return (None, Some(clar));
+        }
+    }
+
+    (None, None)
+}
+
+fn parse_sizing_increment(norm: &str, lower: &str) -> Option<f64> {
+    for anchor in [
+        "increments of ",
+        "increment of ",
+        "in steps of ",
+        "steps of ",
+        "step size ",
+        "step of ",
+        "by increments of ",
+    ] {
+        if let Some(pos) = lower.find(anchor) {
+            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 24);
+            if let Some((v, _, _)) = extract_threshold_amount_and_unit(tail) {
+                if v > 0.0 && v <= 50.0 {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    if let Some(pos) = norm.find("刻み") {
+        let win = safe_slice(norm, pos.saturating_sub(18), pos);
+        if let Some((v, _, _)) = extract_threshold_amount_and_unit(win) {
+            if v > 0.0 && v <= 50.0 {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_sizing_preview_value(norm: &str, lower: &str) -> Option<f64> {
+    for anchor in ["preview ", "at ", "プレビュー "] {
+        if let Some(pos) = lower.find(anchor) {
+            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 24);
+            if tail.contains('%') || tail.contains("pp") {
+                if let Some((v, _, _)) = extract_threshold_amount_and_unit(tail) {
+                    if (0.0..=100.0).contains(&v) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detect deterministic feasible position-sizing questions in EN & JA (e.g.
+/// "What is the smallest change that meets all my limits?",
+/// "what range of PLTR trims would save at least S$650 ... Show the smallest trim in increments of 0.01%").
+pub fn parse_sizing_request(
+    norm: &str,
+    lower: &str,
+    tickers: &[String],
+    use_existing_runs_only: bool,
+) -> Option<PositionSizingRequest> {
+    let asks_sizing = lower.contains("what range of")
+        || lower.contains("feasible range")
+        || lower.contains("feasible trim")
+        || lower.contains("feasible size")
+        || lower.contains("smallest change")
+        || lower.contains("smallest trim")
+        || lower.contains("minimum trim")
+        || lower.contains("largest trim")
+        || lower.contains("what trim size")
+        || lower.contains("which trim size")
+        || lower.contains("what position size")
+        || lower.contains("which sizes meet")
+        || lower.contains("sizes that meet")
+        || lower.contains("meets all my limits")
+        || lower.contains("meet all my limits")
+        || lower.contains("increments of ")
+        || norm.contains("どの範囲の削減")
+        || norm.contains("削減範囲")
+        || norm.contains("適合範囲")
+        || norm.contains("最小の変更")
+        || norm.contains("最小の削減")
+        || norm.contains("最小サイズ")
+        || norm.contains("条件をすべて満たすサイズ")
+        || norm.contains("条件を満たす範囲");
+
+    if !asks_sizing {
+        return None;
+    }
+
+    let size_unit = if lower.contains("percentage points of portfolio")
+        || lower.contains("percentage points of weight")
+        || lower.contains("weight pp")
+        || lower.contains("in pp")
+        || norm.contains("ポートフォリオ比率")
+        || norm.contains("ウェイトのパーセントポイント")
+    {
+        "weight_pp"
+    } else if lower.contains("in shares")
+        || lower.contains("how many shares")
+        || lower.contains("number of shares")
+        || lower.contains("share count")
+        || norm.contains("株数で")
+        || norm.contains("何株")
+    {
+        "shares"
+    } else if lower.contains("in lots")
+        || lower.contains("exchange lots")
+        || lower.contains("round lots")
+        || norm.contains("単元")
+    {
+        "lots"
+    } else if lower.contains("in cash")
+        || lower.contains("cash proceeds")
+        || lower.contains("dollar amount to trim")
+        || norm.contains("現金金額で")
+    {
+        "cash"
+    } else {
+        "pct_of_holding"
+    };
+
+    let objective = if lower.contains("largest trim")
+        || lower.contains("largest change")
+        || lower.contains("maximum sell-off protection")
+        || norm.contains("最大の削減")
+    {
+        "largest_change"
+    } else if lower.contains("smallest") || lower.contains("minimum") || norm.contains("最小") {
+        "smallest_change"
+    } else {
+        "feasible_range"
+    };
+
+    let ticker = tickers
+        .iter()
+        .find(|t| !t.to_ascii_uppercase().starts_with("CASH"))
+        .cloned();
+    let proceeds_ticker = if lower.contains("cash-usd") || lower.contains("usd cash") {
+        Some("CASH-USD".to_string())
+    } else {
+        None
+    };
+
+    Some(PositionSizingRequest {
+        ticker,
+        proceeds_ticker,
+        size_unit: size_unit.to_string(),
+        increment: parse_sizing_increment(norm, lower).or(Some(0.01)),
+        objective: objective.to_string(),
+        preview_size: parse_sizing_preview_value(norm, lower),
+        allow_new_runs: !use_existing_runs_only
+            && (lower.contains("run new") || lower.contains("verify with engine")),
+        min_bound: None,
+        max_bound: None,
+    })
+}
+
+fn detects_test_size_across_markets_prompt(norm: &str, lower: &str) -> bool {
+    lower.contains("test this size in all")
+        || lower.contains("test this trim in all")
+        || lower.contains("run this size in all")
+        || lower.contains("test in all three markets")
+        || lower.contains("test in all markets")
+        || norm.contains("このサイズを全")
+        || norm.contains("全3市場で実行")
+        || norm.contains("全市場で実行")
 }
 
 fn detects_show_math_prompt(norm: &str, lower: &str) -> bool {
@@ -2356,11 +2776,15 @@ pub fn parse_analysis_prompt(
     let asks_matched_matrix = detects_matched_matrix_prompt(&norm, &lower);
     let asks_why_interaction = detects_why_interaction_prompt(&norm, &lower);
     let threshold_rules = parse_threshold_rules(&norm, &lower);
+    let (threshold_mutation, ambiguous_limit_clarification) =
+        parse_threshold_mutation(&norm, &lower, &threshold_rules, &lang);
+    let is_preview_request = threshold_mutation.as_ref().is_some_and(|m| m.is_preview);
     let show_math = detects_show_math_prompt(&norm, &lower);
     let use_existing_runs_only = lower.contains("existing runs only")
         || lower.contains("four existing runs")
         || lower.contains("existing cases only")
         || lower.contains("these six cases only")
+        || lower.contains("only these six cases")
         || lower.contains("six cases only")
         || lower.contains("6 cases only")
         || lower.contains("no new runs")
@@ -2374,6 +2798,7 @@ pub fn parse_analysis_prompt(
         || norm.contains("再計算はしないで")
         || norm.contains("再計算しないで")
         || norm.contains("新規実行なし");
+    let sizing_request = parse_sizing_request(&norm, &lower, &tickers, use_existing_runs_only);
     let requested_case_count = case_ranking_match
         .as_ref()
         .and_then(|(_, n)| *n)
@@ -2424,6 +2849,9 @@ pub fn parse_analysis_prompt(
         requested_case_count,
         show_math,
         threshold_rules,
+        threshold_mutation,
+        sizing_request,
+        is_preview_request,
         top_n: parse_top_n(&norm),
         ranking_mode,
         group_by,
@@ -2536,17 +2964,47 @@ pub fn parse_analysis_prompt(
         return base;
     }
 
+    // 0b-3.5. Explicit "Test this size in all three markets" preview/execution
+    if detects_test_size_across_markets_prompt(&norm, &lower) {
+        base.kind = AnalysisActionKind::TestSizeAcrossMarkets;
+        base.comparison_mode = Some("matrix".to_string());
+        base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
+        base.target_chart_types = vec![AnalysisChartType::ScenarioComparison];
+        base.summary = "Preview or execute the selected position size across all matched markets ($0, keeping the original comparison intact).".to_string();
+        return base;
+    }
+
+    // 0b-3.6. Deterministic Feasible Position Sizing ("What is the smallest change that meets all my limits?",
+    // "what range of PLTR trims would save at least S$650 ... No new runs.") — MUST precede threshold_rules & edits!
+    if base.sizing_request.is_some() {
+        base.kind = AnalysisActionKind::FindFeasibleSize;
+        base.comparison_mode = Some("matrix".to_string());
+        base.use_existing_runs_only = true;
+        base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
+        base.target_chart_types = vec![AnalysisChartType::ScenarioComparison];
+        base.summary = "Solve for the exact continuous and discrete feasible position-size interval, binding constraints, and adjacent excluded points from verified pinned run evidence ($0, 0 new runs).".to_string();
+        return base;
+    }
+
+    // 0b-3.7. Ambiguous limit edit clarification (leaves stored limits unmodified!)
+    if let Some(clar) = ambiguous_limit_clarification {
+        base.kind = AnalysisActionKind::ClarifyAmbiguity;
+        base.clarification = Some(clar);
+        base.summary = "Clarify which limit (sell-off floor vs rebound cap) to update without mutating saved limits.".to_string();
+        return base;
+    }
+
     // 0b-4. Read-only Matched R×C Portfolio-vs-Market Matrix, Protection-vs-Upside Thresholds,
-    // Multi-Case Ranking, and Interaction Drill-Down (MUST precede Step 8 shock edits & Step 9
+    // Limit Updates/Removals/Undo, Multi-Case Ranking, and Interaction Drill-Down (MUST precede Step 8 shock edits & Step 9
     // position edits so "Using these six cases only, does cutting PLTR by 10% ... No new runs."
-    // NEVER mutates state!).
-    if !base.threshold_rules.is_empty() {
+    // NEVER mutates financial runs!).
+    if !base.threshold_rules.is_empty() || base.threshold_mutation.is_some() {
         base.kind = AnalysisActionKind::CompareRuns;
         base.comparison_mode = Some("matrix".to_string());
         base.use_existing_runs_only = true;
         base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
         base.target_chart_types = vec![AnalysisChartType::ScenarioComparison];
-        base.summary = "Evaluate user-defined sell-off protection and rebound upside-cost limits across all matched cases at $0 (zero new runs).".to_string();
+        base.summary = "Apply explicit user-defined limit update/evaluation across all matched cases at $0 (preserving omitted limits, zero new runs).".to_string();
         return base;
     }
     if asks_why_interaction {

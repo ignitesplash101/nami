@@ -295,6 +295,10 @@
   let showTable = false;
   let showInteraction = false;
   let showMathDrawer = false;
+  let showLimitsForm = false;
+  let showMultiTestPreview = false;
+  let selectedBoundSide = null;
+  let previewSizeVal = null;
   let focusedPairLabel = null;
   let multiSubView = "matrix";
   let isFullscreen = false;
@@ -569,10 +573,10 @@
     const usesMoney = effects.some((e) => e.available && e.delta_reporting != null);
     const vals = effects.map((e) => e.available ? cleanZero(usesMoney ? (e.delta_reporting || 0) : ((e.delta_pct || 0) * 100)) : 0);
     const limitVals = [];
-    if (thresholdEval && Array.isArray(thresholdEval.rules)) {
-      thresholdEval.rules.forEach((rule) => {
-        if (rule.kind === "min_savings") limitVals.push(rule.threshold_value);
-        if (rule.kind === "max_upside_cost") limitVals.push(-rule.threshold_value);
+    if (thresholdEval && Array.isArray(thresholdEval.checks)) {
+      thresholdEval.checks.forEach((chk) => {
+        if (chk.kind === "min_savings" || chk.kind === "min_delta_vs_baseline") limitVals.push(chk.threshold_value);
+        if (chk.kind === "max_upside_cost" || chk.kind === "max_drag_vs_baseline") limitVals.push(-chk.threshold_value);
       });
     }
     const rawMin = Math.min(0, ...vals, ...limitVals);
@@ -622,6 +626,130 @@
     });
     svg += "</svg>";
     return svg;
+  }
+
+  function renderFeasibleSizingPanel(ps, ccy, isJa) {
+    if (!ps) return "";
+    const inc = ps.increment > 0 ? ps.increment : 0.01;
+    const curSz = ps.current_example_size != null ? ps.current_example_size : 10;
+    const loD = ps.discrete_min != null ? ps.discrete_min : null;
+    const hiD = ps.discrete_max != null ? ps.discrete_max : null;
+    if (previewSizeVal == null) {
+      previewSizeVal = (ps.selected_preview && ps.selected_preview.size_value != null)
+        ? ps.selected_preview.size_value
+        : (ps.recommended_point && ps.recommended_point.size_value != null)
+          ? ps.recommended_point.size_value
+          : loD != null ? loD : curSz;
+    }
+    const pvVal = previewSizeVal;
+    const maxAxis = Math.min(100, Math.max(15, Math.ceil(Math.max(curSz, hiD || 0, ps.continuous_max || 0, pvVal) * 1.35)));
+    const W = 620, H = 80, pL = 24, pR = 24, trW = W - pL - pR;
+    const toX = (v) => pL + (Math.max(0, Math.min(maxAxis, v)) / Math.max(1e-6, maxAxis)) * trW;
+    const stCls = ps.status === "feasible" ? "gain" : ps.status === "infeasible" ? "loss" : "warn";
+    const stLbl = ps.status === "feasible" ? (isJa ? "適合範囲あり" : "FEASIBLE RANGE") : ps.status === "infeasible" ? (isJa ? "適合サイズなし" : "INFEASIBLE") : String(ps.status || "").toUpperCase();
+
+    let h = '<div id="mp-sizing-panel" style="padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);display:flex;flex-direction:column;gap:6px">';
+    h += '<div class="bridge-top"><div><span class="pill ' + stCls + '" style="margin-right:6px">' + esc(stLbl) + '</span><strong>' + esc(ps.headline) + '</strong></div>' +
+      '<span class="pill">' + esc(ps.verification_basis === "pinned_additive_verified" ? (isJa ? "固定データ検証済 ($0)" : "Pinned additive verified ($0)") : (ps.verification_basis || "")) + '</span></div>';
+
+    if (ps.preconditions && ps.preconditions.passed) {
+      let svg = '<svg class="chart-svg" id="nami-sizing-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(isJa ? ps.ticker + " 適合サイズ範囲" : "Feasible " + ps.ticker + " trim interval") + '">';
+      svg += '<line x1="' + pL + '" y1="42" x2="' + (W - pR) + '" y2="42" stroke="var(--line-strong)" stroke-width="3" stroke-linecap="round" />';
+      svg += '<text x="' + pL + '" y="65" text-anchor="start" fill="var(--muted)" font-size="10">0%</text>';
+      svg += '<text x="' + (W - pR) + '" y="65" text-anchor="end" fill="var(--muted)" font-size="10">' + maxAxis + '%</text>';
+      if (loD != null && hiD != null && ps.status === "feasible") {
+        const bx1 = toX(loD), bx2 = toX(hiD);
+        svg += '<rect x="' + bx1.toFixed(1) + '" y="33" width="' + Math.max(6, bx2 - bx1).toFixed(1) + '" height="18" rx="4" fill="var(--gain)" fill-opacity="0.34" stroke="var(--gain)" stroke-width="1.6" />';
+        svg += '<text x="' + ((bx1 + bx2) / 2).toFixed(1) + '" y="24" text-anchor="middle" fill="var(--gain)" font-size="10.5" font-weight="700">' + esc(loD.toFixed(2) + "%–" + hiD.toFixed(2) + "%") + '</text>';
+      }
+      if (ps.lower_binding_constraint && ps.lower_binding_constraint.continuous_size != null) {
+        const lx = toX(loD != null ? loD : ps.lower_binding_constraint.continuous_size);
+        svg += '<line x1="' + lx.toFixed(1) + '" y1="28" x2="' + lx.toFixed(1) + '" y2="56" stroke="' + (selectedBoundSide === "lower" ? "var(--accent)" : "var(--gain)") + '" stroke-width="2.2" />';
+        svg += '<circle cx="' + lx.toFixed(1) + '" cy="42" r="5" fill="' + (selectedBoundSide === "lower" ? "var(--accent)" : "var(--gain)") + '" />';
+      }
+      if (ps.upper_binding_constraint && ps.upper_binding_constraint.continuous_size != null) {
+        const ux = toX(hiD != null ? hiD : ps.upper_binding_constraint.continuous_size);
+        svg += '<line x1="' + ux.toFixed(1) + '" y1="28" x2="' + ux.toFixed(1) + '" y2="56" stroke="' + (selectedBoundSide === "upper" ? "var(--accent)" : "var(--warn)") + '" stroke-width="2.2" />';
+        svg += '<circle cx="' + ux.toFixed(1) + '" cy="42" r="5" fill="' + (selectedBoundSide === "upper" ? "var(--accent)" : "var(--warn)") + '" />';
+      }
+      const cx = toX(curSz);
+      svg += '<line x1="' + cx.toFixed(1) + '" y1="26" x2="' + cx.toFixed(1) + '" y2="58" stroke="' + (ps.current_example_feasible ? "var(--gain)" : "var(--loss)") + '" stroke-dasharray="3 2" stroke-width="1.8" />';
+      svg += '<text x="' + cx.toFixed(1) + '" y="74" text-anchor="middle" fill="var(--ink)" font-size="9.5">' + esc((isJa ? "現行 " : "Current ") + curSz.toFixed(2) + "%") + '</text>';
+      const px = toX(pvVal);
+      svg += '<polygon points="' + px.toFixed(1) + ',31 ' + (px + 5).toFixed(1) + ',42 ' + px.toFixed(1) + ',53 ' + (px - 5).toFixed(1) + ',42" fill="var(--accent)" />';
+      svg += '</svg>';
+      h += svg;
+    }
+
+    if (ps.lower_binding_constraint || ps.upper_binding_constraint) {
+      h += '<div class="toolbar">';
+      if (ps.lower_binding_constraint) {
+        const b = ps.lower_binding_constraint;
+        h += '<button type="button" id="mp-bound-lo" class="' + (selectedBoundSide === "lower" ? "active" : "") + '">' +
+          esc((isJa ? "下限制約: " : "Lower edge: ") + b.market_label + " (" + (b.discrete_size != null ? b.discrete_size.toFixed(2) : (b.continuous_size || 0).toFixed(4)) + "%)") + '</button>';
+      }
+      if (ps.upper_binding_constraint) {
+        const b = ps.upper_binding_constraint;
+        h += '<button type="button" id="mp-bound-hi" class="' + (selectedBoundSide === "upper" ? "active" : "") + '">' +
+          esc((isJa ? "上限制約: " : "Upper edge: ") + b.market_label + " (" + (b.discrete_size != null ? b.discrete_size.toFixed(2) : (b.continuous_size || 0).toFixed(4)) + "%)") + '</button>';
+      }
+      h += '</div>';
+      const activeB = selectedBoundSide === "lower" ? ps.lower_binding_constraint : selectedBoundSide === "upper" ? ps.upper_binding_constraint : null;
+      if (activeB) {
+        h += '<div id="mp-bound-detail" style="padding:5px 8px;border:1px solid var(--accent);border-radius:5px;font-size:11px"><strong>' +
+          esc(activeB.market_label + " (" + activeB.rule_label + "):") + '</strong> <code>' + esc(activeB.equation) + '</code></div>';
+      }
+    }
+
+    const refEffects = (ps.current_example_point && ps.current_example_point.per_market_effects) || (ps.recommended_point && ps.recommended_point.per_market_effects) || [];
+    if (ps.preconditions && ps.preconditions.passed && refEffects.length) {
+      const baseW = (ps.preconditions && ps.preconditions.reference_ticker_weight_pct) || 30;
+      const pvW = Math.max(0, baseW * (1 - pvVal / 100));
+      const pvCash = Math.max(0, baseW - pvW);
+      const scaleF = curSz > 1e-9 ? pvVal / curSz : 0;
+      const pvPass = ps.status === "feasible" && loD != null && hiD != null && pvVal + 1e-9 >= loD && pvVal <= hiD + 1e-9;
+      h += '<div class="toolbar" style="align-items:center">' +
+        '<label style="font-size:11.5px">' + esc(isJa ? ps.ticker + " プレビュー (%): " : "Preview " + ps.ticker + " (%): ") +
+        '<input type="number" id="mp-size-num" min="0" max="' + maxAxis + '" step="' + inc + '" value="' + pvVal.toFixed(2) + '" style="width:68px;padding:2px 4px;border-radius:4px;border:1px solid var(--line);background:var(--bg);color:var(--ink)" /></label>' +
+        '<input type="range" id="mp-size-rng" min="0" max="' + maxAxis + '" step="' + inc + '" value="' + Math.min(maxAxis, Math.max(0, pvVal)) + '" aria-label="Preview size slider" style="flex:1 1 110px" />' +
+        (loD != null ? '<button type="button" id="mp-jump-lo">' + esc((isJa ? "最小 " : "Smallest ") + loD.toFixed(2) + "%") + '</button>' : '') +
+        '<button type="button" id="mp-jump-cur">' + esc((isJa ? "現行 " : "Current ") + curSz.toFixed(2) + "%") + '</button>' +
+        '</div>';
+      h += '<div style="font-size:11.5px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">' +
+        '<span class="pill ' + (pvPass ? "gain" : "loss") + '">' + esc(pvVal.toFixed(2) + "%: " + (pvPass ? (isJa ? "全条件適合" : "Meets all limits") : (isJa ? "条件未達" : "Fails limit"))) + '</span>' +
+        '<span><code>' + esc(ps.ticker) + '</code> ' + pvW.toFixed(3) + '% · <code>' + esc(ps.proceeds_ticker) + '</code> ' + pvCash.toFixed(3) + '%</span></div>';
+      h += '<div class="table-wrap"><table><thead><tr><th>' + (isJa ? "市場" : "Market") + '</th><th class="num">' + esc((isJa ? "プレビュー (" : "Preview (") + pvVal.toFixed(2) + "%)") + '</th><th class="num">' + esc((isJa ? "現行 (" : "Current (") + curSz.toFixed(2) + "%)") + '</th></tr></thead><tbody>' +
+        refEffects.map((ef) => {
+          const baseD = ef.baseline_example_delta_reporting != null ? ef.baseline_example_delta_reporting : (ef.delta_reporting || 0);
+          return '<tr><td>' + esc(ef.market_label) + '</td><td class="num"><strong>' + esc(fmtExact(cleanZero(baseD * scaleF), ccy)) + '</strong></td><td class="num">' + esc(fmtExact(cleanZero(baseD), ccy)) + '</td></tr>';
+        }).join("") + '</tbody></table></div>';
+    }
+
+    if (Array.isArray(ps.adjacent_excluded) && ps.adjacent_excluded.length) {
+      h += '<div style="font-size:11px;color:var(--muted)"><strong>' + (isJa ? "境界外の検証: " : "Adjacent excluded: ") + '</strong>' +
+        esc(ps.adjacent_excluded.map((a) => a.size_display + " (" + (a.failed_reasons || []).join("; ") + ")").join(" · ")) + '</div>';
+    }
+
+    if (ps.status === "infeasible" && Array.isArray(ps.relaxation_suggestions) && ps.relaxation_suggestions.length) {
+      h += '<div style="padding:6px 8px;border:1px dashed var(--warn);border-radius:5px;font-size:11.5px"><strong>' +
+        (isJa ? "適合回復のための最小緩和案（自動適用なし）:" : "Smallest single-limit relaxations (not applied automatically):") + '</strong><ul>' +
+        ps.relaxation_suggestions.map((r) => '<li>' + esc(r.explanation) + '</li>').join("") + '</ul></div>';
+    }
+
+    if (ps.multi_market_test_offer) {
+      const of = ps.multi_market_test_offer;
+      h += '<div><button type="button" id="mp-btn-test-size">' +
+        esc(isJa ? pvVal.toFixed(2) + "% を全" + (of.child_market_plans || []).length + "市場でテスト ($0)" : "Test " + pvVal.toFixed(2) + "% in all " + (of.child_market_plans || []).length + " markets ($0)") + '</button></div>';
+      if (showMultiTestPreview) {
+        h += '<div id="mp-test-size-preview" style="padding:7px 9px;border:1px solid var(--accent);border-radius:6px;font-size:11.5px">' +
+          '<strong>' + esc(isJa ? "全市場テストのプレビュー（未実行・$0・元の比較は維持）" : "Multi-market test preview (0 runs created yet · $0 · original comparison kept intact)") + '</strong>' +
+          '<ul>' + (of.child_market_plans || []).map((pl) => '<li><strong>' + esc(pl.market_label) + '</strong> (' + esc(pl.parent_run_id) + ' · locks [' + esc((pl.preserved_locks || []).join(", ")) + '])</li>').join("") + '</ul>' +
+          '<div class="toolbar"><button type="button" class="primary" id="mp-btn-confirm-test-size">' + (isJa ? "確認して全市場で実行 ($0)" : "Confirm & run all markets ($0)") + '</button>' +
+          '<button type="button" id="mp-btn-cancel-test-size">' + (isJa ? "キャンセル" : "Cancel") + '</button></div></div>';
+      }
+    }
+    h += '</div>';
+    return h;
   }
 
   function renderComparisonBridge(spec) {
@@ -920,6 +1048,7 @@
       const matrix = (currentComparison && currentComparison.matrix) || br.matrix || null;
       const ranking = (currentComparison && currentComparison.ranking) || br.ranking || null;
       const thresholdEval = (currentComparison && currentComparison.threshold_evaluation) || br.threshold_evaluation || (matrix && matrix.threshold_evaluation) || null;
+      const positionSizing = (currentComparison && currentComparison.position_sizing) || br.position_sizing || null;
       const staleIds = (currentComparison && currentComparison.stale_or_missing_run_ids) || [];
       const coverageWarnings = (currentComparison && currentComparison.coverage_warnings) || [];
       const orderedRunIds = (currentComparison && currentComparison.ordered_run_ids) || br.ordered_run_ids || [br.baseline_run_id, br.target_run_id];
@@ -962,10 +1091,23 @@
         if (thresholdEval) {
           const st = thresholdEval.overall_status || "incomplete";
           const vCls = st === "pass" ? "gain" : st === "fail" ? "loss" : "warn";
-          const vLbl = st === "pass" ? (isJa ? "条件達成" : "PASS") : st === "fail" ? (isJa ? "上限超過" : "FAIL") : (isJa ? "未完結" : "INCOMPLETE");
-          mHtml += '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface)">' +
-            '<span class="pill ' + vCls + '">' + esc(vLbl) + '</span>' +
-            '<strong>' + esc(thresholdEval.headline) + '</strong></div>';
+          const vLbl = st === "pass" ? (isJa ? "条件達成" : "PASS") : st === "fail" ? (isJa ? "基準未達" : "FAIL") : (isJa ? "未完結" : "INCOMPLETE");
+          const stateBadge = thresholdEval.is_preview
+            ? (isJa ? "プレビュー (v" + (thresholdEval.settings_version || 1) + ")" : "Preview (v" + (thresholdEval.settings_version || 1) + ")")
+            : (isJa ? "保存済 v" + (thresholdEval.settings_version || 1) : "Saved v" + (thresholdEval.settings_version || 1));
+          const chgPills = (thresholdEval.limit_changes || []).filter((c) => c.action !== "unchanged").map((c) =>
+            '<span class="pill" style="border-color:var(--accent)">' + esc(c.action === "updated" ? (c.label + ": " + (c.before_display || "—") + " → " + (c.after_display || "—")) : (c.action + ": " + c.label)) + '</span>'
+          ).join("");
+          const ruleChips = (thresholdEval.rules || []).map((r) =>
+            '<span class="pill">' + esc(r.label + " " + (r.comparator || (String(r.kind).startsWith("max_") ? "<=" : ">=")) + " " + r.threshold_value + (r.currency ? " " + r.currency : "")) +
+            ' <button type="button" data-mp-rm-rule="' + esc(r.rule_id) + '" aria-label="Remove ' + esc(r.label) + '" style="padding:0 4px;margin-left:3px">×</button></span>'
+          ).join("");
+          mHtml += '<div style="display:flex;flex-direction:column;gap:5px;padding:7px 9px;border:1px solid var(--line);border-radius:6px;background:var(--surface)">' +
+            '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px"><span class="pill ' + vCls + '">' + esc(vLbl) + '</span><strong>' + esc(thresholdEval.headline) + '</strong></div>' +
+            '<div class="toolbar"><span class="pill ' + (thresholdEval.is_preview ? "warn" : "gain") + '">' + esc(stateBadge) + '</span>' + ruleChips + chgPills +
+            (thresholdEval.can_undo ? '<button type="button" id="mp-btn-undo-limits">' + (isJa ? "条件を元に戻す" : "Undo limit edit") + '</button>' : '') +
+            ((thresholdEval.rules || []).length ? '<button type="button" id="mp-btn-reset-limits">' + (isJa ? "すべて解除" : "Reset limits") + '</button>' : '') +
+            '</div></div>';
         } else if (matrix && matrix.dominance_summary) {
           mHtml += '<div style="font-size:12px;font-weight:600">' + esc(matrix.dominance_summary) + '</div>';
         }
@@ -975,9 +1117,26 @@
           (matrix ? '<button type="button" id="mp-tab-matrix" class="' + (effSub === "matrix" ? "active" : "") + '">' + (isJa ? "マトリクス" : "Matrix") + '</button>' : '') +
           (ranking ? '<button type="button" id="mp-tab-ranked" class="' + (effSub === "ranked" ? "active" : "") + '">' + (isJa ? "順位表" : "Ranked") + '</button>' : '') +
           ((currentSpec.series && currentSpec.series[0] && currentSpec.series[0].points && currentSpec.series[0].points.length >= 2) ? '<button type="button" id="mp-tab-bars" class="' + (effSub === "bars" ? "active" : "") + '">' + (isJa ? "比較バー" : "Paired Bars") + '</button>' : '') +
+          (matrix ? '<button type="button" id="mp-btn-limits" class="' + (showLimitsForm ? "active" : "") + '">' + (isJa ? "条件を編集 ($0)" : "Edit limits ($0)") + '</button>' : '') +
           '<button type="button" id="mp-btn-math" class="' + (showMathDrawer ? "active" : "") + '">' + (isJa ? "計算根拠 ($0)" : "Show math ($0)") + '</button>' +
           (focusedPairLabel ? '<button type="button" id="mp-btn-return-all">' + (isJa ? "全市場へ戻る" : "Return to all markets") + '</button>' : '') +
           '</div></div>';
+
+        if (showLimitsForm && matrix) {
+          const curFloor = (thresholdEval && thresholdEval.rules || []).find((r) => r.kind === "min_savings" || r.kind === "min_delta_vs_baseline");
+          const curCap = (thresholdEval && thresholdEval.rules || []).find((r) => r.kind === "max_upside_cost" || r.kind === "max_drag_vs_baseline");
+          mHtml += '<div id="mp-limits-form" class="toolbar" style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface)">' +
+            '<label style="font-size:11.5px">' + esc(isJa ? "下落回避下限 (" + currentSpec.reporting_currency + "): " : "Min sell-off saved (" + currentSpec.reporting_currency + "): ") +
+            '<input type="number" min="0" step="any" id="mp-lim-floor" value="' + esc(curFloor ? curFloor.threshold_value : "") + '" style="width:72px" /></label>' +
+            '<label style="font-size:11.5px">' + esc(isJa ? "反発コスト上限 (" + currentSpec.reporting_currency + "): " : "Max rebound cost (" + currentSpec.reporting_currency + "): ") +
+            '<input type="number" min="0" step="any" id="mp-lim-cap" value="' + esc(curCap ? curCap.threshold_value : "") + '" style="width:72px" /></label>' +
+            '<button type="button" class="primary" id="mp-lim-save">' + (isJa ? "保存 ($0)" : "Save ($0)") + '</button>' +
+            '<button type="button" id="mp-lim-preview">' + (isJa ? "プレビュー ($0)" : "Preview ($0)") + '</button></div>';
+        }
+
+        if (positionSizing) {
+          mHtml += renderFeasibleSizingPanel(positionSizing, currentSpec.reporting_currency, isJa);
+        }
 
         if (matrix && matrix.portfolio_effects_by_col && matrix.portfolio_effects_by_col.length) {
           mHtml += renderTradeoffEffectsSvg(matrix, br, thresholdEval, currentSpec.reporting_currency, isJa);
@@ -1090,6 +1249,11 @@
               if (ch.formula) mathLines.push(ch.market_label + " · " + ch.formula);
             });
           }
+          if (positionSizing && Array.isArray(positionSizing.all_bounds)) {
+            positionSizing.all_bounds.forEach((b) => {
+              mathLines.push(b.market_label + " (" + b.rule_label + (b.is_binding ? " [BINDING]" : "") + "): " + b.equation);
+            });
+          }
           mHtml += '<div id="mp-math-drawer" style="padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:11.5px;font-family:var(--mono)">' +
             '<div style="font-family:var(--font);font-weight:600;margin-bottom:4px">' + (isJa ? "計算根拠（全桁精度）" : "Calculation breakdown (full precision)") + '</div>' +
             (mathLines.length ? '<ul>' + mathLines.map((l) => '<li>' + esc(l) + '</li>').join("") + '</ul>' : '<div>—</div>') +
@@ -1109,6 +1273,107 @@
         if (btnInter) btnInter.addEventListener("click", () => { showInteraction = !showInteraction; renderAll(); });
         const btnMath = document.getElementById("mp-btn-math");
         if (btnMath) btnMath.addEventListener("click", () => { showMathDrawer = !showMathDrawer; renderAll(); });
+        const btnLimits = document.getElementById("mp-btn-limits");
+        if (btnLimits) btnLimits.addEventListener("click", () => { showLimitsForm = !showLimitsForm; renderAll(); });
+        const submitLimitForm = (isPv) => {
+          const fEl = document.getElementById("mp-lim-floor");
+          const cEl = document.getElementById("mp-lim-cap");
+          const rules = [];
+          if (fEl && fEl.value.trim() !== "" && Number.isFinite(Number(fEl.value)) && Number(fEl.value) >= 0) {
+            rules.push({ rule_id: "selloff_protection", label: isJa ? "下落時の損失回避下限" : "Minimum sell-off loss avoided", kind: "min_savings", market_role: "selloff", threshold_value: Number(fEl.value), currency: currentSpec.reporting_currency, unit: "reporting_money", enabled: true });
+          }
+          if (cEl && cEl.value.trim() !== "" && Number.isFinite(Number(cEl.value)) && Number(cEl.value) >= 0) {
+            rules.push({ rule_id: "rebound_upside_cap", label: isJa ? "反発時の利益放棄上限" : "Maximum rebound upside given up", kind: "max_upside_cost", market_role: "rebound", threshold_value: Number(cEl.value), currency: currentSpec.reporting_currency, unit: "reporting_money", enabled: true });
+          }
+          if (!rules.length) return;
+          callHostTool("compare_analyses", Object.assign(baseCmpArgs(), {
+            threshold_rules: undefined,
+            threshold_mutation: { op: rules.length === 1 ? "update" : "replace_all", rules, expected_settings_version: thresholdEval ? (thresholdEval.settings_version || 1) : undefined, is_preview: isPv },
+            is_preview: isPv,
+            persist: !isPv
+          }));
+        };
+        const btnLimSave = document.getElementById("mp-lim-save");
+        if (btnLimSave) btnLimSave.addEventListener("click", () => submitLimitForm(false));
+        const btnLimPv = document.getElementById("mp-lim-preview");
+        if (btnLimPv) btnLimPv.addEventListener("click", () => submitLimitForm(true));
+        const btnUndoLim = document.getElementById("mp-btn-undo-limits");
+        if (btnUndoLim) btnUndoLim.addEventListener("click", () => {
+          callHostTool("compare_analyses", Object.assign(baseCmpArgs(), {
+            threshold_rules: undefined,
+            threshold_mutation: { op: "undo", expected_settings_version: thresholdEval ? (thresholdEval.settings_version || 1) : undefined, is_preview: false },
+            persist: true
+          }));
+        });
+        const btnResetLim = document.getElementById("mp-btn-reset-limits");
+        if (btnResetLim) btnResetLim.addEventListener("click", () => {
+          callHostTool("compare_analyses", Object.assign(baseCmpArgs(), {
+            threshold_rules: undefined,
+            threshold_mutation: { op: "clear_all", expected_settings_version: thresholdEval ? (thresholdEval.settings_version || 1) : undefined, is_preview: false },
+            persist: true
+          }));
+        });
+        multiPanel.querySelectorAll("[data-mp-rm-rule]").forEach((btnRm) => {
+          btnRm.addEventListener("click", () => {
+            const rid = btnRm.getAttribute("data-mp-rm-rule");
+            if (!rid) return;
+            callHostTool("compare_analyses", Object.assign(baseCmpArgs(), {
+              threshold_rules: undefined,
+              threshold_mutation: { op: "remove", rule_id: rid, expected_settings_version: thresholdEval ? (thresholdEval.settings_version || 1) : undefined, is_preview: false },
+              persist: true
+            }));
+          });
+        });
+        const bindBound = (id, side) => {
+          const el = document.getElementById(id);
+          if (el) el.addEventListener("click", () => { selectedBoundSide = selectedBoundSide === side ? null : side; renderAll(); });
+        };
+        bindBound("mp-bound-lo", "lower");
+        bindBound("mp-bound-hi", "upper");
+        const numIn = document.getElementById("mp-size-num");
+        if (numIn) numIn.addEventListener("change", () => {
+          const v = Number(numIn.value);
+          if (Number.isFinite(v) && v >= 0 && v <= 100) { previewSizeVal = v; renderAll(); }
+        });
+        const rngIn = document.getElementById("mp-size-rng");
+        if (rngIn) rngIn.addEventListener("input", () => {
+          const v = Number(rngIn.value);
+          if (Number.isFinite(v)) { previewSizeVal = v; renderAll(); }
+        });
+        const jLo = document.getElementById("mp-jump-lo");
+        if (jLo && positionSizing && positionSizing.discrete_min != null) jLo.addEventListener("click", () => { previewSizeVal = positionSizing.discrete_min; renderAll(); });
+        const jCur = document.getElementById("mp-jump-cur");
+        if (jCur && positionSizing && positionSizing.current_example_size != null) jCur.addEventListener("click", () => { previewSizeVal = positionSizing.current_example_size; renderAll(); });
+        const btnTestSz = document.getElementById("mp-btn-test-size");
+        if (btnTestSz) btnTestSz.addEventListener("click", () => { showMultiTestPreview = !showMultiTestPreview; renderAll(); });
+        const btnCancelSz = document.getElementById("mp-btn-cancel-test-size");
+        if (btnCancelSz) btnCancelSz.addEventListener("click", () => { showMultiTestPreview = false; renderAll(); });
+        const btnConfirmSz = document.getElementById("mp-btn-confirm-test-size");
+        if (btnConfirmSz && positionSizing && positionSizing.multi_market_test_offer) {
+          btnConfirmSz.addEventListener("click", () => {
+            const of = positionSizing.multi_market_test_offer;
+            const pv = previewSizeVal != null ? previewSizeVal : of.size_value;
+            const baseW = (positionSizing.preconditions && positionSizing.preconditions.reference_ticker_weight_pct) || 30;
+            const nextTkW = Math.max(0, baseW * (1 - pv / 100)) / 100;
+            const nextCashW = Math.max(0, (baseW / 100) - nextTkW);
+            const weights = Object.assign({}, of.proposed_weights);
+            weights[of.ticker] = Number(nextTkW.toFixed(6));
+            weights[of.proceeds_ticker] = Number(nextCashW.toFixed(6));
+            const pIds = (of.child_market_plans || []).map((pl) => pl.parent_run_id);
+            showMultiTestPreview = false;
+            callHostTool("rerun_analysis", {
+              run_id: pIds[0] || br.baseline_run_id,
+              mode: "test_size_across_markets",
+              comparison_id: of.preserves_comparison_id || br.comparison_id,
+              parent_run_ids: pIds,
+              proposed_weights: weights,
+              size_label: "Trim " + of.ticker + " " + pv.toFixed(2) + "%",
+              reporting_currency: currentSpec.reporting_currency,
+              request_id: "size_" + of.ticker + "_" + pv.toFixed(2),
+              language: isJa ? "ja" : "en"
+            });
+          });
+        }
         const btnRet = document.getElementById("mp-btn-return-all");
         if (btnRet) {
           btnRet.addEventListener("click", () => {
@@ -1298,6 +1563,7 @@
       const br = currentSpec.comparison_bridge;
       const matrix = (currentComparison && currentComparison.matrix) || br.matrix || null;
       const thresholdEval = (currentComparison && currentComparison.threshold_evaluation) || br.threshold_evaluation || (matrix && matrix.threshold_evaluation) || null;
+      const positionSizing = (currentComparison && currentComparison.position_sizing) || br.position_sizing || null;
       lines.push(
         "# comparison_id," + JSON.stringify(br.comparison_id || ""),
         "# baseline," + JSON.stringify((br.baseline_label || "") + " (" + (br.baseline_run_id || "") + ")"),
@@ -1315,10 +1581,14 @@
         });
       }
       if (thresholdEval) {
-        lines.push("# threshold_status," + JSON.stringify(thresholdEval.overall_status) + "," + JSON.stringify(thresholdEval.headline || ""));
+        lines.push("# threshold_status," + JSON.stringify(thresholdEval.overall_status) + "," + JSON.stringify(thresholdEval.is_preview ? "preview" : ("saved_v" + (thresholdEval.settings_version || 1))) + "," + JSON.stringify(thresholdEval.headline || ""));
         (thresholdEval.checks || []).forEach((ch) => {
           lines.push("# threshold_check," + JSON.stringify(ch.market_label) + "," + JSON.stringify(ch.label || "") + "," + JSON.stringify(ch.status) + "," + JSON.stringify(ch.observed_display || "") + "," + JSON.stringify(ch.margin_display || ""));
         });
+      }
+      const ps = (currentComparison && currentComparison.position_sizing) || br.position_sizing || null;
+      if (ps) {
+        lines.push("# feasible_sizing," + JSON.stringify(ps.status) + "," + JSON.stringify(ps.discrete_min != null ? ps.discrete_min : "") + "," + JSON.stringify(ps.discrete_max != null ? ps.discrete_max : "") + "," + JSON.stringify(ps.headline || ""));
       }
     }
     lines.push(currentSpec.table_columns.join(","));

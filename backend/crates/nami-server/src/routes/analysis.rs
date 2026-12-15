@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 
 use nami_core::analysis::{
     AnalysisChartSpec, AnalysisChartType, AnalysisComparisonResponse, AnalysisOperationKind,
-    AnalysisRunRecord, AskAnalysisResponse, ComparisonThresholdRule, ANALYSIS_CATALOG_VERSION,
+    AnalysisRunRecord, AskAnalysisResponse, ComparisonThresholdRule, PositionSizingRequest,
+    ThresholdRuleMutation, ANALYSIS_CATALOG_VERSION,
 };
 use nami_core::wealth::UnifiedPortfolioSelector;
 use nami_llm::{
@@ -24,11 +25,11 @@ use nami_llm::{
 use crate::analysis_service::{
     ask_analysis, branch_from_heatmap_cell, branch_stress_run_with_request_id,
     build_chart_spec_for_run_with_baseline, compare_analysis_runs_impl, complete_matrix_cell_run,
-    create_analysis_run, execute_review_and_rerun, generate_sensitivity_heatmap_run,
-    get_cached_analysis_run, load_reconciled_thread_with_runs, load_thread_runs,
-    mutate_thread_atomic, refresh_analysis_run, replay_analysis_run, resolve_comparison_view,
-    upsert_thread_comparison, AskAnalysisInput, BranchCellOutcome, CreateAnalysisRunInput,
-    ResolveComparisonInput, DEFAULT_ANALYSIS_OWNER,
+    create_analysis_run, execute_multi_market_size_test, execute_review_and_rerun,
+    generate_sensitivity_heatmap_run, get_cached_analysis_run, load_reconciled_thread_with_runs,
+    load_thread_runs, mutate_thread_atomic, refresh_analysis_run, replay_analysis_run,
+    resolve_comparison_view, upsert_thread_comparison, AskAnalysisInput, BranchCellOutcome,
+    CreateAnalysisRunInput, ResolveComparisonInput, DEFAULT_ANALYSIS_OWNER,
 };
 use crate::context::RequestContext;
 use crate::errors::{map_run_error, map_store_error, ApiError, AppJson};
@@ -247,6 +248,14 @@ struct VisualizeBody {
     #[serde(default)]
     threshold_rules: Option<Vec<ComparisonThresholdRule>>,
     #[serde(default)]
+    threshold_mutation: Option<ThresholdRuleMutation>,
+    #[serde(default)]
+    sizing_request: Option<PositionSizingRequest>,
+    #[serde(default)]
+    expected_settings_version: Option<u64>,
+    #[serde(default)]
+    is_preview: bool,
+    #[serde(default)]
     language: Option<String>,
     #[serde(default)]
     compare_run_ids: Vec<String>,
@@ -290,6 +299,10 @@ async fn visualize_analysis_handler(
                 sort_metric: body.sort_metric,
                 asks_why_interaction: false,
                 threshold_rules: body.threshold_rules,
+                threshold_mutation: body.threshold_mutation,
+                sizing_request: body.sizing_request,
+                expected_settings_version: body.expected_settings_version,
+                is_preview: body.is_preview,
                 language: body.language,
                 persist: false,
             },
@@ -440,6 +453,14 @@ struct RerunBody {
     mode: String,
     #[serde(default)]
     portfolio_source_run_id: Option<String>,
+    #[serde(default)]
+    comparison_id: Option<String>,
+    #[serde(default)]
+    parent_run_ids: Vec<String>,
+    #[serde(default)]
+    proposed_weights: IndexMap<String, f64>,
+    #[serde(default)]
+    size_label: Option<String>,
     #[serde(default)]
     reporting_currency: Option<String>,
     #[serde(default)]
@@ -698,6 +719,30 @@ async fn rerun_analysis_handler(
                 }))),
             }
         }
+        "test_size_across_markets" => {
+            let outcome = execute_multi_market_size_test(
+                &state,
+                DEFAULT_ANALYSIS_OWNER,
+                body.comparison_id.as_deref(),
+                &body.parent_run_ids,
+                &body.proposed_weights,
+                body.size_label.as_deref().unwrap_or("Candidate size"),
+                body.request_id.as_deref(),
+                body.reporting_currency.as_deref(),
+                lang,
+            )
+            .await?;
+            Ok(Json(json!({
+                "operation_kind": "branch",
+                "original_comparison_id": outcome.original_comparison_id,
+                "new_comparison": outcome.new_comparison,
+                "created_runs": outcome.created_runs,
+                "idempotent_hits": outcome.idempotent_hits,
+                "partial_failures": outcome.partial_failures,
+                "summary_markdown": outcome.summary_markdown,
+                "actual_cost_usd": 0.0,
+            })))
+        }
         "refresh" => {
             let (refreshed, diff) =
                 refresh_analysis_run(&state, DEFAULT_ANALYSIS_OWNER, &parent, lang).await?;
@@ -709,7 +754,7 @@ async fn rerun_analysis_handler(
             })))
         }
         other => Err(ApiError::unprocessable(format!(
-            "Unsupported rerun mode '{other}'. Valid modes: replay, branch, branch_from_cell, complete_matrix_cell, heatmap, review_and_rerun, refresh."
+            "Unsupported rerun mode '{other}'. Valid modes: replay, branch, branch_from_cell, complete_matrix_cell, test_size_across_markets, heatmap, review_and_rerun, refresh."
         ))),
     }
 }
@@ -760,6 +805,14 @@ struct CompareBody {
     #[serde(default)]
     threshold_rules: Option<Vec<ComparisonThresholdRule>>,
     #[serde(default)]
+    threshold_mutation: Option<ThresholdRuleMutation>,
+    #[serde(default)]
+    sizing_request: Option<PositionSizingRequest>,
+    #[serde(default)]
+    expected_settings_version: Option<u64>,
+    #[serde(default)]
+    is_preview: bool,
+    #[serde(default)]
     language: Option<String>,
 }
 
@@ -793,6 +846,10 @@ async fn compare_analyses_handler(
             sort_metric: body.sort_metric,
             asks_why_interaction: body.asks_why_interaction,
             threshold_rules: body.threshold_rules,
+            threshold_mutation: body.threshold_mutation,
+            sizing_request: body.sizing_request,
+            expected_settings_version: body.expected_settings_version,
+            is_preview: body.is_preview,
             language: body.language,
             persist: body.persist,
         },

@@ -12,22 +12,23 @@ use nami_core::analysis::{
     AnalysisRunSummary, AssumptionDiffRow, ChartDataPoint, ChartSeries, ComparisonBreakdownView,
     ComparisonBridgeChartMeta, ComparisonBridgeRow, ComparisonComparability, ComparisonFactorTerm,
     ComparisonMatrixView, ComparisonRankingSummary, ComparisonThresholdRule, MissingCaseOffer,
-    PersistedComparisonView, TraceableCalculationRow, TraceableFact, WaterfallBarPoint,
-    ANALYSIS_CHART_SPEC_VERSION,
+    PersistedComparisonView, PositionSizingRequest, ThresholdRuleChangeSummary,
+    TraceableCalculationRow, TraceableFact, WaterfallBarPoint, ANALYSIS_CHART_SPEC_VERSION,
 };
 use nami_core::portfolio::is_usd_cash_ticker;
 use nami_core::universe::factor_by_name;
 use serde_json::Value;
 
 use crate::analysis_matrix::{
-    build_distinguishable_labels_with_ref, build_matched_matrix_with_options,
+    build_distinguishable_labels_with_ref, build_matched_matrix_with_context,
     build_multi_case_headline_markdown, build_ranking_summary_with_ref,
-    holdings_economically_equal, shocks_economically_equal,
+    holdings_economically_equal, shocks_economically_equal, ThresholdEvalContext,
 };
 use crate::analysis_service::{
     build_chart_spec_for_run, build_provenance, format_factor_val, format_money,
     format_signed_money, make_opaque_id, translate_run_amount,
 };
+use crate::analysis_sizing::compute_feasible_position_size;
 use crate::errors::ApiError;
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,13 @@ pub struct CompareRequestOptions {
     pub sort_metric: Option<String>,
     pub asks_why_interaction: bool,
     pub threshold_rules: Vec<ComparisonThresholdRule>,
+    pub limit_changes: Vec<ThresholdRuleChangeSummary>,
+    pub settings_version: u64,
+    pub previous_threshold_rules: Vec<ComparisonThresholdRule>,
+    pub previous_settings_version: Option<u64>,
+    pub is_preview: bool,
+    pub source_comparison_id: Option<String>,
+    pub sizing_request: Option<PositionSizingRequest>,
     pub stale_or_missing_run_ids: Vec<String>,
     pub lang: String,
 }
@@ -73,6 +81,13 @@ impl Default for CompareRequestOptions {
             sort_metric: None,
             asks_why_interaction: false,
             threshold_rules: Vec::new(),
+            limit_changes: Vec::new(),
+            settings_version: 1,
+            previous_threshold_rules: Vec::new(),
+            previous_settings_version: None,
+            is_preview: false,
+            source_comparison_id: None,
+            sizing_request: None,
             stale_or_missing_run_ids: Vec::new(),
             lang: "en".to_string(),
         }
@@ -1316,6 +1331,7 @@ fn build_change_waterfall_chart(
             matrix: None,
             ranking: None,
             threshold_evaluation: None,
+            position_sizing: None,
             missing_case_offers: Vec::new(),
         })),
         table_columns: vec![
@@ -1410,8 +1426,21 @@ pub fn compute_comparison_set(
     } else {
         None
     };
-    let matrix =
-        build_matched_matrix_with_options(&deduped, ref_id, &opts.threshold_rules, &ccy, lang);
+    let eval_ctx = ThresholdEvalContext {
+        limit_changes: &opts.limit_changes,
+        settings_version: opts.settings_version.max(1),
+        is_preview: opts.is_preview,
+        can_undo: opts.previous_settings_version.is_some()
+            && opts.previous_threshold_rules != opts.threshold_rules,
+    };
+    let matrix = build_matched_matrix_with_context(
+        &deduped,
+        ref_id,
+        &opts.threshold_rules,
+        &eval_ctx,
+        &ccy,
+        lang,
+    );
     let resolved_mode = opts.comparison_mode.clone().unwrap_or_else(|| {
         if let Some(ref m) = matrix {
             if m.rows.len() == 2 && m.cols.len() == 2 {
@@ -1520,8 +1549,21 @@ pub fn compute_ordered_comparison(
     } else {
         None
     };
-    let matrix =
-        build_matched_matrix_with_options(&full_set, ref_id, &opts.threshold_rules, &ccy, lang);
+    let eval_ctx = ThresholdEvalContext {
+        limit_changes: &opts.limit_changes,
+        settings_version: opts.settings_version.max(1),
+        is_preview: opts.is_preview,
+        can_undo: opts.previous_settings_version.is_some()
+            && opts.previous_threshold_rules != opts.threshold_rules,
+    };
+    let matrix = build_matched_matrix_with_context(
+        &full_set,
+        ref_id,
+        &opts.threshold_rules,
+        &eval_ctx,
+        &ccy,
+        lang,
+    );
     compute_ordered_comparison_inner(baseline_in, target_in, &full_set, opts, ranking, matrix)
 }
 
@@ -1963,6 +2005,42 @@ fn compute_ordered_comparison_inner(
         make_opaque_id("ancmp", &id_seed)
     });
 
+    // Compute deterministic feasible position sizing whenever explicitly requested OR
+    // whenever a matched matrix has active user-defined threshold rules ($0, pure pinned arithmetic).
+    let position_sizing = if let Some(ref m) = matrix {
+        if let Some(ref sreq) = opts.sizing_request {
+            Some(Box::new(compute_feasible_position_size(
+                full_ordered_set,
+                m,
+                &opts.threshold_rules,
+                sreq,
+                Some(&comparison_id),
+                &ccy,
+                lang,
+            )))
+        } else if !opts.threshold_rules.is_empty() {
+            let default_req = PositionSizingRequest::default();
+            let res = compute_feasible_position_size(
+                full_ordered_set,
+                m,
+                &opts.threshold_rules,
+                &default_req,
+                Some(&comparison_id),
+                &ccy,
+                lang,
+            );
+            if res.preconditions.passed {
+                Some(Box::new(res))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let active_factors_view = if opts.factor_method == "shapley" {
         factors_shapley_breakdown
             .as_ref()
@@ -2032,6 +2110,35 @@ fn compute_ordered_comparison_inner(
         .filter(|m| *m != "smallest_loss")
         .map(|m| format!("&cmp_metric={m}"))
         .unwrap_or_default();
+    let preview_query = if opts.is_preview {
+        let encoded_rules: Vec<String> = opts
+            .threshold_rules
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| {
+                format!(
+                    "{}:{}:{}:{}",
+                    r.kind,
+                    r.market_role.as_deref().unwrap_or("all"),
+                    r.threshold_value,
+                    r.currency.as_deref().unwrap_or(&ccy)
+                )
+            })
+            .collect();
+        if encoded_rules.is_empty() {
+            "&preview=1".to_string()
+        } else {
+            format!("&preview=1&limits={}", encoded_rules.join(","))
+        }
+    } else {
+        String::new()
+    };
+    let sizing_query = opts
+        .sizing_request
+        .as_ref()
+        .and_then(|s| s.preview_size)
+        .map(|v| format!("&size_preview={v:.4}"))
+        .unwrap_or_default();
     for ch in [&mut holdings_chart, &mut factors_chart] {
         ch.compared_run_ids = ordered_run_ids.clone();
         if !runs_query.is_empty() {
@@ -2042,6 +2149,12 @@ fn compute_ordered_comparison_inner(
         }
         if !metric_query.is_empty() {
             ch.deep_link_path.push_str(&metric_query);
+        }
+        if !preview_query.is_empty() {
+            ch.deep_link_path.push_str(&preview_query);
+        }
+        if !sizing_query.is_empty() {
+            ch.deep_link_path.push_str(&sizing_query);
         }
         if let Some(br) = ch.comparison_bridge.as_mut() {
             if full_ordered_set.len() >= 3 {
@@ -2058,6 +2171,7 @@ fn compute_ordered_comparison_inner(
             br.matrix = matrix.clone().map(Box::new);
             br.ranking = ranking.clone().map(Box::new);
             br.threshold_evaluation = threshold_evaluation.clone();
+            br.position_sizing = position_sizing.clone();
             br.missing_case_offers = missing_case_offers.clone();
         }
         if let Some(ser) = ch.series.first_mut() {
@@ -2144,11 +2258,15 @@ fn compute_ordered_comparison_inner(
         &ccy,
         lang,
     );
-    let md = if multi_prefix.is_empty() {
-        pair_md
+    let sizing_prefix = if opts.sizing_request.is_some() {
+        position_sizing
+            .as_ref()
+            .map(|ps| format!("{}\n", ps.summary_markdown))
+            .unwrap_or_default()
     } else {
-        format!("{multi_prefix}{pair_md}")
+        String::new()
     };
+    let md = format!("{sizing_prefix}{multi_prefix}{pair_md}");
 
     // Build strictly currency-consistent TraceableFacts
     let mut facts = Vec::new();
@@ -2341,6 +2459,13 @@ fn compute_ordered_comparison_inner(
         expand_other: opts.expand_other,
         selected_mark_id: opts.selected_mark_id.clone(),
         chart_version: 1,
+        settings_version: opts.settings_version.max(1),
+        previous_threshold_rules: opts.previous_threshold_rules.clone(),
+        previous_settings_version: opts.previous_settings_version,
+        is_preview: opts.is_preview,
+        source_comparison_id: opts.source_comparison_id.clone(),
+        preview_sizing_value: opts.sizing_request.as_ref().and_then(|s| s.preview_size),
+        preview_sizing_unit: opts.sizing_request.as_ref().map(|s| s.size_unit.clone()),
         created_at: now,
         updated_at: now,
     };
@@ -2456,6 +2581,7 @@ fn compute_ordered_comparison_inner(
         ranking: ranking.map(Box::new),
         matrix: matrix.map(Box::new),
         threshold_evaluation,
+        position_sizing,
         coverage_warnings,
         missing_case_offers,
         stale_or_missing_run_ids: opts.stale_or_missing_run_ids.clone(),

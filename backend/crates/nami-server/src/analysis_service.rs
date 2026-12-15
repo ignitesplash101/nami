@@ -19,9 +19,9 @@ use nami_core::analysis::{
     AnalysisRunRecord, AnalysisThreadRecord, AnalysisTurn, AskAnalysisResponse, AssumptionDiffRow,
     ChartDataPoint, ChartProvenance, ChartSeries, ClarificationOption, ClarificationPrompt,
     ComparisonThresholdRule, FxLegMetadata, FxSnapshotMetadata, PersistedComparisonView,
-    ReplayVerificationResult, ScatterPoint, SelectionContext, SensitivityHeatmapCell,
-    SensitivityHeatmapGrid, TraceableCalculationRow, TraceableFact, WaterfallBarPoint,
-    ANALYSIS_CHART_SPEC_VERSION,
+    PositionSizingRequest, ReplayVerificationResult, ScatterPoint, SelectionContext,
+    SensitivityHeatmapCell, SensitivityHeatmapGrid, ThresholdRuleMutation, TraceableCalculationRow,
+    TraceableFact, WaterfallBarPoint, ANALYSIS_CHART_SPEC_VERSION,
 };
 use nami_core::calendar::latest_market_date;
 use nami_core::disclaimers::DISCLAIMER_SHORT;
@@ -44,7 +44,8 @@ use crate::analysis_compare::{
     explain_single_run_ranked, CompareRequestOptions,
 };
 use crate::analysis_matrix::{
-    build_matched_matrix, holdings_economically_equal, shocks_economically_equal,
+    apply_threshold_mutation, build_matched_matrix, holdings_economically_equal,
+    shocks_economically_equal,
 };
 use crate::analysis_nl::{
     detect_language, parse_analysis_prompt, resolve_canonical_scenario_match, ScenarioMatch,
@@ -4116,6 +4117,392 @@ pub async fn complete_matrix_cell_run(
     })
 }
 
+/// Outcome of executing a candidate position size across all matched markets ($0 engine runs).
+/// Keeps the original saved comparison intact and reports partial failures transparently.
+#[derive(Debug, Clone, Serialize)]
+pub struct MultiMarketSizeTestOutcome {
+    pub original_comparison_id: Option<String>,
+    pub new_comparison: Option<Box<AnalysisComparisonResponse>>,
+    pub created_runs: Vec<AnalysisRunRecord>,
+    pub idempotent_hits: usize,
+    pub partial_failures: Vec<String>,
+    pub summary_markdown: String,
+    pub actual_cost_usd: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_multi_market_size_test(
+    state: &AppState,
+    owner_id: &str,
+    comparison_id: Option<&str>,
+    parent_run_ids: &[String],
+    proposed_weights: &IndexMap<String, f64>,
+    size_label: &str,
+    request_id: Option<&str>,
+    reporting_currency: Option<&str>,
+    lang: &str,
+) -> std::result::Result<MultiMarketSizeTestOutcome, ApiError> {
+    if proposed_weights.is_empty() {
+        return Err(ApiError::bad_request(
+            "test_size_across_markets requires non-empty proposed_weights.",
+        ));
+    }
+    let mut active_rules: Vec<ComparisonThresholdRule> = Vec::new();
+    let mut ref_run_id_opt: Option<String> = None;
+    let mut eff_ccy = reporting_currency.map(str::to_string);
+    let mut base_parents: Vec<AnalysisRunRecord> = Vec::new();
+
+    if !parent_run_ids.is_empty() {
+        for pid in parent_run_ids {
+            if let Some(r) = get_cached_analysis_run(state, owner_id, pid).await? {
+                if !base_parents.iter().any(|x| x.run_id == r.run_id) {
+                    base_parents.push(r);
+                }
+            }
+        }
+    }
+    if let Some(cid) = comparison_id {
+        let orig_cmp = resolve_comparison_view(
+            state,
+            owner_id,
+            ResolveComparisonInput {
+                comparison_id: Some(cid.to_string()),
+                reporting_currency: eff_ccy.clone(),
+                language: Some(lang.to_string()),
+                persist: false,
+                ..Default::default()
+            },
+        )
+        .await?;
+        if let Some(ref pv) = orig_cmp.persisted_view {
+            active_rules = pv.threshold_rules.clone();
+            ref_run_id_opt = pv.reference_run_id.clone();
+            if eff_ccy.is_none() {
+                eff_ccy = Some(pv.reporting_currency.clone());
+            }
+        }
+        if base_parents.is_empty() {
+            if let Some(ref m) = orig_cmp.matrix {
+                for ci in 0..m.cols.len() {
+                    if let Some(rid) = m
+                        .cells
+                        .iter()
+                        .find(|c| c.row_idx == 0 && c.col_idx == ci && c.status == "present")
+                        .and_then(|c| c.run_id.as_deref())
+                    {
+                        if let Some(r) = get_cached_analysis_run(state, owner_id, rid).await? {
+                            if !base_parents.iter().any(|x| x.run_id == r.run_id) {
+                                base_parents.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if base_parents.is_empty() {
+        return Err(ApiError::not_found(
+            "No parent market runs found to test the proposed position size.",
+        ));
+    }
+
+    let analysis_id = base_parents[0].analysis_id.clone();
+    let existing_runs = state
+        .store
+        .list_analysis_runs(owner_id, Some(&analysis_id))
+        .await
+        .map_err(map_store_error)?;
+
+    let mut created_runs: Vec<AnalysisRunRecord> = Vec::new();
+    let mut idempotent_hits = 0usize;
+    let mut partial_failures: Vec<String> = Vec::new();
+
+    for parent in &base_parents {
+        let sub_req_id = request_id.map(|r| format!("{r}:{}", parent.run_id));
+        let req_fp = compute_request_fingerprint(
+            "test_size_across_markets",
+            &parent.run_id,
+            None,
+            &parent.factor_shocks,
+            proposed_weights,
+            &parent.locked_factors,
+            parent.completion_enabled.unwrap_or(false),
+            None,
+            &[],
+            parent.effective_pricing_date.as_deref(),
+            parent.effective_factor_date.as_deref(),
+        );
+
+        // 1. Check request_id deduplication + conflict protection
+        if let Some(ref srid) = sub_req_id {
+            if let Some(existing) = existing_runs
+                .iter()
+                .find(|r| r.request_id.as_deref() == Some(srid.as_str()))
+            {
+                if existing.request_fingerprint.as_deref() == Some(req_fp.as_str())
+                    || (holdings_economically_equal(&existing.holdings_weights, proposed_weights)
+                        && shocks_economically_equal(
+                            &existing.factor_shocks,
+                            &parent.factor_shocks,
+                        ))
+                {
+                    idempotent_hits += 1;
+                    created_runs.push(existing.clone());
+                    continue;
+                }
+                return Err(ApiError::conflict(format!(
+                    "Request ID '{srid}' was already used for different financial inputs on run '{}'.",
+                    existing.run_id
+                )));
+            }
+        }
+
+        // 2. Check existing identical child in thread (deduplicate repeats cleanly!)
+        if let Some(existing) = existing_runs.iter().find(|r| {
+            r.parent_run_id.as_deref() == Some(parent.run_id.as_str())
+                && holdings_economically_equal(&r.holdings_weights, proposed_weights)
+                && shocks_economically_equal(&r.factor_shocks, &parent.factor_shocks)
+                && r.effective_pricing_date == parent.effective_pricing_date
+        }) {
+            idempotent_hits += 1;
+            created_runs.push(existing.clone());
+            continue;
+        }
+
+        // 3. Build portfolio & run quantitative engine ($0, preserving parent locks & dates!)
+        let mut norm_weights = IndexMap::new();
+        for (k, &v) in proposed_weights {
+            if v.abs() > 1e-8 {
+                norm_weights.insert(k.clone(), v);
+            }
+        }
+        let pf = match Portfolio::new(
+            parent.scope_label.clone(),
+            format!("Multi-market size test ({size_label})"),
+            norm_weights.clone(),
+            parent.benchmark_ticker.clone(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                partial_failures.push(format!("{}: invalid weights ({e})", parent.branch_label));
+                continue;
+            }
+        };
+        let pinned_date = parent
+            .effective_pricing_date
+            .as_deref()
+            .or(parent.requested_as_of_date.as_deref())
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+        let outcome = match Box::pin(evaluate_shocks_for_portfolio(
+            &state.deps,
+            &pf,
+            &parent.factor_shocks,
+            None,
+            parent.completion_enabled.unwrap_or(false),
+            4.0,
+            pinned_date,
+        ))
+        .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                partial_failures.push(format!("{}: engine error ({e:?})", parent.branch_label));
+                continue;
+            }
+        };
+
+        let mut diff = Vec::new();
+        let mut all_tks: Vec<String> = parent
+            .holdings_weights
+            .keys()
+            .chain(norm_weights.keys())
+            .cloned()
+            .collect();
+        all_tks.sort();
+        all_tks.dedup();
+        for tk in all_tks {
+            let wb = parent.holdings_weights.get(&tk).copied().unwrap_or(0.0);
+            let wa = norm_weights.get(&tk).copied().unwrap_or(0.0);
+            if (wa - wb).abs() > 1e-6 {
+                diff.push(AssumptionDiffRow {
+                    key: tk.clone(),
+                    label: format!("{tk} weight (hypothetical {size_label})"),
+                    unit: "weight".to_string(),
+                    before: Some(wb),
+                    after: Some(wa),
+                    delta: Some(wa - wb),
+                    before_display: format!("{:.3}%", wb * 100.0),
+                    after_display: format!("{:.3}%", wa * 100.0),
+                    locked: false,
+                    source: "test_size_across_markets".to_string(),
+                });
+            }
+        }
+
+        let run_id = make_opaque_id("anrun", &format!("{}:size:{size_label}", parent.run_id));
+        let mut next_payload = parent.payload.clone();
+        if let Some(obj) = next_payload.as_object_mut() {
+            obj.insert("portfolio_pnl".to_string(), json!(outcome.pnl));
+            obj.insert(
+                "ticker_betas_rel".to_string(),
+                json!(outcome.ticker_betas_rel),
+            );
+        }
+        let mut child = AnalysisRunRecord {
+            run_id,
+            analysis_id: parent.analysis_id.clone(),
+            parent_run_id: Some(parent.run_id.clone()),
+            owner_id: owner_id.to_string(),
+            branch_label: format!("{size_label} · {}", parent.branch_label),
+            operation_kind: AnalysisOperationKind::Branch,
+            analysis_kind: AnalysisKind::WhatIf,
+            scope_label: parent.scope_label.clone(),
+            selector: parent.selector.clone(),
+            resolved_positions: parent.resolved_positions.clone(),
+            holdings_weights: norm_weights.clone(),
+            holdings_basis: parent.holdings_basis.clone(),
+            nav_reporting: parent.nav_reporting,
+            reporting_currency: parent.reporting_currency.clone(),
+            fx_rates_to_reporting: parent.fx_rates_to_reporting.clone(),
+            fx_snapshot: parent.fx_snapshot.clone(),
+            request_id: sub_req_id,
+            request_fingerprint: request_id.map(|_| req_fp),
+            data_complete: parent.data_complete,
+            excluded_balance_count: parent.excluded_balance_count,
+            requested_as_of_date: parent.requested_as_of_date.clone(),
+            effective_pricing_date: parent.effective_pricing_date.clone(),
+            effective_fx_date: parent.effective_fx_date.clone(),
+            effective_factor_date: Some(outcome.factor_date.clone()),
+            effective_factor_observation_end: Some(outcome.factor_date.clone()),
+            completion_enabled: parent.completion_enabled,
+            horizon_label: parent.horizon_label.clone(),
+            benchmark_ticker: parent.benchmark_ticker.clone(),
+            factor_shocks: parent.factor_shocks.clone(),
+            factor_units: parent.factor_units.clone(),
+            locked_factors: parent.locked_factors.clone(),
+            assumptions_summary: vec![format!(
+                "Multi-market size test ({size_label}) from parent {} (locks preserved: [{}])",
+                parent.run_id,
+                parent.locked_factors.join(", ")
+            )],
+            assumption_diff: diff,
+            model_version: NAMI_ENGINE_VERSION.to_string(),
+            seed: None,
+            sampler_version: None,
+            seed_exact: true,
+            cache_key: None,
+            input_pin_hash: compute_input_pin_hash(
+                &norm_weights,
+                &parent.factor_shocks,
+                parent.effective_pricing_date.as_deref(),
+                Some(&outcome.factor_date),
+                &parent.reporting_currency,
+                AnalysisKind::WhatIf,
+            ),
+            run_manifest: parent.run_manifest.clone(),
+            coverage: parent.coverage.clone(),
+            warnings: parent.warnings.clone(),
+            payload: next_payload,
+            default_chart_id: None,
+            charts: Vec::new(),
+            reviews: Vec::new(),
+            created_at: Utc::now(),
+            expires_at: Some(Utc::now() + ChronoDuration::days(ANALYSIS_RUN_TTL_DAYS)),
+        };
+        let wf = build_chart_spec_for_run(
+            &child,
+            AnalysisChartType::PnlWaterfall,
+            Some(&child.reporting_currency),
+            Some(8),
+            Some("holding"),
+            None,
+            lang,
+            &[],
+        );
+        child.default_chart_id = Some(wf.chart_id.clone());
+        child.charts = vec![wf];
+        save_and_cache_run(state, &child).await?;
+        register_run_in_thread_atomic(state, owner_id, &child, false).await?;
+        created_runs.push(child);
+    }
+
+    // Build a NEW comparison (never overwriting the original saved 6-case comparison!)
+    let mut cmp_runs: Vec<AnalysisRunRecord> = Vec::new();
+    for p in &base_parents {
+        cmp_runs.push(p.clone());
+    }
+    for c in &created_runs {
+        cmp_runs.push(c.clone());
+    }
+    let new_comparison = if cmp_runs.len() >= 2 {
+        let cmp = compute_comparison_set(
+            &cmp_runs,
+            None,
+            None,
+            &CompareRequestOptions {
+                display_currency: eff_ccy.clone(),
+                comparison_mode: Some("matrix".to_string()),
+                reference_run_id: ref_run_id_opt,
+                threshold_rules: active_rules,
+                lang: lang.to_string(),
+                ..Default::default()
+            },
+        )?;
+        // Persist as a SEPARATE comparison ID so original 6-case comparison remains 100% untouched!
+        if let Some(ref pv) = cmp.persisted_view {
+            if comparison_id != Some(pv.comparison_id.as_str()) {
+                let pv_clone = pv.clone();
+                let _ = mutate_thread_atomic(state, owner_id, &cmp.analysis_id, |th| {
+                    upsert_thread_comparison(th, pv_clone.clone());
+                })
+                .await?;
+            }
+        }
+        Some(Box::new(cmp))
+    } else {
+        None
+    };
+
+    let summary_markdown = if lang == "ja" {
+        format!(
+            "**{} を全 {} 市場でエンジン検証しました（$0・元の比較 `{}` はそのまま維持）。** 完了 {} 件（既存再利用 {} 件）・失敗 {} 件。\n\n{}",
+            size_label,
+            base_parents.len(),
+            comparison_id.unwrap_or("—"),
+            created_runs.len(),
+            idempotent_hits,
+            partial_failures.len(),
+            new_comparison
+                .as_ref()
+                .map(|c| c.summary_markdown.as_str())
+                .unwrap_or("")
+        )
+    } else {
+        format!(
+            "**Engine-verified {size_label} across {} market(s) ($0; original comparison `{}` left intact).** Completed: {} ({} idempotent reuse), partial failures: {}.\n\n{}",
+            base_parents.len(),
+            comparison_id.unwrap_or("—"),
+            created_runs.len(),
+            idempotent_hits,
+            partial_failures.len(),
+            new_comparison
+                .as_ref()
+                .map(|c| c.summary_markdown.as_str())
+                .unwrap_or("")
+        )
+    };
+
+    Ok(MultiMarketSizeTestOutcome {
+        original_comparison_id: comparison_id.map(str::to_string),
+        new_comparison,
+        created_runs,
+        idempotent_hits,
+        partial_failures,
+        summary_markdown,
+        actual_cost_usd: 0.0,
+    })
+}
+
 /// Unified request input for resolving, re-rendering, or persisting an ordered comparison view
 /// (shared across HTTP `/api/analysis/compare`, HTTP `/api/analysis/visualize`, MCP
 /// `compare_analyses`, MCP `visualize_analysis`, and `ask_analysis`).
@@ -4139,6 +4526,10 @@ pub struct ResolveComparisonInput {
     pub sort_metric: Option<String>,
     pub asks_why_interaction: bool,
     pub threshold_rules: Option<Vec<ComparisonThresholdRule>>,
+    pub threshold_mutation: Option<ThresholdRuleMutation>,
+    pub sizing_request: Option<PositionSizingRequest>,
+    pub expected_settings_version: Option<u64>,
+    pub is_preview: bool,
     pub language: Option<String>,
     /// When `false` (e.g. `visualize_analysis` or read-only inspection), NEVER mutates or
     /// overwrites saved thread comparison membership.
@@ -4329,12 +4720,157 @@ pub async fn resolve_comparison_view(
             .as_ref()
             .and_then(|p| p.reference_run_id.clone())
     });
-    let rules = req.threshold_rules.clone().unwrap_or_else(|| {
-        persisted_defaults
+    let existing_rules = persisted_defaults
+        .as_ref()
+        .map(|p| p.threshold_rules.clone())
+        .unwrap_or_default();
+    let existing_prev_rules = persisted_defaults
+        .as_ref()
+        .map(|p| p.previous_threshold_rules.clone())
+        .unwrap_or_default();
+    let existing_prev_ver = persisted_defaults
+        .as_ref()
+        .and_then(|p| p.previous_settings_version);
+    let cur_settings_ver = persisted_defaults
+        .as_ref()
+        .map(|p| p.settings_version.max(1))
+        .unwrap_or(1);
+    let eff_ccy_for_rules = req
+        .reporting_currency
+        .clone()
+        .or_else(|| {
+            persisted_defaults
+                .as_ref()
+                .map(|p| p.reporting_currency.clone())
+        })
+        .unwrap_or_else(|| {
+            runs.last()
+                .map(|r| r.reporting_currency.clone())
+                .unwrap_or_else(|| "USD".to_string())
+        });
+
+    if let Some(exp) = req.expected_settings_version {
+        if exp != cur_settings_ver {
+            return Err(ApiError::conflict(format!(
+                "Stale comparison settings version: expected v{exp}, current saved settings are v{cur_settings_ver}. Reload to sync."
+            )));
+        }
+    }
+
+    let eff_is_preview = req.is_preview
+        || req
+            .threshold_mutation
             .as_ref()
-            .map(|p| p.threshold_rules.clone())
-            .unwrap_or_default()
-    });
+            .is_some_and(|m| m.is_preview);
+
+    let (rules, limit_changes, next_ver, next_prev_rules, next_prev_ver, _rules_mutated) =
+        if let Some(ref mut_req) = req.threshold_mutation {
+            let (next_r, chg, changed) = apply_threshold_mutation(
+                &existing_rules,
+                &existing_prev_rules,
+                cur_settings_ver,
+                mut_req,
+                &eff_ccy_for_rules,
+            )?;
+            if eff_is_preview {
+                (
+                    next_r,
+                    chg,
+                    cur_settings_ver,
+                    existing_prev_rules,
+                    existing_prev_ver,
+                    false,
+                )
+            } else if changed {
+                (
+                    next_r,
+                    chg,
+                    cur_settings_ver + 1,
+                    existing_rules,
+                    Some(cur_settings_ver),
+                    true,
+                )
+            } else {
+                (
+                    next_r,
+                    chg,
+                    cur_settings_ver,
+                    existing_prev_rules,
+                    existing_prev_ver,
+                    false,
+                )
+            }
+        } else if let Some(ref incoming) = req.threshold_rules {
+            // Protect against silent deletion on empty list; require explicit `clear_all` op!
+            if incoming.is_empty() {
+                (
+                    existing_rules,
+                    Vec::new(),
+                    cur_settings_ver,
+                    existing_prev_rules,
+                    existing_prev_ver,
+                    false,
+                )
+            } else {
+                let mut_req = ThresholdRuleMutation {
+                    op: "replace_all".to_string(),
+                    rule_id: None,
+                    rules: incoming.clone(),
+                    expected_settings_version: req.expected_settings_version,
+                    is_preview: eff_is_preview,
+                };
+                let (next_r, chg, changed) = apply_threshold_mutation(
+                    &existing_rules,
+                    &existing_prev_rules,
+                    cur_settings_ver,
+                    &mut_req,
+                    &eff_ccy_for_rules,
+                )?;
+                if eff_is_preview {
+                    (
+                        next_r,
+                        chg,
+                        cur_settings_ver,
+                        existing_prev_rules,
+                        existing_prev_ver,
+                        false,
+                    )
+                } else if changed {
+                    (
+                        next_r,
+                        chg,
+                        cur_settings_ver + 1,
+                        existing_rules,
+                        Some(cur_settings_ver),
+                        true,
+                    )
+                } else {
+                    (
+                        next_r,
+                        chg,
+                        cur_settings_ver,
+                        existing_prev_rules,
+                        existing_prev_ver,
+                        false,
+                    )
+                }
+            }
+        } else {
+            (
+                existing_rules,
+                Vec::new(),
+                cur_settings_ver,
+                existing_prev_rules,
+                existing_prev_ver,
+                false,
+            )
+        };
+
+    let source_cmp_id_for_preview = if eff_is_preview {
+        persisted_defaults.as_ref().map(|p| p.comparison_id.clone())
+    } else {
+        None
+    };
 
     let opts = CompareRequestOptions {
         display_currency: req.reporting_currency.clone().or_else(|| {
@@ -4398,6 +4934,13 @@ pub async fn resolve_comparison_view(
         stale_or_missing_run_ids: stale_missing,
         reference_run_id: ref_run_id,
         threshold_rules: rules,
+        limit_changes,
+        settings_version: next_ver,
+        previous_threshold_rules: next_prev_rules,
+        previous_settings_version: next_prev_ver,
+        is_preview: eff_is_preview,
+        source_comparison_id: source_cmp_id_for_preview,
+        sizing_request: req.sizing_request.clone(),
         lang,
     };
 
@@ -4408,7 +4951,7 @@ pub async fn resolve_comparison_view(
         &opts,
     )?;
 
-    if req.persist {
+    if req.persist && !eff_is_preview {
         if let Some(ref pv) = cmp.persisted_view {
             let pv_clone = pv.clone();
             let _ = mutate_thread_atomic(state, owner_id, &cmp.analysis_id, |th| {
@@ -4685,7 +5228,19 @@ pub struct AskAnalysisInput {
     #[serde(default)]
     pub run_id: Option<String>,
     #[serde(default)]
+    pub comparison_id: Option<String>,
+    #[serde(default)]
     pub expected_thread_version: Option<u64>,
+    #[serde(default)]
+    pub expected_settings_version: Option<u64>,
+    #[serde(default)]
+    pub threshold_mutation: Option<ThresholdRuleMutation>,
+    #[serde(default)]
+    pub sizing_request: Option<PositionSizingRequest>,
+    #[serde(default)]
+    pub is_preview: bool,
+    #[serde(default)]
+    pub confirm_multi_market_test: bool,
     #[serde(default)]
     pub selector: Option<UnifiedPortfolioSelector>,
     #[serde(default)]
@@ -4858,6 +5413,12 @@ async fn ask_analysis_inner(
             .as_ref()
             .and_then(|sc| sc.analysis_id.clone())
     });
+    let eff_comparison_id = input.comparison_id.clone().or_else(|| {
+        input
+            .selection_context
+            .as_ref()
+            .and_then(|sc| sc.comparison_id.clone())
+    });
     let eff_selected_id = input.selected_id.clone().or_else(|| {
         input
             .selection_context
@@ -4920,6 +5481,32 @@ async fn ask_analysis_inner(
                 ))
             })?;
         (th, run, false)
+    } else if let Some(ref cid) = eff_comparison_id {
+        let threads = state
+            .store
+            .list_analysis_threads(owner_id)
+            .await
+            .map_err(map_store_error)?;
+        let found_th = threads
+            .into_iter()
+            .find(|t| t.comparisons.iter().any(|c| c.comparison_id == *cid))
+            .ok_or_else(|| {
+                ApiError::not_found(format!("Saved comparison '{cid}' not found or expired."))
+            })?;
+        let target_rid = found_th
+            .comparisons
+            .iter()
+            .find(|c| c.comparison_id == *cid)
+            .map(|c| c.baseline_run_id.clone())
+            .unwrap_or_else(|| found_th.active_run_id.clone());
+        let run = get_cached_analysis_run(state, owner_id, &target_rid)
+            .await?
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "Run '{target_rid}' for comparison '{cid}' expired or deleted."
+                ))
+            })?;
+        (found_th, run, false)
     } else {
         // Explicit text vs explicit argument currency contradiction on fresh non-web request
         let pre_text_ccy = pre_parsed
@@ -5109,7 +5696,11 @@ async fn ask_analysis_inner(
         .find_map(|r| r.currency.as_deref())
         .map(|s| s.trim().to_ascii_uppercase());
     let mut currency_conflict_clarification: Option<ClarificationPrompt> = None;
-    if !bootstrapped_fresh && parsed.threshold_rules.is_empty() {
+    if !bootstrapped_fresh
+        && parsed.threshold_rules.is_empty()
+        && parsed.threshold_mutation.is_none()
+        && input.threshold_mutation.is_none()
+    {
         if let (Some(ref tc), Some(ref ac)) = (&text_ccy, &arg_ccy) {
             if tc != ac {
                 currency_conflict_clarification =
@@ -5117,7 +5708,10 @@ async fn ask_analysis_inner(
             }
         }
     }
-    let explicit_turn_ccy = if !parsed.threshold_rules.is_empty() {
+    let has_any_limit_edit = !parsed.threshold_rules.is_empty()
+        || parsed.threshold_mutation.is_some()
+        || input.threshold_mutation.is_some();
+    let explicit_turn_ccy = if has_any_limit_edit {
         arg_ccy.clone().or_else(|| {
             if parsed.keep_display_currency {
                 None
@@ -5134,9 +5728,25 @@ async fn ask_analysis_inner(
     if currency_conflict_clarification.is_some() {
         parsed.kind = AnalysisActionKind::ClarifyAmbiguity;
         parsed.clarification = currency_conflict_clarification.clone();
-    } else if let Some(ref c) = explicit_turn_ccy {
-        thread.active_currency = c.clone();
+    } else {
+        if input.sizing_request.is_some()
+            && parsed.kind != AnalysisActionKind::TestSizeAcrossMarkets
+        {
+            parsed.kind = AnalysisActionKind::FindFeasibleSize;
+            parsed.sizing_request = input.sizing_request.clone();
+        } else if input.threshold_mutation.is_some()
+            && !matches!(
+                parsed.kind,
+                AnalysisActionKind::FindFeasibleSize | AnalysisActionKind::TestSizeAcrossMarkets
+            )
+        {
+            parsed.kind = AnalysisActionKind::CompareRuns;
+        }
+        if let Some(ref c) = explicit_turn_ccy {
+            thread.active_currency = c.clone();
+        }
     }
+    let mut comparison_to_persist: Option<PersistedComparisonView> = None;
 
     let mut result_run = active_run.clone();
     let mut op_kind = if bootstrapped_fresh {
@@ -5319,7 +5929,11 @@ async fn ask_analysis_inner(
                             stale_or_missing_run_ids: stale_missing,
                             reference_run_id: prev_view.reference_run_id.clone(),
                             threshold_rules: prev_view.threshold_rules.clone(),
+                            settings_version: prev_view.settings_version.max(1),
+                            previous_threshold_rules: prev_view.previous_threshold_rules.clone(),
+                            previous_settings_version: prev_view.previous_settings_version,
                             lang: lang.clone(),
+                            ..Default::default()
                         },
                     )?;
                     // Presentation-only currency switch preserves saved comparison membership intact
@@ -6640,7 +7254,19 @@ async fn ask_analysis_inner(
                             .as_ref()
                             .map(|p| p.threshold_rules.clone())
                             .unwrap_or_default(),
+                        settings_version: saved_pv
+                            .as_ref()
+                            .map(|p| p.settings_version.max(1))
+                            .unwrap_or(1),
+                        previous_threshold_rules: saved_pv
+                            .as_ref()
+                            .map(|p| p.previous_threshold_rules.clone())
+                            .unwrap_or_default(),
+                        previous_settings_version: saved_pv
+                            .as_ref()
+                            .and_then(|p| p.previous_settings_version),
                         lang: lang.clone(),
+                        ..Default::default()
                     };
                     let cmp = if saved_member_runs.len() >= 2 {
                         compute_comparison_set(
@@ -7159,7 +7785,9 @@ async fn ask_analysis_inner(
             Ok::<(), ApiError>(())
         })
         .await?,
-        AnalysisActionKind::CompareRuns => Box::pin(async {
+        AnalysisActionKind::CompareRuns
+        | AnalysisActionKind::FindFeasibleSize
+        | AnalysisActionKind::TestSizeAcrossMarkets => Box::pin(async {
             let all_stress: Vec<AnalysisRunRecord> =
                 load_thread_runs(state, owner_id, &thread.run_ids)
                     .await
@@ -7169,20 +7797,34 @@ async fn ask_analysis_inner(
                     })
                     .collect();
 
-            // Resolve persisted comparison view first when user swaps, expands Other, asks about
-            // interaction, passes comparison_id, or asks a follow-up ranking/matrix question so
-            // a newer branch (like E) NEVER silently joins the user's chosen comparison set!
-            let prev_view = input
-                .selection_context
-                .as_ref()
-                .and_then(|sc| sc.comparison_id.as_deref())
+            // Resolve persisted comparison view first so saved 6-case membership AND active
+            // limits survive every follow-up turn without ever absorbing newer unrelated branches!
+            let prev_view = eff_comparison_id
+                .as_deref()
                 .and_then(|cid| thread.comparisons.iter().find(|c| c.comparison_id == cid))
                 .or_else(|| {
                     if parsed.swap_comparison
                         || parsed.expand_other
                         || parsed.asks_why_interaction
+                        || parsed.threshold_mutation.is_some()
+                        || input.threshold_mutation.is_some()
+                        || parsed.sizing_request.is_some()
+                        || input.sizing_request.is_some()
+                        || parsed.kind == AnalysisActionKind::FindFeasibleSize
+                        || parsed.kind == AnalysisActionKind::TestSizeAcrossMarkets
                     {
-                        thread.comparisons.last()
+                        thread
+                            .comparisons
+                            .iter()
+                            .rev()
+                            .find(|c| {
+                                c.run_ids.len() >= 3
+                                    || matches!(
+                                        c.comparison_mode.as_deref(),
+                                        Some("matrix") | Some("matrix_2x2")
+                                    )
+                            })
+                            .or_else(|| thread.comparisons.last())
                     } else if let Some(req_n) = parsed.requested_case_count {
                         thread
                             .comparisons
@@ -7272,14 +7914,101 @@ async fn ask_analysis_inner(
             }
 
             if cmp_runs.len() >= 2 {
-                let effective_rules = if !parsed.threshold_rules.is_empty() {
-                    parsed.threshold_rules.clone()
+                let existing_rules = prev_view
+                    .as_ref()
+                    .map(|p| p.threshold_rules.clone())
+                    .unwrap_or_default();
+                let existing_prev_rules = prev_view
+                    .as_ref()
+                    .map(|p| p.previous_threshold_rules.clone())
+                    .unwrap_or_default();
+                let existing_prev_ver =
+                    prev_view.as_ref().and_then(|p| p.previous_settings_version);
+                let cur_ver = prev_view
+                    .as_ref()
+                    .map(|p| p.settings_version.max(1))
+                    .unwrap_or(1);
+
+                if let Some(exp) = input.expected_settings_version {
+                    if exp != cur_ver {
+                        return Err(ApiError::conflict(format!(
+                            "Stale comparison settings version: expected v{exp}, current saved settings are v{cur_ver}. Reload to sync."
+                        )));
+                    }
+                }
+
+                let mut active_mutation = input
+                    .threshold_mutation
+                    .clone()
+                    .or_else(|| parsed.threshold_mutation.clone());
+                if let Some(ref mut m) = active_mutation {
+                    if m.expected_settings_version.is_none() {
+                        m.expected_settings_version = input.expected_settings_version;
+                    }
+                }
+                let eff_is_preview = input.is_preview
+                    || parsed.is_preview_request
+                    || active_mutation.as_ref().is_some_and(|m| m.is_preview);
+
+                let (
+                    effective_rules,
+                    limit_changes,
+                    next_ver,
+                    next_prev_rules,
+                    next_prev_ver,
+                    rules_mutated,
+                ) = if let Some(ref m) = active_mutation {
+                    let (nr, chg, changed) = apply_threshold_mutation(
+                        &existing_rules,
+                        &existing_prev_rules,
+                        cur_ver,
+                        m,
+                        &turn_disp_ccy,
+                    )?;
+                    if eff_is_preview {
+                        (
+                            nr,
+                            chg,
+                            cur_ver,
+                            existing_prev_rules,
+                            existing_prev_ver,
+                            false,
+                        )
+                    } else if changed {
+                        (nr, chg, cur_ver + 1, existing_rules, Some(cur_ver), true)
+                    } else {
+                        (
+                            nr,
+                            chg,
+                            cur_ver,
+                            existing_prev_rules,
+                            existing_prev_ver,
+                            false,
+                        )
+                    }
                 } else {
-                    prev_view
-                        .as_ref()
-                        .map(|p| p.threshold_rules.clone())
-                        .unwrap_or_default()
+                    (
+                        existing_rules,
+                        Vec::new(),
+                        cur_ver,
+                        existing_prev_rules,
+                        existing_prev_ver,
+                        false,
+                    )
                 };
+
+                let eff_sizing_req = if parsed.kind == AnalysisActionKind::FindFeasibleSize
+                    || parsed.kind == AnalysisActionKind::TestSizeAcrossMarkets
+                {
+                    input
+                        .sizing_request
+                        .clone()
+                        .or_else(|| parsed.sizing_request.clone())
+                        .or_else(|| Some(PositionSizingRequest::default()))
+                } else {
+                    input.sizing_request.clone()
+                };
+
                 let cmp = compute_comparison_set(
                     &cmp_runs,
                     explicit_base_id.as_deref(),
@@ -7305,7 +8034,7 @@ async fn ask_analysis_inner(
                         existing_comparison_id: if parsed.swap_comparison {
                             None
                         } else {
-                            existing_cmp_id
+                            existing_cmp_id.clone()
                         },
                         comparison_mode: parsed.comparison_mode.clone().or_else(|| {
                             prev_view.as_ref().and_then(|p| p.comparison_mode.clone())
@@ -7319,15 +8048,128 @@ async fn ask_analysis_inner(
                         reference_run_id: prev_view
                             .as_ref()
                             .and_then(|p| p.reference_run_id.clone()),
-                        threshold_rules: effective_rules,
+                        threshold_rules: effective_rules.clone(),
+                        limit_changes,
+                        settings_version: next_ver,
+                        previous_threshold_rules: next_prev_rules.clone(),
+                        previous_settings_version: next_prev_ver,
+                        is_preview: eff_is_preview,
+                        source_comparison_id: if eff_is_preview {
+                            prev_view.as_ref().map(|p| p.comparison_id.clone())
+                        } else {
+                            None
+                        },
+                        sizing_request: eff_sizing_req,
                         lang: lang.clone(),
                     },
                 )?;
-                // Preserve existing multi-run comparison membership without mutating it on
-                // read-only follow-up queries; only persist when creating a brand-new view.
-                if prev_view.is_none() {
-                    if let Some(ref pv) = cmp.persisted_view {
-                        upsert_thread_comparison(&mut thread, pv.clone());
+
+                // Handle explicit "Test this size in all three markets": preview by default,
+                // execute ONLY when `confirm_multi_market_test == true`!
+                if parsed.kind == AnalysisActionKind::TestSizeAcrossMarkets {
+                    if let Some(offer) = cmp
+                        .position_sizing
+                        .as_deref()
+                        .and_then(|ps| ps.multi_market_test_offer.as_ref())
+                    {
+                        if input.confirm_multi_market_test {
+                            let parent_ids: Vec<String> = offer
+                                .child_market_plans
+                                .iter()
+                                .map(|p| p.parent_run_id.clone())
+                                .collect();
+                            let outcome = execute_multi_market_size_test(
+                                state,
+                                owner_id,
+                                existing_cmp_id.as_deref(),
+                                &parent_ids,
+                                &offer.proposed_weights,
+                                &format!("Trim {} {}", offer.ticker, offer.size_display),
+                                input.request_id.as_deref(),
+                                Some(&turn_disp_ccy),
+                                &lang,
+                            )
+                            .await?;
+                            op_kind = AnalysisOperationKind::Branch;
+                            answer_md = outcome.summary_markdown;
+                            if let Some(new_cmp) = outcome.new_comparison {
+                                facts = new_cmp.facts.clone();
+                                let primary = new_cmp
+                                    .holdings_chart
+                                    .clone()
+                                    .unwrap_or_else(|| new_cmp.chart.clone());
+                                chart_out = Some(primary.clone());
+                                charts_out = vec![primary];
+                                comparison_out = Some(new_cmp);
+                            }
+                            if let Some(first_c) = outcome.created_runs.first() {
+                                result_run = first_c.clone();
+                            }
+                            return Ok::<(), ApiError>(());
+                        } else {
+                            let plan_lines: Vec<String> = offer
+                                .child_market_plans
+                                .iter()
+                                .map(|p| {
+                                    format!(
+                                        "- **{}** (parent `{}` · locks `[{}]` · date `{}`)",
+                                        p.market_label,
+                                        p.parent_run_id,
+                                        p.preserved_locks.join(", "),
+                                        p.effective_date.as_deref().unwrap_or("—")
+                                    )
+                                })
+                                .collect();
+                            answer_md = if lang == "ja" {
+                                format!(
+                                    "**全市場テストのプレビュー（未実行・$0・元の比較 `{}` は変更しません）:**\n- 保有差分: `{}`\n{}\n\n実行するには「確認して全市場で実行」を選択するか `rerun_analysis(mode=\"test_size_across_markets\")` を呼び出してください。",
+                                    existing_cmp_id.as_deref().unwrap_or("—"),
+                                    offer.position_diff_summary,
+                                    plan_lines.join("\n")
+                                )
+                            } else {
+                                format!(
+                                    "**Preview — Test {} {} trim across {} markets (0 runs created yet, $0, original comparison `{}` stays intact):**\n- Position diff: `{}`\n{}\n\nConfirm to run these child cases with preserved locks via `rerun_analysis(mode=\"test_size_across_markets\")` or the button below.",
+                                    offer.size_display,
+                                    offer.ticker,
+                                    offer.child_market_plans.len(),
+                                    existing_cmp_id.as_deref().unwrap_or("—"),
+                                    offer.position_diff_summary,
+                                    plan_lines.join("\n")
+                                )
+                            };
+                            facts = cmp.facts.clone();
+                            let primary = cmp
+                                .holdings_chart
+                                .clone()
+                                .unwrap_or_else(|| cmp.chart.clone());
+                            chart_out = Some(primary.clone());
+                            charts_out = vec![primary];
+                            comparison_out = Some(Box::new(cmp));
+                            return Ok::<(), ApiError>(());
+                        }
+                    }
+                }
+
+                // Separate immutable membership from editable settings:
+                // - New comparison view (not preview) -> persist full view.
+                // - Existing comparison view with non-preview limit mutation -> update ONLY editable
+                //   limit settings (`threshold_rules`, `settings_version`, `previous_threshold_rules`),
+                //   STRICTLY preserving original saved `run_ids`, `reference_run_id`, and hashes!
+                // - Read-only follow-ups & previews -> NEVER overwrite saved view!
+                if !eff_is_preview {
+                    if let Some(mut saved_pv) = prev_view.clone() {
+                        if rules_mutated {
+                            saved_pv.threshold_rules = effective_rules;
+                            saved_pv.settings_version = next_ver;
+                            saved_pv.previous_threshold_rules = next_prev_rules;
+                            saved_pv.previous_settings_version = next_prev_ver;
+                            saved_pv.is_preview = false;
+                            saved_pv.updated_at = Utc::now();
+                            comparison_to_persist = Some(saved_pv);
+                        }
+                    } else if let Some(ref pv) = cmp.persisted_view {
+                        comparison_to_persist = Some(pv.clone());
                     }
                 }
                 answer_md = cmp.summary_markdown.clone();
@@ -7731,6 +8573,7 @@ async fn ask_analysis_inner(
     let next_currency = thread.active_currency.clone();
     let local_comparisons = thread.comparisons.clone();
     let turn_clone = turn.clone();
+    let cmp_persist_clone = comparison_to_persist.clone();
     let saved_thread = match mutate_thread_atomic(state, owner_id, &thread.analysis_id, |th| {
         if !th.run_ids.contains(&result_rid) {
             th.run_ids.push(result_rid.clone());
@@ -7740,8 +8583,18 @@ async fn ask_analysis_inner(
             th.active_chart_id = Some(cid.clone());
         }
         th.active_currency = next_currency.clone();
-        for pv in &local_comparisons {
+        if let Some(ref pv) = cmp_persist_clone {
             upsert_thread_comparison(th, pv.clone());
+        } else {
+            for pv in &local_comparisons {
+                if !th
+                    .comparisons
+                    .iter()
+                    .any(|e| e.comparison_id == pv.comparison_id)
+                {
+                    upsert_thread_comparison(th, pv.clone());
+                }
+            }
         }
         th.turns.push(turn_clone.clone());
         if th.turns.len() > 80 {

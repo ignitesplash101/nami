@@ -2,6 +2,7 @@ pub mod analysis_compare;
 pub mod analysis_matrix;
 pub mod analysis_nl;
 pub mod analysis_service;
+pub mod analysis_sizing;
 pub mod context;
 pub mod errors;
 pub mod logging;

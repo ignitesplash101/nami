@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 
 use nami_core::analysis::{
     AnalysisChartSpec, AnalysisChartType, AnalysisComparisonResponse, AnalysisOperationKind,
-    ComparisonThresholdRule, SelectionContext, ANALYSIS_CATALOG_VERSION,
-    ANALYSIS_WIDGET_RESOURCE_VERSION,
+    ComparisonThresholdRule, PositionSizingRequest, SelectionContext, ThresholdRuleMutation,
+    ANALYSIS_CATALOG_VERSION, ANALYSIS_WIDGET_RESOURCE_VERSION,
 };
 use nami_core::security::{SCOPE_ANALYTICS_RUN, SCOPE_PORTFOLIO_READ};
 use nami_core::wealth::UnifiedPortfolioSelector;
@@ -26,7 +26,8 @@ use crate::analysis_service::{
     ask_analysis, branch_from_heatmap_cell, branch_stress_run_with_request_id,
     build_chart_spec_for_run_with_baseline, compare_analysis_runs_impl,
     compare_analysis_set_with_options, complete_matrix_cell_run, create_analysis_run,
-    execute_review_and_rerun, format_deterministic_diagnostics_markdown, format_review_markdown,
+    execute_multi_market_size_test, execute_review_and_rerun,
+    format_deterministic_diagnostics_markdown, format_review_markdown,
     generate_sensitivity_heatmap_run, get_cached_analysis_run, load_reconciled_thread_with_runs,
     load_thread_runs, mutate_thread_atomic, refresh_analysis_run, replay_analysis_run,
     resolve_comparison_view, upsert_thread_comparison, AskAnalysisInput, BranchCellOutcome,
@@ -173,6 +174,7 @@ fn compact_comparison_structured(cmp: &AnalysisComparisonResponse, open_url: &st
         "ranking": cmp.ranking,
         "matrix": cmp.matrix,
         "threshold_evaluation": cmp.threshold_evaluation,
+        "position_sizing": cmp.position_sizing,
         "missing_case_offers": cmp.missing_case_offers,
         "stale_or_missing_run_ids": cmp.stale_or_missing_run_ids,
         "coverage_warnings": cmp.coverage_warnings,
@@ -198,6 +200,65 @@ fn parse_optional_threshold_rules(
     serde_json::from_value::<Vec<ComparisonThresholdRule>>(raw.clone())
         .map(Some)
         .map_err(|e| format!("Invalid 'threshold_rules': {e}"))
+}
+
+fn parse_optional_threshold_mutation(
+    args: &Value,
+) -> Result<Option<ThresholdRuleMutation>, String> {
+    let Some(raw) = args.get("threshold_mutation") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value::<ThresholdRuleMutation>(raw.clone())
+        .map(Some)
+        .map_err(|e| format!("Invalid 'threshold_mutation': {e}"))
+}
+
+fn parse_optional_sizing_request(args: &Value) -> Result<Option<PositionSizingRequest>, String> {
+    let Some(raw) = args.get("sizing_request") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value::<PositionSizingRequest>(raw.clone())
+        .map(Some)
+        .map_err(|e| format!("Invalid 'sizing_request': {e}"))
+}
+
+fn threshold_mutation_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Explicit limit mutation preserving omitted rules: op ('add' | 'update' | 'remove' | 'clear_all' | 'replace_all' | 'undo'), optional rule_id, rules array, expected_settings_version for stale-tab conflict protection, and is_preview for unsaved preview.",
+        "properties": {
+            "op": { "type": "string", "enum": ["add", "update", "remove", "clear_all", "replace_all", "undo"] },
+            "rule_id": { "type": "string" },
+            "rules": threshold_rules_schema(),
+            "expected_settings_version": { "type": "integer" },
+            "is_preview": { "type": "boolean", "default": false }
+        },
+        "required": ["op"]
+    })
+}
+
+fn sizing_request_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Deterministic feasible position-sizing request over a single holding + cash proceeds sleeve.",
+        "properties": {
+            "ticker": { "type": "string" },
+            "proceeds_ticker": { "type": "string" },
+            "size_unit": { "type": "string", "enum": ["pct_of_holding", "weight_pp", "shares", "cash", "lots"], "default": "pct_of_holding" },
+            "increment": { "type": "number", "default": 0.01 },
+            "objective": { "type": "string", "enum": ["smallest_change", "largest_change", "feasible_range", "min_rebound_cost", "max_selloff_protection"], "default": "smallest_change" },
+            "preview_size": { "type": "number" },
+            "allow_new_runs": { "type": "boolean", "default": false },
+            "min_bound": { "type": "number" },
+            "max_bound": { "type": "number" }
+        }
+    })
 }
 
 fn threshold_rules_schema() -> Value {
@@ -317,7 +378,13 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                     "prompt": { "type": "string", "description": "Natural-language question or instruction in English or Japanese." },
                     "analysis_id": { "type": "string", "description": "Existing durable analysis thread ID (an_...)." },
                     "run_id": { "type": "string", "description": "Explicit parent analysis run ID (anrun_...)." },
+                    "comparison_id": { "type": "string", "description": "Saved comparison ID (ancmp_...) to evaluate, edit limits on, or size against." },
                     "expected_thread_version": { "type": "integer", "description": "Optional optimistic concurrency thread version." },
+                    "expected_settings_version": { "type": "integer", "description": "Optional optimistic concurrency version for comparison limit settings." },
+                    "threshold_mutation": threshold_mutation_schema(),
+                    "sizing_request": sizing_request_schema(),
+                    "is_preview": { "type": "boolean", "default": false },
+                    "confirm_multi_market_test": { "type": "boolean", "default": false },
                     "portfolio_id": { "type": "string" },
                     "group_id": { "type": "string" },
                     "dynamic_group_id": { "type": "string" },
@@ -362,6 +429,10 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                     "comparison_mode": { "type": "string", "enum": ["pairwise", "multi_case", "matrix", "matrix_2x2"] },
                     "sort_metric": { "type": "string", "enum": ["smallest_loss", "largest_loss", "signed_pnl"], "default": "smallest_loss" },
                     "threshold_rules": threshold_rules_schema(),
+                    "threshold_mutation": threshold_mutation_schema(),
+                    "sizing_request": sizing_request_schema(),
+                    "expected_settings_version": { "type": "integer" },
+                    "is_preview": { "type": "boolean", "default": false },
                     "chart_type": {
                         "type": "string",
                         "enum": [
@@ -437,8 +508,12 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "run_id": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["replay", "branch", "branch_from_cell", "complete_matrix_cell", "heatmap", "review_and_rerun", "refresh"] },
+                    "mode": { "type": "string", "enum": ["replay", "branch", "branch_from_cell", "complete_matrix_cell", "test_size_across_markets", "heatmap", "review_and_rerun", "refresh"] },
                     "portfolio_source_run_id": { "type": "string", "description": "Portfolio source run ID for mode='complete_matrix_cell' (combined with shock/lock parent run_id)." },
+                    "comparison_id": { "type": "string", "description": "Original saved comparison ID preserved intact when running mode='test_size_across_markets'." },
+                    "parent_run_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit market parent run IDs for mode='test_size_across_markets'." },
+                    "proposed_weights": { "type": "object", "additionalProperties": { "type": "number" }, "description": "Proposed normalized holdings weights for mode='test_size_across_markets'." },
+                    "size_label": { "type": "string", "description": "Caption for candidate size tested across markets (e.g. 'Trim PLTR 9.53%')." },
                     "reporting_currency": { "type": "string", "enum": ["USD","JPY","SGD","HKD","EUR","GBP","CAD","AUD","CHF"] },
                     "factor_overrides": { "type": "object", "additionalProperties": { "type": "number" } },
                     "factor_deltas": { "type": "object", "additionalProperties": { "type": "number" } },
@@ -515,6 +590,10 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                     "sort_metric": { "type": "string", "enum": ["smallest_loss", "largest_loss", "signed_pnl"], "default": "smallest_loss" },
                     "asks_why_interaction": { "type": "boolean", "default": false },
                     "threshold_rules": threshold_rules_schema(),
+                    "threshold_mutation": threshold_mutation_schema(),
+                    "sizing_request": sizing_request_schema(),
+                    "expected_settings_version": { "type": "integer" },
+                    "is_preview": { "type": "boolean", "default": false },
                     "selected_mark_id": { "type": "string" },
                     "persist": { "type": "boolean", "default": true },
                     "selection_context": selection_context_schema(),
@@ -664,6 +743,8 @@ pub async fn dispatch_interactive_analysis_tool(
                 .and_then(Value::as_str)
                 .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
             let selection_context = parse_optional_selection_context(args)?;
+            let threshold_mutation = parse_optional_threshold_mutation(args)?;
+            let sizing_request = parse_optional_sizing_request(args)?;
             let scoped_unlock_factors: Vec<String> = args
                 .get("scoped_unlock_factors")
                 .and_then(Value::as_array)
@@ -687,9 +768,26 @@ pub async fn dispatch_interactive_analysis_tool(
                         .get("run_id")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    comparison_id: args
+                        .get("comparison_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     expected_thread_version: args
                         .get("expected_thread_version")
                         .and_then(Value::as_u64),
+                    expected_settings_version: args
+                        .get("expected_settings_version")
+                        .and_then(Value::as_u64),
+                    threshold_mutation,
+                    sizing_request,
+                    is_preview: args
+                        .get("is_preview")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    confirm_multi_market_test: args
+                        .get("confirm_multi_market_test")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     selector: selector_from_args(args),
                     portfolio_holdings,
                     portfolio_name: args
@@ -819,6 +917,8 @@ pub async fn dispatch_interactive_analysis_tool(
                     })
                     .unwrap_or_default();
                 let threshold_rules = parse_optional_threshold_rules(args)?;
+                let threshold_mutation = parse_optional_threshold_mutation(args)?;
+                let sizing_request = parse_optional_sizing_request(args)?;
                 let group_by_arg = args
                     .get("group_by")
                     .and_then(Value::as_str)
@@ -872,6 +972,15 @@ pub async fn dispatch_interactive_analysis_tool(
                             .map(str::to_string),
                         asks_why_interaction: false,
                         threshold_rules,
+                        threshold_mutation,
+                        sizing_request,
+                        expected_settings_version: args
+                            .get("expected_settings_version")
+                            .and_then(Value::as_u64),
+                        is_preview: args
+                            .get("is_preview")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                         language: lang_opt,
                         persist: false,
                     },
@@ -1641,6 +1750,74 @@ pub async fn dispatch_interactive_analysis_tool(
                         }
                     }
                 }
+                "test_size_across_markets" => {
+                    let cmp_id = args.get("comparison_id").and_then(Value::as_str);
+                    let parent_ids: Vec<String> = args
+                        .get("parent_run_ids")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut proposed = IndexMap::new();
+                    if let Some(obj) = args.get("proposed_weights").and_then(Value::as_object) {
+                        for (k, v) in obj {
+                            if let Some(f) = v.as_f64() {
+                                proposed.insert(k.to_ascii_uppercase(), f);
+                            }
+                        }
+                    }
+                    let size_lbl = args
+                        .get("size_label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Candidate size");
+                    let req_id = args.get("request_id").and_then(Value::as_str);
+                    let rep_ccy = args.get("reporting_currency").and_then(Value::as_str);
+                    let outcome = Box::pin(execute_multi_market_size_test(
+                        state,
+                        DEFAULT_ANALYSIS_OWNER,
+                        cmp_id,
+                        &parent_ids,
+                        &proposed,
+                        size_lbl,
+                        req_id,
+                        rep_ccy,
+                        lang,
+                    ))
+                    .await
+                    .map_err(map_api_err)?;
+                    let open_url = outcome
+                        .new_comparison
+                        .as_ref()
+                        .and_then(|c| c.deep_link_path.as_deref())
+                        .map(|p| format!("{public_origin}{p}"))
+                        .unwrap_or_else(|| format!("{public_origin}/"));
+                    let meta = outcome.new_comparison.as_ref().map(|c| {
+                        let primary = c.holdings_chart.clone().unwrap_or_else(|| c.chart.clone());
+                        json!({
+                            "chart_spec": primary,
+                            "comparison": c,
+                            "open_in_nami_url": open_url,
+                        })
+                    });
+                    Ok(AnalysisMcpOutcome {
+                        text: outcome.summary_markdown,
+                        structured: json!({
+                            "operation_kind": "branch",
+                            "original_comparison_id": outcome.original_comparison_id,
+                            "created_run_ids": outcome.created_runs.iter().map(|r| &r.run_id).collect::<Vec<_>>(),
+                            "idempotent_hits": outcome.idempotent_hits,
+                            "partial_failures": outcome.partial_failures,
+                            "new_comparison": outcome.new_comparison.as_ref().map(|c| compact_comparison_structured(c, &open_url)),
+                            "deep_link_url": open_url,
+                            "actual_cost_usd": 0.0,
+                        }),
+                        meta,
+                    })
+                }
                 "refresh" => {
                     let (refreshed, diff) =
                         refresh_analysis_run(state, DEFAULT_ANALYSIS_OWNER, &parent, lang)
@@ -1663,7 +1840,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     })
                 }
                 other => Err(format!(
-                    "Unsupported rerun mode '{other}'. Valid modes: replay, branch, branch_from_cell, complete_matrix_cell, heatmap, review_and_rerun, refresh."
+                    "Unsupported rerun mode '{other}'. Valid modes: replay, branch, branch_from_cell, complete_matrix_cell, test_size_across_markets, heatmap, review_and_rerun, refresh."
                 )),
             }
         })
@@ -1735,6 +1912,11 @@ pub async fn dispatch_interactive_analysis_tool(
                         "matched_2x2_matrix": true,
                         "generalized_rxc_matrix": true,
                         "threshold_evaluation": true,
+                        "limit_delta_persistence": true,
+                        "feasible_position_sizing": true,
+                        "multi_market_size_test": true,
+                        "borderline_sub_cent_precision": true,
+                        "settings_version_conflict_409": true,
                         "portfolio_max_regret": true,
                         "honest_replay_verification": true,
                         "request_id_conflict_409": true,
@@ -1849,6 +2031,8 @@ pub async fn dispatch_interactive_analysis_tool(
                 }
             }
             let threshold_rules = parse_optional_threshold_rules(args)?;
+            let threshold_mutation = parse_optional_threshold_mutation(args)?;
+            let sizing_request = parse_optional_sizing_request(args)?;
             let group_by_arg = args
                 .get("group_by")
                 .and_then(Value::as_str)
@@ -1907,6 +2091,15 @@ pub async fn dispatch_interactive_analysis_tool(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     threshold_rules,
+                    threshold_mutation,
+                    sizing_request,
+                    expected_settings_version: args
+                        .get("expected_settings_version")
+                        .and_then(Value::as_u64),
+                    is_preview: args
+                        .get("is_preview")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     language: args
                         .get("language")
                         .and_then(Value::as_str)

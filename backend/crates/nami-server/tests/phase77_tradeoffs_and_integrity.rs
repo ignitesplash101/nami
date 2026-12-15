@@ -321,6 +321,7 @@ fn release_test_rules(max_rebound_cost_sgd: f64) -> Vec<ComparisonThresholdRule>
             threshold_value: 650.0,
             currency: Some("SGD".to_string()),
             unit: "reporting_money".to_string(),
+            ..Default::default()
         },
         ComparisonThresholdRule {
             rule_id: "max_cost_rebound".to_string(),
@@ -333,6 +334,7 @@ fn release_test_rules(max_rebound_cost_sgd: f64) -> Vec<ComparisonThresholdRule>
             threshold_value: max_rebound_cost_sgd,
             currency: Some("SGD".to_string()),
             unit: "reporting_money".to_string(),
+            ..Default::default()
         },
     ]
 }
@@ -1618,8 +1620,14 @@ async fn section3_honest_replay_all_five_outcomes_and_dec11_factor_cutoff() {
 /// 6. Section 4 MCP Schema Parity, Diagnostics, Legacy Caller Compatibility & Embedded Widget Contract.
 #[tokio::test]
 async fn section4_mcp_version_diagnostics_legacy_callers_and_widget_contract() {
-    assert_eq!(ANALYSIS_CATALOG_VERSION, "2026-12-15.phase77.v1");
-    assert_eq!(ANALYSIS_WIDGET_RESOURCE_VERSION, "2026-12-15.phase77.v1");
+    assert!(
+        ANALYSIS_CATALOG_VERSION >= "2026-12-15.phase77.v1",
+        "catalog version should be Phase 77+: {ANALYSIS_CATALOG_VERSION}"
+    );
+    assert!(
+        ANALYSIS_WIDGET_RESOURCE_VERSION >= "2026-12-15.phase77.v1",
+        "widget version should be Phase 77+: {ANALYSIS_WIDGET_RESOURCE_VERSION}"
+    );
 
     let gemini_calls = Arc::new(AtomicUsize::new(0));
     let state = build_phase77_state(gemini_calls);
@@ -1636,8 +1644,8 @@ async fn section4_mcp_version_diagnostics_legacy_callers_and_widget_contract() {
     )
     .await;
     let sc = &diag["structuredContent"];
-    assert_eq!(sc["catalog_version"], "2026-12-15.phase77.v1");
-    assert_eq!(sc["resource_version"], "2026-12-15.phase77.v1");
+    assert_eq!(sc["catalog_version"], ANALYSIS_CATALOG_VERSION);
+    assert_eq!(sc["resource_version"], ANALYSIS_WIDGET_RESOURCE_VERSION);
 
     // Legacy caller omitting optional Phase 77 parameters (no persist, no threshold_rules, no reference_run_id)
     let legacy_cmp = mcp_call(

@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::wealth::{CoverageSummary, PositionRecord, RunManifest, UnifiedPortfolioSelector};
 
 pub const ANALYSIS_CHART_SPEC_VERSION: &str = "nami-chart-v1";
-pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-15.phase77.v1";
-pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-15.phase77.v1";
+pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-15.phase78.v1";
+pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-15.phase78.v1";
 
 /// Typed interactive chart/mark selection passed across Nami Web, MCP Apps widget callbacks,
 /// suggested prompts, and direct MCP tool calls. Server resolves row/col and raw coordinates
@@ -588,6 +588,8 @@ pub enum AnalysisActionKind {
     ReviewAndRerun,
     RunOptimization,
     RelaxOptimizationHypothetical,
+    FindFeasibleSize,
+    TestSizeAcrossMarkets,
     ReplayExact,
     RefreshRun,
     ClarifyAmbiguity,
@@ -709,6 +711,12 @@ pub struct ParsedAnalysisAction {
     pub show_math: bool,
     #[serde(default)]
     pub threshold_rules: Vec<ComparisonThresholdRule>,
+    #[serde(default)]
+    pub threshold_mutation: Option<ThresholdRuleMutation>,
+    #[serde(default)]
+    pub sizing_request: Option<PositionSizingRequest>,
+    #[serde(default)]
+    pub is_preview_request: bool,
     #[serde(default)]
     pub parse_rejection_reason: Option<String>,
     #[serde(default)]
@@ -1230,10 +1238,83 @@ pub struct ComparisonThresholdRule {
     /// `"reporting_money" | "pct_points" | "fraction"`
     #[serde(default = "default_reporting_money_unit")]
     pub unit: String,
+    /// Optional explicit comparator (`">=" | "<="`); inferred from `kind` when omitted.
+    #[serde(default)]
+    pub comparator: Option<String>,
+    /// Optional semantic metric tag (`"signed_portfolio_effect" | "upside_cost" | "absolute_pnl" | "max_regret"`).
+    #[serde(default)]
+    pub metric: Option<String>,
+    /// Optional explicit reference portfolio axis key.
+    #[serde(default)]
+    pub reference_portfolio_key: Option<String>,
+    /// Optional explicit alternate portfolio axis key.
+    #[serde(default)]
+    pub alternate_portfolio_key: Option<String>,
+    /// Whether this rule is active (default `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Explicit limit-mutation operation preserving omitted rules unless `replace_all`/`clear_all`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThresholdRuleMutation {
+    /// `"add" | "update" | "remove" | "clear_all" | "replace_all" | "undo"`
+    pub op: String,
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<ComparisonThresholdRule>,
+    #[serde(default)]
+    pub expected_settings_version: Option<u64>,
+    #[serde(default)]
+    pub is_preview: bool,
+}
+
+/// Audit entry describing one limit addition, update, removal, or preservation in a turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThresholdRuleChangeSummary {
+    pub rule_id: String,
+    pub label: String,
+    /// `"added" | "updated" | "removed" | "cleared" | "unchanged"`
+    pub action: String,
+    #[serde(default)]
+    pub before_display: Option<String>,
+    #[serde(default)]
+    pub after_display: Option<String>,
+    #[serde(default)]
+    pub before_value: Option<f64>,
+    #[serde(default)]
+    pub after_value: Option<f64>,
+    #[serde(default)]
+    pub currency: Option<String>,
 }
 
 fn default_reporting_money_unit() -> String {
     "reporting_money".to_string()
+}
+
+impl Default for ComparisonThresholdRule {
+    fn default() -> Self {
+        Self {
+            rule_id: String::new(),
+            label: String::new(),
+            kind: "min_savings".to_string(),
+            market_run_ids: Vec::new(),
+            market_col_keys: Vec::new(),
+            market_role: None,
+            portfolio_row_key: None,
+            threshold_value: 0.0,
+            currency: None,
+            unit: default_reporting_money_unit(),
+            comparator: None,
+            metric: None,
+            reference_portfolio_key: None,
+            alternate_portfolio_key: None,
+            enabled: true,
+        }
+    }
 }
 
 /// Single evaluated check of one user-supplied threshold rule on one matched market.
@@ -1292,6 +1373,285 @@ pub struct ComparisonThresholdEvaluation {
     pub base_threshold_currency: Option<String>,
     #[serde(default)]
     pub borderline_notes: Vec<String>,
+    #[serde(default)]
+    pub failed_checks_count: usize,
+    #[serde(default)]
+    pub passed_checks_count: usize,
+    #[serde(default)]
+    pub not_evaluable_checks_count: usize,
+    #[serde(default)]
+    pub has_known_failure_with_incomplete_coverage: bool,
+    #[serde(default)]
+    pub binding_failure_summary: Option<String>,
+    #[serde(default)]
+    pub limit_changes: Vec<ThresholdRuleChangeSummary>,
+    #[serde(default = "default_version")]
+    pub settings_version: u64,
+    #[serde(default)]
+    pub is_preview: bool,
+    #[serde(default)]
+    pub can_undo: bool,
+}
+
+/// Request parameters for deterministic single-holding feasible position sizing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionSizingRequest {
+    #[serde(default)]
+    pub ticker: Option<String>,
+    #[serde(default)]
+    pub proceeds_ticker: Option<String>,
+    /// `"pct_of_holding" | "weight_pp" | "shares" | "cash" | "lots"`
+    #[serde(default = "default_pct_of_holding")]
+    pub size_unit: String,
+    #[serde(default)]
+    pub increment: Option<f64>,
+    /// `"smallest_change" | "largest_change" | "feasible_range" | "min_rebound_cost" | "max_selloff_protection"`
+    #[serde(default = "default_smallest_change")]
+    pub objective: String,
+    #[serde(default)]
+    pub preview_size: Option<f64>,
+    #[serde(default)]
+    pub allow_new_runs: bool,
+    #[serde(default)]
+    pub min_bound: Option<f64>,
+    #[serde(default)]
+    pub max_bound: Option<f64>,
+}
+
+fn default_pct_of_holding() -> String {
+    "pct_of_holding".to_string()
+}
+
+fn default_smallest_change() -> String {
+    "smallest_change".to_string()
+}
+
+impl Default for PositionSizingRequest {
+    fn default() -> Self {
+        Self {
+            ticker: None,
+            proceeds_ticker: None,
+            size_unit: default_pct_of_holding(),
+            increment: Some(0.01),
+            objective: default_smallest_change(),
+            preview_size: None,
+            allow_new_runs: false,
+            min_bound: None,
+            max_bound: None,
+        }
+    }
+}
+
+/// Verified precondition audit before computing feasible sizes from pinned run evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionSizingPreconditionCheck {
+    pub passed: bool,
+    /// `"pinned_additive_verified" | "engine_verified" | "unsupported"`
+    pub method: String,
+    #[serde(default)]
+    pub reference_size_pct: Option<f64>,
+    #[serde(default)]
+    pub reference_ticker_weight_pct: Option<f64>,
+    #[serde(default)]
+    pub alternate_ticker_weight_pct: Option<f64>,
+    #[serde(default)]
+    pub proceeds_ticker: Option<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub missing_inputs: Vec<String>,
+}
+
+/// Single constraint bound derived from one active rule on one matched market.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizingConstraintBound {
+    pub rule_id: String,
+    pub rule_label: String,
+    pub market_col_key: String,
+    pub market_label: String,
+    pub kind: String,
+    /// `"lower" | "upper" | "infeasible" | "unconstrained"`
+    pub bound_side: String,
+    #[serde(default)]
+    pub continuous_size: Option<f64>,
+    #[serde(default)]
+    pub discrete_size: Option<f64>,
+    pub is_binding: bool,
+    pub equation: String,
+}
+
+/// Signed per-market effect at a specific candidate trim/change size.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizingMarketEffect {
+    pub market_col_key: String,
+    pub market_label: String,
+    pub market_regime: String,
+    #[serde(default)]
+    pub reference_pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub projected_pnl_reporting: Option<f64>,
+    #[serde(default)]
+    pub delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub delta_pct: Option<f64>,
+    pub delta_display: String,
+    #[serde(default)]
+    pub baseline_example_delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub baseline_example_delta_display: Option<String>,
+    /// `"pass" | "fail" | "not_evaluable"`
+    #[serde(default)]
+    pub rule_status: Option<String>,
+    #[serde(default)]
+    pub margin_reporting: Option<f64>,
+    #[serde(default)]
+    pub margin_display: Option<String>,
+}
+
+/// Independently evaluated candidate size (boundary, preview, current example, or adjacent excluded).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizingCandidatePoint {
+    pub size_value: f64,
+    pub size_unit: String,
+    pub size_display: String,
+    pub label: String,
+    pub feasible: bool,
+    pub new_ticker_weight_pct: f64,
+    pub new_proceeds_weight_pct: f64,
+    #[serde(default)]
+    pub per_market_effects: Vec<SizingMarketEffect>,
+    #[serde(default)]
+    pub failed_reasons: Vec<String>,
+    /// `"pinned_additive_verified" | "engine_verified"`
+    pub verification_basis: String,
+}
+
+/// Smallest single-limit relaxation that restores discrete feasibility while holding other limits fixed.
+/// Informational only — NEVER applied without explicit user instruction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizingRelaxationSuggestion {
+    pub rule_id: String,
+    pub rule_label: String,
+    pub market_label: String,
+    pub current_limit_value: f64,
+    pub current_limit_display: String,
+    pub suggested_limit_value: f64,
+    pub suggested_limit_display: String,
+    pub delta_value: f64,
+    pub delta_display: String,
+    pub resulting_size_value: f64,
+    pub resulting_size_display: String,
+    pub explanation: String,
+}
+
+/// One proposed child run inside a multi-market candidate test plan (`$0`, preserving parent locks).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiMarketChildPlan {
+    pub market_col_key: String,
+    pub market_label: String,
+    pub parent_run_id: String,
+    pub parent_label: String,
+    #[serde(default)]
+    pub preserved_locks: Vec<String>,
+    #[serde(default)]
+    pub effective_date: Option<String>,
+    pub branch_label: String,
+}
+
+/// Explicit preview offer to execute a chosen candidate size across all matched markets ($0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiMarketTestOffer {
+    pub ticker: String,
+    pub proceeds_ticker: String,
+    pub size_value: f64,
+    pub size_unit: String,
+    pub size_display: String,
+    #[serde(default)]
+    pub proposed_weights: IndexMap<String, f64>,
+    pub position_diff_summary: String,
+    #[serde(default)]
+    pub child_market_plans: Vec<MultiMarketChildPlan>,
+    #[serde(default)]
+    pub preserves_comparison_id: Option<String>,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    pub action_mode: String,
+    pub action_prompt: String,
+}
+
+/// Contiguous feasible interval (supports unions of disjoint feasible intervals).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizingInterval {
+    pub continuous_min: f64,
+    pub continuous_max: f64,
+    #[serde(default)]
+    pub discrete_min: Option<f64>,
+    #[serde(default)]
+    pub discrete_max: Option<f64>,
+}
+
+/// Complete deterministic feasible-position-sizing result shared across Web, HTTP, MCP, widget & exports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionSizingResult {
+    /// `"feasible" | "infeasible" | "incomplete" | "unsupported"`
+    pub status: String,
+    pub ticker: String,
+    pub proceeds_ticker: String,
+    pub size_unit: String,
+    pub increment: f64,
+    pub objective: String,
+    #[serde(default)]
+    pub current_example_size: Option<f64>,
+    #[serde(default)]
+    pub current_example_feasible: Option<bool>,
+    #[serde(default)]
+    pub continuous_min: Option<f64>,
+    #[serde(default)]
+    pub continuous_max: Option<f64>,
+    #[serde(default)]
+    pub discrete_min: Option<f64>,
+    #[serde(default)]
+    pub discrete_max: Option<f64>,
+    #[serde(default)]
+    pub intervals: Vec<SizingInterval>,
+    #[serde(default)]
+    pub lower_binding_constraint: Option<SizingConstraintBound>,
+    #[serde(default)]
+    pub upper_binding_constraint: Option<SizingConstraintBound>,
+    #[serde(default)]
+    pub all_bounds: Vec<SizingConstraintBound>,
+    #[serde(default)]
+    pub recommended_point: Option<SizingCandidatePoint>,
+    #[serde(default)]
+    pub upper_boundary_point: Option<SizingCandidatePoint>,
+    #[serde(default)]
+    pub current_example_point: Option<SizingCandidatePoint>,
+    #[serde(default)]
+    pub selected_preview: Option<SizingCandidatePoint>,
+    #[serde(default)]
+    pub adjacent_excluded: Vec<SizingCandidatePoint>,
+    #[serde(default)]
+    pub relaxation_suggestions: Vec<SizingRelaxationSuggestion>,
+    pub preconditions: PositionSizingPreconditionCheck,
+    #[serde(default)]
+    pub multi_market_test_offer: Option<MultiMarketTestOffer>,
+    pub headline: String,
+    pub summary_markdown: String,
+    pub currency: String,
+    /// `"pinned_additive_verified" | "engine_verified" | "unsupported"`
+    pub verification_basis: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Portfolio-level summary across matched markets (distinct from single-case ranking).
@@ -1503,6 +1863,20 @@ pub struct PersistedComparisonView {
     pub selected_mark_id: Option<String>,
     #[serde(default = "default_chart_version")]
     pub chart_version: u32,
+    #[serde(default = "default_version")]
+    pub settings_version: u64,
+    #[serde(default)]
+    pub previous_threshold_rules: Vec<ComparisonThresholdRule>,
+    #[serde(default)]
+    pub previous_settings_version: Option<u64>,
+    #[serde(default)]
+    pub is_preview: bool,
+    #[serde(default)]
+    pub source_comparison_id: Option<String>,
+    #[serde(default)]
+    pub preview_sizing_value: Option<f64>,
+    #[serde(default)]
+    pub preview_sizing_unit: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1553,6 +1927,8 @@ pub struct ComparisonBridgeChartMeta {
     #[serde(default)]
     pub threshold_evaluation: Option<Box<ComparisonThresholdEvaluation>>,
     #[serde(default)]
+    pub position_sizing: Option<Box<PositionSizingResult>>,
+    #[serde(default)]
     pub missing_case_offers: Vec<MissingCaseOffer>,
 }
 
@@ -1600,6 +1976,8 @@ pub struct AnalysisComparisonResponse {
     pub matrix: Option<Box<ComparisonMatrixView>>,
     #[serde(default)]
     pub threshold_evaluation: Option<Box<ComparisonThresholdEvaluation>>,
+    #[serde(default)]
+    pub position_sizing: Option<Box<PositionSizingResult>>,
     #[serde(default)]
     pub coverage_warnings: Vec<String>,
     #[serde(default)]

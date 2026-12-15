@@ -14,7 +14,7 @@ use nami_core::analysis::{
     ComparisonInteractionDetail, ComparisonMatrixCell, ComparisonMatrixDiff, ComparisonMatrixView,
     ComparisonRankingSummary, ComparisonThresholdCheck, ComparisonThresholdEvaluation,
     ComparisonThresholdRule, ConflictingDuplicateCell, MissingCaseOffer,
-    PortfolioCrossMarketSummary,
+    PortfolioCrossMarketSummary, ThresholdRuleChangeSummary, ThresholdRuleMutation,
 };
 use nami_core::portfolio::is_usd_cash_ticker;
 use serde_json::Value;
@@ -22,8 +22,9 @@ use serde_json::Value;
 use crate::analysis_service::{
     format_factor_val, format_money, format_signed_money, translate_run_amount,
 };
+use crate::errors::ApiError;
 
-fn run_total_pnl(run: &AnalysisRunRecord) -> Option<f64> {
+pub(crate) fn run_total_pnl(run: &AnalysisRunRecord) -> Option<f64> {
     run.payload
         .get("portfolio_pnl")
         .and_then(|p| p.get("total_pnl"))
@@ -31,7 +32,7 @@ fn run_total_pnl(run: &AnalysisRunRecord) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
-fn run_by_ticker_total(run: &AnalysisRunRecord) -> IndexMap<String, f64> {
+pub(crate) fn run_by_ticker_total(run: &AnalysisRunRecord) -> IndexMap<String, f64> {
     let mut out = IndexMap::new();
     if let Some(obj) = run
         .payload
@@ -48,7 +49,7 @@ fn run_by_ticker_total(run: &AnalysisRunRecord) -> IndexMap<String, f64> {
     out
 }
 
-fn run_nav_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> Option<f64> {
+pub(crate) fn run_nav_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> Option<f64> {
     run.nav_reporting
         .filter(|n| n.is_finite() && *n > 0.0)
         .and_then(|n| translate_run_amount(run, n, ccy).map(|(v, _, _)| v))
@@ -56,7 +57,7 @@ fn run_nav_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> Option<f64> {
 
 /// Convert an amount denominated in `from_ccy` into `to_ccy` using the pinned FX snapshot
 /// on the reference run so economic thresholds stay invariant across currency switches.
-fn convert_amount_via_run_fx(
+pub(crate) fn convert_amount_via_run_fx(
     run: &AnalysisRunRecord,
     amount: f64,
     from_ccy: &str,
@@ -926,6 +927,367 @@ fn check_duplicate_conflicts(cell_runs: &[&AnalysisRunRecord], ccy: &str) -> Vec
     reasons
 }
 
+/// Optional metadata passed into threshold evaluation so limit diffs, preview vs saved state,
+/// optimistic settings version, and Undo availability stay aligned across Web, HTTP, and MCP.
+#[derive(Debug, Clone, Default)]
+pub struct ThresholdEvalContext<'a> {
+    pub limit_changes: &'a [ThresholdRuleChangeSummary],
+    pub settings_version: u64,
+    pub is_preview: bool,
+    pub can_undo: bool,
+}
+
+fn canonical_rule_kind_family(kind: &str) -> &str {
+    match kind {
+        "min_savings" | "min_delta_vs_baseline" => "min_savings",
+        "max_upside_cost" | "max_drag_vs_baseline" => "max_upside_cost",
+        other => other,
+    }
+}
+
+fn canonical_rule_comparator(kind: &str) -> &'static str {
+    match kind {
+        "max_upside_cost" | "max_drag_vs_baseline" | "max_regret" => "<=",
+        _ => ">=",
+    }
+}
+
+fn canonical_rule_metric(kind: &str) -> &'static str {
+    match kind {
+        "min_savings" | "min_delta_vs_baseline" => "signed_portfolio_effect",
+        "max_upside_cost" | "max_drag_vs_baseline" => "upside_cost",
+        "min_absolute_pnl" => "absolute_pnl",
+        "max_regret" => "max_regret",
+        _ => "signed_portfolio_effect",
+    }
+}
+
+fn normalize_threshold_rule(
+    mut rule: ComparisonThresholdRule,
+    fallback_ccy: &str,
+) -> std::result::Result<ComparisonThresholdRule, ApiError> {
+    let kind = rule.kind.trim().to_ascii_lowercase();
+    if !matches!(
+        kind.as_str(),
+        "min_savings"
+            | "max_upside_cost"
+            | "min_delta_vs_baseline"
+            | "max_drag_vs_baseline"
+            | "min_absolute_pnl"
+            | "max_regret"
+    ) {
+        return Err(ApiError::bad_request(format!(
+            "Unsupported threshold rule kind '{}'.",
+            rule.kind
+        )));
+    }
+    if !rule.threshold_value.is_finite() {
+        return Err(ApiError::bad_request(format!(
+            "Threshold value for '{}' must be a finite number.",
+            rule.rule_id
+        )));
+    }
+    // Zero is explicitly valid (e.g., 0 upside allowance); negative caps/floors for savings/cost/regret are invalid.
+    if matches!(
+        kind.as_str(),
+        "min_savings" | "max_upside_cost" | "max_drag_vs_baseline" | "max_regret"
+    ) && rule.threshold_value < 0.0
+    {
+        return Err(ApiError::bad_request(format!(
+            "Threshold value for '{}' cannot be negative (zero is permitted).",
+            rule.rule_id
+        )));
+    }
+    let unit = if rule.unit.trim().is_empty() {
+        "reporting_money".to_string()
+    } else {
+        rule.unit.trim().to_string()
+    };
+    if !matches!(unit.as_str(), "reporting_money" | "pct_points" | "fraction") {
+        return Err(ApiError::bad_request(format!(
+            "Unsupported threshold unit '{unit}'. Valid units: reporting_money, pct_points, fraction."
+        )));
+    }
+    rule.kind = kind.clone();
+    rule.unit = unit.clone();
+    if rule.rule_id.trim().is_empty() {
+        rule.rule_id = match (
+            canonical_rule_kind_family(&kind),
+            rule.market_role.as_deref(),
+        ) {
+            ("min_savings", Some("selloff") | None) => "selloff_protection".to_string(),
+            ("max_upside_cost", Some("rebound") | None) => "rebound_upside_cap".to_string(),
+            (fam, Some(role)) => format!("{fam}_{role}"),
+            (fam, None) => fam.to_string(),
+        };
+    }
+    if rule.label.trim().is_empty() {
+        rule.label = match canonical_rule_kind_family(&kind) {
+            "min_savings" => "Minimum sell-off loss avoided".to_string(),
+            "max_upside_cost" => "Maximum rebound upside given up".to_string(),
+            "max_regret" => "Maximum cross-market regret".to_string(),
+            _ => "Minimum scenario P&L".to_string(),
+        };
+    }
+    if unit == "reporting_money" && rule.currency.is_none() {
+        rule.currency = Some(fallback_ccy.to_string());
+    }
+    if rule.comparator.is_none() {
+        rule.comparator = Some(canonical_rule_comparator(&kind).to_string());
+    }
+    if rule.metric.is_none() {
+        rule.metric = Some(canonical_rule_metric(&kind).to_string());
+    }
+    Ok(rule)
+}
+
+fn rules_match_identity(a: &ComparisonThresholdRule, b: &ComparisonThresholdRule) -> bool {
+    if !a.rule_id.is_empty() && a.rule_id.eq_ignore_ascii_case(&b.rule_id) {
+        return true;
+    }
+    let same_family = canonical_rule_kind_family(&a.kind) == canonical_rule_kind_family(&b.kind);
+    let same_role = a.market_role == b.market_role
+        && a.market_col_keys == b.market_col_keys
+        && a.market_run_ids == b.market_run_ids
+        && a.portfolio_row_key == b.portfolio_row_key;
+    same_family && same_role
+}
+
+fn format_rule_limit_display(rule: &ComparisonThresholdRule, fallback_ccy: &str) -> String {
+    let ccy = rule.currency.as_deref().unwrap_or(fallback_ccy);
+    format_threshold_val(Some(rule.threshold_value), &rule.unit, ccy)
+}
+
+/// Apply an explicit limit mutation (`add`, `update`, `remove`, `clear_all`, `replace_all`, `undo`)
+/// preserving every omitted rule and rejecting stale tab versions (`409 Conflict`) or blank/invalid
+/// payloads without silently deleting existing limits.
+pub fn apply_threshold_mutation(
+    existing: &[ComparisonThresholdRule],
+    previous_rules: &[ComparisonThresholdRule],
+    current_version: u64,
+    mutation: &ThresholdRuleMutation,
+    fallback_ccy: &str,
+) -> std::result::Result<
+    (
+        Vec<ComparisonThresholdRule>,
+        Vec<ThresholdRuleChangeSummary>,
+        bool,
+    ),
+    ApiError,
+> {
+    if let Some(exp) = mutation.expected_settings_version {
+        if exp != current_version {
+            return Err(ApiError::conflict(format!(
+                "Stale comparison settings version: expected v{exp}, but current saved settings are v{current_version}. Reload the comparison before editing limits."
+            )));
+        }
+    }
+
+    let op = mutation.op.trim().to_ascii_lowercase();
+    match op.as_str() {
+        "undo" => {
+            if previous_rules == existing {
+                return Err(ApiError::bad_request(
+                    "No previous limit state is available to undo.",
+                ));
+            }
+            let next = previous_rules.to_vec();
+            let changes = diff_threshold_rule_sets(existing, &next, fallback_ccy);
+            Ok((next, changes, true))
+        }
+        "clear_all" => {
+            let mut changes = Vec::new();
+            for old in existing {
+                changes.push(ThresholdRuleChangeSummary {
+                    rule_id: old.rule_id.clone(),
+                    label: old.label.clone(),
+                    action: "cleared".to_string(),
+                    before_display: Some(format_rule_limit_display(old, fallback_ccy)),
+                    after_display: None,
+                    before_value: Some(old.threshold_value),
+                    after_value: None,
+                    currency: old.currency.clone(),
+                });
+            }
+            let changed = !existing.is_empty();
+            Ok((Vec::new(), changes, changed))
+        }
+        "remove" => {
+            let target_id = mutation
+                .rule_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if target_id.is_none() && mutation.rules.is_empty() {
+                return Err(ApiError::bad_request(
+                    "Limit removal requires a non-empty 'rule_id' or matching rule selector; refusing blank deletion.",
+                ));
+            }
+            let mut next = Vec::with_capacity(existing.len());
+            let mut changes = Vec::new();
+            let mut removed_any = false;
+            for old in existing {
+                let matches_id = target_id.is_some_and(|tid| {
+                    old.rule_id.eq_ignore_ascii_case(tid)
+                        || old.kind.eq_ignore_ascii_case(tid)
+                        || old
+                            .market_role
+                            .as_deref()
+                            .is_some_and(|r| r.eq_ignore_ascii_case(tid))
+                });
+                let matches_rule = mutation
+                    .rules
+                    .iter()
+                    .any(|mr| rules_match_identity(old, mr));
+                if matches_id || matches_rule {
+                    removed_any = true;
+                    changes.push(ThresholdRuleChangeSummary {
+                        rule_id: old.rule_id.clone(),
+                        label: old.label.clone(),
+                        action: "removed".to_string(),
+                        before_display: Some(format_rule_limit_display(old, fallback_ccy)),
+                        after_display: None,
+                        before_value: Some(old.threshold_value),
+                        after_value: None,
+                        currency: old.currency.clone(),
+                    });
+                } else {
+                    next.push(old.clone());
+                    changes.push(ThresholdRuleChangeSummary {
+                        rule_id: old.rule_id.clone(),
+                        label: old.label.clone(),
+                        action: "unchanged".to_string(),
+                        before_display: Some(format_rule_limit_display(old, fallback_ccy)),
+                        after_display: Some(format_rule_limit_display(old, fallback_ccy)),
+                        before_value: Some(old.threshold_value),
+                        after_value: Some(old.threshold_value),
+                        currency: old.currency.clone(),
+                    });
+                }
+            }
+            Ok((next, changes, removed_any))
+        }
+        "replace_all" => {
+            if mutation.rules.is_empty() {
+                return Err(ApiError::bad_request(
+                    "Empty 'replace_all' rejected to prevent silent limit deletion; pass op='clear_all' to intentionally remove all limits.",
+                ));
+            }
+            let mut normalized = Vec::with_capacity(mutation.rules.len());
+            for raw in &mutation.rules {
+                normalized.push(normalize_threshold_rule(raw.clone(), fallback_ccy)?);
+            }
+            let changes = diff_threshold_rule_sets(existing, &normalized, fallback_ccy);
+            let changed = existing != normalized.as_slice();
+            Ok((normalized, changes, changed))
+        }
+        "add" | "update" => {
+            if mutation.rules.is_empty() {
+                return Err(ApiError::bad_request(
+                    "Limit add/update requires at least one valid rule; preserving existing limits unchanged.",
+                ));
+            }
+            let mut normalized = Vec::with_capacity(mutation.rules.len());
+            for raw in &mutation.rules {
+                normalized.push(normalize_threshold_rule(raw.clone(), fallback_ccy)?);
+            }
+            let mut next = existing.to_vec();
+            for inc in normalized {
+                if let Some(slot) = next.iter_mut().find(|old| rules_match_identity(old, &inc)) {
+                    // Preserve explicit market bindings from existing rule when incoming edit only updated amount/currency!
+                    let mut merged = inc;
+                    if merged.market_col_keys.is_empty() && !slot.market_col_keys.is_empty() {
+                        merged.market_col_keys = slot.market_col_keys.clone();
+                    }
+                    if merged.market_run_ids.is_empty() && !slot.market_run_ids.is_empty() {
+                        merged.market_run_ids = slot.market_run_ids.clone();
+                    }
+                    if merged.market_role.is_none() {
+                        merged.market_role = slot.market_role.clone();
+                    }
+                    if merged.portfolio_row_key.is_none() {
+                        merged.portfolio_row_key = slot.portfolio_row_key.clone();
+                    }
+                    if merged.reference_portfolio_key.is_none() {
+                        merged.reference_portfolio_key = slot.reference_portfolio_key.clone();
+                    }
+                    if merged.alternate_portfolio_key.is_none() {
+                        merged.alternate_portfolio_key = slot.alternate_portfolio_key.clone();
+                    }
+                    *slot = merged;
+                } else {
+                    next.push(inc);
+                }
+            }
+            let changes = diff_threshold_rule_sets(existing, &next, fallback_ccy);
+            let changed = existing != next.as_slice();
+            Ok((next, changes, changed))
+        }
+        other => Err(ApiError::bad_request(format!(
+            "Unsupported threshold mutation op '{other}'. Valid ops: add, update, remove, clear_all, replace_all, undo."
+        ))),
+    }
+}
+
+pub fn diff_threshold_rule_sets(
+    before: &[ComparisonThresholdRule],
+    after: &[ComparisonThresholdRule],
+    fallback_ccy: &str,
+) -> Vec<ThresholdRuleChangeSummary> {
+    let mut changes = Vec::new();
+    for nr in after {
+        if let Some(old) = before.iter().find(|o| rules_match_identity(o, nr)) {
+            let val_diff = (old.threshold_value - nr.threshold_value).abs() > 1e-12
+                || old.currency != nr.currency
+                || old.unit != nr.unit
+                || old.kind != nr.kind
+                || old.enabled != nr.enabled;
+            changes.push(ThresholdRuleChangeSummary {
+                rule_id: nr.rule_id.clone(),
+                label: nr.label.clone(),
+                action: if val_diff {
+                    "updated".to_string()
+                } else {
+                    "unchanged".to_string()
+                },
+                before_display: Some(format_rule_limit_display(old, fallback_ccy)),
+                after_display: Some(format_rule_limit_display(nr, fallback_ccy)),
+                before_value: Some(old.threshold_value),
+                after_value: Some(nr.threshold_value),
+                currency: nr.currency.clone(),
+            });
+        } else {
+            changes.push(ThresholdRuleChangeSummary {
+                rule_id: nr.rule_id.clone(),
+                label: nr.label.clone(),
+                action: "added".to_string(),
+                before_display: None,
+                after_display: Some(format_rule_limit_display(nr, fallback_ccy)),
+                before_value: None,
+                after_value: Some(nr.threshold_value),
+                currency: nr.currency.clone(),
+            });
+        }
+    }
+    for old in before {
+        if !after.iter().any(|nr| rules_match_identity(old, nr)) {
+            changes.push(ThresholdRuleChangeSummary {
+                rule_id: old.rule_id.clone(),
+                label: old.label.clone(),
+                action: "removed".to_string(),
+                before_display: Some(format_rule_limit_display(old, fallback_ccy)),
+                after_display: None,
+                before_value: Some(old.threshold_value),
+                after_value: None,
+                currency: old.currency.clone(),
+            });
+        }
+    }
+    // Put changed entries before unchanged so UI/Markdown highlight the actual edit first!
+    changes.sort_by_key(|c| if c.action == "unchanged" { 1 } else { 0 });
+    changes
+}
+
 /// Build the permutation-invariant R×C (2×2, 2×3, 3×2, or sparse, up to 6 runs)
 /// Portfolio × Market-Assumptions matched matrix with cross-market portfolio summaries,
 /// maximum regret, conflict detection, and optional user-defined threshold evaluation.
@@ -934,13 +1296,31 @@ pub fn build_matched_matrix(
     ccy: &str,
     lang: &str,
 ) -> Option<ComparisonMatrixView> {
-    build_matched_matrix_with_options(runs, None, &[], ccy, lang)
+    build_matched_matrix_with_context(runs, None, &[], &ThresholdEvalContext::default(), ccy, lang)
 }
 
 pub fn build_matched_matrix_with_options(
     runs: &[AnalysisRunRecord],
     explicit_reference_run_id: Option<&str>,
     threshold_rules: &[ComparisonThresholdRule],
+    ccy: &str,
+    lang: &str,
+) -> Option<ComparisonMatrixView> {
+    build_matched_matrix_with_context(
+        runs,
+        explicit_reference_run_id,
+        threshold_rules,
+        &ThresholdEvalContext::default(),
+        ccy,
+        lang,
+    )
+}
+
+pub fn build_matched_matrix_with_context(
+    runs: &[AnalysisRunRecord],
+    explicit_reference_run_id: Option<&str>,
+    threshold_rules: &[ComparisonThresholdRule],
+    eval_ctx: &ThresholdEvalContext<'_>,
     ccy: &str,
     lang: &str,
 ) -> Option<ComparisonMatrixView> {
@@ -1564,9 +1944,11 @@ pub fn build_matched_matrix_with_options(
         build_portfolio_cross_market_summaries(&rows, &cols, &grid, ccy, lang);
 
     // Optional user-defined threshold evaluation (bound to explicit markets + currency)
-    let threshold_evaluation = if !threshold_rules.is_empty() {
+    let threshold_evaluation = if !threshold_rules.is_empty() || !eval_ctx.limit_changes.is_empty()
+    {
         Some(Box::new(evaluate_threshold_rules(
             threshold_rules,
+            eval_ctx,
             &rows,
             &cols,
             &cells,
@@ -2060,6 +2442,7 @@ fn build_portfolio_cross_market_summaries(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_threshold_rules(
     rules: &[ComparisonThresholdRule],
+    eval_ctx: &ThresholdEvalContext<'_>,
     rows: &[ComparisonAxisEntry],
     cols: &[ComparisonAxisEntry],
     cells: &[ComparisonMatrixCell],
@@ -2082,12 +2465,15 @@ fn evaluate_threshold_rules(
     let mut checks: Vec<ComparisonThresholdCheck> = Vec::new();
     let mut missing_cases: Vec<MissingCaseOffer> = Vec::new();
     let mut borderline_notes: Vec<String> = Vec::new();
-    let base_threshold_currency = rules.iter().find_map(|r| r.currency.clone());
+    let active_rules: Vec<ComparisonThresholdRule> =
+        rules.iter().filter(|r| r.enabled).cloned().collect();
+    let base_threshold_currency = active_rules.iter().find_map(|r| r.currency.clone());
 
-    for rule in rules {
+    for rule in &active_rules {
         let target_row_idx = rule
-            .portfolio_row_key
+            .alternate_portfolio_key
             .as_deref()
+            .or(rule.portfolio_row_key.as_deref())
             .and_then(|k| rows.iter().position(|r| r.key == k))
             .unwrap_or(1)
             .min(rows.len().saturating_sub(1));
@@ -2146,9 +2532,10 @@ fn evaluate_threshold_rules(
                     Some("Max regret is unavailable for this portfolio.".to_string()),
                 )
             };
-            let obs_disp = format_threshold_val(observed, &rule.unit, ccy);
+            let is_sub_minor = margin.is_some_and(|m| is_sub_minor_nonzero(m, &rule.unit, ccy));
+            let obs_disp = format_threshold_val_precise(observed, &rule.unit, ccy, is_sub_minor);
             let thr_disp = format_threshold_val(Some(eff_threshold), &rule.unit, ccy);
-            let mar_disp = format_threshold_margin(margin, &rule.unit, ccy);
+            let mar_disp = format_threshold_margin_precise(margin, &rule.unit, ccy, lang);
             checks.push(ComparisonThresholdCheck {
                 rule_id: rule.rule_id.clone(),
                 label: rule.label.clone(),
@@ -2314,10 +2701,11 @@ fn evaluate_threshold_rules(
                             } else {
                                 "fail"
                             };
+                            let sub = is_sub_minor_nonzero(m, &rule.unit, ccy);
                             let f = effect.and_then(|e| e.formula.clone()).map(|eq| {
                                 format!(
                                     "{eq}; observed {} vs min {}",
-                                    format_threshold_val(Some(d), &rule.unit, ccy),
+                                    format_threshold_val_precise(Some(d), &rule.unit, ccy, sub),
                                     format_threshold_val(Some(eff_threshold), &rule.unit, ccy)
                                 )
                             });
@@ -2341,10 +2729,11 @@ fn evaluate_threshold_rules(
                             } else {
                                 "fail"
                             };
+                            let sub = is_sub_minor_nonzero(m, &rule.unit, ccy);
                             let f = effect.and_then(|e| e.formula.clone()).map(|eq| {
                                 format!(
                                     "{eq}; upside cost {} vs cap {}",
-                                    format_threshold_val(Some(cost), &rule.unit, ccy),
+                                    format_threshold_val_precise(Some(cost), &rule.unit, ccy, sub),
                                     format_threshold_val(Some(eff_threshold), &rule.unit, ccy)
                                 )
                             });
@@ -2386,6 +2775,11 @@ fn evaluate_threshold_rules(
                 }
             };
 
+            let is_sub_minor = margin.is_some_and(|m| is_sub_minor_nonzero(m, &rule.unit, ccy));
+            let obs_disp = format_threshold_val_precise(observed, &rule.unit, ccy, is_sub_minor);
+            let thr_disp = format_threshold_val(Some(eff_threshold), &rule.unit, ccy);
+            let mar_disp = format_threshold_margin_precise(margin, &rule.unit, ccy, lang);
+
             if let Some(m) = margin {
                 let borderline = if rule.unit == "reporting_money" {
                     let one_unit =
@@ -2398,18 +2792,12 @@ fn evaluate_threshold_rules(
                     borderline_notes.push(if lang == "ja" {
                         format!(
                             "僅差判定（{}）: 実測 {} 対 上限/下限 {}（差 {}、完全精度で評価）。",
-                            col.label,
-                            format_threshold_val(observed, &rule.unit, ccy),
-                            format_threshold_val(Some(eff_threshold), &rule.unit, ccy),
-                            format_threshold_margin(Some(m), &rule.unit, ccy),
+                            col.label, obs_disp, thr_disp, mar_disp
                         )
                     } else {
                         format!(
                             "Borderline check ({}): observed {} vs limit {} (exact margin {} at full precision).",
-                            col.label,
-                            format_threshold_val(observed, &rule.unit, ccy),
-                            format_threshold_val(Some(eff_threshold), &rule.unit, ccy),
-                            format_threshold_margin(Some(m), &rule.unit, ccy),
+                            col.label, obs_disp, thr_disp, mar_disp
                         )
                     });
                 }
@@ -2435,38 +2823,96 @@ fn evaluate_threshold_rules(
                 },
                 original_threshold_value: rule.threshold_value,
                 original_currency: rule.currency.clone(),
-                observed_display: format_threshold_val(observed, &rule.unit, ccy),
-                threshold_display: format_threshold_val(Some(eff_threshold), &rule.unit, ccy),
-                margin_display: format_threshold_margin(margin, &rule.unit, ccy),
+                observed_display: obs_disp,
+                threshold_display: thr_disp,
+                margin_display: mar_disp,
                 missing_reason,
                 formula,
             });
         }
     }
 
-    let any_fail = checks.iter().any(|c| c.status == "fail");
-    let any_incomplete = checks.is_empty() || checks.iter().any(|c| c.status == "not_evaluable");
-    let overall_status = if any_incomplete && !any_fail {
-        "incomplete"
+    let failed_checks_count = checks.iter().filter(|c| c.status == "fail").count();
+    let passed_checks_count = checks.iter().filter(|c| c.status == "pass").count();
+    let not_evaluable_checks_count = checks
+        .iter()
+        .filter(|c| c.status == "not_evaluable")
+        .count();
+    let any_fail = failed_checks_count > 0;
+    let any_incomplete =
+        (checks.is_empty() && !active_rules.is_empty()) || not_evaluable_checks_count > 0;
+    let has_known_failure_with_incomplete_coverage = any_fail && not_evaluable_checks_count > 0;
+
+    let overall_status = if active_rules.is_empty() {
+        "none"
     } else if any_fail {
         "fail"
+    } else if any_incomplete {
+        "incomplete"
     } else {
         "pass"
     };
 
-    let headline = build_threshold_headline(overall_status, &checks, &missing_cases, ccy, lang);
+    let binding_failure_summary = checks.iter().find(|c| c.status == "fail").map(|f| {
+        let gap = f
+            .margin
+            .map(|m| format_precise_abs_gap(m.abs(), &f.unit, ccy, lang))
+            .unwrap_or_else(|| "—".to_string());
+        if f.kind == "max_upside_cost" || f.kind == "max_drag_vs_baseline" {
+            if lang == "ja" {
+                format!(
+                    "{}: 利益減少 {} が上限 {} を {} 超過",
+                    f.market_label, f.observed_display, f.threshold_display, gap
+                )
+            } else {
+                format!(
+                    "{}: upside cost {} exceeded {} cap by {}",
+                    f.market_label, f.observed_display, f.threshold_display, gap
+                )
+            }
+        } else if lang == "ja" {
+            format!(
+                "{}: 実測 {} が下限 {} に {} 未達",
+                f.market_label, f.observed_display, f.threshold_display, gap
+            )
+        } else {
+            format!(
+                "{}: protected {} missed {} floor by {}",
+                f.market_label, f.observed_display, f.threshold_display, gap
+            )
+        }
+    });
+
+    let headline = build_threshold_headline(
+        overall_status,
+        has_known_failure_with_incomplete_coverage,
+        &checks,
+        &missing_cases,
+        eval_ctx.limit_changes,
+        ccy,
+        lang,
+    );
 
     ComparisonThresholdEvaluation {
         overall_status: overall_status.to_string(),
         headline,
         reference_portfolio_label: ref_port_label,
         alternate_portfolio_label: alt_port_label,
-        rules: rules.to_vec(),
+        rules: active_rules,
         checks,
         missing_cases,
         currency: ccy.to_string(),
         base_threshold_currency,
         borderline_notes,
+        failed_checks_count,
+        passed_checks_count,
+        not_evaluable_checks_count,
+        has_known_failure_with_incomplete_coverage,
+        binding_failure_summary,
+        limit_changes: eval_ctx.limit_changes.to_vec(),
+        settings_version: eval_ctx.settings_version.max(1),
+        is_preview: eval_ctx.is_preview,
+        can_undo: eval_ctx.can_undo,
     }
 }
 
@@ -2500,7 +2946,67 @@ fn missing_cell_reason(
     }
 }
 
-fn format_threshold_val(val: Option<f64>, unit: &str, ccy: &str) -> String {
+fn currency_symbol(ccy: &str) -> &'static str {
+    match ccy.trim().to_ascii_uppercase().as_str() {
+        "JPY" => "¥",
+        "SGD" => "S$",
+        "HKD" => "HK$",
+        "EUR" => "€",
+        "GBP" => "£",
+        "CAD" => "C$",
+        "AUD" => "A$",
+        "CHF" => "CHF ",
+        _ => "$",
+    }
+}
+
+fn minor_unit_for_ccy(ccy: &str) -> f64 {
+    if ccy.eq_ignore_ascii_case("JPY") {
+        1.0
+    } else {
+        0.01
+    }
+}
+
+pub(crate) fn is_sub_minor_nonzero(val: f64, unit: &str, ccy: &str) -> bool {
+    if unit != "reporting_money" {
+        return false;
+    }
+    let abs_v = val.abs();
+    let minor = minor_unit_for_ccy(ccy);
+    abs_v > 1e-12 && abs_v < minor * 0.5
+}
+
+pub(crate) fn format_money_4dp(val: f64, ccy: &str) -> String {
+    let sym = currency_symbol(ccy);
+    let abs_v = val.abs();
+    let sign = if val < -1e-12 { "-" } else { "" };
+    if ccy.eq_ignore_ascii_case("JPY") {
+        let int_part = abs_v.floor() as u64;
+        let frac = format!("{:.2}", abs_v - (int_part as f64));
+        let frac_tail = frac.strip_prefix('0').unwrap_or(".00");
+        format!("{sign}{sym}{}{frac_tail}", format_with_commas(int_part))
+    } else {
+        let int_part = abs_v.floor() as u64;
+        let frac = format!("{:.4}", abs_v - (int_part as f64));
+        let frac_tail = frac.strip_prefix('0').unwrap_or(".0000");
+        format!("{sign}{sym}{}{frac_tail}", format_with_commas(int_part))
+    }
+}
+
+fn format_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn format_threshold_val(val: Option<f64>, unit: &str, ccy: &str) -> String {
     match val {
         None => "—".to_string(),
         Some(v) => match unit {
@@ -2511,41 +3017,165 @@ fn format_threshold_val(val: Option<f64>, unit: &str, ccy: &str) -> String {
     }
 }
 
-fn format_threshold_margin(val: Option<f64>, unit: &str, ccy: &str) -> String {
+pub(crate) fn format_threshold_val_precise(
+    val: Option<f64>,
+    unit: &str,
+    ccy: &str,
+    extra_precision: bool,
+) -> String {
     match val {
         None => "—".to_string(),
         Some(v) => match unit {
-            "reporting_money" => format_signed_money(v, ccy),
-            "pct_points" => format!("{v:+.4} pp"),
-            _ => format!("{:+.4} pp", v * 100.0),
+            "reporting_money" if extra_precision => format_money_4dp(v, ccy),
+            "reporting_money" => format_money(v, ccy),
+            "pct_points" => format!("{v:.4} pp"),
+            _ => format!("{:.4}%", v * 100.0),
         },
+    }
+}
+
+pub(crate) fn format_precise_abs_gap(abs_val: f64, unit: &str, ccy: &str, lang: &str) -> String {
+    if unit == "reporting_money" && is_sub_minor_nonzero(abs_val, unit, ccy) {
+        let one_minor = format_money(minor_unit_for_ccy(ccy), ccy);
+        let exact = format_money_4dp(abs_val, ccy);
+        if lang == "ja" {
+            format!("{one_minor}未満（{exact}）")
+        } else {
+            format!("less than {one_minor} ({exact})")
+        }
+    } else {
+        format_threshold_val(Some(abs_val), unit, ccy)
+    }
+}
+
+pub(crate) fn format_threshold_margin_precise(
+    val: Option<f64>,
+    unit: &str,
+    ccy: &str,
+    lang: &str,
+) -> String {
+    match val {
+        None => "—".to_string(),
+        Some(v) => {
+            if unit == "reporting_money" && is_sub_minor_nonzero(v, unit, ccy) {
+                let one_minor = format_money(minor_unit_for_ccy(ccy), ccy);
+                let exact = format_money_4dp(v.abs(), ccy);
+                let sign = if v < 0.0 { "-" } else { "+" };
+                if lang == "ja" {
+                    format!("{sign}{one_minor}未満（{sign}{exact}）")
+                } else {
+                    format!("{sign}<{one_minor} ({sign}{exact})")
+                }
+            } else {
+                match unit {
+                    "reporting_money" => format_signed_money(v, ccy),
+                    "pct_points" => format!("{v:+.4} pp"),
+                    _ => format!("{:+.4} pp", v * 100.0),
+                }
+            }
+        }
+    }
+}
+
+fn format_limit_changes_clause(changes: &[ThresholdRuleChangeSummary], lang: &str) -> String {
+    let edits: Vec<&ThresholdRuleChangeSummary> =
+        changes.iter().filter(|c| c.action != "unchanged").collect();
+    if edits.is_empty() {
+        return String::new();
+    }
+    let unchanged: Vec<&ThresholdRuleChangeSummary> =
+        changes.iter().filter(|c| c.action == "unchanged").collect();
+    let edit_parts: Vec<String> = edits
+        .iter()
+        .map(|c| match c.action.as_str() {
+            "updated" => format!(
+                "{} {} → {}",
+                c.label,
+                c.before_display.as_deref().unwrap_or("—"),
+                c.after_display.as_deref().unwrap_or("—")
+            ),
+            "added" => format!("+{} {}", c.label, c.after_display.as_deref().unwrap_or("—")),
+            "removed" | "cleared" => {
+                if lang == "ja" {
+                    format!(
+                        "{}（{}）を削除",
+                        c.label,
+                        c.before_display.as_deref().unwrap_or("—")
+                    )
+                } else {
+                    format!(
+                        "removed {} ({})",
+                        c.label,
+                        c.before_display.as_deref().unwrap_or("—")
+                    )
+                }
+            }
+            _ => c.label.clone(),
+        })
+        .collect();
+    let kept_note = if !unchanged.is_empty() {
+        let kept_parts: Vec<String> = unchanged
+            .iter()
+            .map(|c| format!("{} {}", c.label, c.after_display.as_deref().unwrap_or("—")))
+            .collect();
+        if lang == "ja" {
+            format!("（維持: {}）", kept_parts.join("・"))
+        } else {
+            format!(" (unchanged: {})", kept_parts.join(", "))
+        }
+    } else {
+        String::new()
+    };
+    if lang == "ja" {
+        format!(" 更新された条件: {}{kept_note}。", edit_parts.join("・"))
+    } else {
+        format!(" Updated limit: {}{kept_note}.", edit_parts.join("; "))
     }
 }
 
 fn build_threshold_headline(
     overall_status: &str,
+    has_known_failure_with_incomplete_coverage: bool,
     checks: &[ComparisonThresholdCheck],
     missing_cases: &[MissingCaseOffer],
+    limit_changes: &[ThresholdRuleChangeSummary],
     ccy: &str,
     lang: &str,
 ) -> String {
-    let savings_vals: Vec<String> = checks
+    let change_clause = format_limit_changes_clause(limit_changes, lang);
+    if overall_status == "none" {
+        return if lang == "ja" {
+            format!("有効なユーザー条件はすべて解除されました。{change_clause}")
+        } else {
+            format!("All user-defined limits have been cleared.{change_clause}")
+        };
+    }
+
+    let savings_checks: Vec<&ComparisonThresholdCheck> = checks
         .iter()
-        .filter(|c| {
-            (c.kind == "min_savings" || c.kind == "min_delta_vs_baseline")
-                && c.observed_value.is_some()
-        })
+        .filter(|c| c.kind == "min_savings" || c.kind == "min_delta_vs_baseline")
+        .collect();
+    let savings_vals: Vec<String> = savings_checks
+        .iter()
+        .filter(|c| c.observed_value.is_some())
         .map(|c| c.observed_display.clone())
         .collect();
     let upside_checks: Vec<&ComparisonThresholdCheck> = checks
         .iter()
         .filter(|c| c.kind == "max_upside_cost" || c.kind == "max_drag_vs_baseline")
         .collect();
+    let failed_checks: Vec<&ComparisonThresholdCheck> =
+        checks.iter().filter(|c| c.status == "fail").collect();
+    let incomplete_checks: Vec<&ComparisonThresholdCheck> = checks
+        .iter()
+        .filter(|c| c.status == "not_evaluable")
+        .collect();
 
     if overall_status == "incomplete" {
         let miss_lbl = missing_cases
             .first()
             .map(|m| m.label.as_str())
+            .or_else(|| incomplete_checks.first().map(|c| c.market_label.as_str()))
             .unwrap_or("missing case");
         if lang == "ja" {
             let sav_part = if !savings_vals.is_empty() {
@@ -2557,7 +3187,7 @@ fn build_threshold_headline(
                 String::new()
             };
             return format!(
-                "カバレッジ不完全。{sav_part}不足しているケース（{miss_lbl}）が未計算のため条件判定できません（新規計算は自動実行していません）。"
+                "カバレッジ不完全。{sav_part}不足しているケース（{miss_lbl}）が未計算のため条件判定できません（新規計算は自動実行していません）。{change_clause}"
             );
         }
         let sav_part = if !savings_vals.is_empty() {
@@ -2569,16 +3199,128 @@ fn build_threshold_headline(
             String::new()
         };
         return format!(
-            "Incomplete coverage.{sav_part} Missing case ({miss_lbl}) is not in the selected set, so the limit check cannot pass (no new run created)."
+            "Incomplete coverage.{sav_part} Missing case ({miss_lbl}) is not in the selected set, so the limit check cannot pass (no new run created).{change_clause}"
         );
     }
 
     if overall_status == "fail" {
-        if let Some(bad_up) = upside_checks.iter().find(|c| c.status == "fail") {
-            let excess = bad_up
-                .margin
-                .map(|m| format_threshold_val(Some(m.abs()), &bad_up.unit, ccy))
-                .unwrap_or_else(|| "—".to_string());
+        let incomplete_tail = if has_known_failure_with_incomplete_coverage {
+            let miss_lbl = missing_cases
+                .first()
+                .map(|m| m.label.as_str())
+                .or_else(|| incomplete_checks.first().map(|c| c.market_label.as_str()))
+                .unwrap_or("missing case");
+            if lang == "ja" {
+                format!(
+                    " なお {} 件のチェック（{}）も未計算のためカバレッジ不完全です。",
+                    incomplete_checks.len(),
+                    miss_lbl
+                )
+            } else {
+                format!(" Coverage is also incomplete: {} check(s) could not be evaluated due to missing case ({miss_lbl}).", incomplete_checks.len())
+            }
+        } else {
+            String::new()
+        };
+
+        // Case A: Multiple checks failed (e.g. Phase 78 Turn 1: edited sell-off missed S$690 floor AND rebound exceeded S$300 cap).
+        if failed_checks.len() > 1 {
+            let fail_details: Vec<String> = failed_checks
+                .iter()
+                .map(|f| {
+                    let gap = f
+                        .margin
+                        .map(|m| format_precise_abs_gap(m.abs(), &f.unit, ccy, lang))
+                        .unwrap_or_else(|| "—".to_string());
+                    if f.kind == "max_upside_cost" || f.kind == "max_drag_vs_baseline" {
+                        if lang == "ja" {
+                            format!(
+                                "{}では {} の利益を失い上限 {} を {} 超過",
+                                f.market_label, f.observed_display, f.threshold_display, gap
+                            )
+                        } else {
+                            format!(
+                                "{} gave up {} of rebound gain (exceeding your {} cap by {})",
+                                f.market_label, f.observed_display, f.threshold_display, gap
+                            )
+                        }
+                    } else if lang == "ja" {
+                        format!(
+                            "{}では損失抑制が {} にとどまり下限 {} を {} 未達",
+                            f.market_label, f.observed_display, f.threshold_display, gap
+                        )
+                    } else {
+                        format!(
+                            "{} protected {} (missing your {} floor by {})",
+                            f.market_label, f.observed_display, f.threshold_display, gap
+                        )
+                    }
+                })
+                .collect();
+            let pass_details: Vec<String> = checks
+                .iter()
+                .filter(|c| c.status == "pass")
+                .map(|p| {
+                    if lang == "ja" {
+                        format!(
+                            "{}は {}（余裕 {}）",
+                            p.market_label, p.observed_display, p.margin_display
+                        )
+                    } else {
+                        format!(
+                            "{} cleared at {} ({})",
+                            p.market_label, p.observed_display, p.margin_display
+                        )
+                    }
+                })
+                .collect();
+            let pass_tail = if pass_details.is_empty() {
+                String::new()
+            } else if lang == "ja" {
+                format!(" 適合: {}。", pass_details.join("・"))
+            } else {
+                format!(" Passed: {}.", pass_details.join("; "))
+            };
+            let prefix = if has_known_failure_with_incomplete_coverage {
+                if lang == "ja" {
+                    "いいえ（不適合かつカバレッジ不完全）。"
+                } else {
+                    "No (known failure with incomplete coverage)."
+                }
+            } else if lang == "ja" {
+                "いいえ。"
+            } else {
+                "No."
+            };
+            return if lang == "ja" {
+                format!(
+                    "{prefix}{}件中{}件の条件を満たしていません: {}。{pass_tail}{incomplete_tail}{change_clause}",
+                    checks.len(),
+                    failed_checks.len(),
+                    fail_details.join("、")
+                )
+            } else {
+                format!(
+                    "{prefix} {} of {} checks failed: {}.{}{incomplete_tail}{change_clause}",
+                    failed_checks.len(),
+                    checks.len(),
+                    fail_details.join("; "),
+                    pass_tail
+                )
+            };
+        }
+
+        // Case B: Exactly ONE check failed — preserve crisp Phase 77 phrasing when ONLY rebound cap failed,
+        // and lead clearly with the binding floor failure + all passing checks when a sell-off floor failed!
+        let only_fail = failed_checks[0];
+        let gap = only_fail
+            .margin
+            .map(|m| format_precise_abs_gap(m.abs(), &only_fail.unit, ccy, lang))
+            .unwrap_or_else(|| "—".to_string());
+
+        if (only_fail.kind == "max_upside_cost" || only_fail.kind == "max_drag_vs_baseline")
+            && !has_known_failure_with_incomplete_coverage
+        {
             if lang == "ja" {
                 let sav_clause = if !savings_vals.is_empty() {
                     format!(
@@ -2589,8 +3331,8 @@ fn build_threshold_headline(
                     String::new()
                 };
                 return format!(
-                    "いいえ。{sav_clause}しかし反発シナリオでは {} の利益を失い、上限（{}）を {} 超過しました。",
-                    bad_up.observed_display, bad_up.threshold_display, excess
+                    "いいえ。{sav_clause}しかし反発シナリオでは {} の利益を失い、上限（{}）を {} 超過しました。{change_clause}",
+                    only_fail.observed_display, only_fail.threshold_display, gap
                 );
             }
             let sav_clause = if !savings_vals.is_empty() {
@@ -2602,33 +3344,92 @@ fn build_threshold_headline(
                 String::new()
             };
             return format!(
-                "No.{sav_clause} It gave up {} of the rebound gain, exceeding your limit by {}.",
-                bad_up.observed_display, excess
+                "No.{sav_clause} It gave up {} of the rebound gain, exceeding your limit by {}.{}",
+                only_fail.observed_display, gap, change_clause
             );
         }
-        if let Some(first_fail) = checks.iter().find(|c| c.status == "fail") {
-            let gap = first_fail
-                .margin
-                .map(|m| format_threshold_val(Some(m.abs()), &first_fail.unit, ccy))
-                .unwrap_or_else(|| "—".to_string());
-            return if lang == "ja" {
-                format!(
-                    "いいえ。{} は実測 {} で基準 {} を {} 下回りました。",
-                    first_fail.market_label,
-                    first_fail.observed_display,
-                    first_fail.threshold_display,
-                    gap
-                )
+
+        let pass_summary: Vec<String> = checks
+            .iter()
+            .filter(|c| c.status == "pass")
+            .map(|p| {
+                if p.kind == "max_upside_cost" || p.kind == "max_drag_vs_baseline" {
+                    if lang == "ja" {
+                        format!(
+                            "{}の利益減少は {}（上限 {} に対し余裕 {}）",
+                            p.market_label,
+                            p.observed_display,
+                            p.threshold_display,
+                            p.margin_display
+                        )
+                    } else {
+                        format!(
+                            "{} cost {} (within your {} cap by {})",
+                            p.market_label,
+                            p.observed_display,
+                            p.threshold_display,
+                            p.margin
+                                .map(|m| format_precise_abs_gap(m.abs(), &p.unit, ccy, lang))
+                                .unwrap_or_else(|| p.margin_display.clone())
+                        )
+                    }
+                } else if lang == "ja" {
+                    format!(
+                        "{}は {} の損失を抑制（下限を {} 上回る）",
+                        p.market_label,
+                        p.observed_display,
+                        p.margin
+                            .map(|m| format_precise_abs_gap(m.abs(), &p.unit, ccy, lang))
+                            .unwrap_or_else(|| p.margin_display.clone())
+                    )
+                } else {
+                    format!(
+                        "{} protected {} (clearing the floor by {})",
+                        p.market_label,
+                        p.observed_display,
+                        p.margin
+                            .map(|m| format_precise_abs_gap(m.abs(), &p.unit, ccy, lang))
+                            .unwrap_or_else(|| p.margin_display.clone())
+                    )
+                }
+            })
+            .collect();
+        let pass_clause = if pass_summary.is_empty() {
+            String::new()
+        } else if lang == "ja" {
+            format!(" なお {}。", pass_summary.join("、"))
+        } else {
+            format!(" Meanwhile, {}.", pass_summary.join("; "))
+        };
+        let prefix = if has_known_failure_with_incomplete_coverage {
+            if lang == "ja" {
+                "いいえ（不適合かつカバレッジ不完全）。"
             } else {
-                format!(
-                    "No. Under {}, observed {} missed your limit {} by {}.",
-                    first_fail.market_label,
-                    first_fail.observed_display,
-                    first_fail.threshold_display,
-                    gap
-                )
-            };
-        }
+                "No (known failure with incomplete coverage)."
+            }
+        } else if lang == "ja" {
+            "いいえ。"
+        } else {
+            "No."
+        };
+        return if lang == "ja" {
+            format!(
+                "{prefix}{} は実測 {} で下限 {} を {} 下回りました。{pass_clause}{incomplete_tail}{change_clause}",
+                only_fail.market_label,
+                only_fail.observed_display,
+                only_fail.threshold_display,
+                gap
+            )
+        } else {
+            format!(
+                "{prefix} Under {}, the change protected {}, missing your {} floor by {}.{}{incomplete_tail}{change_clause}",
+                only_fail.market_label,
+                only_fail.observed_display,
+                only_fail.threshold_display,
+                gap,
+                pass_clause
+            )
+        };
     }
 
     // Pass!
@@ -2636,7 +3437,7 @@ fn build_threshold_headline(
         let up = upside_checks[0];
         if lang == "ja" {
             return format!(
-                "はい。この縮小案は下落シナリオでそれぞれ {} の損失を抑え、反発シナリオで失う利益も {} に収まり上限（{}）を満たしました（余裕 {}）。",
+                "はい。この縮小案は下落シナリオでそれぞれ {} の損失を抑え、反発シナリオで失う利益も {} に収まり上限（{}）を満たしました（余裕 {}）。{change_clause}",
                 savings_vals.join("と"),
                 up.observed_display,
                 up.threshold_display,
@@ -2644,21 +3445,22 @@ fn build_threshold_headline(
             );
         }
         return format!(
-            "Yes. The trim avoided {} of losses and gave up {} of the rebound gain, within your {} limit (margin {}).",
+            "Yes. The trim avoided {} of losses and gave up {} of the rebound gain, within your {} limit (margin {}).{}",
             savings_vals.join(" and "),
             up.observed_display,
             up.threshold_display,
-            up.margin_display
+            up.margin_display,
+            change_clause
         );
     }
     if lang == "ja" {
         format!(
-            "はい。指定された全 {} 件の条件を満たしました。",
+            "はい。指定された全 {} 件の条件を満たしました。{change_clause}",
             checks.len()
         )
     } else {
         format!(
-            "Yes. All {} user-defined limit checks passed.",
+            "Yes. All {} user-defined limit checks passed.{change_clause}",
             checks.len()
         )
     }
@@ -2705,34 +3507,76 @@ pub fn build_multi_case_headline_markdown(
     // Lead with the user's explicit threshold verdict when present!
     if let Some(te) = matrix.and_then(|m| m.threshold_evaluation.as_deref()) {
         md.push_str(&format!("**{}**\n\n", te.headline));
-        if lang == "ja" {
-            md.push_str(&format!(
-                "| 市場シナリオ | 実測値 ({ccy}) | ユーザー条件 ({ccy}) | 余裕 / 超過 | 判定 |\n| --- | ---: | ---: | ---: | --- |\n"
-            ));
-        } else {
-            md.push_str(&format!(
-                "| Market | Observed ({ccy}) | Your Limit ({ccy}) | Margin | Verdict |\n| --- | ---: | ---: | ---: | --- |\n"
-            ));
-        }
-        for chk in &te.checks {
-            let st_lbl = match (chk.status.as_str(), lang == "ja") {
-                ("pass", true) => "適合",
-                ("pass", false) => "Pass",
-                ("fail", true) => "超過/未達",
-                ("fail", false) => "Fail",
-                (_, true) => "判定不可（欠落）",
-                (_, false) => "Incomplete",
+        let changed_limits: Vec<&ThresholdRuleChangeSummary> = te
+            .limit_changes
+            .iter()
+            .filter(|c| c.action != "unchanged")
+            .collect();
+        if !changed_limits.is_empty() {
+            let state_badge = if te.is_preview {
+                if lang == "ja" {
+                    format!("プレビュー（未保存 · 基準 v{}）", te.settings_version)
+                } else {
+                    format!("Preview (unsaved · based on v{})", te.settings_version)
+                }
+            } else if lang == "ja" {
+                format!("保存済み設定 v{}", te.settings_version)
+            } else {
+                format!("Saved limits v{}", te.settings_version)
             };
-            md.push_str(&format!(
-                "| {} | {} | {} | {} | {} |\n",
-                chk.market_label,
-                chk.observed_display,
-                chk.threshold_display,
-                chk.margin_display,
-                st_lbl
-            ));
+            let parts: Vec<String> = changed_limits
+                .iter()
+                .map(|c| match c.action.as_str() {
+                    "updated" => format!(
+                        "{}: {} → {}",
+                        c.label,
+                        c.before_display.as_deref().unwrap_or("—"),
+                        c.after_display.as_deref().unwrap_or("—")
+                    ),
+                    "added" => format!(
+                        "+{}: {}",
+                        c.label,
+                        c.after_display.as_deref().unwrap_or("—")
+                    ),
+                    _ => format!(
+                        "-{}: {}",
+                        c.label,
+                        c.before_display.as_deref().unwrap_or("—")
+                    ),
+                })
+                .collect();
+            md.push_str(&format!("- **{state_badge}:** {}\n\n", parts.join(" · ")));
         }
-        md.push('\n');
+        if !te.checks.is_empty() {
+            if lang == "ja" {
+                md.push_str(&format!(
+                    "| 市場シナリオ | 実測値 ({ccy}) | ユーザー条件 ({ccy}) | 余裕 / 超過 | 判定 |\n| --- | ---: | ---: | ---: | --- |\n"
+                ));
+            } else {
+                md.push_str(&format!(
+                    "| Market | Observed ({ccy}) | Your Limit ({ccy}) | Margin | Verdict |\n| --- | ---: | ---: | ---: | --- |\n"
+                ));
+            }
+            for chk in &te.checks {
+                let st_lbl = match (chk.status.as_str(), lang == "ja") {
+                    ("pass", true) => "適合",
+                    ("pass", false) => "Pass",
+                    ("fail", true) => "超過/未達",
+                    ("fail", false) => "Fail",
+                    (_, true) => "判定不可（欠落）",
+                    (_, false) => "Incomplete",
+                };
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {} |\n",
+                    chk.market_label,
+                    chk.observed_display,
+                    chk.threshold_display,
+                    chk.margin_display,
+                    st_lbl
+                ));
+            }
+            md.push('\n');
+        }
         for note in &te.borderline_notes {
             md.push_str(&format!("- {note}\n"));
         }

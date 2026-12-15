@@ -209,6 +209,30 @@ export interface ComparisonThresholdRule {
   threshold_value: number;
   currency?: string | null;
   unit?: "reporting_money" | "pct_points" | "fraction" | string;
+  comparator?: ">=" | "<=" | string | null;
+  metric?: string | null;
+  reference_portfolio_key?: string | null;
+  alternate_portfolio_key?: string | null;
+  enabled?: boolean;
+}
+
+export interface ThresholdRuleMutation {
+  op: "add" | "update" | "remove" | "clear_all" | "replace_all" | "undo";
+  rule_id?: string | null;
+  rules?: ComparisonThresholdRule[];
+  expected_settings_version?: number | null;
+  is_preview?: boolean;
+}
+
+export interface ThresholdRuleChangeSummary {
+  rule_id: string;
+  label: string;
+  action: "added" | "updated" | "removed" | "cleared" | "unchanged" | string;
+  before_display?: string | null;
+  after_display?: string | null;
+  before_value?: number | null;
+  after_value?: number | null;
+  currency?: string | null;
 }
 
 export interface ComparisonThresholdCheck {
@@ -235,7 +259,7 @@ export interface ComparisonThresholdCheck {
 }
 
 export interface ComparisonThresholdEvaluation {
-  overall_status: "pass" | "fail" | "incomplete" | string;
+  overall_status: "pass" | "fail" | "incomplete" | "none" | string;
   headline: string;
   reference_portfolio_label: string;
   alternate_portfolio_label: string;
@@ -245,6 +269,165 @@ export interface ComparisonThresholdEvaluation {
   currency: string;
   base_threshold_currency?: string | null;
   borderline_notes: string[];
+  failed_checks_count?: number;
+  passed_checks_count?: number;
+  not_evaluable_checks_count?: number;
+  has_known_failure_with_incomplete_coverage?: boolean;
+  binding_failure_summary?: string | null;
+  limit_changes?: ThresholdRuleChangeSummary[];
+  settings_version?: number;
+  is_preview?: boolean;
+  can_undo?: boolean;
+}
+
+export interface PositionSizingRequest {
+  ticker?: string | null;
+  proceeds_ticker?: string | null;
+  size_unit?: "pct_of_holding" | "weight_pp" | "shares" | "cash" | "lots" | string;
+  increment?: number | null;
+  objective?:
+    | "smallest_change"
+    | "largest_change"
+    | "feasible_range"
+    | "min_rebound_cost"
+    | "max_selloff_protection"
+    | string;
+  preview_size?: number | null;
+  allow_new_runs?: boolean;
+  min_bound?: number | null;
+  max_bound?: number | null;
+}
+
+export interface PositionSizingPreconditionCheck {
+  passed: boolean;
+  method: "pinned_additive_verified" | "engine_verified" | "unsupported" | string;
+  reference_size_pct?: number | null;
+  reference_ticker_weight_pct?: number | null;
+  alternate_ticker_weight_pct?: number | null;
+  proceeds_ticker?: string | null;
+  reasons: string[];
+  missing_inputs: string[];
+}
+
+export interface SizingConstraintBound {
+  rule_id: string;
+  rule_label: string;
+  market_col_key: string;
+  market_label: string;
+  kind: string;
+  bound_side: "lower" | "upper" | "infeasible" | "unconstrained" | string;
+  continuous_size?: number | null;
+  discrete_size?: number | null;
+  is_binding: boolean;
+  equation: string;
+}
+
+export interface SizingMarketEffect {
+  market_col_key: string;
+  market_label: string;
+  market_regime: string;
+  reference_pnl_reporting?: number | null;
+  projected_pnl_reporting?: number | null;
+  delta_reporting?: number | null;
+  delta_pct?: number | null;
+  delta_display: string;
+  baseline_example_delta_reporting?: number | null;
+  baseline_example_delta_display?: string | null;
+  rule_status?: "pass" | "fail" | "not_evaluable" | string | null;
+  margin_reporting?: number | null;
+  margin_display?: string | null;
+}
+
+export interface SizingCandidatePoint {
+  size_value: number;
+  size_unit: string;
+  size_display: string;
+  label: string;
+  feasible: boolean;
+  new_ticker_weight_pct: number;
+  new_proceeds_weight_pct: number;
+  per_market_effects: SizingMarketEffect[];
+  failed_reasons: string[];
+  verification_basis: string;
+}
+
+export interface SizingRelaxationSuggestion {
+  rule_id: string;
+  rule_label: string;
+  market_label: string;
+  current_limit_value: number;
+  current_limit_display: string;
+  suggested_limit_value: number;
+  suggested_limit_display: string;
+  delta_value: number;
+  delta_display: string;
+  resulting_size_value: number;
+  resulting_size_display: string;
+  explanation: string;
+}
+
+export interface MultiMarketChildPlan {
+  market_col_key: string;
+  market_label: string;
+  parent_run_id: string;
+  parent_label: string;
+  preserved_locks: string[];
+  effective_date?: string | null;
+  branch_label: string;
+}
+
+export interface MultiMarketTestOffer {
+  ticker: string;
+  proceeds_ticker: string;
+  size_value: number;
+  size_unit: string;
+  size_display: string;
+  proposed_weights: Record<string, number>;
+  position_diff_summary: string;
+  child_market_plans: MultiMarketChildPlan[];
+  preserves_comparison_id?: string | null;
+  estimated_cost_usd: number;
+  action_mode: string;
+  action_prompt: string;
+}
+
+export interface SizingInterval {
+  continuous_min: number;
+  continuous_max: number;
+  discrete_min?: number | null;
+  discrete_max?: number | null;
+}
+
+export interface PositionSizingResult {
+  status: "feasible" | "infeasible" | "incomplete" | "unsupported" | string;
+  ticker: string;
+  proceeds_ticker: string;
+  size_unit: string;
+  increment: number;
+  objective: string;
+  current_example_size?: number | null;
+  current_example_feasible?: boolean | null;
+  continuous_min?: number | null;
+  continuous_max?: number | null;
+  discrete_min?: number | null;
+  discrete_max?: number | null;
+  intervals?: SizingInterval[];
+  lower_binding_constraint?: SizingConstraintBound | null;
+  upper_binding_constraint?: SizingConstraintBound | null;
+  all_bounds: SizingConstraintBound[];
+  recommended_point?: SizingCandidatePoint | null;
+  upper_boundary_point?: SizingCandidatePoint | null;
+  current_example_point?: SizingCandidatePoint | null;
+  selected_preview?: SizingCandidatePoint | null;
+  adjacent_excluded: SizingCandidatePoint[];
+  relaxation_suggestions: SizingRelaxationSuggestion[];
+  preconditions: PositionSizingPreconditionCheck;
+  multi_market_test_offer?: MultiMarketTestOffer | null;
+  headline: string;
+  summary_markdown: string;
+  currency: string;
+  verification_basis: string;
+  warnings: string[];
 }
 
 export interface PortfolioCrossMarketSummary {
@@ -377,6 +560,13 @@ export interface PersistedComparisonView {
   selected_mark_id?: string | null;
   threshold_rules?: ComparisonThresholdRule[];
   chart_version: number;
+  settings_version?: number;
+  previous_threshold_rules?: ComparisonThresholdRule[];
+  previous_settings_version?: number | null;
+  is_preview?: boolean;
+  source_comparison_id?: string | null;
+  preview_sizing_value?: number | null;
+  preview_sizing_unit?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -406,6 +596,7 @@ export interface ComparisonBridgeChartMeta {
   matrix?: ComparisonMatrixView | null;
   ranking?: ComparisonRankingSummary | null;
   threshold_evaluation?: ComparisonThresholdEvaluation | null;
+  position_sizing?: PositionSizingResult | null;
   missing_case_offers?: MissingCaseOffer[];
 }
 
@@ -459,6 +650,7 @@ export interface AnalysisComparisonResponse {
   ranking?: ComparisonRankingSummary | null;
   matrix?: ComparisonMatrixView | null;
   threshold_evaluation?: ComparisonThresholdEvaluation | null;
+  position_sizing?: PositionSizingResult | null;
   coverage_warnings?: string[];
   missing_case_offers?: MissingCaseOffer[];
   stale_or_missing_run_ids?: string[];
@@ -901,7 +1093,13 @@ export async function askAnalysisApi(
     prompt: string;
     analysis_id?: string | null;
     run_id?: string | null;
+    comparison_id?: string | null;
     expected_thread_version?: number | null;
+    expected_settings_version?: number | null;
+    threshold_mutation?: ThresholdRuleMutation | null;
+    sizing_request?: PositionSizingRequest | null;
+    is_preview?: boolean;
+    confirm_multi_market_test?: boolean;
     selector?: UnifiedPortfolioSelector | null;
     portfolio_holdings?: Record<string, number> | null;
     portfolio_name?: string | null;
@@ -1016,6 +1214,10 @@ export async function compareAnalysesApi(
     sort_metric?: "smallest_loss" | "largest_loss" | "signed_pnl" | null;
     asks_why_interaction?: boolean;
     threshold_rules?: ComparisonThresholdRule[] | null;
+    threshold_mutation?: ThresholdRuleMutation | null;
+    sizing_request?: PositionSizingRequest | null;
+    expected_settings_version?: number | null;
+    is_preview?: boolean;
     language?: "en" | "ja";
   },
   signal?: AbortSignal
@@ -1035,10 +1237,15 @@ export async function rerunAnalysisApi(
       | "branch"
       | "branch_from_cell"
       | "complete_matrix_cell"
+      | "test_size_across_markets"
       | "heatmap"
       | "review_and_rerun"
       | "refresh";
     portfolio_source_run_id?: string | null;
+    comparison_id?: string | null;
+    parent_run_ids?: string[];
+    proposed_weights?: Record<string, number>;
+    size_label?: string | null;
     reporting_currency?: string | null;
     factor_overrides?: Record<string, number>;
     factor_deltas?: Record<string, number>;
@@ -1067,6 +1274,11 @@ export async function rerunAnalysisApi(
   review?: AnalysisReviewRecord | null;
   summary_markdown?: string | null;
   replay_verification?: ReplayVerificationResult | null;
+  original_comparison_id?: string | null;
+  new_comparison?: AnalysisComparisonResponse | null;
+  created_runs?: AnalysisRunRecord[];
+  idempotent_hits?: number;
+  partial_failures?: string[];
   actual_cost_usd?: number;
   idempotent_hit?: boolean;
   requires_scoped_unlock?: boolean;

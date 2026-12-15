@@ -43,6 +43,7 @@ import {
   type AskAnalysisResponse,
   type DeterministicDiagnostic,
   type MissingCaseOffer,
+  type MultiMarketTestOffer,
   type SelectionContext,
   type SensitivityHeatmapCell
 } from "./askApi";
@@ -113,6 +114,36 @@ function scenarioShocksRecord(res: ScenarioResult): Record<string, number> {
     if (fs.factor && Number.isFinite(fs.shock)) out[fs.factor] = fs.shock;
   }
   return out;
+}
+
+function parsePreviewLimitsFromUrl(): { isPreview: boolean; mutation: { op: "replace_all"; rules: Array<{ rule_id: string; label: string; kind: string; market_role: string; threshold_value: number; currency: string; unit: string; enabled: boolean }>; is_preview: boolean } | null } {
+  if (typeof window === "undefined") return { isPreview: false, mutation: null };
+  const params = new URLSearchParams(window.location.search);
+  const isPreview = params.get("preview") === "1";
+  const raw = params.get("limits");
+  if (!isPreview || !raw) return { isPreview, mutation: null };
+  const rules = raw
+    .split(",")
+    .map((part, idx) => {
+      const [kind, role, valStr, ccy] = part.split(":");
+      const v = Number(valStr);
+      if (!kind || !Number.isFinite(v) || v < 0) return null;
+      return {
+        rule_id: kind === "max_upside_cost" ? "rebound_upside_cap" : kind === "min_savings" ? "selloff_protection" : `preview_${idx}`,
+        label: kind === "max_upside_cost" ? "Maximum rebound upside given up" : "Minimum sell-off loss avoided",
+        kind,
+        market_role: role || (kind === "max_upside_cost" ? "rebound" : "selloff"),
+        threshold_value: v,
+        currency: ccy || "SGD",
+        unit: "reporting_money",
+        enabled: true
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+  return {
+    isPreview,
+    mutation: rules.length > 0 ? { op: "replace_all", rules, is_preview: true } : null
+  };
 }
 
 export function AskNamiDock({
@@ -246,6 +277,17 @@ export function AskNamiDock({
           );
           setOrDel("expand", cmp.persisted_view?.expand_other ? "1" : null);
           setOrDel("mark", selectedMark ?? cmp.persisted_view?.selected_mark_id ?? null);
+          const te = cmp.threshold_evaluation;
+          if (te?.is_preview) {
+            setOrDel("preview", "1");
+            const encoded = te.rules
+              .map((r) => `${r.kind}:${r.market_role ?? "all"}:${r.threshold_value}:${r.currency ?? cmp.reporting_currency}`)
+              .join(",");
+            setOrDel("limits", encoded || null);
+          } else {
+            setOrDel("preview", null);
+            setOrDel("limits", null);
+          }
         } else {
           setOrDel("cmp", null);
           setOrDel("base", null);
@@ -258,6 +300,8 @@ export function AskNamiDock({
           setOrDel("cmp_metric", null);
           setOrDel("expand", null);
           setOrDel("mark", null);
+          setOrDel("preview", null);
+          setOrDel("limits", null);
         }
         if (push) window.history.pushState(null, "", url.toString());
         else window.history.replaceState(null, "", url.toString());
@@ -377,6 +421,7 @@ export function AskNamiDock({
         if (a) await hydrateThread(a, r, c, false);
         if (cmpId || (base && target) || (runIds && runIds.length >= 2)) {
           try {
+            const pvUrl = parsePreviewLimitsFromUrl();
             const cmp = await compareAnalysesApi({
               comparison_id: cmpId ?? null,
               baseline_run_id: base ?? null,
@@ -390,6 +435,8 @@ export function AskNamiDock({
               sort_metric: (params.get("cmp_metric") as "smallest_loss" | "largest_loss" | "signed_pnl" | null) ?? null,
               expand_other: exp === "1" || exp === "other",
               selected_mark_id: params.get("mark") ?? null,
+              threshold_mutation: pvUrl.mutation,
+              is_preview: pvUrl.isPreview,
               persist: false,
               language: lang
             });
@@ -448,6 +495,7 @@ export function AskNamiDock({
       if (cancelled) return;
       if (cmpId || (baseRunId && targetRunId) || (runIds && runIds.length >= 2)) {
         try {
+          const pvUrl = parsePreviewLimitsFromUrl();
           const cmp = await compareAnalysesApi({
             comparison_id: cmpId ?? null,
             baseline_run_id: baseRunId ?? null,
@@ -461,6 +509,8 @@ export function AskNamiDock({
             sort_metric: (cmpMetric as "smallest_loss" | "largest_loss" | "signed_pnl" | null) ?? null,
             expand_other: Boolean(expandOther),
             selected_mark_id: markId ?? null,
+            threshold_mutation: pvUrl.mutation,
+            is_preview: pvUrl.isPreview,
             persist: false,
             language: langRef.current
           });
@@ -707,6 +757,7 @@ export function AskNamiDock({
           prompt: q,
           analysis_id: activeThread?.analysis_id ?? null,
           run_id: activeRunId ?? null,
+          comparison_id: activeComparison?.comparison_id ?? null,
           expected_thread_version: activeThread?.version ?? null,
           selector: activeThread ? null : activeSelector,
           portfolio_holdings: activeThread || activeSelector ? null : activeHoldings ?? null,
@@ -1054,7 +1105,11 @@ export function AskNamiDock({
           swap: Boolean(change.swap),
           comparison_mode: nextMode,
           sort_metric: nextMetric,
-          threshold_rules: nextRules,
+          threshold_rules: change.thresholdMutation ? undefined : nextRules,
+          threshold_mutation: change.thresholdMutation ?? null,
+          sizing_request: change.sizingRequest ?? null,
+          expected_settings_version: change.expectedSettingsVersion ?? null,
+          is_preview: Boolean(change.isPreview ?? change.thresholdMutation?.is_preview),
           persist: change.persist ?? false,
           language: lang
         },
@@ -1130,6 +1185,47 @@ export function AskNamiDock({
     } catch (e) {
       if (signal.aborted || reqSeqRef.current !== seq) return;
       setError(e instanceof Error ? e.message : "Failed to compute missing comparison case.");
+    } finally {
+      if (reqSeqRef.current === seq) setBusy(false);
+    }
+  }
+
+  async function handleTestSizeAcrossMarkets(offer: MultiMarketTestOffer) {
+    if (busy || !offer.child_market_plans.length) return;
+    const { seq, signal } = beginRequest();
+    setBusy(true);
+    setError(null);
+    const parentIds = offer.child_market_plans.map((p) => p.parent_run_id);
+    const reqId = `size_${offer.ticker}_${offer.size_value.toFixed(2)}_${parentIds.join("_")}`;
+    try {
+      const res = await rerunAnalysisApi(
+        {
+          run_id: parentIds[0],
+          mode: "test_size_across_markets",
+          comparison_id: offer.preserves_comparison_id ?? activeComparison?.comparison_id ?? null,
+          parent_run_ids: parentIds,
+          proposed_weights: offer.proposed_weights,
+          size_label: `Trim ${offer.ticker} ${offer.size_display}`,
+          reporting_currency: pinnedCurrency,
+          request_id: reqId,
+          language: lang
+        },
+        signal
+      );
+      if (reqSeqRef.current !== seq) return;
+      const aid = activeThread?.analysis_id ?? activeComparison?.analysis_id;
+      if (aid) {
+        const updated = await getAnalysisThread(aid, signal);
+        if (reqSeqRef.current !== seq) return;
+        setActiveThread(updated.thread);
+        setThreadRuns(updated.runs);
+      }
+      if (res.new_comparison) {
+        applyComparisonResponse(res.new_comparison, false, true);
+      }
+    } catch (e) {
+      if (signal.aborted || reqSeqRef.current !== seq) return;
+      setError(e instanceof Error ? e.message : "Failed to test candidate size across markets.");
     } finally {
       if (reqSeqRef.current === seq) setBusy(false);
     }
@@ -1446,6 +1542,7 @@ export function AskNamiDock({
             onReviewSelection={() => void handleEstimateReview()}
             onChangeComparisonView={(ch) => void handleComparisonViewChange(ch)}
             onRunMissingCase={(offer) => void handleRunMissingCase(offer)}
+            onTestSizeAcrossMarkets={(offer) => void handleTestSizeAcrossMarkets(offer)}
           />
         ) : null}
 
