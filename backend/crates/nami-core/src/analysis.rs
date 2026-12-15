@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::wealth::{CoverageSummary, PositionRecord, RunManifest, UnifiedPortfolioSelector};
 
 pub const ANALYSIS_CHART_SPEC_VERSION: &str = "nami-chart-v1";
-pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-15.phase78.v1";
-pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-15.phase78.v1";
+pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-15.phase79.v1";
+pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-15.phase79.v1";
 
 /// Typed interactive chart/mark selection passed across Nami Web, MCP Apps widget callbacks,
 /// suggested prompts, and direct MCP tool calls. Server resolves row/col and raw coordinates
@@ -716,6 +716,10 @@ pub struct ParsedAnalysisAction {
     #[serde(default)]
     pub sizing_request: Option<PositionSizingRequest>,
     #[serde(default)]
+    pub preview_id: Option<String>,
+    #[serde(default)]
+    pub client_tab_id: Option<String>,
+    #[serde(default)]
     pub is_preview_request: bool,
     #[serde(default)]
     pub parse_rejection_reason: Option<String>,
@@ -1393,7 +1397,104 @@ pub struct ComparisonThresholdEvaluation {
     pub can_undo: bool,
 }
 
-/// Request parameters for deterministic single-holding feasible position sizing.
+/// Per-account inventory, lock, lot-step, and explicit fee constraints for quantity-aware sizing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SizingAccountConfig {
+    pub account_id: String,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub tax_wrapper: Option<String>,
+    #[serde(default)]
+    pub instrument_id: Option<String>,
+    #[serde(default)]
+    pub total_shares: f64,
+    #[serde(default)]
+    pub locked_shares: f64,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub excluded: bool,
+    /// Discrete step in shares for this account (e.g., 10.0 for ten-share lots, 1.0 for whole shares).
+    #[serde(default)]
+    pub step_shares: Option<f64>,
+    /// Fixed explicit fee charged in reporting currency only when this account executes a nonzero leg.
+    #[serde(default)]
+    pub fee_fixed_reporting: Option<f64>,
+    /// Proportional explicit fee in basis points on gross trade value in this account.
+    #[serde(default)]
+    pub fee_bps: Option<f64>,
+    /// Optional pinned unit price in reporting currency (defaults to snapshot mark price).
+    #[serde(default)]
+    pub unit_price_reporting: Option<f64>,
+    /// Whether fractional share changes are permitted in this account.
+    #[serde(default)]
+    pub allow_fractional: bool,
+}
+
+/// Resolved per-account hypothetical leg for a candidate position size.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizingAccountLeg {
+    pub account_id: String,
+    pub account_label: String,
+    #[serde(default)]
+    pub tax_wrapper: Option<String>,
+    #[serde(default)]
+    pub instrument_id: Option<String>,
+    pub starting_shares: f64,
+    pub locked_shares: f64,
+    pub available_shares: f64,
+    pub delta_shares: f64,
+    pub ending_shares: f64,
+    pub step_shares: f64,
+    pub gross_value_reporting: f64,
+    pub explicit_fee_reporting: f64,
+    pub net_cash_delta_reporting: f64,
+    pub used: bool,
+    #[serde(default)]
+    pub locked_reason: Option<String>,
+}
+
+/// Explicit gross-to-net fee & wealth accounting for a candidate size.
+/// Fees are NEVER hidden by renormalizing weights: against unchanged initial wealth, each
+/// mutually exclusive scenario deducts `total_fee_reporting` exactly once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SizingFeeSummary {
+    pub currency: String,
+    pub gross_transfer_reporting: f64,
+    pub total_fee_reporting: f64,
+    pub net_cash_delta_reporting: f64,
+    pub opening_nav_reporting: f64,
+    pub post_fee_nav_reporting: f64,
+    pub fee_applied: bool,
+    pub fee_schedule_complete: bool,
+    pub gross_only_preview: bool,
+    #[serde(default)]
+    pub fee_note: String,
+}
+
+/// Comparison of predicted sizing effect vs actual engine-computed child P&L delta per market.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiMarketPredictedVsActualRow {
+    pub market_col_key: String,
+    pub market_label: String,
+    pub parent_run_id: String,
+    pub child_run_id: String,
+    #[serde(default)]
+    pub predicted_delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub actual_delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub discrepancy_reporting: Option<f64>,
+    pub within_tolerance: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PositionSizingRequest {
@@ -1417,6 +1518,39 @@ pub struct PositionSizingRequest {
     pub min_bound: Option<f64>,
     #[serde(default)]
     pub max_bound: Option<f64>,
+    /// `"trim"` (default) or `"add"` (reverse funding from cash into holding).
+    #[serde(default)]
+    pub direction: Option<String>,
+    /// Explicit exchange lot size in shares (e.g., `10.0` for ten-share lots).
+    #[serde(default)]
+    pub lot_size: Option<f64>,
+    /// Account IDs, labels, or tax-wrapper tags to keep locked (e.g. `"retirement"`).
+    #[serde(default)]
+    pub locked_accounts: Vec<String>,
+    /// Accounts excluded from consideration altogether.
+    #[serde(default)]
+    pub excluded_accounts: Vec<String>,
+    /// Optional explicit per-account inventory, lock, lot-step, and fee overrides.
+    #[serde(default)]
+    pub account_constraints: Vec<SizingAccountConfig>,
+    /// Whether explicit fees should be deducted when computing post-fee scenario effects.
+    #[serde(default)]
+    pub include_fees: bool,
+    /// Optional explicit list of candidate sizes (in `size_unit`) to compare side by side (e.g. `[28, 29, 30]`).
+    #[serde(default)]
+    pub compare_sizes: Vec<f64>,
+    /// Optional client tab identifier isolating unsaved preview selections across browser tabs.
+    #[serde(default)]
+    pub client_tab_id: Option<String>,
+    /// Optional explicit server-issued preview identifier to resolve or inspect.
+    #[serde(default)]
+    pub preview_id: Option<String>,
+    /// When true and fee schedules are missing, return a clearly labeled gross-only preview rather than failing.
+    #[serde(default)]
+    pub gross_only_if_fees_missing: bool,
+    /// Populated by boundary parsers when an explicit invalid increment (e.g. 0 or negative) was supplied.
+    #[serde(default)]
+    pub invalid_increment_error: Option<String>,
 }
 
 fn default_pct_of_holding() -> String {
@@ -1427,18 +1561,33 @@ fn default_smallest_change() -> String {
     "smallest_change".to_string()
 }
 
+fn default_trim_direction() -> String {
+    "trim".to_string()
+}
+
 impl Default for PositionSizingRequest {
     fn default() -> Self {
         Self {
             ticker: None,
             proceeds_ticker: None,
             size_unit: default_pct_of_holding(),
-            increment: Some(0.01),
+            increment: None,
             objective: default_smallest_change(),
             preview_size: None,
             allow_new_runs: false,
             min_bound: None,
             max_bound: None,
+            direction: None,
+            lot_size: None,
+            locked_accounts: Vec::new(),
+            excluded_accounts: Vec::new(),
+            account_constraints: Vec::new(),
+            include_fees: false,
+            compare_sizes: Vec::new(),
+            client_tab_id: None,
+            preview_id: None,
+            gross_only_if_fees_missing: false,
+            invalid_increment_error: None,
         }
     }
 }
@@ -1529,6 +1678,51 @@ pub struct SizingCandidatePoint {
     pub failed_reasons: Vec<String>,
     /// `"pinned_additive_verified" | "engine_verified"`
     pub verification_basis: String,
+    /// Exact unrounded fraction of the original holding (e.g., `29.0 / 300.0`).
+    #[serde(default)]
+    pub exact_holding_fraction: Option<f64>,
+    #[serde(default)]
+    pub converted_pct_of_holding: Option<f64>,
+    #[serde(default)]
+    pub converted_weight_pp: Option<f64>,
+    #[serde(default)]
+    pub converted_gross_cash_reporting: Option<f64>,
+    #[serde(default)]
+    pub converted_net_cash_reporting: Option<f64>,
+    #[serde(default)]
+    pub converted_shares: Option<f64>,
+    #[serde(default)]
+    pub converted_lots: Option<f64>,
+    #[serde(default)]
+    pub starting_shares: Option<f64>,
+    #[serde(default)]
+    pub ending_shares: Option<f64>,
+    #[serde(default)]
+    pub opening_cash_weight_pct: Option<f64>,
+    #[serde(default)]
+    pub meets_financial_limits: bool,
+    #[serde(default)]
+    pub meets_size_constraints: bool,
+    #[serde(default = "default_true")]
+    pub on_step_grid: bool,
+    #[serde(default)]
+    pub nearest_valid_steps: Vec<f64>,
+    #[serde(default)]
+    pub nearest_valid_displays: Vec<String>,
+    #[serde(default)]
+    pub account_legs: Vec<SizingAccountLeg>,
+    #[serde(default)]
+    pub fee_summary: Option<SizingFeeSummary>,
+    #[serde(default)]
+    pub tied_account_splits: Vec<String>,
+    #[serde(default)]
+    pub confirmable: bool,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub preview_id: Option<String>,
+    #[serde(default)]
+    pub preview_digest: Option<String>,
 }
 
 /// Smallest single-limit relaxation that restores discrete feasibility while holding other limits fixed.
@@ -1585,6 +1779,76 @@ pub struct MultiMarketTestOffer {
     pub estimated_cost_usd: f64,
     pub action_mode: String,
     pub action_prompt: String,
+    #[serde(default)]
+    pub preview_id: Option<String>,
+    #[serde(default)]
+    pub preview_digest: Option<String>,
+    #[serde(default = "default_true")]
+    pub confirmable: bool,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub settings_version: Option<u64>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub exact_holding_fraction: Option<f64>,
+    #[serde(default)]
+    pub account_legs: Vec<SizingAccountLeg>,
+    #[serde(default)]
+    pub fee_summary: Option<SizingFeeSummary>,
+    #[serde(default)]
+    pub predicted_effects_by_parent: IndexMap<String, f64>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Immutable server-side preview binding validated on confirmation (`test_size_across_markets`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizingPreviewRecord {
+    pub preview_id: String,
+    pub preview_digest: String,
+    pub owner_id: String,
+    pub analysis_id: String,
+    pub comparison_id: String,
+    pub settings_version: u64,
+    #[serde(default)]
+    pub client_tab_id: Option<String>,
+    #[serde(default)]
+    pub run_ids: Vec<String>,
+    #[serde(default)]
+    pub parent_run_ids: Vec<String>,
+    #[serde(default)]
+    pub input_pin_hashes: IndexMap<String, String>,
+    #[serde(default)]
+    pub locked_factors_by_parent: IndexMap<String, Vec<String>>,
+    #[serde(default)]
+    pub effective_dates_by_parent: IndexMap<String, Option<String>>,
+    pub ticker: String,
+    pub proceeds_ticker: String,
+    pub direction: String,
+    pub size_value: f64,
+    pub size_unit: String,
+    pub size_display: String,
+    #[serde(default)]
+    pub exact_holding_fraction: Option<f64>,
+    #[serde(default)]
+    pub proposed_weights: IndexMap<String, f64>,
+    #[serde(default)]
+    pub account_legs: Vec<SizingAccountLeg>,
+    #[serde(default)]
+    pub fee_summary: Option<SizingFeeSummary>,
+    #[serde(default)]
+    pub predicted_effects_by_parent: IndexMap<String, f64>,
+    pub confirmable: bool,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    pub sizing_request: PositionSizingRequest,
+    #[serde(default)]
+    pub multi_market_offer: Option<MultiMarketTestOffer>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
 }
 
 /// Contiguous feasible interval (supports unions of disjoint feasible intervals).
@@ -1597,6 +1861,10 @@ pub struct SizingInterval {
     pub discrete_min: Option<f64>,
     #[serde(default)]
     pub discrete_max: Option<f64>,
+    #[serde(default)]
+    pub discrete_count: Option<usize>,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 /// Complete deterministic feasible-position-sizing result shared across Web, HTTP, MCP, widget & exports.
@@ -1610,6 +1878,10 @@ pub struct PositionSizingResult {
     pub size_unit: String,
     pub increment: f64,
     pub objective: String,
+    #[serde(default = "default_trim_direction")]
+    pub direction: String,
+    #[serde(default)]
+    pub lot_size: Option<f64>,
     #[serde(default)]
     pub current_example_size: Option<f64>,
     #[serde(default)]
@@ -1624,6 +1896,10 @@ pub struct PositionSizingResult {
     pub discrete_max: Option<f64>,
     #[serde(default)]
     pub intervals: Vec<SizingInterval>,
+    #[serde(default)]
+    pub feasible_sizes: Vec<f64>,
+    #[serde(default)]
+    pub disconnected_intervals: Vec<SizingInterval>,
     #[serde(default)]
     pub lower_binding_constraint: Option<SizingConstraintBound>,
     #[serde(default)]
@@ -1641,6 +1917,8 @@ pub struct PositionSizingResult {
     #[serde(default)]
     pub adjacent_excluded: Vec<SizingCandidatePoint>,
     #[serde(default)]
+    pub neighbor_comparisons: Vec<SizingCandidatePoint>,
+    #[serde(default)]
     pub relaxation_suggestions: Vec<SizingRelaxationSuggestion>,
     pub preconditions: PositionSizingPreconditionCheck,
     #[serde(default)]
@@ -1650,6 +1928,28 @@ pub struct PositionSizingResult {
     pub currency: String,
     /// `"pinned_additive_verified" | "engine_verified" | "unsupported"`
     pub verification_basis: String,
+    /// `"exact_closed_form" | "complete_bounded_dp" | "bounded_incomplete" | "unsupported"`
+    #[serde(default)]
+    pub search_coverage: String,
+    #[serde(default)]
+    pub search_bound_note: Option<String>,
+    /// `"verified_pass" | "proved_infeasible" | "modeled_failure" | "missing_data" | "incomplete_search" | "unsupported"`
+    #[serde(default)]
+    pub proof_status: String,
+    #[serde(default)]
+    pub fee_model_note: Option<String>,
+    #[serde(default)]
+    pub opening_cash_weight_pct: Option<f64>,
+    #[serde(default)]
+    pub reference_total_shares: Option<f64>,
+    #[serde(default)]
+    pub unit_price_reporting: Option<f64>,
+    #[serde(default)]
+    pub preview_id: Option<String>,
+    #[serde(default)]
+    pub preview_digest: Option<String>,
+    #[serde(default)]
+    pub confirmable: bool,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -1877,6 +2177,12 @@ pub struct PersistedComparisonView {
     pub preview_sizing_value: Option<f64>,
     #[serde(default)]
     pub preview_sizing_unit: Option<String>,
+    #[serde(default)]
+    pub active_preview_id: Option<String>,
+    #[serde(default)]
+    pub active_preview_digest: Option<String>,
+    #[serde(default)]
+    pub active_sizing_request: Option<PositionSizingRequest>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -2049,6 +2355,12 @@ pub struct AskAnalysisResponse {
     pub comparison_id: Option<String>,
     #[serde(default)]
     pub comparison: Option<Box<AnalysisComparisonResponse>>,
+    #[serde(default)]
+    pub preview_id: Option<String>,
+    #[serde(default)]
+    pub preview_digest: Option<String>,
+    #[serde(default)]
+    pub predicted_vs_actual: Vec<MultiMarketPredictedVsActualRow>,
     #[serde(default)]
     pub clarification: Option<ClarificationPrompt>,
     #[serde(default)]

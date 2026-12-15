@@ -299,6 +299,10 @@
   let showMultiTestPreview = false;
   let selectedBoundSide = null;
   let previewSizeVal = null;
+  let lastSizingKey = null;
+  let hostCallSeq = 0;
+  let previewDebounceTimer = null;
+  const widgetTabId = "wtab_" + Math.random().toString(36).slice(2, 10);
   let focusedPairLabel = null;
   let multiSubView = "matrix";
   let isFullscreen = false;
@@ -355,19 +359,23 @@
   }
 
   async function callHostTool(name, args) {
+    const mySeq = ++hostCallSeq;
     setStatus("Calling " + name + "...");
     try {
       if (window.openai && typeof window.openai.callTool === "function") {
         const res = await window.openai.callTool(name, args);
+        if (mySeq !== hostCallSeq) return res;
         ingestToolResult(res);
         setStatus("Updated via " + name);
         return res;
       }
       const res = await sendRpc("tools/call", { name, arguments: args });
+      if (mySeq !== hostCallSeq) return res;
       ingestToolResult(res);
       setStatus("Updated via " + name);
       return res;
     } catch (err) {
+      if (mySeq !== hostCallSeq) return null;
       setStatus("Action note: " + (err && err.message ? err.message : String(err)));
       return null;
     }
@@ -493,16 +501,21 @@
     reportSize();
   }
 
-  function fmtShort(val, ccy) {
-    const sym = ccy === "JPY" ? "¥"
-      : ccy === "SGD" ? "S$"
-      : ccy === "HKD" ? "HK$"
-      : ccy === "EUR" ? "€"
-      : ccy === "GBP" ? "£"
-      : ccy === "CAD" ? "C$"
-      : ccy === "AUD" ? "A$"
-      : ccy === "CHF" ? "CHF "
+  function ccySym(ccy) {
+    const c = (ccy || "USD").toUpperCase();
+    return c === "JPY" ? "¥"
+      : c === "SGD" ? "S$"
+      : c === "HKD" ? "HK$"
+      : c === "EUR" ? "€"
+      : c === "GBP" ? "£"
+      : c === "CAD" ? "C$"
+      : c === "AUD" ? "A$"
+      : c === "CHF" ? "CHF "
       : "$";
+  }
+
+  function fmtShort(val, ccy) {
+    const sym = ccySym(ccy);
     const s = val < 0 ? "-" : val > 0 ? "+" : "";
     const a = Math.abs(val);
     if (a >= 1e6) return s + sym + (a / 1e6).toFixed(2) + "M";
@@ -628,55 +641,140 @@
     return svg;
   }
 
+  function sizeDecimals(inc) {
+    if (inc >= 1 - 1e-9) return 0;
+    if (inc >= 0.1 - 1e-9) return 1;
+    if (inc >= 0.01 - 1e-9) return 2;
+    return 3;
+  }
+
+  function fmtSizeVal(val, unit, inc, ccy, isJa) {
+    const dec = Math.max(2, sizeDecimals(inc));
+    const intLike = Math.abs(val - Math.round(val)) < 1e-6 && inc >= 1 - 1e-9;
+    const shDec = intLike ? 0 : Math.max(2, sizeDecimals(inc));
+    if (unit === "weight_pp") return val.toFixed(dec) + " pp";
+    if (unit === "cash") {
+      const sym = ccySym(ccy);
+      const d = (ccy || "").toUpperCase() === "JPY" ? 0 : 2;
+      return sym + Number(val).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+    }
+    if (unit === "shares") {
+      if (isJa) return val.toFixed(shDec) + "株";
+      return (shDec === 0 && Math.abs(val - 1) < 1e-6) ? "1 share" : (val.toFixed(shDec) + " shares");
+    }
+    if (unit === "lots") {
+      if (isJa) return val.toFixed(shDec) + "単元";
+      return (shDec === 0 && Math.abs(val - 1) < 1e-6) ? "1 lot" : (val.toFixed(shDec) + " lots");
+    }
+    return val.toFixed(dec) + "%";
+  }
+
+  function sizeUnitLabel(unit, ccy, isJa) {
+    if (unit === "weight_pp") return "pp";
+    if (unit === "cash") return ccy || "USD";
+    if (unit === "shares") return isJa ? "株" : "shares";
+    if (unit === "lots") return isJa ? "単元" : "lots";
+    return "%";
+  }
+
   function renderFeasibleSizingPanel(ps, ccy, isJa) {
     if (!ps) return "";
     const inc = ps.increment > 0 ? ps.increment : 0.01;
-    const curSz = ps.current_example_size != null ? ps.current_example_size : 10;
+    const unit = ps.size_unit || "pct_of_holding";
+    const curSz = ps.current_example_size != null ? ps.current_example_size : 0;
     const loD = ps.discrete_min != null ? ps.discrete_min : null;
     const hiD = ps.discrete_max != null ? ps.discrete_max : null;
-    if (previewSizeVal == null) {
-      previewSizeVal = (ps.selected_preview && ps.selected_preview.size_value != null)
-        ? ps.selected_preview.size_value
-        : (ps.recommended_point && ps.recommended_point.size_value != null)
-          ? ps.recommended_point.size_value
-          : loD != null ? loD : curSz;
+    const serverPt = ps.selected_preview || ps.recommended_point || ps.current_example_point || null;
+    const sKey = [ps.ticker, unit, inc, ps.preview_id || "", ps.status, loD, hiD, serverPt ? serverPt.size_value : ""].join("|");
+    if (previewSizeVal == null || lastSizingKey !== sKey) {
+      lastSizingKey = sKey;
+      previewSizeVal = (serverPt && serverPt.size_value != null)
+        ? serverPt.size_value
+        : loD != null ? loD : curSz;
     }
     const pvVal = previewSizeVal;
-    const maxAxis = Math.min(100, Math.max(15, Math.ceil(Math.max(curSz, hiD || 0, ps.continuous_max || 0, pvVal) * 1.35)));
-    const W = 620, H = 80, pL = 24, pR = 24, trW = W - pL - pR;
+    const intervals = (Array.isArray(ps.disconnected_intervals) && ps.disconnected_intervals.length)
+      ? ps.disconnected_intervals
+      : (Array.isArray(ps.intervals) ? ps.intervals : []);
+    const nbs = Array.isArray(ps.neighbor_comparisons) ? ps.neighbor_comparisons : [];
+    const rawMax = Math.max(
+      curSz,
+      hiD || 0,
+      ps.continuous_max || 0,
+      pvVal,
+      ...nbs.map((n) => n.size_value || 0),
+      ...intervals.map((iv) => (iv.discrete_max != null ? iv.discrete_max : iv.continuous_max) || 0)
+    );
+    const maxAxis = (unit === "pct_of_holding" || unit === "weight_pp")
+      ? Math.min(100, Math.max(15, Math.ceil(rawMax * 1.35)))
+      : (unit === "shares" && ps.reference_total_shares)
+        ? Math.max(10, Math.min(ps.reference_total_shares, Math.ceil(rawMax * 1.35)))
+        : Math.max(inc * 4, Math.ceil(rawMax * 1.3));
+    const W = 620, H = 88, pL = 28, pR = 28, trW = W - pL - pR;
     const toX = (v) => pL + (Math.max(0, Math.min(maxAxis, v)) / Math.max(1e-6, maxAxis)) * trW;
     const stCls = ps.status === "feasible" ? "gain" : ps.status === "infeasible" ? "loss" : "warn";
     const stLbl = ps.status === "feasible" ? (isJa ? "適合範囲あり" : "FEASIBLE RANGE") : ps.status === "infeasible" ? (isJa ? "適合サイズなし" : "INFEASIBLE") : String(ps.status || "").toUpperCase();
+    const syncTol = Math.max(1e-6, inc * 1e-4);
+    const isCandSynced = Boolean(serverPt && Math.abs(pvVal - serverPt.size_value) <= syncTol);
+    const displayPt = isCandSynced ? serverPt : null;
+    const serverOffer = ps.multi_market_test_offer || null;
+    const isOfferSynced = Boolean(serverOffer && serverOffer.confirmable !== false && Math.abs(pvVal - serverOffer.size_value) <= syncTol);
+    const feeSummary = (displayPt && displayPt.fee_summary) || (ps.recommended_point && ps.recommended_point.fee_summary) || null;
+    const accountLegs = (displayPt && displayPt.account_legs) || (ps.recommended_point && ps.recommended_point.account_legs) || [];
+    const tiedSplits = (displayPt && displayPt.tied_account_splits) || (ps.recommended_point && ps.recommended_point.tied_account_splits) || [];
+    const fmtS = (v, ovInc) => fmtSizeVal(v, unit, ovInc != null ? ovInc : inc, ccy, isJa);
+    const uHint = sizeUnitLabel(unit, ccy, isJa);
 
     let h = '<div id="mp-sizing-panel" style="padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);display:flex;flex-direction:column;gap:6px">';
     h += '<div class="bridge-top"><div><span class="pill ' + stCls + '" style="margin-right:6px">' + esc(stLbl) + '</span><strong>' + esc(ps.headline) + '</strong></div>' +
-      '<span class="pill">' + esc(ps.verification_basis === "pinned_additive_verified" ? (isJa ? "固定データ検証済 ($0)" : "Pinned additive verified ($0)") : (ps.verification_basis || "")) + '</span></div>';
+      '<div class="toolbar">' +
+      (feeSummary && (feeSummary.total_fee_reporting > 0 || feeSummary.gross_only_preview)
+        ? '<span class="pill ' + (feeSummary.gross_only_preview ? "warn" : "") + '">' + esc(feeSummary.gross_only_preview ? (isJa ? "手数料未設定（グロス）" : "Gross-only preview") : ((isJa ? "手数料 " : "Fees ") + fmtSizeVal(feeSummary.total_fee_reporting, "cash", 0.01, ccy, isJa))) + '</span>'
+        : '') +
+      (ps.preview_id ? '<span class="pill" id="mp-preview-id">' + esc(ps.preview_id) + '</span>' : '') +
+      '<span class="pill">' + esc(ps.verification_basis === "pinned_additive_verified" ? (isJa ? "固定データ検証済 ($0)" : "Pinned additive verified ($0)") : (ps.verification_basis || "")) + '</span></div></div>';
 
     if (ps.preconditions && ps.preconditions.passed) {
-      let svg = '<svg class="chart-svg" id="nami-sizing-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(isJa ? ps.ticker + " 適合サイズ範囲" : "Feasible " + ps.ticker + " trim interval") + '">';
-      svg += '<line x1="' + pL + '" y1="42" x2="' + (W - pR) + '" y2="42" stroke="var(--line-strong)" stroke-width="3" stroke-linecap="round" />';
-      svg += '<text x="' + pL + '" y="65" text-anchor="start" fill="var(--muted)" font-size="10">0%</text>';
-      svg += '<text x="' + (W - pR) + '" y="65" text-anchor="end" fill="var(--muted)" font-size="10">' + maxAxis + '%</text>';
-      if (loD != null && hiD != null && ps.status === "feasible") {
-        const bx1 = toX(loD), bx2 = toX(hiD);
-        svg += '<rect x="' + bx1.toFixed(1) + '" y="33" width="' + Math.max(6, bx2 - bx1).toFixed(1) + '" height="18" rx="4" fill="var(--gain)" fill-opacity="0.34" stroke="var(--gain)" stroke-width="1.6" />';
-        svg += '<text x="' + ((bx1 + bx2) / 2).toFixed(1) + '" y="24" text-anchor="middle" fill="var(--gain)" font-size="10.5" font-weight="700">' + esc(loD.toFixed(2) + "%–" + hiD.toFixed(2) + "%") + '</text>';
+      let svg = '<svg class="chart-svg" id="nami-sizing-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(isJa ? ps.ticker + " 適合サイズ範囲 (" + uHint + ")" : "Feasible " + ps.ticker + " size range (" + uHint + ")") + '">';
+      svg += '<line x1="' + pL + '" y1="44" x2="' + (W - pR) + '" y2="44" stroke="var(--line-strong)" stroke-width="3" stroke-linecap="round" />';
+      svg += '<text x="' + pL + '" y="68" text-anchor="start" fill="var(--muted)" font-size="10">' + esc(fmtS(0)) + '</text>';
+      svg += '<text x="' + (W - pR) + '" y="68" text-anchor="end" fill="var(--muted)" font-size="10">' + esc(fmtS(maxAxis)) + '</text>';
+      if (ps.status === "feasible" && intervals.length) {
+        intervals.forEach((iv, idx) => {
+          const v1 = iv.discrete_min != null ? iv.discrete_min : iv.continuous_min;
+          const v2 = iv.discrete_max != null ? iv.discrete_max : iv.continuous_max;
+          const bx1 = toX(v1), bx2 = toX(v2);
+          if (idx > 0) {
+            const pIv = intervals[idx - 1];
+            const prevEnd = toX(pIv.discrete_max != null ? pIv.discrete_max : pIv.continuous_max);
+            if (bx1 - prevEnd > 8) {
+              svg += '<rect class="sizing-gap" x="' + (prevEnd + 2).toFixed(1) + '" y="37" width="' + Math.max(4, bx1 - prevEnd - 4).toFixed(1) + '" height="14" fill="var(--loss)" fill-opacity="0.14" stroke="var(--loss)" stroke-dasharray="3 2" stroke-width="1" />';
+              svg += '<text x="' + ((prevEnd + bx1) / 2).toFixed(1) + '" y="58" text-anchor="middle" fill="var(--loss)" font-size="8.5">' + (isJa ? "不可" : "gap") + '</text>';
+            }
+          }
+          const lbl = iv.label || (Math.abs(v1 - v2) < 1e-9 ? fmtS(v1) : (fmtS(v1) + "–" + fmtS(v2)));
+          svg += '<rect x="' + bx1.toFixed(1) + '" y="35" width="' + Math.max(8, bx2 - bx1).toFixed(1) + '" height="18" rx="4" fill="var(--gain)" fill-opacity="0.34" stroke="var(--gain)" stroke-width="1.6" />';
+          svg += '<text x="' + ((bx1 + Math.max(bx1 + 8, bx2)) / 2).toFixed(1) + '" y="25" text-anchor="middle" fill="var(--gain)" font-size="10" font-weight="700">' + esc(lbl) + '</text>';
+        });
       }
+      nbs.forEach((nb) => {
+        svg += '<circle cx="' + toX(nb.size_value).toFixed(1) + '" cy="44" r="4" fill="' + (nb.feasible ? "var(--gain)" : "var(--loss)") + '" stroke="var(--bg)" stroke-width="1.2" />';
+      });
       if (ps.lower_binding_constraint && ps.lower_binding_constraint.continuous_size != null) {
         const lx = toX(loD != null ? loD : ps.lower_binding_constraint.continuous_size);
-        svg += '<line x1="' + lx.toFixed(1) + '" y1="28" x2="' + lx.toFixed(1) + '" y2="56" stroke="' + (selectedBoundSide === "lower" ? "var(--accent)" : "var(--gain)") + '" stroke-width="2.2" />';
-        svg += '<circle cx="' + lx.toFixed(1) + '" cy="42" r="5" fill="' + (selectedBoundSide === "lower" ? "var(--accent)" : "var(--gain)") + '" />';
+        svg += '<line x1="' + lx.toFixed(1) + '" y1="30" x2="' + lx.toFixed(1) + '" y2="58" stroke="' + (selectedBoundSide === "lower" ? "var(--accent)" : "var(--gain)") + '" stroke-width="2.2" />';
+        svg += '<circle cx="' + lx.toFixed(1) + '" cy="44" r="5" fill="' + (selectedBoundSide === "lower" ? "var(--accent)" : "var(--gain)") + '" />';
       }
       if (ps.upper_binding_constraint && ps.upper_binding_constraint.continuous_size != null) {
         const ux = toX(hiD != null ? hiD : ps.upper_binding_constraint.continuous_size);
-        svg += '<line x1="' + ux.toFixed(1) + '" y1="28" x2="' + ux.toFixed(1) + '" y2="56" stroke="' + (selectedBoundSide === "upper" ? "var(--accent)" : "var(--warn)") + '" stroke-width="2.2" />';
-        svg += '<circle cx="' + ux.toFixed(1) + '" cy="42" r="5" fill="' + (selectedBoundSide === "upper" ? "var(--accent)" : "var(--warn)") + '" />';
+        svg += '<line x1="' + ux.toFixed(1) + '" y1="30" x2="' + ux.toFixed(1) + '" y2="58" stroke="' + (selectedBoundSide === "upper" ? "var(--accent)" : "var(--warn)") + '" stroke-width="2.2" />';
+        svg += '<circle cx="' + ux.toFixed(1) + '" cy="44" r="5" fill="' + (selectedBoundSide === "upper" ? "var(--accent)" : "var(--warn)") + '" />';
       }
       const cx = toX(curSz);
-      svg += '<line x1="' + cx.toFixed(1) + '" y1="26" x2="' + cx.toFixed(1) + '" y2="58" stroke="' + (ps.current_example_feasible ? "var(--gain)" : "var(--loss)") + '" stroke-dasharray="3 2" stroke-width="1.8" />';
-      svg += '<text x="' + cx.toFixed(1) + '" y="74" text-anchor="middle" fill="var(--ink)" font-size="9.5">' + esc((isJa ? "現行 " : "Current ") + curSz.toFixed(2) + "%") + '</text>';
+      svg += '<line x1="' + cx.toFixed(1) + '" y1="28" x2="' + cx.toFixed(1) + '" y2="60" stroke="' + (ps.current_example_feasible ? "var(--gain)" : "var(--loss)") + '" stroke-dasharray="3 2" stroke-width="1.8" />';
+      svg += '<text x="' + cx.toFixed(1) + '" y="80" text-anchor="middle" fill="var(--ink)" font-size="9.5">' + esc((isJa ? "現行 " : "Current ") + fmtS(curSz)) + '</text>';
       const px = toX(pvVal);
-      svg += '<polygon points="' + px.toFixed(1) + ',31 ' + (px + 5).toFixed(1) + ',42 ' + px.toFixed(1) + ',53 ' + (px - 5).toFixed(1) + ',42" fill="var(--accent)" />';
+      svg += '<polygon points="' + px.toFixed(1) + ',33 ' + (px + 5).toFixed(1) + ',44 ' + px.toFixed(1) + ',55 ' + (px - 5).toFixed(1) + ',44" fill="var(--accent)" />';
       svg += '</svg>';
       h += svg;
     }
@@ -685,13 +783,15 @@
       h += '<div class="toolbar">';
       if (ps.lower_binding_constraint) {
         const b = ps.lower_binding_constraint;
+        const bVal = b.discrete_size != null ? b.discrete_size : (b.continuous_size || 0);
         h += '<button type="button" id="mp-bound-lo" class="' + (selectedBoundSide === "lower" ? "active" : "") + '">' +
-          esc((isJa ? "下限制約: " : "Lower edge: ") + b.market_label + " (" + (b.discrete_size != null ? b.discrete_size.toFixed(2) : (b.continuous_size || 0).toFixed(4)) + "%)") + '</button>';
+          esc((isJa ? "下限制約: " : "Lower edge: ") + b.market_label + " (" + fmtS(bVal) + ")") + '</button>';
       }
       if (ps.upper_binding_constraint) {
         const b = ps.upper_binding_constraint;
+        const bVal = b.discrete_size != null ? b.discrete_size : (b.continuous_size || 0);
         h += '<button type="button" id="mp-bound-hi" class="' + (selectedBoundSide === "upper" ? "active" : "") + '">' +
-          esc((isJa ? "上限制約: " : "Upper edge: ") + b.market_label + " (" + (b.discrete_size != null ? b.discrete_size.toFixed(2) : (b.continuous_size || 0).toFixed(4)) + "%)") + '</button>';
+          esc((isJa ? "上限制約: " : "Upper edge: ") + b.market_label + " (" + fmtS(bVal) + ")") + '</button>';
       }
       h += '</div>';
       const activeB = selectedBoundSide === "lower" ? ps.lower_binding_constraint : selectedBoundSide === "upper" ? ps.upper_binding_constraint : null;
@@ -701,28 +801,54 @@
       }
     }
 
-    const refEffects = (ps.current_example_point && ps.current_example_point.per_market_effects) || (ps.recommended_point && ps.recommended_point.per_market_effects) || [];
+    const refEffects = (displayPt && displayPt.per_market_effects) || (ps.current_example_point && ps.current_example_point.per_market_effects) || (ps.recommended_point && ps.recommended_point.per_market_effects) || [];
     if (ps.preconditions && ps.preconditions.passed && refEffects.length) {
-      const baseW = (ps.preconditions && ps.preconditions.reference_ticker_weight_pct) || 30;
-      const pvW = Math.max(0, baseW * (1 - pvVal / 100));
-      const pvCash = Math.max(0, baseW - pvW);
-      const scaleF = curSz > 1e-9 ? pvVal / curSz : 0;
-      const pvPass = ps.status === "feasible" && loD != null && hiD != null && pvVal + 1e-9 >= loD && pvVal <= hiD + 1e-9;
+      const decIn = sizeDecimals(inc) || 2;
       h += '<div class="toolbar" style="align-items:center">' +
-        '<label style="font-size:11.5px">' + esc(isJa ? ps.ticker + " プレビュー (%): " : "Preview " + ps.ticker + " (%): ") +
-        '<input type="number" id="mp-size-num" min="0" max="' + maxAxis + '" step="' + inc + '" value="' + pvVal.toFixed(2) + '" style="width:68px;padding:2px 4px;border-radius:4px;border:1px solid var(--line);background:var(--bg);color:var(--ink)" /></label>' +
+        '<label style="font-size:11.5px">' + esc((isJa ? ps.ticker + " プレビュー (" : "Preview " + ps.ticker + " (") + uHint + "): ") +
+        '<input type="number" id="mp-size-num" min="0" max="' + maxAxis + '" step="' + inc + '" value="' + Number(pvVal.toFixed(decIn)) + '" style="width:78px;padding:2px 4px;border-radius:4px;border:1px solid var(--line);background:var(--bg);color:var(--ink)" /></label>' +
         '<input type="range" id="mp-size-rng" min="0" max="' + maxAxis + '" step="' + inc + '" value="' + Math.min(maxAxis, Math.max(0, pvVal)) + '" aria-label="Preview size slider" style="flex:1 1 110px" />' +
-        (loD != null ? '<button type="button" id="mp-jump-lo">' + esc((isJa ? "最小 " : "Smallest ") + loD.toFixed(2) + "%") + '</button>' : '') +
-        '<button type="button" id="mp-jump-cur">' + esc((isJa ? "現行 " : "Current ") + curSz.toFixed(2) + "%") + '</button>' +
+        (loD != null ? '<button type="button" id="mp-jump-lo">' + esc((isJa ? "最小 " : "Smallest ") + fmtS(loD)) + '</button>' : '') +
+        '<button type="button" id="mp-jump-cur">' + esc((isJa ? "現行 " : "Current ") + fmtS(curSz)) + '</button>' +
         '</div>';
+      const pvPass = Boolean(displayPt && displayPt.feasible);
+      const pvPillTxt = displayPt
+        ? (displayPt.size_display + ": " + (pvPass ? (isJa ? "全条件適合" : "Meets all limits") : (displayPt.meets_financial_limits && !displayPt.meets_size_constraints ? (isJa ? "金額適合・刻み/口座制約不適合" : "Meets limits · fails step/account rule") : (isJa ? "条件未達" : "Fails limit"))))
+        : (fmtS(pvVal) + ": " + (isJa ? "サーバー検証中" : "Pending server validation"));
       h += '<div style="font-size:11.5px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">' +
-        '<span class="pill ' + (pvPass ? "gain" : "loss") + '">' + esc(pvVal.toFixed(2) + "%: " + (pvPass ? (isJa ? "全条件適合" : "Meets all limits") : (isJa ? "条件未達" : "Fails limit"))) + '</span>' +
-        '<span><code>' + esc(ps.ticker) + '</code> ' + pvW.toFixed(3) + '% · <code>' + esc(ps.proceeds_ticker) + '</code> ' + pvCash.toFixed(3) + '%</span></div>';
-      h += '<div class="table-wrap"><table><thead><tr><th>' + (isJa ? "市場" : "Market") + '</th><th class="num">' + esc((isJa ? "プレビュー (" : "Preview (") + pvVal.toFixed(2) + "%)") + '</th><th class="num">' + esc((isJa ? "現行 (" : "Current (") + curSz.toFixed(2) + "%)") + '</th></tr></thead><tbody>' +
+        '<span class="pill ' + (displayPt ? (pvPass ? "gain" : "loss") : "warn") + '" id="mp-size-verdict">' + esc(pvPillTxt) + '</span>' +
+        (displayPt ? '<span id="mp-size-weights"><code>' + esc(ps.ticker) + '</code> ' + displayPt.new_ticker_weight_pct.toFixed(3) + '%' + (displayPt.ending_shares != null ? ' (' + displayPt.ending_shares.toFixed(0) + ' sh)' : '') + ' · <code>' + esc(ps.proceeds_ticker) + '</code> ' + displayPt.new_proceeds_weight_pct.toFixed(3) + '%</span>' : '') + '</div>';
+      if (displayPt && !displayPt.feasible && Array.isArray(displayPt.failed_reasons) && displayPt.failed_reasons.length) {
+        h += '<div style="font-size:11px;color:var(--muted)">' + esc(displayPt.failed_reasons.join(" · ")) +
+          (Array.isArray(displayPt.nearest_valid_steps) && displayPt.nearest_valid_steps.length
+            ? ' ' + displayPt.nearest_valid_steps.map((nv, i) => '<button type="button" data-mp-near="' + nv + '" style="font-size:10.5px;padding:1px 5px">' + esc((displayPt.nearest_valid_displays && displayPt.nearest_valid_displays[i]) || fmtS(nv)) + '</button>').join(" ")
+            : '') + '</div>';
+      }
+      h += '<div class="table-wrap"><table><thead><tr><th>' + (isJa ? "市場" : "Market") + '</th><th class="num">' + esc((isJa ? "プレビュー (" : "Preview (") + (displayPt ? displayPt.size_display : fmtS(pvVal)) + ")") + '</th><th class="num">' + (isJa ? "余裕 / 超過" : "Margin") + '</th><th class="num">' + esc((isJa ? "現行 (" : "Current (") + fmtS(curSz) + ")") + '</th></tr></thead><tbody>' +
         refEffects.map((ef) => {
           const baseD = ef.baseline_example_delta_reporting != null ? ef.baseline_example_delta_reporting : (ef.delta_reporting || 0);
-          return '<tr><td>' + esc(ef.market_label) + '</td><td class="num"><strong>' + esc(fmtExact(cleanZero(baseD * scaleF), ccy)) + '</strong></td><td class="num">' + esc(fmtExact(cleanZero(baseD), ccy)) + '</td></tr>';
+          const mCls = ef.rule_status === "pass" ? "gain" : ef.rule_status === "fail" ? "loss" : "";
+          return '<tr><td>' + esc(ef.market_label) + '</td><td class="num"><strong>' + esc(displayPt ? ef.delta_display : "—") + '</strong></td><td class="num">' + (displayPt && ef.margin_display ? '<span class="pill ' + mCls + '">' + esc(ef.margin_display) + '</span>' : '—') + '</td><td class="num">' + esc(fmtExact(cleanZero(baseD), ccy)) + '</td></tr>';
         }).join("") + '</tbody></table></div>';
+    }
+
+    if (feeSummary && (feeSummary.total_fee_reporting > 0 || feeSummary.gross_only_preview)) {
+      h += '<div id="mp-fee-summary" style="padding:5px 8px;border:1px solid var(--line);border-radius:5px;font-size:11px"><strong>' +
+        (isJa ? "手数料・キャッシュ明細: " : "Fees & cash flow: ") + '</strong>' +
+        esc("Gross " + fmtSizeVal(feeSummary.gross_transfer_reporting, "cash", 0.01, ccy, isJa) + " · Fees " + fmtSizeVal(feeSummary.total_fee_reporting, "cash", 0.01, ccy, isJa) + " · Net cash " + fmtExact(feeSummary.net_cash_delta_reporting, ccy) + " · Post-fee NAV " + fmtSizeVal(feeSummary.post_fee_nav_reporting, "cash", 0.01, ccy, isJa)) +
+        '</div>';
+    }
+
+    if (accountLegs.length) {
+      h += '<div id="mp-account-legs" class="table-wrap"><table><thead><tr><th>' + (isJa ? "口座" : "Account") + '</th><th class="num">' + (isJa ? "保有" : "Start") + '</th><th class="num">' + (isJa ? "ロック" : "Locked") + '</th><th class="num">' + (isJa ? "変更" : "Delta") + '</th><th class="num">' + (isJa ? "単元" : "Step") + '</th><th class="num">' + (isJa ? "手数料" : "Fee") + '</th></tr></thead><tbody>' +
+        accountLegs.map((l) => '<tr><td><strong>' + esc(l.account_label) + '</strong>' + (l.locked_reason ? ' <span style="color:var(--muted)">(' + esc(l.locked_reason) + ')</span>' : '') + '</td><td class="num">' + l.starting_shares + '</td><td class="num">' + l.locked_shares + '</td><td class="num"><strong>' + (l.delta_shares > 0 ? "+" : "") + l.delta_shares + '</strong></td><td class="num">' + l.step_shares + '</td><td class="num">' + esc(fmtSizeVal(l.explicit_fee_reporting, "cash", 0.01, ccy, isJa)) + '</td></tr>').join("") +
+        '</tbody></table>' + (tiedSplits.length ? '<div style="font-size:10.5px;color:var(--muted);margin-top:3px">Equal-fee ties: ' + esc(tiedSplits.join("; ")) + '</div>' : '') + '</div>';
+    }
+
+    if (nbs.length) {
+      h += '<div id="mp-neighbors" class="table-wrap"><table><thead><tr><th>' + (isJa ? "サイズ" : "Size") + '</th><th>' + (isJa ? "判定" : "Status") + '</th><th>' + (isJa ? "市場別効果" : "Effects") + '</th><th>' + (isJa ? "理由" : "Reason") + '</th></tr></thead><tbody>' +
+        nbs.map((nb) => '<tr><td><button type="button" data-mp-near="' + nb.size_value + '">' + esc(nb.size_display) + '</button></td><td><span class="pill ' + (nb.feasible ? "gain" : "loss") + '">' + (nb.feasible ? "PASS" : "FAIL") + '</span></td><td>' + esc((nb.per_market_effects || []).map((e) => e.market_label + ": " + e.delta_display).join(" · ")) + '</td><td style="color:var(--muted)">' + esc(nb.feasible ? "—" : (nb.failed_reasons || []).join("; ")) + '</td></tr>').join("") +
+        '</tbody></table></div>';
     }
 
     if (Array.isArray(ps.adjacent_excluded) && ps.adjacent_excluded.length) {
@@ -736,17 +862,18 @@
         ps.relaxation_suggestions.map((r) => '<li>' + esc(r.explanation) + '</li>').join("") + '</ul></div>';
     }
 
-    if (ps.multi_market_test_offer) {
-      const of = ps.multi_market_test_offer;
-      h += '<div><button type="button" id="mp-btn-test-size">' +
-        esc(isJa ? pvVal.toFixed(2) + "% を全" + (of.child_market_plans || []).length + "市場でテスト ($0)" : "Test " + pvVal.toFixed(2) + "% in all " + (of.child_market_plans || []).length + " markets ($0)") + '</button></div>';
-      if (showMultiTestPreview) {
-        h += '<div id="mp-test-size-preview" style="padding:7px 9px;border:1px solid var(--accent);border-radius:6px;font-size:11.5px">' +
-          '<strong>' + esc(isJa ? "全市場テストのプレビュー（未実行・$0・元の比較は維持）" : "Multi-market test preview (0 runs created yet · $0 · original comparison kept intact)") + '</strong>' +
-          '<ul>' + (of.child_market_plans || []).map((pl) => '<li><strong>' + esc(pl.market_label) + '</strong> (' + esc(pl.parent_run_id) + ' · locks [' + esc((pl.preserved_locks || []).join(", ")) + '])</li>').join("") + '</ul>' +
-          '<div class="toolbar"><button type="button" class="primary" id="mp-btn-confirm-test-size">' + (isJa ? "確認して全市場で実行 ($0)" : "Confirm & run all markets ($0)") + '</button>' +
-          '<button type="button" id="mp-btn-cancel-test-size">' + (isJa ? "キャンセル" : "Cancel") + '</button></div></div>';
-      }
+    h += '<div><button type="button" id="mp-btn-test-size"' + (isOfferSynced ? '' : ' disabled') + '>' +
+      esc(isOfferSynced
+        ? (isJa ? serverOffer.size_display + " を全" + (serverOffer.child_market_plans || []).length + "市場でテスト ($0)" : "Test " + serverOffer.size_display + " in all " + (serverOffer.child_market_plans || []).length + " markets ($0)")
+        : (isJa ? "全市場テスト不可（サーバー検証済サイズが必要）" : "Cannot test (requires server-validated feasible preview)")) +
+      '</button></div>';
+    if (showMultiTestPreview && isOfferSynced) {
+      const of = serverOffer;
+      h += '<div id="mp-test-size-preview" style="padding:7px 9px;border:1px solid var(--accent);border-radius:6px;font-size:11.5px">' +
+        '<strong>' + esc(isJa ? "全市場テストのプレビュー（未実行・$0・preview_id " + (of.preview_id || "—") + "・元の比較は維持）: " + of.position_diff_summary : "Multi-market test preview (0 runs created yet · $0 · preview_id " + (of.preview_id || "—") + " · original comparison kept intact): " + of.position_diff_summary) + '</strong>' +
+        '<ul>' + (of.child_market_plans || []).map((pl) => '<li><strong>' + esc(pl.market_label) + '</strong> (' + esc(pl.parent_run_id) + ' · locks [' + esc((pl.preserved_locks || []).join(", ")) + '])</li>').join("") + '</ul>' +
+        '<div class="toolbar"><button type="button" class="primary" id="mp-btn-confirm-test-size">' + (isJa ? "確認して全市場で実行 ($0)" : "Confirm & run all markets ($0)") + '</button>' +
+        '<button type="button" id="mp-btn-cancel-test-size">' + (isJa ? "キャンセル" : "Cancel") + '</button></div></div>';
     }
     h += '</div>';
     return h;
@@ -1330,46 +1457,88 @@
         };
         bindBound("mp-bound-lo", "lower");
         bindBound("mp-bound-hi", "upper");
+        const requestWidgetPreview = (nextVal, immediate) => {
+          previewSizeVal = nextVal;
+          showMultiTestPreview = false;
+          renderAll();
+          if (!positionSizing) return;
+          const fire = () => {
+            callHostTool("compare_analyses", Object.assign(baseCmpArgs(), {
+              client_tab_id: widgetTabId,
+              is_preview: true,
+              persist: false,
+              sizing_request: {
+                ticker: positionSizing.ticker,
+                proceeds_ticker: positionSizing.proceeds_ticker,
+                size_unit: positionSizing.size_unit || "pct_of_holding",
+                increment: positionSizing.increment || 0.01,
+                objective: positionSizing.objective || "smallest_change",
+                direction: positionSizing.direction || "trim",
+                lot_size: positionSizing.lot_size || undefined,
+                preview_size: nextVal,
+                allow_new_runs: false,
+                client_tab_id: widgetTabId
+              }
+            }));
+          };
+          if (previewDebounceTimer) clearTimeout(previewDebounceTimer);
+          if (immediate) fire();
+          else previewDebounceTimer = setTimeout(fire, 150);
+        };
         const numIn = document.getElementById("mp-size-num");
         if (numIn) numIn.addEventListener("change", () => {
           const v = Number(numIn.value);
-          if (Number.isFinite(v) && v >= 0 && v <= 100) { previewSizeVal = v; renderAll(); }
+          if (Number.isFinite(v) && v >= 0) requestWidgetPreview(v, true);
         });
         const rngIn = document.getElementById("mp-size-rng");
         if (rngIn) rngIn.addEventListener("input", () => {
           const v = Number(rngIn.value);
-          if (Number.isFinite(v)) { previewSizeVal = v; renderAll(); }
+          if (Number.isFinite(v)) requestWidgetPreview(v, false);
         });
         const jLo = document.getElementById("mp-jump-lo");
-        if (jLo && positionSizing && positionSizing.discrete_min != null) jLo.addEventListener("click", () => { previewSizeVal = positionSizing.discrete_min; renderAll(); });
+        if (jLo && positionSizing && positionSizing.discrete_min != null) jLo.addEventListener("click", () => requestWidgetPreview(positionSizing.discrete_min, true));
         const jCur = document.getElementById("mp-jump-cur");
-        if (jCur && positionSizing && positionSizing.current_example_size != null) jCur.addEventListener("click", () => { previewSizeVal = positionSizing.current_example_size; renderAll(); });
+        if (jCur && positionSizing && positionSizing.current_example_size != null) jCur.addEventListener("click", () => requestWidgetPreview(positionSizing.current_example_size, true));
+        multiPanel.querySelectorAll("[data-mp-near]").forEach((btnNear) => {
+          btnNear.addEventListener("click", () => {
+            const nv = Number(btnNear.getAttribute("data-mp-near"));
+            if (Number.isFinite(nv)) requestWidgetPreview(nv, true);
+          });
+        });
         const btnTestSz = document.getElementById("mp-btn-test-size");
-        if (btnTestSz) btnTestSz.addEventListener("click", () => { showMultiTestPreview = !showMultiTestPreview; renderAll(); });
+        if (btnTestSz) btnTestSz.addEventListener("click", () => {
+          if (btnTestSz.disabled) return;
+          showMultiTestPreview = !showMultiTestPreview;
+          renderAll();
+        });
         const btnCancelSz = document.getElementById("mp-btn-cancel-test-size");
         if (btnCancelSz) btnCancelSz.addEventListener("click", () => { showMultiTestPreview = false; renderAll(); });
         const btnConfirmSz = document.getElementById("mp-btn-confirm-test-size");
         if (btnConfirmSz && positionSizing && positionSizing.multi_market_test_offer) {
           btnConfirmSz.addEventListener("click", () => {
             const of = positionSizing.multi_market_test_offer;
-            const pv = previewSizeVal != null ? previewSizeVal : of.size_value;
-            const baseW = (positionSizing.preconditions && positionSizing.preconditions.reference_ticker_weight_pct) || 30;
-            const nextTkW = Math.max(0, baseW * (1 - pv / 100)) / 100;
-            const nextCashW = Math.max(0, (baseW / 100) - nextTkW);
-            const weights = Object.assign({}, of.proposed_weights);
-            weights[of.ticker] = Number(nextTkW.toFixed(6));
-            weights[of.proceeds_ticker] = Number(nextCashW.toFixed(6));
+            const inc = positionSizing.increment > 0 ? positionSizing.increment : 0.01;
+            const syncTol = Math.max(1e-6, inc * 1e-4);
+            // Blocker D fix: NEVER recompute weights client-side! Only confirm an exact server-validated offer!
+            if (of.confirmable === false || (previewSizeVal != null && Math.abs(previewSizeVal - of.size_value) > syncTol)) {
+              setStatus("Preview is not server-validated for confirmation.");
+              return;
+            }
             const pIds = (of.child_market_plans || []).map((pl) => pl.parent_run_id);
+            const dirWord = of.direction === "add" ? "Add" : "Trim";
             showMultiTestPreview = false;
             callHostTool("rerun_analysis", {
               run_id: pIds[0] || br.baseline_run_id,
               mode: "test_size_across_markets",
               comparison_id: of.preserves_comparison_id || br.comparison_id,
+              preview_id: of.preview_id || undefined,
+              preview_digest: of.preview_digest || undefined,
+              expected_settings_version: of.settings_version || undefined,
               parent_run_ids: pIds,
-              proposed_weights: weights,
-              size_label: "Trim " + of.ticker + " " + pv.toFixed(2) + "%",
+              proposed_weights: Object.assign({}, of.proposed_weights),
+              size_label: dirWord + " " + of.ticker + " " + of.size_display,
               reporting_currency: currentSpec.reporting_currency,
-              request_id: "size_" + of.ticker + "_" + pv.toFixed(2),
+              request_id: of.preview_id ? ("size_" + of.preview_id) : ("size_" + of.ticker + "_" + of.size_unit + "_" + of.size_value),
               language: isJa ? "ja" : "en"
             });
           });

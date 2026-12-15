@@ -97,11 +97,20 @@ export function buildChartCsvContent(spec: AnalysisChartSpec): string {
     const ps = b.position_sizing;
     if (ps) {
       meta.push(
-        `# Feasible Sizing (${ps.status.toUpperCase()} | ${ps.ticker} -> ${ps.proceeds_ticker} | unit=${ps.size_unit} | inc=${ps.increment} | basis=${ps.verification_basis}): ${ps.headline}`
+        `# Feasible Sizing (${ps.status.toUpperCase()} | proof=${ps.proof_status ?? "n/a"} | coverage=${ps.search_coverage ?? "n/a"} | ${ps.direction ?? "trim"} ${ps.ticker} -> ${ps.proceeds_ticker} | unit=${ps.size_unit} | inc=${ps.increment} | basis=${ps.verification_basis}): ${ps.headline}`
       );
-      if (ps.discrete_min != null && ps.discrete_max != null) {
+      if (ps.preview_id) {
         meta.push(
-          `# Feasible Range: discrete ${ps.discrete_min.toFixed(2)}–${ps.discrete_max.toFixed(2)} | continuous ${ps.continuous_min?.toFixed(6) ?? "n/a"}–${ps.continuous_max?.toFixed(6) ?? "n/a"}`
+          `# Preview Binding: preview_id=${ps.preview_id} | digest=${ps.preview_digest ?? "n/a"} | confirmable=${ps.confirmable ? "YES" : "NO"}`
+        );
+      }
+      if (ps.disconnected_intervals && ps.disconnected_intervals.length > 0) {
+        meta.push(
+          `# Feasible Intervals: ${ps.disconnected_intervals.map((iv) => iv.label ?? `${iv.discrete_min ?? iv.continuous_min}-${iv.discrete_max ?? iv.continuous_max}`).join(" | ")}`
+        );
+      } else if (ps.discrete_min != null && ps.discrete_max != null) {
+        meta.push(
+          `# Feasible Range: discrete ${ps.discrete_min}–${ps.discrete_max} (${ps.size_unit}) | continuous ${ps.continuous_min?.toFixed(6) ?? "n/a"}–${ps.continuous_max?.toFixed(6) ?? "n/a"}`
         );
       }
       if (ps.lower_binding_constraint) {
@@ -117,7 +126,23 @@ export function buildChartCsvContent(spec: AnalysisChartSpec): string {
       const focusPt = ps.selected_preview ?? ps.recommended_point;
       if (focusPt) {
         meta.push(
-          `# Sizing Candidate (${focusPt.label} ${focusPt.size_display} | ${focusPt.feasible ? "FEASIBLE" : "INFEASIBLE"}): ${ps.ticker} ${focusPt.new_ticker_weight_pct.toFixed(3)}%, ${ps.proceeds_ticker} ${focusPt.new_proceeds_weight_pct.toFixed(3)}% | ${focusPt.per_market_effects.map((e) => `${e.market_label}: ${e.delta_display}`).join(" ; ")}`
+          `# Sizing Candidate (${focusPt.label} ${focusPt.size_display} | ${focusPt.feasible ? "FEASIBLE" : "INFEASIBLE"} | confirmable=${focusPt.confirmable ? "YES" : "NO"}): ${ps.ticker} ${focusPt.new_ticker_weight_pct.toFixed(3)}%, ${ps.proceeds_ticker} ${focusPt.new_proceeds_weight_pct.toFixed(3)}% | ${focusPt.per_market_effects.map((e) => `${e.market_label}: ${e.delta_display}${e.margin_display ? ` (margin ${e.margin_display})` : ""}`).join(" ; ")}`
+        );
+        if (focusPt.fee_summary) {
+          const fs = focusPt.fee_summary;
+          meta.push(
+            `# Fee Summary (${fs.currency}): gross=${fs.gross_transfer_reporting.toFixed(2)} | total_fee=${fs.total_fee_reporting.toFixed(2)} | net_cash=${fs.net_cash_delta_reporting.toFixed(2)} | opening_nav=${fs.opening_nav_reporting.toFixed(2)} | post_fee_nav=${fs.post_fee_nav_reporting.toFixed(2)}${fs.gross_only_preview ? " | GROSS_ONLY_PREVIEW" : ""}`
+          );
+        }
+        for (const leg of focusPt.account_legs ?? []) {
+          meta.push(
+            `# Account Leg | ${leg.account_label} (${leg.account_id}): start=${leg.starting_shares} | locked=${leg.locked_shares} | avail=${leg.available_shares} | delta=${leg.delta_shares} | end=${leg.ending_shares} | step=${leg.step_shares} | fee=${leg.explicit_fee_reporting.toFixed(2)} ${ps.currency}`
+          );
+        }
+      }
+      for (const nb of ps.neighbor_comparisons ?? []) {
+        meta.push(
+          `# Neighbor Check (${nb.size_display} | ${nb.feasible ? "PASS" : "FAIL"}): ${nb.per_market_effects.map((e) => `${e.market_label}: ${e.delta_display}`).join(" ; ")}${nb.failed_reasons.length ? ` | ${nb.failed_reasons.join(" ; ")}` : ""}`
         );
       }
       for (const adj of ps.adjacent_excluded ?? []) {

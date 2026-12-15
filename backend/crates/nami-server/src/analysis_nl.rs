@@ -1386,43 +1386,286 @@ pub fn parse_threshold_mutation(
     (None, None)
 }
 
-fn parse_sizing_increment(norm: &str, lower: &str) -> Option<f64> {
+enum ParsedIncrement {
+    Omitted,
+    Valid(f64),
+    Invalid(String),
+}
+
+fn extract_signed_number_in_slice(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let is_sign = (b == b'-' || b == b'+')
+            && i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_digit() || bytes[i + 1] == b'.');
+        if is_sign || b.is_ascii_digit() {
+            let start = i;
+            if is_sign {
+                i += 1;
+            }
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit() || bytes[i] == b',' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            let raw = s[start..i].replace(',', "");
+            let trimmed = raw.trim_end_matches('.');
+            if let Ok(v) = trimmed.parse::<f64>() {
+                if v.is_finite() {
+                    return Some(v);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_sizing_increment(norm: &str, lower: &str, size_unit: &str) -> ParsedIncrement {
+    let check_val = |v: f64, raw_ctx: &str| -> ParsedIncrement {
+        if !v.is_finite() || v <= 0.0 {
+            return ParsedIncrement::Invalid(format!(
+                "Sizing increment must be strictly positive (got {v} in '{raw_ctx}')."
+            ));
+        }
+        if (size_unit == "pct_of_holding" || size_unit == "weight_pp") && v > 100.0 {
+            return ParsedIncrement::Invalid(format!(
+                "Percentage sizing increment {v} exceeds 100%."
+            ));
+        }
+        ParsedIncrement::Valid(v)
+    };
+
     for anchor in [
+        "by increments of ",
         "increments of ",
         "increment of ",
         "in steps of ",
         "steps of ",
+        "step size of ",
         "step size ",
         "step of ",
-        "by increments of ",
     ] {
         if let Some(pos) = lower.find(anchor) {
-            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 24);
-            if let Some((v, _, _)) = extract_threshold_amount_and_unit(tail) {
-                if v > 0.0 && v <= 50.0 {
-                    return Some(v);
-                }
+            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 32);
+            if let Some(v) = extract_signed_number_in_slice(tail) {
+                return check_val(v, tail.trim());
             }
+            if let Some((v, _, _)) = extract_threshold_amount_and_unit(tail) {
+                return check_val(v, tail.trim());
+            }
+            return ParsedIncrement::Invalid(format!(
+                "Could not parse a valid positive sizing increment from '{}'.",
+                tail.trim()
+            ));
         }
     }
     if let Some(pos) = norm.find("刻み") {
-        let win = safe_slice(norm, pos.saturating_sub(18), pos);
+        let win = safe_slice(norm, pos.saturating_sub(24), pos);
+        if let Some(v) = extract_signed_number_in_slice(win) {
+            return check_val(v, win.trim());
+        }
         if let Some((v, _, _)) = extract_threshold_amount_and_unit(win) {
-            if v > 0.0 && v <= 50.0 {
-                return Some(v);
+            return check_val(v, win.trim());
+        }
+    }
+    ParsedIncrement::Omitted
+}
+
+fn parse_lot_size(norm: &str, lower: &str) -> Option<f64> {
+    if lower.contains("ten-share lot")
+        || lower.contains("ten share lot")
+        || lower.contains("10-share lot")
+        || lower.contains("10 share lot")
+        || norm.contains("10株単元")
+        || norm.contains("10株ロット")
+    {
+        return Some(10.0);
+    }
+    if lower.contains("hundred-share lot")
+        || lower.contains("100-share lot")
+        || lower.contains("100 share lot")
+        || norm.contains("100株単元")
+        || norm.contains("100株ロット")
+    {
+        return Some(100.0);
+    }
+    for marker in ["-share lot", " share lot", "株単元", "株ロット"] {
+        if let Some(pos) = lower.find(marker).or_else(|| norm.find(marker)) {
+            let win = safe_slice(norm, pos.saturating_sub(14), pos);
+            if let Some(v) = extract_all_numbers(win).into_iter().last() {
+                if v.is_finite() && v >= 1.0 {
+                    return Some(v);
+                }
             }
         }
     }
     None
 }
 
-fn parse_sizing_preview_value(norm: &str, lower: &str) -> Option<f64> {
-    for anchor in ["preview ", "at ", "プレビュー "] {
+fn parse_compare_sizes(norm: &str, lower: &str) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    let asks_side_by_side = lower.contains("side by side")
+        || lower.contains("compare sizes")
+        || lower.contains("neighboring sizes")
+        || lower.contains("neighbouring sizes")
+        || norm.contains("並べて比較")
+        || norm.contains("前後を比較")
+        || norm.contains("並べて表示");
+    if asks_side_by_side {
+        for anchor in ["show ", "compare ", "並べて"] {
+            if let Some(pos) = lower.find(anchor).or_else(|| norm.find(anchor)) {
+                let end = lower[pos..]
+                    .find("side by side")
+                    .map(|rel| pos + rel)
+                    .unwrap_or((pos + 48).min(norm.len()));
+                let slice = safe_slice(norm, pos, end);
+                for n in extract_all_numbers(slice) {
+                    if n.is_finite() && n >= 0.0 && !out.iter().any(|x| (*x - n).abs() < 1e-9) {
+                        out.push(n);
+                    }
+                }
+                if out.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    // Also capture "Why does 28 fail?" / "なぜ28株は"
+    for anchor in ["why does ", "why did ", "why is "] {
+        if let Some(pos) = lower.find(anchor) {
+            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 20);
+            if tail.to_ascii_lowercase().contains("fail") {
+                if let Some(n) = extract_first_number(tail) {
+                    if n.is_finite() && n >= 0.0 && !out.iter().any(|x| (*x - n).abs() < 1e-9) {
+                        out.insert(0, n);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_locked_accounts(norm: &str, lower: &str) -> Vec<String> {
+    let mut locked = Vec::new();
+    let mentions_lock = lower.contains("lock")
+        || lower.contains("do not touch")
+        || lower.contains("don't touch")
+        || lower.contains("keep ")
+        || norm.contains("ロック")
+        || norm.contains("固定")
+        || norm.contains("動かさない");
+    if !mentions_lock {
+        return locked;
+    }
+    if lower.contains("retirement")
+        || lower.contains("401k")
+        || lower.contains("ira")
+        || lower.contains("pension")
+        || lower.contains("ideco")
+        || norm.contains("退職")
+        || norm.contains("年金")
+        || norm.contains("確定拠出")
+    {
+        locked.push("retirement".to_string());
+    }
+    if lower.contains("nisa") || norm.contains("nisa") || norm.contains("ＮＩＳＡ") {
+        locked.push("nisa".to_string());
+    }
+    for acct in ["account a", "account b", "account c"] {
+        if lower.contains(acct) && (lower.contains("lock") || lower.contains("exclude")) {
+            let label = acct
+                .split_whitespace()
+                .map(|w| {
+                    let mut cs = w.chars();
+                    match cs.next() {
+                        Some(c) => format!("{}{}", c.to_ascii_uppercase(), cs.as_str()),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !locked.iter().any(|x| x.eq_ignore_ascii_case(&label)) {
+                locked.push(label);
+            }
+        }
+    }
+    locked
+}
+
+fn parse_sizing_preview_value(norm: &str, lower: &str, size_unit: &str) -> Option<f64> {
+    // 1. Explicit English anchors: "Preview 9.80%", "Preview 2.9 pp", "Preview S$2,900", "Preview 29 shares", "Preview 3 lots"
+    for anchor in ["preview ", "at ", "try "] {
+        if let Some(pos) = lower.find(anchor) {
+            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 32);
+            let tail_l = tail.to_ascii_lowercase();
+            // Skip "preview only" / "preview mode" (not a numeric size!)
+            if tail_l.starts_with("only") || tail_l.starts_with("mode") {
+                continue;
+            }
+            let has_unit_hint = tail.contains('%')
+                || tail_l.contains("pp")
+                || tail_l.contains("share")
+                || tail_l.contains("lot")
+                || tail.contains('$')
+                || tail.contains('¥')
+                || tail.contains('€')
+                || tail.contains('£')
+                || tail_l.contains("sgd")
+                || tail_l.contains("usd")
+                || tail_l.contains("jpy")
+                || size_unit == "shares"
+                || size_unit == "lots"
+                || size_unit == "cash";
+            if has_unit_hint {
+                if let Some((v, _, _)) = extract_threshold_amount_and_unit(tail) {
+                    let valid = match size_unit {
+                        "pct_of_holding" | "weight_pp" => (0.0..=100.0).contains(&v),
+                        _ => v.is_finite() && v >= 0.0,
+                    };
+                    if valid {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    // 2. Japanese preview phrasing: "9.80%をプレビュー", "29株をプレビュー", "S$2,900をプレビュー", "プレビュー 9.80%"
+    if let Some(pos) = norm.find("プレビュー") {
+        let before = safe_slice(norm, pos.saturating_sub(24), pos);
+        let after = safe_slice(
+            norm,
+            pos + "プレビュー".len(),
+            pos + "プレビュー".len() + 24,
+        );
+        for slice in [before, after] {
+            if slice.contains('%')
+                || slice.contains("％")
+                || slice.contains("株")
+                || slice.contains("単元")
+                || slice.contains('$')
+                || slice.contains('¥')
+                || slice.to_ascii_lowercase().contains("pp")
+            {
+                if let Some((v, _, _)) = extract_threshold_amount_and_unit(slice) {
+                    if v.is_finite() && v >= 0.0 {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    // 3. "Why does 28 fail?" -> preview that exact candidate so the user sees its margins immediately!
+    for anchor in ["why does ", "why did "] {
         if let Some(pos) = lower.find(anchor) {
             let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 24);
-            if tail.contains('%') || tail.contains("pp") {
-                if let Some((v, _, _)) = extract_threshold_amount_and_unit(tail) {
-                    if (0.0..=100.0).contains(&v) {
+            if tail.to_ascii_lowercase().contains("fail") {
+                if let Some(v) = extract_first_number(tail) {
+                    if v.is_finite() && v >= 0.0 {
                         return Some(v);
                     }
                 }
@@ -1434,19 +1677,25 @@ fn parse_sizing_preview_value(norm: &str, lower: &str) -> Option<f64> {
 
 /// Detect deterministic feasible position-sizing questions in EN & JA (e.g.
 /// "What is the smallest change that meets all my limits?",
-/// "what range of PLTR trims would save at least S$650 ... Show the smallest trim in increments of 0.01%").
+/// "How many whole shares would meet both limits after fees? Keep my retirement account locked.",
+/// "Why does 28 fail? Show 28, 29 and 30 side by side. What if only ten-share lots are allowed?",
+/// "反発時の上限だけを360シンガポールドルに変更して。手数料込みで、何株なら条件を満たす？まだ再実行しないで。").
 pub fn parse_sizing_request(
     norm: &str,
     lower: &str,
     tickers: &[String],
     use_existing_runs_only: bool,
 ) -> Option<PositionSizingRequest> {
+    let compare_sizes = parse_compare_sizes(norm, lower);
+    let lot_size = parse_lot_size(norm, lower);
     let asks_sizing = lower.contains("what range of")
         || lower.contains("feasible range")
         || lower.contains("feasible trim")
         || lower.contains("feasible size")
         || lower.contains("smallest change")
         || lower.contains("smallest trim")
+        || lower.contains("smallest whole-share")
+        || lower.contains("smallest whole share")
         || lower.contains("minimum trim")
         || lower.contains("largest trim")
         || lower.contains("what trim size")
@@ -1456,7 +1705,15 @@ pub fn parse_sizing_request(
         || lower.contains("sizes that meet")
         || lower.contains("meets all my limits")
         || lower.contains("meet all my limits")
+        || lower.contains("meet both limits")
+        || lower.contains("meets both limits")
+        || lower.contains("how many whole shares")
+        || lower.contains("how many shares")
         || lower.contains("increments of ")
+        || lower.contains("in steps of ")
+        || lower.contains("step size ")
+        || lot_size.is_some()
+        || !compare_sizes.is_empty()
         || norm.contains("どの範囲の削減")
         || norm.contains("削減範囲")
         || norm.contains("適合範囲")
@@ -1464,7 +1721,10 @@ pub fn parse_sizing_request(
         || norm.contains("最小の削減")
         || norm.contains("最小サイズ")
         || norm.contains("条件をすべて満たすサイズ")
-        || norm.contains("条件を満たす範囲");
+        || norm.contains("条件を満たす範囲")
+        || norm.contains("何株なら")
+        || norm.contains("何株で")
+        || norm.contains("何単元");
 
     if !asks_sizing {
         return None;
@@ -1472,34 +1732,59 @@ pub fn parse_sizing_request(
 
     let size_unit = if lower.contains("percentage points of portfolio")
         || lower.contains("percentage points of weight")
+        || lower.contains("percentage points of nav")
         || lower.contains("weight pp")
         || lower.contains("in pp")
         || norm.contains("ポートフォリオ比率")
         || norm.contains("ウェイトのパーセントポイント")
     {
         "weight_pp"
-    } else if lower.contains("in shares")
-        || lower.contains("how many shares")
-        || lower.contains("number of shares")
-        || lower.contains("share count")
-        || norm.contains("株数で")
-        || norm.contains("何株")
-    {
-        "shares"
-    } else if lower.contains("in lots")
+    } else if (lower.contains("in lots")
         || lower.contains("exchange lots")
         || lower.contains("round lots")
         || norm.contains("単元")
+        || lot_size.is_some())
+        && compare_sizes.is_empty()
+        && !lower.contains("whole share")
+        && !lower.contains("how many shares")
+        && !norm.contains("何株")
     {
         "lots"
+    } else if lower.contains("in shares")
+        || lower.contains("whole-share")
+        || lower.contains("whole share")
+        || lower.contains("how many shares")
+        || lower.contains("number of shares")
+        || lower.contains("share count")
+        || !compare_sizes.is_empty()
+        || norm.contains("株数で")
+        || norm.contains("何株")
+        || norm.contains("株なら")
+    {
+        "shares"
     } else if lower.contains("in cash")
         || lower.contains("cash proceeds")
         || lower.contains("dollar amount to trim")
+        || lower.contains("gross cash")
         || norm.contains("現金金額で")
     {
         "cash"
     } else {
         "pct_of_holding"
+    };
+
+    let (increment, invalid_increment_error) = match parse_sizing_increment(norm, lower, size_unit)
+    {
+        ParsedIncrement::Valid(v) => (Some(v), None),
+        ParsedIncrement::Invalid(msg) => (None, Some(msg)),
+        ParsedIncrement::Omitted => match size_unit {
+            "shares" => (Some(1.0), None),
+            "lots" => (Some(1.0), None),
+            "pct_of_holding" | "weight_pp" => (Some(0.01), None),
+            // Cash without an explicit increment leaves increment as None so analysis_sizing.rs
+            // defaults explicitly to S$0.01 (never discarding an explicit S$500 / S$100 / S$50!).
+            _ => (None, None),
+        },
     };
 
     let objective = if lower.contains("largest trim")
@@ -1508,11 +1793,44 @@ pub fn parse_sizing_request(
         || norm.contains("最大の削減")
     {
         "largest_change"
-    } else if lower.contains("smallest") || lower.contains("minimum") || norm.contains("最小") {
+    } else if lower.contains("smallest")
+        || lower.contains("minimum")
+        || lower.contains("how many whole shares")
+        || lower.contains("how many shares")
+        || norm.contains("最小")
+        || norm.contains("何株")
+    {
         "smallest_change"
     } else {
         "feasible_range"
     };
+
+    let direction = if (lower.contains("add ")
+        || lower.contains("buy ")
+        || lower.contains("reverse funding")
+        || norm.contains("買い増し")
+        || norm.contains("追加購入"))
+        && !lower.contains("trim")
+        && !lower.contains("cut")
+        && !lower.contains("sell")
+        && !norm.contains("削減")
+    {
+        Some("add".to_string())
+    } else {
+        Some("trim".to_string())
+    };
+
+    let include_fees = lower.contains("after fees")
+        || lower.contains("after fee")
+        || lower.contains("net of fees")
+        || lower.contains("with fees")
+        || lower.contains("including fees")
+        || norm.contains("手数料込み")
+        || norm.contains("手数料後")
+        || norm.contains("手数料を含め");
+
+    let locked_accounts = parse_locked_accounts(norm, lower);
+    let preview_size = parse_sizing_preview_value(norm, lower, size_unit);
 
     let ticker = tickers
         .iter()
@@ -1528,13 +1846,24 @@ pub fn parse_sizing_request(
         ticker,
         proceeds_ticker,
         size_unit: size_unit.to_string(),
-        increment: parse_sizing_increment(norm, lower).or(Some(0.01)),
+        increment,
         objective: objective.to_string(),
-        preview_size: parse_sizing_preview_value(norm, lower),
+        preview_size,
         allow_new_runs: !use_existing_runs_only
             && (lower.contains("run new") || lower.contains("verify with engine")),
         min_bound: None,
         max_bound: None,
+        direction,
+        lot_size,
+        locked_accounts,
+        excluded_accounts: Vec::new(),
+        account_constraints: Vec::new(),
+        include_fees,
+        compare_sizes,
+        client_tab_id: None,
+        preview_id: None,
+        gross_only_if_fees_missing: false,
+        invalid_increment_error,
     })
 }
 
@@ -1545,6 +1874,12 @@ fn detects_test_size_across_markets_prompt(norm: &str, lower: &str) -> bool {
         || lower.contains("test in all three markets")
         || lower.contains("test in all markets")
         || norm.contains("このサイズを全")
+        || norm.contains("このサイズで全")
+        || norm.contains("この変更を全")
+        || norm.contains("全3市場でテスト")
+        || norm.contains("全市場でテスト")
+        || norm.contains("3つの市場でテスト")
+        || norm.contains("3市場でテスト")
         || norm.contains("全3市場で実行")
         || norm.contains("全市場で実行")
 }
@@ -1875,6 +2210,8 @@ fn is_quote_only_prompt(norm: &str, lower: &str) -> bool {
     lower.contains("show the quote first")
         || lower.contains("show quote first")
         || lower.contains("quote first")
+        || lower.contains("quote the cost")
+        || lower.contains("quote cost")
         || lower.contains("preflight quote")
         || lower.contains("cost quote")
         || lower.contains("cost estimate")
@@ -2788,6 +3125,7 @@ pub fn parse_analysis_prompt(
         || lower.contains("six cases only")
         || lower.contains("6 cases only")
         || lower.contains("no new runs")
+        || lower.contains("preview only")
         || lower.contains("do not run")
         || lower.contains("don't run")
         || norm.contains("既存の4ケース")
@@ -2795,8 +3133,10 @@ pub fn parse_analysis_prompt(
         || norm.contains("既存ケースのみ")
         || norm.contains("選択した6ケースだけで")
         || norm.contains("選択したケースだけで")
+        || norm.contains("まだ再実行しないで")
         || norm.contains("再計算はしないで")
         || norm.contains("再計算しないで")
+        || norm.contains("プレビューのみ")
         || norm.contains("新規実行なし");
     let sizing_request = parse_sizing_request(&norm, &lower, &tickers, use_existing_runs_only);
     let requested_case_count = case_ranking_match
@@ -2851,6 +3191,8 @@ pub fn parse_analysis_prompt(
         threshold_rules,
         threshold_mutation,
         sizing_request,
+        preview_id: None,
+        client_tab_id: None,
         is_preview_request,
         top_n: parse_top_n(&norm),
         ranking_mode,

@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 use nami_core::analysis::{
     AnalysisCostQuote, AnalysisReviewIssue, AnalysisReviewRecord, AnalysisRunRecord,
-    DeterministicDiagnostic, SuggestedFactorChange, SuggestedPatch,
+    DeterministicDiagnostic, SizingPreviewRecord, SuggestedFactorChange, SuggestedPatch,
 };
 use nami_core::config::Config;
 use nami_core::errors::{NamiError, Result};
@@ -38,6 +38,8 @@ pub const REVIEW_MAX_COST_USD_CAP: f64 = 0.08;
 
 type RequestIdMap = HashMap<(String, String), (String, Option<String>)>;
 type ThreadLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+type SizingPreviewMap = HashMap<(String, String), SizingPreviewRecord>;
+type TabPreviewMap = HashMap<(String, String, String), String>;
 
 /// Thread-safe deduplication & owner-scoped hot run cache so identical review requests
 /// (double-click, MCP retry) never double-charge and repeat explain / chart-switch / branch
@@ -52,6 +54,11 @@ pub struct AnalysisReviewCache {
     /// Per-`(owner_id, analysis_id)` async locks serializing concurrent thread updates
     /// so parallel branches or comparison saves can never drop `run_ids` or views.
     thread_locks: Mutex<ThreadLockMap>,
+    /// Phase 79: Immutable server-resolved sizing previews keyed by `(owner_id, preview_id)`.
+    sizing_previews: Mutex<SizingPreviewMap>,
+    /// Phase 79: Per-tab active preview handle keyed by `(owner_id, comparison_id, tab_key)`.
+    /// Unsaved tab-scoped selections never bleed into another tab's confirmation.
+    tab_previews: Mutex<TabPreviewMap>,
 }
 
 impl AnalysisReviewCache {
@@ -141,6 +148,84 @@ impl AnalysisReviewCache {
                 .entry(key)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    /// Store an immutable server-resolved sizing preview bound to owner, comparison, settings version, and tab.
+    pub fn put_sizing_preview(&self, rec: SizingPreviewRecord) {
+        let now = Utc::now();
+        {
+            let mut guard = self
+                .sizing_previews
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= 512 {
+                guard.retain(|_, v| v.expires_at > now);
+                if guard.len() >= 512 {
+                    guard.clear();
+                }
+            }
+            guard.insert((rec.owner_id.clone(), rec.preview_id.clone()), rec.clone());
+        }
+        let tab_key = rec
+            .client_tab_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("__default__")
+            .to_string();
+        let mut tguard = self.tab_previews.lock().unwrap_or_else(|e| e.into_inner());
+        if tguard.len() >= 512 {
+            tguard.clear();
+        }
+        tguard.insert(
+            (rec.owner_id.clone(), rec.comparison_id.clone(), tab_key),
+            rec.preview_id.clone(),
+        );
+    }
+
+    /// Fetch a server-resolved sizing preview by `(owner_id, preview_id)`.
+    /// Returns `Some(rec)` even if expired so callers can report an explicit expiry message rather than silent fallback.
+    pub fn get_sizing_preview(
+        &self,
+        owner_id: &str,
+        preview_id: &str,
+    ) -> Option<SizingPreviewRecord> {
+        self.sizing_previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(owner_id.to_string(), preview_id.to_string()))
+            .cloned()
+    }
+
+    /// Resolve the active preview for `(owner_id, comparison_id, client_tab_id)`.
+    /// Strict tab isolation: a caller with `client_tab_id = Some("tab-b")` NEVER picks up
+    /// an unsaved preview stored under `Some("tab-a")` or `"__default__"`.
+    pub fn get_tab_preview(
+        &self,
+        owner_id: &str,
+        comparison_id: &str,
+        client_tab_id: Option<&str>,
+    ) -> Option<SizingPreviewRecord> {
+        let tab_key = client_tab_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("__default__")
+            .to_string();
+        let pid = self
+            .tab_previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(owner_id.to_string(), comparison_id.to_string(), tab_key))
+            .cloned()?;
+        self.get_sizing_preview(owner_id, &pid)
+    }
+
+    /// Invalidate tab-bound active previews for a comparison when settings_version advances.
+    /// Immutable records stay readable by `preview_id` so stale confirmations get an explicit
+    /// `settings_version mismatch` rejection instead of a generic not-found.
+    pub fn clear_tab_previews_for_comparison(&self, owner_id: &str, comparison_id: &str) {
+        let mut tguard = self.tab_previews.lock().unwrap_or_else(|e| e.into_inner());
+        tguard.retain(|(o, cid, _), _| !(o == owner_id && cid == comparison_id));
     }
 }
 

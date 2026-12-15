@@ -29,7 +29,8 @@ use crate::analysis_service::{
     generate_sensitivity_heatmap_run, get_cached_analysis_run, load_reconciled_thread_with_runs,
     load_thread_runs, mutate_thread_atomic, refresh_analysis_run, replay_analysis_run,
     resolve_comparison_view, upsert_thread_comparison, AskAnalysisInput, BranchCellOutcome,
-    CreateAnalysisRunInput, ResolveComparisonInput, DEFAULT_ANALYSIS_OWNER,
+    CreateAnalysisRunInput, MultiMarketSizeTestInput, ResolveComparisonInput,
+    DEFAULT_ANALYSIS_OWNER,
 };
 use crate::context::RequestContext;
 use crate::errors::{map_run_error, map_store_error, ApiError, AppJson};
@@ -254,6 +255,10 @@ struct VisualizeBody {
     #[serde(default)]
     expected_settings_version: Option<u64>,
     #[serde(default)]
+    client_tab_id: Option<String>,
+    #[serde(default)]
+    preview_id: Option<String>,
+    #[serde(default)]
     is_preview: bool,
     #[serde(default)]
     language: Option<String>,
@@ -302,6 +307,8 @@ async fn visualize_analysis_handler(
                 threshold_mutation: body.threshold_mutation,
                 sizing_request: body.sizing_request,
                 expected_settings_version: body.expected_settings_version,
+                client_tab_id: body.client_tab_id,
+                preview_id: body.preview_id,
                 is_preview: body.is_preview,
                 language: body.language,
                 persist: false,
@@ -449,12 +456,19 @@ async fn review_analysis_handler(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RerunBody {
+    #[serde(default)]
     run_id: String,
     mode: String,
     #[serde(default)]
     portfolio_source_run_id: Option<String>,
     #[serde(default)]
     comparison_id: Option<String>,
+    #[serde(default)]
+    preview_id: Option<String>,
+    #[serde(default)]
+    preview_digest: Option<String>,
+    #[serde(default)]
+    expected_settings_version: Option<u64>,
     #[serde(default)]
     parent_run_ids: Vec<String>,
     #[serde(default)]
@@ -510,6 +524,39 @@ async fn rerun_analysis_handler(
     let ctx = extract_context(ext);
     require_enabled_and_admin(&state, &headers, &ctx, "Rerun analysis")?;
     let lang = body.language.as_deref().unwrap_or("en");
+    let mode_norm = body.mode.trim().to_ascii_lowercase();
+    if mode_norm == "test_size_across_markets" {
+        let outcome = execute_multi_market_size_test(
+            &state,
+            DEFAULT_ANALYSIS_OWNER,
+            MultiMarketSizeTestInput {
+                comparison_id: body.comparison_id,
+                preview_id: body.preview_id,
+                preview_digest: body.preview_digest,
+                expected_settings_version: body.expected_settings_version,
+                parent_run_ids: body.parent_run_ids,
+                proposed_weights: body.proposed_weights,
+                size_label: body.size_label.unwrap_or_default(),
+                request_id: body.request_id,
+                reporting_currency: body.reporting_currency,
+                lang: lang.to_string(),
+            },
+        )
+        .await?;
+        return Ok(Json(json!({
+            "operation_kind": "branch",
+            "original_comparison_id": outcome.original_comparison_id,
+            "preview_id": outcome.preview_id,
+            "preview_digest": outcome.preview_digest,
+            "new_comparison": outcome.new_comparison,
+            "created_runs": outcome.created_runs,
+            "predicted_vs_actual": outcome.predicted_vs_actual,
+            "idempotent_hits": outcome.idempotent_hits,
+            "partial_failures": outcome.partial_failures,
+            "summary_markdown": outcome.summary_markdown,
+            "actual_cost_usd": 0.0,
+        })));
+    }
     let parent = state
         .store
         .get_analysis_run(DEFAULT_ANALYSIS_OWNER, &body.run_id)
@@ -517,7 +564,7 @@ async fn rerun_analysis_handler(
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found(format!("Analysis run '{}' not found.", body.run_id)))?;
 
-    match body.mode.trim().to_ascii_lowercase().as_str() {
+    match mode_norm.as_str() {
         "replay" => {
             let (replayed, md, verification) =
                 replay_analysis_run(&state, DEFAULT_ANALYSIS_OWNER, &parent).await?;
@@ -719,30 +766,6 @@ async fn rerun_analysis_handler(
                 }))),
             }
         }
-        "test_size_across_markets" => {
-            let outcome = execute_multi_market_size_test(
-                &state,
-                DEFAULT_ANALYSIS_OWNER,
-                body.comparison_id.as_deref(),
-                &body.parent_run_ids,
-                &body.proposed_weights,
-                body.size_label.as_deref().unwrap_or("Candidate size"),
-                body.request_id.as_deref(),
-                body.reporting_currency.as_deref(),
-                lang,
-            )
-            .await?;
-            Ok(Json(json!({
-                "operation_kind": "branch",
-                "original_comparison_id": outcome.original_comparison_id,
-                "new_comparison": outcome.new_comparison,
-                "created_runs": outcome.created_runs,
-                "idempotent_hits": outcome.idempotent_hits,
-                "partial_failures": outcome.partial_failures,
-                "summary_markdown": outcome.summary_markdown,
-                "actual_cost_usd": 0.0,
-            })))
-        }
         "refresh" => {
             let (refreshed, diff) =
                 refresh_analysis_run(&state, DEFAULT_ANALYSIS_OWNER, &parent, lang).await?;
@@ -811,6 +834,10 @@ struct CompareBody {
     #[serde(default)]
     expected_settings_version: Option<u64>,
     #[serde(default)]
+    client_tab_id: Option<String>,
+    #[serde(default)]
+    preview_id: Option<String>,
+    #[serde(default)]
     is_preview: bool,
     #[serde(default)]
     language: Option<String>,
@@ -849,6 +876,8 @@ async fn compare_analyses_handler(
             threshold_mutation: body.threshold_mutation,
             sizing_request: body.sizing_request,
             expected_settings_version: body.expected_settings_version,
+            client_tab_id: body.client_tab_id,
+            preview_id: body.preview_id,
             is_preview: body.is_preview,
             language: body.language,
             persist: body.persist,

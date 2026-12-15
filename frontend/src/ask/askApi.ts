@@ -280,6 +280,65 @@ export interface ComparisonThresholdEvaluation {
   can_undo?: boolean;
 }
 
+export interface SizingAccountConfig {
+  account_id: string;
+  account_label?: string | null;
+  tax_wrapper?: string | null;
+  instrument_id?: string | null;
+  total_shares: number;
+  locked_shares?: number;
+  locked?: boolean;
+  excluded?: boolean;
+  step_shares?: number | null;
+  fee_fixed_reporting?: number | null;
+  fee_bps?: number | null;
+  unit_price_reporting?: number | null;
+  allow_fractional?: boolean;
+}
+
+export interface SizingAccountLeg {
+  account_id: string;
+  account_label: string;
+  tax_wrapper?: string | null;
+  instrument_id?: string | null;
+  starting_shares: number;
+  locked_shares: number;
+  available_shares: number;
+  delta_shares: number;
+  ending_shares: number;
+  step_shares: number;
+  gross_value_reporting: number;
+  explicit_fee_reporting: number;
+  net_cash_delta_reporting: number;
+  used: boolean;
+  locked_reason?: string | null;
+}
+
+export interface SizingFeeSummary {
+  currency: string;
+  gross_transfer_reporting: number;
+  total_fee_reporting: number;
+  net_cash_delta_reporting: number;
+  opening_nav_reporting: number;
+  post_fee_nav_reporting: number;
+  fee_applied: boolean;
+  fee_schedule_complete: boolean;
+  gross_only_preview: boolean;
+  fee_note?: string;
+}
+
+export interface MultiMarketPredictedVsActualRow {
+  market_col_key: string;
+  market_label: string;
+  parent_run_id: string;
+  child_run_id: string;
+  predicted_delta_reporting?: number | null;
+  actual_delta_reporting?: number | null;
+  discrepancy_reporting?: number | null;
+  within_tolerance: boolean;
+  note?: string | null;
+}
+
 export interface PositionSizingRequest {
   ticker?: string | null;
   proceeds_ticker?: string | null;
@@ -292,10 +351,20 @@ export interface PositionSizingRequest {
     | "min_rebound_cost"
     | "max_selloff_protection"
     | string;
+  direction?: "trim" | "add" | string | null;
+  lot_size?: number | null;
   preview_size?: number | null;
   allow_new_runs?: boolean;
   min_bound?: number | null;
   max_bound?: number | null;
+  locked_accounts?: string[];
+  excluded_accounts?: string[];
+  account_constraints?: SizingAccountConfig[];
+  include_fees?: boolean;
+  compare_sizes?: number[];
+  client_tab_id?: string | null;
+  preview_id?: string | null;
+  gross_only_if_fees_missing?: boolean;
 }
 
 export interface PositionSizingPreconditionCheck {
@@ -349,6 +418,28 @@ export interface SizingCandidatePoint {
   per_market_effects: SizingMarketEffect[];
   failed_reasons: string[];
   verification_basis: string;
+  exact_holding_fraction?: number | null;
+  converted_pct_of_holding?: number | null;
+  converted_weight_pp?: number | null;
+  converted_gross_cash_reporting?: number | null;
+  converted_net_cash_reporting?: number | null;
+  converted_shares?: number | null;
+  converted_lots?: number | null;
+  starting_shares?: number | null;
+  ending_shares?: number | null;
+  opening_cash_weight_pct?: number | null;
+  meets_financial_limits?: boolean;
+  meets_size_constraints?: boolean;
+  on_step_grid?: boolean;
+  nearest_valid_steps?: number[];
+  nearest_valid_displays?: string[];
+  account_legs?: SizingAccountLeg[];
+  fee_summary?: SizingFeeSummary | null;
+  tied_account_splits?: string[];
+  confirmable?: boolean;
+  blocked_reason?: string | null;
+  preview_id?: string | null;
+  preview_digest?: string | null;
 }
 
 export interface SizingRelaxationSuggestion {
@@ -389,6 +480,17 @@ export interface MultiMarketTestOffer {
   estimated_cost_usd: number;
   action_mode: string;
   action_prompt: string;
+  preview_id?: string | null;
+  preview_digest?: string | null;
+  confirmable?: boolean;
+  blocked_reason?: string | null;
+  settings_version?: number | null;
+  direction?: "trim" | "add" | string | null;
+  exact_holding_fraction?: number | null;
+  account_legs?: SizingAccountLeg[];
+  fee_summary?: SizingFeeSummary | null;
+  predicted_effects_by_parent?: Record<string, number>;
+  expires_at?: string | null;
 }
 
 export interface SizingInterval {
@@ -396,6 +498,8 @@ export interface SizingInterval {
   continuous_max: number;
   discrete_min?: number | null;
   discrete_max?: number | null;
+  discrete_count?: number | null;
+  label?: string | null;
 }
 
 export interface PositionSizingResult {
@@ -405,6 +509,8 @@ export interface PositionSizingResult {
   size_unit: string;
   increment: number;
   objective: string;
+  direction?: "trim" | "add" | string;
+  lot_size?: number | null;
   current_example_size?: number | null;
   current_example_feasible?: boolean | null;
   continuous_min?: number | null;
@@ -412,6 +518,8 @@ export interface PositionSizingResult {
   discrete_min?: number | null;
   discrete_max?: number | null;
   intervals?: SizingInterval[];
+  feasible_sizes?: number[];
+  disconnected_intervals?: SizingInterval[];
   lower_binding_constraint?: SizingConstraintBound | null;
   upper_binding_constraint?: SizingConstraintBound | null;
   all_bounds: SizingConstraintBound[];
@@ -420,6 +528,7 @@ export interface PositionSizingResult {
   current_example_point?: SizingCandidatePoint | null;
   selected_preview?: SizingCandidatePoint | null;
   adjacent_excluded: SizingCandidatePoint[];
+  neighbor_comparisons?: SizingCandidatePoint[];
   relaxation_suggestions: SizingRelaxationSuggestion[];
   preconditions: PositionSizingPreconditionCheck;
   multi_market_test_offer?: MultiMarketTestOffer | null;
@@ -427,6 +536,16 @@ export interface PositionSizingResult {
   summary_markdown: string;
   currency: string;
   verification_basis: string;
+  search_coverage?: string;
+  search_bound_note?: string | null;
+  proof_status?: string;
+  fee_model_note?: string | null;
+  opening_cash_weight_pct?: number | null;
+  reference_total_shares?: number | null;
+  unit_price_reporting?: number | null;
+  preview_id?: string | null;
+  preview_digest?: string | null;
+  confirmable?: boolean;
   warnings: string[];
 }
 
@@ -1026,6 +1145,9 @@ export interface AskAnalysisResponse {
   data_complete?: boolean;
   review?: AnalysisReviewRecord | null;
   comparison?: AnalysisComparisonResponse | null;
+  preview_id?: string | null;
+  preview_digest?: string | null;
+  predicted_vs_actual?: MultiMarketPredictedVsActualRow[];
   clarification?: ClarificationPrompt | null;
   cost_quote?: AnalysisCostQuote | null;
   actual_cost_usd: number;
@@ -1098,6 +1220,9 @@ export async function askAnalysisApi(
     expected_settings_version?: number | null;
     threshold_mutation?: ThresholdRuleMutation | null;
     sizing_request?: PositionSizingRequest | null;
+    preview_id?: string | null;
+    preview_digest?: string | null;
+    client_tab_id?: string | null;
     is_preview?: boolean;
     confirm_multi_market_test?: boolean;
     selector?: UnifiedPortfolioSelector | null;
@@ -1217,6 +1342,8 @@ export async function compareAnalysesApi(
     threshold_mutation?: ThresholdRuleMutation | null;
     sizing_request?: PositionSizingRequest | null;
     expected_settings_version?: number | null;
+    client_tab_id?: string | null;
+    preview_id?: string | null;
     is_preview?: boolean;
     language?: "en" | "ja";
   },
@@ -1243,6 +1370,9 @@ export async function rerunAnalysisApi(
       | "refresh";
     portfolio_source_run_id?: string | null;
     comparison_id?: string | null;
+    preview_id?: string | null;
+    preview_digest?: string | null;
+    expected_settings_version?: number | null;
     parent_run_ids?: string[];
     proposed_weights?: Record<string, number>;
     size_label?: string | null;
@@ -1275,8 +1405,11 @@ export async function rerunAnalysisApi(
   summary_markdown?: string | null;
   replay_verification?: ReplayVerificationResult | null;
   original_comparison_id?: string | null;
+  preview_id?: string | null;
+  preview_digest?: string | null;
   new_comparison?: AnalysisComparisonResponse | null;
   created_runs?: AnalysisRunRecord[];
+  predicted_vs_actual?: MultiMarketPredictedVsActualRow[];
   idempotent_hits?: number;
   partial_failures?: string[];
   actual_cost_usd?: number;

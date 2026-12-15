@@ -31,7 +31,8 @@ use crate::analysis_service::{
     generate_sensitivity_heatmap_run, get_cached_analysis_run, load_reconciled_thread_with_runs,
     load_thread_runs, mutate_thread_atomic, refresh_analysis_run, replay_analysis_run,
     resolve_comparison_view, upsert_thread_comparison, AskAnalysisInput, BranchCellOutcome,
-    CreateAnalysisRunInput, ResolveComparisonInput, DEFAULT_ANALYSIS_OWNER,
+    CreateAnalysisRunInput, MultiMarketSizeTestInput, ResolveComparisonInput,
+    DEFAULT_ANALYSIS_OWNER,
 };
 use crate::errors::ApiError;
 use crate::state::AppState;
@@ -246,17 +247,48 @@ fn threshold_mutation_schema() -> Value {
 fn sizing_request_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Deterministic feasible position-sizing request over a single holding + cash proceeds sleeve.",
+        "description": "Authoritative deterministic feasible position-sizing request over a single holding + cash proceeds sleeve, supporting exact discrete units, per-account locks, lot steps, explicit fees, disconnected intervals, and side-by-side neighbor checks.",
         "properties": {
             "ticker": { "type": "string" },
             "proceeds_ticker": { "type": "string" },
             "size_unit": { "type": "string", "enum": ["pct_of_holding", "weight_pp", "shares", "cash", "lots"], "default": "pct_of_holding" },
-            "increment": { "type": "number", "default": 0.01 },
+            "increment": { "type": "number", "description": "Strictly positive step size in the requested size_unit (e.g. 0.01 for %, 100 for S$100 cash, 1 for whole shares)." },
             "objective": { "type": "string", "enum": ["smallest_change", "largest_change", "feasible_range", "min_rebound_cost", "max_selloff_protection"], "default": "smallest_change" },
+            "direction": { "type": "string", "enum": ["trim", "add"], "default": "trim" },
+            "lot_size": { "type": "number", "description": "Exchange lot size in shares (e.g. 10 for ten-share lots)." },
             "preview_size": { "type": "number" },
             "allow_new_runs": { "type": "boolean", "default": false },
             "min_bound": { "type": "number" },
-            "max_bound": { "type": "number" }
+            "max_bound": { "type": "number" },
+            "locked_accounts": { "type": "array", "items": { "type": "string" } },
+            "excluded_accounts": { "type": "array", "items": { "type": "string" } },
+            "include_fees": { "type": "boolean", "default": false },
+            "compare_sizes": { "type": "array", "items": { "type": "number" } },
+            "client_tab_id": { "type": "string" },
+            "preview_id": { "type": "string" },
+            "gross_only_if_fees_missing": { "type": "boolean", "default": false },
+            "account_constraints": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "account_id": { "type": "string" },
+                        "account_label": { "type": "string" },
+                        "tax_wrapper": { "type": "string" },
+                        "instrument_id": { "type": "string" },
+                        "total_shares": { "type": "number" },
+                        "locked_shares": { "type": "number" },
+                        "locked": { "type": "boolean" },
+                        "excluded": { "type": "boolean" },
+                        "step_shares": { "type": "number" },
+                        "fee_fixed_reporting": { "type": "number" },
+                        "fee_bps": { "type": "number" },
+                        "unit_price_reporting": { "type": "number" },
+                        "allow_fractional": { "type": "boolean" }
+                    },
+                    "required": ["account_id", "total_shares"]
+                }
+            }
         }
     })
 }
@@ -328,6 +360,115 @@ fn parse_optional_selection_context(args: &Value) -> Result<Option<SelectionCont
         .map_err(|e| format!("Invalid 'selection_context': {e}"))
 }
 
+fn rerun_analysis_properties() -> Value {
+    let mut map = serde_json::Map::new();
+    let entries: [(&str, Value); 30] = [
+        ("run_id", json!({ "type": "string" })),
+        (
+            "mode",
+            json!({ "type": "string", "enum": ["replay", "branch", "branch_from_cell", "complete_matrix_cell", "test_size_across_markets", "heatmap", "review_and_rerun", "refresh"] }),
+        ),
+        (
+            "portfolio_source_run_id",
+            json!({ "type": "string", "description": "Portfolio source run ID for mode='complete_matrix_cell' (combined with shock/lock parent run_id)." }),
+        ),
+        (
+            "comparison_id",
+            json!({ "type": "string", "description": "Original saved comparison ID preserved intact when running mode='test_size_across_markets'." }),
+        ),
+        (
+            "preview_id",
+            json!({ "type": "string", "description": "Immutable server preview ID (pv_...) validated before creating children in mode='test_size_across_markets'." }),
+        ),
+        (
+            "preview_digest",
+            json!({ "type": "string", "description": "Optional SHA-256 digest matching preview_id." }),
+        ),
+        (
+            "expected_settings_version",
+            json!({ "type": "integer", "description": "Optional optimistic concurrency check against comparison settings_version." }),
+        ),
+        (
+            "parent_run_ids",
+            json!({ "type": "array", "items": { "type": "string" }, "description": "Optional explicit market parent run IDs for mode='test_size_across_markets'." }),
+        ),
+        (
+            "proposed_weights",
+            json!({ "type": "object", "additionalProperties": { "type": "number" }, "description": "Proposed normalized holdings weights for mode='test_size_across_markets'." }),
+        ),
+        (
+            "size_label",
+            json!({ "type": "string", "description": "Caption for candidate size tested across markets (e.g. 'Trim PLTR 9.80%')." }),
+        ),
+        (
+            "reporting_currency",
+            json!({ "type": "string", "enum": ["USD","JPY","SGD","HKD","EUR","GBP","CAD","AUD","CHF"] }),
+        ),
+        (
+            "factor_overrides",
+            json!({ "type": "object", "additionalProperties": { "type": "number" } }),
+        ),
+        (
+            "factor_deltas",
+            json!({ "type": "object", "additionalProperties": { "type": "number" } }),
+        ),
+        (
+            "locked_factors",
+            json!({ "type": "array", "items": { "type": "string" } }),
+        ),
+        (
+            "scoped_unlock_factors",
+            json!({ "type": "array", "items": { "type": "string" } }),
+        ),
+        (
+            "request_id",
+            json!({ "type": "string", "description": "Optional idempotency key for branch_from_cell / branch / test_size_across_markets deduplication." }),
+        ),
+        (
+            "row_idx",
+            json!({ "type": "integer", "description": "Zero-based heatmap row index for mode='branch_from_cell'." }),
+        ),
+        (
+            "col_idx",
+            json!({ "type": "integer", "description": "Zero-based heatmap column index for mode='branch_from_cell'." }),
+        ),
+        ("selection_context", selection_context_schema()),
+        (
+            "complete_unspecified",
+            json!({ "type": "boolean", "default": false }),
+        ),
+        (
+            "apply_latest_review_patch",
+            json!({ "type": "boolean", "default": false }),
+        ),
+        ("branch_label", json!({ "type": "string" })),
+        ("x_factor", json!({ "type": "string" })),
+        (
+            "x_range_pct",
+            json!({ "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }),
+        ),
+        ("y_factor", json!({ "type": "string" })),
+        (
+            "y_range_pct",
+            json!({ "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }),
+        ),
+        ("focus_note", json!({ "type": "string" })),
+        (
+            "allow_search",
+            json!({ "type": "boolean", "default": false }),
+        ),
+        ("max_approved_cost_usd", json!({ "type": "number" })),
+        (
+            "language",
+            json!({ "type": "string", "enum": ["en", "ja"], "default": "en" }),
+        ),
+    ];
+    for (k, v) in entries {
+        map.insert(k.to_string(), v);
+    }
+    Value::Object(map)
+}
+
 /// Tool definitions for the 6 cohesive interactive analysis MCP tools.
 pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
     let chart_output_schema = json!({
@@ -383,6 +524,9 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                     "expected_settings_version": { "type": "integer", "description": "Optional optimistic concurrency version for comparison limit settings." },
                     "threshold_mutation": threshold_mutation_schema(),
                     "sizing_request": sizing_request_schema(),
+                    "preview_id": { "type": "string", "description": "Immutable server-issued preview ID (pv_...) to inspect or confirm without fallback." },
+                    "preview_digest": { "type": "string", "description": "SHA-256 digest matching preview_id." },
+                    "client_tab_id": { "type": "string", "description": "Per-tab identifier isolating unsaved preview selections across tabs." },
                     "is_preview": { "type": "boolean", "default": false },
                     "confirm_multi_market_test": { "type": "boolean", "default": false },
                     "portfolio_id": { "type": "string" },
@@ -432,6 +576,8 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                     "threshold_mutation": threshold_mutation_schema(),
                     "sizing_request": sizing_request_schema(),
                     "expected_settings_version": { "type": "integer" },
+                    "client_tab_id": { "type": "string" },
+                    "preview_id": { "type": "string" },
                     "is_preview": { "type": "boolean", "default": false },
                     "chart_type": {
                         "type": "string",
@@ -506,35 +652,7 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
             },
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "run_id": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["replay", "branch", "branch_from_cell", "complete_matrix_cell", "test_size_across_markets", "heatmap", "review_and_rerun", "refresh"] },
-                    "portfolio_source_run_id": { "type": "string", "description": "Portfolio source run ID for mode='complete_matrix_cell' (combined with shock/lock parent run_id)." },
-                    "comparison_id": { "type": "string", "description": "Original saved comparison ID preserved intact when running mode='test_size_across_markets'." },
-                    "parent_run_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit market parent run IDs for mode='test_size_across_markets'." },
-                    "proposed_weights": { "type": "object", "additionalProperties": { "type": "number" }, "description": "Proposed normalized holdings weights for mode='test_size_across_markets'." },
-                    "size_label": { "type": "string", "description": "Caption for candidate size tested across markets (e.g. 'Trim PLTR 9.53%')." },
-                    "reporting_currency": { "type": "string", "enum": ["USD","JPY","SGD","HKD","EUR","GBP","CAD","AUD","CHF"] },
-                    "factor_overrides": { "type": "object", "additionalProperties": { "type": "number" } },
-                    "factor_deltas": { "type": "object", "additionalProperties": { "type": "number" } },
-                    "locked_factors": { "type": "array", "items": { "type": "string" } },
-                    "scoped_unlock_factors": { "type": "array", "items": { "type": "string" } },
-                    "request_id": { "type": "string", "description": "Optional idempotency key for branch_from_cell / branch deduplication." },
-                    "row_idx": { "type": "integer", "description": "Zero-based heatmap row index for mode='branch_from_cell'." },
-                    "col_idx": { "type": "integer", "description": "Zero-based heatmap column index for mode='branch_from_cell'." },
-                    "selection_context": selection_context_schema(),
-                    "complete_unspecified": { "type": "boolean", "default": false },
-                    "apply_latest_review_patch": { "type": "boolean", "default": false },
-                    "branch_label": { "type": "string" },
-                    "x_factor": { "type": "string" },
-                    "x_range_pct": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "y_factor": { "type": "string" },
-                    "y_range_pct": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "focus_note": { "type": "string" },
-                    "allow_search": { "type": "boolean", "default": false },
-                    "max_approved_cost_usd": { "type": "number" },
-                    "language": { "type": "string", "enum": ["en", "ja"], "default": "en" }
-                },
+                "properties": rerun_analysis_properties(),
                 "required": ["run_id", "mode"]
             },
             "_meta": ui_tool_meta("Running quantitative engine...", "Updated analysis ready")
@@ -593,6 +711,8 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                     "threshold_mutation": threshold_mutation_schema(),
                     "sizing_request": sizing_request_schema(),
                     "expected_settings_version": { "type": "integer" },
+                    "client_tab_id": { "type": "string" },
+                    "preview_id": { "type": "string" },
                     "is_preview": { "type": "boolean", "default": false },
                     "selected_mark_id": { "type": "string" },
                     "persist": { "type": "boolean", "default": true },
@@ -780,6 +900,18 @@ pub async fn dispatch_interactive_analysis_tool(
                         .and_then(Value::as_u64),
                     threshold_mutation,
                     sizing_request,
+                    preview_id: args
+                        .get("preview_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    preview_digest: args
+                        .get("preview_digest")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    client_tab_id: args
+                        .get("client_tab_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     is_preview: args
                         .get("is_preview")
                         .and_then(Value::as_bool)
@@ -882,6 +1014,9 @@ pub async fn dispatch_interactive_analysis_tool(
                 "facts": resp.facts,
                 "assumption_diff": resp.assumption_diff,
                 "comparison": resp.comparison.as_ref().map(|c| compact_comparison_structured(c, &open_url)),
+                "preview_id": resp.preview_id,
+                "preview_digest": resp.preview_digest,
+                "predicted_vs_actual": resp.predicted_vs_actual,
                 "clarification": resp.clarification,
                 "cost_quote": resp.cost_quote,
                 "actual_cost_usd": resp.actual_cost_usd,
@@ -977,6 +1112,14 @@ pub async fn dispatch_interactive_analysis_tool(
                         expected_settings_version: args
                             .get("expected_settings_version")
                             .and_then(Value::as_u64),
+                        client_tab_id: args
+                            .get("client_tab_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        preview_id: args
+                            .get("preview_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                         is_preview: args
                             .get("is_preview")
                             .and_then(Value::as_bool)
@@ -1244,15 +1387,112 @@ pub async fn dispatch_interactive_analysis_tool(
         .await,
 
         "rerun_analysis" => Box::pin(async {
-            let rid = args
-                .get("run_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Missing required 'run_id'.".to_string())?;
             let mode = args
                 .get("mode")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Missing required 'mode'.".to_string())?;
             let lang = args.get("language").and_then(Value::as_str).unwrap_or("en");
+            if mode == "test_size_across_markets" {
+                let cmp_id = args
+                    .get("comparison_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let preview_id = args
+                    .get("preview_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let preview_digest = args
+                    .get("preview_digest")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let expected_settings_version = args
+                    .get("expected_settings_version")
+                    .and_then(Value::as_u64);
+                let parent_ids: Vec<String> = args
+                    .get("parent_run_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut proposed = IndexMap::new();
+                if let Some(obj) = args.get("proposed_weights").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        if let Some(f) = v.as_f64() {
+                            proposed.insert(k.to_ascii_uppercase(), f);
+                        }
+                    }
+                }
+                let size_lbl = args
+                    .get("size_label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let req_id = args
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let rep_ccy = args
+                    .get("reporting_currency")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let outcome = Box::pin(execute_multi_market_size_test(
+                    state,
+                    DEFAULT_ANALYSIS_OWNER,
+                    MultiMarketSizeTestInput {
+                        comparison_id: cmp_id,
+                        preview_id,
+                        preview_digest,
+                        expected_settings_version,
+                        parent_run_ids: parent_ids,
+                        proposed_weights: proposed,
+                        size_label: size_lbl,
+                        request_id: req_id,
+                        reporting_currency: rep_ccy,
+                        lang: lang.to_string(),
+                    },
+                ))
+                .await
+                .map_err(map_api_err)?;
+                let open_url = outcome
+                    .new_comparison
+                    .as_ref()
+                    .and_then(|c| c.deep_link_path.as_deref())
+                    .map(|p| format!("{public_origin}{p}"))
+                    .unwrap_or_else(|| format!("{public_origin}/"));
+                let meta = outcome.new_comparison.as_ref().map(|c| {
+                    let primary = c.holdings_chart.clone().unwrap_or_else(|| c.chart.clone());
+                    json!({
+                        "chart_spec": primary,
+                        "comparison": c,
+                        "open_in_nami_url": open_url,
+                    })
+                });
+                return Ok(AnalysisMcpOutcome {
+                    text: outcome.summary_markdown,
+                    structured: json!({
+                        "operation_kind": "branch",
+                        "original_comparison_id": outcome.original_comparison_id,
+                        "preview_id": outcome.preview_id,
+                        "preview_digest": outcome.preview_digest,
+                        "created_run_ids": outcome.created_runs.iter().map(|r| &r.run_id).collect::<Vec<_>>(),
+                        "predicted_vs_actual": outcome.predicted_vs_actual,
+                        "idempotent_hits": outcome.idempotent_hits,
+                        "partial_failures": outcome.partial_failures,
+                        "new_comparison": outcome.new_comparison.as_ref().map(|c| compact_comparison_structured(c, &open_url)),
+                        "deep_link_url": open_url,
+                        "actual_cost_usd": 0.0,
+                    }),
+                    meta,
+                });
+            }
+            let rid = args
+                .get("run_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required 'run_id'.".to_string())?;
             let parent = state
                 .store
                 .get_analysis_run(DEFAULT_ANALYSIS_OWNER, rid)
@@ -1750,74 +1990,6 @@ pub async fn dispatch_interactive_analysis_tool(
                         }
                     }
                 }
-                "test_size_across_markets" => {
-                    let cmp_id = args.get("comparison_id").and_then(Value::as_str);
-                    let parent_ids: Vec<String> = args
-                        .get("parent_run_ids")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut proposed = IndexMap::new();
-                    if let Some(obj) = args.get("proposed_weights").and_then(Value::as_object) {
-                        for (k, v) in obj {
-                            if let Some(f) = v.as_f64() {
-                                proposed.insert(k.to_ascii_uppercase(), f);
-                            }
-                        }
-                    }
-                    let size_lbl = args
-                        .get("size_label")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Candidate size");
-                    let req_id = args.get("request_id").and_then(Value::as_str);
-                    let rep_ccy = args.get("reporting_currency").and_then(Value::as_str);
-                    let outcome = Box::pin(execute_multi_market_size_test(
-                        state,
-                        DEFAULT_ANALYSIS_OWNER,
-                        cmp_id,
-                        &parent_ids,
-                        &proposed,
-                        size_lbl,
-                        req_id,
-                        rep_ccy,
-                        lang,
-                    ))
-                    .await
-                    .map_err(map_api_err)?;
-                    let open_url = outcome
-                        .new_comparison
-                        .as_ref()
-                        .and_then(|c| c.deep_link_path.as_deref())
-                        .map(|p| format!("{public_origin}{p}"))
-                        .unwrap_or_else(|| format!("{public_origin}/"));
-                    let meta = outcome.new_comparison.as_ref().map(|c| {
-                        let primary = c.holdings_chart.clone().unwrap_or_else(|| c.chart.clone());
-                        json!({
-                            "chart_spec": primary,
-                            "comparison": c,
-                            "open_in_nami_url": open_url,
-                        })
-                    });
-                    Ok(AnalysisMcpOutcome {
-                        text: outcome.summary_markdown,
-                        structured: json!({
-                            "operation_kind": "branch",
-                            "original_comparison_id": outcome.original_comparison_id,
-                            "created_run_ids": outcome.created_runs.iter().map(|r| &r.run_id).collect::<Vec<_>>(),
-                            "idempotent_hits": outcome.idempotent_hits,
-                            "partial_failures": outcome.partial_failures,
-                            "new_comparison": outcome.new_comparison.as_ref().map(|c| compact_comparison_structured(c, &open_url)),
-                            "deep_link_url": open_url,
-                            "actual_cost_usd": 0.0,
-                        }),
-                        meta,
-                    })
-                }
                 "refresh" => {
                     let (refreshed, diff) =
                         refresh_analysis_run(state, DEFAULT_ANALYSIS_OWNER, &parent, lang)
@@ -1891,6 +2063,46 @@ pub async fn dispatch_interactive_analysis_tool(
                         );
                     }
                 }
+                let mut caps = serde_json::Map::new();
+                for key in [
+                    "typed_selection_context",
+                    "legacy_selected_cell_compat",
+                    "branch_from_cell",
+                    "complete_matrix_cell",
+                    "matched_2x2_matrix",
+                    "generalized_rxc_matrix",
+                    "threshold_evaluation",
+                    "limit_delta_persistence",
+                    "feasible_position_sizing",
+                    "multi_market_size_test",
+                    "immutable_preview_binding",
+                    "account_aware_quantity_sizing",
+                    "explicit_fee_accounting",
+                    "disconnected_feasible_sets",
+                    "strict_step_grid_validation",
+                    "full_universe_max_regret",
+                    "predicted_vs_actual_verification",
+                    "tab_isolated_previews",
+                    "borderline_sub_cent_precision",
+                    "settings_version_conflict_409",
+                    "portfolio_max_regret",
+                    "honest_replay_verification",
+                    "request_id_conflict_409",
+                    "atomic_thread_membership",
+                    "lookahead_free_factor_cutoff",
+                    "legacy_client_fallback",
+                    "multi_case_ranking",
+                    "role_aware_currency_nl",
+                    "full_exit_economic_attribution",
+                    "comparison_bridge",
+                    "ordered_self_and_swap_compare",
+                    "multi_view_charts",
+                    "nine_currency_dated_fx",
+                    "cash_usd_hypothetical",
+                    "quote_first_review",
+                ] {
+                    caps.insert(key.to_string(), Value::Bool(true));
+                }
                 let diag = json!({
                     "catalog_version": ANALYSIS_CATALOG_VERSION,
                     "engine_version": nami_core::NAMI_ENGINE_VERSION,
@@ -1904,35 +2116,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     "mcp_app_resource_uri": MCP_APP_CHART_URI,
                     "mcp_app_mime_type": MCP_APP_MIME_TYPE,
                     "interactive_tool_schemas": tool_schemas,
-                    "capabilities": {
-                        "typed_selection_context": true,
-                        "legacy_selected_cell_compat": true,
-                        "branch_from_cell": true,
-                        "complete_matrix_cell": true,
-                        "matched_2x2_matrix": true,
-                        "generalized_rxc_matrix": true,
-                        "threshold_evaluation": true,
-                        "limit_delta_persistence": true,
-                        "feasible_position_sizing": true,
-                        "multi_market_size_test": true,
-                        "borderline_sub_cent_precision": true,
-                        "settings_version_conflict_409": true,
-                        "portfolio_max_regret": true,
-                        "honest_replay_verification": true,
-                        "request_id_conflict_409": true,
-                        "atomic_thread_membership": true,
-                        "lookahead_free_factor_cutoff": true,
-                        "legacy_client_fallback": true,
-                        "multi_case_ranking": true,
-                        "role_aware_currency_nl": true,
-                        "full_exit_economic_attribution": true,
-                        "comparison_bridge": true,
-                        "ordered_self_and_swap_compare": true,
-                        "multi_view_charts": true,
-                        "nine_currency_dated_fx": true,
-                        "cash_usd_hypothetical": true,
-                        "quote_first_review": true
-                    }
+                    "capabilities": Value::Object(caps),
                 });
                 return Ok(AnalysisMcpOutcome {
                     text: format!(
@@ -2096,6 +2280,14 @@ pub async fn dispatch_interactive_analysis_tool(
                     expected_settings_version: args
                         .get("expected_settings_version")
                         .and_then(Value::as_u64),
+                    client_tab_id: args
+                        .get("client_tab_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    preview_id: args
+                        .get("preview_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     is_preview: args
                         .get("is_preview")
                         .and_then(Value::as_bool)

@@ -25,6 +25,81 @@ function isCellPresent(cell: ComparisonMatrixCell | undefined): boolean {
   return Boolean(cell.available);
 }
 
+function sizeStepDecimals(inc: number): number {
+  if (inc >= 1 - 1e-9) return 0;
+  if (inc >= 0.1 - 1e-9) return 1;
+  if (inc >= 0.01 - 1e-9) return 2;
+  return 3;
+}
+
+function currencySymbolForSize(ccy: string): string {
+  switch (ccy.trim().toUpperCase()) {
+    case "JPY": return "¥";
+    case "SGD": return "S$";
+    case "HKD": return "HK$";
+    case "EUR": return "€";
+    case "GBP": return "£";
+    case "CAD": return "C$";
+    case "AUD": return "A$";
+    case "CHF": return "CHF ";
+    default: return "$";
+  }
+}
+
+export function formatSizeUnitValue(
+  val: number,
+  unit: string,
+  inc: number,
+  ccy: string,
+  lang: "en" | "ja"
+): string {
+  const dec = Math.max(2, sizeStepDecimals(inc));
+  const intLike = Math.abs(val - Math.round(val)) < 1e-6 && inc >= 1 - 1e-9;
+  const shDec = intLike ? 0 : Math.max(2, sizeStepDecimals(inc));
+  switch (unit) {
+    case "pct_of_holding":
+      return `${val.toFixed(dec)}%`;
+    case "weight_pp":
+      return `${val.toFixed(dec)} pp`;
+    case "cash": {
+      const sym = currencySymbolForSize(ccy);
+      const ccyDec = ccy.toUpperCase() === "JPY" ? 0 : 2;
+      return `${sym}${val.toLocaleString("en-US", { minimumFractionDigits: ccyDec, maximumFractionDigits: ccyDec })}`;
+    }
+    case "shares":
+      return lang === "ja"
+        ? `${val.toFixed(shDec)}株`
+        : shDec === 0 && Math.abs(val - 1) < 1e-6
+          ? "1 share"
+          : `${val.toFixed(shDec)} shares`;
+    case "lots":
+      return lang === "ja"
+        ? `${val.toFixed(shDec)}単元`
+        : shDec === 0 && Math.abs(val - 1) < 1e-6
+          ? "1 lot"
+          : `${val.toFixed(shDec)} lots`;
+    default:
+      return `${val.toFixed(dec)}%`;
+  }
+}
+
+function sizeUnitInputHint(unit: string, ccy: string, lang: "en" | "ja"): string {
+  switch (unit) {
+    case "pct_of_holding":
+      return "%";
+    case "weight_pp":
+      return "pp";
+    case "cash":
+      return ccy;
+    case "shares":
+      return lang === "ja" ? "株" : "shares";
+    case "lots":
+      return lang === "ja" ? "単元" : "lots";
+    default:
+      return unit;
+  }
+}
+
 export interface ChartSelectionEvent {
   kind: "bar" | "ticker" | "heatmap_cell" | "series" | "comparison_delta_bar";
   id: string;
@@ -127,6 +202,13 @@ export function AnalysisChartCard({
   const [selectedBoundSide, setSelectedBoundSide] = useState<"lower" | "upper" | null>(null);
   const [previewSizeVal, setPreviewSizeVal] = useState<number | null>(null);
   const [showTestSizePreview, setShowTestSizePreview] = useState(false);
+  const previewTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (previewTimerRef.current != null) window.clearTimeout(previewTimerRef.current);
+    };
+  }, []);
 
   // Sync active sizing preview default when position_sizing changes
   const activeSizing =
@@ -143,6 +225,9 @@ export function AnalysisChartCard({
   }, [
     spec.chart_id,
     activeSizing?.status,
+    activeSizing?.size_unit,
+    activeSizing?.increment,
+    activeSizing?.preview_id,
     activeSizing?.discrete_min,
     activeSizing?.discrete_max,
     activeSizing?.selected_preview?.size_value,
@@ -953,41 +1038,107 @@ export function AnalysisChartCard({
                 </div>
               ) : null}
 
-              {/* Phase 78 Visual Feasible Position Sizing Interval, Selectable Bounds & Live Preview */}
+              {/* Phase 78–79 Authoritative Feasible Position Sizing Panel (Unit-Aware, Disconnected Gaps, Account Legs & Fees) */}
               {positionSizing ? (() => {
                 const ps = positionSizing;
                 const inc = ps.increment > 0 ? ps.increment : 0.01;
-                const curSz = ps.current_example_size ?? 10;
+                const unit = ps.size_unit || "pct_of_holding";
+                const curSz = ps.current_example_size ?? 0;
                 const loD = ps.discrete_min ?? null;
                 const hiD = ps.discrete_max ?? null;
-                const pvVal = previewSizeVal ?? ps.selected_preview?.size_value ?? ps.recommended_point?.size_value ?? curSz;
-                const maxAxis = Math.min(
-                  100,
-                  Math.max(
-                    15,
-                    Math.ceil(Math.max(curSz, hiD ?? 0, ps.continuous_max ?? 0, pvVal) * 1.35)
-                  )
+                const serverPt = ps.selected_preview ?? ps.recommended_point ?? ps.current_example_point ?? null;
+                const pvVal = previewSizeVal ?? serverPt?.size_value ?? curSz;
+                const rawMax = Math.max(
+                  curSz,
+                  hiD ?? 0,
+                  ps.continuous_max ?? 0,
+                  pvVal,
+                  ...(ps.neighbor_comparisons ?? []).map((n) => n.size_value),
+                  ...(ps.disconnected_intervals ?? ps.intervals ?? []).map((iv) => iv.discrete_max ?? iv.continuous_max)
                 );
+                const maxAxis =
+                  unit === "pct_of_holding" || unit === "weight_pp"
+                    ? Math.min(100, Math.max(15, Math.ceil(rawMax * 1.35)))
+                    : unit === "shares"
+                      ? Math.max(10, Math.min(ps.reference_total_shares ?? Math.ceil(rawMax * 1.35), Math.ceil(rawMax * 1.35)))
+                      : Math.max(inc * 4, Math.ceil(rawMax * 1.3));
                 const sW = 620;
-                const sH = 82;
-                const pL = 26;
-                const pR = 26;
+                const sH = 88;
+                const pL = 28;
+                const pR = 28;
                 const trW = sW - pL - pR;
-                const toSX = (v: number) => pL + (Math.max(0, Math.min(maxAxis, v)) / Math.max(1e-6, maxAxis)) * trW;
+                const toSX = (v: number) =>
+                  pL + (Math.max(0, Math.min(maxAxis, v)) / Math.max(1e-6, maxAxis)) * trW;
 
-                // Instant full-precision preview computation from verified pinned slopes
-                const baseWeightPct = ps.preconditions.reference_ticker_weight_pct ?? 30;
-                const isPctUnit = ps.size_unit === "pct_of_holding";
-                const refEffects = ps.current_example_point?.per_market_effects ?? ps.recommended_point?.per_market_effects ?? [];
-                const scaleFactor = curSz > 1e-9 ? pvVal / curSz : 0;
-                const pvTickerW = isPctUnit ? Math.max(0, baseWeightPct * (1 - pvVal / 100)) : Math.max(0, baseWeightPct - pvVal);
-                const pvCashW = Math.max(0, baseWeightPct - pvTickerW);
-                const pvFeasible =
-                  ps.status === "feasible" &&
-                  loD != null &&
-                  hiD != null &&
-                  pvVal + 1e-9 >= loD &&
-                  pvVal <= hiD + 1e-9;
+                // Authoritative server-synced state: NEVER reconstruct non-percent confirmation weights client-side!
+                const syncTol = Math.max(1e-6, inc * 1e-4);
+                const knownServerPoints = [
+                  ps.selected_preview,
+                  ps.recommended_point,
+                  ps.upper_boundary_point,
+                  ps.current_example_point,
+                  ...(ps.neighbor_comparisons ?? []),
+                  ...(ps.adjacent_excluded ?? [])
+                ].filter((pt): pt is NonNullable<typeof pt> => pt != null);
+                const matchedServerPt =
+                  knownServerPoints.find((pt) => Math.abs(pvVal - pt.size_value) <= syncTol) ?? null;
+                const isCandidateSynced = matchedServerPt != null;
+                const serverOffer = ps.multi_market_test_offer ?? null;
+                const isOfferSynced =
+                  serverOffer != null &&
+                  serverOffer.confirmable !== false &&
+                  Math.abs(pvVal - serverOffer.size_value) <= syncTol;
+                const activeOffer: MultiMarketTestOffer | null = isOfferSynced ? serverOffer : null;
+
+                const fmtSz = (v: number, stepOverride?: number) =>
+                  formatSizeUnitValue(v, unit, stepOverride ?? inc, ccy, lang);
+                const unitHint = sizeUnitInputHint(unit, ccy, lang);
+
+                // Trigger read-only server validation ($0, persist: false) whenever the user edits preview size
+                const requestServerPreview = (nextVal: number, immediate: boolean) => {
+                  setPreviewSizeVal(nextVal);
+                  setShowTestSizePreview(false);
+                  if (!onChangeComparisonView) return;
+                  const dispatch = () => {
+                    onChangeComparisonView({
+                      sizingRequest: {
+                        ticker: ps.ticker,
+                        proceeds_ticker: ps.proceeds_ticker,
+                        size_unit: unit,
+                        increment: inc,
+                        objective: ps.objective,
+                        direction: ps.direction ?? "trim",
+                        lot_size: ps.lot_size ?? undefined,
+                        preview_size: nextVal,
+                        allow_new_runs: false
+                      },
+                      comparisonMode: "matrix",
+                      isPreview: true,
+                      persist: false
+                    });
+                  };
+                  if (previewTimerRef.current != null) window.clearTimeout(previewTimerRef.current);
+                  if (immediate) {
+                    dispatch();
+                  } else {
+                    previewTimerRef.current = window.setTimeout(dispatch, 150);
+                  }
+                };
+
+                const intervalsToDraw =
+                  ps.disconnected_intervals && ps.disconnected_intervals.length > 0
+                    ? ps.disconnected_intervals
+                    : ps.intervals ?? [];
+                const displayPt = matchedServerPt;
+                const refEffects =
+                  displayPt?.per_market_effects ??
+                  ps.current_example_point?.per_market_effects ??
+                  ps.recommended_point?.per_market_effects ??
+                  [];
+                const pvFeasible = displayPt ? displayPt.feasible : false;
+                const feeSummary = displayPt?.fee_summary ?? ps.recommended_point?.fee_summary ?? null;
+                const accountLegs = displayPt?.account_legs ?? ps.recommended_point?.account_legs ?? [];
+                const tiedSplits = displayPt?.tied_account_splits ?? ps.recommended_point?.tied_account_splits ?? [];
 
                 const selectedBound =
                   selectedBoundSide === "lower"
@@ -995,20 +1146,6 @@ export function AnalysisChartCard({
                     : selectedBoundSide === "upper"
                       ? ps.upper_binding_constraint
                       : null;
-
-                const activeOffer: MultiMarketTestOffer | null = ps.multi_market_test_offer
-                  ? {
-                      ...ps.multi_market_test_offer,
-                      size_value: pvVal,
-                      size_display: `${pvVal.toFixed(2)}%`,
-                      proposed_weights: {
-                        ...ps.multi_market_test_offer.proposed_weights,
-                        [ps.ticker]: Number((pvTickerW / 100).toFixed(6)),
-                        [ps.proceeds_ticker]: Number((pvCashW / 100).toFixed(6))
-                      },
-                      position_diff_summary: `${ps.ticker}: ${baseWeightPct.toFixed(3)}% → ${pvTickerW.toFixed(3)}%, ${ps.proceeds_ticker}: 0.000% → ${pvCashW.toFixed(3)}%`
-                    }
-                  : null;
 
                 return (
                   <div
@@ -1026,6 +1163,7 @@ export function AnalysisChartCard({
                       marginBottom: 6
                     }}
                   >
+                    {/* 1. Answer, binding constraint & total fee cost FIRST */}
                     <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                       <div style={{ fontSize: "0.78rem" }}>
                         <span
@@ -1045,16 +1183,44 @@ export function AnalysisChartCard({
                         </span>
                         <strong>{ps.headline}</strong>
                       </div>
-                      <span className="meta-pill" style={{ fontSize: "0.67rem" }}>
-                        {ps.verification_basis === "pinned_additive_verified"
-                          ? lang === "ja"
-                            ? "固定データ検証済 ($0)"
-                            : "Pinned additive verified ($0)"
-                          : ps.verification_basis}
-                      </span>
+                      <div className="wm-inline-row" style={{ gap: 4, flexWrap: "wrap" }}>
+                        {feeSummary && (feeSummary.total_fee_reporting > 0 || feeSummary.gross_only_preview) ? (
+                          <span
+                            className={`meta-pill ${feeSummary.gross_only_preview ? "warn" : ""}`}
+                            data-testid="sizing-fee-pill"
+                            style={{ fontSize: "0.67rem" }}
+                          >
+                            {feeSummary.gross_only_preview
+                              ? lang === "ja"
+                                ? "手数料未設定（グロス試算）"
+                                : "Gross-only preview (no fee schedule)"
+                              : lang === "ja"
+                                ? `明示的手数料 ${formatSizeUnitValue(feeSummary.total_fee_reporting, "cash", 0.01, ccy, lang)}`
+                                : `Explicit fees ${formatSizeUnitValue(feeSummary.total_fee_reporting, "cash", 0.01, ccy, lang)}`}
+                          </span>
+                        ) : null}
+                        {ps.preview_id ? (
+                          <span className="meta-pill" data-testid="sizing-preview-id-pill" style={{ fontSize: "0.65rem" }}>
+                            {ps.preview_id}
+                          </span>
+                        ) : null}
+                        <span className="meta-pill" style={{ fontSize: "0.67rem" }}>
+                          {ps.verification_basis === "pinned_additive_verified"
+                            ? lang === "ja"
+                              ? "固定データ検証済 ($0)"
+                              : "Pinned additive verified ($0)"
+                            : ps.verification_basis}
+                        </span>
+                      </div>
                     </div>
 
-                    {/* Visual Feasible Interval SVG with current-size & preview markers + selectable boundary edges */}
+                    {ps.search_bound_note ? (
+                      <div className="wm-alert" role="status" style={{ fontSize: "0.72rem", padding: "4px 7px" }}>
+                        {ps.search_bound_note}
+                      </div>
+                    ) : null}
+
+                    {/* 2. Compact SVG of allowed sizes (supporting disconnected intervals with visible unselectable gaps!) */}
                     {ps.preconditions.passed ? (
                       <svg
                         className="wm-svg"
@@ -1063,40 +1229,93 @@ export function AnalysisChartCard({
                         data-testid="feasible-sizing-svg"
                         aria-label={
                           lang === "ja"
-                            ? `${ps.ticker} 削減サイズの適合範囲図`
-                            : `Feasible ${ps.ticker} trim range visual scale`
+                            ? `${ps.ticker} 適合サイズ範囲 (${unitHint})`
+                            : `Feasible ${ps.ticker} size range (${unitHint})`
                         }
                         style={{ maxWidth: "100%", height: "auto" }}
                       >
-                        <line x1={pL} y1={42} x2={sW - pR} y2={42} stroke="var(--line-strong)" strokeWidth={3} strokeLinecap="round" />
-                        <text x={pL} y={66} textAnchor="start" fill="var(--muted)" fontSize={10}>0%</text>
-                        <text x={sW - pR} y={66} textAnchor="end" fill="var(--muted)" fontSize={10}>{maxAxis}%</text>
-                        {loD != null && hiD != null && ps.status === "feasible" ? (
-                          <g>
-                            <rect
-                              x={toSX(loD)}
-                              y={33}
-                              width={Math.max(6, toSX(hiD) - toSX(loD))}
-                              height={18}
-                              rx={4}
-                              fill="var(--up)"
-                              fillOpacity={0.35}
-                              stroke="var(--up)"
-                              strokeWidth={1.6}
-                            />
-                            <text
-                              x={(toSX(loD) + toSX(hiD)) / 2}
-                              y={24}
-                              textAnchor="middle"
-                              fill="var(--up)"
-                              fontSize={10.5}
-                              fontWeight={700}
-                            >
-                              {`${loD.toFixed(2)}%–${hiD.toFixed(2)}%`}
-                            </text>
-                          </g>
-                        ) : null}
-                        {/* Lower bound marker (clickable / keyboard accessible) */}
+                        <line x1={pL} y1={44} x2={sW - pR} y2={44} stroke="var(--line-strong)" strokeWidth={3} strokeLinecap="round" />
+                        <text x={pL} y={68} textAnchor="start" fill="var(--muted)" fontSize={10}>
+                          {fmtSz(0)}
+                        </text>
+                        <text x={sW - pR} y={68} textAnchor="end" fill="var(--muted)" fontSize={10}>
+                          {fmtSz(maxAxis)}
+                        </text>
+                        {/* Render EVERY contiguous feasible interval AND explicit unselectable gaps */}
+                        {ps.status === "feasible" &&
+                          intervalsToDraw.map((iv, idx) => {
+                            const x1Val = iv.discrete_min ?? iv.continuous_min;
+                            const x2Val = iv.discrete_max ?? iv.continuous_max;
+                            const bx1 = toSX(x1Val);
+                            const bx2 = toSX(x2Val);
+                            const prevIv = idx > 0 ? intervalsToDraw[idx - 1] : null;
+                            const prevEnd = prevIv ? toSX(prevIv.discrete_max ?? prevIv.continuous_max) : null;
+                            const ivLabel =
+                              iv.label ??
+                              (Math.abs(x1Val - x2Val) < 1e-9 ? fmtSz(x1Val) : `${fmtSz(x1Val)}–${fmtSz(x2Val)}`);
+                            return (
+                              <g key={`iv_${idx}`}>
+                                {prevEnd != null && bx1 - prevEnd > 8 ? (
+                                  <g data-testid={`sizing-gap-${idx}`}>
+                                    <rect
+                                      x={prevEnd + 2}
+                                      y={37}
+                                      width={Math.max(4, bx1 - prevEnd - 4)}
+                                      height={14}
+                                      fill="var(--down)"
+                                      fillOpacity={0.12}
+                                      stroke="var(--down)"
+                                      strokeDasharray="3 2"
+                                      strokeWidth={1}
+                                    />
+                                    <text
+                                      x={(prevEnd + bx1) / 2}
+                                      y={58}
+                                      textAnchor="middle"
+                                      fill="var(--down)"
+                                      fontSize={8.5}
+                                    >
+                                      {lang === "ja" ? "不可" : "gap"}
+                                    </text>
+                                  </g>
+                                ) : null}
+                                <rect
+                                  x={bx1}
+                                  y={35}
+                                  width={Math.max(8, bx2 - bx1)}
+                                  height={18}
+                                  rx={4}
+                                  fill="var(--up)"
+                                  fillOpacity={0.35}
+                                  stroke="var(--up)"
+                                  strokeWidth={1.6}
+                                />
+                                <text
+                                  x={(bx1 + Math.max(bx1 + 8, bx2)) / 2}
+                                  y={25}
+                                  textAnchor="middle"
+                                  fill="var(--up)"
+                                  fontSize={10}
+                                  fontWeight={700}
+                                >
+                                  {ivLabel}
+                                </text>
+                              </g>
+                            );
+                          })}
+                        {/* Neighbor markers (e.g., 28, 29, 30) */}
+                        {(ps.neighbor_comparisons ?? []).map((nb, idx) => (
+                          <circle
+                            key={`nb_${idx}`}
+                            cx={toSX(nb.size_value)}
+                            cy={44}
+                            r={4}
+                            fill={nb.feasible ? "var(--up)" : "var(--down)"}
+                            stroke="var(--bg)"
+                            strokeWidth={1.2}
+                          />
+                        ))}
+                        {/* Lower bound marker */}
                         {ps.lower_binding_constraint?.continuous_size != null ? (
                           <g
                             tabIndex={0}
@@ -1113,21 +1332,21 @@ export function AnalysisChartCard({
                           >
                             <line
                               x1={toSX(loD ?? ps.lower_binding_constraint.continuous_size)}
-                              y1={28}
+                              y1={30}
                               x2={toSX(loD ?? ps.lower_binding_constraint.continuous_size)}
-                              y2={56}
+                              y2={58}
                               stroke={selectedBoundSide === "lower" ? "var(--accent)" : "var(--up)"}
                               strokeWidth={2.2}
                             />
                             <circle
                               cx={toSX(loD ?? ps.lower_binding_constraint.continuous_size)}
-                              cy={42}
+                              cy={44}
                               r={5}
                               fill={selectedBoundSide === "lower" ? "var(--accent)" : "var(--up)"}
                             />
                           </g>
                         ) : null}
-                        {/* Upper bound marker (clickable / keyboard accessible) */}
+                        {/* Upper bound marker */}
                         {ps.upper_binding_constraint?.continuous_size != null ? (
                           <g
                             tabIndex={0}
@@ -1144,15 +1363,15 @@ export function AnalysisChartCard({
                           >
                             <line
                               x1={toSX(hiD ?? ps.upper_binding_constraint.continuous_size)}
-                              y1={28}
+                              y1={30}
                               x2={toSX(hiD ?? ps.upper_binding_constraint.continuous_size)}
-                              y2={56}
+                              y2={58}
                               stroke={selectedBoundSide === "upper" ? "var(--accent)" : "var(--warn)"}
                               strokeWidth={2.2}
                             />
                             <circle
                               cx={toSX(hiD ?? ps.upper_binding_constraint.continuous_size)}
-                              cy={42}
+                              cy={44}
                               r={5}
                               fill={selectedBoundSide === "upper" ? "var(--accent)" : "var(--warn)"}
                             />
@@ -1161,25 +1380,25 @@ export function AnalysisChartCard({
                         {/* Current example size marker */}
                         <line
                           x1={toSX(curSz)}
-                          y1={26}
+                          y1={28}
                           x2={toSX(curSz)}
-                          y2={58}
+                          y2={60}
                           stroke={ps.current_example_feasible ? "var(--up)" : "var(--down)"}
                           strokeDasharray="3 2"
                           strokeWidth={1.8}
                         />
-                        <text x={toSX(curSz)} y={75} textAnchor="middle" fill="var(--text)" fontSize={9.5}>
-                          {lang === "ja" ? `現行 ${curSz.toFixed(2)}%` : `Current ${curSz.toFixed(2)}%`}
+                        <text x={toSX(curSz)} y={80} textAnchor="middle" fill="var(--text)" fontSize={9.5}>
+                          {lang === "ja" ? `現行 ${fmtSz(curSz)}` : `Current ${fmtSz(curSz)}`}
                         </text>
-                        {/* Selected preview marker */}
+                        {/* Selected preview diamond */}
                         <polygon
-                          points={`${toSX(pvVal)},31 ${toSX(pvVal) + 5},42 ${toSX(pvVal)},53 ${toSX(pvVal) - 5},42`}
+                          points={`${toSX(pvVal)},33 ${toSX(pvVal) + 5},44 ${toSX(pvVal)},55 ${toSX(pvVal) - 5},44`}
                           fill="var(--accent)"
                         />
                       </svg>
                     ) : null}
 
-                    {/* Selectable Lower & Upper Boundary Constraint Pills */}
+                    {/* 3. Selectable Lower & Upper Boundary Constraint Pills (unit-aware!) */}
                     {(ps.lower_binding_constraint || ps.upper_binding_constraint) ? (
                       <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap", fontSize: "0.73rem" }}>
                         {ps.lower_binding_constraint ? (
@@ -1197,9 +1416,12 @@ export function AnalysisChartCard({
                           >
                             {lang === "ja" ? "下限制約:" : "Lower edge:"}{" "}
                             <strong>{ps.lower_binding_constraint.market_label}</strong> (
-                            {ps.lower_binding_constraint.discrete_size?.toFixed(2) ??
-                              ps.lower_binding_constraint.continuous_size?.toFixed(4)}
-                            %)
+                            {fmtSz(
+                              ps.lower_binding_constraint.discrete_size ??
+                                ps.lower_binding_constraint.continuous_size ??
+                                0
+                            )}
+                            )
                           </button>
                         ) : null}
                         {ps.upper_binding_constraint ? (
@@ -1217,9 +1439,12 @@ export function AnalysisChartCard({
                           >
                             {lang === "ja" ? "上限制約:" : "Upper edge:"}{" "}
                             <strong>{ps.upper_binding_constraint.market_label}</strong> (
-                            {ps.upper_binding_constraint.discrete_size?.toFixed(2) ??
-                              ps.upper_binding_constraint.continuous_size?.toFixed(4)}
-                            %)
+                            {fmtSz(
+                              ps.upper_binding_constraint.discrete_size ??
+                                ps.upper_binding_constraint.continuous_size ??
+                                0
+                            )}
+                            )
                           </button>
                         ) : null}
                       </div>
@@ -1243,29 +1468,33 @@ export function AnalysisChartCard({
                       </div>
                     ) : null}
 
-                    {/* Accessible numeric input + synced slider for live size preview vs 10% example */}
-                    {ps.preconditions.passed && refEffects.length > 0 ? (
+                    {/* 4. Unit-aware accessible numeric input + synced slider (server-revalidated read-only preview!) */}
+                    {ps.preconditions.passed && (refEffects.length > 0 || displayPt != null) ? (
                       <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "0.74rem" }}>
                         <div className="wm-inline-row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                           <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                             <span>
                               {lang === "ja"
-                                ? `${ps.ticker} 削減サイズプレビュー (%):`
-                                : `Preview ${ps.ticker} trim (%):`}
+                                ? `${ps.ticker} ${ps.direction === "add" ? "追加" : "削減"}プレビュー (${unitHint}):`
+                                : `Preview ${ps.ticker} ${ps.direction === "add" ? "add" : "trim"} (${unitHint}):`}
                             </span>
                             <input
                               type="number"
                               min={0}
                               max={maxAxis}
                               step={inc}
-                              value={Number(pvVal.toFixed(2))}
+                              value={Number(pvVal.toFixed(sizeStepDecimals(inc) || 2))}
                               data-testid="sizing-preview-input"
-                              aria-label={lang === "ja" ? "プレビュー削減サイズ (%)" : "Preview trim size (%)"}
+                              aria-label={
+                                lang === "ja"
+                                  ? `プレビューサイズ (${unitHint})`
+                                  : `Preview size (${unitHint})`
+                              }
                               onChange={(e) => {
                                 const n = Number(e.target.value);
-                                if (Number.isFinite(n) && n >= 0 && n <= 100) setPreviewSizeVal(n);
+                                if (Number.isFinite(n) && n >= 0) requestServerPreview(n, true);
                               }}
-                              style={{ width: 76, padding: "2px 5px", fontSize: "0.74rem" }}
+                              style={{ width: 88, padding: "2px 5px", fontSize: "0.74rem" }}
                             />
                           </label>
                           <input
@@ -1275,8 +1504,8 @@ export function AnalysisChartCard({
                             step={inc}
                             value={Math.min(maxAxis, Math.max(0, pvVal))}
                             data-testid="sizing-preview-slider"
-                            aria-label={lang === "ja" ? "削減サイズスライダー" : "Trim size slider"}
-                            onChange={(e) => setPreviewSizeVal(Number(e.target.value))}
+                            aria-label={lang === "ja" ? "サイズスライダー" : "Size slider"}
+                            onChange={(e) => requestServerPreview(Number(e.target.value), false)}
                             style={{ flex: "1 1 130px", minWidth: 110 }}
                           />
                           {loD != null ? (
@@ -1285,63 +1514,245 @@ export function AnalysisChartCard({
                               className="ghost-button"
                               data-testid="btn-jump-smallest"
                               style={{ fontSize: "0.7rem", padding: "2px 6px" }}
-                              onClick={() => setPreviewSizeVal(loD)}
+                              onClick={() => requestServerPreview(loD, true)}
                             >
-                              {lang === "ja" ? `最小 ${loD.toFixed(2)}%` : `Smallest ${loD.toFixed(2)}%`}
+                              {lang === "ja" ? `最小 ${fmtSz(loD)}` : `Smallest ${fmtSz(loD)}`}
                             </button>
                           ) : null}
-                          {hiD != null ? (
+                          {hiD != null && Math.abs(hiD - (loD ?? -1)) > 1e-9 ? (
                             <button
                               type="button"
                               className="ghost-button"
                               style={{ fontSize: "0.7rem", padding: "2px 6px" }}
-                              onClick={() => setPreviewSizeVal(hiD)}
+                              onClick={() => requestServerPreview(hiD, true)}
                             >
-                              {lang === "ja" ? `上限 ${hiD.toFixed(2)}%` : `Upper ${hiD.toFixed(2)}%`}
+                              {lang === "ja" ? `上限 ${fmtSz(hiD)}` : `Upper ${fmtSz(hiD)}`}
                             </button>
                           ) : null}
                           <button
                             type="button"
                             className="ghost-button"
                             style={{ fontSize: "0.7rem", padding: "2px 6px" }}
-                            onClick={() => setPreviewSizeVal(curSz)}
+                            onClick={() => requestServerPreview(curSz, true)}
                           >
-                            {lang === "ja" ? `現行 ${curSz.toFixed(2)}%` : `Current ${curSz.toFixed(2)}%`}
+                            {lang === "ja" ? `現行 ${fmtSz(curSz)}` : `Current ${fmtSz(curSz)}`}
                           </button>
                         </div>
 
-                        {/* Side-by-side Preview vs Current Example table */}
+                        {/* Server-validated candidate status, exact weights, shares & off-step guidance */}
                         <div className="wm-inline-row" style={{ gap: 8, flexWrap: "wrap", fontSize: "0.73rem" }}>
-                          <span className={`meta-pill ${pvFeasible ? "up" : "down"}`} data-testid="sizing-preview-verdict">
-                            {pvVal.toFixed(2)}%: {pvFeasible ? (lang === "ja" ? "全条件適合" : "Meets all limits") : (lang === "ja" ? "条件未達" : "Fails limit")}
+                          <span
+                            className={`meta-pill ${isCandidateSynced ? (pvFeasible ? "up" : "down") : "warn"}`}
+                            data-testid="sizing-preview-verdict"
+                          >
+                            {isCandidateSynced && displayPt
+                              ? `${displayPt.size_display}: ${
+                                  displayPt.feasible
+                                    ? lang === "ja"
+                                      ? "全条件適合"
+                                      : "Meets all limits"
+                                    : displayPt.meets_financial_limits && !displayPt.meets_size_constraints
+                                      ? lang === "ja"
+                                        ? "金額適合・刻み/口座制約不適合"
+                                        : "Meets limits · fails step/account rule"
+                                      : lang === "ja"
+                                        ? "条件未達"
+                                        : "Fails limit"
+                                }`
+                              : `${fmtSz(pvVal)}: ${lang === "ja" ? "サーバー検証待ち" : "Pending server validation"}`}
                           </span>
-                          <span>
-                            <code>{ps.ticker}</code> {pvTickerW.toFixed(3)}% · <code>{ps.proceeds_ticker}</code> {pvCashW.toFixed(3)}%
-                          </span>
+                          {displayPt ? (
+                            <span data-testid="sizing-preview-weights">
+                              <code>{ps.ticker}</code> {displayPt.new_ticker_weight_pct.toFixed(3)}%
+                              {displayPt.ending_shares != null ? ` (${displayPt.ending_shares.toFixed(0)} sh)` : ""} ·{" "}
+                              <code>{ps.proceeds_ticker}</code> {displayPt.new_proceeds_weight_pct.toFixed(3)}%
+                            </span>
+                          ) : null}
                         </div>
+
+                        {displayPt && !displayPt.feasible && displayPt.failed_reasons.length > 0 ? (
+                          <div className="muted" data-testid="sizing-preview-failed-reasons" style={{ fontSize: "0.71rem" }}>
+                            {displayPt.failed_reasons.join(" · ")}
+                            {displayPt.nearest_valid_steps && displayPt.nearest_valid_steps.length > 0 ? (
+                              <span data-testid="sizing-nearest-steps" style={{ marginLeft: 6 }}>
+                                {displayPt.nearest_valid_steps.map((nv, i) => (
+                                  <button
+                                    key={`nv_${i}`}
+                                    type="button"
+                                    className="ghost-button"
+                                    data-testid={`btn-nearest-step-${i}`}
+                                    style={{ fontSize: "0.68rem", padding: "1px 5px", marginLeft: 4 }}
+                                    onClick={() => requestServerPreview(nv, true)}
+                                  >
+                                    {displayPt.nearest_valid_displays?.[i] ?? fmtSz(nv)}
+                                  </button>
+                                ))}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : null}
+
+                        {/* Signed per-market effects & margins around zero */}
                         <TableScroll>
                           <table className="data-table" data-testid="sizing-preview-table" style={{ fontSize: "0.73rem" }}>
                             <thead>
                               <tr>
                                 <th>{lang === "ja" ? "市場" : "Market"}</th>
-                                <th className="num">{lang === "ja" ? `プレビュー (${pvVal.toFixed(2)}%)` : `Preview (${pvVal.toFixed(2)}%)`}</th>
-                                <th className="num">{lang === "ja" ? `現行 (${curSz.toFixed(2)}%)` : `Current (${curSz.toFixed(2)}%)`}</th>
+                                <th className="num">
+                                  {lang === "ja"
+                                    ? `プレビュー (${displayPt?.size_display ?? fmtSz(pvVal)})`
+                                    : `Preview (${displayPt?.size_display ?? fmtSz(pvVal)})`}
+                                </th>
+                                <th className="num">{lang === "ja" ? "余裕 / 超過" : "Margin"}</th>
+                                <th className="num">
+                                  {lang === "ja" ? `現行 (${fmtSz(curSz)})` : `Current (${fmtSz(curSz)})`}
+                                </th>
                               </tr>
                             </thead>
                             <tbody>
                               {refEffects.map((ef) => {
                                 const baseD = ef.baseline_example_delta_reporting ?? ef.delta_reporting ?? 0;
-                                const pvD = baseD * scaleFactor;
+                                const stCls =
+                                  ef.rule_status === "pass" ? "up" : ef.rule_status === "fail" ? "down" : "";
                                 return (
                                   <tr key={ef.market_col_key}>
                                     <td>{ef.market_label}</td>
                                     <td className="num">
-                                      <strong>{fmtSignedMoney(cleanZero(pvD), ccy, false)}</strong>
+                                      <strong>{displayPt ? ef.delta_display : "—"}</strong>
+                                    </td>
+                                    <td className="num">
+                                      {displayPt && ef.margin_display ? (
+                                        <span className={`meta-pill ${stCls}`} style={{ fontSize: "0.67rem" }}>
+                                          {ef.margin_display}
+                                        </span>
+                                      ) : (
+                                        "—"
+                                      )}
                                     </td>
                                     <td className="num">{fmtSignedMoney(cleanZero(baseD), ccy, false)}</td>
                                   </tr>
                                 );
                               })}
+                            </tbody>
+                          </table>
+                        </TableScroll>
+
+                        {/* 5. Explicit Fee Summary & Per-Account Allocation Breakdown */}
+                        {feeSummary && (feeSummary.total_fee_reporting > 0 || feeSummary.gross_only_preview) ? (
+                          <div
+                            data-testid="sizing-fee-summary"
+                            style={{
+                              padding: "5px 8px",
+                              borderRadius: 5,
+                              border: "1px solid var(--line)",
+                              background: "var(--surface-2)",
+                              fontSize: "0.71rem"
+                            }}
+                          >
+                            <strong>{lang === "ja" ? "手数料・キャッシュ明細:" : "Fees & cash flow:"}</strong>{" "}
+                            {lang === "ja" ? "グロス" : "Gross"}{" "}
+                            {formatSizeUnitValue(feeSummary.gross_transfer_reporting, "cash", 0.01, ccy, lang)} ·{" "}
+                            {lang === "ja" ? "手数料" : "Fees"}{" "}
+                            {formatSizeUnitValue(feeSummary.total_fee_reporting, "cash", 0.01, ccy, lang)} ·{" "}
+                            {lang === "ja" ? "純キャッシュ増減" : "Net cash"}{" "}
+                            {fmtSignedMoney(feeSummary.net_cash_delta_reporting, ccy, false)} ·{" "}
+                            {lang === "ja" ? "手数料後NAV" : "Post-fee NAV"}{" "}
+                            {formatSizeUnitValue(feeSummary.post_fee_nav_reporting, "cash", 0.01, ccy, lang)}
+                            {feeSummary.fee_note ? ` — ${feeSummary.fee_note}` : ""}
+                          </div>
+                        ) : null}
+
+                        {accountLegs.length > 0 ? (
+                          <div data-testid="sizing-account-breakdown">
+                            <div style={{ fontSize: "0.72rem", fontWeight: 600, marginBottom: 3 }}>
+                              {lang === "ja" ? "口座別の供給内訳" : "Per-account supply breakdown"}
+                              {tiedSplits.length > 0 ? (
+                                <span className="muted" style={{ fontWeight: 400, marginLeft: 6 }}>
+                                  ({lang === "ja" ? "同額手数料の代替案: " : "Equal-fee tie splits: "}
+                                  {tiedSplits.join("; ")})
+                                </span>
+                              ) : null}
+                            </div>
+                            <TableScroll>
+                              <table className="data-table" style={{ fontSize: "0.71rem" }}>
+                                <thead>
+                                  <tr>
+                                    <th>{lang === "ja" ? "口座" : "Account"}</th>
+                                    <th className="num">{lang === "ja" ? "保有" : "Start"}</th>
+                                    <th className="num">{lang === "ja" ? "ロック" : "Locked"}</th>
+                                    <th className="num">{lang === "ja" ? "変更" : "Delta"}</th>
+                                    <th className="num">{lang === "ja" ? "単元" : "Step"}</th>
+                                    <th className="num">{lang === "ja" ? "手数料" : "Fee"}</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {accountLegs.map((leg) => (
+                                    <tr key={leg.account_id}>
+                                      <td>
+                                        <strong>{leg.account_label}</strong>
+                                        {leg.locked_reason ? (
+                                          <span className="muted" style={{ marginLeft: 5 }}>
+                                            ({leg.locked_reason})
+                                          </span>
+                                        ) : null}
+                                      </td>
+                                      <td className="num">{leg.starting_shares}</td>
+                                      <td className="num">{leg.locked_shares}</td>
+                                      <td className="num">
+                                        <strong>{leg.delta_shares === 0 ? "0" : `${leg.delta_shares > 0 ? "+" : ""}${leg.delta_shares}`}</strong>
+                                      </td>
+                                      <td className="num">{leg.step_shares}</td>
+                                      <td className="num">
+                                        {formatSizeUnitValue(leg.explicit_fee_reporting, "cash", 0.01, ccy, lang)}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </TableScroll>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {/* 6. Side-by-side Neighbor Comparison Table (e.g., 28, 29, 30) */}
+                    {ps.neighbor_comparisons && ps.neighbor_comparisons.length > 0 ? (
+                      <div data-testid="sizing-neighbor-table">
+                        <div style={{ fontSize: "0.72rem", fontWeight: 600, marginBottom: 3 }}>
+                          {lang === "ja" ? "前後サイズの並べて比較" : "Neighboring sizes side by side"}
+                        </div>
+                        <TableScroll>
+                          <table className="data-table" style={{ fontSize: "0.71rem" }}>
+                            <thead>
+                              <tr>
+                                <th>{lang === "ja" ? "サイズ" : "Size"}</th>
+                                <th>{lang === "ja" ? "判定" : "Verdict"}</th>
+                                <th>{lang === "ja" ? "市場別効果" : "Per-market effects"}</th>
+                                <th>{lang === "ja" ? "理由" : "Reason"}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {ps.neighbor_comparisons.map((nb, idx) => (
+                                <tr key={`nb_row_${idx}`}>
+                                  <td>
+                                    <button
+                                      type="button"
+                                      className="ghost-button"
+                                      style={{ fontSize: "0.7rem", padding: "1px 5px" }}
+                                      onClick={() => requestServerPreview(nb.size_value, true)}
+                                    >
+                                      {nb.size_display}
+                                    </button>
+                                  </td>
+                                  <td>
+                                    <span className={`meta-pill ${nb.feasible ? "up" : "down"}`} style={{ fontSize: "0.66rem" }}>
+                                      {nb.feasible ? "PASS" : "FAIL"}
+                                    </span>
+                                  </td>
+                                  <td>{nb.per_market_effects.map((e) => `${e.market_label}: ${e.delta_display}`).join(" · ")}</td>
+                                  <td className="muted">{nb.feasible ? "—" : nb.failed_reasons.join("; ")}</td>
+                                </tr>
+                              ))}
                             </tbody>
                           </table>
                         </TableScroll>
@@ -1417,23 +1828,28 @@ export function AnalysisChartCard({
                       </div>
                     ) : null}
 
-                    {/* Preview-then-Run "Test this size in all N markets ($0)" */}
-                    {activeOffer && onTestSizeAcrossMarkets ? (
+                    {/* Preview-then-Run "Test this size in all N markets ($0)" — STRICTLY disabled without exact server-validated offer! */}
+                    {onTestSizeAcrossMarkets ? (
                       <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                        <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                        <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                           <button
                             type="button"
                             className="ghost-button"
                             data-testid="btn-preview-multi-market-test"
+                            disabled={!activeOffer}
                             style={{ fontSize: "0.72rem", padding: "3px 8px" }}
                             onClick={() => setShowTestSizePreview((v) => !v)}
                           >
-                            {lang === "ja"
-                              ? `${activeOffer.size_display} を全${activeOffer.child_market_plans.length}市場でテスト ($0)`
-                              : `Test ${activeOffer.size_display} in all ${activeOffer.child_market_plans.length} markets ($0)`}
+                            {activeOffer
+                              ? lang === "ja"
+                                ? `${activeOffer.size_display} を全${activeOffer.child_market_plans.length}市場でテスト ($0)`
+                                : `Test ${activeOffer.size_display} in all ${activeOffer.child_market_plans.length} markets ($0)`
+                              : lang === "ja"
+                                ? "全市場テスト不可（サーバー検証済の適合サイズを選択してください）"
+                                : "Cannot test in all markets (select a server-validated feasible size)"}
                           </button>
                         </div>
-                        {showTestSizePreview ? (
+                        {showTestSizePreview && activeOffer ? (
                           <div
                             data-testid="multi-market-test-preview"
                             style={{
@@ -1449,8 +1865,8 @@ export function AnalysisChartCard({
                           >
                             <strong>
                               {lang === "ja"
-                                ? `実行プレビュー（未実行・$0・元の6ケース比較は維持）: ${activeOffer.position_diff_summary}`
-                                : `Execution preview (0 runs created yet · $0 · original comparison kept intact): ${activeOffer.position_diff_summary}`}
+                                ? `実行プレビュー（未実行・$0・preview_id ${activeOffer.preview_id ?? "—"}・元の比較は維持）: ${activeOffer.position_diff_summary}`
+                                : `Execution preview (0 runs created yet · $0 · preview_id ${activeOffer.preview_id ?? "—"} · original comparison kept intact): ${activeOffer.position_diff_summary}`}
                             </strong>
                             <ul style={{ margin: 0, paddingLeft: 16 }}>
                               {activeOffer.child_market_plans.map((pl) => (

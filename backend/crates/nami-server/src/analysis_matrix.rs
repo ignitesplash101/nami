@@ -2439,6 +2439,88 @@ fn build_portfolio_cross_market_summaries(
     (summaries, minimax_regret_row_idx, dominance_summary)
 }
 
+/// Dynamically localize canonical saved threshold rule labels for the active display language
+/// while preserving `rule_id`, original currency, and unrounded `threshold_value`.
+pub fn localize_threshold_rule_label(
+    rule: &ComparisonThresholdRule,
+    eff_threshold: f64,
+    ccy: &str,
+    lang: &str,
+) -> String {
+    let orig_ccy = rule.currency.as_deref().unwrap_or(ccy);
+    let val_disp = if rule.unit == "reporting_money" {
+        if orig_ccy.eq_ignore_ascii_case(ccy) {
+            format_threshold_val(Some(rule.threshold_value), &rule.unit, orig_ccy)
+        } else {
+            format!(
+                "{} ({})",
+                format_threshold_val(Some(eff_threshold), &rule.unit, ccy),
+                format_threshold_val(Some(rule.threshold_value), &rule.unit, orig_ccy),
+            )
+        }
+    } else {
+        format_threshold_val(Some(eff_threshold), &rule.unit, ccy)
+    };
+    let role = rule.market_role.as_deref().unwrap_or("");
+    match rule.kind.as_str() {
+        "min_savings" | "min_delta_vs_baseline" => {
+            if lang == "ja" {
+                match role {
+                    "selloff" | "downturn" | "loss" => {
+                        format!("下落シナリオで損失を {val_disp} 以上抑える")
+                    }
+                    "rebound" | "rally" | "upside" | "gain" => {
+                        format!("反発シナリオで {val_disp} 以上改善")
+                    }
+                    _ => format!("基準比で {val_disp} 以上改善"),
+                }
+            } else {
+                match role {
+                    "selloff" | "downturn" | "loss" => {
+                        format!("Save >= {val_disp} in each sell-off")
+                    }
+                    "rebound" | "rally" | "upside" | "gain" => {
+                        format!("Improve >= {val_disp} in rebound")
+                    }
+                    _ => format!("Improve >= {val_disp} vs baseline"),
+                }
+            }
+        }
+        "max_upside_cost" | "max_drag_vs_baseline" => {
+            if lang == "ja" {
+                match role {
+                    "rebound" | "rally" | "upside" | "gain" => {
+                        format!("反発時の利益減少を {val_disp} 以内に抑える")
+                    }
+                    _ => format!("基準比の機会損失を {val_disp} 以内に抑える"),
+                }
+            } else {
+                match role {
+                    "rebound" | "rally" | "upside" | "gain" => {
+                        format!("Give up <= {val_disp} in rebound")
+                    }
+                    _ => format!("Drag <= {val_disp} vs baseline"),
+                }
+            }
+        }
+        "max_regret" => {
+            if lang == "ja" {
+                format!("最大リグレット {val_disp} 以内")
+            } else {
+                format!("Max regret <= {val_disp}")
+            }
+        }
+        "min_absolute_pnl" => {
+            if lang == "ja" {
+                format!("損益 {val_disp} 以上")
+            } else {
+                format!("P&L >= {val_disp}")
+            }
+        }
+        _ => rule.label.clone(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_threshold_rules(
     rules: &[ComparisonThresholdRule],
@@ -2465,11 +2547,11 @@ fn evaluate_threshold_rules(
     let mut checks: Vec<ComparisonThresholdCheck> = Vec::new();
     let mut missing_cases: Vec<MissingCaseOffer> = Vec::new();
     let mut borderline_notes: Vec<String> = Vec::new();
-    let active_rules: Vec<ComparisonThresholdRule> =
+    let mut active_rules: Vec<ComparisonThresholdRule> =
         rules.iter().filter(|r| r.enabled).cloned().collect();
     let base_threshold_currency = active_rules.iter().find_map(|r| r.currency.clone());
 
-    for rule in &active_rules {
+    for rule in &mut active_rules {
         let target_row_idx = rule
             .alternate_portfolio_key
             .as_deref()
@@ -2488,6 +2570,8 @@ fn evaluate_threshold_rules(
         } else {
             (rule.threshold_value, false)
         };
+        let localized_label = localize_threshold_rule_label(rule, eff_threshold, ccy, lang);
+        rule.label = localized_label.clone();
 
         // Handle portfolio-level `max_regret` rule
         if rule.kind == "max_regret" {

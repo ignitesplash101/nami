@@ -2007,7 +2007,7 @@ fn compute_ordered_comparison_inner(
 
     // Compute deterministic feasible position sizing whenever explicitly requested OR
     // whenever a matched matrix has active user-defined threshold rules ($0, pure pinned arithmetic).
-    let position_sizing = if let Some(ref m) = matrix {
+    let mut position_sizing = if let Some(ref m) = matrix {
         if let Some(ref sreq) = opts.sizing_request {
             Some(Box::new(compute_feasible_position_size(
                 full_ordered_set,
@@ -2040,6 +2040,11 @@ fn compute_ordered_comparison_inner(
     } else {
         None
     };
+    if let Some(ref mut ps) = position_sizing {
+        if let Some(ref mut offer) = ps.multi_market_test_offer {
+            offer.settings_version = Some(opts.settings_version.max(1));
+        }
+    }
 
     let active_factors_view = if opts.factor_method == "shapley" {
         factors_shapley_breakdown
@@ -2466,6 +2471,13 @@ fn compute_ordered_comparison_inner(
         source_comparison_id: opts.source_comparison_id.clone(),
         preview_sizing_value: opts.sizing_request.as_ref().and_then(|s| s.preview_size),
         preview_sizing_unit: opts.sizing_request.as_ref().map(|s| s.size_unit.clone()),
+        active_preview_id: position_sizing
+            .as_deref()
+            .and_then(|p| p.preview_id.clone()),
+        active_preview_digest: position_sizing
+            .as_deref()
+            .and_then(|p| p.preview_digest.clone()),
+        active_sizing_request: opts.sizing_request.clone(),
         created_at: now,
         updated_at: now,
     };

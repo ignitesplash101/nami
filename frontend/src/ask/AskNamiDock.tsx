@@ -187,6 +187,7 @@ export function AskNamiDock({
   // Monotonic sequence + AbortController guard so delayed responses never overwrite active selection.
   const reqSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const tabIdRef = useRef(`tab_${Math.random().toString(36).slice(2, 10)}`);
   const handledLaunchRef = useRef<number>(0);
   const restoredDeepLinkKeyRef = useRef<string | null>(null);
   const prevLangRef = useRef(lang);
@@ -759,6 +760,7 @@ export function AskNamiDock({
           run_id: activeRunId ?? null,
           comparison_id: activeComparison?.comparison_id ?? null,
           expected_thread_version: activeThread?.version ?? null,
+          client_tab_id: tabIdRef.current,
           selector: activeThread ? null : activeSelector,
           portfolio_holdings: activeThread || activeSelector ? null : activeHoldings ?? null,
           portfolio_name: activeThread ? pinnedScopeLabel : activeScopeLabel,
@@ -1107,8 +1109,11 @@ export function AskNamiDock({
           sort_metric: nextMetric,
           threshold_rules: change.thresholdMutation ? undefined : nextRules,
           threshold_mutation: change.thresholdMutation ?? null,
-          sizing_request: change.sizingRequest ?? null,
+          sizing_request: change.sizingRequest
+            ? { ...change.sizingRequest, client_tab_id: tabIdRef.current }
+            : null,
           expected_settings_version: change.expectedSettingsVersion ?? null,
+          client_tab_id: tabIdRef.current,
           is_preview: Boolean(change.isPreview ?? change.thresholdMutation?.is_preview),
           persist: change.persist ?? false,
           language: lang
@@ -1191,21 +1196,27 @@ export function AskNamiDock({
   }
 
   async function handleTestSizeAcrossMarkets(offer: MultiMarketTestOffer) {
-    if (busy || !offer.child_market_plans.length) return;
+    if (busy || !offer.child_market_plans.length || offer.confirmable === false) return;
     const { seq, signal } = beginRequest();
     setBusy(true);
     setError(null);
     const parentIds = offer.child_market_plans.map((p) => p.parent_run_id);
-    const reqId = `size_${offer.ticker}_${offer.size_value.toFixed(2)}_${parentIds.join("_")}`;
+    const dirWord = offer.direction === "add" ? "Add" : "Trim";
+    const reqId = offer.preview_id
+      ? `size_${offer.preview_id}`
+      : `size_${offer.ticker}_${offer.size_unit}_${offer.size_value}_${parentIds.join("_")}`;
     try {
       const res = await rerunAnalysisApi(
         {
           run_id: parentIds[0],
           mode: "test_size_across_markets",
           comparison_id: offer.preserves_comparison_id ?? activeComparison?.comparison_id ?? null,
+          preview_id: offer.preview_id ?? null,
+          preview_digest: offer.preview_digest ?? null,
+          expected_settings_version: offer.settings_version ?? null,
           parent_run_ids: parentIds,
           proposed_weights: offer.proposed_weights,
-          size_label: `Trim ${offer.ticker} ${offer.size_display}`,
+          size_label: `${dirWord} ${offer.ticker} ${offer.size_display}`,
           reporting_currency: pinnedCurrency,
           request_id: reqId,
           language: lang
@@ -1222,6 +1233,10 @@ export function AskNamiDock({
       }
       if (res.new_comparison) {
         applyComparisonResponse(res.new_comparison, false, true);
+      }
+      const mismatches = (res.predicted_vs_actual ?? []).filter((r) => !r.within_tolerance && r.note);
+      if (mismatches.length > 0) {
+        setError(mismatches.map((m) => `${m.market_label}: ${m.note}`).join(" · "));
       }
     } catch (e) {
       if (signal.aborted || reqSeqRef.current !== seq) return;

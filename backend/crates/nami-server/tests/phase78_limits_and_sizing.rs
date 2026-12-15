@@ -2196,8 +2196,14 @@ async fn section3_sizing_guardrails_edge_cases_and_alternate_topologies() {
 /// Idempotent Deduplication, Quote-First Review ($0), Real MCP Schema Discovery & Widget Contract.
 #[tokio::test]
 async fn section4_multi_market_size_test_quote_first_review_and_mcp_discovery() {
-    assert_eq!(ANALYSIS_CATALOG_VERSION, "2026-12-15.phase78.v1");
-    assert_eq!(ANALYSIS_WIDGET_RESOURCE_VERSION, "2026-12-15.phase78.v1");
+    assert!(
+        ANALYSIS_CATALOG_VERSION >= "2026-12-15.phase78.v1",
+        "catalog version should be Phase 78+: {ANALYSIS_CATALOG_VERSION}"
+    );
+    assert!(
+        ANALYSIS_WIDGET_RESOURCE_VERSION >= "2026-12-15.phase78.v1",
+        "widget version should be Phase 78+: {ANALYSIS_WIDGET_RESOURCE_VERSION}"
+    );
 
     let gemini_calls = Arc::new(AtomicUsize::new(0));
     let state = build_phase78_state(gemini_calls.clone());
@@ -2240,11 +2246,11 @@ async fn section4_multi_market_size_test_quote_first_review_and_mcp_discovery() 
     .await;
     assert_eq!(
         diag["structuredContent"]["catalog_version"],
-        "2026-12-15.phase78.v1"
+        ANALYSIS_CATALOG_VERSION
     );
     assert_eq!(
         diag["structuredContent"]["resource_version"],
-        "2026-12-15.phase78.v1"
+        ANALYSIS_WIDGET_RESOURCE_VERSION
     );
 
     // 3. Step A: NL "Test 9.53% in all three markets" returns preview ONLY (0 new runs!)
