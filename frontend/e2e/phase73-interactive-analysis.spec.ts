@@ -495,14 +495,13 @@ test.describe("Phase 73 Interactive Portfolio Analysis & MCP Apps UI", () => {
       });
     }
 
-    // Click Open in Nami -> emits ui/open-link with deep_link_url
+    // Click Open in Nami -> emits ui/open-link with deep_link_url (async postMessage)
     await frame.getByRole("button", { name: /Open in Nami/i }).click();
-    const openLinkSent = await page.evaluate(() =>
+    await page.waitForFunction(() =>
       (window as unknown as { __hostLog: Array<{ method?: string; params?: { url?: string } }> }).__hostLog.some(
         (m) => m.method === "ui/open-link" && m.params?.url?.includes("analysis=an_demo_01")
       )
     );
-    expect(openLinkSent).toBe(true);
     expect(externalRequests).toEqual([]);
   });
 
