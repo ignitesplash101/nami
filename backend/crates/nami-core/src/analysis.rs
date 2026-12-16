@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::wealth::{CoverageSummary, PositionRecord, RunManifest, UnifiedPortfolioSelector};
 
 pub const ANALYSIS_CHART_SPEC_VERSION: &str = "nami-chart-v1";
-pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-15.phase79.v1";
-pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-15.phase79.v1";
+pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-15.phase80.v1";
+pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-15.phase80.v1";
 
 /// Typed interactive chart/mark selection passed across Nami Web, MCP Apps widget callbacks,
 /// suggested prompts, and direct MCP tool calls. Server resolves row/col and raw coordinates
@@ -590,6 +590,7 @@ pub enum AnalysisActionKind {
     RelaxOptimizationHypothetical,
     FindFeasibleSize,
     TestSizeAcrossMarkets,
+    ExplainAccountInventory,
     ReplayExact,
     RefreshRun,
     ClarifyAmbiguity,
@@ -1431,6 +1432,15 @@ pub struct SizingAccountConfig {
     /// Whether fractional share changes are permitted in this account.
     #[serde(default)]
     pub allow_fractional: bool,
+    /// Optional per-account available cash in reporting currency (for `direction = "add"` funding).
+    #[serde(default)]
+    pub cash_available_reporting: Option<f64>,
+    /// Optional currency of `fee_fixed_reporting` (defaults to request reporting currency).
+    #[serde(default)]
+    pub fee_currency: Option<String>,
+    /// Optional currency of `unit_price_reporting` (defaults to request reporting currency).
+    #[serde(default)]
+    pub unit_price_currency: Option<String>,
 }
 
 /// Resolved per-account hypothetical leg for a candidate position size.
@@ -1455,6 +1465,10 @@ pub struct SizingAccountLeg {
     pub used: bool,
     #[serde(default)]
     pub locked_reason: Option<String>,
+    #[serde(default)]
+    pub cash_available_reporting: Option<f64>,
+    #[serde(default = "default_true")]
+    pub fee_known: bool,
 }
 
 /// Explicit gross-to-net fee & wealth accounting for a candidate size.
@@ -1493,6 +1507,88 @@ pub struct MultiMarketPredictedVsActualRow {
     pub within_tolerance: bool,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub predicted_gross_delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub actual_gross_delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub explicit_fee_reporting: Option<f64>,
+    #[serde(default)]
+    pub tolerance_reporting: Option<f64>,
+    /// `"verified" | "discrepancy" | "missing_prediction" | "limit_flipped" | "failed"`
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub limit_flipped: bool,
+    #[serde(default)]
+    pub cause: Option<String>,
+    #[serde(default)]
+    pub recovery_action: Option<String>,
+}
+
+/// Typed sizing provenance embedded on hypothetical child runs created from a sizing preview.
+/// Serialized inside `AnalysisRunRecord.payload["sizing_provenance"]` for backward compatibility
+/// with stored Phase 79 runs while providing strongly-typed access to account legs, fees, and digests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SizingExecutionProvenance {
+    #[serde(default)]
+    pub preview_id: Option<String>,
+    #[serde(default)]
+    pub preview_digest: Option<String>,
+    #[serde(default)]
+    pub account_plan_digest: Option<String>,
+    #[serde(default)]
+    pub settings_version: u64,
+    #[serde(default)]
+    pub size_unit: String,
+    #[serde(default)]
+    pub size_value: f64,
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default)]
+    pub ticker: String,
+    #[serde(default)]
+    pub proceeds_ticker: String,
+    #[serde(default)]
+    pub exact_holding_fraction: Option<f64>,
+    #[serde(default)]
+    pub account_legs: Vec<SizingAccountLeg>,
+    #[serde(default)]
+    pub fee_summary: Option<SizingFeeSummary>,
+    #[serde(default)]
+    pub currency: String,
+    #[serde(default)]
+    pub verified_account_level: bool,
+    #[serde(default)]
+    pub inherited_analytics_invalidated: bool,
+    #[serde(default)]
+    pub predicted_delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub actual_gross_delta_reporting: Option<f64>,
+    #[serde(default)]
+    pub actual_net_delta_reporting: Option<f64>,
+}
+
+impl AnalysisRunRecord {
+    /// Parse typed `SizingExecutionProvenance` from `payload["sizing_provenance"]`, if present.
+    pub fn sizing_provenance(&self) -> Option<SizingExecutionProvenance> {
+        let raw = self.payload.get("sizing_provenance")?;
+        if raw.is_null() {
+            return None;
+        }
+        serde_json::from_value(raw.clone()).ok()
+    }
+
+    /// Store typed `SizingExecutionProvenance` inside `payload["sizing_provenance"]`.
+    pub fn set_sizing_provenance(&mut self, prov: &SizingExecutionProvenance) {
+        if let Ok(val) = serde_json::to_value(prov) {
+            if let Some(obj) = self.payload.as_object_mut() {
+                obj.insert("sizing_provenance".to_string(), val);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1551,6 +1647,12 @@ pub struct PositionSizingRequest {
     /// Populated by boundary parsers when an explicit invalid increment (e.g. 0 or negative) was supplied.
     #[serde(default)]
     pub invalid_increment_error: Option<String>,
+    /// Optional currency pinning cash-unit inputs (`preview_size`, `increment`, bounds) across FX switches.
+    #[serde(default)]
+    pub size_currency: Option<String>,
+    /// Explicit opt-in for purely weight-based research on a quantity-backed book (clearly labeled non-executable).
+    #[serde(default)]
+    pub weight_only_research: bool,
 }
 
 fn default_pct_of_holding() -> String {
@@ -1588,6 +1690,8 @@ impl Default for PositionSizingRequest {
             preview_id: None,
             gross_only_if_fees_missing: false,
             invalid_increment_error: None,
+            size_currency: None,
+            weight_only_research: false,
         }
     }
 }
@@ -1723,6 +1827,10 @@ pub struct SizingCandidatePoint {
     pub preview_id: Option<String>,
     #[serde(default)]
     pub preview_digest: Option<String>,
+    #[serde(default = "default_true")]
+    pub fee_known_for_all_used_accounts: bool,
+    #[serde(default)]
+    pub objective_score: Option<f64>,
 }
 
 /// Smallest single-limit relaxation that restores discrete feasibility while holding other limits fixed.
@@ -1801,6 +1909,10 @@ pub struct MultiMarketTestOffer {
     pub predicted_effects_by_parent: IndexMap<String, f64>,
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub account_plan_digest: Option<String>,
 }
 
 /// Immutable server-side preview binding validated on confirmation (`test_size_across_markets`).
@@ -1849,6 +1961,12 @@ pub struct SizingPreviewRecord {
     pub multi_market_offer: Option<MultiMarketTestOffer>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub account_plan_digest: Option<String>,
+    #[serde(default)]
+    pub fx_rates_to_preview_ccy: IndexMap<String, f64>,
 }
 
 /// Contiguous feasible interval (supports unions of disjoint feasible intervals).
@@ -1952,6 +2070,21 @@ pub struct PositionSizingResult {
     pub confirmable: bool,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Echoed normalized request so UI/widget/language/currency switches preserve active constraints.
+    #[serde(default)]
+    pub active_request: Option<Box<PositionSizingRequest>>,
+    /// Localized explanation when a larger size protects less due to a fee jump or discrete account step.
+    #[serde(default)]
+    pub non_monotonic_note: Option<String>,
+    /// `"complete" | "missing_fees" | "gross_only_estimate" | "missing_marks" | "mark_mismatch" | "missing_market"`
+    #[serde(default)]
+    pub data_completeness: String,
+    /// `"feasible" | "infeasible" | "partial_unknown_fees" | "not_applicable"`
+    #[serde(default)]
+    pub account_feasibility: String,
+    /// Total DP transitions/states evaluated under the search work budget.
+    #[serde(default)]
+    pub work_steps_evaluated: Option<usize>,
 }
 
 /// Portfolio-level summary across matched markets (distinct from single-case ranking).
@@ -2183,6 +2316,10 @@ pub struct PersistedComparisonView {
     pub active_preview_digest: Option<String>,
     #[serde(default)]
     pub active_sizing_request: Option<PositionSizingRequest>,
+    /// Recent immutable sizing previews persisted durably alongside this comparison view
+    /// so confirmations can safely recover across process restarts without silent fallbacks.
+    #[serde(default)]
+    pub persisted_previews: Vec<SizingPreviewRecord>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -2361,6 +2498,14 @@ pub struct AskAnalysisResponse {
     pub preview_digest: Option<String>,
     #[serde(default)]
     pub predicted_vs_actual: Vec<MultiMarketPredictedVsActualRow>,
+    #[serde(default)]
+    pub verification_status: Option<String>,
+    #[serde(default)]
+    pub verification_summary: Option<String>,
+    #[serde(default)]
+    pub partial_failures: Vec<String>,
+    #[serde(default)]
+    pub original_comparison_id: Option<String>,
     #[serde(default)]
     pub clarification: Option<ClarificationPrompt>,
     #[serde(default)]

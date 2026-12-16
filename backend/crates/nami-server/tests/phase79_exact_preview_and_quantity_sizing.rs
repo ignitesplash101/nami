@@ -2126,8 +2126,9 @@ async fn section3_multi_account_locks_fees_disconnected_gaps_and_edge_cases() {
     );
     assert!(ps_gap15.multi_market_test_offer.is_none());
 
-    // 5g. Equal-fee tie-breaking shows tied_account_splits; gross-only preview warns when fee schedule absent
-    let ps_ties = compute_feasible_position_size(
+    // 5g. Gross-only opt-in ties (stronger Phase 80 contract: explicitly non-confirmable gross-only
+    //     estimate, NEVER verified_pass!) PLUS known equal-fee ties (verified_pass & confirmable!).
+    let ps_ties_gross = compute_feasible_position_size(
         &sh_runs,
         &mat,
         &rules,
@@ -2137,6 +2138,7 @@ async fn section3_multi_account_locks_fees_disconnected_gaps_and_edge_cases() {
             size_unit: "shares".to_string(),
             increment: Some(1.0),
             include_fees: true,
+            gross_only_if_fees_missing: true,
             account_constraints: vec![
                 SizingAccountConfig {
                     account_id: "acct_x".to_string(),
@@ -2159,16 +2161,65 @@ async fn section3_multi_account_locks_fees_disconnected_gaps_and_edge_cases() {
         "SGD",
         "en",
     );
-    assert_eq!(ps_ties.status, "feasible");
-    let rec_t = ps_ties.recommended_point.as_ref().unwrap();
+    assert_eq!(ps_ties_gross.proof_status, "gross_only_estimate");
+    assert!(!ps_ties_gross.confirmable);
+    assert!(ps_ties_gross.multi_market_test_offer.is_none());
+    let rec_t = ps_ties_gross.recommended_point.as_ref().unwrap();
     assert!(
         !rec_t.tied_account_splits.is_empty(),
-        "Ties should be disclosed"
+        "Gross-only ties should be disclosed"
     );
     assert!(
         rec_t.fee_summary.as_ref().unwrap().gross_only_preview,
-        "Missing fee schedule -> gross-only preview"
+        "Missing fee schedule with opt-in -> gross-only preview"
     );
+    assert!(!rec_t.fee_summary.as_ref().unwrap().fee_schedule_complete);
+    assert!(!rec_t.confirmable);
+
+    // Known equal fees (S$1 fixed on both Acct X and Acct Y) -> verified_pass, confirmable, ties preserved!
+    let ps_ties_known = compute_feasible_position_size(
+        &sh_runs,
+        &mat,
+        &rules,
+        &PositionSizingRequest {
+            ticker: Some("PLTR".to_string()),
+            proceeds_ticker: Some("CASH-USD".to_string()),
+            size_unit: "shares".to_string(),
+            increment: Some(1.0),
+            include_fees: true,
+            account_constraints: vec![
+                SizingAccountConfig {
+                    account_id: "acct_x".to_string(),
+                    account_label: Some("Acct X".to_string()),
+                    total_shares: 150.0,
+                    fee_fixed_reporting: Some(1.0),
+                    unit_price_reporting: Some(100.0),
+                    ..Default::default()
+                },
+                SizingAccountConfig {
+                    account_id: "acct_y".to_string(),
+                    account_label: Some("Acct Y".to_string()),
+                    total_shares: 150.0,
+                    fee_fixed_reporting: Some(1.0),
+                    unit_price_reporting: Some(100.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        None,
+        "SGD",
+        "en",
+    );
+    assert_eq!(ps_ties_known.status, "feasible");
+    assert_eq!(ps_ties_known.proof_status, "verified_pass");
+    assert!(ps_ties_known.confirmable);
+    let rec_tk = ps_ties_known.recommended_point.as_ref().unwrap();
+    assert!(
+        !rec_tk.tied_account_splits.is_empty(),
+        "Known equal-fee ties must be preserved"
+    );
+    assert!(rec_tk.fee_summary.as_ref().unwrap().fee_schedule_complete);
 
     // 5h. Unknown active rule kind MUST fail closed (never pass!)
     let unknown_rule = ComparisonThresholdRule {
@@ -2406,7 +2457,10 @@ async fn section4_preview_binding_nl_followups_http_and_mcp_parity() {
         diag["structuredContent"]["resource_version"],
         ANALYSIS_WIDGET_RESOURCE_VERSION
     );
-    assert_eq!(ANALYSIS_CATALOG_VERSION, "2026-12-15.phase79.v1");
+    assert!(
+        ANALYSIS_CATALOG_VERSION >= "2026-12-15.phase79.v1",
+        "Expected catalog >= phase79.v1, got {ANALYSIS_CATALOG_VERSION}"
+    );
 
     // 6b. Follow-up 1 (HTTP): "How many whole shares would meet both limits after fees? Keep my retirement account locked. Preview only."
     let f1_res = app
@@ -2767,3 +2821,5 @@ async fn serve_phase79_real_server_for_browser_qa() {
     )
     .await;
 }
+
+mod phase80_regressions;

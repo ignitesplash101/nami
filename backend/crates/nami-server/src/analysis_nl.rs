@@ -1680,12 +1680,91 @@ fn parse_sizing_preview_value(norm: &str, lower: &str, size_unit: &str) -> Optio
 /// "How many whole shares would meet both limits after fees? Keep my retirement account locked.",
 /// "Why does 28 fail? Show 28, 29 and 30 side by side. What if only ten-share lots are allowed?",
 /// "反発時の上限だけを360シンガポールドルに変更して。手数料込みで、何株なら条件を満たす？まだ再実行しないで。").
+fn parse_small_number_word_or_digits(s: &str) -> Option<f64> {
+    let lower = s.to_ascii_lowercase();
+    for tok in lower.split(|c: char| !c.is_alphanumeric() && c != '.') {
+        if tok.is_empty() {
+            continue;
+        }
+        if let Ok(v) = tok.parse::<f64>() {
+            if v.is_finite() && v > 0.0 {
+                return Some(v);
+            }
+        }
+        let word_v = match tok {
+            "one" => Some(1.0),
+            "two" => Some(2.0),
+            "three" => Some(3.0),
+            "four" => Some(4.0),
+            "five" => Some(5.0),
+            "six" => Some(6.0),
+            "seven" => Some(7.0),
+            "eight" => Some(8.0),
+            "nine" => Some(9.0),
+            "ten" => Some(10.0),
+            _ => None,
+        };
+        if word_v.is_some() {
+            return word_v;
+        }
+    }
+    None
+}
+
+/// Detect read-only account inventory / remaining shares / follow-up extra trim questions
+/// (e.g., "How many shares are left in each account, and can I trim another two?" or
+/// "各口座に何株残っていますか？あと2株減らせますか？") BEFORE `parse_sizing_request`
+/// catches "how many shares"!
+fn detect_account_inventory_prompt(norm: &str, lower: &str) -> Option<Option<f64>> {
+    let asks_inventory = lower.contains("how many shares are left")
+        || lower.contains("shares are left")
+        || lower.contains("shares left in each account")
+        || lower.contains("shares remaining")
+        || lower.contains("remaining shares")
+        || lower.contains("unlocked shares")
+        || lower.contains("available shares left")
+        || lower.contains("what is left in each account")
+        || norm.contains("残株数")
+        || norm.contains("何株残")
+        || norm.contains("口座ごとの残")
+        || norm.contains("各口座に何株")
+        || norm.contains("アンロック株");
+    if !asks_inventory {
+        return None;
+    }
+    let extra_trim = if let Some(idx) = lower
+        .find("trim another ")
+        .or_else(|| lower.find("sell another "))
+        .or_else(|| lower.find("cut another "))
+        .or_else(|| lower.find("reduce by another "))
+    {
+        let tail = &lower[idx..];
+        parse_small_number_word_or_digits(tail)
+    } else if let Some(idx) = norm.find("あと") {
+        let tail = &norm[idx + "あと".len()..];
+        let digits: String = tail
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        digits
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    };
+    Some(extra_trim)
+}
+
 pub fn parse_sizing_request(
     norm: &str,
     lower: &str,
     tickers: &[String],
     use_existing_runs_only: bool,
 ) -> Option<PositionSizingRequest> {
+    if detect_account_inventory_prompt(norm, lower).is_some() {
+        return None;
+    }
     let compare_sizes = parse_compare_sizes(norm, lower);
     let lot_size = parse_lot_size(norm, lower);
     let asks_sizing = lower.contains("what range of")
@@ -1698,9 +1777,19 @@ pub fn parse_sizing_request(
         || lower.contains("smallest whole share")
         || lower.contains("minimum trim")
         || lower.contains("largest trim")
+        || lower.contains("largest change")
+        || lower.contains("most protection")
+        || lower.contains("most sell-off protection")
+        || lower.contains("most downside protection")
+        || lower.contains("maximum sell-off protection")
+        || lower.contains("maximum protection")
+        || lower.contains("maximize protection")
+        || lower.contains("lowest rebound cost")
+        || lower.contains("least rebound cost")
         || lower.contains("what trim size")
         || lower.contains("which trim size")
         || lower.contains("what position size")
+        || lower.contains("which change gives")
         || lower.contains("which sizes meet")
         || lower.contains("sizes that meet")
         || lower.contains("meets all my limits")
@@ -1712,6 +1801,7 @@ pub fn parse_sizing_request(
         || lower.contains("increments of ")
         || lower.contains("in steps of ")
         || lower.contains("step size ")
+        || lower.starts_with("preview ")
         || lot_size.is_some()
         || !compare_sizes.is_empty()
         || norm.contains("どの範囲の削減")
@@ -1720,6 +1810,10 @@ pub fn parse_sizing_request(
         || norm.contains("最小の変更")
         || norm.contains("最小の削減")
         || norm.contains("最小サイズ")
+        || norm.contains("保護が最大")
+        || norm.contains("下落保護が最大")
+        || norm.contains("最も保護")
+        || norm.contains("反発コスト最小")
         || norm.contains("条件をすべて満たすサイズ")
         || norm.contains("条件を満たす範囲")
         || norm.contains("何株なら")
@@ -1781,15 +1875,29 @@ pub fn parse_sizing_request(
             "shares" => (Some(1.0), None),
             "lots" => (Some(1.0), None),
             "pct_of_holding" | "weight_pp" => (Some(0.01), None),
-            // Cash without an explicit increment leaves increment as None so analysis_sizing.rs
-            // defaults explicitly to S$0.01 (never discarding an explicit S$500 / S$100 / S$50!).
             _ => (None, None),
         },
     };
 
-    let objective = if lower.contains("largest trim")
-        || lower.contains("largest change")
+    let objective = if lower.contains("most protection")
+        || lower.contains("most sell-off protection")
+        || lower.contains("most downside protection")
         || lower.contains("maximum sell-off protection")
+        || lower.contains("maximum protection")
+        || lower.contains("maximize protection")
+        || norm.contains("保護が最大")
+        || norm.contains("下落保護が最大")
+        || norm.contains("最も保護")
+    {
+        "max_selloff_protection"
+    } else if lower.contains("lowest rebound cost")
+        || lower.contains("least rebound cost")
+        || lower.contains("minimize rebound cost")
+        || norm.contains("反発コスト最小")
+    {
+        "min_rebound_cost"
+    } else if lower.contains("largest trim")
+        || lower.contains("largest change")
         || norm.contains("最大の削減")
     {
         "largest_change"
@@ -1828,6 +1936,11 @@ pub fn parse_sizing_request(
         || norm.contains("手数料込み")
         || norm.contains("手数料後")
         || norm.contains("手数料を含め");
+    let gross_only_if_fees_missing =
+        lower.contains("gross-only") || lower.contains("gross only") || norm.contains("グロスのみ");
+    let weight_only_research = lower.contains("weight-only research")
+        || lower.contains("weight only research")
+        || norm.contains("ウェイト専用リサーチ");
 
     let locked_accounts = parse_locked_accounts(norm, lower);
     let preview_size = parse_sizing_preview_value(norm, lower, size_unit);
@@ -1838,6 +1951,11 @@ pub fn parse_sizing_request(
         .cloned();
     let proceeds_ticker = if lower.contains("cash-usd") || lower.contains("usd cash") {
         Some("CASH-USD".to_string())
+    } else {
+        None
+    };
+    let size_currency = if size_unit == "cash" {
+        extract_currency(norm)
     } else {
         None
     };
@@ -1862,8 +1980,10 @@ pub fn parse_sizing_request(
         compare_sizes,
         client_tab_id: None,
         preview_id: None,
-        gross_only_if_fees_missing: false,
+        gross_only_if_fees_missing,
         invalid_increment_error,
+        size_currency,
+        weight_only_research,
     })
 }
 
@@ -3303,6 +3423,20 @@ pub fn parse_analysis_prompt(
         base.kind = AnalysisActionKind::QuoteReviewCost;
         base.quote_only = true;
         base.summary = "Return $0 preflight cost quote and remaining budget without dispatching any paid model call.".to_string();
+        return base;
+    }
+
+    // 0b-3.4. Read-only account share inventory & optional additional-trim feasibility check
+    // ("How many shares are left in each account, and can I trim another two?") — 0 new runs!
+    if let Some(extra_trim) = detect_account_inventory_prompt(&norm, &lower) {
+        base.kind = AnalysisActionKind::ExplainAccountInventory;
+        base.position_edit_ticker = tickers
+            .iter()
+            .find(|t| !t.to_ascii_uppercase().starts_with("CASH"))
+            .cloned();
+        base.position_edit_amount = extra_trim;
+        base.use_existing_runs_only = true;
+        base.summary = "Inspect per-account remaining/locked/unlocked shares and check follow-up trim feasibility without creating runs ($0).".to_string();
         return base;
     }
 

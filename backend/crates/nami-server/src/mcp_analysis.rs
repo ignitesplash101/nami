@@ -244,7 +244,36 @@ fn threshold_mutation_schema() -> Value {
     })
 }
 
+fn sizing_account_constraints_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "account_id": { "type": "string" },
+                "account_label": { "type": "string" },
+                "tax_wrapper": { "type": "string" },
+                "instrument_id": { "type": "string" },
+                "total_shares": { "type": "number" },
+                "locked_shares": { "type": "number" },
+                "locked": { "type": "boolean" },
+                "excluded": { "type": "boolean" },
+                "step_shares": { "type": "number" },
+                "fee_fixed_reporting": { "type": "number" },
+                "fee_bps": { "type": "number" },
+                "unit_price_reporting": { "type": "number" },
+                "allow_fractional": { "type": "boolean" },
+                "cash_available_reporting": { "type": "number" },
+                "fee_currency": { "type": "string" },
+                "unit_price_currency": { "type": "string" }
+            },
+            "required": ["account_id", "total_shares"]
+        }
+    })
+}
+
 fn sizing_request_schema() -> Value {
+    let accts_schema = sizing_account_constraints_schema();
     json!({
         "type": "object",
         "description": "Authoritative deterministic feasible position-sizing request over a single holding + cash proceeds sleeve, supporting exact discrete units, per-account locks, lot steps, explicit fees, disconnected intervals, and side-by-side neighbor checks.",
@@ -267,28 +296,9 @@ fn sizing_request_schema() -> Value {
             "client_tab_id": { "type": "string" },
             "preview_id": { "type": "string" },
             "gross_only_if_fees_missing": { "type": "boolean", "default": false },
-            "account_constraints": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "account_id": { "type": "string" },
-                        "account_label": { "type": "string" },
-                        "tax_wrapper": { "type": "string" },
-                        "instrument_id": { "type": "string" },
-                        "total_shares": { "type": "number" },
-                        "locked_shares": { "type": "number" },
-                        "locked": { "type": "boolean" },
-                        "excluded": { "type": "boolean" },
-                        "step_shares": { "type": "number" },
-                        "fee_fixed_reporting": { "type": "number" },
-                        "fee_bps": { "type": "number" },
-                        "unit_price_reporting": { "type": "number" },
-                        "allow_fractional": { "type": "boolean" }
-                    },
-                    "required": ["account_id", "total_shares"]
-                }
-            }
+            "size_currency": { "type": "string", "description": "Optional currency pinning cash-unit sizing inputs across FX switches." },
+            "weight_only_research": { "type": "boolean", "default": false, "description": "Explicit opt-in for non-executable weight-only research on a quantity book." },
+            "account_constraints": accts_schema
         }
     })
 }
@@ -653,7 +663,7 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": rerun_analysis_properties(),
-                "required": ["run_id", "mode"]
+                "required": ["mode"]
             },
             "_meta": ui_tool_meta("Running quantitative engine...", "Updated analysis ready")
         }),
@@ -1017,6 +1027,10 @@ pub async fn dispatch_interactive_analysis_tool(
                 "preview_id": resp.preview_id,
                 "preview_digest": resp.preview_digest,
                 "predicted_vs_actual": resp.predicted_vs_actual,
+                "verification_status": resp.verification_status,
+                "verification_summary": resp.verification_summary,
+                "partial_failures": resp.partial_failures,
+                "original_comparison_id": resp.original_comparison_id,
                 "clarification": resp.clarification,
                 "cost_quote": resp.cost_quote,
                 "actual_cost_usd": resp.actual_cost_usd,
@@ -1469,17 +1483,46 @@ pub async fn dispatch_interactive_analysis_tool(
                         "chart_spec": primary,
                         "comparison": c,
                         "open_in_nami_url": open_url,
+                        "verification_status": outcome.verification_status,
+                        "verification_summary": outcome.verification_summary,
+                        "predicted_vs_actual": outcome.predicted_vs_actual,
+                        "partial_failures": outcome.partial_failures,
                     })
                 });
+                let mut text = outcome.summary_markdown;
+                if let Some(ref c) = outcome.new_comparison {
+                    let primary = c.holdings_chart.as_ref().unwrap_or(&c.chart);
+                    text.push_str("\n\n");
+                    text.push_str(&format_chart_markdown_table(primary, &open_url));
+                }
+                let created_runs_summary: Vec<Value> = outcome
+                    .created_runs
+                    .iter()
+                    .map(|r| {
+                        let prov = r.sizing_provenance();
+                        json!({
+                            "run_id": r.run_id,
+                            "parent_run_id": r.parent_run_id,
+                            "branch_label": r.branch_label,
+                            "holdings_basis": r.holdings_basis,
+                            "holdings_weights": r.holdings_weights,
+                            "resolved_position_count": r.resolved_positions.len(),
+                            "sizing_provenance": prov,
+                        })
+                    })
+                    .collect();
                 return Ok(AnalysisMcpOutcome {
-                    text: outcome.summary_markdown,
+                    text,
                     structured: json!({
                         "operation_kind": "branch",
                         "original_comparison_id": outcome.original_comparison_id,
                         "preview_id": outcome.preview_id,
                         "preview_digest": outcome.preview_digest,
                         "created_run_ids": outcome.created_runs.iter().map(|r| &r.run_id).collect::<Vec<_>>(),
+                        "created_runs": created_runs_summary,
                         "predicted_vs_actual": outcome.predicted_vs_actual,
+                        "verification_status": outcome.verification_status,
+                        "verification_summary": outcome.verification_summary,
                         "idempotent_hits": outcome.idempotent_hits,
                         "partial_failures": outcome.partial_failures,
                         "new_comparison": outcome.new_comparison.as_ref().map(|c| compact_comparison_structured(c, &open_url)),
@@ -2082,6 +2125,15 @@ pub async fn dispatch_interactive_analysis_tool(
                     "strict_step_grid_validation",
                     "full_universe_max_regret",
                     "predicted_vs_actual_verification",
+                    "honest_verification_status",
+                    "after_fee_objective_scoring",
+                    "missing_fee_fail_closed",
+                    "valuation_positions_mark_resolution",
+                    "mark_mismatch_blocking",
+                    "account_level_funding_check",
+                    "lcm_step_lot_intersection",
+                    "durable_preview_recovery",
+                    "reloaded_child_account_inventory",
                     "tab_isolated_previews",
                     "borderline_sub_cent_precision",
                     "settings_version_conflict_409",

@@ -22,7 +22,8 @@ use serde_json::Value;
 use crate::analysis_matrix::{
     build_distinguishable_labels_with_ref, build_matched_matrix_with_context,
     build_multi_case_headline_markdown, build_ranking_summary_with_ref,
-    holdings_economically_equal, shocks_economically_equal, ThresholdEvalContext,
+    holdings_economically_equal, run_net_pnl_pct_and_rep, shocks_economically_equal,
+    ThresholdEvalContext,
 };
 use crate::analysis_service::{
     build_chart_spec_for_run, build_provenance, format_factor_val, format_money,
@@ -1636,12 +1637,10 @@ fn compute_ordered_comparison_inner(
         .unwrap_or_default();
     let threshold_evaluation = matrix.as_ref().and_then(|m| m.threshold_evaluation.clone());
 
-    let pnl_a = run_total_pnl(baseline);
-    let pnl_b = run_total_pnl(target);
+    let (pnl_a, rep_a) = run_net_pnl_pct_and_rep(baseline, &ccy);
+    let (pnl_b, rep_b) = run_net_pnl_pct_and_rep(target, &ccy);
     let nav_a = run_nav_in_ccy(baseline, &ccy);
     let nav_b = run_nav_in_ccy(target, &ccy);
-    let rep_a = pnl_a.zip(nav_a).map(|(p, n)| p * n);
-    let rep_b = pnl_b.zip(nav_b).map(|(p, n)| p * n);
     let delta_pct_opt = pnl_a.zip(pnl_b).map(|(a, b)| b - a);
     let delta_pct = delta_pct_opt.unwrap_or(0.0);
     let delta_rep = match (rep_a, rep_b) {
@@ -2007,6 +2006,9 @@ fn compute_ordered_comparison_inner(
 
     // Compute deterministic feasible position sizing whenever explicitly requested OR
     // whenever a matched matrix has active user-defined threshold rules ($0, pure pinned arithmetic).
+    let has_confirmed_sizing_children = full_ordered_set
+        .iter()
+        .any(|r| r.sizing_provenance().is_some());
     let mut position_sizing = if let Some(ref m) = matrix {
         if let Some(ref sreq) = opts.sizing_request {
             Some(Box::new(compute_feasible_position_size(
@@ -2018,7 +2020,7 @@ fn compute_ordered_comparison_inner(
                 &ccy,
                 lang,
             )))
-        } else if !opts.threshold_rules.is_empty() {
+        } else if !opts.threshold_rules.is_empty() && !has_confirmed_sizing_children {
             let default_req = PositionSizingRequest::default();
             let res = compute_feasible_position_size(
                 full_ordered_set,
@@ -2138,12 +2140,18 @@ fn compute_ordered_comparison_inner(
     } else {
         String::new()
     };
-    let sizing_query = opts
-        .sizing_request
-        .as_ref()
-        .and_then(|s| s.preview_size)
-        .map(|v| format!("&size_preview={v:.4}"))
-        .unwrap_or_default();
+    let mut sizing_query = String::new();
+    if let Some(ref s) = opts.sizing_request {
+        if let Some(v) = s.preview_size {
+            sizing_query.push_str(&format!("&size_preview={v:.4}"));
+        }
+        if !s.size_unit.is_empty() && s.size_unit != "pct_of_holding" {
+            sizing_query.push_str(&format!("&size_unit={}", s.size_unit));
+        }
+        if let Some(ref pid) = s.preview_id {
+            sizing_query.push_str(&format!("&preview_id={pid}"));
+        }
+    }
     for ch in [&mut holdings_chart, &mut factors_chart] {
         ch.compared_run_ids = ordered_run_ids.clone();
         if !runs_query.is_empty() {
@@ -2478,6 +2486,7 @@ fn compute_ordered_comparison_inner(
             .as_deref()
             .and_then(|p| p.preview_digest.clone()),
         active_sizing_request: opts.sizing_request.clone(),
+        persisted_previews: Vec::new(),
         created_at: now,
         updated_at: now,
     };

@@ -45,7 +45,8 @@ import {
   type MissingCaseOffer,
   type MultiMarketTestOffer,
   type SelectionContext,
-  type SensitivityHeatmapCell
+  type SensitivityHeatmapCell,
+  type SizingVerificationReport
 } from "./askApi";
 import type { ScenarioResult } from "../types";
 
@@ -181,6 +182,7 @@ export function AskNamiDock({
   const [localDiags, setLocalDiags] = useState<DeterministicDiagnostic[] | null>(null);
   const [pendingQuote, setPendingQuote] = useState<AnalysisCostQuote | null>(null);
   const [activeReview, setActiveReview] = useState<AnalysisReviewRecord | null>(null);
+  const [lastVerificationReport, setLastVerificationReport] = useState<SizingVerificationReport | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [dockWidth, setDockWidth] = useState(440);
 
@@ -567,8 +569,13 @@ export function AskNamiDock({
         (curCmp.persisted_view?.sort_metric as "smallest_loss" | "largest_loss" | "signed_pnl" | null) ??
         null,
       reference_run_id: curCmp.reference_run_id ?? curCmp.persisted_view?.reference_run_id ?? null,
-      threshold_rules:
-        curCmp.threshold_evaluation?.rules ?? curCmp.persisted_view?.threshold_rules ?? undefined,
+      threshold_rules: curCmp.comparison_id
+        ? undefined
+        : curCmp.threshold_evaluation?.rules ?? curCmp.persisted_view?.threshold_rules ?? undefined,
+      sizing_request: curCmp.position_sizing?.active_request
+        ? { ...curCmp.position_sizing.active_request, client_tab_id: tabIdRef.current }
+        : null,
+      client_tab_id: tabIdRef.current,
       persist: false,
       language: lang
     })
@@ -788,6 +795,18 @@ export function AskNamiDock({
         resp.charts && resp.charts.length > 0 ? resp.charts : resp.chart ? [resp.chart] : activeCharts;
       setActiveCharts(nextCharts);
       setActiveChartIdx(0);
+      if (resp.verification_status) {
+        setLastVerificationReport({
+          verification_status: resp.verification_status,
+          verification_summary: resp.verification_summary ?? resp.answer_markdown,
+          predicted_vs_actual: resp.predicted_vs_actual ?? [],
+          partial_failures: resp.partial_failures ?? [],
+          original_comparison_id: resp.original_comparison_id ?? null,
+          currency: resp.reporting_currency
+        });
+      } else if (resp.comparison?.position_sizing) {
+        setLastVerificationReport(null);
+      }
       if (resp.review) setActiveReview(resp.review);
       if (resp.cost_quote && !resp.review) setPendingQuote(resp.cost_quote);
       setPrompt("");
@@ -1091,6 +1110,11 @@ export function AskNamiDock({
           br?.threshold_evaluation?.rules ??
           activeComparison?.persisted_view?.threshold_rules ??
           undefined;
+    const inheritedSizing =
+      change.sizingRequest ??
+      (change.currency && activeComparison?.position_sizing?.active_request
+        ? activeComparison.position_sizing.active_request
+        : null);
     try {
       const cmp = await compareAnalysesApi(
         {
@@ -1107,10 +1131,13 @@ export function AskNamiDock({
           swap: Boolean(change.swap),
           comparison_mode: nextMode,
           sort_metric: nextMetric,
-          threshold_rules: change.thresholdMutation ? undefined : nextRules,
+          threshold_rules:
+            change.thresholdMutation || (activeComparison?.comparison_id && change.thresholdRules === undefined)
+              ? undefined
+              : nextRules,
           threshold_mutation: change.thresholdMutation ?? null,
-          sizing_request: change.sizingRequest
-            ? { ...change.sizingRequest, client_tab_id: tabIdRef.current }
+          sizing_request: inheritedSizing
+            ? { ...inheritedSizing, client_tab_id: tabIdRef.current }
             : null,
           expected_settings_version: change.expectedSettingsVersion ?? null,
           client_tab_id: tabIdRef.current,
@@ -1233,6 +1260,16 @@ export function AskNamiDock({
       }
       if (res.new_comparison) {
         applyComparisonResponse(res.new_comparison, false, true);
+      }
+      if (res.verification_status || (res.predicted_vs_actual && res.predicted_vs_actual.length > 0)) {
+        setLastVerificationReport({
+          verification_status: res.verification_status ?? "verified",
+          verification_summary: res.verification_summary ?? res.summary_markdown ?? null,
+          predicted_vs_actual: res.predicted_vs_actual ?? [],
+          partial_failures: res.partial_failures ?? [],
+          original_comparison_id: res.original_comparison_id ?? null,
+          currency: res.new_comparison?.reporting_currency ?? pinnedCurrency
+        });
       }
       const mismatches = (res.predicted_vs_actual ?? []).filter((r) => !r.within_tolerance && r.note);
       if (mismatches.length > 0) {
@@ -1548,6 +1585,8 @@ export function AskNamiDock({
             spec={activeChart}
             analysisId={activeThread?.analysis_id ?? null}
             comparison={activeComparison}
+            verificationReport={lastVerificationReport}
+            busy={busy}
             compact={!isDesktop || dockWidth < 430}
             selectedMarkId={activeSelection?.id ?? null}
             onSelectMark={(sel) => setActiveSelection(sel)}

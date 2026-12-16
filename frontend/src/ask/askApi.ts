@@ -294,6 +294,9 @@ export interface SizingAccountConfig {
   fee_bps?: number | null;
   unit_price_reporting?: number | null;
   allow_fractional?: boolean;
+  cash_available_reporting?: number | null;
+  fee_currency?: string | null;
+  unit_price_currency?: string | null;
 }
 
 export interface SizingAccountLeg {
@@ -312,6 +315,8 @@ export interface SizingAccountLeg {
   net_cash_delta_reporting: number;
   used: boolean;
   locked_reason?: string | null;
+  cash_available_reporting?: number | null;
+  fee_known?: boolean;
 }
 
 export interface SizingFeeSummary {
@@ -337,6 +342,30 @@ export interface MultiMarketPredictedVsActualRow {
   discrepancy_reporting?: number | null;
   within_tolerance: boolean;
   note?: string | null;
+  currency?: string | null;
+  predicted_gross_delta_reporting?: number | null;
+  actual_gross_delta_reporting?: number | null;
+  explicit_fee_reporting?: number | null;
+  tolerance_reporting?: number | null;
+  status?:
+    | "verified"
+    | "discrepancy"
+    | "limit_flipped"
+    | "missing_prediction"
+    | "failed"
+    | string;
+  limit_flipped?: boolean;
+  cause?: string | null;
+  recovery_action?: string | null;
+}
+
+export interface SizingVerificationReport {
+  verification_status: string;
+  verification_summary?: string | null;
+  predicted_vs_actual: MultiMarketPredictedVsActualRow[];
+  partial_failures: string[];
+  original_comparison_id?: string | null;
+  currency?: string | null;
 }
 
 export interface PositionSizingRequest {
@@ -365,6 +394,8 @@ export interface PositionSizingRequest {
   client_tab_id?: string | null;
   preview_id?: string | null;
   gross_only_if_fees_missing?: boolean;
+  size_currency?: string | null;
+  weight_only_research?: boolean;
 }
 
 export interface PositionSizingPreconditionCheck {
@@ -440,6 +471,8 @@ export interface SizingCandidatePoint {
   blocked_reason?: string | null;
   preview_id?: string | null;
   preview_digest?: string | null;
+  fee_known_for_all_used_accounts?: boolean;
+  objective_score?: number | null;
 }
 
 export interface SizingRelaxationSuggestion {
@@ -491,6 +524,8 @@ export interface MultiMarketTestOffer {
   fee_summary?: SizingFeeSummary | null;
   predicted_effects_by_parent?: Record<string, number>;
   expires_at?: string | null;
+  currency?: string | null;
+  account_plan_digest?: string | null;
 }
 
 export interface SizingInterval {
@@ -546,6 +581,11 @@ export interface PositionSizingResult {
   preview_id?: string | null;
   preview_digest?: string | null;
   confirmable?: boolean;
+  active_request?: PositionSizingRequest | null;
+  non_monotonic_note?: string | null;
+  data_completeness?: string | null;
+  account_feasibility?: string | null;
+  work_steps_evaluated?: number | null;
   warnings: string[];
 }
 
@@ -1148,6 +1188,10 @@ export interface AskAnalysisResponse {
   preview_id?: string | null;
   preview_digest?: string | null;
   predicted_vs_actual?: MultiMarketPredictedVsActualRow[];
+  verification_status?: string | null;
+  verification_summary?: string | null;
+  partial_failures?: string[];
+  original_comparison_id?: string | null;
   clarification?: ClarificationPrompt | null;
   cost_quote?: AnalysisCostQuote | null;
   actual_cost_usd: number;
@@ -1358,7 +1402,7 @@ export async function compareAnalysesApi(
 
 export async function rerunAnalysisApi(
   payload: {
-    run_id: string;
+    run_id?: string | null;
     mode:
       | "replay"
       | "branch"
@@ -1410,6 +1454,8 @@ export async function rerunAnalysisApi(
   new_comparison?: AnalysisComparisonResponse | null;
   created_runs?: AnalysisRunRecord[];
   predicted_vs_actual?: MultiMarketPredictedVsActualRow[];
+  verification_status?: string | null;
+  verification_summary?: string | null;
   idempotent_hits?: number;
   partial_failures?: string[];
   actual_cost_usd?: number;

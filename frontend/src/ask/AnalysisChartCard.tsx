@@ -14,6 +14,7 @@ import type {
   PositionSizingRequest,
   SelectionContext,
   SensitivityHeatmapCell,
+  SizingVerificationReport,
   ThresholdRuleMutation,
   WaterfallBarPoint
 } from "./askApi";
@@ -158,6 +159,8 @@ export function AnalysisChartCard({
   spec,
   analysisId,
   comparison = null,
+  verificationReport = null,
+  busy = false,
   compact = false,
   selectedMarkId,
   onSelectMark,
@@ -173,6 +176,8 @@ export function AnalysisChartCard({
   spec: AnalysisChartSpec;
   analysisId?: string | null;
   comparison?: AnalysisComparisonResponse | null;
+  verificationReport?: SizingVerificationReport | null;
+  busy?: boolean;
   compact?: boolean;
   selectedMarkId?: string | null;
   onSelectMark?: (sel: ChartSelectionEvent) => void;
@@ -201,6 +206,8 @@ export function AnalysisChartCard({
   const [multiSubView, setMultiSubView] = useState<"matrix" | "ranked" | "bars">("matrix");
   const [selectedBoundSide, setSelectedBoundSide] = useState<"lower" | "upper" | null>(null);
   const [previewSizeVal, setPreviewSizeVal] = useState<number | null>(null);
+  const [previewInputRaw, setPreviewInputRaw] = useState<string>("");
+  const [previewInputInvalid, setPreviewInputInvalid] = useState<string | null>(null);
   const [showTestSizePreview, setShowTestSizePreview] = useState(false);
   const previewTimerRef = useRef<number | null>(null);
 
@@ -219,7 +226,10 @@ export function AnalysisChartCard({
       activeSizing?.recommended_point?.size_value ??
       activeSizing?.discrete_min ??
       null;
+    const dec = sizeStepDecimals(activeSizing?.increment && activeSizing.increment > 0 ? activeSizing.increment : 0.01) || 2;
     setPreviewSizeVal(defVal);
+    setPreviewInputRaw(defVal != null ? String(Number(defVal.toFixed(dec))) : "");
+    setPreviewInputInvalid(null);
     setSelectedBoundSide(null);
     setShowTestSizePreview(false);
   }, [
@@ -1094,14 +1104,18 @@ export function AnalysisChartCard({
                   formatSizeUnitValue(v, unit, stepOverride ?? inc, ccy, lang);
                 const unitHint = sizeUnitInputHint(unit, ccy, lang);
 
-                // Trigger read-only server validation ($0, persist: false) whenever the user edits preview size
+                // Trigger read-only server validation ($0, persist: false) preserving active_request & selected unit!
                 const requestServerPreview = (nextVal: number, immediate: boolean) => {
+                  const dec = sizeStepDecimals(inc) || 2;
                   setPreviewSizeVal(nextVal);
+                  setPreviewInputRaw(String(Number(nextVal.toFixed(dec))));
+                  setPreviewInputInvalid(null);
                   setShowTestSizePreview(false);
                   if (!onChangeComparisonView) return;
                   const dispatch = () => {
                     onChangeComparisonView({
                       sizingRequest: {
+                        ...(ps.active_request ?? {}),
                         ticker: ps.ticker,
                         proceeds_ticker: ps.proceeds_ticker,
                         size_unit: unit,
@@ -1129,6 +1143,8 @@ export function AnalysisChartCard({
                   ps.disconnected_intervals && ps.disconnected_intervals.length > 0
                     ? ps.disconnected_intervals
                     : ps.intervals ?? [];
+                // Strictly bind displayed candidate metrics, fees, and account legs to the synced candidate
+                // (never silently fall back to `recommended_point` when previewing another size!).
                 const displayPt = matchedServerPt;
                 const refEffects =
                   displayPt?.per_market_effects ??
@@ -1136,9 +1152,91 @@ export function AnalysisChartCard({
                   ps.recommended_point?.per_market_effects ??
                   [];
                 const pvFeasible = displayPt ? displayPt.feasible : false;
-                const feeSummary = displayPt?.fee_summary ?? ps.recommended_point?.fee_summary ?? null;
-                const accountLegs = displayPt?.account_legs ?? ps.recommended_point?.account_legs ?? [];
-                const tiedSplits = displayPt?.tied_account_splits ?? ps.recommended_point?.tied_account_splits ?? [];
+                const feeSummary = displayPt?.fee_summary ?? null;
+                const accountLegs = displayPt?.account_legs ?? [];
+                const tiedSplits = displayPt?.tied_account_splits ?? [];
+
+                const offerExpired = Boolean(
+                  serverOffer?.expires_at && Number.isFinite(Date.parse(serverOffer.expires_at)) && Date.parse(serverOffer.expires_at) <= Date.now()
+                );
+                const canConfirm = Boolean(
+                  activeOffer &&
+                  ps.confirmable !== false &&
+                  displayPt?.confirmable !== false &&
+                  displayPt?.feasible &&
+                  activeOffer.child_market_plans.length > 0 &&
+                  !offerExpired &&
+                  !previewInputInvalid &&
+                  !busy
+                );
+                const confirmBlockedReason =
+                  previewInputInvalid ??
+                  (offerExpired
+                    ? lang === "ja"
+                      ? "プレビューの有効期限が切れました。再プレビューしてから確定してください。"
+                      : "Preview expired — re-preview before confirming."
+                    : displayPt?.blocked_reason ??
+                      serverOffer?.blocked_reason ??
+                      (feeSummary?.gross_only_preview
+                        ? lang === "ja"
+                          ? "手数料未設定のグロス試算のため、手数料控除後として確定できません。"
+                          : "Gross-only estimate without complete fees cannot be confirmed as an after-fee plan."
+                        : null));
+
+                const statusLabel =
+                  ps.status === "feasible"
+                    ? lang === "ja"
+                      ? "適合範囲あり"
+                      : "FEASIBLE RANGE"
+                    : ps.status === "infeasible"
+                      ? lang === "ja"
+                        ? "適合サイズなし"
+                        : "INFEASIBLE"
+                      : ps.status === "incomplete"
+                        ? lang === "ja"
+                          ? "データ不足・未確定"
+                          : "INCOMPLETE"
+                        : ps.status === "unsupported"
+                          ? lang === "ja"
+                            ? "対象外"
+                            : "UNSUPPORTED"
+                          : ps.status.toUpperCase();
+                const proofBadge = (() => {
+                  switch (ps.proof_status) {
+                    case "verified_pass":
+                      return lang === "ja" ? "完全検証済" : "Verified pass";
+                    case "proved_infeasible":
+                      return lang === "ja" ? "解なし証明済" : "Proved infeasible";
+                    case "gross_only_estimate":
+                      return lang === "ja" ? "グロス試算（確定不可）" : "Gross-only estimate";
+                    case "missing_data":
+                      return lang === "ja" ? "データ欠落" : "Missing data";
+                    case "incomplete_search":
+                      return lang === "ja" ? "探索上限到達（未完結）" : "Bounded incomplete search";
+                    default:
+                      return null;
+                  }
+                })();
+
+                const selloffEffects = (displayPt?.per_market_effects ?? []).filter(
+                  (e) =>
+                    e.market_regime === "loss" ||
+                    e.market_regime === "selloff" ||
+                    e.market_regime === "downturn"
+                );
+                const reboundEffects = (displayPt?.per_market_effects ?? []).filter(
+                  (e) =>
+                    e.market_regime === "gain" ||
+                    e.market_regime === "rebound" ||
+                    e.market_regime === "rally"
+                );
+                const leadBindingText =
+                  ps.lower_binding_constraint && ps.upper_binding_constraint
+                    ? `${ps.lower_binding_constraint.market_label} / ${ps.upper_binding_constraint.market_label}`
+                    : ps.lower_binding_constraint?.market_label ??
+                      ps.upper_binding_constraint?.market_label ??
+                      confirmBlockedReason ??
+                      (lang === "ja" ? "制約なし" : "None");
 
                 const selectedBound =
                   selectedBoundSide === "lower"
@@ -1167,26 +1265,27 @@ export function AnalysisChartCard({
                     <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                       <div style={{ fontSize: "0.78rem" }}>
                         <span
-                          className={`meta-pill ${ps.status === "feasible" ? "up" : ps.status === "infeasible" ? "down" : ""}`}
+                          className={`meta-pill ${ps.status === "feasible" ? "up" : ps.status === "infeasible" ? "down" : "warn"}`}
                           data-testid="sizing-status-pill"
                           style={{ marginRight: 6, fontWeight: 700 }}
                         >
-                          {ps.status === "feasible"
-                            ? lang === "ja"
-                              ? "適合範囲あり"
-                              : "FEASIBLE RANGE"
-                            : ps.status === "infeasible"
-                              ? lang === "ja"
-                                ? "適合サイズなし"
-                                : "INFEASIBLE"
-                              : ps.status.toUpperCase()}
+                          {statusLabel}
                         </span>
                         <strong>{ps.headline}</strong>
                       </div>
                       <div className="wm-inline-row" style={{ gap: 4, flexWrap: "wrap" }}>
-                        {feeSummary && (feeSummary.total_fee_reporting > 0 || feeSummary.gross_only_preview) ? (
+                        {proofBadge ? (
                           <span
-                            className={`meta-pill ${feeSummary.gross_only_preview ? "warn" : ""}`}
+                            className={`meta-pill ${ps.proof_status === "verified_pass" ? "up" : ps.proof_status === "proved_infeasible" ? "down" : "warn"}`}
+                            data-testid="sizing-proof-pill"
+                            style={{ fontSize: "0.66rem" }}
+                          >
+                            {proofBadge}
+                          </span>
+                        ) : null}
+                        {feeSummary ? (
+                          <span
+                            className={`meta-pill ${feeSummary.gross_only_preview || !feeSummary.fee_schedule_complete ? "warn" : ""}`}
                             data-testid="sizing-fee-pill"
                             style={{ fontSize: "0.67rem" }}
                           >
@@ -1194,9 +1293,13 @@ export function AnalysisChartCard({
                               ? lang === "ja"
                                 ? "手数料未設定（グロス試算）"
                                 : "Gross-only preview (no fee schedule)"
-                              : lang === "ja"
-                                ? `明示的手数料 ${formatSizeUnitValue(feeSummary.total_fee_reporting, "cash", 0.01, ccy, lang)}`
-                                : `Explicit fees ${formatSizeUnitValue(feeSummary.total_fee_reporting, "cash", 0.01, ccy, lang)}`}
+                              : !feeSummary.fee_schedule_complete
+                                ? lang === "ja"
+                                  ? "一部口座の手数料未設定"
+                                  : "Incomplete fee schedule"
+                                : lang === "ja"
+                                  ? `明示的手数料 ${formatSizeUnitValue(feeSummary.total_fee_reporting, "cash", 0.01, ccy, lang)}`
+                                  : `Explicit fees ${formatSizeUnitValue(feeSummary.total_fee_reporting, "cash", 0.01, ccy, lang)}`}
                           </span>
                         ) : null}
                         {ps.preview_id ? (
@@ -1213,6 +1316,78 @@ export function AnalysisChartCard({
                         </span>
                       </div>
                     </div>
+
+                    {/* Phase 80 EN/JA Lead Audit Summary Strip: Selected size, net protection, rebound cost, fees, binding constraint */}
+                    {displayPt ? (
+                      <div
+                        data-testid="sizing-lead-summary"
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fit, minmax(125px, 1fr))",
+                          gap: 6,
+                          padding: "6px 8px",
+                          borderRadius: 5,
+                          border: "1px solid var(--line)",
+                          background: "var(--surface-2)",
+                          fontSize: "0.71rem"
+                        }}
+                      >
+                        <div>
+                          <div className="muted">{lang === "ja" ? "選択サイズ" : "Selected size"}</div>
+                          <strong>{displayPt.size_display}</strong>
+                        </div>
+                        <div>
+                          <div className="muted">{lang === "ja" ? "手数料控除後・下落保護" : "Net sell-off protection"}</div>
+                          <strong>
+                            {selloffEffects.length > 0
+                              ? selloffEffects.map((e) => e.delta_display).join(" / ")
+                              : displayPt.per_market_effects[0]?.delta_display ?? "—"}
+                          </strong>
+                        </div>
+                        <div>
+                          <div className="muted">{lang === "ja" ? "手数料控除後・反発コスト" : "Net rebound cost"}</div>
+                          <strong>
+                            {reboundEffects.length > 0
+                              ? reboundEffects.map((e) => e.delta_display).join(" / ")
+                              : "—"}
+                          </strong>
+                        </div>
+                        <div>
+                          <div className="muted">{lang === "ja" ? "明示的手数料" : "Explicit fees"}</div>
+                          <strong>
+                            {feeSummary
+                              ? feeSummary.fee_schedule_complete
+                                ? formatSizeUnitValue(feeSummary.total_fee_reporting, "cash", 0.01, ccy, lang)
+                                : lang === "ja"
+                                  ? "未完結（要設定）"
+                                  : "Incomplete"
+                              : lang === "ja"
+                                ? "対象外"
+                                : "n/a"}
+                          </strong>
+                        </div>
+                        <div>
+                          <div className="muted">{lang === "ja" ? "決定制約" : "Binding constraint"}</div>
+                          <strong>{leadBindingText}</strong>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {ps.non_monotonic_note ? (
+                      <div
+                        className="wm-alert"
+                        role="note"
+                        data-testid="sizing-non-monotonic-note"
+                        style={{ fontSize: "0.72rem", padding: "5px 8px" }}
+                      >
+                        <strong>
+                          {lang === "ja"
+                            ? "大きな変更の方が保護額が減る理由: "
+                            : "Why a larger change can protect less: "}
+                        </strong>
+                        {ps.non_monotonic_note}
+                      </div>
+                    ) : null}
 
                     {ps.search_bound_note ? (
                       <div className="wm-alert" role="status" style={{ fontSize: "0.72rem", padding: "4px 7px" }}>
@@ -1483,20 +1658,38 @@ export function AnalysisChartCard({
                               min={0}
                               max={maxAxis}
                               step={inc}
-                              value={Number(pvVal.toFixed(sizeStepDecimals(inc) || 2))}
+                              value={previewInputRaw}
                               data-testid="sizing-preview-input"
+                              aria-invalid={previewInputInvalid ? "true" : undefined}
                               aria-label={
                                 lang === "ja"
                                   ? `プレビューサイズ (${unitHint})`
                                   : `Preview size (${unitHint})`
                               }
                               onChange={(e) => {
-                                const n = Number(e.target.value);
-                                if (Number.isFinite(n) && n >= 0) requestServerPreview(n, true);
+                                const raw = e.target.value;
+                                setPreviewInputRaw(raw);
+                                const trimmed = raw.trim();
+                                const n = Number(trimmed);
+                                if (trimmed === "" || !Number.isFinite(n) || n < 0) {
+                                  setPreviewInputInvalid(
+                                    lang === "ja"
+                                      ? `0以上の有効な数値 (${unitHint}) を入力してください。`
+                                      : `Enter a valid non-negative number (${unitHint}).`
+                                  );
+                                  setShowTestSizePreview(false);
+                                  return;
+                                }
+                                requestServerPreview(n, true);
                               }}
                               style={{ width: 88, padding: "2px 5px", fontSize: "0.74rem" }}
                             />
                           </label>
+                          {previewInputInvalid ? (
+                            <span role="alert" data-testid="sizing-input-error" className="meta-pill down" style={{ fontSize: "0.69rem" }}>
+                              {previewInputInvalid}
+                            </span>
+                          ) : null}
                           <input
                             type="range"
                             min={0}
@@ -1637,8 +1830,8 @@ export function AnalysisChartCard({
                           </table>
                         </TableScroll>
 
-                        {/* 5. Explicit Fee Summary & Per-Account Allocation Breakdown */}
-                        {feeSummary && (feeSummary.total_fee_reporting > 0 || feeSummary.gross_only_preview) ? (
+                        {/* 5. Explicit Fee Summary & Compact Before / Change / After Account Breakdown */}
+                        {feeSummary ? (
                           <div
                             data-testid="sizing-fee-summary"
                             style={{
@@ -1653,7 +1846,11 @@ export function AnalysisChartCard({
                             {lang === "ja" ? "グロス" : "Gross"}{" "}
                             {formatSizeUnitValue(feeSummary.gross_transfer_reporting, "cash", 0.01, ccy, lang)} ·{" "}
                             {lang === "ja" ? "手数料" : "Fees"}{" "}
-                            {formatSizeUnitValue(feeSummary.total_fee_reporting, "cash", 0.01, ccy, lang)} ·{" "}
+                            {feeSummary.fee_schedule_complete
+                              ? formatSizeUnitValue(feeSummary.total_fee_reporting, "cash", 0.01, ccy, lang)
+                              : lang === "ja"
+                                ? "未設定（グロス試算）"
+                                : "Unknown (gross-only)"} ·{" "}
                             {lang === "ja" ? "純キャッシュ増減" : "Net cash"}{" "}
                             {fmtSignedMoney(feeSummary.net_cash_delta_reporting, ccy, false)} ·{" "}
                             {lang === "ja" ? "手数料後NAV" : "Post-fee NAV"}{" "}
@@ -1662,60 +1859,95 @@ export function AnalysisChartCard({
                           </div>
                         ) : null}
 
-                        {accountLegs.length > 0 ? (
-                          <div data-testid="sizing-account-breakdown">
-                            <div style={{ fontSize: "0.72rem", fontWeight: 600, marginBottom: 3 }}>
-                              {lang === "ja" ? "口座別の供給内訳" : "Per-account supply breakdown"}
-                              {tiedSplits.length > 0 ? (
-                                <span className="muted" style={{ fontWeight: 400, marginLeft: 6 }}>
-                                  ({lang === "ja" ? "同額手数料の代替案: " : "Equal-fee tie splits: "}
-                                  {tiedSplits.join("; ")})
-                                </span>
-                              ) : null}
-                            </div>
-                            <TableScroll>
-                              <table className="data-table" style={{ fontSize: "0.71rem" }}>
-                                <thead>
-                                  <tr>
-                                    <th>{lang === "ja" ? "口座" : "Account"}</th>
-                                    <th className="num">{lang === "ja" ? "保有" : "Start"}</th>
-                                    <th className="num">{lang === "ja" ? "ロック" : "Locked"}</th>
-                                    <th className="num">{lang === "ja" ? "変更" : "Delta"}</th>
-                                    <th className="num">{lang === "ja" ? "単元" : "Step"}</th>
-                                    <th className="num">{lang === "ja" ? "手数料" : "Fee"}</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {accountLegs.map((leg) => (
-                                    <tr key={leg.account_id}>
-                                      <td>
-                                        <strong>{leg.account_label}</strong>
-                                        {leg.locked_reason ? (
-                                          <span className="muted" style={{ marginLeft: 5 }}>
-                                            ({leg.locked_reason})
-                                          </span>
-                                        ) : null}
-                                      </td>
-                                      <td className="num">{leg.starting_shares}</td>
-                                      <td className="num">{leg.locked_shares}</td>
-                                      <td className="num">
-                                        <strong>{leg.delta_shares === 0 ? "0" : `${leg.delta_shares > 0 ? "+" : ""}${leg.delta_shares}`}</strong>
-                                      </td>
-                                      <td className="num">{leg.step_shares}</td>
-                                      <td className="num">
-                                        {formatSizeUnitValue(leg.explicit_fee_reporting, "cash", 0.01, ccy, lang)}
-                                      </td>
+                        {accountLegs.length > 0 ? (() => {
+                          const totBefore = accountLegs.reduce((s, l) => s + l.starting_shares, 0);
+                          const totLocked = accountLegs.reduce((s, l) => s + l.locked_shares, 0);
+                          const totAvail = accountLegs.reduce((s, l) => s + l.available_shares, 0);
+                          const totDelta = accountLegs.reduce((s, l) => s + l.delta_shares, 0);
+                          const totAfter = accountLegs.reduce((s, l) => s + l.ending_shares, 0);
+                          const totGross = accountLegs.reduce((s, l) => s + l.gross_value_reporting, 0);
+                          const totFee = accountLegs.reduce((s, l) => s + l.explicit_fee_reporting, 0);
+                          const totNetCash = accountLegs.reduce((s, l) => s + l.net_cash_delta_reporting, 0);
+                          const allFeesKnown = accountLegs.every((l) => !l.used || l.fee_known !== false);
+                          return (
+                            <div data-testid="sizing-account-breakdown">
+                              <div style={{ fontSize: "0.72rem", fontWeight: 600, marginBottom: 3 }}>
+                                {lang === "ja" ? "口座別の変更前 / 変更 / 変更後" : "Per-account before / change / after"}
+                                {tiedSplits.length > 0 ? (
+                                  <span className="muted" style={{ fontWeight: 400, marginLeft: 6 }}>
+                                    ({lang === "ja" ? "同額手数料の代替案: " : "Equal-fee tie splits: "}
+                                    {tiedSplits.join("; ")})
+                                  </span>
+                                ) : null}
+                              </div>
+                              <TableScroll>
+                                <table className="data-table" style={{ fontSize: "0.71rem" }}>
+                                  <thead>
+                                    <tr>
+                                      <th>{lang === "ja" ? "口座" : "Account"}</th>
+                                      <th className="num">{lang === "ja" ? "変更前" : "Before"}</th>
+                                      <th className="num">{lang === "ja" ? "ロック" : "Locked"}</th>
+                                      <th className="num">{lang === "ja" ? "利用可能" : "Available"}</th>
+                                      <th className="num">{lang === "ja" ? "変更" : "Change"}</th>
+                                      <th className="num">{lang === "ja" ? "変更後" : "After"}</th>
+                                      <th className="num">{lang === "ja" ? "グロス" : "Gross"}</th>
+                                      <th className="num">{lang === "ja" ? "手数料" : "Fee"}</th>
+                                      <th className="num">{lang === "ja" ? "純キャッシュ" : "Net cash"}</th>
                                     </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </TableScroll>
-                          </div>
-                        ) : null}
+                                  </thead>
+                                  <tbody>
+                                    {accountLegs.map((leg) => (
+                                      <tr key={leg.account_id}>
+                                        <td>
+                                          <strong>{leg.account_label}</strong>
+                                          <span className="muted" style={{ marginLeft: 4 }}>
+                                            ({lang === "ja" ? `刻み ${leg.step_shares}` : `step ${leg.step_shares}`}
+                                            {leg.locked_reason ? ` · ${leg.locked_reason}` : ""})
+                                          </span>
+                                        </td>
+                                        <td className="num">{leg.starting_shares}</td>
+                                        <td className="num">{leg.locked_shares}</td>
+                                        <td className="num">{leg.available_shares}</td>
+                                        <td className="num">
+                                          <strong>{leg.delta_shares === 0 ? "0" : `${leg.delta_shares > 0 ? "+" : ""}${leg.delta_shares}`}</strong>
+                                        </td>
+                                        <td className="num"><strong>{leg.ending_shares}</strong></td>
+                                        <td className="num">{formatSizeUnitValue(leg.gross_value_reporting, "cash", 0.01, ccy, lang)}</td>
+                                        <td className="num">
+                                          {leg.fee_known === false && leg.used
+                                            ? lang === "ja" ? "未設定" : "Unknown"
+                                            : formatSizeUnitValue(leg.explicit_fee_reporting, "cash", 0.01, ccy, lang)}
+                                        </td>
+                                        <td className="num">{fmtSignedMoney(leg.net_cash_delta_reporting, ccy, false)}</td>
+                                      </tr>
+                                    ))}
+                                    <tr data-testid="sizing-account-total-row">
+                                      <td><strong>{lang === "ja" ? "合計" : "Total"}</strong></td>
+                                      <td className="num"><strong>{totBefore}</strong></td>
+                                      <td className="num"><strong>{totLocked}</strong></td>
+                                      <td className="num"><strong>{totAvail}</strong></td>
+                                      <td className="num"><strong>{totDelta === 0 ? "0" : `${totDelta > 0 ? "+" : ""}${totDelta}`}</strong></td>
+                                      <td className="num"><strong>{totAfter}</strong></td>
+                                      <td className="num"><strong>{formatSizeUnitValue(totGross, "cash", 0.01, ccy, lang)}</strong></td>
+                                      <td className="num">
+                                        <strong>
+                                          {allFeesKnown
+                                            ? formatSizeUnitValue(totFee, "cash", 0.01, ccy, lang)
+                                            : lang === "ja" ? "未完結" : "Incomplete"}
+                                        </strong>
+                                      </td>
+                                      <td className="num"><strong>{fmtSignedMoney(totNetCash, ccy, false)}</strong></td>
+                                    </tr>
+                                  </tbody>
+                                </table>
+                              </TableScroll>
+                            </div>
+                          );
+                        })() : null}
                       </div>
                     ) : null}
 
-                    {/* 6. Side-by-side Neighbor Comparison Table (e.g., 28, 29, 30) */}
+                    {/* 6. Side-by-side Neighbor Comparison Table (incl. Fees & Account Split so fee jumps are obvious!) */}
                     {ps.neighbor_comparisons && ps.neighbor_comparisons.length > 0 ? (
                       <div data-testid="sizing-neighbor-table">
                         <div style={{ fontSize: "0.72rem", fontWeight: 600, marginBottom: 3 }}>
@@ -1727,32 +1959,50 @@ export function AnalysisChartCard({
                               <tr>
                                 <th>{lang === "ja" ? "サイズ" : "Size"}</th>
                                 <th>{lang === "ja" ? "判定" : "Verdict"}</th>
-                                <th>{lang === "ja" ? "市場別効果" : "Per-market effects"}</th>
+                                <th className="num">{lang === "ja" ? "手数料" : "Fees"}</th>
+                                <th>{lang === "ja" ? "口座配分" : "Account split"}</th>
+                                <th>{lang === "ja" ? "市場別効果" : "Net effects"}</th>
                                 <th>{lang === "ja" ? "理由" : "Reason"}</th>
                               </tr>
                             </thead>
                             <tbody>
-                              {ps.neighbor_comparisons.map((nb, idx) => (
-                                <tr key={`nb_row_${idx}`}>
-                                  <td>
-                                    <button
-                                      type="button"
-                                      className="ghost-button"
-                                      style={{ fontSize: "0.7rem", padding: "1px 5px" }}
-                                      onClick={() => requestServerPreview(nb.size_value, true)}
-                                    >
-                                      {nb.size_display}
-                                    </button>
-                                  </td>
-                                  <td>
-                                    <span className={`meta-pill ${nb.feasible ? "up" : "down"}`} style={{ fontSize: "0.66rem" }}>
-                                      {nb.feasible ? "PASS" : "FAIL"}
-                                    </span>
-                                  </td>
-                                  <td>{nb.per_market_effects.map((e) => `${e.market_label}: ${e.delta_display}`).join(" · ")}</td>
-                                  <td className="muted">{nb.feasible ? "—" : nb.failed_reasons.join("; ")}</td>
-                                </tr>
-                              ))}
+                              {ps.neighbor_comparisons.map((nb, idx) => {
+                                const nbSplit = (nb.account_legs ?? [])
+                                  .filter((l) => l.used)
+                                  .map((l) => `${l.account_label} ${l.delta_shares > 0 ? "+" : ""}${l.delta_shares}`)
+                                  .join(", ");
+                                return (
+                                  <tr key={`nb_row_${idx}`}>
+                                    <td>
+                                      <button
+                                        type="button"
+                                        className="ghost-button"
+                                        style={{ fontSize: "0.7rem", padding: "1px 5px" }}
+                                        onClick={() => requestServerPreview(nb.size_value, true)}
+                                      >
+                                        {nb.size_display}
+                                      </button>
+                                    </td>
+                                    <td>
+                                      <span className={`meta-pill ${nb.feasible ? "up" : "down"}`} style={{ fontSize: "0.66rem" }}>
+                                        {nb.feasible
+                                          ? lang === "ja" ? "適合" : "PASS"
+                                          : lang === "ja" ? "不適合" : "FAIL"}
+                                      </span>
+                                    </td>
+                                    <td className="num">
+                                      {nb.fee_summary
+                                        ? nb.fee_summary.fee_schedule_complete
+                                          ? formatSizeUnitValue(nb.fee_summary.total_fee_reporting, "cash", 0.01, ccy, lang)
+                                          : lang === "ja" ? "未完結" : "Incomplete"
+                                        : "—"}
+                                    </td>
+                                    <td>{nbSplit || "—"}</td>
+                                    <td>{nb.per_market_effects.map((e) => `${e.market_label}: ${e.delta_display}`).join(" · ")}</td>
+                                    <td className="muted">{nb.feasible ? "—" : nb.failed_reasons.join("; ")}</td>
+                                  </tr>
+                                );
+                              })}
                             </tbody>
                           </table>
                         </TableScroll>
@@ -1836,11 +2086,11 @@ export function AnalysisChartCard({
                             type="button"
                             className="ghost-button"
                             data-testid="btn-preview-multi-market-test"
-                            disabled={!activeOffer}
+                            disabled={!canConfirm}
                             style={{ fontSize: "0.72rem", padding: "3px 8px" }}
                             onClick={() => setShowTestSizePreview((v) => !v)}
                           >
-                            {activeOffer
+                            {canConfirm && activeOffer
                               ? lang === "ja"
                                 ? `${activeOffer.size_display} を全${activeOffer.child_market_plans.length}市場でテスト ($0)`
                                 : `Test ${activeOffer.size_display} in all ${activeOffer.child_market_plans.length} markets ($0)`
@@ -1848,8 +2098,13 @@ export function AnalysisChartCard({
                                 ? "全市場テスト不可（サーバー検証済の適合サイズを選択してください）"
                                 : "Cannot test in all markets (select a server-validated feasible size)"}
                           </button>
+                          {!canConfirm && confirmBlockedReason ? (
+                            <span className="muted" data-testid="sizing-confirm-blocked-reason" style={{ fontSize: "0.7rem" }}>
+                              {confirmBlockedReason}
+                            </span>
+                          ) : null}
                         </div>
-                        {showTestSizePreview && activeOffer ? (
+                        {showTestSizePreview && canConfirm && activeOffer ? (
                           <div
                             data-testid="multi-market-test-preview"
                             style={{
@@ -1882,8 +2137,10 @@ export function AnalysisChartCard({
                                 type="button"
                                 className="primary-button"
                                 data-testid="btn-confirm-multi-market-test"
+                                disabled={!canConfirm}
                                 style={{ fontSize: "0.72rem", padding: "3px 9px" }}
                                 onClick={() => {
+                                  if (!canConfirm) return;
                                   setShowTestSizePreview(false);
                                   onTestSizeAcrossMarkets(activeOffer);
                                 }}
@@ -1902,6 +2159,120 @@ export function AnalysisChartCard({
                           </div>
                         ) : null}
                       </div>
+                    ) : null}
+                  </div>
+                );
+              })() : null}
+
+              {/* Phase 80 Honest Multi-Market Verification & Predicted-vs-Actual Panel (NEVER unconditional "Engine-verified") */}
+              {verificationReport ? (() => {
+                const vr = verificationReport;
+                const vSt = vr.verification_status;
+                const vCls = vSt === "verified" ? "up" : vSt === "failed" || vSt === "limit_flipped" ? "down" : "warn";
+                const vLbl = (() => {
+                  switch (vSt) {
+                    case "verified":
+                      return lang === "ja" ? "予測・実測一致・条件達成" : "VERIFIED";
+                    case "limit_flipped":
+                      return lang === "ja" ? "閾値判定反転" : "LIMIT FLIPPED";
+                    case "verified_with_discrepancies":
+                      return lang === "ja" ? "予測との差異あり" : "DISCREPANCY DETECTED";
+                    case "verified_with_rule_failure":
+                      return lang === "ja" ? "計算完了・条件未達" : "COMPLETED · LIMIT FAILED";
+                    case "partial_failure":
+                      return lang === "ja" ? "一部市場失敗" : "PARTIAL FAILURE";
+                    case "unverified_legacy":
+                      return lang === "ja" ? "レガシー実行（未検証）" : "UNVERIFIED LEGACY";
+                    default:
+                      return lang === "ja" ? "実行失敗" : "FAILED";
+                  }
+                })();
+                const vCcy = vr.currency ?? ccy;
+                return (
+                  <div
+                    data-testid="sizing-verification-panel"
+                    role="region"
+                    aria-label={lang === "ja" ? "全市場検証結果" : "Multi-market verification results"}
+                    style={{
+                      padding: "8px 10px",
+                      border: "1px solid var(--line)",
+                      borderRadius: 6,
+                      background: "var(--surface)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      marginBottom: 6,
+                      fontSize: "0.73rem"
+                    }}
+                  >
+                    <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                      <span className={`meta-pill ${vCls}`} data-testid="verification-status-pill" style={{ fontWeight: 700 }}>
+                        {vLbl}
+                      </span>
+                      {vr.verification_summary ? <strong>{vr.verification_summary}</strong> : null}
+                    </div>
+                    {vr.partial_failures.length > 0 ? (
+                      <div className="wm-alert" role="alert" data-testid="verification-partial-failures" style={{ fontSize: "0.71rem", padding: "4px 7px" }}>
+                        {vr.partial_failures.join(" · ")}
+                      </div>
+                    ) : null}
+                    {vr.predicted_vs_actual.length > 0 ? (
+                      <TableScroll>
+                        <table className="data-table" data-testid="verification-pva-table" style={{ fontSize: "0.71rem" }}>
+                          <thead>
+                            <tr>
+                              <th>{lang === "ja" ? "市場" : "Market"}</th>
+                              <th className="num">{lang === "ja" ? "予測（純額）" : "Predicted net"}</th>
+                              <th className="num">{lang === "ja" ? "実測（純額）" : "Actual net"}</th>
+                              <th className="num">{lang === "ja" ? "差額" : "Diff"}</th>
+                              <th className="num">{lang === "ja" ? "手数料" : "Fee"}</th>
+                              <th>{lang === "ja" ? "状態・原因・対処" : "Status / Cause / Recovery"}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {vr.predicted_vs_actual.map((row) => {
+                              const rCcy = row.currency ?? vCcy;
+                              const rSt = row.status ?? (row.within_tolerance ? "verified" : "discrepancy");
+                              const rCls = rSt === "verified" ? "up" : rSt === "limit_flipped" || rSt === "failed" ? "down" : "warn";
+                              return (
+                                <tr key={`${row.parent_run_id}_${row.child_run_id}`}>
+                                  <td><strong>{row.market_label}</strong></td>
+                                  <td className="num">
+                                    {row.predicted_delta_reporting != null
+                                      ? fmtSignedMoney(row.predicted_delta_reporting, rCcy, false)
+                                      : "—"}
+                                  </td>
+                                  <td className="num">
+                                    <strong>
+                                      {row.actual_delta_reporting != null
+                                        ? fmtSignedMoney(row.actual_delta_reporting, rCcy, false)
+                                        : "—"}
+                                    </strong>
+                                  </td>
+                                  <td className="num">
+                                    {row.discrepancy_reporting != null
+                                      ? fmtSignedMoney(row.discrepancy_reporting, rCcy, false)
+                                      : "—"}
+                                  </td>
+                                  <td className="num">
+                                    {row.explicit_fee_reporting != null
+                                      ? formatSizeUnitValue(row.explicit_fee_reporting, "cash", 0.01, rCcy, lang)
+                                      : "—"}
+                                  </td>
+                                  <td>
+                                    <span className={`meta-pill ${rCls}`} style={{ fontSize: "0.65rem", marginRight: 4 }}>
+                                      {rSt.toUpperCase()}
+                                    </span>
+                                    {row.note ? <span>{row.note}</span> : null}
+                                    {row.cause ? <span className="muted"> · {row.cause}</span> : null}
+                                    {row.recovery_action ? <span className="muted"> · {row.recovery_action}</span> : null}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </TableScroll>
                     ) : null}
                   </div>
                 );
@@ -3161,7 +3532,7 @@ export function AnalysisChartCard({
           <button type="button" className="ghost-button" onClick={() => void handlePng()}>
             <Download size={13} aria-hidden="true" /> PNG
           </button>
-          <button type="button" className="ghost-button" onClick={() => exportChartSpecToCsv(spec)}>
+          <button type="button" className="ghost-button" onClick={() => exportChartSpecToCsv(spec, verificationReport)}>
             <Download size={13} aria-hidden="true" /> CSV
           </button>
         </div>

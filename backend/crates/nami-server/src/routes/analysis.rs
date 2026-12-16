@@ -526,6 +526,10 @@ async fn rerun_analysis_handler(
     let lang = body.language.as_deref().unwrap_or("en");
     let mode_norm = body.mode.trim().to_ascii_lowercase();
     if mode_norm == "test_size_across_markets" {
+        let mut proposed_upper = indexmap::IndexMap::new();
+        for (k, v) in body.proposed_weights {
+            proposed_upper.insert(k.trim().to_ascii_uppercase(), v);
+        }
         let outcome = execute_multi_market_size_test(
             &state,
             DEFAULT_ANALYSIS_OWNER,
@@ -535,7 +539,7 @@ async fn rerun_analysis_handler(
                 preview_digest: body.preview_digest,
                 expected_settings_version: body.expected_settings_version,
                 parent_run_ids: body.parent_run_ids,
-                proposed_weights: body.proposed_weights,
+                proposed_weights: proposed_upper,
                 size_label: body.size_label.unwrap_or_default(),
                 request_id: body.request_id,
                 reporting_currency: body.reporting_currency,
@@ -551,6 +555,8 @@ async fn rerun_analysis_handler(
             "new_comparison": outcome.new_comparison,
             "created_runs": outcome.created_runs,
             "predicted_vs_actual": outcome.predicted_vs_actual,
+            "verification_status": outcome.verification_status,
+            "verification_summary": outcome.verification_summary,
             "idempotent_hits": outcome.idempotent_hits,
             "partial_failures": outcome.partial_failures,
             "summary_markdown": outcome.summary_markdown,

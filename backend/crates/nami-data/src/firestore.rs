@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
-use nami_core::analysis::{AnalysisRunRecord, AnalysisThreadRecord};
+use nami_core::analysis::{AnalysisRunRecord, AnalysisThreadRecord, SizingPreviewRecord};
 use nami_core::errors::{NamiError, Result};
 use nami_core::personal_wealth::{
     PersonalWealthCollection, PersonalWealthRestoreSummary, PersonalWealthStoredDoc,
@@ -75,6 +75,7 @@ const COL_PS_FORECASTS: &str = "predictive_stress_forecasts";
 const COL_PS_USAGE: &str = "predictive_stress_usage";
 const COL_ANALYSIS_RUNS: &str = "analysis_runs";
 const COL_ANALYSIS_THREADS: &str = "analysis_threads";
+const COL_ANALYSIS_PREVIEWS: &str = "analysis_previews";
 /// Tagged single-key Firestore map sentinel preserving unsigned 64-bit integers strictly
 /// greater than `i64::MAX` (`9,223,372,036,854,775,807`) losslessly across Firestore REST v1
 /// without lossy IEEE-754 `doubleValue` conversion.
@@ -110,6 +111,8 @@ const ANALYSIS_RUN_SENSITIVE_FIELDS: &[&str] = &[
     "reviews",
 ];
 const ANALYSIS_THREAD_SENSITIVE_FIELDS: &[&str] = &["turns"];
+const ANALYSIS_PREVIEW_SENSITIVE_FIELDS: &[&str] =
+    &["proposed_weights", "account_legs", "fee_summary"];
 
 const TIMESTAMP_FIELD_NAMES: &[&str] = &[
     "created_at",
@@ -1831,6 +1834,7 @@ impl PersistenceStore for FirestoreRestStore {
             COL_PS_FORECASTS,
             COL_ANALYSIS_RUNS,
             COL_ANALYSIS_THREADS,
+            COL_ANALYSIS_PREVIEWS,
             "pw_households",
             "pw_accounts",
             "pw_snapshots",
@@ -3503,6 +3507,60 @@ impl PersistenceStore for FirestoreRestStore {
         );
         self.delete_document(&rel).await
     }
+
+    async fn save_sizing_preview(&self, record: &SizingPreviewRecord) -> Result<()> {
+        validate_document_id(&record.preview_id)?;
+        let rel = format!(
+            "{COL_ANALYSIS_PREVIEWS}/{}",
+            percent_encode_component(&record.preview_id)
+        );
+        let mut val = serde_json::to_value(record).map_err(|e| {
+            NamiError::Internal(format!("Failed to serialize sizing preview record: {e}"))
+        })?;
+        let obj = val.as_object_mut().ok_or_else(|| {
+            NamiError::Internal("Expected sizing preview JSON object".to_string())
+        })?;
+        self.encrypt_sensitive_fields(
+            COL_ANALYSIS_PREVIEWS,
+            obj,
+            ANALYSIS_PREVIEW_SENSITIVE_FIELDS,
+        )?;
+        check_doc_size(&Value::Object(obj.clone()), "Sizing preview")?;
+        self.upsert_document(&rel, obj).await?;
+        Ok(())
+    }
+
+    async fn get_sizing_preview(
+        &self,
+        owner_id: &str,
+        preview_id: &str,
+    ) -> Result<Option<SizingPreviewRecord>> {
+        if validate_document_id(preview_id).is_err() {
+            return Ok(None);
+        }
+        let rel = format!(
+            "{COL_ANALYSIS_PREVIEWS}/{}",
+            percent_encode_component(preview_id)
+        );
+        let Some(doc) = self.get_document_raw(&rel, None).await? else {
+            return Ok(None);
+        };
+        let mut map = firestore_fields_to_json(&doc.fields);
+        self.decrypt_sensitive_fields(
+            COL_ANALYSIS_PREVIEWS,
+            &mut map,
+            ANALYSIS_PREVIEW_SENSITIVE_FIELDS,
+        )?;
+        let rec: SizingPreviewRecord = serde_json::from_value(Value::Object(map)).map_err(|e| {
+            NamiError::StoreUnavailable(format!(
+                "Failed to decode sizing preview '{preview_id}': {e}"
+            ))
+        })?;
+        if rec.owner_id != owner_id {
+            return Ok(None);
+        }
+        Ok(Some(rec))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3546,6 +3604,7 @@ struct InMemoryState {
     pw_docs: IndexMap<(PersonalWealthCollection, String, String, String), PersonalWealthStoredDoc>,
     analysis_runs: IndexMap<String, AnalysisRunRecord>,
     analysis_threads: IndexMap<String, AnalysisThreadRecord>,
+    analysis_previews: IndexMap<String, SizingPreviewRecord>,
 }
 
 impl InMemoryState {
@@ -5074,6 +5133,27 @@ impl PersistenceStore for InMemoryFirestoreStore {
             st.analysis_threads.shift_remove(analysis_id);
         }
         Ok(())
+    }
+
+    async fn save_sizing_preview(&self, record: &SizingPreviewRecord) -> Result<()> {
+        validate_document_id(&record.preview_id)?;
+        let mut st = self.state.lock().expect("in-memory store lock");
+        st.analysis_previews
+            .insert(record.preview_id.clone(), record.clone());
+        Ok(())
+    }
+
+    async fn get_sizing_preview(
+        &self,
+        owner_id: &str,
+        preview_id: &str,
+    ) -> Result<Option<SizingPreviewRecord>> {
+        let st = self.state.lock().expect("in-memory store lock");
+        Ok(st
+            .analysis_previews
+            .get(preview_id)
+            .filter(|p| p.owner_id == owner_id)
+            .cloned())
     }
 }
 

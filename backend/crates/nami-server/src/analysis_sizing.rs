@@ -38,6 +38,8 @@ use crate::analysis_service::{format_money, format_signed_money};
 
 /// Hard cap on discrete DP states so unbounded searches cannot hang and always disclose coverage.
 const MAX_DP_STATES: usize = 50_000;
+/// Hard cap on inner DP transitions (work budget) so multi-account searches stay bounded in CPU too.
+const MAX_DP_TRANSITIONS: usize = 2_000_000;
 /// Cap on enumerated discrete grid points stored in `feasible_sizes` for continuous/percent modes.
 const MAX_ENUMERATED_SIZES: usize = 500;
 
@@ -47,6 +49,23 @@ fn clean_zero(v: f64) -> f64 {
     } else {
         v
     }
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn checked_lcm_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 {
+        return Some(0);
+    }
+    let g = gcd_u64(a, b);
+    (a / g).checked_mul(b)
 }
 
 fn snap_increment(val: f64, inc: f64, round_up: bool) -> f64 {
@@ -59,23 +78,20 @@ fn snap_increment(val: f64, inc: f64, round_up: bool) -> f64 {
     } else {
         (ratio + 1e-12).floor()
     };
-    let decimals = increment_decimals(inc);
-    let factor = 10_f64.powi(decimals as i32);
-    clean_zero(((steps * inc) * factor).round() / factor)
+    clean_zero(((steps * inc) * 1e10).round() / 1e10)
 }
 
 fn increment_decimals(inc: f64) -> usize {
-    if inc >= 1.0 - 1e-9 {
-        0
-    } else if inc >= 0.1 - 1e-9 {
-        1
-    } else if inc >= 0.01 - 1e-9 {
-        2
-    } else if inc >= 0.001 - 1e-9 {
-        3
-    } else {
-        4
+    if !inc.is_finite() || inc <= 0.0 {
+        return 2;
     }
+    for d in 0..=6_usize {
+        let scaled = inc * 10_f64.powi(d as i32);
+        if (scaled - scaled.round()).abs() <= 1e-6 {
+            return d;
+        }
+    }
+    4
 }
 
 fn is_on_step_grid(val: f64, inc: f64) -> bool {
@@ -84,6 +100,18 @@ fn is_on_step_grid(val: f64, inc: f64) -> bool {
     }
     let ratio = val / inc;
     (ratio - ratio.round()).abs() <= 1e-7
+}
+
+fn format_size_display_precise(val: f64, unit: &str, inc: f64, ccy: &str, lang: &str) -> String {
+    let val_dec = increment_decimals(val.abs().max(1e-6)).min(4);
+    let eff_inc = if (val - val.round()).abs() < 1e-6 && matches!(unit, "shares" | "lots") {
+        inc.max(1.0)
+    } else if val_dec > increment_decimals(inc) {
+        10_f64.powi(-(val_dec as i32))
+    } else {
+        inc
+    };
+    format_size_display_lang(val, unit, eff_inc, ccy, lang)
 }
 
 pub(crate) fn format_size_display_lang(
@@ -264,13 +292,16 @@ struct ResolvedAccount {
     step_shares: f64,
     fee_fixed_reporting: f64,
     fee_bps: f64,
+    fee_known: bool,
     unit_price_reporting: f64,
+    cash_available_reporting: Option<f64>,
     locked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct AccountDpSolution {
     total_fee: f64,
+    unknown_fee_used: bool,
     leg_units: Vec<usize>,
     tie_splits: Vec<Vec<usize>>,
 }
@@ -279,15 +310,21 @@ struct AccountDpSolution {
 struct AccountDpTable {
     quantum: f64,
     bounded_incomplete: bool,
+    work_budget_exceeded: bool,
+    work_steps_evaluated: usize,
     table: Vec<Option<AccountDpSolution>>,
 }
 
 impl AccountDpTable {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         accounts: &[ResolvedAccount],
         quantum: f64,
         cap_units: Option<usize>,
         is_trim: bool,
+        apply_fees: bool,
+        enforce_known_fees: bool,
+        opening_cash_rep: f64,
     ) -> Self {
         let mut raw_max_units: usize = 0;
         let mut acc_bounds: Vec<(usize, usize)> = Vec::with_capacity(accounts.len());
@@ -298,7 +335,17 @@ impl AccountDpTable {
             } else if a.available_shares > 0.0
                 || (a.total_shares == 0.0 && a.locked_reason.is_none())
             {
-                cap_units.unwrap_or(0)
+                let mut lim = cap_units.unwrap_or(0);
+                if let Some(acct_cash) = a.cash_available_reporting {
+                    if a.unit_price_reporting > 0.0 {
+                        let acct_max_sh = (acct_cash / a.unit_price_reporting).max(0.0);
+                        let acct_u = ((acct_max_sh / quantum) + 1e-9).floor().max(0.0) as usize;
+                        lim = lim.min(acct_u);
+                    } else {
+                        lim = 0;
+                    }
+                }
+                lim
             } else {
                 0
             };
@@ -309,18 +356,22 @@ impl AccountDpTable {
         let target_max = cap_units
             .map(|c| raw_max_units.min(c))
             .unwrap_or(raw_max_units);
-        let bounded_incomplete = target_max > MAX_DP_STATES;
+        let mut bounded_incomplete = target_max > MAX_DP_STATES;
         let max_units = target_max.min(MAX_DP_STATES);
 
         let n_acc = accounts.len();
         let mut dp: Vec<Option<AccountDpSolution>> = vec![None; max_units + 1];
         dp[0] = Some(AccountDpSolution {
             total_fee: 0.0,
+            unknown_fee_used: false,
             leg_units: vec![0; n_acc],
             tie_splits: Vec::new(),
         });
 
-        for (ai, acc) in accounts.iter().enumerate() {
+        let mut work_steps_evaluated: usize = 0;
+        let mut work_budget_exceeded = false;
+
+        'outer: for (ai, acc) in accounts.iter().enumerate() {
             let (step_u, usable_u) = acc_bounds[ai];
             if usable_u == 0 {
                 continue;
@@ -332,13 +383,35 @@ impl AccountDpTable {
                 };
                 let mut d = 0_usize;
                 while d <= usable_u && k + d <= max_units {
+                    work_steps_evaluated = work_steps_evaluated.saturating_add(1);
+                    if work_steps_evaluated > MAX_DP_TRANSITIONS {
+                        work_budget_exceeded = true;
+                        bounded_incomplete = true;
+                        break 'outer;
+                    }
                     let leg_shares = (d as f64) * quantum;
-                    let leg_fee = if d == 0 {
+                    let leg_gross = leg_shares * acc.unit_price_reporting;
+                    let leg_fee = if d == 0 || !apply_fees {
                         0.0
                     } else {
-                        acc.fee_fixed_reporting
-                            + (leg_shares * acc.unit_price_reporting) * (acc.fee_bps / 10_000.0)
+                        acc.fee_fixed_reporting + leg_gross * (acc.fee_bps / 10_000.0)
                     };
+                    // Enforce per-account cash funding and global opening cash funding after fees on `add`!
+                    if !is_trim && d > 0 {
+                        if let Some(acct_cash) = acc.cash_available_reporting {
+                            if leg_gross + leg_fee > acct_cash + 1e-6 {
+                                d = d.saturating_add(step_u);
+                                continue;
+                            }
+                        }
+                        let total_gross = ((k + d) as f64) * quantum * acc.unit_price_reporting;
+                        if total_gross + cur.total_fee + leg_fee > opening_cash_rep + 1e-6 {
+                            d = d.saturating_add(step_u);
+                            continue;
+                        }
+                    }
+                    let leg_unknown = d > 0 && enforce_known_fees && !acc.fee_known;
+                    let cand_unknown = cur.unknown_fee_used || leg_unknown;
                     let cand_fee = cur.total_fee + leg_fee;
                     let mut cand_legs = cur.leg_units.clone();
                     cand_legs[ai] = d;
@@ -348,30 +421,42 @@ impl AccountDpTable {
                         None => {
                             next_dp[nk] = Some(AccountDpSolution {
                                 total_fee: cand_fee,
+                                unknown_fee_used: cand_unknown,
                                 leg_units: cand_legs,
                                 tie_splits: Vec::new(),
                             });
                         }
                         Some(existing) => {
-                            if cand_fee < existing.total_fee - 1e-9 {
+                            // Strictly prefer known-fee splits over unknown-fee splits so an account with
+                            // an omitted fee NEVER masquerades as $0 and wins over a known-fee split!
+                            let cand_better_known = !cand_unknown && existing.unknown_fee_used;
+                            let cand_worse_known = cand_unknown && !existing.unknown_fee_used;
+                            if cand_better_known {
                                 existing.total_fee = cand_fee;
+                                existing.unknown_fee_used = false;
                                 existing.leg_units = cand_legs;
                                 existing.tie_splits.clear();
-                            } else if (cand_fee - existing.total_fee).abs() <= 1e-9 {
-                                // Deterministic lexicographic tie-breaking: prefer higher-index smaller or
-                                // lower-index first; keep lexicographically smaller vector as canonical and record ties.
-                                if cand_legs < existing.leg_units {
-                                    let old = std::mem::replace(&mut existing.leg_units, cand_legs);
-                                    if existing.tie_splits.len() < 4
-                                        && !existing.tie_splits.contains(&old)
+                            } else if !cand_worse_known {
+                                if cand_fee < existing.total_fee - 1e-9 {
+                                    existing.total_fee = cand_fee;
+                                    existing.unknown_fee_used = cand_unknown;
+                                    existing.leg_units = cand_legs;
+                                    existing.tie_splits.clear();
+                                } else if (cand_fee - existing.total_fee).abs() <= 1e-9 {
+                                    if cand_legs < existing.leg_units {
+                                        let old =
+                                            std::mem::replace(&mut existing.leg_units, cand_legs);
+                                        if existing.tie_splits.len() < 4
+                                            && !existing.tie_splits.contains(&old)
+                                        {
+                                            existing.tie_splits.push(old);
+                                        }
+                                    } else if cand_legs != existing.leg_units
+                                        && existing.tie_splits.len() < 4
+                                        && !existing.tie_splits.contains(&cand_legs)
                                     {
-                                        existing.tie_splits.push(old);
+                                        existing.tie_splits.push(cand_legs);
                                     }
-                                } else if cand_legs != existing.leg_units
-                                    && existing.tie_splits.len() < 4
-                                    && !existing.tie_splits.contains(&cand_legs)
-                                {
-                                    existing.tie_splits.push(cand_legs);
                                 }
                             }
                         }
@@ -386,6 +471,8 @@ impl AccountDpTable {
         Self {
             quantum,
             bounded_incomplete,
+            work_budget_exceeded,
+            work_steps_evaluated,
             table: dp,
         }
     }
@@ -427,29 +514,69 @@ impl AccountDpTable {
     }
 }
 
-fn choose_quantum(accounts: &[ResolvedAccount], req_inc_shares: f64) -> f64 {
-    let mut candidates = vec![req_inc_shares];
-    for a in accounts {
-        if a.step_shares > 0.0 {
-            candidates.push(a.step_shares);
-        }
+fn detect_exact_quantum(values: &[f64]) -> std::result::Result<f64, String> {
+    let positive: Vec<f64> = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if positive.is_empty() {
+        return Ok(1.0);
     }
-    let all_int = candidates
+    let all_int = positive
         .iter()
         .all(|v| (*v - v.round()).abs() < 1e-6 && *v >= 1.0 - 1e-6);
     if all_int {
-        return 1.0;
+        return Ok(1.0);
     }
-    for q in [0.5_f64, 0.25, 0.2, 0.1, 0.05, 0.01, 0.001] {
-        let fits = candidates.iter().all(|v| {
+    for q in [
+        0.5_f64, 0.25, 0.2, 0.125, 0.1, 0.05, 0.025, 0.02, 0.01, 0.005, 0.0025, 0.002, 0.001,
+        0.0005, 0.0001,
+    ] {
+        let fits = positive.iter().all(|v| {
             let r = *v / q;
             (r - r.round()).abs() < 1e-5
         });
         if fits {
-            return q;
+            return Ok(q);
         }
     }
-    0.01
+    Err(
+        "Unsupported fractional share/lot step precision (steps must align to exact multiples of at least 0.0001 shares)."
+            .to_string(),
+    )
+}
+
+fn intersect_step_and_lot(step: f64, lot_size: f64) -> std::result::Result<f64, String> {
+    let q = detect_exact_quantum(&[step, lot_size])?;
+    let step_u = (step / q).round() as u64;
+    let lot_u = (lot_size / q).round() as u64;
+    if step_u == 0 || lot_u == 0 {
+        return Err("Invalid zero step or lot size.".to_string());
+    }
+    let lcm_u = checked_lcm_u64(step_u, lot_u).ok_or_else(|| {
+        "Account step and lot size intersection overflows safe bounds.".to_string()
+    })?;
+    Ok(clean_zero(((lcm_u as f64) * q * 1e10).round() / 1e10))
+}
+
+fn choose_quantum(
+    accounts: &[ResolvedAccount],
+    req_inc_shares: f64,
+) -> std::result::Result<f64, String> {
+    let mut candidates = Vec::new();
+    if req_inc_shares.is_finite() && req_inc_shares > 0.0 {
+        candidates.push(req_inc_shares);
+    }
+    for a in accounts {
+        if a.step_shares > 0.0 {
+            candidates.push(a.step_shares);
+        }
+        if a.available_shares > 0.0 {
+            candidates.push(a.available_shares);
+        }
+    }
+    detect_exact_quantum(&candidates)
 }
 
 /// Group sorted discrete feasible values into contiguous intervals (exposing disconnected gaps!).
@@ -515,14 +642,19 @@ fn group_disconnected_intervals(
     runs
 }
 
-type QuantityAccountsResult = std::result::Result<
-    (Vec<ResolvedAccount>, bool, Option<f64>),
-    (String, Vec<String>, &'static str),
->;
+struct ResolvedAccountsBundle {
+    accounts: Vec<ResolvedAccount>,
+    any_fee_known: bool,
+    all_usable_fees_known: bool,
+    missing_fee_account_labels: Vec<String>,
+    mark_price: Option<f64>,
+}
 
-/// Resolve per-account share inventory, locks, lot sizes, unit marks, and fees strictly from
-/// `req.account_constraints` or `base_sample.resolved_positions` — NEVER fabricating quantities
-/// or missing marks on weight-only books!
+type QuantityAccountsResult =
+    std::result::Result<ResolvedAccountsBundle, (String, Vec<String>, &'static str, &'static str)>;
+
+/// Resolve per-account share inventory, locks, lot sizes (exact LCM intersection), unit marks
+/// (including `payload["valuation_positions"]`), mark consistency, sleeve reconciliation, and fees.
 #[allow(clippy::too_many_arguments)]
 fn resolve_quantity_accounts(
     base_sample: &AnalysisRunRecord,
@@ -530,64 +662,173 @@ fn resolve_quantity_accounts(
     req: &PositionSizingRequest,
     unit: &str,
     inc: f64,
+    sleeve_value_ccy: Option<f64>,
+    is_trim: bool,
     ccy: &str,
     lang: &str,
 ) -> QuantityAccountsResult {
     let apply_global_lot =
         unit == "lots" || (req.lot_size.is_some() && req.compare_sizes.is_empty());
+    if let Some(raw_ls) = req.lot_size {
+        if !raw_ls.is_finite() || raw_ls <= 0.0 {
+            return Err((
+                format!("Invalid lot size ({raw_ls}): lot size must be strictly positive."),
+                vec!["Strictly positive exchange lot size".to_string()],
+                "unsupported",
+                "complete",
+            ));
+        }
+    }
     let global_lot = req.lot_size.filter(|v| v.is_finite() && *v > 0.0);
+
+    let mut out = Vec::new();
 
     // 1. Explicit per-account constraints take precedence when supplied
     if !req.account_constraints.is_empty() {
-        let mut out = Vec::new();
-        let mut any_fee_schedule = false;
-        let mut mark_price: Option<f64> = None;
-
         for ac in &req.account_constraints {
             if ac.total_shares < 0.0 || !ac.total_shares.is_finite() {
                 return Err((
                     format!("Account '{}' has invalid share quantity.", ac.account_id),
                     vec![format!("Valid share quantity for {}", ac.account_id)],
                     "unsupported",
+                    "complete",
                 ));
             }
-            let up = ac
-                .unit_price_reporting
-                .or_else(|| {
-                    base_sample
-                        .resolved_positions
-                        .iter()
-                        .find(|p| {
-                            p.ticker.eq_ignore_ascii_case(ticker)
-                                && p.account
-                                    .as_deref()
-                                    .map(|a| a.eq_ignore_ascii_case(&ac.account_id))
-                                    .unwrap_or(false)
-                        })
-                        .and_then(|p| position_mark_in_ccy(base_sample, p, ccy))
-                })
-                .or_else(|| {
-                    base_sample
-                        .resolved_positions
-                        .iter()
-                        .find(|p| p.ticker.eq_ignore_ascii_case(ticker))
-                        .and_then(|p| position_mark_in_ccy(base_sample, p, ccy))
-                });
-            let Some(price) = up.filter(|p| p.is_finite() && *p > 0.0) else {
+            if !ac.locked_shares.is_finite()
+                || ac.locked_shares < -1e-9
+                || ac.locked_shares > ac.total_shares + 1e-9
+            {
                 return Err((
-                    if lang == "ja" {
-                        format!("口座「{}」の `{ticker}` 評価単価（マーク価格）が欠落しているため株数サイズを確定できません。", ac.account_id)
-                    } else {
-                        format!("Missing pinned unit mark price for `{ticker}` in account '{}'; cannot compute exact share/cash sizing.", ac.account_id)
-                    },
+                    format!(
+                        "Account '{}' has invalid locked_shares ({}) for total_shares ({}).",
+                        ac.account_id, ac.locked_shares, ac.total_shares
+                    ),
                     vec![format!(
-                        "Pinned unit mark price for {ticker} ({})",
+                        "Valid locked_shares in [0, total_shares] for {}",
                         ac.account_id
                     )],
-                    "missing_data",
+                    "unsupported",
+                    "complete",
                 ));
+            }
+            if let Some(st) = ac.step_shares {
+                if !st.is_finite() || st <= 0.0 {
+                    return Err((
+                        format!(
+                            "Account '{}' has invalid step_shares ({st}): must be strictly positive.",
+                            ac.account_id
+                        ),
+                        vec![format!("Positive step_shares for {}", ac.account_id)],
+                        "unsupported",
+                        "complete",
+                    ));
+                }
+            }
+            if let Some(ff) = ac.fee_fixed_reporting {
+                if !ff.is_finite() || ff < -1e-9 {
+                    return Err((
+                        format!(
+                            "Account '{}' has invalid fixed fee ({ff}): must be non-negative.",
+                            ac.account_id
+                        ),
+                        vec![format!("Non-negative fee for {}", ac.account_id)],
+                        "unsupported",
+                        "complete",
+                    ));
+                }
+            }
+            if let Some(fb) = ac.fee_bps {
+                if !fb.is_finite() || fb < -1e-9 {
+                    return Err((
+                        format!(
+                            "Account '{}' has invalid fee_bps ({fb}): must be non-negative.",
+                            ac.account_id
+                        ),
+                        vec![format!("Non-negative fee_bps for {}", ac.account_id)],
+                        "unsupported",
+                        "complete",
+                    ));
+                }
+            }
+            if let Some(ca) = ac.cash_available_reporting {
+                if !ca.is_finite() || ca < -1e-9 {
+                    return Err((
+                        format!(
+                            "Account '{}' has invalid cash_available_reporting ({ca}).",
+                            ac.account_id
+                        ),
+                        vec![format!("Non-negative cash balance for {}", ac.account_id)],
+                        "unsupported",
+                        "complete",
+                    ));
+                }
+            }
+
+            let up_res: std::result::Result<Option<f64>, String> =
+                if let Some(raw_p) = ac.unit_price_reporting {
+                    if !raw_p.is_finite() || raw_p <= 0.0 {
+                        Err(format!(
+                            "Account '{}' has invalid unit_price_reporting ({raw_p}).",
+                            ac.account_id
+                        ))
+                    } else if let Some(ref p_ccy) = ac.unit_price_currency {
+                        Ok(convert_amount_via_run_fx(base_sample, raw_p, p_ccy, ccy))
+                    } else {
+                        Ok(Some(raw_p))
+                    }
+                } else if let Some(p) = base_sample.resolved_positions.iter().find(|p| {
+                    p.ticker.eq_ignore_ascii_case(ticker)
+                        && p.account
+                            .as_deref()
+                            .map(|a| a.eq_ignore_ascii_case(&ac.account_id))
+                            .unwrap_or(false)
+                }) {
+                    position_mark_in_ccy(base_sample, p, ccy)
+                } else if let Some(p) = base_sample
+                    .resolved_positions
+                    .iter()
+                    .find(|p| p.ticker.eq_ignore_ascii_case(ticker))
+                {
+                    position_mark_in_ccy(base_sample, p, ccy)
+                } else {
+                    Ok(None)
+                };
+
+            let price = match up_res {
+                Ok(Some(pr)) if pr.is_finite() && pr > 0.0 => pr,
+                Err(msg) => {
+                    return Err((
+                        msg,
+                        vec![format!(
+                            "Consistent unit mark price for {ticker} ({})",
+                            ac.account_id
+                        )],
+                        "missing_data",
+                        "mark_mismatch",
+                    ));
+                }
+                _ => {
+                    return Err((
+                        if lang == "ja" {
+                            format!(
+                                "口座「{}」の `{ticker}` 評価単価（マーク価格）が欠落しているため株数サイズを確定できません。",
+                                ac.account_id
+                            )
+                        } else {
+                            format!(
+                                "Missing pinned unit mark price for `{ticker}` in account '{}'; cannot compute exact share/cash sizing.",
+                                ac.account_id
+                            )
+                        },
+                        vec![format!(
+                            "Pinned unit mark price for {ticker} ({})",
+                            ac.account_id
+                        )],
+                        "missing_data",
+                        "missing_marks",
+                    ));
+                }
             };
-            mark_price.get_or_insert(price);
 
             let user_locked = req.locked_accounts.iter().any(|f| {
                 account_matches_filter(
@@ -615,25 +856,46 @@ fn resolve_quantity_accounts(
                 ac.locked_shares.clamp(0.0, ac.total_shares)
             };
             let avail = (ac.total_shares - eff_locked).max(0.0);
-            let mut step = ac
-                .step_shares
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or_else(|| {
-                    if ac.allow_fractional && inc > 0.0 && inc < 1.0 && unit == "shares" {
-                        inc
-                    } else {
-                        1.0
-                    }
-                });
+            let mut step = ac.step_shares.unwrap_or_else(|| {
+                if ac.allow_fractional && inc > 0.0 && inc < 1.0 && unit == "shares" {
+                    inc
+                } else {
+                    1.0
+                }
+            });
             if apply_global_lot {
                 if let Some(ls) = global_lot {
-                    step = step.max(ls);
+                    step = match intersect_step_and_lot(step, ls) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Err((
+                                e,
+                                vec!["Compatible account step and exchange lot size".to_string()],
+                                "unsupported",
+                                "complete",
+                            ));
+                        }
+                    };
                 }
             }
-            let has_fee = ac.fee_fixed_reporting.is_some() || ac.fee_bps.is_some();
-            if has_fee {
-                any_fee_schedule = true;
-            }
+            let fee_known = ac.fee_fixed_reporting.is_some() || ac.fee_bps.is_some();
+            let fee_fixed_ccy = match ac.fee_fixed_reporting {
+                Some(ff) => {
+                    let f_ccy = ac.fee_currency.as_deref().unwrap_or(ccy);
+                    match convert_amount_via_run_fx(base_sample, ff.max(0.0), f_ccy, ccy) {
+                        Some(v) => v,
+                        None => {
+                            return Err((
+                                format!("Pinned FX conversion from {f_ccy} to {ccy} unavailable for account '{}' fee.", ac.account_id),
+                                vec![format!("Pinned FX rate {f_ccy}/{ccy}")],
+                                "missing_data",
+                                "missing_fees",
+                            ));
+                        }
+                    }
+                }
+                None => 0.0,
+            };
             let locked_reason = if user_excluded {
                 Some("Excluded from scope".to_string())
             } else if user_locked {
@@ -657,138 +919,347 @@ fn resolve_quantity_accounts(
                 locked_shares: eff_locked,
                 available_shares: avail,
                 step_shares: step,
-                fee_fixed_reporting: ac.fee_fixed_reporting.unwrap_or(0.0).max(0.0),
+                fee_fixed_reporting: fee_fixed_ccy,
                 fee_bps: ac.fee_bps.unwrap_or(0.0).max(0.0),
+                fee_known,
                 unit_price_reporting: price,
+                cash_available_reporting: ac.cash_available_reporting,
                 locked_reason,
             });
         }
-        return Ok((out, any_fee_schedule, mark_price));
+    } else {
+        // 2. Otherwise inspect `base_sample.resolved_positions` for non-weight quantity records
+        let matching_positions: Vec<_> = base_sample
+            .resolved_positions
+            .iter()
+            .filter(|p| {
+                p.ticker.eq_ignore_ascii_case(ticker)
+                    && !matches!(p.input_mode, PositionInputMode::Weight)
+                    && p.quantity > 0.0
+            })
+            .collect();
+
+        if matching_positions.is_empty() {
+            return Ok(ResolvedAccountsBundle {
+                accounts: Vec::new(),
+                any_fee_known: false,
+                all_usable_fees_known: false,
+                missing_fee_account_labels: Vec::new(),
+                mark_price: None,
+            });
+        }
+
+        for (idx, p) in matching_positions.iter().enumerate() {
+            let price = match position_mark_in_ccy(base_sample, p, ccy) {
+                Ok(Some(pr)) if pr.is_finite() && pr > 0.0 => pr,
+                Err(msg) => {
+                    return Err((
+                        msg,
+                        vec![format!(
+                            "Unambiguous pinned unit mark price for {ticker} ({})",
+                            p.position_id
+                        )],
+                        "missing_data",
+                        "mark_mismatch",
+                    ));
+                }
+                _ => {
+                    return Err((
+                        if lang == "ja" {
+                            format!(
+                                "`{ticker}`（口座: {}）の評価単価（マーク価格）が欠落しているため、株数サイズを算出できません。",
+                                p.account.as_deref().unwrap_or(&p.position_id)
+                            )
+                        } else {
+                            format!(
+                                "Missing pinned mark price for `{ticker}` (position `{}`); Nami will not fabricate unit prices.",
+                                p.position_id
+                            )
+                        },
+                        vec![format!(
+                            "Pinned unit mark price for {ticker} ({})",
+                            p.position_id
+                        )],
+                        "missing_data",
+                        "missing_marks",
+                    ));
+                }
+            };
+
+            let acct_id = p
+                .account
+                .clone()
+                .unwrap_or_else(|| format!("acct_{}", idx + 1));
+            let acct_label = p
+                .account
+                .clone()
+                .or_else(|| p.brokerage.clone())
+                .unwrap_or_else(|| format!("Account {}", idx + 1));
+            let liq = Some(p.effective_liquidity());
+            let user_locked = req.locked_accounts.iter().any(|f| {
+                account_matches_filter(
+                    f,
+                    &acct_id,
+                    Some(&acct_label),
+                    p.tax_wrapper.as_deref(),
+                    liq,
+                )
+            });
+            let user_excluded = req.excluded_accounts.iter().any(|f| {
+                account_matches_filter(
+                    f,
+                    &acct_id,
+                    Some(&acct_label),
+                    p.tax_wrapper.as_deref(),
+                    liq,
+                )
+            });
+            let note_locked_shares = parse_note_f64(&p.notes, "locked_shares=").unwrap_or(0.0);
+            let note_step = parse_note_f64(&p.notes, "step_shares=");
+            let note_fee_fixed = parse_note_f64(&p.notes, "fee_fixed=");
+            let note_fee_bps = parse_note_f64(&p.notes, "fee_bps=");
+            let note_cash_avail = parse_note_f64(&p.notes, "cash_available=");
+            let fee_known = note_fee_fixed.is_some() || note_fee_bps.is_some();
+
+            let fee_fixed_ccy = match note_fee_fixed {
+                Some(ff) => {
+                    if ff < -1e-9 {
+                        return Err((
+                            format!("Position '{}' has negative fee_fixed={ff}.", p.position_id),
+                            vec!["Non-negative fixed fee".to_string()],
+                            "unsupported",
+                            "complete",
+                        ));
+                    }
+                    convert_amount_via_run_fx(
+                        base_sample,
+                        ff.max(0.0),
+                        &base_sample.reporting_currency,
+                        ccy,
+                    )
+                    .unwrap_or(ff.max(0.0))
+                }
+                None => 0.0,
+            };
+            let cash_avail_ccy = note_cash_avail
+                .and_then(|ca| {
+                    convert_amount_via_run_fx(
+                        base_sample,
+                        ca.max(0.0),
+                        &base_sample.reporting_currency,
+                        ccy,
+                    )
+                })
+                .or_else(|| {
+                    let mut sum = 0.0_f64;
+                    let mut found_cash = false;
+                    for cp in &base_sample.resolved_positions {
+                        if (cp.asset_class.is_cash_like() || is_cash_ticker(&cp.ticker))
+                            && cp.account.as_deref().is_some_and(|a| {
+                                a.eq_ignore_ascii_case(&acct_id)
+                                    || a.eq_ignore_ascii_case(&acct_label)
+                            })
+                        {
+                            let raw_val = cp.manual_market_value.unwrap_or(cp.quantity).max(0.0);
+                            if let Some(cv) =
+                                convert_amount_via_run_fx(base_sample, raw_val, &cp.currency, ccy)
+                            {
+                                sum += cv;
+                                found_cash = true;
+                            }
+                        }
+                    }
+                    found_cash.then_some(sum)
+                });
+
+            let eff_locked = if user_locked || user_excluded {
+                p.quantity
+            } else {
+                note_locked_shares.clamp(0.0, p.quantity)
+            };
+            let avail = (p.quantity - eff_locked).max(0.0);
+            let mut step = note_step.filter(|v| *v > 0.0).unwrap_or_else(|| {
+                if unit == "shares" && inc > 0.0 && inc < 1.0 && p.notes.contains("fractional=true")
+                {
+                    inc
+                } else {
+                    1.0
+                }
+            });
+            if apply_global_lot {
+                if let Some(ls) = global_lot {
+                    step = match intersect_step_and_lot(step, ls) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Err((
+                                e,
+                                vec!["Compatible account step and exchange lot size".to_string()],
+                                "unsupported",
+                                "complete",
+                            ));
+                        }
+                    };
+                }
+            }
+            let locked_reason = if user_excluded {
+                Some("Excluded from scope".to_string())
+            } else if user_locked {
+                Some(
+                    if is_retirement_like(
+                        &acct_id,
+                        Some(&acct_label),
+                        p.tax_wrapper.as_deref(),
+                        liq,
+                    ) {
+                        "Locked by user instruction (retirement account)".to_string()
+                    } else {
+                        "Locked by user instruction".to_string()
+                    },
+                )
+            } else if eff_locked > 0.0 {
+                Some(format!("{eff_locked:.0} shares locked"))
+            } else {
+                None
+            };
+
+            out.push(ResolvedAccount {
+                account_id: acct_id,
+                account_label: acct_label,
+                tax_wrapper: p.tax_wrapper.clone(),
+                instrument_id: p.instrument_id.clone(),
+                total_shares: p.quantity,
+                locked_shares: eff_locked,
+                available_shares: avail,
+                step_shares: step,
+                fee_fixed_reporting: fee_fixed_ccy,
+                fee_bps: note_fee_bps.unwrap_or(0.0).max(0.0),
+                fee_known,
+                unit_price_reporting: price,
+                cash_available_reporting: cash_avail_ccy,
+                locked_reason,
+            });
+        }
     }
 
-    // 2. Otherwise inspect `base_sample.resolved_positions` for non-weight quantity records
-    let matching_positions: Vec<_> = base_sample
-        .resolved_positions
-        .iter()
-        .filter(|p| {
-            p.ticker.eq_ignore_ascii_case(ticker)
-                && !matches!(p.input_mode, PositionInputMode::Weight)
-                && p.quantity > 0.0
-        })
-        .collect();
-
-    if matching_positions.is_empty() {
-        return Ok((Vec::new(), false, None));
+    // 3. Reconcile unit marks across accounts AND total position value against pinned portfolio sleeve!
+    let mut ref_mark: Option<(String, f64)> = None;
+    let mut total_marked_value = 0.0_f64;
+    for a in &out {
+        if a.total_shares > 1e-9 || a.available_shares > 1e-9 {
+            if let Some((ref first_lbl, first_p)) = ref_mark {
+                if (a.unit_price_reporting - first_p).abs() > (first_p * 1e-4).max(1e-4) {
+                    return Err((
+                        if lang == "ja" {
+                            format!(
+                                "`{ticker}` の口座間で評価単価（マーク価格）が不一致です（{}: {} vs {}: {}）。口座明細とポートフォリオ提示額が整合しないためプレビューをブロックしました。",
+                                first_lbl,
+                                format_money(first_p, ccy),
+                                a.account_label,
+                                format_money(a.unit_price_reporting, ccy)
+                            )
+                        } else {
+                            format!(
+                                "Inconsistent unit mark prices for `{ticker}` across accounts ({}: {} vs {}: {}); per-account leg gross would not reconcile with the portfolio offer.",
+                                first_lbl,
+                                format_money(first_p, ccy),
+                                a.account_label,
+                                format_money(a.unit_price_reporting, ccy)
+                            )
+                        },
+                        vec![format!(
+                            "Consistent dated mark price for {ticker} across all accounts"
+                        )],
+                        "missing_data",
+                        "mark_mismatch",
+                    ));
+                }
+            } else {
+                ref_mark = Some((a.account_label.clone(), a.unit_price_reporting));
+            }
+            total_marked_value += a.total_shares * a.unit_price_reporting;
+        }
+    }
+    if let Some(sleeve_val) = sleeve_value_ccy.filter(|v| v.is_finite() && *v > 0.0) {
+        if total_marked_value > 0.0 {
+            let tol = (sleeve_val * 0.005).max(0.50);
+            if (total_marked_value - sleeve_val).abs() > tol {
+                return Err((
+                    if lang == "ja" {
+                        format!(
+                            "`{ticker}` の口座評価額合計（{}）がポートフォリオ構成額（{}）と一致しないためプレビューをブロックしました（マーク価格・株数・為替の整合を確認してください）。",
+                            format_money(total_marked_value, ccy),
+                            format_money(sleeve_val, ccy)
+                        )
+                    } else {
+                        format!(
+                            "Mark/value mismatch for `{ticker}`: account legs sum to {} vs portfolio sleeve value {} (reconcile quantity × mark × multiplier × pinned FX before confirming).",
+                            format_money(total_marked_value, ccy),
+                            format_money(sleeve_val, ccy)
+                        )
+                    },
+                    vec![format!(
+                        "Reconciled quantity × mark × FX matching portfolio sleeve for {ticker}"
+                    )],
+                    "missing_data",
+                    "mark_mismatch",
+                ));
+            }
+        }
     }
 
-    let mut out = Vec::new();
-    let mut any_fee_schedule = false;
-    let mut mark_price: Option<f64> = None;
-
-    for (idx, p) in matching_positions.iter().enumerate() {
-        let Some(price) = position_mark_in_ccy(base_sample, p, ccy) else {
+    if !is_trim && out.len() > 1 {
+        let usable_accts: Vec<&ResolvedAccount> = out
+            .iter()
+            .filter(|a| {
+                a.available_shares > 1e-9 || (a.total_shares == 0.0 && a.locked_reason.is_none())
+            })
+            .collect();
+        if !usable_accts.is_empty()
+            && usable_accts
+                .iter()
+                .all(|a| a.cash_available_reporting.is_none())
+        {
             return Err((
                 if lang == "ja" {
-                    format!("`{ticker}`（口座: {}）の評価単価（マーク価格）が欠落しているため、株数サイズを算出できません。", p.account.as_deref().unwrap_or(&p.position_id))
+                    "複数口座での買い増し（add）には口座別の利用可能キャッシュ残高が必要です。口座間の資金振替は仮定しません。".to_string()
                 } else {
-                    format!("Missing pinned mark price for `{ticker}` (position `{}`); Nami will not fabricate unit prices.", p.position_id)
+                    "Adding shares across multiple accounts requires per-account available cash balances; Nami never assumes cross-account funding.".to_string()
                 },
-                vec![format!(
-                    "Pinned unit mark price for {ticker} ({})",
-                    p.position_id
-                )],
+                vec!["Per-account cash_available_reporting for each funding account".to_string()],
                 "missing_data",
+                "missing_account_cash",
             ));
-        };
-        mark_price.get_or_insert(price);
-
-        let acct_id = p
-            .account
-            .clone()
-            .unwrap_or_else(|| format!("acct_{}", idx + 1));
-        let acct_label = p
-            .account
-            .clone()
-            .or_else(|| p.brokerage.clone())
-            .unwrap_or_else(|| format!("Account {}", idx + 1));
-        let liq = Some(p.effective_liquidity());
-        let user_locked = req.locked_accounts.iter().any(|f| {
-            account_matches_filter(
-                f,
-                &acct_id,
-                Some(&acct_label),
-                p.tax_wrapper.as_deref(),
-                liq,
-            )
-        });
-        let user_excluded = req.excluded_accounts.iter().any(|f| {
-            account_matches_filter(
-                f,
-                &acct_id,
-                Some(&acct_label),
-                p.tax_wrapper.as_deref(),
-                liq,
-            )
-        });
-        let note_locked_shares = parse_note_f64(&p.notes, "locked_shares=").unwrap_or(0.0);
-        let note_step = parse_note_f64(&p.notes, "step_shares=");
-        let note_fee_fixed = parse_note_f64(&p.notes, "fee_fixed=");
-        let note_fee_bps = parse_note_f64(&p.notes, "fee_bps=");
-        let has_fee = note_fee_fixed.is_some() || note_fee_bps.is_some();
-        if has_fee {
-            any_fee_schedule = true;
         }
-        let eff_locked = if user_locked || user_excluded {
-            p.quantity
-        } else {
-            note_locked_shares.clamp(0.0, p.quantity)
-        };
-        let avail = (p.quantity - eff_locked).max(0.0);
-        let mut step = note_step.filter(|v| *v > 0.0).unwrap_or_else(|| {
-            if unit == "shares" && inc > 0.0 && inc < 1.0 && p.notes.contains("fractional=true") {
-                inc
-            } else {
-                1.0
-            }
-        });
-        if apply_global_lot {
-            if let Some(ls) = global_lot {
-                step = step.max(ls);
+        // Any individual account without an explicit cash balance on multi-account `add` gets 0.0
+        // rather than silently spending cash attributed to another account.
+        for a in &mut out {
+            if a.cash_available_reporting.is_none() {
+                a.cash_available_reporting = Some(0.0);
             }
         }
-        let locked_reason = if user_excluded {
-            Some("Excluded from scope".to_string())
-        } else if user_locked {
-            Some(
-                if is_retirement_like(&acct_id, Some(&acct_label), p.tax_wrapper.as_deref(), liq) {
-                    "Locked by user instruction (retirement account)".to_string()
-                } else {
-                    "Locked by user instruction".to_string()
-                },
-            )
-        } else if eff_locked > 0.0 {
-            Some(format!("{eff_locked:.0} shares locked"))
-        } else {
-            None
-        };
-
-        out.push(ResolvedAccount {
-            account_id: acct_id,
-            account_label: acct_label,
-            tax_wrapper: p.tax_wrapper.clone(),
-            instrument_id: p.instrument_id.clone(),
-            total_shares: p.quantity,
-            locked_shares: eff_locked,
-            available_shares: avail,
-            step_shares: step,
-            fee_fixed_reporting: note_fee_fixed.unwrap_or(0.0).max(0.0),
-            fee_bps: note_fee_bps.unwrap_or(0.0).max(0.0),
-            unit_price_reporting: price,
-            locked_reason,
-        });
     }
 
-    Ok((out, any_fee_schedule, mark_price))
+    let any_fee_known = out.iter().any(|a| a.fee_known);
+    let mut missing_fee_account_labels = Vec::new();
+    for a in &out {
+        let usable = if is_trim {
+            a.available_shares > 1e-9
+        } else {
+            a.available_shares > 1e-9 || (a.total_shares == 0.0 && a.locked_reason.is_none())
+        };
+        if usable && !a.fee_known {
+            missing_fee_account_labels.push(a.account_label.clone());
+        }
+    }
+    let all_usable_fees_known = missing_fee_account_labels.is_empty() && !out.is_empty();
+
+    Ok(ResolvedAccountsBundle {
+        accounts: out,
+        any_fee_known,
+        all_usable_fees_known,
+        missing_fee_account_labels,
+        mark_price: ref_mark.map(|(_, p)| p),
+    })
 }
 
 fn parse_note_f64(notes: &str, prefix: &str) -> Option<f64> {
@@ -801,19 +1272,170 @@ fn parse_note_f64(notes: &str, prefix: &str) -> Option<f64> {
     tok.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+fn extract_valued_position_unit_mark_in_run_ccy(
+    vp: &serde_json::Value,
+    fallback_qty: f64,
+) -> std::result::Result<Option<f64>, String> {
+    let qty = vp
+        .get("quantity")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(fallback_qty);
+    let mult = vp
+        .get("unit_multiplier")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let price_local = vp
+        .get("current_price_local")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let fx = vp
+        .get("fx_rate_to_reporting")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let rep_mv = vp
+        .get("reporting_market_value")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
+
+    let mark_from_price = price_local.zip(fx).map(|(p, r)| p * mult * r);
+    let mark_from_mv = rep_mv.filter(|_| qty > 0.0).map(|mv| mv / qty);
+
+    match (mark_from_price, mark_from_mv) {
+        (Some(mp), Some(mm)) => {
+            if (mp - mm).abs() > (mp * 0.005).max(1e-3) {
+                return Err(format!(
+                    "Inconsistent valuation mark ({mp:.4} from price×multiplier×FX vs {mm:.4} from reporting_market_value/quantity)."
+                ));
+            }
+            Ok(Some(mp))
+        }
+        (Some(mp), None) => Ok(Some(mp)),
+        (None, Some(mm)) => Ok(Some(mm)),
+        (None, None) => Ok(None),
+    }
+}
+
 fn position_mark_in_ccy(
     run: &AnalysisRunRecord,
     p: &nami_core::wealth::PositionRecord,
     ccy: &str,
-) -> Option<f64> {
+) -> std::result::Result<Option<f64>, String> {
     if let Some(mp) = p.manual_price.filter(|v| v.is_finite() && *v > 0.0) {
         let local_unit = mp * p.unit_multiplier.max(1e-12);
-        return convert_amount_via_run_fx(run, local_unit, &p.currency, ccy);
+        return Ok(convert_amount_via_run_fx(run, local_unit, &p.currency, ccy));
     }
     if let Some(mv) = p.manual_market_value.filter(|v| v.is_finite() && *v > 0.0) {
         if p.quantity > 0.0 {
             let local_unit = mv / p.quantity;
-            return convert_amount_via_run_fx(run, local_unit, &p.currency, ccy);
+            return Ok(convert_amount_via_run_fx(run, local_unit, &p.currency, ccy));
+        }
+    }
+    // Resolve dated position mark from normal MTM valuation path (`payload["valuation_positions"]`)
+    // strictly by identity: position_id -> instrument_id (+account) -> ticker+account -> unique ticker!
+    if let Some(arr) = run
+        .payload
+        .get("valuation_positions")
+        .and_then(|v| v.as_array())
+    {
+        let mut matched: Vec<&serde_json::Value> = Vec::new();
+        if !p.position_id.is_empty() {
+            matched = arr
+                .iter()
+                .filter(|vp| {
+                    vp.get("position_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| id == p.position_id)
+                })
+                .collect();
+        }
+        if matched.is_empty() {
+            if let Some(ref iid) = p.instrument_id {
+                matched = arr
+                    .iter()
+                    .filter(|vp| {
+                        vp.get("instrument_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|id| id == iid)
+                            && (p.account.is_none()
+                                || vp.get("account").and_then(|v| v.as_str())
+                                    == p.account.as_deref())
+                    })
+                    .collect();
+            }
+        }
+        if matched.is_empty() {
+            if let Some(ref acct) = p.account {
+                matched = arr
+                    .iter()
+                    .filter(|vp| {
+                        vp.get("ticker")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|tk| tk.eq_ignore_ascii_case(&p.ticker))
+                            && vp
+                                .get("account")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|a| a.eq_ignore_ascii_case(acct))
+                    })
+                    .collect();
+            }
+        }
+        if matched.is_empty() {
+            let by_tk: Vec<&serde_json::Value> = arr
+                .iter()
+                .filter(|vp| {
+                    vp.get("ticker")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|tk| tk.eq_ignore_ascii_case(&p.ticker))
+                })
+                .collect();
+            if by_tk.len() == 1 {
+                matched = by_tk;
+            } else if by_tk.len() > 1 {
+                let mut distinct_marks: Vec<f64> = Vec::new();
+                for vp in &by_tk {
+                    if let Some(m) = extract_valued_position_unit_mark_in_run_ccy(vp, p.quantity)? {
+                        if !distinct_marks
+                            .iter()
+                            .any(|prev| (*prev - m).abs() <= (m * 1e-4).max(1e-4))
+                        {
+                            distinct_marks.push(m);
+                        }
+                    }
+                }
+                if distinct_marks.len() > 1 {
+                    return Err(format!(
+                        "Ambiguous valuation_positions marks for `{}` across {} rows without a matching position_id.",
+                        p.ticker,
+                        by_tk.len()
+                    ));
+                } else if distinct_marks.len() == 1 {
+                    return Ok(convert_amount_via_run_fx(
+                        run,
+                        distinct_marks[0],
+                        &run.reporting_currency,
+                        ccy,
+                    ));
+                }
+            }
+        }
+        if matched.len() == 1 {
+            if let Some(m_run_ccy) =
+                extract_valued_position_unit_mark_in_run_ccy(matched[0], p.quantity)?
+            {
+                return Ok(convert_amount_via_run_fx(
+                    run,
+                    m_run_ccy,
+                    &run.reporting_currency,
+                    ccy,
+                ));
+            }
+        } else if matched.len() > 1 {
+            return Err(format!(
+                "Ambiguous valuation_positions entries for `{}` (position `{}`).",
+                p.ticker, p.position_id
+            ));
         }
     }
     if let Some(pm) = run
@@ -823,9 +1445,14 @@ fn position_mark_in_ccy(
         .and_then(|v| v.as_f64())
         .filter(|v| v.is_finite() && *v > 0.0)
     {
-        return convert_amount_via_run_fx(run, pm, &run.reporting_currency, ccy);
+        return Ok(convert_amount_via_run_fx(
+            run,
+            pm,
+            &run.reporting_currency,
+            ccy,
+        ));
     }
-    None
+    Ok(None)
 }
 
 /// Find the clean single-holding -> cash transfer row pair in `matrix`, returning:
@@ -954,6 +1581,58 @@ fn is_cash_ticker(tk: &str) -> bool {
     is_usd_cash_ticker(&u) || u.starts_with("CASH-") || u == "CASH"
 }
 
+/// Compute a canonical SHA-256 digest binding the exact account split, instrument identities,
+/// explicit fees, currency, and account-level verification status. Two plans with identical
+/// portfolio weights but different fees (`S$1+S$2` vs `S$1+S$3`) or different equal-fee splits
+/// (`Acct X 29` vs `Acct X 15 + Acct Y 14`) ALWAYS produce distinct `account_plan_digest` values.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_account_plan_digest(
+    ticker: &str,
+    proceeds_ticker: &str,
+    direction: &str,
+    exact_holding_fraction: Option<f64>,
+    currency: &str,
+    account_legs: &[SizingAccountLeg],
+    fee_summary: Option<&SizingFeeSummary>,
+    verified_account_level: bool,
+) -> String {
+    let payload = serde_json::json!({
+        "ticker": ticker,
+        "proceeds_ticker": proceeds_ticker,
+        "direction": direction,
+        "exact_holding_fraction": exact_holding_fraction.map(|f| format!("{f:.12}")).unwrap_or_default(),
+        "currency": currency,
+        "verified_account_level": verified_account_level,
+        "account_legs": account_legs.iter().map(|l| serde_json::json!({
+            "account_id": l.account_id,
+            "instrument_id": l.instrument_id,
+            "starting_shares": format!("{:.6}", l.starting_shares),
+            "locked_shares": format!("{:.6}", l.locked_shares),
+            "delta_shares": format!("{:.6}", l.delta_shares),
+            "ending_shares": format!("{:.6}", l.ending_shares),
+            "gross": format!("{:.6}", l.gross_value_reporting),
+            "fee": format!("{:.6}", l.explicit_fee_reporting),
+            "net_cash": format!("{:.6}", l.net_cash_delta_reporting),
+            "fee_known": l.fee_known,
+            "used": l.used,
+        })).collect::<Vec<_>>(),
+        "fee_summary": fee_summary.map(|f| serde_json::json!({
+            "currency": f.currency,
+            "gross": format!("{:.6}", f.gross_transfer_reporting),
+            "total_fee": format!("{:.6}", f.total_fee_reporting),
+            "net_cash": format!("{:.6}", f.net_cash_delta_reporting),
+            "opening_nav": format!("{:.6}", f.opening_nav_reporting),
+            "post_fee_nav": format!("{:.6}", f.post_fee_nav_reporting),
+            "fee_applied": f.fee_applied,
+            "fee_schedule_complete": f.fee_schedule_complete,
+            "gross_only_preview": f.gross_only_preview,
+        })),
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(payload.to_string().as_bytes());
+    format!("acctplan:{}", hex::encode(hasher.finalize()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_preview_id_and_digest(
     comparison_id: Option<&str>,
@@ -963,9 +1642,9 @@ fn compute_preview_id_and_digest(
     size_unit: &str,
     size_value: f64,
     exact_holding_fraction: f64,
+    currency: &str,
     proposed_weights: &IndexMap<String, f64>,
-    account_legs: &[SizingAccountLeg],
-    fee_summary: Option<&SizingFeeSummary>,
+    account_plan_digest: &str,
     parent_run_ids: &[String],
     predicted_effects: &IndexMap<String, f64>,
 ) -> (String, String) {
@@ -977,9 +1656,9 @@ fn compute_preview_id_and_digest(
         "size_unit": size_unit,
         "size_value": format!("{size_value:.10}"),
         "exact_holding_fraction": format!("{exact_holding_fraction:.12}"),
+        "currency": currency,
         "proposed_weights": proposed_weights.iter().map(|(k, v)| (k.clone(), format!("{v:.10}"))).collect::<IndexMap<_, _>>(),
-        "account_legs": account_legs.iter().map(|l| (l.account_id.clone(), format!("{:.6}", l.delta_shares), format!("{:.6}", l.explicit_fee_reporting))).collect::<Vec<_>>(),
-        "total_fee": fee_summary.map(|f| format!("{:.6}", f.total_fee_reporting)).unwrap_or_else(|| "0".to_string()),
+        "account_plan_digest": account_plan_digest,
         "parent_run_ids": parent_run_ids,
         "predicted_effects": predicted_effects.iter().map(|(k, v)| (k.clone(), format!("{v:.6}"))).collect::<IndexMap<_, _>>(),
     });
@@ -1030,6 +1709,11 @@ fn unsupported_sizing_result(
             md.push_str(&format!("- {m}\n"));
         }
     }
+    let data_completeness = if proof_status == "missing_data" {
+        "missing_marks".to_string()
+    } else {
+        "complete".to_string()
+    };
     PositionSizingResult {
         status: status.to_string(),
         ticker,
@@ -1084,6 +1768,11 @@ fn unsupported_sizing_result(
         preview_digest: None,
         confirmable: false,
         warnings: Vec::new(),
+        active_request: None,
+        non_monotonic_note: None,
+        data_completeness,
+        account_feasibility: "not_applicable".to_string(),
+        work_steps_evaluated: None,
     }
 }
 
@@ -1279,36 +1968,98 @@ pub fn compute_feasible_position_size(
     let is_trim = direction != "add";
     let dir_sign_vs_ref = if is_trim == ref_is_trim { 1.0 } else { -1.0 };
 
-    // 2. Resolve quantity accounts, locks, lot sizes, unit marks, and fees!
-    let quantity_requested = matches!(unit.as_str(), "shares" | "lots")
-        || !req.account_constraints.is_empty()
-        || !req.locked_accounts.is_empty()
-        || req.include_fees;
-
-    let (resolved_accounts, any_fee_schedule, unit_price_opt) =
-        match resolve_quantity_accounts(base_sample, &ticker, req, &unit, inc, ccy, lang) {
-            Ok(t) => t,
-            Err((reason, missing, proof)) => {
-                return unsupported_sizing_result(
-                    ticker,
-                    proceeds_ticker,
-                    unit,
-                    inc,
-                    objective,
-                    direction,
-                    ccy,
-                    lang,
-                    vec![reason],
-                    missing,
-                    if proof == "missing_data" {
-                        "incomplete"
-                    } else {
-                        "unsupported"
-                    },
-                    proof,
-                );
+    // 2. Convert cash-unit request parameters if pinned in a different currency (`size_currency`),
+    //    then resolve quantity accounts, locks, exact LCM lot steps, unit marks, and fee completeness!
+    let mut effective_req = req.clone();
+    let mut inc = inc;
+    if unit == "cash" {
+        if let Some(ref orig_sz_ccy) = req.size_currency {
+            if !orig_sz_ccy.eq_ignore_ascii_case(ccy) {
+                let Some(fx_mult) = convert_amount_via_run_fx(base_sample, 1.0, orig_sz_ccy, ccy)
+                else {
+                    return unsupported_sizing_result(
+                        ticker,
+                        proceeds_ticker,
+                        unit,
+                        inc,
+                        objective,
+                        direction,
+                        ccy,
+                        lang,
+                        vec![format!(
+                            "Pinned FX conversion from {orig_sz_ccy} to {ccy} is unavailable for cash sizing inputs."
+                        )],
+                        vec![format!("Pinned FX rate {orig_sz_ccy}/{ccy}")],
+                        "incomplete",
+                        "missing_data",
+                    );
+                };
+                if let Some(pv) = effective_req.preview_size {
+                    effective_req.preview_size = Some(clean_zero(pv * fx_mult));
+                }
+                if let Some(i_v) = effective_req.increment {
+                    let conv_i = clean_zero(i_v * fx_mult);
+                    effective_req.increment = Some(conv_i);
+                    inc = conv_i;
+                }
+                if let Some(lo) = effective_req.min_bound {
+                    effective_req.min_bound = Some(clean_zero(lo * fx_mult));
+                }
+                if let Some(hi) = effective_req.max_bound {
+                    effective_req.max_bound = Some(clean_zero(hi * fx_mult));
+                }
+                effective_req.compare_sizes = effective_req
+                    .compare_sizes
+                    .iter()
+                    .map(|v| clean_zero(*v * fx_mult))
+                    .collect();
+                effective_req.size_currency = Some(ccy.to_string());
             }
-        };
+        }
+    }
+    let req = &effective_req;
+
+    let sleeve_value_ccy = run_nav_in_ccy(base_sample, ccy).map(|n| w_base * n);
+    let acct_bundle = match resolve_quantity_accounts(
+        base_sample,
+        &ticker,
+        req,
+        &unit,
+        inc,
+        sleeve_value_ccy,
+        is_trim,
+        ccy,
+        lang,
+    ) {
+        Ok(b) => b,
+        Err((reason, missing, proof, data_comp)) => {
+            let mut res = unsupported_sizing_result(
+                ticker,
+                proceeds_ticker,
+                unit,
+                inc,
+                objective,
+                direction,
+                ccy,
+                lang,
+                vec![reason],
+                missing,
+                if proof == "missing_data" {
+                    "incomplete"
+                } else {
+                    "unsupported"
+                },
+                proof,
+            );
+            res.data_completeness = data_comp.to_string();
+            return res;
+        }
+    };
+    let resolved_accounts = acct_bundle.accounts;
+    let any_fee_known = acct_bundle.any_fee_known;
+    let all_usable_fees_known = acct_bundle.all_usable_fees_known;
+    let missing_fee_account_labels = acct_bundle.missing_fee_account_labels;
+    let unit_price_opt = acct_bundle.mark_price;
 
     let requires_share_quantities = matches!(unit.as_str(), "shares" | "lots");
     if requires_share_quantities && resolved_accounts.is_empty() {
@@ -1680,18 +2431,65 @@ pub fn compute_feasible_position_size(
         .map(|b| (b / unit_per_pct_holding).min(max_inventory_x))
         .unwrap_or(max_inventory_x);
 
-    // Fee model diagnostics
-    let apply_fees = (req.include_fees || any_fee_schedule) && !resolved_accounts.is_empty();
-    let gross_only_preview = req.include_fees && !any_fee_schedule;
+    // Fee model & completeness contract (Phase 80):
+    // - Never assume a missing fee is $0 or let an unknown-fee account win the DP.
+    // - Explicit Some(0.0) counts as known (`fee_known = true`).
+    // - Missing fees under `include_fees = true` fail closed unless `gross_only_if_fees_missing = true`,
+    //   which returns an explicitly labeled gross-only estimate with NO after-fee confirmation.
+    let opening_cash_rep = clean_zero(base_cash_w * nav_ccy_val);
+    let missing_required_fees =
+        req.include_fees && !resolved_accounts.is_empty() && !all_usable_fees_known;
+    let missing_weight_only_fees = req.include_fees && resolved_accounts.is_empty();
+    let missing_fees_any = missing_required_fees || missing_weight_only_fees;
+    let gross_only_preview = missing_fees_any && req.gross_only_if_fees_missing;
+    let fees_missing_blocked = missing_fees_any && !req.gross_only_if_fees_missing;
+    let partial_fees_attached_without_flag =
+        !req.include_fees && any_fee_known && !all_usable_fees_known;
+    let apply_fees = !resolved_accounts.is_empty()
+        && ((req.include_fees && !gross_only_preview) || (any_fee_known && all_usable_fees_known));
+
     let fee_model_note = if gross_only_preview {
-        let note = if lang == "ja" {
-            "手数料テーブルが未設定のため、手数料控除前のグロス・プレビューとして表示しています（手数料控除後の検証には口座ごとの手数料設定が必要です）。".to_string()
+        let missing_lbl = if missing_fee_account_labels.is_empty() {
+            String::new()
         } else {
-            "Gross-only preview: no per-account fee schedule was attached, so explicit fees are not deducted.".to_string()
+            format!(" ({})", missing_fee_account_labels.join(", "))
+        };
+        let note = if lang == "ja" {
+            format!(
+                "グロス推計プレビュー（手数料控除後の確定不可）: 口座ごとの明示的手数料が未設定のため{missing_lbl}、手数料控除前の参考値として表示しています。"
+            )
+        } else {
+            format!(
+                "Gross-only estimate (after-fee confirmation disabled): explicit fee schedules are missing{missing_lbl}, so fees are not deducted and this preview cannot be confirmed as after-fee verified."
+            )
         };
         warnings.push(note.clone());
         Some(note)
-    } else if apply_fees && any_fee_schedule {
+    } else if fees_missing_blocked {
+        let missing_lbl = if missing_fee_account_labels.is_empty() {
+            "all accounts".to_string()
+        } else {
+            missing_fee_account_labels.join(", ")
+        };
+        let note = if lang == "ja" {
+            format!(
+                "明示的手数料テーブルが不足しているため（未設定: {missing_lbl}）、手数料控除後の適合判定と実行確定をブロックしました。各口座の手数料（無料の場合は明示的に 0）を設定するか、グロス参考プレビュー（gross_only_if_fees_missing）を選択してください。"
+            )
+        } else {
+            format!(
+                "Missing explicit fee schedule for {missing_lbl}; Nami never assumes missing fees are zero and blocks after-fee confirmation. Supply explicit fees (use 0 for commission-free accounts) or opt in to a non-confirmable gross-only estimate."
+            )
+        };
+        warnings.push(note.clone());
+        Some(note)
+    } else if partial_fees_attached_without_flag {
+        let note = format!(
+            "Partial fee schedule detected (missing fees on: {}); fees are not assumed zero.",
+            missing_fee_account_labels.join(", ")
+        );
+        warnings.push(note.clone());
+        Some(note)
+    } else if apply_fees && all_usable_fees_known {
         Some(if lang == "ja" {
             "口座ごとの明示的手数料を初期資産に対して各排反シナリオで1回ずつ控除しています（ウェイト再正規化で手数料を隠しません）。".to_string()
         } else {
@@ -1701,25 +2499,75 @@ pub fn compute_feasible_position_size(
         None
     };
 
-    // Build exact bounded multi-account DP whenever quantity accounts are active!
-    let use_account_dp = !resolved_accounts.is_empty()
-        && (requires_share_quantities || !req.account_constraints.is_empty() || quantity_requested);
+    if req.weight_only_research && !resolved_accounts.is_empty() {
+        warnings.push(if lang == "ja" {
+            "ウェイト専用リサーチモード: 口座別のロック・単元・株数制約を意図的に適用していません（実行不可の参考試算）。".to_string()
+        } else {
+            "Weight-only research mode: account share locks, lot steps, and per-account fees are intentionally bypassed (non-executable research estimate).".to_string()
+        });
+    }
+
+    // Build exact bounded multi-account DP for EVERY input unit on a quantity-backed book
+    // unless the caller explicitly opted into purely weight-based research!
+    let use_account_dp = !resolved_accounts.is_empty() && !req.weight_only_research;
     let account_dp: Option<AccountDpTable> = if use_account_dp {
         let req_step_sh = match unit.as_str() {
             "lots" => inc * lot_size_eff,
             "shares" => inc,
             _ => 1.0,
         };
-        let q = choose_quantum(&resolved_accounts, req_step_sh);
+        let q = match choose_quantum(&resolved_accounts, req_step_sh) {
+            Ok(qv) => qv,
+            Err(err_msg) => {
+                return unsupported_sizing_result(
+                    ticker,
+                    proceeds_ticker,
+                    unit,
+                    inc,
+                    objective,
+                    direction,
+                    ccy,
+                    lang,
+                    vec![err_msg],
+                    vec!["Supported fractional precision (multiples of 0.0001 shares)".to_string()],
+                    "unsupported",
+                    "unsupported",
+                );
+            }
+        };
         let cap_u = if !is_trim {
             let max_add_sh = total_shares_opt.unwrap_or(0.0) * (max_inventory_x / 100.0);
             Some(((max_add_sh / q) + 1e-9).floor().max(0.0) as usize)
         } else {
             None
         };
-        Some(AccountDpTable::build(&resolved_accounts, q, cap_u, is_trim))
+        Some(AccountDpTable::build(
+            &resolved_accounts,
+            q,
+            cap_u,
+            is_trim,
+            apply_fees,
+            req.include_fees && !gross_only_preview,
+            opening_cash_rep,
+        ))
     } else {
         None
+    };
+
+    // Exact share-count -> active-unit converter (NEVER returns raw shares as cash/pct/pp!)
+    let shares_to_unit = |sh: f64| -> f64 {
+        match unit.as_str() {
+            "lots" => clean_zero(sh / lot_size_eff),
+            "shares" => clean_zero(sh),
+            "pct_of_holding" => clean_zero((sh / total_shares_opt.unwrap_or(1.0)) * 100.0),
+            "weight_pp" => clean_zero((sh / total_shares_opt.unwrap_or(1.0)) * w_base * 100.0),
+            "cash" => clean_zero((sh / total_shares_opt.unwrap_or(1.0)) * w_base * nav_ccy_val),
+            _ => clean_zero(sh),
+        }
+    };
+    let enforce_unit_step_grid = match unit.as_str() {
+        "shares" | "lots" => true,
+        _ => !use_account_dp || req.increment.is_some(),
     };
 
     // 4. Resolve each active rule's target markets & check for missing markets
@@ -2241,7 +3089,7 @@ pub fn compute_feasible_position_size(
         }
 
         // Step-grid enforcement (Blocker C!)
-        let on_step_grid = !enforce_grid || is_on_step_grid(size_u, inc);
+        let on_step_grid = !enforce_grid || !enforce_unit_step_grid || is_on_step_grid(size_u, inc);
         if !on_step_grid {
             let lo_step = snap_increment(size_u, inc, false).max(0.0);
             let hi_step = snap_increment(size_u, inc, true);
@@ -2263,29 +3111,34 @@ pub fn compute_feasible_position_size(
             size_failed_reasons.push(if lang == "ja" {
                 format!(
                     "サイズ {} は指定刻み幅（{}）上にありません。最寄りの有効ステップ: {}（自動選択はしていません）。",
-                    format_size_display_lang(size_u, &unit, inc.min(0.01), ccy, lang),
+                    format_size_display_precise(size_u, &unit, inc, ccy, lang),
                     format_size_display_lang(inc, &unit, inc, ccy, lang),
                     near_str
                 )
             } else {
                 format!(
                     "Size {} is off the required {} step grid. Nearest valid grid steps: {} (neither selected automatically).",
-                    format_size_display_lang(size_u, &unit, inc.min(0.01), ccy, lang),
+                    format_size_display_precise(size_u, &unit, inc, ccy, lang),
                     format_size_display_lang(inc, &unit, inc, ccy, lang),
                     near_str
                 )
             });
         }
 
-        // Account DP reachability, legs, ties & explicit fees
+        // Account DP reachability, legs, ties, funding & explicit fees
         let mut account_legs: Vec<SizingAccountLeg> = Vec::new();
         let mut tied_account_splits: Vec<String> = Vec::new();
         let mut total_fee_rep = 0.0_f64;
         let mut account_reachable = true;
+        let mut fee_known_for_all_used_accounts = true;
+        let mut funding_sufficient = true;
 
         if let Some(ref dp) = account_dp {
             let req_shares = shares_cand_opt.unwrap_or(0.0);
             if let Some(sol) = dp.lookup_shares(req_shares) {
+                if sol.unknown_fee_used {
+                    fee_known_for_all_used_accounts = false;
+                }
                 total_fee_rep = if apply_fees {
                     clean_zero(sol.total_fee)
                 } else {
@@ -2294,7 +3147,11 @@ pub fn compute_feasible_position_size(
                 for (ai, acc) in resolved_accounts.iter().enumerate() {
                     let leg_sh = clean_zero((sol.leg_units[ai] as f64) * dp.quantum);
                     let leg_gross = clean_zero(leg_sh * acc.unit_price_reporting);
-                    let leg_fee = if leg_sh <= 1e-9 || !apply_fees {
+                    let leg_used = leg_sh > 1e-9;
+                    if leg_used && !acc.fee_known {
+                        fee_known_for_all_used_accounts = false;
+                    }
+                    let leg_fee = if !leg_used || !apply_fees {
                         0.0
                     } else {
                         clean_zero(acc.fee_fixed_reporting + leg_gross * (acc.fee_bps / 10_000.0))
@@ -2304,6 +3161,32 @@ pub fn compute_feasible_position_size(
                     } else {
                         clean_zero(-(leg_gross + leg_fee))
                     };
+                    if !is_trim && leg_used {
+                        if let Some(acct_cash) = acc.cash_available_reporting {
+                            if leg_gross + leg_fee > acct_cash + 1e-6 {
+                                funding_sufficient = false;
+                                size_failed_reasons.push(if lang == "ja" {
+                                    format!(
+                                        "口座「{}」の買付必要額 {}（グロス {} + 手数料 {}）が口座内キャッシュ残高 {} を超過しています（口座間の自動資金振替は前提としません）。",
+                                        acc.account_label,
+                                        format_money(leg_gross + leg_fee, ccy),
+                                        format_money(leg_gross, ccy),
+                                        format_money(leg_fee, ccy),
+                                        format_money(acct_cash, ccy)
+                                    )
+                                } else {
+                                    format!(
+                                        "Account '{}' needs {} ({} gross + {} fee), exceeding its available cash {} (cross-account funding is never assumed).",
+                                        acc.account_label,
+                                        format_money(leg_gross + leg_fee, ccy),
+                                        format_money(leg_gross, ccy),
+                                        format_money(leg_fee, ccy),
+                                        format_money(acct_cash, ccy)
+                                    )
+                                });
+                            }
+                        }
+                    }
                     account_legs.push(SizingAccountLeg {
                         account_id: acc.account_id.clone(),
                         account_label: acc.account_label.clone(),
@@ -2320,8 +3203,10 @@ pub fn compute_feasible_position_size(
                         gross_value_reporting: leg_gross,
                         explicit_fee_reporting: leg_fee,
                         net_cash_delta_reporting: leg_net,
-                        used: leg_sh > 1e-9,
+                        used: leg_used,
                         locked_reason: acc.locked_reason.clone(),
+                        cash_available_reporting: acc.cash_available_reporting,
+                        fee_known: acc.fee_known,
                     });
                 }
                 for tie in &sol.tie_splits {
@@ -2345,32 +3230,103 @@ pub fn compute_feasible_position_size(
             } else if enforce_grid {
                 account_reachable = false;
                 let near_sh = dp.nearest_reachable_shares(req_shares);
-                nearest_valid_steps = near_sh
-                    .iter()
-                    .map(|sh| match unit.as_str() {
-                        "lots" => *sh / lot_size_eff,
-                        _ => *sh,
-                    })
-                    .collect();
+                nearest_valid_steps = near_sh.iter().map(|sh| shares_to_unit(*sh)).collect();
                 let near_str = nearest_valid_steps
                     .iter()
                     .map(|v| format_size_display_lang(*v, &unit, inc, ccy, lang))
                     .collect::<Vec<_>>()
                     .join(", ");
-                size_failed_reasons.push(if lang == "ja" {
-                    format!(
-                        "サイズ {} は口座別のロック・単元制約の組み合わせでは達成できません（最寄りの達成可能サイズ: {}）。",
-                        format_size_display_lang(size_u, &unit, inc, ccy, lang),
-                        if near_str.is_empty() { "なし" } else { &near_str }
-                    )
+                let sh_note = if !matches!(unit.as_str(), "shares" | "lots") {
+                    format!(" ({req_shares:.2} shares)")
                 } else {
-                    format!(
-                        "Size {} cannot be supplied under current account locks and lot steps (nearest reachable sizes: {}).",
-                        format_size_display_lang(size_u, &unit, inc, ccy, lang),
-                        if near_str.is_empty() { "none" } else { &near_str }
-                    )
-                });
+                    String::new()
+                };
+                if !is_trim && gross_cash > opening_cash_rep - 1e-6 {
+                    funding_sufficient = false;
+                    size_failed_reasons.push(if lang == "ja" {
+                        format!(
+                            "サイズ {}{sh_note} の買付はキャッシュ残高（{}）または手数料込み資金枠を超過しています（最寄りの達成可能サイズ: {}）。",
+                            format_size_display_precise(size_u, &unit, inc, ccy, lang),
+                            format_money(opening_cash_rep, ccy),
+                            if near_str.is_empty() { "なし" } else { &near_str }
+                        )
+                    } else {
+                        format!(
+                            "Adding {}{sh_note} cannot be funded after fees within available cash {} (nearest reachable sizes: {}).",
+                            format_size_display_precise(size_u, &unit, inc, ccy, lang),
+                            format_money(opening_cash_rep, ccy),
+                            if near_str.is_empty() { "none" } else { &near_str }
+                        )
+                    });
+                } else {
+                    size_failed_reasons.push(if lang == "ja" {
+                        format!(
+                            "サイズ {}{sh_note} は口座別のロック・単元・資金制約の組み合わせでは達成できません（最寄りの達成可能サイズ: {}）。",
+                            format_size_display_precise(size_u, &unit, inc, ccy, lang),
+                            if near_str.is_empty() { "なし" } else { &near_str }
+                        )
+                    } else {
+                        format!(
+                            "Size {}{sh_note} cannot be supplied under current account locks, lot steps, and cash funding (nearest reachable sizes: {}).",
+                            format_size_display_precise(size_u, &unit, inc, ccy, lang),
+                            if near_str.is_empty() { "none" } else { &near_str }
+                        )
+                    });
+                }
             }
+        }
+
+        // Global post-fee cash funding verification for `direction = "add"`!
+        if !is_trim && gross_cash + total_fee_rep > opening_cash_rep + 1e-6 {
+            funding_sufficient = false;
+            size_failed_reasons.push(if lang == "ja" {
+                format!(
+                    "買付必要額 {}（グロス {} + 手数料 {}）が利用可能なキャッシュ残高 {} を超過しています。",
+                    format_money(gross_cash + total_fee_rep, ccy),
+                    format_money(gross_cash, ccy),
+                    format_money(total_fee_rep, ccy),
+                    format_money(opening_cash_rep, ccy)
+                )
+            } else {
+                format!(
+                    "Adding {} requires {} ({} gross + {} fee), exceeding opening cash {}.",
+                    format_size_display_precise(size_u, &unit, inc, ccy, lang),
+                    format_money(gross_cash + total_fee_rep, ccy),
+                    format_money(gross_cash, ccy),
+                    format_money(total_fee_rep, ccy),
+                    format_money(opening_cash_rep, ccy)
+                )
+            });
+        }
+
+        // Missing-fee failure check for used accounts when `include_fees = true`!
+        let fee_schedule_complete_for_point = if req.include_fees {
+            all_usable_fees_known && fee_known_for_all_used_accounts && !missing_fees_any
+        } else {
+            !partial_fees_attached_without_flag && fee_known_for_all_used_accounts
+        };
+        if fees_missing_blocked
+            || (req.include_fees && !gross_only_preview && !fee_known_for_all_used_accounts)
+        {
+            size_failed_reasons.push(if lang == "ja" {
+                format!(
+                    "使用口座の明示的手数料が未設定のため（{}）、手数料控除後の適合を確定できません。",
+                    if missing_fee_account_labels.is_empty() {
+                        "全口座".to_string()
+                    } else {
+                        missing_fee_account_labels.join("・")
+                    }
+                )
+            } else {
+                format!(
+                    "Explicit fee schedule is missing for {}; cannot verify after-fee feasibility or confirm.",
+                    if missing_fee_account_labels.is_empty() {
+                        "selected accounts".to_string()
+                    } else {
+                        missing_fee_account_labels.join(", ")
+                    }
+                )
+            });
         }
 
         let fee_summary = if !resolved_accounts.is_empty() || req.include_fees {
@@ -2387,7 +3343,7 @@ pub fn compute_feasible_position_size(
                 opening_nav_reporting: nav_ccy_val,
                 post_fee_nav_reporting: clean_zero(nav_ccy_val - total_fee_rep),
                 fee_applied: apply_fees && total_fee_rep > 0.0,
-                fee_schedule_complete: any_fee_schedule || !req.include_fees,
+                fee_schedule_complete: fee_schedule_complete_for_point,
                 gross_only_preview,
                 fee_note: fee_model_note.clone().unwrap_or_default(),
             })
@@ -2512,15 +3468,38 @@ pub fn compute_feasible_position_size(
 
         let meets_financial_limits =
             financial_failed_reasons.is_empty() && !has_missing_required_market;
-        let meets_size_constraints = in_phys && on_step_grid && account_reachable;
-        let feasible = meets_financial_limits && meets_size_constraints;
-        let confirmable = feasible;
+        let meets_size_constraints =
+            in_phys && on_step_grid && account_reachable && funding_sufficient;
+        let dp_work_aborted = account_dp.as_ref().is_some_and(|d| d.work_budget_exceeded);
+        let feasible = meets_financial_limits
+            && meets_size_constraints
+            && !fees_missing_blocked
+            && (gross_only_preview || !req.include_fees || fee_known_for_all_used_accounts);
+        // Gross-only estimates, missing-fee cases, weight-only research overrides on quantity books,
+        // and work-budget-aborted searches MUST NOT issue an after-fee confirmable offer!
+        let confirmable = feasible
+            && !gross_only_preview
+            && !fees_missing_blocked
+            && !req.weight_only_research
+            && !dp_work_aborted
+            && (!req.include_fees || fee_schedule_complete_for_point);
 
         let mut failed_reasons = Vec::new();
         failed_reasons.extend(size_failed_reasons);
         failed_reasons.extend(financial_failed_reasons);
         let blocked_reason = if !confirmable {
-            if !failed_reasons.is_empty() {
+            if gross_only_preview {
+                Some(if lang == "ja" {
+                    "グロス推計プレビュー: 口座別の明示的手数料が欠落しているため、手数料控除後の実行確定は無効です。".to_string()
+                } else {
+                    "Gross-only estimate: explicit fees are missing, so after-fee confirmation is disabled.".to_string()
+                })
+            } else if req.weight_only_research && !resolved_accounts.is_empty() {
+                Some(
+                    "Weight-only research mode bypasses account locks and lot steps; switch to account-aware sizing to confirm."
+                        .to_string(),
+                )
+            } else if !failed_reasons.is_empty() {
                 Some(failed_reasons.join(" "))
             } else if has_missing_required_market {
                 Some("Incomplete market coverage prevents confirmation.".to_string())
@@ -2552,6 +3531,16 @@ pub fn compute_feasible_position_size(
             .values()
             .map(|ev| ev.parent_run_id.clone())
             .collect();
+        let acct_plan_digest = compute_account_plan_digest(
+            &ticker,
+            &proceeds_ticker,
+            &direction,
+            Some(exact_frac),
+            ccy,
+            &account_legs,
+            fee_summary.as_ref(),
+            use_account_dp && fee_schedule_complete_for_point && !gross_only_preview,
+        );
         let (pv_id, pv_digest) = compute_preview_id_and_digest(
             comparison_id,
             &ticker,
@@ -2560,17 +3549,44 @@ pub fn compute_feasible_position_size(
             &unit,
             size_u,
             exact_frac,
+            ccy,
             &proposed_w,
-            &account_legs,
-            fee_summary.as_ref(),
+            &acct_plan_digest,
             &parent_ids,
             &predicted_by_parent,
         );
 
         let size_disp = if !on_step_grid {
-            format_size_display_lang(size_u, &unit, inc.min(0.01), ccy, lang)
+            format_size_display_precise(size_u, &unit, inc, ccy, lang)
         } else {
             format_size_display_lang(size_u, &unit, inc, ccy, lang)
+        };
+
+        // Compute objective score on actual net outcomes!
+        let selloff_min_net = per_market_effects
+            .iter()
+            .filter(|e| e.market_regime == "loss")
+            .filter_map(|e| e.delta_reporting)
+            .fold(f64::INFINITY, f64::min);
+        let rebound_max_cost = per_market_effects
+            .iter()
+            .filter(|e| e.market_regime == "gain")
+            .filter_map(|e| e.delta_reporting.map(|d| (-d).max(0.0)))
+            .fold(0.0_f64, f64::max);
+        let objective_score = match objective.as_str() {
+            "max_selloff_protection" => {
+                if selloff_min_net.is_finite() {
+                    Some(selloff_min_net)
+                } else {
+                    per_market_effects
+                        .iter()
+                        .filter_map(|e| e.delta_reporting)
+                        .reduce(f64::min)
+                }
+            }
+            "min_rebound_cost" => Some(-rebound_max_cost),
+            "largest_change" => Some(size_u),
+            _ => Some(-size_u),
         };
 
         SizingCandidatePoint {
@@ -2583,7 +3599,11 @@ pub fn compute_feasible_position_size(
             new_proceeds_weight_pct: clean_zero(new_cash_w * 100.0),
             per_market_effects,
             failed_reasons,
-            verification_basis: "pinned_additive_verified".to_string(),
+            verification_basis: if req.weight_only_research && !resolved_accounts.is_empty() {
+                "weight_only_research".to_string()
+            } else {
+                "pinned_additive_verified".to_string()
+            },
             exact_holding_fraction: Some(exact_frac),
             converted_pct_of_holding: Some(converted_pct),
             converted_weight_pp: Some(converted_pp),
@@ -2610,20 +3630,29 @@ pub fn compute_feasible_position_size(
             blocked_reason,
             preview_id: Some(pv_id),
             preview_digest: Some(pv_digest),
+            fee_known_for_all_used_accounts,
+            objective_score,
         }
     };
 
     // 6. Solve discrete feasible set — either exact bounded multi-account DP or exact closed-form grid!
     let cont_feasible = !unconditionally_infeasible && cont_lo_x <= cont_hi_x + 1e-12;
+    let mut all_feasible_sizes_full: Vec<f64> = Vec::new();
     let mut feasible_sizes: Vec<f64> = Vec::new();
     let mut disconnected_intervals: Vec<SizingInterval> = Vec::new();
     let mut disc_lo_u: Option<f64> = None;
     let mut disc_hi_u: Option<f64> = None;
     let mut search_coverage = "exact_closed_form".to_string();
     let mut search_bound_note: Option<String> = None;
+    let work_steps_evaluated = account_dp.as_ref().map(|d| d.work_steps_evaluated);
 
     if let Some(ref dp) = account_dp {
-        search_coverage = if dp.bounded_incomplete {
+        search_coverage = if dp.work_budget_exceeded {
+            search_bound_note = Some(format!(
+                "Account DP search reached its safety work budget of {MAX_DP_TRANSITIONS} transitions; results are incomplete and unproved."
+            ));
+            "bounded_incomplete".to_string()
+        } else if dp.bounded_incomplete {
             search_bound_note = Some(format!(
                 "Account DP search reached its safety cap of {MAX_DP_STATES} discrete states; feasibility beyond the cap was not exhaustively proved."
             ));
@@ -2631,41 +3660,48 @@ pub fn compute_feasible_position_size(
         } else {
             "complete_bounded_dp".to_string()
         };
-        if !has_missing_required_market {
+        if !has_missing_required_market && !fees_missing_blocked && !dp.work_budget_exceeded {
             for (k, slot) in dp.table.iter().enumerate() {
                 if slot.is_none() {
                     continue;
                 }
                 let sh = clean_zero((k as f64) * dp.quantum);
-                let size_u = match unit.as_str() {
-                    "lots" => sh / lot_size_eff,
-                    "shares" => sh,
-                    "pct_of_holding" => (sh / total_shares_opt.unwrap_or(1.0)) * 100.0,
-                    "weight_pp" => (sh / total_shares_opt.unwrap_or(1.0)) * w_base * 100.0,
-                    "cash" => (sh / total_shares_opt.unwrap_or(1.0)) * w_base * nav_ccy_val,
-                    _ => sh,
-                };
-                if !is_on_step_grid(size_u, inc) {
+                let size_u = shares_to_unit(sh);
+                if enforce_unit_step_grid && !is_on_step_grid(size_u, inc) {
                     continue;
                 }
                 let pt = eval_candidate(size_u, "dp_check".to_string(), true);
                 if pt.feasible {
-                    feasible_sizes.push(clean_zero(size_u));
+                    all_feasible_sizes_full.push(clean_zero(size_u));
                 }
             }
-            if !feasible_sizes.is_empty() {
-                disc_lo_u = feasible_sizes.first().copied();
-                disc_hi_u = feasible_sizes.last().copied();
+            if !all_feasible_sizes_full.is_empty() {
+                disc_lo_u = all_feasible_sizes_full.first().copied();
+                disc_hi_u = all_feasible_sizes_full.last().copied();
                 let group_step = match unit.as_str() {
                     "lots" => inc,
                     "shares" => dp.quantum.max(inc),
-                    _ => inc,
+                    _ => shares_to_unit(dp.quantum).max(inc),
                 };
-                disconnected_intervals =
-                    group_disconnected_intervals(&feasible_sizes, group_step, &unit, ccy, lang);
+                disconnected_intervals = group_disconnected_intervals(
+                    &all_feasible_sizes_full,
+                    group_step,
+                    &unit,
+                    ccy,
+                    lang,
+                );
+                if all_feasible_sizes_full.len() <= MAX_ENUMERATED_SIZES {
+                    feasible_sizes = all_feasible_sizes_full.clone();
+                } else {
+                    feasible_sizes = all_feasible_sizes_full
+                        .iter()
+                        .take(MAX_ENUMERATED_SIZES)
+                        .copied()
+                        .collect();
+                }
             }
         }
-    } else {
+    } else if !fees_missing_blocked {
         let mut lo_opt = if cont_feasible {
             Some(snap_increment(
                 cont_lo_u.max(phys_lo_x * unit_per_pct_holding),
@@ -2708,6 +3744,9 @@ pub fn compute_feasible_position_size(
                             feasible_sizes.push(v);
                         }
                     }
+                    all_feasible_sizes_full = feasible_sizes.clone();
+                } else {
+                    all_feasible_sizes_full = vec![lo, hi];
                 }
                 disconnected_intervals = vec![SizingInterval {
                     continuous_min: cont_lo_u,
@@ -2737,20 +3776,76 @@ pub fn compute_feasible_position_size(
     let is_discrete_feasible =
         disc_lo_u.is_some() && disc_hi_u.is_some() && !has_missing_required_market;
     let dp_incomplete = account_dp.as_ref().is_some_and(|d| d.bounded_incomplete);
+    let dp_work_aborted = account_dp.as_ref().is_some_and(|d| d.work_budget_exceeded);
 
-    let (status, proof_status) = if has_missing_required_market {
+    let (status, proof_status) = if fees_missing_blocked {
+        ("incomplete", "missing_data")
+    } else if gross_only_preview {
+        if has_missing_required_market && !cont_feasible {
+            ("infeasible", "proved_infeasible")
+        } else if is_discrete_feasible {
+            ("incomplete", "gross_only_estimate")
+        } else if has_missing_required_market {
+            ("incomplete", "missing_data")
+        } else {
+            ("infeasible", "proved_infeasible")
+        }
+    } else if dp_work_aborted {
+        ("incomplete", "incomplete_search")
+    } else if has_missing_required_market {
         if !cont_feasible {
             ("infeasible", "proved_infeasible")
         } else {
             ("incomplete", "missing_data")
         }
     } else if is_discrete_feasible {
-        ("feasible", "verified_pass")
+        if dp_incomplete {
+            ("feasible", "incomplete_search")
+        } else {
+            ("feasible", "verified_pass")
+        }
     } else if dp_incomplete {
         ("incomplete", "incomplete_search")
     } else {
         ("infeasible", "proved_infeasible")
     };
+
+    let data_completeness = if fees_missing_blocked {
+        "missing_fees".to_string()
+    } else if gross_only_preview {
+        "gross_only_estimate".to_string()
+    } else if has_missing_required_market {
+        "missing_market".to_string()
+    } else {
+        "complete".to_string()
+    };
+    let account_feasibility = if !use_account_dp {
+        "not_applicable".to_string()
+    } else if fees_missing_blocked {
+        if any_fee_known {
+            "partial_unknown_fees".to_string()
+        } else {
+            "infeasible".to_string()
+        }
+    } else if is_discrete_feasible {
+        "feasible".to_string()
+    } else {
+        "infeasible".to_string()
+    };
+
+    if fees_missing_blocked {
+        let missing_lbl = if missing_fee_account_labels.is_empty() {
+            "all accounts".to_string()
+        } else {
+            missing_fee_account_labels.join(", ")
+        };
+        missing_market_reasons.push(format!("Missing explicit fee schedule for {missing_lbl}"));
+    } else if gross_only_preview {
+        missing_market_reasons.push(
+            "Gross-only estimate (explicit fee schedule missing; after-fee confirmation disabled)"
+                .to_string(),
+        );
+    }
 
     let current_example_u = ref_size_pct * unit_per_pct_holding;
     let current_example_point = eval_candidate(
@@ -2764,16 +3859,147 @@ pub fn compute_feasible_position_size(
     );
     let current_example_feasible = Some(current_example_point.feasible);
 
-    // Choose recommended point strictly per user's stated objective (smallest permitted change,
-    // then lowest explicit fees already chosen by DP!)
+    // Choose recommended point by scoring ACTUAL net outcomes across all feasible candidates!
+    let mut non_monotonic_note: Option<String> = None;
     let recommended_point = if is_discrete_feasible {
+        let eval_pts: Vec<SizingCandidatePoint> = all_feasible_sizes_full
+            .iter()
+            .map(|&sz| eval_candidate(sz, "obj_eval".to_string(), true))
+            .collect();
+
+        // Detect non-monotonic net protection jumps (where a larger feasible size protects LESS
+        // due to an explicit fee step or discrete account jump!).
+        let selloff_min = |pt: &SizingCandidatePoint| -> Option<f64> {
+            let mut m = f64::INFINITY;
+            for e in &pt.per_market_effects {
+                if e.market_regime == "loss" {
+                    if let Some(d) = e.delta_reporting {
+                        m = m.min(d);
+                    }
+                }
+            }
+            m.is_finite().then_some(m)
+        };
+        for pair in eval_pts.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if let (Some(pa), Some(pb)) = (selloff_min(a), selloff_min(b)) {
+                if pb < pa - 1e-6 {
+                    let fa = a
+                        .fee_summary
+                        .as_ref()
+                        .map(|f| f.total_fee_reporting)
+                        .unwrap_or(0.0);
+                    let fb = b
+                        .fee_summary
+                        .as_ref()
+                        .map(|f| f.total_fee_reporting)
+                        .unwrap_or(0.0);
+                    non_monotonic_note = Some(if lang == "ja" {
+                        format!(
+                            "より大きいサイズ（{}）は手数料増加（{} → {}）により下落時の純保護額が低下します（{} の {} に対し {} は {}）。",
+                            b.size_display,
+                            format_money(fa, ccy),
+                            format_money(fb, ccy),
+                            a.size_display,
+                            format_signed_money(pa, ccy),
+                            b.size_display,
+                            format_signed_money(pb, ccy)
+                        )
+                    } else {
+                        format!(
+                            "Larger change ({}) protects less after fees because explicit fees jump from {} to {} ({} net worst-sell-off protection at {} vs {} at {}).",
+                            b.size_display,
+                            format_money(fa, ccy),
+                            format_money(fb, ccy),
+                            format_signed_money(pa, ccy),
+                            a.size_display,
+                            format_signed_money(pb, ccy),
+                            b.size_display
+                        )
+                    });
+                    break;
+                }
+            }
+        }
+
         let chosen_u = match objective.as_str() {
-            "largest_change" | "max_selloff_protection" => disc_hi_u.unwrap_or(0.0),
+            "largest_change" => disc_hi_u.unwrap_or(0.0),
+            "max_selloff_protection" => {
+                let best = eval_pts.iter().max_by(|a, b| {
+                    let sa = selloff_min(a).unwrap_or(f64::NEG_INFINITY);
+                    let sb = selloff_min(b).unwrap_or(f64::NEG_INFINITY);
+                    let sum_a: f64 = a
+                        .per_market_effects
+                        .iter()
+                        .filter(|e| e.market_regime == "loss")
+                        .filter_map(|e| e.delta_reporting)
+                        .sum();
+                    let sum_b: f64 = b
+                        .per_market_effects
+                        .iter()
+                        .filter(|e| e.market_regime == "loss")
+                        .filter_map(|e| e.delta_reporting)
+                        .sum();
+                    let reb_a: f64 = a
+                        .per_market_effects
+                        .iter()
+                        .filter(|e| e.market_regime == "gain")
+                        .filter_map(|e| e.delta_reporting)
+                        .sum();
+                    let reb_b: f64 = b
+                        .per_market_effects
+                        .iter()
+                        .filter(|e| e.market_regime == "gain")
+                        .filter_map(|e| e.delta_reporting)
+                        .sum();
+                    if (sa - sb).abs() > 1e-9 {
+                        sa.total_cmp(&sb)
+                    } else if (sum_a - sum_b).abs() > 1e-9 {
+                        sum_a.total_cmp(&sum_b)
+                    } else if (reb_a - reb_b).abs() > 1e-9 {
+                        reb_a.total_cmp(&reb_b)
+                    } else {
+                        b.size_value.total_cmp(&a.size_value)
+                    }
+                });
+                best.map(|p| p.size_value)
+                    .unwrap_or(disc_hi_u.unwrap_or(0.0))
+            }
+            "min_rebound_cost" => {
+                let reb_cost = |pt: &SizingCandidatePoint| -> f64 {
+                    pt.per_market_effects
+                        .iter()
+                        .filter(|e| e.market_regime == "gain")
+                        .filter_map(|e| e.delta_reporting.map(|d| (-d).max(0.0)))
+                        .fold(0.0_f64, f64::max)
+                };
+                let best = eval_pts.iter().min_by(|a, b| {
+                    let ca = reb_cost(a);
+                    let cb = reb_cost(b);
+                    if (ca - cb).abs() > 1e-9 {
+                        ca.total_cmp(&cb)
+                    } else {
+                        let sa = selloff_min(a).unwrap_or(f64::NEG_INFINITY);
+                        let sb = selloff_min(b).unwrap_or(f64::NEG_INFINITY);
+                        if (sa - sb).abs() > 1e-9 {
+                            sb.total_cmp(&sa)
+                        } else {
+                            a.size_value.total_cmp(&b.size_value)
+                        }
+                    }
+                });
+                best.map(|p| p.size_value)
+                    .unwrap_or(disc_lo_u.unwrap_or(0.0))
+            }
             _ => disc_lo_u.unwrap_or(0.0),
         };
         let lbl = match (objective.as_str(), lang == "ja") {
-            ("largest_change" | "max_selloff_protection", true) => "最大適合サイズ",
-            ("largest_change" | "max_selloff_protection", false) => "Largest feasible size",
+            ("max_selloff_protection", true) => "手数料後の保護最大サイズ",
+            ("max_selloff_protection", false) => "Best after-fee protection",
+            ("min_rebound_cost", true) => "反発コスト最小サイズ",
+            ("min_rebound_cost", false) => "Lowest rebound cost",
+            ("largest_change", true) => "最大適合サイズ",
+            ("largest_change", false) => "Largest feasible size",
             (_, true) => "最小適合サイズ",
             (_, false) => "Smallest feasible size",
         };
@@ -2800,7 +4026,7 @@ pub fn compute_feasible_position_size(
 
     // Explicit manual preview: ALWAYS enforce step grid & account reachability!
     let selected_preview = req.preview_size.filter(|v| v.is_finite()).map(|pv| {
-        let disp = format_size_display_lang(pv, &unit, inc.min(0.01), ccy, lang);
+        let disp = format_size_display_precise(pv, &unit, inc, ccy, lang);
         eval_candidate(
             pv,
             if lang == "ja" {
@@ -2820,18 +4046,55 @@ pub fn compute_feasible_position_size(
             neighbor_comparisons.push(eval_candidate(cmp_sz, disp, true));
         }
     }
-    // Also populate automatic neighbors around recommended/selected size for shares/lots when empty
-    if neighbor_comparisons.is_empty() && matches!(unit.as_str(), "shares" | "lots") {
-        if let Some(center) = selected_preview
-            .as_ref()
-            .or(recommended_point.as_ref())
-            .map(|p| p.size_value)
-        {
-            let step_n = inc;
-            for cand in [center - step_n, center, center + step_n] {
-                if cand >= 0.0 && cand <= phys_hi_x * unit_per_pct_holding + step_n {
-                    let disp = format_size_display_lang(cand, &unit, inc, ccy, lang);
-                    neighbor_comparisons.push(eval_candidate(cand, disp, true));
+    // Also populate automatic reachable neighbors around selected/recommended size on quantity books
+    // (in ANY unit — shares, lots, cash, pct_of_holding, weight_pp — ALWAYS labeled in active unit!)
+    if neighbor_comparisons.is_empty() {
+        if let Some(ref dp) = account_dp {
+            if let Some(center_pt) = selected_preview.as_ref().or(recommended_point.as_ref()) {
+                let mut cand_sizes_u: Vec<f64> = Vec::new();
+                if !center_pt.meets_size_constraints && !center_pt.nearest_valid_steps.is_empty() {
+                    for &nv in &center_pt.nearest_valid_steps {
+                        cand_sizes_u.push(nv);
+                    }
+                } else if let Some(center_sh) = center_pt.converted_shares {
+                    let near_sh = dp.nearest_reachable_shares(center_sh);
+                    if let Some(&b_sh) = near_sh.iter().find(|&&s| s < center_sh - 1e-9) {
+                        cand_sizes_u.push(shares_to_unit(b_sh));
+                    } else if matches!(unit.as_str(), "shares" | "lots")
+                        && center_pt.size_value - inc >= 0.0
+                    {
+                        cand_sizes_u.push(clean_zero(center_pt.size_value - inc));
+                    }
+                    cand_sizes_u.push(center_pt.size_value);
+                    if let Some(&a_sh) = near_sh.iter().find(|&&s| s > center_sh + 1e-9) {
+                        cand_sizes_u.push(shares_to_unit(a_sh));
+                    } else if matches!(unit.as_str(), "shares" | "lots")
+                        && center_pt.size_value + inc <= phys_hi_x * unit_per_pct_holding + inc
+                    {
+                        cand_sizes_u.push(clean_zero(center_pt.size_value + inc));
+                    }
+                }
+                cand_sizes_u.sort_by(|a, b| a.total_cmp(b));
+                cand_sizes_u.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+                for cand in cand_sizes_u {
+                    if cand >= 0.0 {
+                        let disp = format_size_display_lang(cand, &unit, inc, ccy, lang);
+                        neighbor_comparisons.push(eval_candidate(cand, disp, true));
+                    }
+                }
+            }
+        } else if matches!(unit.as_str(), "shares" | "lots") {
+            if let Some(center) = selected_preview
+                .as_ref()
+                .or(recommended_point.as_ref())
+                .map(|p| p.size_value)
+            {
+                let step_n = inc;
+                for cand in [center - step_n, center, center + step_n] {
+                    if cand >= 0.0 && cand <= phys_hi_x * unit_per_pct_holding + step_n {
+                        let disp = format_size_display_lang(cand, &unit, inc, ccy, lang);
+                        neighbor_comparisons.push(eval_candidate(cand, disp, true));
+                    }
                 }
             }
         }
@@ -2943,178 +4206,237 @@ pub fn compute_feasible_position_size(
     }
 
     // 7. When INFEASIBLE, compute smallest single-limit relaxation suggestions (informational only!)
+    //    On DP-backed books, check ONLY reachable account share counts so we never suggest an
+    //    impossible share count with fabricated 0.0 fee!
     let mut relaxation_suggestions: Vec<SizingRelaxationSuggestion> = Vec::new();
     if status == "infeasible" && !unconditionally_infeasible {
-        let lo_disc_u = snap_increment(cont_lo_u.max(phys_lo_x * unit_per_pct_holding), inc, true);
-        let lo_disc_x = lo_disc_u / unit_per_pct_holding;
-        if lo_disc_x <= phys_hi_x + 1e-12 {
-            let lo_fee = eval_candidate(lo_disc_u, "relax_lo".to_string(), false)
-                .fee_summary
-                .map(|f| f.total_fee_reporting)
-                .unwrap_or(0.0);
-            for rt in &resolved_rules {
-                if !matches!(
-                    rt.rule.kind.as_str(),
-                    "max_upside_cost" | "max_drag_vs_baseline"
-                ) {
-                    continue;
-                }
-                let mut worst_cost: Option<(f64, String)> = None;
-                for &ci in &rt.target_col_indices {
-                    let ev = &market_evidence[&ci];
-                    let slope = match rt.rule.unit.as_str() {
-                        "reporting_money" => ev.slope_rep_per_pct_holding,
-                        "pct_points" => ev.slope_pct_per_pct_holding * 100.0,
-                        _ => ev.slope_pct_per_pct_holding,
-                    };
-                    let fee_adj = if rt.rule.unit == "reporting_money" {
-                        lo_fee
-                    } else if nav_ccy_val > 0.0 {
-                        (lo_fee / nav_ccy_val)
-                            * if rt.rule.unit == "pct_points" {
-                                100.0
+        let mut lo_cand_opt = Some(snap_increment(
+            cont_lo_u.max(phys_lo_x * unit_per_pct_holding),
+            inc,
+            true,
+        ));
+        let mut hi_cand_opt = Some(snap_increment(
+            cont_hi_u.min(phys_hi_x * unit_per_pct_holding),
+            inc,
+            false,
+        ));
+        if let Some(ref dp) = account_dp {
+            let reachable_u: Vec<f64> = dp
+                .table
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.is_some())
+                .map(|(k, _)| shares_to_unit((k as f64) * dp.quantum))
+                .filter(|u| !enforce_unit_step_grid || is_on_step_grid(*u, inc))
+                .collect();
+            lo_cand_opt = lo_cand_opt.and_then(|target| {
+                reachable_u
+                    .iter()
+                    .copied()
+                    .find(|&v| v + 1e-9 >= target)
+                    .or_else(|| reachable_u.last().copied())
+            });
+            hi_cand_opt = hi_cand_opt.and_then(|target| {
+                reachable_u
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&v| v - 1e-9 <= target)
+                    .or_else(|| reachable_u.first().copied())
+            });
+        }
+        if let Some(lo_disc_u) = lo_cand_opt {
+            let lo_disc_x = lo_disc_u / unit_per_pct_holding;
+            if lo_disc_x <= phys_hi_x + 1e-12 {
+                let lo_eval = eval_candidate(lo_disc_u, "relax_lo".to_string(), true);
+                let lo_fee = lo_eval
+                    .fee_summary
+                    .as_ref()
+                    .map(|f| f.total_fee_reporting)
+                    .unwrap_or(0.0);
+                if lo_eval.meets_size_constraints {
+                    for rt in &resolved_rules {
+                        if !matches!(
+                            rt.rule.kind.as_str(),
+                            "max_upside_cost" | "max_drag_vs_baseline"
+                        ) {
+                            continue;
+                        }
+                        let mut worst_cost: Option<(f64, String)> = None;
+                        for &ci in &rt.target_col_indices {
+                            let ev = &market_evidence[&ci];
+                            let slope = match rt.rule.unit.as_str() {
+                                "reporting_money" => ev.slope_rep_per_pct_holding,
+                                "pct_points" => ev.slope_pct_per_pct_holding * 100.0,
+                                _ => ev.slope_pct_per_pct_holding,
+                            };
+                            let fee_adj = if rt.rule.unit == "reporting_money" {
+                                lo_fee
+                            } else if nav_ccy_val > 0.0 {
+                                (lo_fee / nav_ccy_val)
+                                    * if rt.rule.unit == "pct_points" {
+                                        100.0
+                                    } else {
+                                        1.0
+                                    }
                             } else {
-                                1.0
+                                0.0
+                            };
+                            let cost = (-(slope * lo_disc_x - fee_adj)).max(0.0);
+                            if cost > rt.eff_threshold + 1e-9
+                                && worst_cost.as_ref().map(|(c, _)| cost > *c).unwrap_or(true)
+                            {
+                                worst_cost = Some((cost, ev.col_label.clone()));
                             }
-                    } else {
-                        0.0
-                    };
-                    let cost = (-(slope * lo_disc_x - fee_adj)).max(0.0);
-                    if cost > rt.eff_threshold + 1e-9
-                        && worst_cost.as_ref().map(|(c, _)| cost > *c).unwrap_or(true)
-                    {
-                        worst_cost = Some((cost, ev.col_label.clone()));
+                        }
+                        if let Some((needed_raw, mkt_lbl)) = worst_cost {
+                            let suggested_val =
+                                round_limit_for_pass(needed_raw, true, &rt.rule.unit, ccy);
+                            let delta_val = clean_zero(suggested_val - rt.eff_threshold);
+                            let sz_disp =
+                                format_size_display_lang(lo_disc_u, &unit, inc, ccy, lang);
+                            let cur_disp =
+                                format_threshold_val(Some(rt.eff_threshold), &rt.rule.unit, ccy);
+                            let sug_disp =
+                                format_threshold_val(Some(suggested_val), &rt.rule.unit, ccy);
+                            let del_disp = format_threshold_margin_precise(
+                                Some(delta_val),
+                                &rt.rule.unit,
+                                ccy,
+                                lang,
+                            );
+                            let exact_note = if rt.rule.unit == "reporting_money" {
+                                format_money_4dp(needed_raw, ccy)
+                            } else {
+                                format!("{needed_raw:.4}")
+                            };
+                            relaxation_suggestions.push(SizingRelaxationSuggestion {
+                                rule_id: rt.rule.rule_id.clone(),
+                                rule_label: rt.rule.label.clone(),
+                                market_label: mkt_lbl,
+                                current_limit_value: rt.eff_threshold,
+                                current_limit_display: cur_disp.clone(),
+                                suggested_limit_value: suggested_val,
+                                suggested_limit_display: sug_disp.clone(),
+                                delta_value: delta_val,
+                                delta_display: del_disp.clone(),
+                                resulting_size_value: lo_disc_u,
+                                resulting_size_display: sz_disp.clone(),
+                                explanation: if lang == "ja" {
+                                    format!(
+                                        "下落時の条件を維持する場合、{sz_disp} で反発時の上限を {cur_disp} から {sug_disp} 以上（{del_disp}、実測 {exact_note}）へ引き上げると適合します（自動適用していません）。"
+                                    )
+                                } else {
+                                    format!(
+                                        "Holding the protection floor fixed, raising '{}' from {cur_disp} to at least {sug_disp} ({del_disp}; exact {exact_note} at {sz_disp}) restores feasibility at {sz_disp} (not applied automatically).",
+                                        rt.rule.label
+                                    )
+                                },
+                            });
+                        }
                     }
-                }
-                if let Some((needed_raw, mkt_lbl)) = worst_cost {
-                    let suggested_val = round_limit_for_pass(needed_raw, true, &rt.rule.unit, ccy);
-                    let delta_val = clean_zero(suggested_val - rt.eff_threshold);
-                    let sz_disp = format_size_display_lang(lo_disc_u, &unit, inc, ccy, lang);
-                    let cur_disp = format_threshold_val(Some(rt.eff_threshold), &rt.rule.unit, ccy);
-                    let sug_disp = format_threshold_val(Some(suggested_val), &rt.rule.unit, ccy);
-                    let del_disp =
-                        format_threshold_margin_precise(Some(delta_val), &rt.rule.unit, ccy, lang);
-                    let exact_note = if rt.rule.unit == "reporting_money" {
-                        format_money_4dp(needed_raw, ccy)
-                    } else {
-                        format!("{needed_raw:.4}")
-                    };
-                    relaxation_suggestions.push(SizingRelaxationSuggestion {
-                        rule_id: rt.rule.rule_id.clone(),
-                        rule_label: rt.rule.label.clone(),
-                        market_label: mkt_lbl,
-                        current_limit_value: rt.eff_threshold,
-                        current_limit_display: cur_disp.clone(),
-                        suggested_limit_value: suggested_val,
-                        suggested_limit_display: sug_disp.clone(),
-                        delta_value: delta_val,
-                        delta_display: del_disp.clone(),
-                        resulting_size_value: lo_disc_u,
-                        resulting_size_display: sz_disp.clone(),
-                        explanation: if lang == "ja" {
-                            format!(
-                                "下落時の条件を維持する場合、{sz_disp} で反発時の上限を {cur_disp} から {sug_disp} 以上（{del_disp}、実測 {exact_note}）へ引き上げると適合します（自動適用していません）。"
-                            )
-                        } else {
-                            format!(
-                                "Holding the protection floor fixed, raising '{}' from {cur_disp} to at least {sug_disp} ({del_disp}; exact {exact_note} at {sz_disp}) restores feasibility at {sz_disp} (not applied automatically).",
-                                rt.rule.label
-                            )
-                        },
-                    });
                 }
             }
         }
 
-        let hi_disc_u = snap_increment(cont_hi_u.min(phys_hi_x * unit_per_pct_holding), inc, false);
-        let hi_disc_x = hi_disc_u / unit_per_pct_holding;
-        if hi_disc_x >= phys_lo_x - 1e-12 {
-            let hi_fee = eval_candidate(hi_disc_u, "relax_hi".to_string(), false)
-                .fee_summary
-                .map(|f| f.total_fee_reporting)
-                .unwrap_or(0.0);
-            for rt in &resolved_rules {
-                if !matches!(
-                    rt.rule.kind.as_str(),
-                    "min_savings" | "min_delta_vs_baseline"
-                ) {
-                    continue;
-                }
-                let mut weakest_saving: Option<(f64, String)> = None;
-                for &ci in &rt.target_col_indices {
-                    let ev = &market_evidence[&ci];
-                    let slope = match rt.rule.unit.as_str() {
-                        "reporting_money" => ev.slope_rep_per_pct_holding,
-                        "pct_points" => ev.slope_pct_per_pct_holding * 100.0,
-                        _ => ev.slope_pct_per_pct_holding,
-                    };
-                    let fee_adj = if rt.rule.unit == "reporting_money" {
-                        hi_fee
-                    } else if nav_ccy_val > 0.0 {
-                        (hi_fee / nav_ccy_val)
-                            * if rt.rule.unit == "pct_points" {
-                                100.0
+        if let Some(hi_disc_u) = hi_cand_opt {
+            let hi_disc_x = hi_disc_u / unit_per_pct_holding;
+            if hi_disc_x >= phys_lo_x - 1e-12 {
+                let hi_eval = eval_candidate(hi_disc_u, "relax_hi".to_string(), true);
+                let hi_fee = hi_eval
+                    .fee_summary
+                    .as_ref()
+                    .map(|f| f.total_fee_reporting)
+                    .unwrap_or(0.0);
+                if hi_eval.meets_size_constraints {
+                    for rt in &resolved_rules {
+                        if !matches!(
+                            rt.rule.kind.as_str(),
+                            "min_savings" | "min_delta_vs_baseline"
+                        ) {
+                            continue;
+                        }
+                        let mut weakest_saving: Option<(f64, String)> = None;
+                        for &ci in &rt.target_col_indices {
+                            let ev = &market_evidence[&ci];
+                            let slope = match rt.rule.unit.as_str() {
+                                "reporting_money" => ev.slope_rep_per_pct_holding,
+                                "pct_points" => ev.slope_pct_per_pct_holding * 100.0,
+                                _ => ev.slope_pct_per_pct_holding,
+                            };
+                            let fee_adj = if rt.rule.unit == "reporting_money" {
+                                hi_fee
+                            } else if nav_ccy_val > 0.0 {
+                                (hi_fee / nav_ccy_val)
+                                    * if rt.rule.unit == "pct_points" {
+                                        100.0
+                                    } else {
+                                        1.0
+                                    }
                             } else {
-                                1.0
+                                0.0
+                            };
+                            let sav = slope * hi_disc_x - fee_adj;
+                            if sav + 1e-9 < rt.eff_threshold
+                                && weakest_saving
+                                    .as_ref()
+                                    .map(|(s, _)| sav < *s)
+                                    .unwrap_or(true)
+                            {
+                                weakest_saving = Some((sav, ev.col_label.clone()));
                             }
-                    } else {
-                        0.0
-                    };
-                    let sav = slope * hi_disc_x - fee_adj;
-                    if sav + 1e-9 < rt.eff_threshold
-                        && weakest_saving
-                            .as_ref()
-                            .map(|(s, _)| sav < *s)
-                            .unwrap_or(true)
-                    {
-                        weakest_saving = Some((sav, ev.col_label.clone()));
-                    }
-                }
-                if let Some((achievable_raw, mkt_lbl)) = weakest_saving {
-                    if achievable_raw >= 0.0 {
-                        let suggested_val =
-                            round_limit_for_pass(achievable_raw, false, &rt.rule.unit, ccy)
-                                .max(0.0);
-                        let delta_val = clean_zero(suggested_val - rt.eff_threshold);
-                        let sz_disp = format_size_display_lang(hi_disc_u, &unit, inc, ccy, lang);
-                        let cur_disp =
-                            format_threshold_val(Some(rt.eff_threshold), &rt.rule.unit, ccy);
-                        let sug_disp =
-                            format_threshold_val(Some(suggested_val), &rt.rule.unit, ccy);
-                        let del_disp = format_threshold_margin_precise(
-                            Some(delta_val),
-                            &rt.rule.unit,
-                            ccy,
-                            lang,
-                        );
-                        let exact_note = if rt.rule.unit == "reporting_money" {
-                            format_money_4dp(achievable_raw, ccy)
-                        } else {
-                            format!("{achievable_raw:.4}")
-                        };
-                        relaxation_suggestions.push(SizingRelaxationSuggestion {
-                            rule_id: rt.rule.rule_id.clone(),
-                            rule_label: rt.rule.label.clone(),
-                            market_label: mkt_lbl,
-                            current_limit_value: rt.eff_threshold,
-                            current_limit_display: cur_disp.clone(),
-                            suggested_limit_value: suggested_val,
-                            suggested_limit_display: sug_disp.clone(),
-                            delta_value: delta_val,
-                            delta_display: del_disp.clone(),
-                            resulting_size_value: hi_disc_u,
-                            resulting_size_display: sz_disp.clone(),
-                            explanation: if lang == "ja" {
-                                format!(
-                                    "反発時の上限を維持する場合、{sz_disp} で下落時の下限を {cur_disp} から {sug_disp} 以下（{del_disp}、実測 {exact_note}）へ引き下げると適合します（自動適用していません）。"
-                                )
-                            } else {
-                                format!(
-                                    "Holding the rebound cap fixed, lowering '{}' from {cur_disp} to at most {sug_disp} ({del_disp}; exact {exact_note} at {sz_disp}) restores feasibility at {sz_disp} (not applied automatically).",
-                                    rt.rule.label
-                                )
-                            },
-                        });
+                        }
+                        if let Some((achievable_raw, mkt_lbl)) = weakest_saving {
+                            if achievable_raw >= 0.0 {
+                                let suggested_val =
+                                    round_limit_for_pass(achievable_raw, false, &rt.rule.unit, ccy)
+                                        .max(0.0);
+                                let delta_val = clean_zero(suggested_val - rt.eff_threshold);
+                                let sz_disp =
+                                    format_size_display_lang(hi_disc_u, &unit, inc, ccy, lang);
+                                let cur_disp = format_threshold_val(
+                                    Some(rt.eff_threshold),
+                                    &rt.rule.unit,
+                                    ccy,
+                                );
+                                let sug_disp =
+                                    format_threshold_val(Some(suggested_val), &rt.rule.unit, ccy);
+                                let del_disp = format_threshold_margin_precise(
+                                    Some(delta_val),
+                                    &rt.rule.unit,
+                                    ccy,
+                                    lang,
+                                );
+                                let exact_note = if rt.rule.unit == "reporting_money" {
+                                    format_money_4dp(achievable_raw, ccy)
+                                } else {
+                                    format!("{achievable_raw:.4}")
+                                };
+                                relaxation_suggestions.push(SizingRelaxationSuggestion {
+                                    rule_id: rt.rule.rule_id.clone(),
+                                    rule_label: rt.rule.label.clone(),
+                                    market_label: mkt_lbl,
+                                    current_limit_value: rt.eff_threshold,
+                                    current_limit_display: cur_disp.clone(),
+                                    suggested_limit_value: suggested_val,
+                                    suggested_limit_display: sug_disp.clone(),
+                                    delta_value: delta_val,
+                                    delta_display: del_disp.clone(),
+                                    resulting_size_value: hi_disc_u,
+                                    resulting_size_display: sz_disp.clone(),
+                                    explanation: if lang == "ja" {
+                                        format!(
+                                            "反発時の上限を維持する場合、{sz_disp} で下落時の下限を {cur_disp} から {sug_disp} 以下（{del_disp}、実測 {exact_note}）へ引き下げると適合します（自動適用していません）。"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Holding the rebound cap fixed, lowering '{}' from {cur_disp} to at most {sug_disp} ({del_disp}; exact {exact_note} at {sz_disp}) restores feasibility at {sz_disp} (not applied automatically).",
+                                            rt.rule.label
+                                        )
+                                    },
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -3196,6 +4518,21 @@ pub fn compute_feasible_position_size(
                 child_plans.len()
             )
         };
+        let acct_plan_digest = compute_account_plan_digest(
+            &ticker,
+            &proceeds_ticker,
+            &direction,
+            pt.exact_holding_fraction,
+            ccy,
+            &pt.account_legs,
+            pt.fee_summary.as_ref(),
+            use_account_dp
+                && pt
+                    .fee_summary
+                    .as_ref()
+                    .map(|f| f.fee_schedule_complete && !f.gross_only_preview)
+                    .unwrap_or(true),
+        );
         MultiMarketTestOffer {
             ticker: ticker.clone(),
             proceeds_ticker: proceeds_ticker.clone(),
@@ -3220,6 +4557,8 @@ pub fn compute_feasible_position_size(
             fee_summary: pt.fee_summary.clone(),
             predicted_effects_by_parent: predicted_map,
             expires_at: None,
+            currency: Some(ccy.to_string()),
+            account_plan_digest: Some(acct_plan_digest),
         }
     });
 
@@ -3227,7 +4566,18 @@ pub fn compute_feasible_position_size(
     let active_preview_digest = active_candidate.and_then(|pt| pt.preview_digest.clone());
     let result_confirmable = multi_market_test_offer.is_some();
 
-    // 9. Build exact unit-aware EN/JA headline & detailed Markdown summary (Blocker B fixed!)
+    // Echo normalized request so UI/widget/language/currency switches preserve active account/fee settings!
+    let mut echoed_req = req.clone();
+    echoed_req.ticker = Some(ticker.clone());
+    echoed_req.proceeds_ticker = Some(proceeds_ticker.clone());
+    echoed_req.size_unit = unit.clone();
+    echoed_req.objective = objective.clone();
+    echoed_req.direction = Some(direction.clone());
+    if unit == "cash" && echoed_req.size_currency.is_none() {
+        echoed_req.size_currency = Some(ccy.to_string());
+    }
+
+    // 9. Build exact unit-aware EN/JA headline & detailed Markdown summary
     let intervals = if !disconnected_intervals.is_empty() {
         disconnected_intervals.clone()
     } else if cont_feasible {
@@ -3245,6 +4595,7 @@ pub fn compute_feasible_position_size(
 
     let (headline, summary_markdown) = build_sizing_markdown(
         status,
+        &objective,
         &ticker,
         &proceeds_ticker,
         &unit,
@@ -3264,6 +4615,7 @@ pub fn compute_feasible_position_size(
         &all_bounds,
         &missing_market_reasons,
         lot_restriction_note.as_deref(),
+        non_monotonic_note.as_deref(),
         ccy,
         lang,
     );
@@ -3305,7 +4657,11 @@ pub fn compute_feasible_position_size(
         relaxation_suggestions,
         preconditions: PositionSizingPreconditionCheck {
             passed: true,
-            method: "pinned_additive_verified".to_string(),
+            method: if req.weight_only_research && !resolved_accounts.is_empty() {
+                "weight_only_research".to_string()
+            } else {
+                "pinned_additive_verified".to_string()
+            },
             reference_size_pct: Some(ref_size_pct),
             reference_ticker_weight_pct: Some(w_base * 100.0),
             alternate_ticker_weight_pct: Some(w_alt * 100.0),
@@ -3317,7 +4673,11 @@ pub fn compute_feasible_position_size(
         headline,
         summary_markdown,
         currency: ccy.to_string(),
-        verification_basis: "pinned_additive_verified".to_string(),
+        verification_basis: if req.weight_only_research && !resolved_accounts.is_empty() {
+            "weight_only_research".to_string()
+        } else {
+            "pinned_additive_verified".to_string()
+        },
         search_coverage,
         search_bound_note,
         proof_status: proof_status.to_string(),
@@ -3329,6 +4689,11 @@ pub fn compute_feasible_position_size(
         preview_digest: active_preview_digest,
         confirmable: result_confirmable,
         warnings,
+        active_request: Some(Box::new(echoed_req)),
+        non_monotonic_note,
+        data_completeness,
+        account_feasibility,
+        work_steps_evaluated,
     }
 }
 
@@ -3343,6 +4708,7 @@ fn format_signed_money_or_unit(rep: f64, pct: f64, unit: &str, ccy: &str) -> Str
 #[allow(clippy::too_many_arguments)]
 fn build_sizing_markdown(
     status: &str,
+    objective: &str,
     ticker: &str,
     proceeds_ticker: &str,
     unit: &str,
@@ -3362,6 +4728,7 @@ fn build_sizing_markdown(
     all_bounds: &[SizingConstraintBound],
     missing_reasons: &[String],
     lot_restriction_note: Option<&str>,
+    non_monotonic_note: Option<&str>,
     ccy: &str,
     lang: &str,
 ) -> (String, String) {
@@ -3378,6 +4745,16 @@ fn build_sizing_markdown(
         _ => String::new(),
     };
     let cur_disp = format_size_display_lang(current_example_u, unit, inc, ccy, lang);
+    let rec_obj_title = match (objective, lang == "ja") {
+        ("max_selloff_protection", true) => "手数料後の保護最大サイズ",
+        ("max_selloff_protection", false) => "Best after-fee protection",
+        ("min_rebound_cost", true) => "反発コスト最小サイズ",
+        ("min_rebound_cost", false) => "Lowest rebound cost",
+        ("largest_change", true) => "最大適合サイズ",
+        ("largest_change", false) => "Largest feasible size",
+        (_, true) => "最小適合サイズ",
+        (_, false) => "Smallest feasible size",
+    };
 
     let headline = match status {
         "feasible" => {
@@ -3428,11 +4805,11 @@ fn build_sizing_markdown(
                 .unwrap_or_default();
             if lang == "ja" {
                 format!(
-                    "適合範囲: {range_str}{unit_suffix}（連続解 {clo_s}〜{chi_s}）。最小適合サイズ: {rec_disp}{fee_part}（下限制約: {lo_mkt}、上限制約: {hi_mkt}）。"
+                    "適合範囲: {range_str}{unit_suffix}（連続解 {clo_s}〜{chi_s}）。{rec_obj_title}: {rec_disp}{fee_part}（下限制約: {lo_mkt}、上限制約: {hi_mkt}）。"
                 )
             } else {
                 format!(
-                    "Feasible range: {range_str}{unit_suffix} (continuous {clo_s}–{chi_s}). Smallest feasible size: {rec_disp}{fee_part} (lower edge set by {lo_mkt}; upper edge set by {hi_mkt})."
+                    "Feasible range: {range_str}{unit_suffix} (continuous {clo_s}–{chi_s}). {rec_obj_title}: {rec_disp}{fee_part} (lower edge set by {lo_mkt}; upper edge set by {hi_mkt})."
                 )
             }
         }
@@ -3485,6 +4862,16 @@ fn build_sizing_markdown(
     };
 
     let mut md = format!("**{headline}**\n\n");
+    if let Some(nm) = non_monotonic_note {
+        md.push_str(&format!(
+            "- **{}:** {nm}\n",
+            if lang == "ja" {
+                "手数料による逆転注意"
+            } else {
+                "Fee-jump trade-off"
+            }
+        ));
+    }
 
     if let Some(pv) = preview {
         let effects_str: Vec<String> = pv

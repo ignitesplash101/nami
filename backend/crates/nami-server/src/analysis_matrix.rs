@@ -55,6 +55,54 @@ pub(crate) fn run_nav_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> Option<f64> 
         .and_then(|n| translate_run_amount(run, n, ccy).map(|(v, _, _)| v))
 }
 
+/// Extract explicit one-time hypothetical execution fee embedded in `sizing_provenance`,
+/// converted into display currency `ccy` via the run's pinned FX snapshot.
+/// Returns `0.0` for runs without explicit fees so historical Phase 73–78 runs are unchanged.
+pub(crate) fn run_explicit_fee_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> f64 {
+    let Some(prov) = run.sizing_provenance() else {
+        return 0.0;
+    };
+    let Some(fs) = prov.fee_summary else {
+        return 0.0;
+    };
+    if !fs.total_fee_reporting.is_finite() || fs.total_fee_reporting <= 1e-12 {
+        return 0.0;
+    }
+    let fee_ccy = if fs.currency.trim().is_empty() {
+        if prov.currency.trim().is_empty() {
+            run.reporting_currency.as_str()
+        } else {
+            prov.currency.as_str()
+        }
+    } else {
+        fs.currency.as_str()
+    };
+    convert_amount_via_run_fx(run, fs.total_fee_reporting, fee_ccy, ccy)
+        .unwrap_or(fs.total_fee_reporting)
+}
+
+/// Net scenario P&L (percentage of common initial wealth & display-currency amount), deducting
+/// any explicit execution fee ONCE per mutually exclusive scenario on the unchanged opening NAV basis.
+pub(crate) fn run_net_pnl_pct_and_rep(
+    run: &AnalysisRunRecord,
+    ccy: &str,
+) -> (Option<f64>, Option<f64>) {
+    let gross_pct = run_total_pnl(run);
+    let nav = run_nav_in_ccy(run, ccy);
+    let fee = run_explicit_fee_in_ccy(run, ccy);
+    if fee <= 1e-12 {
+        let rep = gross_pct.zip(nav).map(|(p, n)| p * n);
+        return (gross_pct, rep);
+    }
+    let net_rep = gross_pct.zip(nav).map(|(p, n)| p * n - fee);
+    let net_pct = match (gross_pct, nav) {
+        (Some(p), Some(n)) if n > 0.0 => Some(p - (fee / n)),
+        (Some(p), _) => Some(p),
+        _ => None,
+    };
+    (net_pct, net_rep)
+}
+
 /// Convert an amount denominated in `from_ccy` into `to_ccy` using the pinned FX snapshot
 /// on the reference run so economic thresholds stay invariant across currency switches.
 pub(crate) fn convert_amount_via_run_fx(
@@ -81,7 +129,9 @@ pub(crate) fn convert_amount_via_run_fx(
     Some(amount * (to_per_run / from_per_run))
 }
 
-/// Canonical order-independent holdings signature (sorted non-zero weights rounded to 1e-7).
+/// Canonical order-independent holdings signature (sorted non-zero weights rounded to 1e-7),
+/// plus explicit account-plan/fee provenance when present so distinct fee schedules or account
+/// splits with identical portfolio weights are never silently collapsed into one row.
 pub fn canonical_portfolio_sig(run: &AnalysisRunRecord) -> String {
     let mut entries: Vec<(String, i64)> = run
         .holdings_weights
@@ -90,11 +140,28 @@ pub fn canonical_portfolio_sig(run: &AnalysisRunRecord) -> String {
         .map(|(k, &w)| (k.trim().to_ascii_uppercase(), (w * 1e7).round() as i64))
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
+    let mut base = entries
         .into_iter()
         .map(|(k, w)| format!("{k}:{w}"))
         .collect::<Vec<_>>()
-        .join("|")
+        .join("|");
+    if let Some(prov) = run.sizing_provenance() {
+        if let Some(ref apd) = prov.account_plan_digest {
+            if !apd.is_empty() {
+                base.push_str(&format!("#plan:{apd}"));
+                return base;
+            }
+        }
+        if let Some(ref fs) = prov.fee_summary {
+            if fs.total_fee_reporting > 1e-9 || !prov.account_legs.is_empty() {
+                base.push_str(&format!(
+                    "#fee:{}:{:.4}",
+                    fs.currency, fs.total_fee_reporting
+                ));
+            }
+        }
+    }
+    base
 }
 
 /// Canonical order-independent economic shock signature (sorted non-zero shocks rounded to 1e-7).
@@ -700,8 +767,7 @@ pub fn build_ranking_summary_with_ref(
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            let pct = run_total_pnl(r);
-            let rep = pct.zip(run_nav_in_ccy(r, ccy)).map(|(p, n)| p * n);
+            let (pct, rep) = run_net_pnl_pct_and_rep(r, ccy);
             (i, r, pct, rep)
         })
         .collect();
@@ -889,10 +955,19 @@ pub fn build_ranking_summary_with_ref(
 fn check_duplicate_conflicts(cell_runs: &[&AnalysisRunRecord], ccy: &str) -> Vec<String> {
     let mut reasons = Vec::new();
     let first = cell_runs[0];
-    let p0 = run_total_pnl(first);
+    let (p0, _) = run_net_pnl_pct_and_rep(first, ccy);
     let n0 = run_nav_in_ccy(first, ccy);
+    let fee0 = run_explicit_fee_in_ccy(first, ccy);
     for other in cell_runs.iter().skip(1) {
-        let p1 = run_total_pnl(other);
+        let (p1, _) = run_net_pnl_pct_and_rep(other, ccy);
+        let fee1 = run_explicit_fee_in_ccy(other, ccy);
+        if (fee0 - fee1).abs() > 1e-6 {
+            reasons.push(format!(
+                "Conflicting explicit execution fees ({} vs {})",
+                format_money(fee0, ccy),
+                format_money(fee1, ccy)
+            ));
+        }
         match (p0, p1) {
             (Some(a), Some(b)) if (a - b).abs() > 1e-8 => {
                 reasons.push(format!(
@@ -1535,8 +1610,7 @@ pub fn build_matched_matrix_with_context(
                     missing_offer: None,
                 });
             } else if let Some(run) = grid.get(&(ri, ci)).copied() {
-                let pct = run_total_pnl(run);
-                let rep = pct.zip(run_nav_in_ccy(run, ccy)).map(|(p, n)| p * n);
+                let (pct, rep) = run_net_pnl_pct_and_rep(run, ccy);
                 let dir = match pct {
                     Some(v) if v > 1e-9 => Some("gain".to_string()),
                     Some(v) if v < -1e-9 => Some("loss".to_string()),
@@ -1642,10 +1716,8 @@ pub fn build_matched_matrix_with_context(
             };
             match (base_r, targ_r) {
                 (Some(a), Some(b)) => {
-                    let pa = run_total_pnl(a);
-                    let pb = run_total_pnl(b);
-                    let ra = pa.zip(run_nav_in_ccy(a, ccy)).map(|(p, n)| p * n);
-                    let rb = pb.zip(run_nav_in_ccy(b, ccy)).map(|(p, n)| p * n);
+                    let (pa, ra) = run_net_pnl_pct_and_rep(a, ccy);
+                    let (pb, rb) = run_net_pnl_pct_and_rep(b, ccy);
                     let dp = pa.zip(pb).map(|(x, y)| clean_zero(y - x));
                     let dr = ra.zip(rb).map(|(x, y)| clean_zero(y - x));
                     let available = dp.is_some();
@@ -1774,10 +1846,8 @@ pub fn build_matched_matrix_with_context(
             };
             match (base_r, targ_r) {
                 (Some(a), Some(b)) => {
-                    let pa = run_total_pnl(a);
-                    let pb = run_total_pnl(b);
-                    let ra = pa.zip(run_nav_in_ccy(a, ccy)).map(|(p, n)| p * n);
-                    let rb = pb.zip(run_nav_in_ccy(b, ccy)).map(|(p, n)| p * n);
+                    let (pa, ra) = run_net_pnl_pct_and_rep(a, ccy);
+                    let (pb, rb) = run_net_pnl_pct_and_rep(b, ccy);
                     let dp = pa.zip(pb).map(|(x, y)| clean_zero(y - x));
                     let dr = ra.zip(rb).map(|(x, y)| clean_zero(y - x));
                     let available = dp.is_some();
@@ -2227,9 +2297,9 @@ fn build_portfolio_cross_market_summaries(
         let mut best_r: Option<f64> = None;
         for ri in 0..rows.len() {
             if let Some(run) = grid.get(&(ri, ci)).copied() {
-                if let Some(p) = run_total_pnl(run) {
+                let (p_opt, r_val) = run_net_pnl_pct_and_rep(run, ccy);
+                if let Some(p) = p_opt {
                     col_present_count[ci] += 1;
-                    let r_val = run_nav_in_ccy(run, ccy).map(|n| p * n);
                     if best_p.map(|bp| p > bp).unwrap_or(true) {
                         best_p = Some(p);
                         best_r = r_val;
@@ -2265,11 +2335,11 @@ fn build_portfolio_cross_market_summaries(
                 partial_regret_coverage = true;
                 continue;
             };
-            let Some(p) = run_total_pnl(run) else {
+            let (p_opt, rep) = run_net_pnl_pct_and_rep(run, ccy);
+            let Some(p) = p_opt else {
                 partial_regret_coverage = true;
                 continue;
             };
-            let rep = run_nav_in_ccy(run, ccy).map(|n| p * n);
             present_markets += 1;
 
             if best_pnl_pct.map(|bp| p > bp).unwrap_or(true) {
@@ -2300,7 +2370,10 @@ fn build_portfolio_cross_market_summaries(
                         if r2 == ri {
                             continue;
                         }
-                        if let Some(other_p) = grid.get(&(r2, ci)).copied().and_then(run_total_pnl)
+                        if let Some(other_p) = grid
+                            .get(&(r2, ci))
+                            .copied()
+                            .and_then(|r| run_net_pnl_pct_and_rep(r, ccy).0)
                         {
                             if (other_p - p).abs() > 1e-9 {
                                 all_tied = false;

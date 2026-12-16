@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 
-use crate::analysis::{AnalysisRunRecord, AnalysisThreadRecord};
+use crate::analysis::{AnalysisRunRecord, AnalysisThreadRecord, SizingPreviewRecord};
 use crate::curated::{CuratedManifest, CuratedSnapshotBundle};
 use crate::errors::Result;
 use crate::matrix::{CovarianceMatrix, EventReturnsMatrix, TimeSeriesMatrix};
@@ -592,6 +592,18 @@ pub trait PersistenceStore: Send + Sync {
 
     async fn delete_analysis_thread(&self, _owner_id: &str, _analysis_id: &str) -> Result<()> {
         Ok(())
+    }
+
+    async fn save_sizing_preview(&self, _record: &SizingPreviewRecord) -> Result<()> {
+        Ok(())
+    }
+
+    async fn get_sizing_preview(
+        &self,
+        _owner_id: &str,
+        _preview_id: &str,
+    ) -> Result<Option<SizingPreviewRecord>> {
+        Ok(None)
     }
 }
 

@@ -1,5 +1,5 @@
 /** High-DPI SVG -> PNG exporter resolving computed CSS tokens + opaque theme background, plus CSV export. */
-import type { AnalysisChartSpec } from "./askApi";
+import type { AnalysisChartSpec, SizingVerificationReport } from "./askApi";
 
 const THEME_TOKEN_VARS = [
   "--bg",
@@ -40,7 +40,10 @@ export function resolveSvgTokens(svgElement: SVGSVGElement): { xml: string; widt
 }
 
 /** Build a provenance-enriched CSV string containing scope, run_id, dates, currency, units, and warnings. */
-export function buildChartCsvContent(spec: AnalysisChartSpec): string {
+export function buildChartCsvContent(
+  spec: AnalysisChartSpec,
+  verification?: SizingVerificationReport | null
+): string {
   if (!spec.table_columns.length) return "";
   const p = spec.provenance;
   const esc = (cell: string) => `"${String(cell).replace(/"/g, '""')}"`;
@@ -97,12 +100,18 @@ export function buildChartCsvContent(spec: AnalysisChartSpec): string {
     const ps = b.position_sizing;
     if (ps) {
       meta.push(
-        `# Feasible Sizing (${ps.status.toUpperCase()} | proof=${ps.proof_status ?? "n/a"} | coverage=${ps.search_coverage ?? "n/a"} | ${ps.direction ?? "trim"} ${ps.ticker} -> ${ps.proceeds_ticker} | unit=${ps.size_unit} | inc=${ps.increment} | basis=${ps.verification_basis}): ${ps.headline}`
+        `# Feasible Sizing (${ps.status.toUpperCase()} | proof=${ps.proof_status ?? "n/a"} | coverage=${ps.search_coverage ?? "n/a"} | data_completeness=${ps.data_completeness ?? "n/a"} | account_feasibility=${ps.account_feasibility ?? "n/a"} | work_steps=${ps.work_steps_evaluated ?? "n/a"} | ${ps.direction ?? "trim"} ${ps.ticker} -> ${ps.proceeds_ticker} | unit=${ps.size_unit} | inc=${ps.increment} | obj=${ps.objective} | basis=${ps.verification_basis}): ${ps.headline}`
       );
       if (ps.preview_id) {
         meta.push(
-          `# Preview Binding: preview_id=${ps.preview_id} | digest=${ps.preview_digest ?? "n/a"} | confirmable=${ps.confirmable ? "YES" : "NO"}`
+          `# Preview Binding: preview_id=${ps.preview_id} | digest=${ps.preview_digest ?? "n/a"} | confirmable=${ps.confirmable ? "YES" : "NO"}${ps.multi_market_test_offer?.account_plan_digest ? ` | plan_digest=${ps.multi_market_test_offer.account_plan_digest}` : ""}`
         );
+      }
+      if (ps.non_monotonic_note) {
+        meta.push(`# Non-Monotonic Fee Note: ${ps.non_monotonic_note}`);
+      }
+      if (ps.fee_model_note) {
+        meta.push(`# Fee Model: ${ps.fee_model_note}`);
       }
       if (ps.disconnected_intervals && ps.disconnected_intervals.length > 0) {
         meta.push(
@@ -131,18 +140,29 @@ export function buildChartCsvContent(spec: AnalysisChartSpec): string {
         if (focusPt.fee_summary) {
           const fs = focusPt.fee_summary;
           meta.push(
-            `# Fee Summary (${fs.currency}): gross=${fs.gross_transfer_reporting.toFixed(2)} | total_fee=${fs.total_fee_reporting.toFixed(2)} | net_cash=${fs.net_cash_delta_reporting.toFixed(2)} | opening_nav=${fs.opening_nav_reporting.toFixed(2)} | post_fee_nav=${fs.post_fee_nav_reporting.toFixed(2)}${fs.gross_only_preview ? " | GROSS_ONLY_PREVIEW" : ""}`
+            `# Fee Summary (${fs.currency}): gross=${fs.gross_transfer_reporting.toFixed(2)} | total_fee=${fs.total_fee_reporting.toFixed(2)} | net_cash=${fs.net_cash_delta_reporting.toFixed(2)} | opening_nav=${fs.opening_nav_reporting.toFixed(2)} | post_fee_nav=${fs.post_fee_nav_reporting.toFixed(2)} | fee_applied=${fs.fee_applied ? "YES" : "NO"} | schedule_complete=${fs.fee_schedule_complete ? "YES" : "NO"}${fs.gross_only_preview ? " | GROSS_ONLY_PREVIEW" : ""}${fs.fee_note ? ` | ${fs.fee_note}` : ""}`
           );
         }
         for (const leg of focusPt.account_legs ?? []) {
           meta.push(
-            `# Account Leg | ${leg.account_label} (${leg.account_id}): start=${leg.starting_shares} | locked=${leg.locked_shares} | avail=${leg.available_shares} | delta=${leg.delta_shares} | end=${leg.ending_shares} | step=${leg.step_shares} | fee=${leg.explicit_fee_reporting.toFixed(2)} ${ps.currency}`
+            `# Account Leg | ${leg.account_label} (${leg.account_id}): start=${leg.starting_shares} | locked=${leg.locked_shares} | avail=${leg.available_shares} | delta=${leg.delta_shares} | end=${leg.ending_shares} | step=${leg.step_shares} | gross=${leg.gross_value_reporting.toFixed(2)} | fee=${leg.explicit_fee_reporting.toFixed(2)} ${ps.currency} | net_cash=${leg.net_cash_delta_reporting.toFixed(2)} | used=${leg.used ? "YES" : "NO"} | fee_known=${leg.fee_known !== false ? "YES" : "NO"}${leg.tax_wrapper ? ` | wrapper=${leg.tax_wrapper}` : ""}${leg.cash_available_reporting != null ? ` | cash_avail=${leg.cash_available_reporting.toFixed(2)}` : ""}${leg.locked_reason ? ` | note=${leg.locked_reason}` : ""}`
           );
+        }
+        if (focusPt.tied_account_splits && focusPt.tied_account_splits.length > 0) {
+          meta.push(`# Equal-Fee Tied Splits: ${focusPt.tied_account_splits.join(" ; ")}`);
         }
       }
       for (const nb of ps.neighbor_comparisons ?? []) {
+        const nbFee =
+          nb.fee_summary != null
+            ? ` | fee=${nb.fee_summary.total_fee_reporting.toFixed(2)} ${nb.fee_summary.currency}`
+            : "";
+        const nbSplit = (nb.account_legs ?? [])
+          .filter((l) => l.used)
+          .map((l) => `${l.account_label} ${l.delta_shares >= 0 ? "+" : ""}${l.delta_shares}`)
+          .join(", ");
         meta.push(
-          `# Neighbor Check (${nb.size_display} | ${nb.feasible ? "PASS" : "FAIL"}): ${nb.per_market_effects.map((e) => `${e.market_label}: ${e.delta_display}`).join(" ; ")}${nb.failed_reasons.length ? ` | ${nb.failed_reasons.join(" ; ")}` : ""}`
+          `# Neighbor Check (${nb.size_display} | ${nb.feasible ? "PASS" : "FAIL"}${nbFee}${nbSplit ? ` | split=${nbSplit}` : ""}): ${nb.per_market_effects.map((e) => `${e.market_label}: ${e.delta_display}`).join(" ; ")}${nb.failed_reasons.length ? ` | ${nb.failed_reasons.join(" ; ")}` : ""}`
         );
       }
       for (const adj of ps.adjacent_excluded ?? []) {
@@ -151,6 +171,20 @@ export function buildChartCsvContent(spec: AnalysisChartSpec): string {
       for (const rel of ps.relaxation_suggestions ?? []) {
         meta.push(
           `# Relaxation Suggestion (${rel.rule_label}): ${rel.current_limit_display} -> ${rel.suggested_limit_display} (${rel.delta_display}) at ${rel.resulting_size_display}`
+        );
+      }
+    }
+    if (verification) {
+      meta.push(
+        `# Multi-Market Verification (${verification.verification_status.toUpperCase()}): ${verification.verification_summary ?? ""}`
+      );
+      for (const pf of verification.partial_failures ?? []) {
+        meta.push(`# Partial Failure: ${pf}`);
+      }
+      for (const row of verification.predicted_vs_actual ?? []) {
+        const rCcy = row.currency ?? spec.reporting_currency;
+        meta.push(
+          `# Predicted vs Actual | ${row.market_label} (${row.parent_run_id} -> ${row.child_run_id}) [${(row.status ?? (row.within_tolerance ? "verified" : "discrepancy")).toUpperCase()}]: predicted=${row.predicted_delta_reporting != null ? `${row.predicted_delta_reporting.toFixed(2)} ${rCcy}` : "n/a"} | actual=${row.actual_delta_reporting != null ? `${row.actual_delta_reporting.toFixed(2)} ${rCcy}` : "n/a"} | diff=${row.discrepancy_reporting != null ? `${row.discrepancy_reporting.toFixed(2)} ${rCcy}` : "n/a"} | fee=${row.explicit_fee_reporting != null ? `${row.explicit_fee_reporting.toFixed(2)} ${rCcy}` : "n/a"} | limit_flipped=${row.limit_flipped ? "YES" : "NO"}${row.cause ? ` | cause=${row.cause}` : ""}${row.recovery_action ? ` | recovery=${row.recovery_action}` : ""}`
         );
       }
     }
@@ -235,8 +269,11 @@ export async function exportChartSvgToPng(
   });
 }
 
-export function exportChartSpecToCsv(spec: AnalysisChartSpec): void {
-  const csv = buildChartCsvContent(spec);
+export function exportChartSpecToCsv(
+  spec: AnalysisChartSpec,
+  verification?: SizingVerificationReport | null
+): void {
+  const csv = buildChartCsvContent(spec, verification);
   if (!csv) return;
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
