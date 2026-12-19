@@ -984,3 +984,71 @@ async fn firestore_codec_roundtrips_u64_boundaries_and_isolates_damaged_predicti
         .raw_unrecoverable_seed
         .is_some());
 }
+
+#[tokio::test]
+async fn heavy_collections_use_smaller_page_size_and_accept_large_firestore_list_pages() {
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sp = Arc::clone(&seen_paths);
+
+    // Build an intentionally large (> 8 MiB, < 32 MiB) page 1 response for `predictive_stress_runs`
+    // mimicking production Firestore REST JSON (~17.6 MiB on dense run histories).
+    let filler = "x".repeat(9 * 1024 * 1024);
+    let big_page = serde_json::json!({
+        "documents": [{
+            "name": "projects/proj/databases/(default)/documents/predictive_stress_runs/psrun_big",
+            "fields": {
+                "owner_id": { "stringValue": "admin" },
+                "corrupt_note": { "stringValue": filler }
+            }
+        }]
+    });
+    let big_page_bytes = serde_json::to_vec(&big_page).unwrap();
+    assert!(
+        big_page_bytes.len() > MAX_HTTP_BODY_BYTES,
+        "test page must exceed general 8 MiB REST cap"
+    );
+    assert!(
+        big_page_bytes.len() < MAX_FIRESTORE_LIST_BODY_BYTES,
+        "test page must fit within 32 MiB Firestore list cap"
+    );
+    let big_page_str = Arc::new(String::from_utf8(big_page_bytes).unwrap());
+    let body_ref = Arc::clone(&big_page_str);
+
+    let server = MockServer::start(move |req| {
+        let path_with_q = req.path.clone();
+        sp.lock().unwrap().push(path_with_q.clone());
+        if path_with_q
+            == format!(
+                "/v1/projects/proj/databases/(default)/documents/{COL_PS_RUNS}?pageSize={HEAVY_DOC_LIST_PAGE_SIZE}"
+            )
+        {
+            return MockResponse {
+                status: 200,
+                content_type: "application/json".to_string(),
+                body: (*body_ref).clone(),
+            };
+        }
+        MockResponse::text(404, "unexpected pageSize or path")
+    })
+    .await;
+
+    let auth = Arc::new(StaticTokenProvider::new("tok"));
+    let store = FirestoreRestStore::with_base_url("proj", auth, server.base_url())
+        .unwrap()
+        .with_tx_retry_delay_ms(0);
+
+    let report = store
+        .list_predictive_stress_runs_with_diagnostics("admin", 20)
+        .await
+        .expect("list >8 MiB predictive_stress_runs page must succeed without 503");
+    assert_eq!(report.total_scanned, 1);
+    assert_eq!(report.damaged_count, 1);
+
+    let paths = seen_paths.lock().unwrap();
+    assert_eq!(
+        paths.as_slice(),
+        &[format!(
+            "/v1/projects/proj/databases/(default)/documents/{COL_PS_RUNS}?pageSize={HEAVY_DOC_LIST_PAGE_SIZE}"
+        )]
+    );
+}

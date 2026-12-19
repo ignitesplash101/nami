@@ -352,6 +352,7 @@ fn valid_mock_gemini_response() -> GenerateContentResponse {
             thinking: 700,
         },
         grounding_chunks: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -1001,6 +1002,7 @@ async fn retries_invalid_ai_output_concurrency_and_budget_exhaustion_fail_closed
                     thinking: 100,
                 },
                 grounding_chunks: vec![],
+                ..Default::default()
             }),
             Ok(valid_mock_gemini_response()),
         ],
@@ -1069,6 +1071,7 @@ async fn retries_invalid_ai_output_concurrency_and_budget_exhaustion_fail_closed
                 thinking: 100,
             },
             grounding_chunks: vec![],
+            ..Default::default()
         })],
         0,
     ));

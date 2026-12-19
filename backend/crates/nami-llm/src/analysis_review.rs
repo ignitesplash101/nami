@@ -1239,6 +1239,7 @@ mod tests {
                     thinking: 150,
                 },
                 grounding_chunks: Vec::new(),
+                ..Default::default()
             })
         }
 

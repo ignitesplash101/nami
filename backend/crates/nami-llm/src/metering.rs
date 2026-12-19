@@ -665,6 +665,7 @@ mod tests {
                     thinking: 300,
                 },
                 grounding_chunks: Vec::new(),
+                ..Default::default()
             })),
         });
         let telemetry = Arc::new(RunTelemetry::new());
@@ -771,6 +772,7 @@ mod tests {
                     thinking: 10,
                 },
                 grounding_chunks: Vec::new(),
+                ..Default::default()
             })),
         });
         let telemetry = Arc::new(RunTelemetry::new());

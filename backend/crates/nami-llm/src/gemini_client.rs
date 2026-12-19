@@ -287,6 +287,9 @@ struct StreamAggregator {
     usage: UsageTokens,
     grounding_chunks: Vec<GroundingWebChunk>,
     seen_grounding: HashSet<(String, Option<String>)>,
+    finish_reason: Option<String>,
+    web_search_queries: Vec<String>,
+    seen_queries: HashSet<String>,
 }
 
 impl StreamAggregator {
@@ -336,32 +339,47 @@ impl StreamAggregator {
                 }
             }
 
-            if let Some(chunks) = first_candidate
-                .get("groundingMetadata")
-                .and_then(|gm| gm.get("groundingChunks"))
-                .and_then(Value::as_array)
+            if let Some(reason) = first_candidate
+                .get("finishReason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                for gchunk in chunks {
-                    let Some(web) = gchunk.get("web").and_then(Value::as_object) else {
-                        continue;
-                    };
-                    let Some(uri) = web.get("uri").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if uri.is_empty() {
-                        continue;
+                self.finish_reason = Some(reason.to_string());
+            }
+
+            if let Some(gm) = first_candidate.get("groundingMetadata") {
+                if let Some(queries) = gm.get("webSearchQueries").and_then(Value::as_array) {
+                    for query in queries.iter().filter_map(Value::as_str) {
+                        let trimmed = query.trim();
+                        if !trimmed.is_empty() && self.seen_queries.insert(trimmed.to_string()) {
+                            self.web_search_queries.push(trimmed.to_string());
+                        }
                     }
-                    let title = web
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
-                    let key = (uri.to_string(), title.clone());
-                    if self.seen_grounding.insert(key) {
-                        self.grounding_chunks.push(GroundingWebChunk {
-                            uri: uri.to_string(),
-                            title,
-                            raw: gchunk.clone(),
-                        });
+                }
+                if let Some(chunks) = gm.get("groundingChunks").and_then(Value::as_array) {
+                    for gchunk in chunks {
+                        let Some(web) = gchunk.get("web").and_then(Value::as_object) else {
+                            continue;
+                        };
+                        let Some(uri) = web.get("uri").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if uri.is_empty() {
+                            continue;
+                        }
+                        let title = web
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let key = (uri.to_string(), title.clone());
+                        if self.seen_grounding.insert(key) {
+                            self.grounding_chunks.push(GroundingWebChunk {
+                                uri: uri.to_string(),
+                                title,
+                                raw: gchunk.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -380,6 +398,8 @@ impl StreamAggregator {
             text,
             usage: self.usage,
             grounding_chunks: self.grounding_chunks,
+            finish_reason: self.finish_reason,
+            web_search_queries: self.web_search_queries,
         }
     }
 }
@@ -674,11 +694,17 @@ impl GeminiTransport for VertexGeminiTransport {
                         tokens_in = response.usage.tokens_in,
                         tokens_out = response.usage.tokens_out,
                         thinking = response.usage.thinking,
-                        "gemini call shape={} tokens_in={} tokens_out={} thinking={}",
+                        finish_reason = response.finish_reason.as_deref().unwrap_or(""),
+                        grounding_chunks = response.grounding_chunks.len(),
+                        web_search_queries = response.web_search_queries.len(),
+                        "gemini call shape={} tokens_in={} tokens_out={} thinking={} finish_reason={} grounding_chunks={} web_search_queries={}",
                         shape,
                         response.usage.tokens_in,
                         response.usage.tokens_out,
                         response.usage.thinking,
+                        response.finish_reason.as_deref().unwrap_or(""),
+                        response.grounding_chunks.len(),
+                        response.web_search_queries.len(),
                     );
                     return Ok(response);
                 }
@@ -726,11 +752,17 @@ impl GeminiTransport for VertexGeminiTransport {
                     tokens_in = response.usage.tokens_in,
                     tokens_out = response.usage.tokens_out,
                     thinking = response.usage.thinking,
-                    "gemini single-attempt call shape={} tokens_in={} tokens_out={} thinking={}",
+                    finish_reason = response.finish_reason.as_deref().unwrap_or(""),
+                    grounding_chunks = response.grounding_chunks.len(),
+                    web_search_queries = response.web_search_queries.len(),
+                    "gemini single-attempt call shape={} tokens_in={} tokens_out={} thinking={} finish_reason={} grounding_chunks={} web_search_queries={}",
                     shape,
                     response.usage.tokens_in,
                     response.usage.tokens_out,
                     response.usage.thinking,
+                    response.finish_reason.as_deref().unwrap_or(""),
+                    response.grounding_chunks.len(),
+                    response.web_search_queries.len(),
                 );
                 Ok(response)
             }
@@ -800,12 +832,36 @@ pub fn has_grounding(response: &GenerateContentResponse) -> bool {
     !extract_citations(response).is_empty()
 }
 
+fn is_max_tokens_finish(response: &GenerateContentResponse) -> bool {
+    response
+        .finish_reason
+        .as_deref()
+        .is_some_and(|fr| fr.eq_ignore_ascii_case("MAX_TOKENS"))
+}
+
 fn require_json_text<'a>(response: &'a GenerateContentResponse, label: &str) -> Result<&'a str> {
     match response.text.as_deref() {
         Some(text) if !text.trim().is_empty() => Ok(text),
+        _ if is_max_tokens_finish(response) => Err(NamiError::Unavailable(format!(
+            "Gemini hit MAX_TOKENS before emitting output during {label}; please retry."
+        ))),
         _ => Err(NamiError::Unavailable(format!(
             "Gemini returned an empty response during {label}; please retry."
         ))),
+    }
+}
+
+fn format_json_parse_error(
+    response: &GenerateContentResponse,
+    label: &str,
+    err: impl Display,
+) -> NamiError {
+    if is_max_tokens_finish(response) {
+        NamiError::Unavailable(format!(
+            "Failed to parse Gemini JSON during {label} (finishReason=MAX_TOKENS): {err}"
+        ))
+    } else {
+        NamiError::Unavailable(format!("Failed to parse Gemini JSON during {label}: {err}"))
     }
 }
 
@@ -837,12 +893,20 @@ pub struct ProposeHorizonShocksRequest<'a> {
     pub language: &'a str,
 }
 
-const MAX_OUTPUT_TOKENS_ANALOG_SELECTION: u32 = 4_096;
-const MAX_OUTPUT_TOKENS_DECOMPOSITION: u32 = 4_096;
-const MAX_OUTPUT_TOKENS_SHOCK_EDIT: u32 = 4_096;
-const MAX_OUTPUT_TOKENS_NARRATIVE: u32 = 4_096;
-const MAX_OUTPUT_TOKENS_STRUCTURED_SHOCKS: u32 = 8_192;
-const MAX_OUTPUT_TOKENS_HORIZON_PROPOSAL: u32 = 12_288;
+/// Safety ceilings for Vertex `generationConfig.maxOutputTokens`.
+///
+/// Gemini reasoning models (`gemini-helium`) budget `thoughtsTokenCount` and visible
+/// `candidatesTokenCount` together under `maxOutputTokens`. A 4k cap truncates
+/// search-grounded reasoning with `finishReason=MAX_TOKENS` before Vertex attaches
+/// `groundingChunks`; keep ceilings high enough for deep reasoning + structured JSON
+/// while still bounding runaway loops.
+const MAX_OUTPUT_TOKENS_ANALOG_SELECTION: u32 = 16_384;
+const MAX_OUTPUT_TOKENS_DECOMPOSITION: u32 = 16_384;
+const MAX_OUTPUT_TOKENS_SHOCK_EDIT: u32 = 16_384;
+const MAX_OUTPUT_TOKENS_NARRATIVE: u32 = 16_384;
+const MAX_OUTPUT_TOKENS_NARRATIVE_RETRY: u32 = 32_768;
+const MAX_OUTPUT_TOKENS_STRUCTURED_SHOCKS: u32 = 24_576;
+const MAX_OUTPUT_TOKENS_HORIZON_PROPOSAL: u32 = 32_768;
 
 /// High-level Gemini scenario service wrapping a [`GeminiTransport`].
 #[derive(Clone)]
@@ -910,11 +974,8 @@ impl GeminiService {
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "analog selection")?;
-        serde_json::from_str(text).map_err(|e| {
-            NamiError::Unavailable(format!(
-                "Failed to parse Gemini JSON during analog selection: {e}"
-            ))
-        })
+        serde_json::from_str(text)
+            .map_err(|e| format_json_parse_error(&resp, "analog selection", e))
     }
 
     pub async fn decompose(
@@ -932,11 +993,7 @@ impl GeminiService {
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "decomposition")?;
-        serde_json::from_str(text).map_err(|e| {
-            NamiError::Unavailable(format!(
-                "Failed to parse Gemini JSON during decomposition: {e}"
-            ))
-        })
+        serde_json::from_str(text).map_err(|e| format_json_parse_error(&resp, "decomposition", e))
     }
 
     pub async fn propose_shock_edit(
@@ -963,11 +1020,7 @@ impl GeminiService {
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "shock edit")?;
-        serde_json::from_str(text).map_err(|e| {
-            NamiError::Unavailable(format!(
-                "Failed to parse Gemini JSON during shock edit: {e}"
-            ))
-        })
+        serde_json::from_str(text).map_err(|e| format_json_parse_error(&resp, "shock edit", e))
     }
 
     pub async fn grounded_narrative(
@@ -1063,11 +1116,75 @@ impl GeminiService {
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "shock extraction")?;
-        serde_json::from_str(text).map_err(|e| {
-            NamiError::Unavailable(format!(
-                "Failed to parse Gemini JSON during shock extraction: {e}"
-            ))
-        })
+        serde_json::from_str(text)
+            .map_err(|e| format_json_parse_error(&resp, "shock extraction", e))
+    }
+
+    async fn grounded_narrative_with_retry(
+        &self,
+        mut req: GenerateContentRequest,
+        context_label: &str,
+    ) -> Result<(String, Vec<Citation>)> {
+        const MAX_GROUNDING_RETRIES: usize = 1;
+        let base_user_message = req.user_message.clone();
+        let mut last_truncated = false;
+        let mut last_query_count = 0usize;
+
+        for attempt in 0..=MAX_GROUNDING_RETRIES {
+            let resp = self.transport.generate_content(&req).await?;
+            let citations = extract_citations(&resp);
+            let text = resp.text.clone().unwrap_or_default();
+            let truncated = is_max_tokens_finish(&resp);
+
+            if !citations.is_empty() && !text.trim().is_empty() && !truncated {
+                return Ok((text, citations));
+            }
+
+            last_truncated = truncated;
+            last_query_count = resp.web_search_queries.len();
+
+            tracing::warn!(
+                context = context_label,
+                attempt = attempt + 1,
+                finish_reason = resp.finish_reason.as_deref().unwrap_or(""),
+                citations = citations.len(),
+                web_search_queries = last_query_count,
+                text_len = text.len(),
+                tokens_out = resp.usage.tokens_out,
+                thinking = resp.usage.thinking,
+                "Grounded narrative attempt incomplete; evaluating bounded retry"
+            );
+
+            if attempt < MAX_GROUNDING_RETRIES {
+                let reinforcement = if truncated {
+                    "\n\nRETRY NOTICE: Your previous response hit the token limit before completion. \
+Keep the narrative strictly to 3-5 concise plain-text sentences while invoking Google Search so \
+full grounding citations are returned."
+                } else {
+                    "\n\nRETRY NOTICE: Your previous response returned no web search grounding \
+citations and was rejected. You MUST invoke Google Search for current market data and news \
+before writing the 3-5 sentence plain-text narrative."
+                };
+                req.user_message = format!("{base_user_message}{reinforcement}");
+                if truncated {
+                    req.max_output_tokens = Some(MAX_OUTPUT_TOKENS_NARRATIVE_RETRY);
+                }
+            }
+        }
+
+        if last_truncated {
+            Err(NamiError::Unavailable(format!(
+                "{context_label} hit the output token limit before grounding citations completed; please retry."
+            )))
+        } else if last_query_count > 0 {
+            Err(NamiError::Unavailable(format!(
+                "{context_label} invoked web search ({last_query_count} queries) but returned no citations; please retry."
+            )))
+        } else {
+            Err(NamiError::Unavailable(format!(
+                "{context_label} returned no citations. The model did not invoke web search."
+            )))
+        }
     }
 
     /// Two-step shock proposal (Call 2a narrative + Call 2b structured extraction)
@@ -1105,24 +1222,23 @@ impl GeminiService {
             )
             .await?
         } else {
-            let (narrative, citations) = self
-                .grounded_narrative(
+            let narrative_req = GenerateContentRequest {
+                system_instruction: grounded_narrative_prompt(),
+                user_message: format_grounded_narrative_user_message(
                     req.scenario_text,
                     req.envelope,
                     req.factor_universe_descriptions,
-                    req.portfolio,
+                    &req.portfolio.holdings,
                     req.market_context,
                     req.language,
-                )
-                .await?;
-            if citations.is_empty() {
-                return Err(NamiError::Unavailable(
-                    "Grounded narrative call returned no citations. Gemini did not invoke \
-Google Search, so current-market stress context cannot be returned."
-                        .to_string(),
-                ));
-            }
-            (narrative, citations)
+                ),
+                use_google_search: true,
+                response_schema: None,
+                thinking_level: None,
+                max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
+            };
+            self.grounded_narrative_with_retry(narrative_req, "Grounded narrative call")
+                .await?
         };
 
         let mut prior_errors: Vec<String> = Vec::new();
@@ -1148,7 +1264,8 @@ Google Search, so current-market stress context cannot be returned."
                 Err(NamiError::Unavailable(msg))
                     if attempt < max_retries
                         && (msg.contains("Failed to parse Gemini JSON")
-                            || msg.contains("returned no text")) =>
+                            || msg.contains("empty response")
+                            || msg.contains("MAX_TOKENS")) =>
                 {
                     prior_errors = vec![format!(
                         "Previous response was not valid JSON matching ShockProposalOutput ({msg}). Return strictly valid JSON with no markdown fences."
@@ -1206,19 +1323,15 @@ Google Search, so current-market stress context cannot be returned."
             thinking_level: None,
             max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
         };
-        let narr_resp = self.transport.generate_content(&narrative_req).await?;
-        let narrative = narr_resp.text.clone().unwrap_or_default();
-        let citations = if req.is_backdated {
-            Vec::new()
+        let (narrative, citations) = if req.is_backdated {
+            let narr_resp = self.transport.generate_content(&narrative_req).await?;
+            (narr_resp.text.unwrap_or_default(), Vec::new())
         } else {
-            let c = extract_citations(&narr_resp);
-            if c.is_empty() {
-                return Err(NamiError::Unavailable(
-                    "Grounded multi-horizon narrative call returned no citations. The model did not invoke web search."
-                        .to_string(),
-                ));
-            }
-            c
+            self.grounded_narrative_with_retry(
+                narrative_req,
+                "Grounded multi-horizon narrative call",
+            )
+            .await?
         };
 
         let mut prior_errors: Vec<String> = Vec::new();
@@ -1259,15 +1372,22 @@ Google Search, so current-market stress context cannot be returned."
             let mut proposal: HorizonMacroProposalOutput = match serde_json::from_str(text) {
                 Ok(parsed) => parsed,
                 Err(e) if attempt < max_retries => {
+                    let trunc = if is_max_tokens_finish(&resp) {
+                        " (finishReason=MAX_TOKENS)"
+                    } else {
+                        ""
+                    };
                     prior_errors = vec![format!(
-                        "Previous response was malformed JSON ({e}). Return strictly valid JSON matching HorizonMacroProposalOutput with no markdown fences."
+                        "Previous response was malformed JSON{trunc} ({e}). Return strictly valid JSON matching HorizonMacroProposalOutput with no markdown fences."
                     )];
                     continue;
                 }
                 Err(e) => {
-                    return Err(NamiError::Unavailable(format!(
-                        "Failed to parse model JSON during multi-horizon macro extraction: {e}"
-                    )));
+                    return Err(format_json_parse_error(
+                        &resp,
+                        "multi-horizon macro extraction",
+                        e,
+                    ));
                 }
             };
             proposal.narrative = narrative.clone();
@@ -1913,13 +2033,20 @@ mod tests {
         let portfolio = sample_portfolio();
         let env = sample_envelope();
 
-        // 1) Missing citations on live grounded path fails closed.
-        let no_cite_mock = Arc::new(MockTransport::new(vec![Ok(GenerateContentResponse {
-            text: Some("ungrounded".to_string()),
-            grounding_chunks: Vec::new(),
-            ..Default::default()
-        })]));
-        let svc_no_cite = GeminiService::new(no_cite_mock, &cfg);
+        // 1) Missing citations on live grounded path fails closed after bounded retry.
+        let no_cite_mock = Arc::new(MockTransport::new(vec![
+            Ok(GenerateContentResponse {
+                text: Some("ungrounded".to_string()),
+                grounding_chunks: Vec::new(),
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some("still ungrounded".to_string()),
+                grounding_chunks: Vec::new(),
+                ..Default::default()
+            }),
+        ]));
+        let svc_no_cite = GeminiService::new(no_cite_mock.clone(), &cfg);
         let req = ProposeShocksRequest {
             scenario_text: "oil shock",
             portfolio: &portfolio,
@@ -1937,6 +2064,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no citations"));
+        assert_eq!(no_cite_mock.captured().len(), 2);
+        assert!(no_cite_mock.captured()[1]
+            .user_message
+            .contains("RETRY NOTICE"));
 
         // 2) First extraction fails validation, second passes with prior_errors included,
         //    and narrative is overwritten verbatim from Call 2a.
@@ -2206,6 +2337,7 @@ mod tests {
                 title: None,
                 raw: Value::Null,
             }],
+            ..Default::default()
         };
         let cites = extract_citations(&resp);
         assert_eq!(cites.len(), 1);
@@ -2234,5 +2366,201 @@ mod tests {
         for status in ["INVALID_ARGUMENT", "PERMISSION_DENIED", "NOT_FOUND"] {
             assert!(!is_transient_grpc_status(status));
         }
+    }
+
+    #[tokio::test]
+    async fn sse_parser_extracts_finish_reason_and_deduplicates_web_search_queries() {
+        let frame1 = json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "Partial narrative " }] },
+                "groundingMetadata": {
+                    "webSearchQueries": ["Fed decision Dec 2026", "BoJ JGB yield"]
+                }
+            }]
+        });
+        let frame2 = json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "truncated" }] },
+                "finishReason": "MAX_TOKENS",
+                "groundingMetadata": {
+                    "webSearchQueries": ["BoJ JGB yield", "VIX term structure"]
+                }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 1237,
+                "candidatesTokenCount": 214,
+                "thoughtsTokenCount": 5426
+            }
+        });
+        let raw = format!("data: {frame1}\n\ndata: {frame2}\n\n").into_bytes();
+        let chunks = vec![Ok::<Bytes, std::io::Error>(Bytes::from(raw))];
+        let resp = parse_vertex_sse_stream(stream::iter(chunks), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp.finish_reason.as_deref(), Some("MAX_TOKENS"));
+        assert_eq!(
+            resp.web_search_queries,
+            vec![
+                "Fed decision Dec 2026",
+                "BoJ JGB yield",
+                "VIX term structure"
+            ]
+        );
+        assert_eq!(resp.usage.thinking, 5426);
+        assert_eq!(resp.usage.tokens_out, 5640);
+        assert!(resp.grounding_chunks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn grounded_horizon_narrative_retries_max_tokens_and_reports_honest_grounding_errors() {
+        // Guard against regressing Gemini Helium token ceilings back to 4k where deep thinking
+        // truncates with finishReason=MAX_TOKENS before groundingChunks attach.
+        const {
+            assert!(MAX_OUTPUT_TOKENS_ANALOG_SELECTION >= 16_384);
+            assert!(MAX_OUTPUT_TOKENS_DECOMPOSITION >= 16_384);
+            assert!(MAX_OUTPUT_TOKENS_SHOCK_EDIT >= 16_384);
+            assert!(MAX_OUTPUT_TOKENS_NARRATIVE >= 16_384);
+            assert!(MAX_OUTPUT_TOKENS_NARRATIVE_RETRY >= 32_768);
+            assert!(MAX_OUTPUT_TOKENS_STRUCTURED_SHOCKS >= 24_576);
+            assert!(MAX_OUTPUT_TOKENS_HORIZON_PROPOSAL >= 32_768);
+        }
+
+        let cfg = Config::default();
+        let portfolio = sample_portfolio();
+        let horizons = vec![("1W".to_string(), 1.0), ("1M".to_string(), 4.0)];
+        let rolling = IndexMap::new();
+        let req = ProposeHorizonShocksRequest {
+            scenario_text: "Auto macro path",
+            portfolio: &portfolio,
+            horizons: &horizons,
+            factor_universe_descriptions: &[],
+            rolling_envelopes: &rolling,
+            is_backdated: false,
+            as_of_date: NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+            market_context: None,
+            language: "en",
+        };
+        let valid_horizon_json = json!({
+            "narrative": "echoed",
+            "macro_assumptions": ["rates up"],
+            "checkpoints": [
+                {
+                    "label": "1W",
+                    "horizon_weeks": 1.0,
+                    "macro_anchors": [{"factor": "TNX", "shock": 0.0025, "reasoning": "r"}],
+                    "overrides": [{"factor": "SPY", "shock": -0.02, "reasoning": "r"}],
+                    "periphery_shocks": [],
+                    "narrative_note": "1W"
+                },
+                {
+                    "label": "1M",
+                    "horizon_weeks": 4.0,
+                    "macro_anchors": [{"factor": "TNX", "shock": 0.0050, "reasoning": "r"}],
+                    "overrides": [{"factor": "SPY", "shock": -0.05, "reasoning": "r"}],
+                    "periphery_shocks": [],
+                    "narrative_note": "1M"
+                }
+            ]
+        })
+        .to_string();
+
+        // 1) Attempt 0 hits MAX_TOKENS with web search queries and 0 groundingChunks;
+        //    retry escalates max_output_tokens to 32_768 and recovers cleanly with citations.
+        let recover_mock = Arc::new(MockTransport::new(vec![
+            Ok(GenerateContentResponse {
+                text: Some("Truncated intro...".to_string()),
+                grounding_chunks: Vec::new(),
+                finish_reason: Some("MAX_TOKENS".to_string()),
+                web_search_queries: vec!["Fed Dec 2026".to_string(), "BoJ Dec 2026".to_string()],
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some("Complete grounded multi-horizon narrative.".to_string()),
+                grounding_chunks: vec![GroundingWebChunk {
+                    uri: "https://federalreserve.gov/release".to_string(),
+                    title: Some("Fed".to_string()),
+                    raw: json!({"web": {"uri": "https://federalreserve.gov/release", "title": "Fed"}}),
+                }],
+                finish_reason: Some("STOP".to_string()),
+                web_search_queries: vec!["Fed Dec 2026".to_string()],
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some(valid_horizon_json),
+                finish_reason: Some("STOP".to_string()),
+                ..Default::default()
+            }),
+        ]));
+        let svc = GeminiService::new(recover_mock.clone(), &cfg);
+        let (proposal, cites) = svc
+            .propose_horizon_shocks_with_retry(&req, |_| Vec::new(), 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            proposal.narrative,
+            "Complete grounded multi-horizon narrative."
+        );
+        assert_eq!(cites.len(), 1);
+        let captured = recover_mock.captured();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(
+            captured[0].max_output_tokens,
+            Some(MAX_OUTPUT_TOKENS_NARRATIVE)
+        );
+        assert_eq!(
+            captured[1].max_output_tokens,
+            Some(MAX_OUTPUT_TOKENS_NARRATIVE_RETRY)
+        );
+        assert!(captured[1].user_message.contains("token limit"));
+        assert_eq!(
+            captured[2].max_output_tokens,
+            Some(MAX_OUTPUT_TOKENS_HORIZON_PROPOSAL)
+        );
+
+        // 2) Persistent MAX_TOKENS surfaces honest token-limit message (never "did not invoke web search").
+        let trunc_mock = Arc::new(MockTransport::new(vec![
+            Ok(GenerateContentResponse {
+                text: Some("cut 1".to_string()),
+                finish_reason: Some("MAX_TOKENS".to_string()),
+                web_search_queries: vec!["q1".to_string()],
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some("cut 2".to_string()),
+                finish_reason: Some("MAX_TOKENS".to_string()),
+                web_search_queries: vec!["q2".to_string()],
+                ..Default::default()
+            }),
+        ]));
+        let err_trunc = GeminiService::new(trunc_mock, &cfg)
+            .propose_horizon_shocks_with_retry(&req, |_| Vec::new(), 1)
+            .await
+            .unwrap_err();
+        assert!(err_trunc.to_string().contains("output token limit"));
+        assert!(!err_trunc.to_string().contains("did not invoke web search"));
+
+        // 3) Search invoked (STOP) but Vertex returned 0 grounding chunks surfaces accurate search diagnostic.
+        let searched_empty_mock = Arc::new(MockTransport::new(vec![
+            Ok(GenerateContentResponse {
+                text: Some("n1".to_string()),
+                finish_reason: Some("STOP".to_string()),
+                web_search_queries: vec!["Fed Dec 2026".to_string(), "BoJ Dec 2026".to_string()],
+                ..Default::default()
+            }),
+            Ok(GenerateContentResponse {
+                text: Some("n2".to_string()),
+                finish_reason: Some("STOP".to_string()),
+                web_search_queries: vec!["Fed Dec 2026".to_string(), "BoJ Dec 2026".to_string()],
+                ..Default::default()
+            }),
+        ]));
+        let err_searched = GeminiService::new(searched_empty_mock, &cfg)
+            .propose_horizon_shocks_with_retry(&req, |_| Vec::new(), 1)
+            .await
+            .unwrap_err();
+        assert!(err_searched
+            .to_string()
+            .contains("invoked web search (2 queries)"));
+        assert!(err_searched.to_string().contains("no citations"));
     }
 }

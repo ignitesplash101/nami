@@ -47,6 +47,18 @@ pub const MAX_FIRESTORE_DOC_BYTES: usize = 900_000;
 pub const BATCH_LIMIT: usize = 450;
 /// Defensive ceiling on paginated collection scans in `list_all_documents` (200 * 300 = 60k docs).
 const MAX_LIST_PAGES: usize = 200;
+/// Default `pageSize` for small-document Firestore collection scans.
+const DEFAULT_LIST_PAGE_SIZE: usize = 300;
+/// Smaller `pageSize` for heavy-document collections (`predictive_stress_runs`,
+/// `predictive_stress_run_backups`, `analysis_runs`) where individual Firestore REST JSON
+/// documents routinely span 200–600 KiB. Keeps per-page HTTP responses well below container RAM
+/// budgets while Firestore's own list envelope can still reach ~20 MiB on dense collections.
+const HEAVY_DOC_LIST_PAGE_SIZE: usize = 15;
+/// Per-page response ceiling for Firestore `documents.list` and `:runQuery` (32 MiB).
+/// Firestore REST JSON inflates typed field wrappers (`doubleValue`, `mapValue`, `arrayValue`),
+/// so dense multi-doc list pages legitimately exceed the general 8 MiB REST cap (observed 17.6 MiB
+/// on 17 `predictive_stress_runs` docs).
+const MAX_FIRESTORE_LIST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 const FIRESTORE_HTTP_TIMEOUT_SECS: u64 = 15;
 const TX_MAX_ATTEMPTS: usize = 6;

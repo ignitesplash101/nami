@@ -1598,6 +1598,7 @@ mod tests {
                         tokens_out: 800,
                         thinking: 200,
                     },
+                    ..Default::default()
                 })
             }
 

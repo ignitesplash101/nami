@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use nami_core::config::load_config;
-use nami_server::logging::emit_json_log;
+use nami_server::logging::{emit_json_log, install_tracing_subscriber};
 use nami_server::{background_warm, build_production_state, build_router};
 use serde_json::{Map, Value};
 use tokio::net::TcpListener;
@@ -53,6 +53,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    install_tracing_subscriber(&config.log_level);
 
     let state = match build_production_state(config.clone()) {
         Ok(st) => st,

@@ -357,6 +357,7 @@ impl GeminiTransport for StubGemini {
                 thinking: 80,
             },
             grounding_chunks: Vec::new(),
+            ..Default::default()
         })
     }
 

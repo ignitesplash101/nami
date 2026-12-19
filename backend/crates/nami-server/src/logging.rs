@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Map, Value};
@@ -135,6 +136,122 @@ pub fn emit_json_log(
     let line = format_json_log(severity, logger, message, extra);
     let mut stderr = io::stderr().lock();
     let _ = writeln!(stderr, "{line}");
+}
+
+fn parse_tracing_level(raw: &str) -> tracing::Level {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "ERROR" => tracing::Level::ERROR,
+        "WARN" | "WARNING" => tracing::Level::WARN,
+        "DEBUG" => tracing::Level::DEBUG,
+        "TRACE" => tracing::Level::TRACE,
+        _ => tracing::Level::INFO,
+    }
+}
+
+struct JsonStderrSubscriber {
+    nami_max_level: tracing::Level,
+    next_span_id: AtomicU64,
+}
+
+#[derive(Default)]
+struct JsonFieldVisitor {
+    message: Option<String>,
+    fields: Map<String, Value>,
+}
+
+impl tracing::field::Visit for JsonFieldVisitor {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.fields
+            .insert(field.name().to_string(), Value::from(value));
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.fields
+            .insert(field.name().to_string(), Value::from(value));
+    }
+
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        if value.is_finite() {
+            self.fields
+                .insert(field.name().to_string(), Value::from(value));
+        }
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.fields
+            .insert(field.name().to_string(), Value::Bool(value));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.fields
+                .insert(field.name().to_string(), Value::String(value.to_string()));
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let formatted = format!("{value:?}");
+        if field.name() == "message" {
+            self.message = Some(formatted);
+        } else {
+            self.fields
+                .insert(field.name().to_string(), Value::String(formatted));
+        }
+    }
+}
+
+impl tracing::Subscriber for JsonStderrSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        let target = metadata.target();
+        let is_nami = target.starts_with("nami_") || target.starts_with("nami.");
+        if is_nami {
+            *metadata.level() <= self.nami_max_level
+        } else {
+            *metadata.level() <= tracing::Level::WARN
+        }
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let id = self.next_span_id.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::span::Id::from_u64(id)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let meta = event.metadata();
+        let mut visitor = JsonFieldVisitor::default();
+        event.record(&mut visitor);
+        let severity = match *meta.level() {
+            tracing::Level::ERROR => "ERROR",
+            tracing::Level::WARN => "WARNING",
+            tracing::Level::DEBUG | tracing::Level::TRACE => "DEBUG",
+            tracing::Level::INFO => "INFO",
+        };
+        let message = visitor.message.unwrap_or_default();
+        let extra = if visitor.fields.is_empty() {
+            None
+        } else {
+            Some(visitor.fields)
+        };
+        emit_json_log(severity, meta.target(), &message, extra);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// Install the zero-dependency JSON stderr `tracing` subscriber so `nami_*` diagnostics
+/// (Gemini finish reasons, retry notices, Firestore/market warnings) reach Cloud Logging.
+pub fn install_tracing_subscriber(log_level: &str) {
+    let subscriber = JsonStderrSubscriber {
+        nami_max_level: parse_tracing_level(log_level),
+        next_span_id: AtomicU64::new(0),
+    };
+    let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
 #[cfg(test)]

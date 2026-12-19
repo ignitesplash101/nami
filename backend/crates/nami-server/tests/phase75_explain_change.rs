@@ -264,6 +264,7 @@ impl GeminiTransport for MockGeminiReviewTransport {
                 thinking: 120,
             },
             grounding_chunks: Vec::new(),
+            ..Default::default()
         })
     }
 

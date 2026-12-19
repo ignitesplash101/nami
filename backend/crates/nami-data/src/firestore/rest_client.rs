@@ -384,7 +384,7 @@ impl FirestoreRestStore {
             )));
         }
 
-        let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
+        let bytes = read_bytes_limited(resp, MAX_FIRESTORE_LIST_BODY_BYTES)
             .await
             .map_err(|e| {
                 NamiError::StoreUnavailable(format!("Document store runQuery read failed: {e}"))
@@ -395,16 +395,24 @@ impl FirestoreRestStore {
         Ok(rows.into_iter().filter_map(|r| r.document).collect())
     }
 
+    fn list_page_size_for_collection(collection_path: &str) -> usize {
+        match collection_path {
+            COL_PS_RUNS | COL_PS_RUN_BACKUPS | COL_ANALYSIS_RUNS => HEAVY_DOC_LIST_PAGE_SIZE,
+            _ => DEFAULT_LIST_PAGE_SIZE,
+        }
+    }
+
     pub(super) async fn list_all_documents(
         &self,
         collection_path: &str,
     ) -> Result<Vec<FirestoreDocument>> {
+        let page_size = Self::list_page_size_for_collection(collection_path);
         let mut all = Vec::new();
         let mut page_token: Option<String> = None;
 
         for _page in 0..MAX_LIST_PAGES {
             let token = self.bearer().await?;
-            let mut url = format!("{}?pageSize=300", self.doc_url(collection_path));
+            let mut url = format!("{}?pageSize={page_size}", self.doc_url(collection_path));
             if let Some(ref pt) = page_token {
                 url.push_str("&pageToken=");
                 url.push_str(&percent_encode_component(pt));
@@ -432,7 +440,7 @@ impl FirestoreRestStore {
                 )));
             }
 
-            let bytes = read_bytes_limited(resp, MAX_HTTP_BODY_BYTES)
+            let bytes = read_bytes_limited(resp, MAX_FIRESTORE_LIST_BODY_BYTES)
                 .await
                 .map_err(|e| {
                     NamiError::StoreUnavailable(format!("Document store list read failed: {e}"))

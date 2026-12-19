@@ -370,6 +370,7 @@ impl GeminiTransport for StubReviewGemini {
                 thinking: 80,
             },
             grounding_chunks: Vec::new(),
+            ..Default::default()
         })
     }
 

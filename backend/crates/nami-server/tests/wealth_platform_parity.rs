@@ -222,6 +222,7 @@ impl GeminiTransport for DummyGemini {
             text: Some("Synthetic narrative".to_string()),
             usage: UsageTokens::default(),
             grounding_chunks: Vec::new(),
+            ..Default::default()
         })
     }
     async fn verify_ready(&self) -> Result<()> {

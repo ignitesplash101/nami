@@ -106,6 +106,7 @@ impl GeminiTransport for CountingNoCallGemini {
             text: Some("{}".to_string()),
             usage: UsageTokens::default(),
             grounding_chunks: Vec::new(),
+            ..Default::default()
         })
     }
 

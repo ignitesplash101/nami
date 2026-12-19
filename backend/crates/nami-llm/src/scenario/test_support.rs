@@ -324,6 +324,7 @@ impl DispatchGeminiTransport {
                         title: Some("Market Report".to_string()),
                         raw: json!({"web": {"uri": "https://example.org/report", "title": "Market Report"}}),
                     }],
+                    ..Default::default()
                 });
             }
 
@@ -337,6 +338,7 @@ impl DispatchGeminiTransport {
                         thinking: 0,
                     },
                     grounding_chunks: Vec::new(),
+                    ..Default::default()
                 });
             }
 

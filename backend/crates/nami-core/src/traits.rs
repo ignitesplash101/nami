@@ -75,6 +75,10 @@ pub struct GenerateContentResponse {
     pub text: Option<String>,
     pub usage: UsageTokens,
     pub grounding_chunks: Vec<GroundingWebChunk>,
+    /// Terminal Vertex candidate `finishReason` (e.g. `"STOP"`, `"MAX_TOKENS"`), when reported.
+    pub finish_reason: Option<String>,
+    /// Deduplicated `groundingMetadata.webSearchQueries` executed by Google Search grounding.
+    pub web_search_queries: Vec<String>,
 }
 
 /// Single low-level chokepoint trait implemented by `VertexGeminiClient` and wrapped by `MeteredGeminiClient` + mocks.

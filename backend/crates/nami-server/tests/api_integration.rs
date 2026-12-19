@@ -353,6 +353,7 @@ impl GeminiTransport for MockGemini {
                 ),
                 usage,
                 grounding_chunks: chunks,
+                ..Default::default()
             });
         }
 
@@ -378,6 +379,7 @@ impl GeminiTransport for MockGemini {
                 ),
                 usage,
                 grounding_chunks: Vec::new(),
+                ..Default::default()
             });
         }
 
@@ -397,6 +399,7 @@ impl GeminiTransport for MockGemini {
                 ),
                 usage,
                 grounding_chunks: Vec::new(),
+                ..Default::default()
             });
         }
 
@@ -413,6 +416,7 @@ impl GeminiTransport for MockGemini {
                     ),
                     usage,
                     grounding_chunks: Vec::new(),
+                    ..Default::default()
                 });
             }
             return Ok(GenerateContentResponse {
@@ -428,6 +432,7 @@ impl GeminiTransport for MockGemini {
                 ),
                 usage,
                 grounding_chunks: Vec::new(),
+                ..Default::default()
             });
         }
 
@@ -466,6 +471,7 @@ impl GeminiTransport for MockGemini {
                 ),
                 usage,
                 grounding_chunks: Vec::new(),
+                ..Default::default()
             });
         }
 
@@ -482,6 +488,7 @@ impl GeminiTransport for MockGemini {
                 ),
                 usage,
                 grounding_chunks: Vec::new(),
+                ..Default::default()
             });
         }
 
