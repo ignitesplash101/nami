@@ -6,6 +6,7 @@
 <title>Nami Interactive Analysis</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #0f1419;
     --surface: #171e26;
     --surface-2: #1f2933;
@@ -22,6 +23,7 @@
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
   [data-theme="light"] {
+    color-scheme: light;
     --bg: #f8fafc;
     --surface: #ffffff;
     --surface-2: #f1f5f9;
@@ -74,10 +76,22 @@
     padding: 5px 8px;
     cursor: pointer;
   }
+  select option { background: var(--surface); color: var(--ink); }
   button:hover, select:hover { border-color: var(--accent); }
   button:disabled { opacity: 0.45; cursor: not-allowed; border-color: var(--line); }
   button.primary { background: var(--accent); color: #06131c; border-color: transparent; font-weight: 600; }
   button.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .sizing-state-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 6px; }
+  .sizing-state-box { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); font-size: 11px; }
+  .sizing-state-box.is-candidate { border-color: var(--accent); }
+  .sizing-plain-lead { margin: 0; font-size: 12px; font-weight: 600; line-height: 1.45; color: var(--ink); }
+  .sizing-nb-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 6px; }
+  .sizing-nb-card { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; text-align: left; padding: 7px 8px; min-height: 44px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); font-size: 11px; }
+  .sizing-nb-card.is-selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .sizing-nb-card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
+  .sizing-nb-card-role { font-size: 10px; color: var(--muted); }
+  .sizing-nb-card-effects { display: flex; flex-direction: column; gap: 1px; font-variant-numeric: tabular-nums; }
+  .sizing-interval-fallback { font-size: 10.5px; color: var(--muted); }
   .view-tabs {
     display: flex;
     flex-wrap: wrap;
@@ -266,7 +280,7 @@
         <button type="button" id="btn-explain-sel" class="primary">Explain</button>
         <button type="button" id="btn-branch-cell" class="hidden">Branch from cell</button>
         <button type="button" id="btn-compare-sel">Compare</button>
-        <button type="button" id="btn-review-sel">Review ($0)</button>
+        <button type="button" id="btn-review-sel">Check / Quote ($0)</button>
       </div>
     </div>
     <div class="sel-drivers hidden" id="selection-drivers"></div>
@@ -282,7 +296,6 @@
     <span id="run-ref"></span>
   </div>
 </div>
-
 <script>
 (function() {
   "use strict";
@@ -431,13 +444,15 @@
 
     if (sc && (sc.verification_status || (Array.isArray(sc.predicted_vs_actual) && sc.predicted_vs_actual.length))) {
       lastVerification = {
-        verification_status: sc.verification_status || "verified",
+        verification_status: sc.verification_status || "unverified_legacy",
         verification_summary: sc.verification_summary || sc.summary_markdown || "",
         predicted_vs_actual: Array.isArray(sc.predicted_vs_actual) ? sc.predicted_vs_actual : [],
         partial_failures: Array.isArray(sc.partial_failures) ? sc.partial_failures : [],
         original_comparison_id: sc.original_comparison_id || null,
         currency: (sc.new_comparison && sc.new_comparison.reporting_currency) || sc.reporting_currency || (specs[0] && specs[0].reporting_currency) || null
       };
+    } else if (currentComparison && currentComparison.verification_report) {
+      lastVerification = currentComparison.verification_report;
     } else if (currentComparison && currentComparison.position_sizing) {
       lastVerification = null;
     }
@@ -603,7 +618,6 @@
       maximumFractionDigits: ccy === "JPY" ? 0 : 2
     });
   }
-
   function renderTradeoffEffectsSvg(matrix, br, thresholdEval, ccy, isJa) {
     const effects = (matrix && matrix.portfolio_effects_by_col) || [];
     if (!effects.length) return "";
@@ -738,14 +752,14 @@
     const toX = (v) => pL + (Math.max(0, Math.min(maxAxis, v)) / Math.max(1e-6, maxAxis)) * trW;
     const stCls = ps.status === "feasible" ? "gain" : ps.status === "infeasible" ? "loss" : "warn";
     const stLbl = ps.status === "feasible"
-      ? (isJa ? "適合範囲あり" : "FEASIBLE RANGE")
+      ? (isJa ? "適合範囲あり" : "Feasible range")
       : ps.status === "infeasible"
-        ? (isJa ? "適合サイズなし" : "INFEASIBLE")
+        ? (isJa ? "適合サイズなし" : "Infeasible")
         : ps.status === "incomplete"
-          ? (isJa ? "データ不足・未確定" : "INCOMPLETE")
+          ? (isJa ? "データ不足・未確定" : "Incomplete")
           : ps.status === "unsupported"
-            ? (isJa ? "対象外" : "UNSUPPORTED")
-            : String(ps.status || "").toUpperCase();
+            ? (isJa ? "対象外" : "Unsupported")
+            : String(ps.status || "");
     const proofLbl = ps.proof_status === "verified_pass"
       ? (isJa ? "完全検証済" : "Verified pass")
       : ps.proof_status === "proved_infeasible"
@@ -786,28 +800,61 @@
     const fmtS = (v, ovInc) => fmtSizeVal(v, unit, ovInc != null ? ovInc : inc, ccy, isJa);
     const uHint = sizeUnitLabel(unit, ccy, isJa);
 
+    const previewIsFailing = Boolean(displayPt && !displayPt.feasible);
+    const hdrStCls = previewIsFailing ? "loss" : stCls;
+    const hdrStLbl = previewIsFailing ? (isJa ? "選択プレビュー不適合" : "Preview fails") : stLbl;
+    const hdrProofCls = previewIsFailing && ps.proof_status === "verified_pass"
+      ? "loss"
+      : (ps.proof_status === "verified_pass" ? "gain" : ps.proof_status === "proved_infeasible" ? "loss" : "warn");
+    const hdrProofLbl = previewIsFailing && ps.proof_status === "verified_pass"
+      ? (isJa ? "選択候補は条件未達" : "Selected candidate fails")
+      : proofLbl;
+    const hdrHeadline = previewIsFailing
+      ? (isJa ? (displayPt.size_display + " は条件を満たしません") : (displayPt.size_display + " fails active constraints"))
+      : ps.headline;
+    const optHint = previewIsFailing && ps.recommended_point && ps.recommended_point.feasible
+      ? (isJa ? ("（適合解: " + ps.recommended_point.size_display + "）") : (" (Feasible optimum: " + ps.recommended_point.size_display + ")"))
+      : "";
+
     let h = '<div id="mp-sizing-panel" style="padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);display:flex;flex-direction:column;gap:6px">';
-    h += '<div class="bridge-top"><div><span class="pill ' + stCls + '" style="margin-right:6px">' + esc(stLbl) + '</span><strong>' + esc(ps.headline) + '</strong></div>' +
+    h += '<div class="bridge-top"><div><span class="pill ' + hdrStCls + '" id="mp-status-pill" style="margin-right:6px">' + esc(hdrStLbl) + '</span><strong>' + esc(hdrHeadline) + '</strong>' + (optHint ? '<span style="color:var(--muted);font-size:11px">' + esc(optHint) + '</span>' : '') + '</div>' +
       '<div class="toolbar">' +
-      (proofLbl ? '<span class="pill ' + (ps.proof_status === "verified_pass" ? "gain" : ps.proof_status === "proved_infeasible" ? "loss" : "warn") + '" id="mp-proof-pill">' + esc(proofLbl) + '</span>' : '') +
+      (hdrProofLbl ? '<span class="pill ' + hdrProofCls + '" id="mp-proof-pill">' + esc(hdrProofLbl) + '</span>' : '') +
       (feeSummary
         ? '<span class="pill ' + ((feeSummary.gross_only_preview || !feeSummary.fee_schedule_complete) ? "warn" : "") + '">' + esc(feeSummary.gross_only_preview ? (isJa ? "手数料未設定（グロス）" : "Gross-only preview") : (!feeSummary.fee_schedule_complete ? (isJa ? "一部手数料未設定" : "Incomplete fee schedule") : ((isJa ? "手数料 " : "Fees ") + fmtSizeVal(feeSummary.total_fee_reporting, "cash", 0.01, ccy, isJa)))) + '</span>'
         : '') +
-      (ps.preview_id ? '<span class="pill" id="mp-preview-id">' + esc(ps.preview_id) + '</span>' : '') +
-      '<span class="pill">' + esc(ps.verification_basis === "pinned_additive_verified" ? (isJa ? "固定データ検証済 ($0)" : "Pinned additive verified ($0)") : (ps.verification_basis || "")) + '</span></div></div>';
+      '</div></div>';
+
+    h += '<div id="mp-current-vs-candidate" class="sizing-state-strip">' +
+      '<div class="sizing-state-box"><span style="color:var(--muted)">' + esc((isJa ? "現行比較 (" : "Current comparison (") + fmtS(curSz) + (feeSummary && feeSummary.fee_schedule_complete ? (isJa ? "・手数料後" : ", after fees") : "") + ")") + '</span><span class="pill ' + (ps.current_example_feasible ? "gain" : "loss") + '">' + (ps.current_example_feasible ? (isJa ? "適合" : "PASS") : (isJa ? "不適合" : "FAIL")) + '</span></div>' +
+      (displayPt ? '<div class="sizing-state-box is-candidate"><span style="color:var(--muted)">' + esc((isJa ? "候補プレビュー (" : "Candidate preview (") + displayPt.size_display + ")") + '</span><span class="pill ' + (displayPt.feasible ? "gain" : "loss") + '">' + (displayPt.feasible ? (isJa ? "適合" : "PASS") : (isJa ? "不適合" : "FAIL")) + '</span></div>' : '') +
+      '</div>';
 
     if (displayPt) {
       const sellEfs = (displayPt.per_market_effects || []).filter((e) => e.market_regime === "loss" || e.market_regime === "selloff" || e.market_regime === "downturn");
       const rebEfs = (displayPt.per_market_effects || []).filter((e) => e.market_regime === "gain" || e.market_regime === "rebound" || e.market_regime === "rally");
-      const bindLbl = (ps.lower_binding_constraint && ps.upper_binding_constraint)
-        ? (ps.lower_binding_constraint.market_label + " / " + ps.upper_binding_constraint.market_label)
-        : ((ps.lower_binding_constraint && ps.lower_binding_constraint.market_label) || (ps.upper_binding_constraint && ps.upper_binding_constraint.market_label) || confirmBlockedReason || (isJa ? "制約なし" : "None"));
+      const weakSell = sellEfs.length ? sellEfs.slice().sort((a, b) => (a.delta_reporting || 0) - (b.delta_reporting || 0))[0] : null;
+      const firstReb = rebEfs[0] || null;
+      const feeTxt = feeSummary && feeSummary.fee_schedule_complete ? fmtSizeVal(feeSummary.total_fee_reporting, "cash", 0.01, ccy, isJa) : "";
+      const plainLead = displayPt.feasible
+        ? (isJa
+            ? (displayPt.size_display + "は全条件を満たします。" + (weakSell ? "弱い方の下落シナリオで手数料控除後 " + weakSell.delta_display + " 改善します。" : "") + (firstReb ? "反発時の影響は " + firstReb.delta_display : "") + (feeTxt ? "（明示的手数料 " + feeTxt + "）" : "") + "。")
+            : (displayPt.size_display + " meets all active limits." + (weakSell ? " The weaker sell-off improves by " + weakSell.delta_display + " after fees." : "") + (firstReb ? " A rebound gives up " + firstReb.delta_display + "." : "") + (feeTxt ? " Explicit fees: " + feeTxt + "." : "")))
+        : (isJa
+            ? (displayPt.size_display + "は条件を満たしません" + ((displayPt.failed_reasons && displayPt.failed_reasons.length) ? "（" + displayPt.failed_reasons.join("・") + "）" : "") + "。")
+            : (displayPt.size_display + " does not meet all constraints" + ((displayPt.failed_reasons && displayPt.failed_reasons.length) ? ": " + displayPt.failed_reasons.join("; ").replace(/\.+$/, "") : "") + "."));
+      h += '<p id="mp-plain-lead" class="sizing-plain-lead">' + esc(plainLead) + '</p>';
+      const bindLbl = (previewIsFailing && displayPt.failed_reasons && displayPt.failed_reasons.length)
+        ? displayPt.failed_reasons[0]
+        : (ps.lower_binding_constraint && ps.upper_binding_constraint)
+          ? (ps.lower_binding_constraint.market_label + " / " + ps.upper_binding_constraint.market_label)
+          : ((ps.lower_binding_constraint && ps.lower_binding_constraint.market_label) || (ps.upper_binding_constraint && ps.upper_binding_constraint.market_label) || confirmBlockedReason || (isJa ? "制約なし" : "None"));
       h += '<div id="mp-lead-summary" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;background:var(--surface-2);font-size:11px">' +
         '<div><div style="color:var(--muted)">' + (isJa ? "選択サイズ" : "Selected size") + '</div><strong>' + esc(displayPt.size_display) + '</strong></div>' +
         '<div><div style="color:var(--muted)">' + (isJa ? "手数料後・下落保護" : "Net protection") + '</div><strong>' + esc(sellEfs.length ? sellEfs.map((e) => e.delta_display).join(" / ") : ((displayPt.per_market_effects && displayPt.per_market_effects[0] && displayPt.per_market_effects[0].delta_display) || "—")) + '</strong></div>' +
         '<div><div style="color:var(--muted)">' + (isJa ? "手数料後・反発コスト" : "Rebound cost") + '</div><strong>' + esc(rebEfs.length ? rebEfs.map((e) => e.delta_display).join(" / ") : "—") + '</strong></div>' +
         '<div><div style="color:var(--muted)">' + (isJa ? "明示的手数料" : "Explicit fees") + '</div><strong>' + esc(feeSummary ? (feeSummary.fee_schedule_complete ? fmtSizeVal(feeSummary.total_fee_reporting, "cash", 0.01, ccy, isJa) : (isJa ? "未完結" : "Incomplete")) : "n/a") + '</strong></div>' +
-        '<div><div style="color:var(--muted)">' + (isJa ? "決定制約" : "Binding constraint") + '</div><strong>' + esc(bindLbl) + '</strong></div></div>';
+        '<div style="grid-column:1 / -1;border-top:1px solid var(--line);padding-top:4px"><div style="color:var(--muted)">' + (isJa ? "決定制約" : "Binding constraint") + '</div><strong>' + esc(bindLbl) + '</strong></div></div>';
     }
 
     if (ps.non_monotonic_note) {
@@ -861,6 +908,30 @@
       svg += '<polygon points="' + px.toFixed(1) + ',33 ' + (px + 5).toFixed(1) + ',44 ' + px.toFixed(1) + ',55 ' + (px - 5).toFixed(1) + ',44" fill="var(--accent)" />';
       svg += '</svg>';
       h += svg;
+      const ivText = (ps.status === "feasible" && intervals.length)
+        ? intervals.map((iv) => iv.label || (fmtS(iv.discrete_min != null ? iv.discrete_min : iv.continuous_min) + "–" + fmtS(iv.discrete_max != null ? iv.discrete_max : iv.continuous_max))).join(" / ")
+        : stLbl;
+      h += '<div id="mp-interval-summary" class="sizing-interval-fallback">' +
+        esc((isJa ? "適合範囲: " : "Allowed range: ") + ivText + (isJa ? " · 現行 " : " · Current ") + fmtS(curSz) + (isJa ? " · 選択 " : " · Preview ") + (displayPt ? displayPt.size_display : fmtS(pvVal))) +
+        '</div>';
+    }
+
+    if (nbs.length) {
+      h += '<div id="mp-neighbor-cards" class="sizing-nb-cards" role="group" aria-label="' + esc(isJa ? "候補サイズの比較選択" : "Compare neighboring candidate sizes") + '">' +
+        nbs.map((nb) => {
+          const isSel = Math.abs(nb.size_value - pvVal) <= syncTol;
+          const isCur = Math.abs(nb.size_value - curSz) <= syncTol;
+          const nbFee = nb.fee_summary ? (nb.fee_summary.fee_schedule_complete ? fmtSizeVal(nb.fee_summary.total_fee_reporting, "cash", 0.01, ccy, isJa) : (isJa ? "手数料未完結" : "Fees incomplete")) : "";
+          const nbSp = (nb.account_legs || []).filter((l) => l.used).map((l) => l.account_label + " " + (l.delta_shares > 0 ? "+" : "") + l.delta_shares).join(", ");
+          const roleTxt = isSel ? (isJa ? "プレビュー選択中" : "Selected preview") : isCur ? (isJa ? "現行比較サイズ" : "Current comparison") : (isJa ? "隣接候補" : "Alternative");
+          return '<button type="button" class="sizing-nb-card' + (isSel ? " is-selected" : "") + '" aria-pressed="' + (isSel ? "true" : "false") + '" data-mp-near="' + nb.size_value + '">' +
+            '<div class="sizing-nb-card-head"><strong>' + esc(nb.size_display) + '</strong><span class="pill ' + (nb.feasible ? "gain" : "loss") + '">' + (nb.feasible ? (isJa ? "適合" : "PASS") : (isJa ? "不適合" : "FAIL")) + '</span></div>' +
+            '<div class="sizing-nb-card-role">' + esc(roleTxt + (nbFee ? " · " + nbFee : "")) + '</div>' +
+            '<div class="sizing-nb-card-effects">' + (nb.per_market_effects || []).map((e) => '<span>' + esc(e.market_label + ": ") + '<strong>' + esc(e.delta_display) + '</strong></span>').join("") + '</div>' +
+            (nbSp ? '<div class="sizing-nb-card-role">' + esc(nbSp) + '</div>' : '') +
+            (!nb.feasible && nb.failed_reasons && nb.failed_reasons.length ? '<div style="color:var(--loss);font-size:10px">' + esc(nb.failed_reasons[0]) + '</div>' : '') +
+            '</button>';
+        }).join("") + '</div>';
     }
 
     if (ps.lower_binding_constraint || ps.upper_binding_constraint) {
@@ -935,6 +1006,8 @@
       const tGrs = accountLegs.reduce((s, l) => s + (l.gross_value_reporting || 0), 0);
       const tFee = accountLegs.reduce((s, l) => s + (l.explicit_fee_reporting || 0), 0);
       const tNet = accountLegs.reduce((s, l) => s + (l.net_cash_delta_reporting || 0), 0);
+      const hasCashCol = accountLegs.some((l) => l.ending_cash_reporting != null);
+      const tEndCash = hasCashCol ? accountLegs.reduce((s, l) => s + (l.ending_cash_reporting != null ? l.ending_cash_reporting : (l.net_cash_delta_reporting || 0)), 0) : 0;
       const allKnown = accountLegs.every((l) => !l.used || l.fee_known !== false);
       h += '<div id="mp-account-legs" class="table-wrap"><table><thead><tr>' +
         '<th>' + (isJa ? "口座" : "Account") + '</th>' +
@@ -946,6 +1019,7 @@
         '<th class="num">' + (isJa ? "グロス" : "Gross") + '</th>' +
         '<th class="num">' + (isJa ? "手数料" : "Fee") + '</th>' +
         '<th class="num">' + (isJa ? "純キャッシュ" : "Net cash") + '</th>' +
+        (hasCashCol ? '<th class="num">' + (isJa ? "変更後キャッシュ" : "After cash") + '</th>' : '') +
         '</tr></thead><tbody>' +
         accountLegs.map((l) =>
           '<tr><td><strong>' + esc(l.account_label) + '</strong> <span style="color:var(--muted)">(' +
@@ -957,7 +1031,8 @@
           '<td class="num"><strong>' + l.ending_shares + '</strong></td>' +
           '<td class="num">' + esc(fmtSizeVal(l.gross_value_reporting || 0, "cash", 0.01, ccy, isJa)) + '</td>' +
           '<td class="num">' + esc((l.fee_known === false && l.used) ? (isJa ? "未設定" : "Unknown") : fmtSizeVal(l.explicit_fee_reporting || 0, "cash", 0.01, ccy, isJa)) + '</td>' +
-          '<td class="num">' + esc(fmtExact(l.net_cash_delta_reporting || 0, ccy)) + '</td></tr>'
+          '<td class="num">' + esc(fmtExact(l.net_cash_delta_reporting || 0, ccy)) + '</td>' +
+          (hasCashCol ? '<td class="num"><strong>' + esc(l.ending_cash_reporting != null ? fmtSizeVal(l.ending_cash_reporting, "cash", 0.01, ccy, isJa) : "—") + '</strong></td>' : '') + '</tr>'
         ).join("") +
         '<tr id="mp-account-total-row"><td><strong>' + (isJa ? "合計" : "Total") + '</strong></td>' +
         '<td class="num"><strong>' + tBef + '</strong></td>' +
@@ -967,10 +1042,16 @@
         '<td class="num"><strong>' + tAft + '</strong></td>' +
         '<td class="num"><strong>' + esc(fmtSizeVal(tGrs, "cash", 0.01, ccy, isJa)) + '</strong></td>' +
         '<td class="num"><strong>' + esc(allKnown ? fmtSizeVal(tFee, "cash", 0.01, ccy, isJa) : (isJa ? "未完結" : "Incomplete")) + '</strong></td>' +
-        '<td class="num"><strong>' + esc(fmtExact(tNet, ccy)) + '</strong></td></tr>' +
+        '<td class="num"><strong>' + esc(fmtExact(tNet, ccy)) + '</strong></td>' +
+        (hasCashCol ? '<td class="num"><strong>' + esc(fmtSizeVal(tEndCash, "cash", 0.01, ccy, isJa)) + '</strong></td>' : '') + '</tr>' +
         '</tbody></table>' + (tiedSplits.length ? '<div style="font-size:10.5px;color:var(--muted);margin-top:3px">' + (isJa ? "同額手数料の代替案: " : "Equal-fee ties: ") + esc(tiedSplits.join("; ")) + '</div>' : '') + '</div>';
     }
 
+    h += '<details class="sizing-audit-details" style="font-size:11px"><summary style="cursor:pointer;color:var(--muted)">' +
+      esc(isJa ? "検証詳細・全候補比較表" : "Audit metadata & full neighbor table") + '</summary>' +
+      '<div class="toolbar" style="margin:4px 0">' +
+      (ps.preview_id ? '<span class="pill" id="mp-preview-id" style="font-family:var(--mono,monospace);opacity:0.78;font-size:10px">' + esc(ps.preview_id) + '</span>' : '') +
+      '<span class="pill">' + esc(ps.verification_basis === "pinned_additive_verified" ? (isJa ? "固定データ検証済 ($0)" : "Pinned additive verified ($0)") : (ps.verification_basis || "")) + '</span></div>';
     if (nbs.length) {
       h += '<div id="mp-neighbors" class="table-wrap"><table><thead><tr><th>' + (isJa ? "サイズ" : "Size") + '</th><th>' + (isJa ? "判定" : "Status") + '</th><th class="num">' + (isJa ? "手数料" : "Fees") + '</th><th>' + (isJa ? "口座配分" : "Account split") + '</th><th>' + (isJa ? "市場別効果" : "Net effects") + '</th><th>' + (isJa ? "理由" : "Reason") + '</th></tr></thead><tbody>' +
         nbs.map((nb) => {
@@ -984,9 +1065,10 @@
     }
 
     if (Array.isArray(ps.adjacent_excluded) && ps.adjacent_excluded.length) {
-      h += '<div style="font-size:11px;color:var(--muted)"><strong>' + (isJa ? "境界外の検証: " : "Adjacent excluded: ") + '</strong>' +
+      h += '<div style="font-size:11px;color:var(--muted);margin-top:4px"><strong>' + (isJa ? "境界外の検証: " : "Adjacent excluded: ") + '</strong>' +
         esc(ps.adjacent_excluded.map((a) => a.size_display + " (" + (a.failed_reasons || []).join("; ") + ")").join(" · ")) + '</div>';
     }
+    h += '</details>';
 
     if (ps.status === "infeasible" && Array.isArray(ps.relaxation_suggestions) && ps.relaxation_suggestions.length) {
       h += '<div style="padding:6px 8px;border:1px dashed var(--warn);border-radius:5px;font-size:11.5px"><strong>' +
@@ -996,7 +1078,7 @@
 
     h += '<div class="toolbar"><button type="button" id="mp-btn-test-size"' + (isOfferSynced ? '' : ' disabled') + '>' +
       esc(isOfferSynced
-        ? (isJa ? serverOffer.size_display + " を全" + (serverOffer.child_market_plans || []).length + "市場でテスト ($0)" : "Test " + serverOffer.size_display + " in all " + (serverOffer.child_market_plans || []).length + " markets ($0)")
+        ? (isJa ? serverOffer.size_display + " を全" + (serverOffer.child_market_plans || []).length + "市場で仮説テスト ($0)" : "Test " + serverOffer.size_display + " across " + (serverOffer.child_market_plans || []).length + " markets ($0 · hypothetical)")
         : (isJa ? "全市場テスト不可（サーバー検証済サイズが必要）" : "Cannot test (requires server-validated feasible preview)")) +
       '</button>' +
       (!isOfferSynced && confirmBlockedReason ? '<span id="mp-confirm-blocked-reason" style="font-size:11px;color:var(--muted)">' + esc(confirmBlockedReason) + '</span>' : '') +
@@ -1012,7 +1094,6 @@
     h += '</div>';
     return h;
   }
-
   function renderComparisonBridge(spec) {
     const bars = spec.waterfall_bars || [];
     if (!bars.length) return "";
@@ -1251,7 +1332,6 @@
       });
     });
   }
-
   function renderAll() {
     if (!currentSpec) return;
     const isJa = currentSpec.language === "ja";
@@ -1266,7 +1346,7 @@
     document.getElementById("btn-open").textContent = isJa ? "Namiで開く" : "Open in Nami";
     document.getElementById("btn-explain-sel").textContent = isJa ? "説明" : "Explain";
     document.getElementById("btn-compare-sel").textContent = isJa ? "比較" : "Compare";
-    document.getElementById("btn-review-sel").textContent = isJa ? "レビュー ($0)" : "Review ($0)";
+    document.getElementById("btn-review-sel").textContent = isJa ? "前提チェック・見積 ($0)" : "Check / Quote ($0)";
     renderViewTabs();
     document.getElementById("chart-title").textContent = currentSpec.title || "Nami Chart";
     document.getElementById("chart-subtitle").textContent = currentSpec.subtitle || "";
@@ -1359,9 +1439,45 @@
           const chgPills = (thresholdEval.limit_changes || []).filter((c) => c.action !== "unchanged").map((c) =>
             '<span class="pill" style="border-color:var(--accent)">' + esc(c.action === "updated" ? (c.label + ": " + (c.before_display || "—") + " → " + (c.after_display || "—")) : (c.action + ": " + c.label)) + '</span>'
           ).join("");
+          const formatRuleBoundText = (r) => {
+            const cmp = r.comparator || (String(r.kind || "").startsWith("max_") ? "<=" : ">=");
+            const val = Number(r.threshold_value);
+            const ccyCode = r.currency || currentSpec.reporting_currency || "";
+            const valText = Number.isFinite(val)
+              ? (r.unit === "reporting_money" && ccyCode ? fmtExact(val, ccyCode).replace(/^\+/, "") : String(val) + (ccyCode ? " " + ccyCode : ""))
+              : "";
+            const rawLbl = String(r.label || "").trim();
+            // Canonical short name ONLY when rawLbl is an exact server-formatted template carrying
+            // the same numeric amount; custom user labels (even containing symbols like ">=" or "以上")
+            // stay intact and always display the server comparator, amount, and currency once.
+            const kindTitle = isJa
+              ? (r.kind === "min_savings" || r.kind === "min_delta_vs_baseline"
+                ? "下落保護下限"
+                : r.kind === "max_upside_cost" || r.kind === "max_drag_vs_baseline"
+                  ? "反発コスト上限"
+                  : r.kind === "max_regret"
+                    ? "最大後悔上限"
+                    : "条件")
+              : (r.kind === "min_savings" || r.kind === "min_delta_vs_baseline"
+                ? "Sell-off floor"
+                : r.kind === "max_upside_cost" || r.kind === "max_drag_vs_baseline"
+                  ? "Rebound cap"
+                  : r.kind === "max_regret"
+                    ? "Max regret"
+                    : "Limit");
+            const isServerDefaultTemplate = rawLbl && (
+              rawLbl.startsWith("Save >= ") ||
+              rawLbl.startsWith("Give up <= ") ||
+              rawLbl.startsWith("下落シナリオで損失を ") ||
+              rawLbl.startsWith("反発時の利益減少を ") ||
+              rawLbl.startsWith("基準比の機会損失を ")
+            );
+            const displayName = !rawLbl || isServerDefaultTemplate ? kindTitle : rawLbl;
+            return valText ? (displayName + ": " + cmp + " " + valText) : displayName;
+          };
           const ruleChips = (thresholdEval.rules || []).map((r) =>
-            '<span class="pill">' + esc(r.label + " " + (r.comparator || (String(r.kind).startsWith("max_") ? "<=" : ">=")) + " " + r.threshold_value + (r.currency ? " " + r.currency : "")) +
-            ' <button type="button" data-mp-rm-rule="' + esc(r.rule_id) + '" aria-label="Remove ' + esc(r.label) + '" style="padding:0 4px;margin-left:3px">×</button></span>'
+            '<span class="pill" data-mp-rule-chip="' + esc(r.rule_id || "") + '">' + esc(formatRuleBoundText(r)) +
+            ' <button type="button" data-mp-rm-rule="' + esc(r.rule_id) + '" aria-label="Remove ' + esc(r.label || r.rule_id) + '" style="padding:0 4px;margin-left:3px">×</button></span>'
           ).join("");
           mHtml += '<div style="display:flex;flex-direction:column;gap:5px;padding:7px 9px;border:1px solid var(--line);border-radius:6px;background:var(--surface)">' +
             '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px"><span class="pill ' + vCls + '">' + esc(vLbl) + '</span><strong>' + esc(thresholdEval.headline) + '</strong></div>' +
@@ -1951,7 +2067,21 @@
       if (lastVerification) {
         lines.push("# verification," + JSON.stringify(lastVerification.verification_status) + "," + JSON.stringify(lastVerification.verification_summary || ""));
         (lastVerification.predicted_vs_actual || []).forEach((row) => {
-          lines.push("# predicted_vs_actual," + JSON.stringify(row.market_label) + "," + JSON.stringify(row.status || "") + "," + JSON.stringify(row.predicted_delta_reporting != null ? row.predicted_delta_reporting : "") + "," + JSON.stringify(row.actual_delta_reporting != null ? row.actual_delta_reporting : "") + "," + JSON.stringify(row.discrepancy_reporting != null ? row.discrepancy_reporting : ""));
+          lines.push(
+            "# predicted_vs_actual," +
+              JSON.stringify(row.market_label) + "," +
+              JSON.stringify(row.status || "") + "," +
+              JSON.stringify(row.predicted_delta_reporting != null ? row.predicted_delta_reporting : "") + "," +
+              JSON.stringify(row.actual_delta_reporting != null ? row.actual_delta_reporting : "") + "," +
+              JSON.stringify(row.fee_reporting != null ? row.fee_reporting : "") + "," +
+              JSON.stringify(row.discrepancy_reporting != null ? row.discrepancy_reporting : "") + "," +
+              JSON.stringify(row.limit_flipped ? "limit_flipped" : "ok") + "," +
+              JSON.stringify(row.cause || "") + "," +
+              JSON.stringify(row.recovery_action || "")
+          );
+        });
+        (lastVerification.partial_failures || []).forEach((pf) => {
+          lines.push("# verification_partial_failure," + JSON.stringify(pf));
         });
       }
     }
@@ -2120,7 +2250,6 @@
       selected_cell: selectedItem.row != null ? [selectedItem.row, selectedItem.col] : undefined,
       selection_context: ctx
     });
-    sendFollowUp(q);
   });
   document.getElementById("btn-branch-cell").addEventListener("click", () => {
     if (!currentSpec || !selectedItem || selectedItem.kind !== "heatmap_cell") return;
@@ -2150,6 +2279,7 @@
   });
 
   window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;
     const msg = event.data;
     if (!msg || msg.jsonrpc !== "2.0") return;
     if (msg.id != null && pendingRpc.has(msg.id)) {
@@ -2180,7 +2310,7 @@
 
   sendRpc("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "nami-analysis-chart", version: "2.0.0" },
+    appInfo: { name: "nami-analysis-chart", version: "2.1.0" },
     appCapabilities: {}
   }).then((res) => {
     if (res && res.hostContext && res.hostContext.theme) applyTheme(res.hostContext.theme);

@@ -37,7 +37,15 @@ gcp-key*.json
 gha-creds-*.json
 secrets/
 
-# Tool caches / legacy venvs
+# Tool caches / legacy Python artifacts (keep backend/crates/*/tests/ intact)
+app/
+/tests/
+pyproject.toml
+uv.lock
+.python-version
+scripts/run_*.py
+scripts/snapshot_live_evals.py
+scripts/refresh_sample_weights.py
 .venv/
 .pytest_cache/
 .ruff_cache/

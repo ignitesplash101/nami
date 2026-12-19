@@ -484,14 +484,25 @@ pub async fn evaluate_positions_mtm(
     let mut income_by_key: HashMap<(String, String), f64> = HashMap::new();
     let mut realized_by_key: HashMap<(String, String), f64> = HashMap::new();
     for tx in transactions {
-        let rate = cross_fx_rate(&tx.currency, &reporting_ccy, &fx_usd_per_unit).unwrap_or(1.0);
+        let Some(rate) = cross_fx_rate(&tx.currency, &reporting_ccy, &fx_usd_per_unit) else {
+            warnings.push(format!(
+                "Skipped {} transaction for {} ({}): missing FX rate {} -> {}.",
+                format!("{:?}", tx.kind).to_ascii_lowercase(),
+                tx.ticker,
+                tx.trade_date,
+                tx.currency,
+                reporting_ccy
+            ));
+            continue;
+        };
         let key = (tx.portfolio_id.clone(), tx.ticker.to_ascii_uppercase());
         match tx.kind {
             TransactionKind::Dividend | TransactionKind::Interest => {
                 *income_by_key.entry(key).or_insert(0.0) += (tx.gross_amount - tx.tax) * rate;
             }
             TransactionKind::Sell => {
-                // Realized P&L recorded in gross_amount minus fee/tax when cost is tracked separately
+                // Realized P&L is tracked in performance ledger once tax-lot cost basis is resolved;
+                // ensure the key exists without fabricating an ungrounded cost basis here.
                 let _ = realized_by_key.entry(key).or_insert(0.0);
             }
             _ => {}
@@ -1071,6 +1082,7 @@ pub async fn evaluate_positions_mtm(
             pricing_status,
             risk_coverage_status: risk_status,
             risk_proxy_summary: proxy_summary,
+            risk_proxy_weights: proxy_map,
             notes: pos.notes.clone(),
             updated_at: pos.updated_at,
         });

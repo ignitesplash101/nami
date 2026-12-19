@@ -1,11 +1,26 @@
 # nami — LLM pipeline & scenario orchestration (agent notes)
 
-Owns `app/llm/*` (prompts + PROMPT_VERSION, grounding split, validation
-ladders, scenario orchestrator, adjustments, narrative Shapley) and the
-scenario cache-key levers. Change a contract here → update this doc in the
-same commit.
+Owns `backend/crates/nami-llm/*` (prompts + `PROMPT_VERSION`, grounding split,
+validation, Vertex SSE client, fail-closed metering, scenario/horizon
+orchestrators, narrative Shapley, assumption review) and scenario cache-key
+levers. Change a contract here → update this doc in the same commit.
+*(Historical bullets referencing `app/llm/*` reflect earlier Python phases; live code is pure Rust.)*
 
 ## Gotchas
+
+- **(2026-12-19) Default Model Routed to Gemini Helium (`gemini-helium`) on Vertex AI `global` (`nami-core::config`, `nami-llm::gemini_client`, `cloudbuild.yaml`).**
+  - Switched `DEFAULT_VERTEX_MODEL_ID` from `"gemini-4-hydrogen"` to `"gemini-helium"` in `backend/crates/nami-core/src/config.rs` (`Config::default()` and `load_config()`), routing 100% of AI pipelines (`select_analogs`, grounded narrative, shock extraction, shock edit, narrative Shapley, multi-horizon proposals, Predictive Stress VaR/ES refresh, and Interactive Analysis assumption review) through `VertexGeminiTransport` against `gemini-helium` on `VERTEX_AI_LOCATION=global`.
+  - Updated `validate_thinking_level` to support all 5 Gemini Helium thinking tiers (`MINIMAL | LOW | MEDIUM | HIGH | XHIGH`, case-normalized; legacy rules for `gemini-4-hydrogen` and `gemini-3.8-flash` preserved if explicitly overridden). Standard global pricing remains `$1.50/$7.50` per MTok (output includes thinking).
+  - Explicitly pinned `VERTEX_MODEL_ID=gemini-helium` in `cloudbuild.yaml` `--update-env-vars` so Cloud Run deploys switch cleanly without retaining stale revision overrides. No `PROMPT_VERSION` (`v15`) or `HORIZON_PROMPT_VERSION` (`h2`) bump — `model_id` is already folded into `scenario_cache_key`, `horizon_scenario_cache_key`, and `predictive_scenario_sets` (while `$0` deterministic presets remain detached).
+
+- **(2026-12-18) Prompt Hygiene, Output Caps, Fail-Closed Metering & Modular Orchestrator (`nami-llm`).**
+  - **Prompt & output-token guards (`prompts.rs`, `gemini_client.rs`):** Removed hallucinated `BKLN` ticker from `prompts.rs` (pinned by factor-mention & prompt-fingerprint unit tests); added explicit `MAX_OUTPUT_TOKENS_*` caps on all 8 core `GeminiService` calls and moved JSON-parse / empty-text failures inside bounded repair retries.
+  - **Fail-closed metering & bounded review cache (`metering.rs`, `analysis_review.rs`):** `MeteredGeminiTransport` now fails closed (`StoreUnavailable`) when the budget ledger is unreachable instead of failing open; bumped transaction retry attempts `TX_MAX_ATTEMPTS` `3 -> 6` with jittered backoff; bounded `analysis_review.rs` `hot_runs` LRU cache at `64` entries.
+  - **Modular scenario orchestration & cache-key detachment (`scenario/*`):** Split `scenario.rs` into 8 focused submodules (`mod`, `orchestrator`, `deterministic`, `adjust`, `analytics`, `horizon`, `test_support`, `tests`) and detached `compute_deterministic_preset_cache_key` from LLM `model_id`/`prompt_version`/`thinking_level` (pinned by invariance unit test) so `$0` deterministic presets never miss cache on model upgrades.
+
+- **(Phase 82, 2026-12-17) Server-Enforced Zero-AI Deterministic Preset Replay (`NarrativeMode::DeterministicPreset`, `ScenarioExecutionMode`, `ZeroCallGuardTransport`) & Honest Cost Preflight Guards (`nami-core::schemas`, `nami-llm::scenario`, `nami-server::routes/scenarios`, `analysis_service`).**
+  - **Zero-provider guarantee for `$0 Fixed-shock replay`:** `ScenarioRunRequest.execution_mode` distinguishes `metered_ai` (default, narrative presets may invoke Gemini on cache miss) from `deterministic_preset` (`NarrativeMode::DeterministicPreset`). Selecting `deterministic_preset` wraps the call in `ZeroCallGuardTransport` and routes through `run_deterministic_preset_scenario` (keyed separately via `compute_deterministic_preset_cache_key`), replaying cached macro shocks or vintage-filtered historical analog medians with a server-enforced guarantee of `0` provider calls and zero automatic fallback to metered routes (missing prerequisites fail closed with `422`).
+  - **Quota-exhausted manual edits & `ReviewAndRerun` preflight:** Manual `POST /api/scenarios/adjust-shocks` overrides stay `$0` even when daily LLM quota is exhausted, and `ReviewAndRerun` with `allow_paid_review = false` returns a `$0` `cost_quote` with strictly `0` Gemini transport calls. No `PROMPT_VERSION` (`v15`) or `HORIZON_PROMPT_VERSION` (`h2`) bump.
 
 - **(Phase 71, 2026-12-12) Experimental Predictive Stress Scenario-Set Pipeline (`backend/crates/nami-llm/src/predictive_stress.rs`, `PREDICTIVE_STRESS_PROMPT_VERSION = "ps-v1"`).**
   - **Zero holdings / zero PII & paid search off by default:** `format_predictive_stress_user_message` accepts only `PredictiveMarketSnapshotSummary`, factor universe metadata, and optional macro theme text (never holdings, quantities, accounts, or PII). `use_google_search` is strictly `false` unless both `PREDICTIVE_STRESS_ALLOW_SEARCH=true` and explicit caller opt-in are set.

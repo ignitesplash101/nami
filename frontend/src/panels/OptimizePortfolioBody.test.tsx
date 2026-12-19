@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import OptimizePortfolioBody from "./OptimizePortfolioBody";
 import type { PortfolioOptimizeResponse } from "../types";
@@ -131,6 +131,7 @@ const MOCK_RESPONSE: PortfolioOptimizeResponse = {
 };
 
 afterEach(() => {
+  cleanup();
   vi.restoreAllMocks();
 });
 
@@ -250,6 +251,8 @@ describe("OptimizePortfolioBody", () => {
   it("blocks save and CSV export on proven infeasible runs, shows min required turnover, and disables infeasible frontier points", async () => {
     const infeasibleResp = {
       ...MOCK_RESPONSE,
+      portfolio_name: "Concentrated Test",
+      portfolio_id: "pf-2",
       feasible: false,
       solver_status: "proven_infeasible",
       feasibility_status: "proven_infeasible",
@@ -328,7 +331,7 @@ describe("OptimizePortfolioBody", () => {
       screen.getByText(/The 25\.0% single-name limit requires at least 12\.00% one-way turnover \(gap: \+2\.00 pp above the 10\.00% cap\)/i)
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Save as portfolio/i })).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Trade sheet CSV/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Hypothetical rebalance CSV/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Diagnostic report \(JSON\)/i })).toBeEnabled();
     const blockedNode = screen.getByRole("button", { name: /10% TO \(infeasible/i });
     expect(blockedNode).toHaveAttribute("aria-disabled", "true");
@@ -343,6 +346,8 @@ describe("OptimizePortfolioBody", () => {
     let callCount = 0;
     const roundedBlockedResp: PortfolioOptimizeResponse = {
       ...MOCK_RESPONSE,
+      portfolio_name: "Rounding Check",
+      portfolio_id: "pf-3",
       feasible: true,
       solver_status: "optimal",
       feasibility_status: "rounded_plan_infeasible",
@@ -392,10 +397,13 @@ describe("OptimizePortfolioBody", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
       callCount += 1;
       if (callCount === 1) {
-        return new Response(JSON.stringify(MOCK_RESPONSE), {
-          status: 200,
-          headers: { "Content-Type": "application/json" }
-        });
+        return new Response(
+          JSON.stringify({ ...MOCK_RESPONSE, portfolio_name: "Rounding Check", portfolio_id: "pf-3" }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
       }
       if (callCount === 2) {
         return new Response(JSON.stringify({ detail: "Invalid turnover cap parameter." }), {
@@ -423,11 +431,12 @@ describe("OptimizePortfolioBody", () => {
       />
     );
 
-    // 1. Successful run shows validated trade-ready controls
+    // 1. Successful run shows hypothetical constraints-met controls (never TRADE-READY)
     fireEvent.click(screen.getByRole("button", { name: /Optimize portfolio/i }));
     await waitFor(() => {
-      expect(screen.getByText(/VALIDATED · TRADE-READY/i)).toBeInTheDocument();
+      expect(screen.getByText(/CONSTRAINTS MET · HYPOTHETICAL/i)).toBeInTheDocument();
     });
+    expect(screen.queryByText(/TRADE-READY/i)).toBeNull();
     expect(screen.getByRole("button", { name: /Save as portfolio/i })).toBeEnabled();
 
     // 2. Failed rerun clears ALL stale success KPIs & trade/save controls
@@ -435,7 +444,7 @@ describe("OptimizePortfolioBody", () => {
     await waitFor(() => {
       expect(screen.getByRole("alert")).toBeInTheDocument();
     });
-    expect(screen.queryByText(/VALIDATED · TRADE-READY/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/CONSTRAINTS MET · HYPOTHETICAL/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Save as portfolio/i })).not.toBeInTheDocument();
 
     // 3. Valid continuous + blocked integer plan distinguishes continuous vs rounded status
@@ -446,8 +455,136 @@ describe("OptimizePortfolioBody", () => {
     expect(screen.getByText(/Continuous: VALIDATED/i)).toBeInTheDocument();
     expect(screen.getByText(/Rounded plan: BLOCKED/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Save as portfolio/i })).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Trade sheet CSV/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Hypothetical rebalance CSV/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Load continuous target \(analysis only\)/i })).toBeEnabled();
     expect(screen.getByRole("button", { name: /Switch to fractional shares/i })).toBeEnabled();
+  });
+
+  it("blocks mismatched Personal Core / 2026-07-13 response for Synthetic Household Core / JPY and distinguishes same-name books by ID", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ ...MOCK_RESPONSE, portfolio_name: "Personal Core", as_of: "2026-07-13" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      })
+    );
+    const { rerender } = render(
+      <OptimizePortfolioBody
+        bookName="Synthetic Household Core"
+        benchmark="SPY"
+        savedPortfolioId="pf-synth-81"
+        portfolioKey={null}
+        liveMtmValuation={{
+          scope_label: "Synthetic Household Core",
+          as_of_date: "2026-12-11",
+          reporting_currency: "JPY",
+          nav: 24_850_000,
+          gross_assets: 24_850_000,
+          liabilities: 0,
+          daily_pnl_reporting: 125_000,
+          daily_return_pct: 0.005,
+          positions: [],
+          coverage: {
+            priced_weight_pct: 1,
+            modeled_weight_pct: 0.82,
+            unpriced_count: 0,
+            unmodeled_count: 1,
+            stale_count: 0
+          },
+          liquidity: { immediate_cash_pct: 0.18, liquid_t2_pct: 0.82, illiquid_pct: 0 },
+          run_manifest: {
+            requested_as_of_date: "2026-12-11",
+            effective_pricing_date: "2026-12-11",
+            effective_fx_date: "2026-12-11",
+            effective_factor_date: "2026-12-07",
+            reporting_currency: "JPY",
+            scope_label: "Synthetic Household Core",
+            scope_kind: "portfolio",
+            valuation_mode: "mtm",
+            proxy_policy: "include_proxies",
+            data_complete: true,
+            model_version: "0.3.0"
+          }
+        } as never}
+        isCustomBook={false}
+        unavailableReason={null}
+        factorMeta={{}}
+        currency="JPY"
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Optimize portfolio/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("opt-scope-mismatch")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("opt-scope-mismatch").textContent).toContain("Synthetic Household Core");
+    expect(screen.getByTestId("opt-scope-mismatch").textContent).toContain("Personal Core");
+    expect(screen.queryByRole("button", { name: /Save as portfolio/i })).toBeNull();
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ...MOCK_RESPONSE,
+          portfolio_name: "Personal Core",
+          portfolio_id: "pf-core-a",
+          reporting_currency: "USD"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    rerender(
+      <OptimizePortfolioBody
+        bookName="Personal Core"
+        benchmark="SPY"
+        savedPortfolioId="pf-core-b"
+        portfolioKey={null}
+        isCustomBook={false}
+        unavailableReason={null}
+        factorMeta={{}}
+        currency="USD"
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Optimize portfolio/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("opt-scope-mismatch")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("opt-scope-mismatch").textContent).toMatch(/portfolio_id mismatch/i);
+  });
+
+  it("opens saved optimization runs from another book strictly as read-only historical views", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify([
+          {
+            id: "opt-other-1",
+            name: "Other Account Proposal",
+            created_at: "2026-12-10T00:00:00Z",
+            portfolio_id: "pf-other",
+            group_id: null,
+            tags: ["stress_hardened"],
+            response: { ...MOCK_RESPONSE, portfolio_name: "Other Account", portfolio_id: "pf-other" }
+          }
+        ]),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    render(
+      <OptimizePortfolioBody
+        bookName="Synthetic Household Core"
+        benchmark="SPY"
+        savedPortfolioId="pf-synth-81"
+        portfolioKey={null}
+        isCustomBook={false}
+        unavailableReason={null}
+        factorMeta={{}}
+        currency="JPY"
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Load saved runs/i }));
+    const runBtn = await screen.findByRole("button", { name: /Other Account Proposal.*read-only/i });
+    fireEvent.click(runBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("opt-readonly-historical-banner")).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /Save as portfolio/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Hypothetical rebalance CSV/i })).toBeDisabled();
   });
 });

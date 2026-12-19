@@ -1,4 +1,4 @@
-import { normalizeTicker } from "./charts";
+import { normalizeTicker } from "./numberFormat";
 
 /** Custom-book form model shared by App (state + run payloads) and the
  * portfolio panel (editor UI). Weight strings stay raw user input — parsing

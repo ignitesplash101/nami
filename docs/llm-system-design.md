@@ -8,7 +8,7 @@ Source-of-truth for everything below is [`docs/methodology.md`](methodology.md),
 
 ## 1. Three-call Gemini pipeline (not one mega-prompt)
 
-A scenario run executes three distinct model calls in sequence, with different `(system_instruction, tools, response_schema)` configs per call. Orchestration is in [`backend/crates/nami-llm/src/scenario.rs::run_scenario`](../backend/crates/nami-llm/src/scenario.rs); the calls themselves in [`backend/crates/nami-llm/src/gemini_client.rs::GeminiService`](../backend/crates/nami-llm/src/gemini_client.rs).
+A scenario run executes three distinct model calls in sequence, with different `(system_instruction, tools, response_schema)` configs per call. Orchestration is in [`backend/crates/nami-llm/src/scenario/orchestrator.rs`](../backend/crates/nami-llm/src/scenario/orchestrator.rs); the calls themselves in [`backend/crates/nami-llm/src/gemini_client.rs::GeminiService`](../backend/crates/nami-llm/src/gemini_client.rs) (each bounded by explicit `MAX_OUTPUT_TOKENS_*` caps and bounded JSON/empty-text repair retries).
 
 | call | tools | response_schema | purpose |
 |---|---|---|---|
@@ -24,13 +24,13 @@ The orchestrator runs Call 1 with the pre-fetched event registry, then *parallel
 
 ## 2. Why grounding and `response_schema` can't share a call
 
-Documented in [`app/llm/gemini_client.py`](../app/llm/gemini_client.py) docstring lines 1–9: when Gemini Flash (observed on 3.5 Flash) receives both a `tools=[google_search]` config and a `response_schema=...` config, **it frequently honors the schema and skips the search tool**. The result is valid JSON with no `grounding_metadata` — i.e., the narrative looks current but isn't actually sourced. The split is retained unchanged on Gemini 4 Hydrogen (`gemini-4-hydrogen`).
+Documented in [`backend/crates/nami-llm/src/gemini_client.rs`](../backend/crates/nami-llm/src/gemini_client.rs): when Gemini Flash (observed on 3.5 Flash) receives both a `tools=[google_search]` config and a `response_schema=...` config, **it frequently honors the schema and skips the search tool**. The result is valid JSON with no `grounding_metadata` — i.e., the narrative looks current but isn't actually sourced. The split is retained unchanged on Gemini Helium (`gemini-helium`).
 
 The fix is the Call 2a / Call 2b split:
 - **Call 2a** runs with `tools=[google_search]` and *no* schema → forces a real search → returns free text + citations
 - **Call 2b** runs with the schema and *no* tools → forces structured extraction → returns the typed `ShockProposalOutput`
 
-Both calls omit deprecated sampling parameters; schema-constrained calls may use the supported `LOW`, `MEDIUM`, `HIGH`, or `XHIGH` thinking levels on `gemini-4-hydrogen` (`MINIMAL` is rejected). The orchestrator stitches them back together via `model_copy(update={"narrative": narrative})`. The pipeline raises `RuntimeError` if Call 2a returns empty citations — no fallback, no silent ungrounded path ([`gemini_client.py`](../app/llm/gemini_client.py)).
+Both calls omit deprecated sampling parameters; schema-constrained calls may use the supported `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, or `XHIGH` thinking levels on `gemini-helium` (invalid levels are rejected client-side). The orchestrator combines the grounded narrative with the structured shock output and rejects empty citations — no fallback, no silent ungrounded path ([`backend/crates/nami-llm/src/gemini_client.rs`](../backend/crates/nami-llm/src/gemini_client.rs)).
 
 This is documented in code, not just docs. Reviewers can grep for the assertion.
 
@@ -40,15 +40,11 @@ This is documented in code, not just docs. Reviewers can grep for the assertion.
 
 Defined in [`backend/crates/nami-llm/src/prompts.rs::PROMPT_VERSION`](../backend/crates/nami-llm/src/prompts.rs) — currently `"v15"`. The version is mixed into the scenario cache key:
 
-```python
-# app/utils/hashing.py::scenario_cache_key
-key_inputs = (
-    scenario_text, portfolio_key, holdings, market_date, model_id,
-    prompt_version,            # <-- here
-    factor_universe_version, events_version,
-    regression_spec,           # estimator id|lookback|alpha|min_obs — engine-math lever
-    # + position_quantities / pinned_event_ids when present
-)
+```rust
+// backend/crates/nami-core/src/hashing.rs::scenario_cache_key
+// Hashes: scenario_text, portfolio_key, holdings, market_date, model_id,
+// prompt_version, factor_universe_version, events_version, regression_spec
+// (+ position_quantities, pinned_event_ids, structured_thinking_level, language != "en" when present).
 ```
 
 The discipline: **bump `PROMPT_VERSION` for ANY change that affects `ScenarioResult`'s shape OR prompt semantics**. Schema changes invalidate the cache the same way prompt changes do — Pydantic v2 under `extra="forbid"` rejects unknown fields at `model_validate()` time, so a v5 cached payload couldn't safely deserialize against a v6 schema anyway.
@@ -57,7 +53,7 @@ The full version history is in the file header. Highlights:
 - v3 → v4: `PortfolioPnL` renamed `by_factor → by_factor_naive`, added `by_factor_conditional_shapley`, `ScenarioResult` gained `narrative_shapley`
 - v4 → v5: added `by_factor_conditional_shapley_explicit` and `_grouped` Shapley variants
 - v5 → v6: backdating + analog-only narrative path; analog filter switched to `end_date <= as_of` (was implicitly unbounded). Same `(scenario_text, portfolio, market_date)` could have returned a different result under v5 if an event was still in progress on `market_date` — so the cache must be invalidated.
-- v6 → v7: later prompt semantics update; see [`app/llm/prompts.py`](../app/llm/prompts.py) for the canonical changelog.
+- v6 → v7: later prompt semantics update; see [`backend/crates/nami-llm/src/prompts.rs`](../backend/crates/nami-llm/src/prompts.rs) for the canonical changelog.
 - v7 → v8: shock extraction is explicitly framed as hypothetical stress construction, overlapping factor divergence must be explained, and `ScenarioResult` gained warning-only `risk_diagnostics`.
 - v8 → v9: shock-units/horizon contract in the extraction prompt (cumulative episode total returns, not weekly) + honest rule-4 wording (the reasoning-based envelope escape hatch never existed in code), per-event envelope payload + window lengths, 2–5 analog cardinality enforced post-hoc, periphery hard band ±0.75, horizon-neutral factor descriptions, `ScenarioResult` gained `regression_quality` + `analog_event_returns`, and `.T`-suffix ticker returns are USD-converted before beta estimation. Engine-math changes (standardized ridge, per-ticker masks) are keyed separately via the new `regression_spec` cache-key component — that lever, not `PROMPT_VERSION`, owns estimator/alpha/lookback changes from here on.
 - v9 → v10: factor-universe breadth. Four new factors enter the LLM payload — `EFA` (developed ex-US equities), `HYG` (high-yield credit), `GLD` (gold), `SHY` (short-duration Treasuries), all decimal price returns with horizon-neutral descriptions — and rule 7's overlap enumeration gains `EFA`. The event registry grew 17 → 31 with four new tags (`technology`, `volatility`, `credit`, `disaster`); registry edits ride `events_version`, but the new factor descriptions alone require the prompt bump.
@@ -84,7 +80,7 @@ Live-LLM tests live in [`tests/test_live_evals.py`](../tests/test_live_evals.py)
 Why no magnitude bounds? Three reasons:
 1. **News drifts.** Same scenario text two months apart returns different grounded narratives because Google Search results have changed. The numbers ride that drift.
 2. **Gemini is not bit-deterministic.** Same input can produce slightly different floats across runs and across model patch versions.
-3. **The deterministic invariants live elsewhere.** [`app/llm/validation.py::validate_shock_proposal`](../app/llm/validation.py) and the offline `tests/test_validation.py` suite enforce: every factor name is in `FACTORS`, no duplicates, no hallucinated tickers, factor shocks with envelope `count ≥ 3` stay inside `[p10, p90]`. The retry loop in `propose_shocks_with_retry` re-asks Gemini once with the violation list embedded; on second failure it raises.
+3. **The deterministic invariants live elsewhere.** [`backend/crates/nami-math/src/validation.rs::validate_shock_proposal`](../backend/crates/nami-math/src/validation.rs) and the offline Rust test suite enforce: every factor name is in `FACTORS`, no duplicates, no hallucinated tickers, finite physical bounds, and bounded repair retry in `propose_shocks_with_retry` (plus offline `$0` empirical evaluation via `cargo run --bin nami-eval -- engine-replay|completion-study`).
 
 So the offline suite holds *structure* (codified contracts) while the network-gated suite holds *mechanism* (does the LLM's understanding of pandemics still link to pandemic analogs?). Together they let the snapshot in [`docs/backtest_results.md`](backtest_results.md) be an honest dated record rather than a stable benchmark.
 
@@ -92,7 +88,7 @@ So the offline suite holds *structure* (codified contracts) while the network-ga
 
 ## 5. Iterative adjustment is structured editing, not re-proposal
 
-The sliders + "make rates shock larger" prompt path in the UI does **not** re-run the full pipeline. [`app/llm/scenario.py::adjust_scenario_shocks`](../app/llm/scenario.py) takes a server-side `cache_key` (NOT a client-supplied prior result) and produces a derived `ScenarioResult` with the narrative, citations, analogs, periphery shocks, and factor envelope **guaranteed byte-for-byte unchanged** via `model_copy`. Only `factor_shocks`, `portfolio_pnl`, and `adjustment_history` change.
+The sliders + "make rates shock larger" prompt path in the UI does **not** re-run the full pipeline. [`backend/crates/nami-llm/src/scenario/adjust.rs::adjust_scenario_shocks`](../backend/crates/nami-llm/src/scenario/adjust.rs) takes a server-side `cache_key` (NOT a client-supplied prior result) and produces a derived `ScenarioResult` with the narrative, citations, analogs, periphery shocks, and factor envelope **guaranteed byte-for-byte unchanged**. Only `factor_shocks`, `portfolio_pnl`, and `adjustment_history` change.
 
 Two adjustment modes:
 - **Manual** (sliders): `overrides: dict[str, float]` keyed by factor name. Every factor must be present (use `0.0` to remove). Validated by [`app/llm/adjust_validation.py::validate_factor_overrides`](../app/llm/adjust_validation.py).
@@ -126,7 +122,7 @@ Tests: [`tests/test_scenario_backdating.py`](../tests/test_scenario_backdating.p
 
 Every saved scenario (Firestore `saved_scenarios/{id}`) stores a full `ScenarioReproducibility` block inline ([`app/api/main.py::_build_reproducibility`](../app/api/main.py)):
 
-- `model_id` (e.g. `gemini-3.8-flash`)
+- `model_id` (e.g. `gemini-helium`)
 - `prompt_version` (current `PROMPT_VERSION`)
 - `factor_universe_version` (hash of `FACTORS` dict)
 - `events_version` (hash of `historical_events.yaml`)

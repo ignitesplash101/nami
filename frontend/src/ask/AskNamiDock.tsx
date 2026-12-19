@@ -69,8 +69,12 @@ export interface AskDeepLinkSpec {
 
 export interface AskLaunchIntent {
   id: number;
+  openAnalysisId?: string | null;
+  openComparisonId?: string | null;
+  openRunId?: string | null;
+  pinnedReportingCurrency?: string | null;
   baseline?: ScenarioResult | null;
-  target: ScenarioResult;
+  target?: ScenarioResult | null;
   focusTicker?: string | null;
   focusFactor?: string | null;
   currency: string;
@@ -88,6 +92,8 @@ export interface AskNamiDockProps {
   initialDeepLink?: AskDeepLinkSpec | null;
   launchIntent?: AskLaunchIntent | null;
   selectedMarkPrompt?: string | null;
+  sourceAreaLabel?: string | null;
+  onReturnToSource?: () => void;
 }
 
 function scenarioHoldingsWeights(res: ScenarioResult): Record<string, number> {
@@ -158,7 +164,9 @@ export function AskNamiDock({
   currency,
   initialDeepLink,
   launchIntent = null,
-  selectedMarkPrompt
+  selectedMarkPrompt,
+  sourceAreaLabel = null,
+  onReturnToSource
 }: AskNamiDockProps) {
   const { lang } = useLanguage();
   const [prompt, setPrompt] = useState("");
@@ -306,8 +314,8 @@ export function AskNamiDock({
           setOrDel("preview", null);
           setOrDel("limits", null);
         }
-        if (push) window.history.pushState(null, "", url.toString());
-        else window.history.replaceState(null, "", url.toString());
+        if (push) window.history.pushState(window.history.state, "", url.toString());
+        else window.history.replaceState(window.history.state, "", url.toString());
       } catch {
         // Ignore history restrictions in sandboxed test frames.
       }
@@ -318,6 +326,13 @@ export function AskNamiDock({
   const applyComparisonResponse = useCallback(
     (cmp: AnalysisComparisonResponse, preferFactors = false, pushUrl = false) => {
       setActiveComparison(cmp);
+      if (cmp.verification_report) {
+        setLastVerificationReport(cmp.verification_report);
+      } else if (cmp.persisted_view?.verification_report) {
+        setLastVerificationReport(cmp.persisted_view.verification_report);
+      } else {
+        setLastVerificationReport(null);
+      }
       const specs: AnalysisChartSpec[] = [];
       if (preferFactors) {
         if (cmp.factors_chart) specs.push(cmp.factors_chart);
@@ -366,18 +381,55 @@ export function AskNamiDock({
       analysisId: string,
       preferredRunId?: string | null,
       preferredChartId?: string | null,
-      syncHistory = false
+      syncHistory = false,
+      preferredComparisonId?: string | null,
+      pinnedReportingCurrency?: string | null
     ) => {
       const { seq, signal } = beginRequest();
       setBusy(true);
       setError(null);
       setActiveSelection(null);
       setPendingLockBranch(null);
+      setActiveComparison(null);
+      setLastVerificationReport(null);
+      setLastResponse(null);
       try {
         const data = await getAnalysisThread(analysisId, signal);
         if (reqSeqRef.current !== seq) return;
         setActiveThread(data.thread);
         setThreadRuns(data.runs);
+        const explicitCmpId =
+          preferredComparisonId ||
+          (!preferredRunId
+            ? data.thread.active_comparison_id ||
+              (Array.isArray(data.thread.comparisons) && data.thread.comparisons.length > 0
+                ? data.thread.comparisons[data.thread.comparisons.length - 1].comparison_id
+                : null)
+            : null);
+        if (explicitCmpId) {
+          const savedCmpMeta = (data.thread.comparisons ?? []).find(
+            (c) => c.comparison_id === explicitCmpId
+          );
+          const ccyToUse =
+            pinnedReportingCurrency ||
+            savedCmpMeta?.reporting_currency ||
+            data.thread.active_currency ||
+            null;
+          const cmp = await compareAnalysesApi(
+            {
+              comparison_id: explicitCmpId,
+              analysis_id: data.thread.analysis_id,
+              reporting_currency: ccyToUse,
+              persist: false,
+              client_tab_id: tabIdRef.current,
+              language: lang
+            },
+            signal
+          );
+          if (reqSeqRef.current !== seq) return;
+          applyComparisonResponse(cmp, savedCmpMeta?.active_tab === "factors", syncHistory);
+          return;
+        }
         const targetRunId = preferredRunId || data.thread.active_run_id;
         setActiveRunId(targetRunId);
         const targetRun = data.runs.find((r) => r.run_id === targetRunId) ?? data.runs[0] ?? null;
@@ -402,7 +454,7 @@ export function AskNamiDock({
         if (reqSeqRef.current === seq) setBusy(false);
       }
     },
-    [beginRequest, syncUrlParams]
+    [beginRequest, syncUrlParams, applyComparisonResponse, lang]
   );
 
   // Sync browser Back/Forward navigation on ?analysis=&run=&chart=&cmp=&runs=...
@@ -588,17 +640,37 @@ export function AskNamiDock({
     };
   }, [lang, isOpen]);
 
-  // Promote client-side CompareArea / ResultsPanel "Explain change" launch into durable server comparison
+  // Promote client-side CompareArea / ResultsPanel "Explain change" launch OR direct Reports reopen into durable server comparison
   useEffect(() => {
     if (!isOpen || !launchIntent || launchIntent.id === handledLaunchRef.current) return;
-    handledLaunchRef.current = launchIntent.id;
+    const intentId = launchIntent.id;
+    let cancelled = false;
+    if (launchIntent.openAnalysisId) {
+      void hydrateThreadRef
+        .current(
+          launchIntent.openAnalysisId,
+          launchIntent.openRunId ?? null,
+          null,
+          true,
+          launchIntent.openComparisonId ?? null,
+          launchIntent.pinnedReportingCurrency ?? null
+        )
+        .then(() => {
+          if (!cancelled) handledLaunchRef.current = intentId;
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+    handledLaunchRef.current = intentId;
+    if (!launchIntent.target) return;
     const { seq, signal } = beginRequest();
     setBusy(true);
     setError(null);
     setActiveSelection(null);
     void (async () => {
       try {
-        const targ = launchIntent.target;
+        const targ = launchIntent.target!;
         const base = launchIntent.baseline ?? null;
         const holdingsFor = (res: ScenarioResult) =>
           activeHoldings && Object.keys(activeHoldings).length > 0
@@ -1263,7 +1335,7 @@ export function AskNamiDock({
       }
       if (res.verification_status || (res.predicted_vs_actual && res.predicted_vs_actual.length > 0)) {
         setLastVerificationReport({
-          verification_status: res.verification_status ?? "verified",
+          verification_status: res.verification_status ?? "unverified_legacy",
           verification_summary: res.verification_summary ?? res.summary_markdown ?? null,
           predicted_vs_actual: res.predicted_vs_actual ?? [],
           partial_failures: res.partial_failures ?? [],
@@ -1367,12 +1439,17 @@ export function AskNamiDock({
       <div className="ask-dock-scroll">
         {/* Desktop header (mobile uses OverlayShell sticky drawer-header with reachable Close button) */}
         {isDesktop ? (
-          <div className="wm-inline-row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-            <strong style={{ fontSize: "0.95rem" }}>
-              <Sparkles size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
+          <div className="ask-dock-header">
+            <strong className="ask-dock-title">
+              <Sparkles size={14} aria-hidden="true" />
               {lang === "ja" ? "Ask Nami" : "Ask Nami"}
             </strong>
             <div className="wm-inline-row" style={{ gap: 5 }}>
+              {onReturnToSource && sourceAreaLabel ? (
+                <button type="button" className="ghost-button" onClick={onReturnToSource}>
+                  <ArrowLeft size={13} aria-hidden="true" /> {sourceAreaLabel}
+                </button>
+              ) : null}
               {activeThread ? (
                 <button type="button" className="ghost-button" onClick={handleCopyLink} title={lang === "ja" ? "認証済みリンクをコピー" : "Copy authenticated deep link"}>
                   <Copy size={13} aria-hidden="true" /> {copiedLink ? (lang === "ja" ? "コピー済" : "Copied") : "Link"}
@@ -1810,20 +1887,41 @@ export function AskNamiDock({
           </div>
         ) : null}
 
-        {/* Traceable answer & drill-down facts */}
+        {/* Traceable answer & drill-down facts (tucked when structured sizing/comparison card already renders above) */}
         {lastResponse ? (
           <div className="result-card" style={{ marginBottom: 8 }}>
-            <pre
-              style={{
-                whiteSpace: "pre-wrap",
-                fontFamily: "inherit",
-                margin: 0,
-                fontSize: "0.81rem",
-                lineHeight: 1.5
-              }}
-            >
-              {lastResponse.answer_markdown}
-            </pre>
+            {activeComparison?.position_sizing || activeComparison?.matrix ? (
+              <details className="ask-raw-md-details" data-testid="ask-raw-md-details">
+                <summary className="muted" style={{ cursor: "pointer", fontSize: "0.76rem" }}>
+                  {lang === "ja"
+                    ? "詳細なテキスト解説を表示"
+                    : "Show full text explanation"}
+                </summary>
+                <pre
+                  style={{
+                    whiteSpace: "pre-wrap",
+                    fontFamily: "inherit",
+                    margin: "8px 0 0",
+                    fontSize: "0.79rem",
+                    lineHeight: 1.5
+                  }}
+                >
+                  {lastResponse.answer_markdown}
+                </pre>
+              </details>
+            ) : (
+              <pre
+                style={{
+                  whiteSpace: "pre-wrap",
+                  fontFamily: "inherit",
+                  margin: 0,
+                  fontSize: "0.81rem",
+                  lineHeight: 1.5
+                }}
+              >
+                {lastResponse.answer_markdown}
+              </pre>
+            )}
             {lastResponse.facts.length > 0 ? (
               <details style={{ marginTop: 8, fontSize: "0.75rem" }}>
                 <summary className="muted" style={{ cursor: "pointer" }}>
@@ -1889,13 +1987,14 @@ export function AskNamiDock({
           </div>
         ) : null}
         <form
+          className="ask-composer-box"
           onSubmit={(e) => {
             e.preventDefault();
             void submitPrompt(prompt);
           }}
-          style={{ display: "flex", gap: 6, alignItems: "flex-end" }}
         >
           <textarea
+            className="ask-composer-input"
             rows={prompt.length > 48 ? 2 : 1}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
@@ -1910,10 +2009,9 @@ export function AskNamiDock({
                 ? "英語または日本語で質問・仮説変更・チャート切替を入力..."
                 : "Ask why it changed, edit shocks, request a heatmap, or switch currency..."
             }
-            style={{ flex: 1, minWidth: 0, resize: "none", lineHeight: 1.35, padding: "6px 8px" }}
             disabled={busy}
           />
-          <button type="submit" className="primary-button" disabled={busy || !prompt.trim()}>
+          <button type="submit" className="primary-button ask-composer-send" disabled={busy || !prompt.trim()}>
             <Send size={13} aria-hidden="true" /> {busy ? "…" : lang === "ja" ? "送信" : "Ask"}
           </button>
         </form>

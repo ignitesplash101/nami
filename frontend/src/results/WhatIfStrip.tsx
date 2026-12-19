@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { RotateCcw, Sliders } from "lucide-react";
-import { formatCurrency, formatPercent, formatSignedCurrency } from "../charts";
+import { formatCurrency, formatPercent, formatSignedCurrency, signedPercent } from "../charts";
 import { useLanguage } from "../i18n";
 import type { FactorShock } from "../types";
 
@@ -15,10 +15,6 @@ interface SleeveOption {
   note: string;
   available: boolean;
   source: "cash" | "explicit" | "implied" | "trim" | "unavailable";
-}
-
-function signedPercent(value: number): string {
-  return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
 }
 
 /** Instant zero-LLM linear what-if & hedge explorer for any user (including

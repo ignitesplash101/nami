@@ -7,6 +7,8 @@
 //! and T-1 display FX rates (`JPY`, `EUR`, `GBP`, `SGD`, `HKD`), enforces 5 blocking + 3 advisory
 //! QA gates, and publishes immutable versioned snapshots under `curated_factors/v3/`.
 
+pub mod eval;
+
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate, Utc};

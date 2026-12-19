@@ -74,8 +74,8 @@ export function OptimizeArea({
   const description = isGroupBook
     ? activeGroup?.description ||
       (lang === "ja"
-        ? "ポートフォリオ・グループ全体を統合MTM評価し、売買すべき株数を算出します。"
-        : "Optimizing your consolidated portfolio group using live MTM valuations and executable share counts.")
+        ? "ポートフォリオ・グループ全体を統合MTM評価し、仮説リバランス株数を試算します（発注しません）。"
+        : "Optimizing your consolidated portfolio group using live MTM valuations and hypothetical rounded share estimates (no orders).")
     : isSavedBook
       ? savedPortfolio?.description ||
         (lang === "ja"
@@ -115,7 +115,7 @@ export function OptimizeArea({
       className="optimize-area"
       aria-label={lang === "ja" ? "ポートフォリオ最適化" : "Optimize portfolio"}
     >
-      <h2 className="area-heading">{t("Optimize")}</h2>
+      <h2 className="visually-hidden">{t("Optimize")}</h2>
       <section className="result-card optimize-studio-card">
         <div className="book-context optimize-context">
           <div className="book-context-identity">
@@ -184,9 +184,17 @@ export function OptimizeArea({
         <OptimizePortfolioBody
           key={
             activeGroup
-              ? `group:${activeGroup.id}:${activeGroup.updated_at}:${effectiveCcy}`
+              ? `group:${activeGroup.id}:${activeGroup.updated_at}:${liveMtmValuation?.run_manifest?.input_pin_hash ?? ""}:${effectiveCcy}`
               : savedPortfolio
-                ? JSON.stringify([savedPortfolio.id, savedPortfolio.updated_at, savedPortfolio.holdings, savedPortfolio.position_quantities, effectiveCcy])
+                ? JSON.stringify([
+                    savedPortfolio.id,
+                    savedPortfolio.updated_at,
+                    savedPortfolio.holdings,
+                    savedPortfolio.position_quantities,
+                    savedPortfolio.positions?.length ?? 0,
+                    liveMtmValuation?.run_manifest?.input_pin_hash ?? null,
+                    effectiveCcy
+                  ])
                 : isCustomBook
                   ? JSON.stringify(["custom", customName, customHoldings ?? {}, effectiveCcy])
                   : `sample:${selectedPortfolio?.key ?? ""}:${effectiveCcy}`

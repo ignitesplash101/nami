@@ -30,7 +30,7 @@ pub const MIN_COMPRESSION_BYTES: u16 = 1024;
 
 /// SSE streaming paths that MUST bypass gzip compression so deflate buffers never
 /// stall progress events or keepalive heartbeats.
-pub const SSE_STREAM_PATHS: [&str; 9] = [
+pub const SSE_STREAM_PATHS: [&str; 11] = [
     "/api/scenarios/run-stream",
     "/api/scenarios/decompose-stream",
     "/api/scenarios/adjust-shocks-stream",
@@ -40,6 +40,8 @@ pub const SSE_STREAM_PATHS: [&str; 9] = [
     "/api/portfolios/stress-pack-stream",
     "/api/portfolios/optimize-stream",
     "/mcp",
+    "/mcp/compact",
+    "/mcp/full",
 ];
 
 pub fn is_sse_stream_path(path: &str) -> bool {

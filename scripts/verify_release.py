@@ -1,4 +1,4 @@
-"""Check the serving revision and public discovery contract after both deployments."""
+"""Check the serving revision, health/readiness, security headers, and public discovery contract."""
 
 import argparse
 import json
@@ -56,17 +56,48 @@ def probe(origin, path, fields, expected=200, payload=None):
         conn.close()
 
 
+def probe_spa_security_headers(origin):
+    url = urlsplit(origin)
+    if url.scheme != "https" or not url.hostname or url.path or url.username:
+        raise ValueError("Expected an HTTPS service origin")
+    conn = HTTPSConnection(url.hostname, url.port, timeout=25)
+    try:
+        conn.request("GET", "/", None, {"Accept": "text/html"})
+        response = conn.getresponse()
+        csp = response.getheader("Content-Security-Policy", "")
+        coop = response.getheader("Cross-Origin-Opener-Policy", "")
+        cache = response.getheader("Cache-Control", "")
+        response.read(4096)
+        print(json.dumps({
+            "method": "GET",
+            "path": "/",
+            "status": response.status,
+            "has_csp": bool(csp),
+            "coop": coop,
+            "cache_control": cache,
+        }, sort_keys=True), flush=True)
+        if response.status != 200 or not csp or coop != "same-origin":
+            raise RuntimeError("SPA root missing expected 200 status, CSP, or COOP header")
+    finally:
+        conn.close()
+
+
 def verify(service, region, version, status_file=None, public_origin=None):
     service_url = serving_origin(service, region, status_file)
     origin = (public_origin or service_url).rstrip("/")
     print(json.dumps({"service_url": service_url, "probe_origin": origin}), flush=True)
+    health, _ = probe(origin, "/api/health", ["status"])
+    ready, _ = probe(origin, "/api/ready", ["ready"])
     status, _ = probe(origin, "/api/status", ["ready", "prompt_version"])
+    probe_spa_security_headers(origin)
     metadata = "/.well-known/oauth-protected-resource"
     resource, _ = probe(origin, metadata, ["resource", "authorization_servers"])
     issuer, _ = probe(origin, "/.well-known/oauth-authorization-server",
                       ["issuer", "registration_endpoint", "code_challenge_methods_supported"])
     error, challenge = probe(origin, "/mcp", ["error", "detail", "resource_metadata"], 401,
                              {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    if health.get("status") != "ok" or ready.get("ready") is not True:
+        raise RuntimeError("Service health or readiness probe failed")
     if status.get("ready") is not True or status.get("prompt_version") != version:
         raise RuntimeError("Service readiness or prompt version mismatch")
     if resource.get("resource") != origin + "/mcp" or origin not in resource.get("authorization_servers", []):
@@ -89,7 +120,10 @@ if __name__ == "__main__":
     if args.status_file is None and not (args.service and args.region):
         parser.error("Provide the service and region or --status-file")
     source = Path("backend/crates/nami-core/src/lib.rs").read_text(encoding="utf-8")
-    prompt = re.search(r'pub const PROMPT_VERSION: &str = "([^"]+)"', source).group(1)
+    match = re.search(r'pub const PROMPT_VERSION: &str = "([^"]+)"', source)
+    if not match:
+        raise RuntimeError("Could not find PROMPT_VERSION in backend/crates/nami-core/src/lib.rs")
+    prompt = match.group(1)
     for attempt in range(3):
         try:
             verify(args.service, args.region, prompt, args.status_file, args.origin)

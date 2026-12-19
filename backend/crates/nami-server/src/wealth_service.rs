@@ -3305,6 +3305,40 @@ pub async fn run_wealth_optimization(
         resp.run_manifest = Some(vm);
     }
 
+    // Stamp authoritative scope identity on every wealth optimizer response (Phase 82).
+    resp.group_id = req.group_id.clone().or(req.dynamic_group_id.clone());
+    resp.portfolio_id = req.saved_portfolio_id.clone().or_else(|| {
+        req.portfolio_key
+            .as_deref()
+            .and_then(|k| k.strip_prefix("saved:"))
+            .map(ToString::to_string)
+    });
+    resp.portfolio_key = req.portfolio_key.clone();
+    resp.scope_kind = Some(if resp.group_id.is_some() {
+        "group".to_string()
+    } else if resp.portfolio_id.is_some() {
+        "saved".to_string()
+    } else if req
+        .portfolio_holdings
+        .as_ref()
+        .is_some_and(|h| !h.is_empty())
+    {
+        "custom".to_string()
+    } else if resp.portfolio_key.is_some() {
+        "sample".to_string()
+    } else {
+        "custom".to_string()
+    });
+    let mut members: Vec<String> = val
+        .positions
+        .iter()
+        .map(|p| p.portfolio_id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    members.sort();
+    members.dedup();
+    resp.member_portfolio_ids = members;
+
     Ok(resp)
 }
 

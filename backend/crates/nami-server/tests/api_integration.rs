@@ -291,6 +291,7 @@ struct MockGemini {
     calls: AtomicUsize,
     delay_ms: AtomicU64,
     fail_ready: AtomicBool,
+    fail_all: AtomicBool,
     rerun_required_adjust: AtomicBool,
     tokens_per_call: Mutex<(u64, u64)>,
 }
@@ -301,6 +302,7 @@ impl MockGemini {
             calls: AtomicUsize::new(0),
             delay_ms: AtomicU64::new(0),
             fail_ready: AtomicBool::new(false),
+            fail_all: AtomicBool::new(false),
             rerun_required_adjust: AtomicBool::new(false),
             tokens_per_call: Mutex::new((500, 300)),
         }
@@ -318,6 +320,11 @@ impl GeminiTransport for MockGemini {
         req: &GenerateContentRequest,
     ) -> Result<GenerateContentResponse> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_all.load(Ordering::SeqCst) {
+            return Err(NamiError::Unavailable(
+                "Mock provider unavailable (503)".into(),
+            ));
+        }
         let delay = self.delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -3411,7 +3418,7 @@ async fn mcp_streamable_http_end_to_end_tools_resources_prompts() {
     .await;
     assert_eq!(notif.status(), StatusCode::ACCEPTED);
 
-    // 3. tools/list returns all 34 tools (20 core + 14 wealth parity).
+    // 3. tools/list in full mode returns all 37 tools (21 core incl. run_monte_carlo + 14 wealth + 2 gateway).
     let tools_body = read_json(
         mcp_call(json!({
             "jsonrpc": "2.0",
@@ -3422,7 +3429,7 @@ async fn mcp_streamable_http_end_to_end_tools_resources_prompts() {
         .await,
     )
     .await;
-    assert_eq!(tools_body["result"]["tools"].as_array().unwrap().len(), 34);
+    assert_eq!(tools_body["result"]["tools"].as_array().unwrap().len(), 37);
 
     // 4. Create saved portfolio via MCP, list, get, update + snapshot.
     let created = read_json(
@@ -4183,4 +4190,172 @@ async fn phase64_security_hardening_oauth_mcp_csrf_path_and_date_guards() {
         )
         .await;
     assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn phase82_cost_disclosure_and_deterministic_preset_guards() {
+    let h = TestHarness::new();
+    let cookie = h.unlock_admin_cookie().await;
+
+    // 1. Explicit deterministic_preset on cache miss -> 200 OK, ZERO provider calls,
+    //    both non-streaming (/api/scenarios/run) and streaming (/api/scenarios/run-stream).
+    let det_payload = json!({
+        "sample_scenario_key": "china_tariffs",
+        "portfolio_key": "us_tech_growth",
+        "execution_mode": "deterministic_preset"
+    });
+    let r1 = h
+        .post_json("/api/scenarios/run", &det_payload, Some(&cookie))
+        .await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1 = read_json(r1).await;
+    assert_eq!(b1["result"]["narrative_mode"], "deterministic_preset");
+    assert_eq!(
+        b1["reproducibility"]["model_id"],
+        "deterministic-fixed-shock"
+    );
+    assert_eq!(
+        h.gemini.call_count(),
+        0,
+        "deterministic_preset cache miss must incur 0 provider calls"
+    );
+
+    // 2. Cache hit + duplicate submit -> 200 OK, still 0 provider calls.
+    let (r2, r3) = tokio::join!(
+        h.post_json("/api/scenarios/run-stream", &det_payload, Some(&cookie)),
+        h.post_json("/api/scenarios/run", &det_payload, Some(&cookie)),
+    );
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r3.status(), StatusCode::OK);
+    let stream_text = String::from_utf8(
+        to_bytes(r2.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        stream_text.contains("\"deterministic_preset\""),
+        "SSE stream must preserve deterministic_preset mode"
+    );
+    assert_eq!(
+        h.gemini.call_count(),
+        0,
+        "deterministic_preset cache hit/duplicate must incur 0 provider calls"
+    );
+
+    // 3. Expired cache (deleted key) + provider unavailable (503) + quota exhausted -> STILL 200 OK, 0 calls!
+    if let Some(ck) = b1["cache_key"].as_str() {
+        h.scenario_cache.delete(ck).await.unwrap();
+    }
+    h.gemini.fail_all.store(true, Ordering::SeqCst);
+    h.store
+        .inner
+        .settle_budget(&today_key(), 0.0, 50.0, 1_000_000, 1_000_000)
+        .await
+        .unwrap();
+    let r_offline = h
+        .post_json("/api/scenarios/run", &det_payload, Some(&cookie))
+        .await;
+    assert_eq!(
+        r_offline.status(),
+        StatusCode::OK,
+        "deterministic_preset must succeed even when provider is down and daily quota is exhausted"
+    );
+    assert_eq!(h.gemini.call_count(), 0);
+
+    // 4. Custom free text with execution_mode=deterministic_preset -> 422 fail-closed (never falls through to metered AI).
+    let r_custom_det = h
+        .post_json(
+            "/api/scenarios/run",
+            &json!({
+                "scenario_text": "Custom shock text that is not a preset scenario at all.",
+                "portfolio_key": "us_tech_growth",
+                "execution_mode": "deterministic_preset"
+            }),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(r_custom_det.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(h.gemini.call_count(), 0);
+
+    // 5. Backdated early vintage with no eligible historical analogs -> 422 fail-closed, 0 calls.
+    let r_early = h
+        .post_json(
+            "/api/scenarios/run",
+            &json!({
+                "sample_scenario_key": "china_tariffs",
+                "portfolio_key": "us_tech_growth",
+                "as_of_date": "1995-01-10",
+                "execution_mode": "deterministic_preset"
+            }),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(r_early.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(h.gemini.call_count(), 0);
+
+    // 6. Manual slider adjustment (overrides ONLY, no adjustment_text) succeeds with 0 provider calls
+    //    even while daily quota is exhausted and provider is unavailable!
+    let det_cache_key = b1["cache_key"].as_str().expect("cache_key");
+    let mut full_overrides = serde_json::Map::new();
+    for fs in b1["result"]["factor_shocks"]
+        .as_array()
+        .expect("factor_shocks array")
+    {
+        let f = fs["factor"].as_str().unwrap().to_string();
+        let v = fs["shock"].as_f64().unwrap();
+        full_overrides.insert(f, json!(v * 0.9));
+    }
+    let r_adj = h
+        .post_json(
+            "/api/scenarios/adjust-shocks",
+            &json!({
+                "cache_key": det_cache_key,
+                "overrides": full_overrides
+            }),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(
+        r_adj.status(),
+        StatusCode::OK,
+        "manual override adjustment must bypass metered_gemini and work at $0 even under quota exhaustion"
+    );
+    assert_eq!(h.gemini.call_count(), 0);
+
+    // 7. Metered AI preset under exhausted quota -> 429 (0 provider calls).
+    let metered_payload = json!({
+        "sample_scenario_key": "china_tariffs",
+        "portfolio_key": "us_tech_growth",
+        "execution_mode": "metered_ai"
+    });
+    let r_quota = h
+        .post_json("/api/scenarios/run", &metered_payload, Some(&cookie))
+        .await;
+    assert_eq!(r_quota.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(h.gemini.call_count(), 0);
+
+    // 8. Fresh harness: metered_ai preset on cache miss invokes provider (>0 calls),
+    //    and subsequent cache hit invokes 0 additional calls.
+    let h2 = TestHarness::new();
+    let cookie2 = h2.unlock_admin_cookie().await;
+    let r_miss = h2
+        .post_json("/api/scenarios/run", &metered_payload, Some(&cookie2))
+        .await;
+    assert_eq!(r_miss.status(), StatusCode::OK);
+    let miss_calls = h2.gemini.call_count();
+    assert!(
+        miss_calls > 0,
+        "metered_ai preset cache miss must actually call provider (proving old '$0 Deterministic preset' label was false)"
+    );
+    let r_hit = h2
+        .post_json("/api/scenarios/run", &metered_payload, Some(&cookie2))
+        .await;
+    assert_eq!(r_hit.status(), StatusCode::OK);
+    assert_eq!(
+        h2.gemini.call_count(),
+        miss_calls,
+        "metered_ai cache hit should not invoke provider again"
+    );
 }

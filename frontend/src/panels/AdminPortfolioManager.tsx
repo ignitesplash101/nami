@@ -69,7 +69,7 @@ import {
 } from "../wealthApi";
 import { ADMIN_CURRENCIES, fmtMoney, fmtPct, fmtSignedMoney } from "../wealthFormat";
 
-type ManagerTab = "groups" | "tags" | "instruments" | "reconcile";
+type ManagerTab = "directory" | "groups" | "tags" | "instruments" | "reconcile";
 
 type RuleFieldKind =
   | "has_tag"
@@ -232,7 +232,11 @@ export function AdminPortfolioManager({
   savedPortfolios,
   groups,
   reportingCurrency,
+  valuation,
+  activeScopeLabel,
   onSelectGroup,
+  onSelectPortfolio,
+  onInspectInRisk,
   onGroupsChanged,
   onPortfoliosChanged,
   onForbidden
@@ -240,14 +244,30 @@ export function AdminPortfolioManager({
   savedPortfolios: SavedPortfolioRecord[];
   groups: PortfolioGroupRecord[];
   reportingCurrency: string;
+  valuation?: PortfolioValuationResponse | null;
+  activeScopeLabel?: string;
   onSelectGroup: (groupId: string) => void;
+  onSelectPortfolio?: (portfolioId: string) => void;
+  onInspectInRisk?: (
+    ticker: string,
+    account?: string | null,
+    positionId?: string | null,
+    meta?: {
+      instrumentId?: string | null;
+      portfolioId?: string | null;
+      weightPct?: number | null;
+      dailyPnlText?: string | null;
+      triggerId?: string | null;
+    }
+  ) => void;
   onGroupsChanged: () => void;
   onPortfoliosChanged: () => void;
   onForbidden?: () => void;
 }) {
   const { lang } = useLanguage();
   const isJa = lang === "ja";
-  const [tab, setTab] = useState<ManagerTab>("groups");
+  const [tab, setTab] = useState<ManagerTab>("directory");
+  const [dirSearch, setDirSearch] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -800,15 +820,76 @@ export function AdminPortfolioManager({
     reader.readAsText(file);
   }
 
+  const directoryData = useMemo(() => {
+    const q = dirSearch.trim().toLowerCase();
+    const positions = Array.isArray(valuation?.positions) ? valuation.positions : [];
+    const tickerAccounts = new Map<string, Set<string>>();
+    for (const p of positions) {
+      const tk = p.ticker.toUpperCase();
+      const set = tickerAccounts.get(tk) ?? new Set<string>();
+      set.add(p.account || p.portfolio_name || "Account");
+      tickerAccounts.set(tk, set);
+    }
+    const uniqueSecurities = tickerAccounts.size;
+    const duplicateTickers = Array.from(tickerAccounts.entries()).filter(([, accts]) => accts.size > 1);
+    const filteredPositions = q
+      ? positions.filter(
+          (p) =>
+            p.ticker.toLowerCase().includes(q) ||
+            (p.instrument_name ?? "").toLowerCase().includes(q) ||
+            (p.account ?? "").toLowerCase().includes(q) ||
+            (p.portfolio_name ?? "").toLowerCase().includes(q) ||
+            (p.tags ?? []).some((tg) => tg.toLowerCase().includes(q))
+        )
+      : positions;
+    const filteredBooks = [
+      ...groups.map((g) => ({
+        id: g.id,
+        kind: g.kind === "dynamic" ? (isJa ? "動的グループ" : "Dynamic group") : isJa ? "統合グループ" : "Group",
+        isGroup: true,
+        name: g.name,
+        meta:
+          g.kind === "dynamic"
+            ? summarizeRule(g.dynamic_rule)
+            : `${g.member_portfolio_ids.length} ${isJa ? "ブック" : "books"}`,
+        currency: g.reporting_currency || reportingCurrency
+      })),
+      ...savedPortfolios.map((p) => {
+        const count =
+          p.positions?.length ??
+          (p.holdings_mode === "shares"
+            ? Object.keys(p.position_quantities ?? {}).length
+            : Object.keys(p.holdings ?? {}).length);
+        return {
+          id: p.id,
+          kind: p.holdings_mode === "shares" ? (isJa ? "保有数量ブック" : "Holdings book") : isJa ? "ウェイトブック" : "Weights book",
+          isGroup: false,
+          name: p.name,
+          meta: `${count} ${isJa ? "明細" : "positions"}`,
+          currency: reportingCurrency
+        };
+      })
+    ].filter((b) => !q || b.name.toLowerCase().includes(q) || b.kind.toLowerCase().includes(q) || b.meta.toLowerCase().includes(q));
+    return {
+      positions: filteredPositions,
+      totalPositions: positions.length,
+      uniqueSecurities,
+      tickerAccounts,
+      duplicateTickers,
+      filteredBooks
+    };
+  }, [dirSearch, valuation?.positions, groups, savedPortfolios, reportingCurrency, isJa]);
+
   return (
     <div className="wm-portfolio-manager">
-      <div className="wm-tabs" role="tablist">
+      <div className="wm-tabs" role="tablist" aria-label={isJa ? "ポートフォリオ管理ビュー" : "Portfolio management views"}>
         {(
           [
-            ["groups", isJa ? "ポートフォリオ・グループ" : "Portfolio Groups"],
-            ["tags", isJa ? "タグ & 自動ルール・VaR分析" : "Tags, Rules & Tag VaR"],
-            ["instruments", isJa ? "銘柄辞書・リスクプロキシ" : "Instruments & Proxies"],
-            ["reconcile", isJa ? "データ取込・照合" : "Sync & Reconcile"]
+            ["directory", isJa ? "ポートフォリオ・保有明細" : "Portfolios & Positions"],
+            ["groups", isJa ? "グループ作成・比較" : "Group Builder"],
+            ["tags", isJa ? "タグ & ルール" : "Tags & Rules"],
+            ["instruments", isJa ? "銘柄・プロキシ" : "Instruments & Proxies"],
+            ["reconcile", isJa ? "取込・照合" : "Import & Sync"]
           ] as Array<[ManagerTab, string]>
         ).map(([k, label]) => (
           <button
@@ -834,6 +915,199 @@ export function AdminPortfolioManager({
       ) : null}
       {error ? <p className="down" role="alert">{error}</p> : null}
       {notice ? <p className="up" role="status">{notice}</p> : null}
+
+      {tab === "directory" ? (
+        <div className="portfolios-directory">
+          <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 12, gap: 10 }}>
+            <label className="wm-inline-row" style={{ flex: "1 1 240px" }}>
+              <Search size={14} />
+              <input
+                type="search"
+                value={dirSearch}
+                onChange={(e) => setDirSearch(e.target.value)}
+                aria-label={isJa ? "ポートフォリオ・保有銘柄を検索" : "Search portfolios and positions"}
+                placeholder={
+                  isJa
+                    ? "ポートフォリオ・銘柄・口座・タグで検索…"
+                    : "Search portfolios, tickers, accounts, or tags…"
+                }
+                style={{ width: "100%", maxWidth: 360 }}
+              />
+            </label>
+            <div className="wm-inline-row" style={{ gap: 6 }}>
+              <button type="button" className="ghost-button" onClick={() => setTab("groups")}>
+                <FolderPlus size={14} /> {isJa ? "新規グループ" : "New group"}
+              </button>
+              <button type="button" className="ghost-button" onClick={() => setTab("reconcile")}>
+                <Upload size={14} /> {isJa ? "取込・照合" : "Import & sync"}
+              </button>
+            </div>
+          </div>
+
+          {/* Saved Portfolios & Groups */}
+          <div style={{ marginBottom: 16 }}>
+            <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+              <strong style={{ fontSize: "0.86rem" }}>
+                {isJa ? "保存済みポートフォリオ & グループ" : "Saved Portfolios & Groups"} ({directoryData.filteredBooks.length})
+              </strong>
+            </div>
+            {directoryData.filteredBooks.length > 0 ? (
+              <TableScroll>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>{isJa ? "名称" : "Name"}</th>
+                      <th>{isJa ? "種別" : "Kind"}</th>
+                      <th>{isJa ? "構成" : "Contents"}</th>
+                      <th>{isJa ? "基準通貨" : "CCY"}</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {directoryData.filteredBooks.map((b) => (
+                      <tr key={`${b.isGroup ? "g" : "p"}-${b.id}`}>
+                        <td>
+                          <strong>{b.name}</strong>
+                        </td>
+                        <td>
+                          <span className="meta-pill">{b.kind}</span>
+                        </td>
+                        <td className="muted">{b.meta}</td>
+                        <td>{b.currency}</td>
+                        <td className="num">
+                          <button
+                            type="button"
+                            className="ghost-button"
+                            onClick={() => {
+                              if (b.isGroup) onSelectGroup(b.id);
+                              else onSelectPortfolio?.(b.id);
+                            }}
+                          >
+                            {isJa ? "概要で開く →" : "Open →"}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </TableScroll>
+            ) : (
+              <p className="muted" style={{ margin: "6px 0" }}>
+                {isJa ? "条件に一致するポートフォリオはありません。" : "No saved portfolios or groups match this filter."}
+              </p>
+            )}
+          </div>
+
+          {/* Active Book Positions Table with Total vs Unique & Duplicate-Account Callout */}
+          <div>
+            <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6, flexWrap: "wrap", gap: 6 }}>
+              <strong style={{ fontSize: "0.86rem" }}>
+                {isJa
+                  ? `選択中ブックの保有明細${activeScopeLabel ? ` — ${activeScopeLabel}` : ""}`
+                  : `Active Book Positions${activeScopeLabel ? ` — ${activeScopeLabel}` : ""}`}
+              </strong>
+              <div className="wm-inline-row" style={{ gap: 6, fontSize: "0.78rem" }}>
+                <span className="meta-pill">
+                  {directoryData.totalPositions} {isJa ? "明細" : "total positions"} · {directoryData.uniqueSecurities}{" "}
+                  {isJa ? "固有銘柄" : "unique securities"}
+                </span>
+                {directoryData.duplicateTickers.length > 0 ? (
+                  <span className="meta-pill">
+                    {isJa
+                      ? `複数口座重複: ${directoryData.duplicateTickers.map(([tk, ac]) => `${tk} (${ac.size}口座)`).join(", ")}`
+                      : `Held across multiple accounts: ${directoryData.duplicateTickers.map(([tk, ac]) => `${tk} (${ac.size})`).join(", ")}`}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+            {directoryData.positions.length > 0 ? (
+              <TableScroll>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>{isJa ? "銘柄" : "Security"}</th>
+                      <th>{isJa ? "口座" : "Account"}</th>
+                      <th className="num">{isJa ? `評価額 (${valuation?.reporting_currency || reportingCurrency})` : `Value (${valuation?.reporting_currency || reportingCurrency})`}</th>
+                      <th className="num">{isJa ? "比率" : "Weight"}</th>
+                      <th className="num">{isJa ? "当日寄与" : "1D Contribution"}</th>
+                      <th>{isJa ? "状態" : "Status"}</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {directoryData.positions.map((p) => {
+                      const acctCount = directoryData.tickerAccounts.get(p.ticker.toUpperCase())?.size ?? 1;
+                      const ccy = valuation?.reporting_currency || reportingCurrency;
+                      return (
+                        <tr key={p.position_id}>
+                          <td>
+                            <strong>{p.ticker}</strong>
+                            {acctCount > 1 ? (
+                              <span className="wm-tag-pill" style={{ marginLeft: 6 }}>
+                                {isJa ? `${acctCount}口座重複` : `${acctCount} accounts`}
+                              </span>
+                            ) : null}
+                            <div className="muted" style={{ fontSize: "0.75rem" }}>
+                              {p.instrument_name}
+                            </div>
+                          </td>
+                          <td>
+                            {p.account || p.portfolio_name}
+                            {p.tax_wrapper ? <span className="muted"> · {p.tax_wrapper}</span> : null}
+                          </td>
+                          <td className="num">
+                            {fmtMoney(p.reporting_market_value, ccy)}
+                          </td>
+                          <td className="num">{fmtPct(p.weight_gross, 1)}</td>
+                          <td className={`num ${(p.daily_pnl_reporting ?? 0) >= 0 ? "up" : "down"}`}>
+                            {p.daily_pnl_reporting != null ? fmtSignedMoney(p.daily_pnl_reporting, ccy, true) : "—"}
+                          </td>
+                          <td>
+                            <span className="meta-pill">{(p.pricing_status ?? "unknown").replace(/_/g, " ")}</span>{" "}
+                            <span className="meta-pill">{(p.risk_coverage_status ?? "unknown").replace(/_/g, " ")}</span>
+                          </td>
+                          <td className="num">
+                            {onInspectInRisk ? (
+                              <button
+                                type="button"
+                                className="ghost-button"
+                                onClick={() =>
+                                  onInspectInRisk(
+                                    p.ticker,
+                                    p.account || p.portfolio_name,
+                                    p.position_id,
+                                    {
+                                      instrumentId: p.instrument_id ?? null,
+                                      portfolioId: p.portfolio_id,
+                                      weightPct: p.weight_gross ?? p.weight_nav ?? null,
+                                      dailyPnlText:
+                                        p.daily_pnl_reporting != null
+                                          ? fmtSignedMoney(p.daily_pnl_reporting, ccy, true)
+                                          : null
+                                    }
+                                  )
+                                }
+                              >
+                                {isJa ? "リスク →" : "Risk →"}
+                              </button>
+                            ) : null}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </TableScroll>
+            ) : (
+              <p className="muted" style={{ margin: "6px 0" }}>
+                {isJa
+                  ? "表示する保有明細がありません（別のポートフォリオを選択するか検索条件を解除してください）。"
+                  : "No positions to display for the current filter."}
+              </p>
+            )}
+          </div>
+        </div>
+      ) : null}
 
       {tab === "groups" ? (
         <>

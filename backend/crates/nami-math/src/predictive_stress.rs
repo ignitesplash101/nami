@@ -27,7 +27,6 @@
 //!    factor+residual+FX breakdowns to `ES_99` without storing `N_paths x N_positions` in RAM.
 
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::PI;
 
 use chrono::NaiveDate;
 use indexmap::IndexMap;
@@ -51,6 +50,7 @@ use nami_core::predictive_stress::{
 use nami_core::universe::{factor_by_name, FactorReturnUnit};
 
 use crate::completion::{ledoit_wolf_shrinkage, RelativeBasis, DEFAULT_STUDENT_T_NU};
+use crate::linalg::{build_t_matrix, sample_standard_normal};
 
 /// Weekly EWMA decay parameter (half-life ≈ 5.4 weeks).
 pub const EWMA_LAMBDA_WEEKLY: f64 = 0.88;
@@ -254,13 +254,6 @@ pub fn derive_stream_seed(base_seed: u64, stream_tag: &str) -> u64 {
     u64::from_str_radix(hex_part, 16).unwrap_or(base_seed ^ 0x9E37_79B9_7F4A_7C15)
 }
 
-#[inline]
-fn sample_standard_normal(rng: &mut StdRng) -> f64 {
-    let u1 = rng.gen::<f64>().clamp(1e-15, 1.0 - 1e-15);
-    let u2 = rng.gen::<f64>();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
-}
-
 /// Marsaglia–Tsang Gamma(shape, scale=1) sampler for `shape >= 1.0` (exact for chi-square `df >= 2`).
 fn sample_gamma(rng: &mut StdRng, shape: f64) -> f64 {
     if shape < 1.0 {
@@ -361,19 +354,6 @@ fn ewma_filter_series(values: &[f64], lambda: f64) -> (Vec<f64>, f64, bool) {
     }
 
     (z, current_vol, false)
-}
-
-fn build_t_matrix(factors: &[String], basis: &RelativeBasis) -> DMatrix<f64> {
-    let k = factors.len();
-    let mut t_mat = DMatrix::<f64>::identity(k, k);
-    if let Some(mkt_pos) = factors.iter().position(|f| f == &basis.market) {
-        for (i, f) in factors.iter().enumerate() {
-            if let Some(&b) = basis.loadings.get(f) {
-                t_mat[(i, mkt_pos)] -= b;
-            }
-        }
-    }
-    t_mat
 }
 
 fn calibrate_fhs_model(input: &PredictiveSimulationInput<'_>) -> Result<CalibratedFhsModel> {
@@ -1828,9 +1808,17 @@ fn summarize_losses(
         }
     }
 
-    // Histogram across [p0.5, p99.9] clamped cleanly so outliers don't crush bin resolution.
-    let min_v = indexed[0].0;
-    let max_v = indexed[n - 1].0;
+    // Histogram across [p0.5, p99.9] clamped cleanly so extreme heavy-tailed Student-t5
+    // draws never crush bin resolution across all 32 buckets.
+    let lo_idx = ((0.005 * (n as f64)).floor() as usize).min(n - 1);
+    let hi_idx = ((0.999 * (n as f64)).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let (min_v, max_v) = if n >= 20 && indexed[hi_idx].0 > indexed[lo_idx].0 {
+        (indexed[lo_idx].0, indexed[hi_idx].0)
+    } else {
+        (indexed[0].0, indexed[n - 1].0)
+    };
     let histogram = if (max_v - min_v).abs() <= 1e-12 {
         vec![LossHistogramBin {
             bin_start_pct: min_v * inv_nav,
@@ -2553,10 +2541,29 @@ pub fn run_predictive_stress_simulation(
     );
 
     // 6. Simulate each Conditional Stress Scenario across all compiled books on shared seeded paths.
+    // When `scenario_weights` is absent, compute paired Before/After comparisons immediately per
+    // scenario and drop the raw loss vectors right away so 512 MiB containers never retain
+    // `(1 + S) * B * num_paths * 8` bytes simultaneously.
+    let retain_scenario_losses = input.scenario_weights.is_some();
     let mut scenario_metrics_all: Vec<Vec<DistributionRiskMetrics>> =
         Vec::with_capacity(input.scenarios.len());
-    let mut scenario_losses_all: Vec<Vec<Vec<f64>>> = Vec::with_capacity(input.scenarios.len());
+    let mut scenario_losses_all: Vec<Vec<Vec<f64>>> = if retain_scenario_losses {
+        Vec::with_capacity(input.scenarios.len())
+    } else {
+        Vec::new()
+    };
     let mut scenario_seeds: Vec<u64> = Vec::with_capacity(input.scenarios.len());
+    let mut precomputed_scenario_ba: Vec<Vec<BeforeAfterComparison>> = input
+        .books
+        .iter()
+        .map(|b| Vec::with_capacity(b.what_if_variants.len() * input.scenarios.len()))
+        .collect();
+
+    let baseline_loss_bytes: usize = baseline_losses
+        .iter()
+        .map(|v| v.len() * std::mem::size_of::<f64>())
+        .sum();
+    let mut retained_scenario_bytes: usize = 0;
 
     for (sc, cd) in input.scenarios.iter().zip(cond_dists.iter()) {
         let sc_seed = derive_stream_seed(input.seed, &sc.scenario_id);
@@ -2574,15 +2581,42 @@ pub fn run_predictive_stress_simulation(
             input.threshold_loss_reporting,
             Some(&baseline_metrics),
         );
-        peak_mem = peak_mem.max(mem);
+        peak_mem = peak_mem.max(baseline_loss_bytes + retained_scenario_bytes + mem);
+
+        if retain_scenario_losses {
+            retained_scenario_bytes += sc_losses
+                .iter()
+                .map(|v| v.len() * std::mem::size_of::<f64>())
+                .sum::<usize>();
+            scenario_losses_all.push(sc_losses);
+        } else {
+            for (bi, book_in) in input.books.iter().enumerate() {
+                let compiled_idx = primary_indices[bi];
+                let v_indices = &variant_indices[bi];
+                for (vi, variant) in book_in.what_if_variants.iter().enumerate() {
+                    let after_idx = v_indices[vi];
+                    precomputed_scenario_ba[bi].push(build_paired_before_after(
+                        Some(sc.scenario_id.clone()),
+                        format!("{} — {}", variant.label, sc.title),
+                        &variant.edits_applied,
+                        book_in.nav_reporting,
+                        variant.after_nav_reporting,
+                        &sc_metrics[compiled_idx],
+                        &sc_metrics[after_idx],
+                        &sc_losses[compiled_idx],
+                        &sc_losses[after_idx],
+                    ));
+                }
+            }
+        }
         scenario_metrics_all.push(sc_metrics);
-        scenario_losses_all.push(sc_losses);
     }
 
     // 7. Assemble per-book outputs + paired Before/After comparisons (common random numbers!).
     let build_book_output = |book_in: &SimulationBookInput,
                              compiled_idx: usize,
-                             v_indices: &[usize]|
+                             v_indices: &[usize],
+                             precomputed_ba: Option<&[BeforeAfterComparison]>|
      -> BookSimulationResult {
         let base_m = baseline_metrics[compiled_idx].clone();
         let cond_ms: Vec<DistributionRiskMetrics> = scenario_metrics_all
@@ -2627,18 +2661,36 @@ pub fn run_predictive_stress_simulation(
                 &baseline_losses[after_idx],
             ));
             // Compare on each conditional scenario
-            for (si, sc) in input.scenarios.iter().enumerate() {
-                before_after.push(build_paired_before_after(
-                    Some(sc.scenario_id.clone()),
-                    format!("{} — {}", variant.label, sc.title),
-                    &variant.edits_applied,
-                    book_in.nav_reporting,
-                    variant.after_nav_reporting,
-                    &scenario_metrics_all[si][compiled_idx],
-                    &scenario_metrics_all[si][after_idx],
-                    &scenario_losses_all[si][compiled_idx],
-                    &scenario_losses_all[si][after_idx],
-                ));
+            if retain_scenario_losses {
+                for (si, sc) in input.scenarios.iter().enumerate() {
+                    before_after.push(build_paired_before_after(
+                        Some(sc.scenario_id.clone()),
+                        format!("{} — {}", variant.label, sc.title),
+                        &variant.edits_applied,
+                        book_in.nav_reporting,
+                        variant.after_nav_reporting,
+                        &scenario_metrics_all[si][compiled_idx],
+                        &scenario_metrics_all[si][after_idx],
+                        &scenario_losses_all[si][compiled_idx],
+                        &scenario_losses_all[si][after_idx],
+                    ));
+                }
+            }
+        }
+        if !retain_scenario_losses {
+            if let Some(pre) = precomputed_ba {
+                // Interleave by variant index to match the exact ordering used when retained.
+                let n_sc = input.scenarios.len();
+                let n_var = book_in.what_if_variants.len();
+                if n_var > 0 && n_sc > 0 && pre.len() == n_var * n_sc {
+                    let baselines = std::mem::take(&mut before_after);
+                    for (vi, base_ba) in baselines.into_iter().enumerate() {
+                        before_after.push(base_ba);
+                        for si in 0..n_sc {
+                            before_after.push(pre[si * n_var + vi].clone());
+                        }
+                    }
+                }
             }
         }
 
@@ -2665,12 +2717,13 @@ pub fn run_predictive_stress_simulation(
             book_in,
             primary_indices[bi],
             &variant_indices[bi],
+            Some(&precomputed_scenario_ba[bi]),
         ));
     }
 
     let deduplicated_consolidated_book = match (dedup_consolidated_input.as_ref(), consolidated_idx)
     {
-        (Some(cb), Some(cidx)) => Some(build_book_output(cb, cidx, &[])),
+        (Some(cb), Some(cidx)) => Some(build_book_output(cb, cidx, &[], None)),
         _ => None,
     };
 

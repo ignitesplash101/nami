@@ -788,9 +788,27 @@ export const ResultsPanel = memo(function ResultsPanel({
       className={`results-stack${isStale ? " is-stale" : ""}`}
       aria-busy={isStale || undefined}
     >
-      <div className="run-receipt">
+      <div className="run-receipt" data-testid="results-decision-strip">
         <strong>{lang === "ja" ? "計算対象" : "Results for"} {result.portfolio_name}</strong>
         <time dateTime={result.market_date}>{result.market_date}</time>
+        <span className="meta-pill">
+          {result.shock_completion?.horizon_weeks
+            ? lang === "ja"
+              ? `${result.shock_completion.horizon_weeks}週`
+              : `${result.shock_completion.horizon_weeks}w horizon`
+            : lang === "ja"
+              ? "1ヶ月 (4週)"
+              : "1M (4w)"}
+        </span>
+        <span className="meta-pill">
+          {result.narrative_mode === "deterministic_preset"
+            ? lang === "ja"
+              ? "固定ショック再現 ($0)"
+              : "Fixed-shock replay ($0)"
+            : lang === "ja"
+              ? "仮説ストレス試算"
+              : "Hypothetical stress"}
+        </span>
         <span>{result.scenario_text}</span>
       </div>
       {onShare && manualLink?.run === committedEnvelope && (

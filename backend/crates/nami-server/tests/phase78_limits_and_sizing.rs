@@ -13,31 +13,28 @@
 //!     Rates & FX edit  (B, D): +682.6003614475703 SGD (+0.682600 pp)
 //!     Synthetic rebound(F, G): -350.2654364281443 SGD (-0.350265 pp)
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Utc};
+use common::{
+    build_analysis_test_state, full_weights, mcp_call, mcp_rpc, mint_admin_cookie as mint_cookie,
+    mint_oauth_token_with_scope, sgd_fx_rates, shocks_ai_capex, shocks_rates_fx_edit,
+    shocks_synthetic_rebound, trim_weights, CountingNoCallGemini,
+};
 use indexmap::IndexMap;
 use nami_core::analysis::{
     AnalysisKind, AnalysisOperationKind, AnalysisRunRecord, AnalysisThreadRecord,
     ComparisonThresholdRule, PositionSizingRequest, ThresholdRuleMutation,
     ANALYSIS_CATALOG_VERSION, ANALYSIS_WIDGET_RESOURCE_VERSION,
 };
-use nami_core::config::Config;
 use nami_core::matrix::TimeSeriesMatrix;
-use nami_core::traits::{
-    GeminiTransport, GenerateContentRequest, GenerateContentResponse, MarketDataProvider,
-    UsageTokens,
-};
-use nami_data::{InMemoryCache, InMemoryFirestoreStore, WarmCache};
-use nami_llm::{PredictiveRefreshSingleFlight, ScenarioEngineDeps, ScenarioSingleFlight};
+use nami_core::traits::MarketDataProvider;
 use nami_server::analysis_compare::{compute_comparison_set, CompareRequestOptions};
 use nami_server::analysis_matrix::{build_matched_matrix_with_context, ThresholdEvalContext};
 use nami_server::analysis_service::{
@@ -46,76 +43,13 @@ use nami_server::analysis_service::{
 };
 use nami_server::analysis_sizing::compute_feasible_position_size;
 use nami_server::build_router;
-use nami_server::ratelimit::{InMemoryRateLimiter, RateLimitSpec};
-use nami_server::spa::SpaConfig;
-use nami_server::state::{AppState, GcsPingFn, MetricsFetcherFn};
+use nami_server::state::AppState;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 const EFF_ORIG_SGD: f64 = 697.2375258118664;
 const EFF_EDIT_SGD: f64 = 682.6003614475703;
 const EFF_REBOUND_SGD: f64 = -350.2654364281443;
-
-fn sgd_fx_rates() -> IndexMap<String, f64> {
-    let mut rates = IndexMap::new();
-    rates.insert("USD".to_string(), 1.29760003);
-    rates.insert("SGD".to_string(), 1.0);
-    rates.insert("JPY".to_string(), 1.29760003 / 161.5599976);
-    rates
-}
-
-fn shocks_ai_capex() -> IndexMap<String, f64> {
-    let mut s = IndexMap::new();
-    s.insert("SPY".into(), -0.10);
-    s.insert("ACWI".into(), -0.09);
-    s.insert("XLK".into(), -0.18);
-    s.insert("XLC".into(), -0.11);
-    s.insert("MTUM".into(), -0.14);
-    s.insert("TNX".into(), -0.0020);
-    s.insert("USDJPY".into(), 0.98_f64.ln());
-    s.insert("VIX".into(), 1.45_f64.ln());
-    s
-}
-
-fn shocks_rates_fx_edit() -> IndexMap<String, f64> {
-    let mut s = shocks_ai_capex();
-    s.insert("USDJPY".into(), 0.92_f64.ln());
-    s.insert("TNX".into(), 0.0030);
-    s
-}
-
-fn shocks_synthetic_rebound() -> IndexMap<String, f64> {
-    let mut s = IndexMap::new();
-    s.insert("SPY".into(), 0.05);
-    s.insert("ACWI".into(), 0.045);
-    s.insert("XLK".into(), 0.09);
-    s.insert("XLC".into(), 0.055);
-    s.insert("MTUM".into(), 0.075);
-    s.insert("TNX".into(), 0.001);
-    s.insert("USDJPY".into(), 1.01_f64.ln());
-    s.insert("VIX".into(), 0.80_f64.ln());
-    s
-}
-
-fn full_weights() -> Vec<(&'static str, f64)> {
-    vec![
-        ("PLTR", 0.30),
-        ("NVDA", 0.30),
-        ("MSFT", 0.25),
-        ("VTI", 0.15),
-    ]
-}
-
-fn trim_weights() -> Vec<(&'static str, f64)> {
-    vec![
-        ("PLTR", 0.27),
-        ("NVDA", 0.30),
-        ("MSFT", 0.25),
-        ("VTI", 0.15),
-        ("CASH-USD", 0.03),
-    ]
-}
 
 #[allow(clippy::too_many_arguments)]
 fn build_run(
@@ -470,84 +404,14 @@ impl MarketDataProvider for Phase78Market {
     }
 }
 
-struct CountingZeroCallGemini {
-    calls: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl GeminiTransport for CountingZeroCallGemini {
-    async fn generate_content(
-        &self,
-        _req: &GenerateContentRequest,
-    ) -> nami_core::errors::Result<GenerateContentResponse> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(GenerateContentResponse {
-            text: Some("{}".to_string()),
-            usage: UsageTokens::default(),
-            grounding_chunks: Vec::new(),
-        })
-    }
-
-    async fn verify_ready(&self) -> nami_core::errors::Result<()> {
-        Ok(())
-    }
-}
-
 fn build_phase78_state(gemini_calls: Arc<AtomicUsize>) -> AppState {
-    let cfg = Config {
-        interactive_analysis_enabled: true,
-        predictive_stress_enabled: true,
-        personal_wealth_enabled: false,
-        daily_llm_cost_cap_usd: 5.0,
-        daily_llm_run_cap: 20,
-        public_base_url: Some("https://nami-test.example.org".to_string()),
-        ..Config::default()
-    };
-    let market: Arc<dyn MarketDataProvider> = Arc::new(Phase78Market);
-    let store = Arc::new(InMemoryFirestoreStore::new());
-    let deps = Arc::new(ScenarioEngineDeps {
-        config: cfg.clone(),
-        market,
-        warm_cache: Arc::new(WarmCache::with_stores(None, None)),
-        scenario_cache: Arc::new(InMemoryCache::new()),
-        decomposition_cache: Arc::new(InMemoryCache::new()),
-        single_flight: Arc::new(ScenarioSingleFlight::new()),
-    });
-    let transport: Arc<dyn GeminiTransport> = Arc::new(CountingZeroCallGemini {
-        calls: gemini_calls,
-    });
-    let gcs_bucket_ping: GcsPingFn = Arc::new(|| Box::pin(async { Ok(()) }));
-    let metrics_fetcher: MetricsFetcherFn = Arc::new(|_| Box::pin(async { Ok(Vec::new()) }));
-
-    AppState {
-        config: cfg,
-        deps,
-        store,
-        gemini_transport: transport,
-        auth_provider: None,
-        gcs_bucket_ping,
-        http_client: reqwest::Client::new(),
-        llm_limiter: Arc::new(InMemoryRateLimiter::new(RateLimitSpec {
-            max_requests: 500,
-            window_secs: 60,
-        })),
-        unlock_limiter: Arc::new(InMemoryRateLimiter::new(RateLimitSpec {
-            max_requests: 100,
-            window_secs: 60,
-        })),
-        interest_limiter: Arc::new(InMemoryRateLimiter::new(RateLimitSpec {
-            max_requests: 100,
-            window_secs: 60,
-        })),
-        passcode_override: Some("phase78-admin-pass".to_string()),
-        spa_config: SpaConfig::new(PathBuf::from("nonexistent-spa-dir")),
-        docs_dir: None,
-        metrics_fetcher,
-        predictive_refresh_sf: Arc::new(PredictiveRefreshSingleFlight::new()),
-        predictive_jobs: Arc::new(Mutex::new(HashMap::new())),
-        analysis_review_cache: Arc::new(nami_llm::AnalysisReviewCache::new()),
-        analysis_run_reviews: Arc::new(Mutex::new(HashMap::new())),
-    }
+    build_analysis_test_state(
+        Arc::new(Phase78Market),
+        Arc::new(CountingNoCallGemini {
+            calls: gemini_calls,
+        }),
+        "phase78-admin-pass",
+    )
 }
 
 async fn seed_phase78_comparison(
@@ -563,6 +427,7 @@ async fn seed_phase78_comparison(
         language: "en".to_string(),
         active_run_id: "anrun_a".to_string(),
         active_chart_id: None,
+        active_comparison_id: None,
         active_currency: "SGD".to_string(),
         run_ids: runs.iter().map(|r| r.run_id.clone()).collect(),
         turns: Vec::new(),
@@ -612,191 +477,14 @@ async fn seed_phase78_comparison(
 }
 
 async fn mint_admin_cookie(app: &axum::Router) -> String {
-    let unlock = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/auth/unlock")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "passcode": "phase78-admin-pass" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(unlock.status(), StatusCode::OK);
-    unlock
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string()
+    mint_cookie(app, "phase78-admin-pass").await
 }
 
 async fn mint_admin_mcp_token(app: &axum::Router) -> String {
-    let reg = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/oauth/register")
-                .header(header::HOST, "nami-test.example.org")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "client_name": "Phase 78 Test MCP Client",
-                        "redirect_uris": ["https://client.example/cb"],
-                        "grant_types": ["authorization_code", "refresh_token"],
-                        "response_types": ["code"],
-                        "token_endpoint_auth_method": "none"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(reg.status(), StatusCode::CREATED);
-    let reg_json: Value =
-        serde_json::from_slice(&to_bytes(reg.into_body(), usize::MAX).await.unwrap()).unwrap();
-    let client_id = reg_json["client_id"].as_str().unwrap().to_string();
-
-    let verifier = "phase78-pkce-code-verifier-secret-string-0123456789";
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let auth_get = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&scope=portfolio%3Aread+analytics%3Arun+scenario%3Arun&state=st78&code_challenge={challenge}&code_challenge_method=S256&resource=https%3A%2F%2Fnami-test.example.org%2Fmcp"
-                ))
-                .header(header::HOST, "nami-test.example.org")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(auth_get.status(), StatusCode::OK);
-    let csrf_cookie = auth_get
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let html = String::from_utf8(
-        to_bytes(auth_get.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    let csrf = html
-        .split("name=\"csrf_token\" value=\"")
-        .nth(1)
-        .and_then(|s| s.split('"').next())
-        .expect("csrf_token")
-        .to_string();
-
-    let form = format!(
-        "response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&scope=portfolio%3Aread+analytics%3Arun+scenario%3Arun&state=st78&code_challenge={challenge}&code_challenge_method=S256&resource=https%3A%2F%2Fnami-test.example.org%2Fmcp&csrf_token={csrf}&passcode=phase78-admin-pass&decision=approve"
-    );
-    let auth_post = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/oauth/authorize")
-                .header(header::HOST, "nami-test.example.org")
-                .header(header::COOKIE, &csrf_cookie)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(form))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(auth_post.status(), StatusCode::FOUND);
-    let loc = auth_post
-        .headers()
-        .get(header::LOCATION)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    let code = loc
-        .split("code=")
-        .nth(1)
-        .unwrap()
-        .split('&')
-        .next()
-        .unwrap();
-    let tok = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/oauth/token")
-                .header(header::HOST, "nami-test.example.org")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!(
-                    "grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&client_id={client_id}&code_verifier={verifier}&resource=https%3A%2F%2Fnami-test.example.org%2Fmcp"
-                )))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(tok.status(), StatusCode::OK);
-    let tok_v: Value =
-        serde_json::from_slice(&to_bytes(tok.into_body(), usize::MAX).await.unwrap()).unwrap();
-    tok_v["access_token"].as_str().unwrap().to_string()
-}
-
-async fn mcp_rpc(app: &axum::Router, token: &str, method: &str, params: Value) -> Value {
-    let res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/mcp")
-                .header(header::HOST, "nami-test.example.org")
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::ACCEPT, "application/json")
-                .body(Body::from(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": method,
-                        "params": params
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let body: Value =
-        serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert!(body.get("error").is_none(), "MCP error: {body}");
-    body["result"].clone()
-}
-
-async fn mcp_call(app: &axum::Router, token: &str, tool: &str, args: Value) -> Value {
-    mcp_rpc(
+    mint_oauth_token_with_scope(
         app,
-        token,
-        "tools/call",
-        json!({ "name": tool, "arguments": args }),
+        "phase78-admin-pass",
+        "portfolio:read analytics:run scenario:run",
     )
     .await
 }

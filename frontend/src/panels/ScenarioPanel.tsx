@@ -1,13 +1,20 @@
 import { lazy, memo, Suspense, useRef, useState } from "react";
 import { scenarioLength } from "../scenarioInput";
 import type { RefObject } from "react";
-import { AsOfDatePicker } from "../AsOfDatePicker";
 import { ChoiceGroup } from "../ChoiceGroup";
 import type { ScenarioDraftMode } from "../holdings";
 import { useLanguage } from "../i18n";
-import type { AccessResponse, SampleScenario } from "../types";
+import type {
+  AccessResponse,
+  SampleScenario,
+  ScenarioExecutionMode,
+  WorkspaceFocusState
+} from "../types";
 
 const PresetBrowser = lazy(() => import("./PresetBrowser"));
+const AsOfDatePicker = lazy(() =>
+  import("../AsOfDatePicker").then((m) => ({ default: m.AsOfDatePicker }))
+);
 
 export const ScenarioPanel = memo(function ScenarioPanel({
   access,
@@ -25,7 +32,11 @@ export const ScenarioPanel = memo(function ScenarioPanel({
   asOfDate,
   setAsOfDate,
   latestClose,
-  textareaRef
+  textareaRef,
+  presetExecutionMode = "metered_ai",
+  onChangePresetExecutionMode,
+  workspaceFocus = null,
+  activeBookName
 }: {
   access: AccessResponse | null;
   scenarios: SampleScenario[];
@@ -43,6 +54,10 @@ export const ScenarioPanel = memo(function ScenarioPanel({
   setAsOfDate: (v: string) => void;
   latestClose: string;
   textareaRef?: RefObject<HTMLTextAreaElement>;
+  presetExecutionMode?: ScenarioExecutionMode;
+  onChangePresetExecutionMode?: (mode: ScenarioExecutionMode) => void;
+  workspaceFocus?: WorkspaceFocusState | null;
+  activeBookName?: string;
 }) {
   const { lang, ja, t } = useLanguage();
   const isAdmin = access?.access_mode === "admin";
@@ -60,6 +75,8 @@ export const ScenarioPanel = memo(function ScenarioPanel({
   const seededFrom = scenarioDraftMode === "custom" && seededName ? seededName : null;
   const { length, valid } = scenarioLength(scenarioText);
   const isAuto = scenarioDraftMode === "auto";
+  const isDeterministicPreset =
+    scenarioDraftMode === "sample" && presetExecutionMode === "deterministic_preset";
   const invalid = scenarioDraftMode === "custom" && !valid;
   const runDisabled = isRunning || (!isAuto && (invalid || !scenarioText.trim()));
   const autoChoice = "__auto__";
@@ -203,14 +220,71 @@ export const ScenarioPanel = memo(function ScenarioPanel({
           )}
         </div>
       </div>
+      {workspaceFocus ? (
+        <div
+          className="wm-mtm-bar"
+          role="status"
+          data-testid="stress-calculation-scope"
+          style={{ marginBottom: 8, fontSize: "0.78rem" }}
+        >
+          <span>
+            <strong>
+              {lang === "ja"
+                ? `選択ポジション · ${workspaceFocus.selection.ticker}${workspaceFocus.selection.accountLabel ? ` (${workspaceFocus.selection.accountLabel})` : ""}`
+                : `Selected position · ${workspaceFocus.selection.ticker}${workspaceFocus.selection.accountLabel ? ` (${workspaceFocus.selection.accountLabel})` : ""}`}
+            </strong>
+            {" — "}
+            {lang === "ja"
+              ? `ストレス計算対象はポートフォリオ全体（${activeBookName || workspaceFocus.calculationScope?.portfolioLabel || "現在のブック"}${workspaceFocus.calculationScope?.accountsLabel ? ` · ${workspaceFocus.calculationScope.accountsLabel} 合算` : ""}）です。自由記述に銘柄名を含めても単一口座には絞り込まれません。`
+              : `Whole-book stress on ${activeBookName || workspaceFocus.calculationScope?.portfolioLabel || "active portfolio"}${workspaceFocus.calculationScope?.accountsLabel ? ` (${workspaceFocus.selection.ticker} combined across ${workspaceFocus.calculationScope.accountsLabel})` : ""}. Naming a ticker in free text does not filter the engine to one account.`}
+          </span>
+        </div>
+      ) : null}
+      {scenarioDraftMode === "sample" && onChangePresetExecutionMode ? (
+        <div className="scenario-exec-mode-row">
+          <ChoiceGroup
+            ariaLabel={lang === "ja" ? "実行モード" : "Preset execution mode"}
+            className="scenario-exec-mode"
+            optionClassName="chip"
+            value={presetExecutionMode}
+            onChange={(next) => onChangePresetExecutionMode(next as ScenarioExecutionMode)}
+            options={[
+              {
+                key: "metered_ai",
+                label:
+                  lang === "ja"
+                    ? "AIナラティブ試算（未キャッシュ時AI利用）"
+                    : "AI-grounded narrative (may use service AI)",
+                title:
+                  lang === "ja"
+                    ? "キャッシュ未ヒット時はサービス側のAIを呼び出してショックと解説を生成します（利用者への直接課金はありません）"
+                    : "Calls service AI on cache miss to ground shocks and narrative (no end-user charge; cache hit is not guaranteed)"
+              },
+              {
+                key: "deterministic_preset",
+                label:
+                  lang === "ja"
+                    ? "固定ショック試算（$0・AI不使用）"
+                    : "Fixed-shock replay ($0 · No AI)",
+                title:
+                  lang === "ja"
+                    ? "サーバー側でAI呼び出しを完全に遮断し、キャッシュ済みまたは過去類似イベント中央値の固定ショックで試算します"
+                    : "Server-guaranteed zero AI calls: replays cached macro shocks or vintage-filtered historical analog medians"
+              }
+            ]}
+          />
+        </div>
+      ) : null}
       <div className="scenario-controls">
         {isAdmin ? (
-          <AsOfDatePicker
-            value={asOfDate}
-            latestClose={latestClose}
-            onChange={setAsOfDate}
-            disabled={isRunning}
-          />
+          <Suspense fallback={null}>
+            <AsOfDatePicker
+              value={asOfDate}
+              latestClose={latestClose}
+              onChange={setAsOfDate}
+              disabled={isRunning}
+            />
+          </Suspense>
         ) : null}
         <button className="primary-button" onClick={onRun} disabled={runDisabled}>
           {isRunning
@@ -219,8 +293,25 @@ export const ScenarioPanel = memo(function ScenarioPanel({
               ? lang === "ja"
                 ? "AIおまかせストレス実行"
                 : "Run AI-suggested stress"
-              : t("Run hypothetical stress")}
+              : isDeterministicPreset
+                ? lang === "ja"
+                  ? "固定ショック試算を実行 ($0)"
+                  : "Run fixed-shock replay ($0)"
+                : t("Run hypothetical stress")}
         </button>
+        <span className="meta-pill" data-testid="scenario-cost-disclosure">
+          {isDeterministicPreset
+            ? lang === "ja"
+              ? "$0 · 固定ショック試算（AI不使用・仮説）"
+              : "$0 · Fixed-shock replay (no AI · hypothetical)"
+            : scenarioDraftMode === "sample"
+              ? lang === "ja"
+                ? "未キャッシュ時はサービスAI利用 · 利用者課金なし（仮説）"
+                : "May use service AI on cache miss · no end-user charge"
+              : lang === "ja"
+                ? "サービスAI利用 · 利用者課金なし（仮説・発注なし）"
+                : "Uses service AI · no end-user charge (hypothetical)"}
+        </span>
         <span className="scenario-shortcut-hint" aria-hidden="true">
           <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd>
         </span>

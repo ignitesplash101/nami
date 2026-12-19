@@ -1,11 +1,7 @@
 import { useState } from "react";
-import { formatPercent, formatSignedCurrency } from "../charts";
+import { formatPercent, formatSignedCurrency, signedPercent } from "../charts";
 import { useLanguage } from "../i18n";
 import type { HoldingImpactModel } from "../impact";
-
-function signedPercent(value: number, digits = 2): string {
-  return `${value > 0 ? "+" : ""}${formatPercent(value, digits)}`;
-}
 
 export function HoldingImpactChart({
   model,

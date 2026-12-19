@@ -97,7 +97,7 @@ test("current frontier point keeps stress results and exported risk shares consi
   await expect(page.locator(".opt-stress-delta")).toHaveText("0.0%");
   await expect(page.locator(".opt-kpi-grid")).toContainText("Factor 70%");
   const download = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Trade sheet CSV" }).click();
+  await page.getByRole("button", { name: "Hypothetical rebalance CSV" }).click();
   const stream = await (await download).createReadStream();
   let csv = "";
   for await (const chunk of stream) csv += chunk.toString();

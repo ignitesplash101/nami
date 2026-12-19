@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { Download, FolderArchive, GitMerge, HardDrive, Trash2, Upload } from "lucide-react";
-import { formatPercent } from "../charts";
+import { signedPercent as signedPct } from "../charts";
 import { relativeTime, slugify } from "../format";
 import { useLanguage } from "../i18n";
 import {
@@ -13,11 +13,6 @@ import {
 } from "../localLibrary";
 import type { LocalSavedHorizonPath, LocalSavedScenario } from "../localLibrary";
 import type { HorizonPathResponse, ScenarioResult, ScenarioRunResponse } from "../types";
-
-function signedPct(v: number): string {
-  const clean = Math.abs(v) < 1e-6 ? 0 : v;
-  return `${clean > 0 ? "+" : ""}${formatPercent(clean, 2)}`;
-}
 
 export function LocalLibraryPanel({
   scenarios,
@@ -164,7 +159,7 @@ export function LocalLibraryPanel({
   );
 
   return (
-    <section className="result-card local-library-panel" aria-label={t("Browser saved library")}>
+    <section className="result-card hz-box" aria-label={t("Browser saved library")}>
       <div className="card-heading">
         <div>
           <p className="eyebrow">
@@ -178,7 +173,7 @@ export function LocalLibraryPanel({
               : "Save, reopen, export, and merge scenarios locally in your browser — no login or cloud database required."}
           </p>
         </div>
-        <div className="local-library-actions">
+        <div className="wm-inline-row">
           <input
             ref={fileInputRef}
             type="file"
@@ -230,15 +225,15 @@ export function LocalLibraryPanel({
         </div>
       </div>
 
-      {statusMsg ? <p className="local-lib-status">{statusMsg}</p> : null}
+      {statusMsg ? <p className="hz-status">{statusMsg}</p> : null}
       {errorMsg ? (
-        <p className="local-lib-error" role="alert">
+        <p className="wm-alert-danger" role="alert" style={{ margin: 0, fontSize: "0.82rem" }}>
           {errorMsg}
         </p>
       ) : null}
 
       {scenarios.length > 0 || horizonPaths.length > 0 ? (
-        <div className="local-lib-filters">
+        <div className="wm-inline-row">
           <input
             type="search"
             value={query}
@@ -275,7 +270,7 @@ export function LocalLibraryPanel({
       ) : null}
 
       {onMergeIntoHorizons && pickedScenarioRecords.length >= 2 ? (
-        <div className="local-merge-bar">
+        <div className="hz-status opt-head">
           <span>
             {lang === "ja"
               ? `${pickedScenarioRecords.length}件のシナリオを選択中`
@@ -293,7 +288,7 @@ export function LocalLibraryPanel({
       ) : null}
 
       {filteredScenarios.length === 0 && filteredPaths.length === 0 ? (
-        <p className="muted local-lib-empty">
+        <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
           <FolderArchive size={15} aria-hidden="true" />{" "}
           {lang === "ja"
             ? "ブラウザに保存されたシナリオはまだありません。実行結果ツールバーの「ブラウザに保存」から保存できます。"
@@ -302,7 +297,7 @@ export function LocalLibraryPanel({
       ) : null}
 
       {filteredScenarios.length > 0 ? (
-        <div className="local-lib-group">
+        <div className="opt-stack">
           <h4>
             {lang === "ja"
               ? `単一シナリオ (${filteredScenarios.length})`
@@ -314,7 +309,7 @@ export function LocalLibraryPanel({
               return (
                 <li key={item.id}>
                   <div className="saved-row-head">
-                    <div className="local-row-title-cluster">
+                    <div className="wm-inline-row" style={{ minWidth: 0 }}>
                       {onMergeIntoHorizons ? (
                         <input
                           type="checkbox"
@@ -389,7 +384,7 @@ export function LocalLibraryPanel({
       ) : null}
 
       {filteredPaths.length > 0 ? (
-        <div className="local-lib-group">
+        <div className="opt-stack">
           <h4>
             {lang === "ja"
               ? `マルチホライズン推移 (${filteredPaths.length})`
@@ -458,7 +453,7 @@ export function LocalLibraryPanel({
         </div>
       ) : null}
 
-      <p className="hint local-lib-footnote">
+      <p className="hint" style={{ margin: 0, fontSize: "0.82rem" }}>
         {lang === "ja"
           ? "注：ブラウザの履歴・サイトデータを消去するとローカル保存は失われます。長期保管やチーム共有には「JSONバックアップ」をご利用ください。"
           : "Note: Clearing browser site data removes local saves. Use Backup JSON for durable archives or sharing across devices."}

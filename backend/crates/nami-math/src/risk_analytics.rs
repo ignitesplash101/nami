@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
-use nalgebra::{DMatrix, DVector, SymmetricEigen};
+use nalgebra::{DMatrix, DVector};
 
 use nami_core::errors::{NamiError, Result};
 use nami_core::matrix::{BetaMatrix, CovarianceMatrix, TickerRegressionStats, TimeSeriesMatrix};
@@ -20,6 +20,7 @@ use crate::completion::{
     classify_plausibility_student_t, scale_covariance_for_horizon, RelativeBasis,
     DEFAULT_STUDENT_T_NU,
 };
+use crate::linalg::{build_t_matrix, symmetrize_psd};
 
 const WEEKS_PER_YEAR: f64 = 52.0;
 const MIN_EIG_FLOOR: f64 = 1e-10;
@@ -37,42 +38,6 @@ pub struct RiskAnalyticsInput<'a> {
     pub factor_returns_weekly: Option<&'a TimeSeriesMatrix>,
     pub valuation: Option<&'a PortfolioValuationResponse>,
     pub var_horizon_weeks: f64,
-}
-
-fn symmetrize_psd(m: &DMatrix<f64>, min_eig: f64) -> DMatrix<f64> {
-    let n = m.nrows();
-    if n == 0 {
-        return m.clone();
-    }
-    let sym = (m + m.transpose()) * 0.5;
-    let eig = SymmetricEigen::new(sym);
-    let mut vals = eig.eigenvalues;
-    let mut clamped = false;
-    for v in vals.iter_mut() {
-        if !v.is_finite() || *v < min_eig {
-            *v = min_eig;
-            clamped = true;
-        }
-    }
-    if !clamped {
-        return (m + m.transpose()) * 0.5;
-    }
-    let d = DMatrix::from_diagonal(&vals);
-    let recon = &eig.eigenvectors * d * eig.eigenvectors.transpose();
-    (&recon + recon.transpose()) * 0.5
-}
-
-fn build_t_matrix(factors: &[String], basis: &RelativeBasis) -> DMatrix<f64> {
-    let k = factors.len();
-    let mut t_mat = DMatrix::<f64>::identity(k, k);
-    if let Some(mkt_pos) = factors.iter().position(|f| f == &basis.market) {
-        for (i, f) in factors.iter().enumerate() {
-            if let Some(&b) = basis.loadings.get(f) {
-                t_mat[(i, mkt_pos)] -= b;
-            }
-        }
-    }
-    t_mat
 }
 
 fn align_factor_cov_1w(factors: &[String], cov_1w_abs: &CovarianceMatrix) -> DMatrix<f64> {
@@ -259,8 +224,21 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
     let mut risk_vs_capital: Vec<RiskVsCapitalPoint> = Vec::with_capacity(n);
 
     if let Some(val) = input.valuation {
-        // Parse proxy mapping for each valued position (direct ticker or "Proxy (A 73% + B 27%)").
+        // Resolve proxy weights directly from structured `risk_proxy_weights` when present,
+        // falling back to parsing legacy `risk_proxy_summary` ("Proxy (A 73% + B 27%)") only
+        // for persisted pre-Phase-82 valuations that omit structured weights.
         let parse_proxy_weights = |p: &nami_core::wealth::ValuedPosition| -> Vec<(String, f64)> {
+            if !p.risk_proxy_weights.is_empty() {
+                let structured: Vec<(String, f64)> = p
+                    .risk_proxy_weights
+                    .iter()
+                    .filter(|(_, w)| w.is_finite() && **w > 0.0)
+                    .map(|(k, w)| (k.trim().to_ascii_uppercase(), *w))
+                    .collect();
+                if !structured.is_empty() {
+                    return structured;
+                }
+            }
             let tk = p.ticker.trim().to_ascii_uppercase();
             if p.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::DirectModeled {
                 if p.asset_class.is_cash_like() {
@@ -309,7 +287,7 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
             mtm: f64,
             sector: Option<String>,
             owner: Option<String>,
-            account: Option<String>,
+            accounts: Vec<String>,
             tags: Vec<String>,
             proxy_mv: HashMap<String, f64>,
             pricing_status: Option<nami_core::wealth::PricingStatus>,
@@ -339,7 +317,7 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
                 mtm: 0.0,
                 sector: p.sector.clone(),
                 owner: p.owner_label.clone(),
-                account: p.account.clone(),
+                accounts: Vec::new(),
                 tags: Vec::new(),
                 proxy_mv: HashMap::new(),
                 pricing_status: Some(p.pricing_status),
@@ -347,6 +325,16 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
                 risk_proxy_summary: p.risk_proxy_summary.clone(),
             });
             entry.mtm += mv;
+            if let Some(acct) = p
+                .account
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !entry.accounts.iter().any(|a| a == acct) {
+                    entry.accounts.push(acct.to_string());
+                }
+            }
             // Preserve the most cautious pricing/coverage flag across lots of the same instrument.
             if p.pricing_status == nami_core::wealth::PricingStatus::Missing
                 || p.pricing_status == nami_core::wealth::PricingStatus::Stale
@@ -420,7 +408,11 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
                 mtm_reporting: Some(agg.mtm),
                 sector: agg.sector.clone(),
                 owner: agg.owner.clone(),
-                account: agg.account.clone(),
+                account: if agg.accounts.is_empty() {
+                    None
+                } else {
+                    Some(agg.accounts.join(", "))
+                },
                 tags: agg.tags.clone(),
                 pricing_status: agg.pricing_status,
                 risk_coverage_status: agg.risk_coverage_status,
@@ -731,16 +723,41 @@ fn compute_var_es(
             }
         }
         if weekly_rets.len() >= 20 {
-            weekly_rets.sort_by(|a, b| a.total_cmp(b));
             let n = weekly_rets.len();
-            let idx95 = ((0.05 * n as f64).floor() as usize).clamp(0, n - 1);
-            let idx99 = ((0.01 * n as f64).floor() as usize).clamp(0, n - 1);
-            let var_95 = (-weekly_rets[idx95]).max(0.0);
-            let es_95 =
-                (-weekly_rets[..=idx95].iter().sum::<f64>() / ((idx95 + 1) as f64)).max(var_95);
-            let var_99 = (-weekly_rets[idx99]).max(0.0);
-            let es_99 =
-                (-weekly_rets[..=idx99].iter().sum::<f64>() / ((idx99 + 1) as f64)).max(var_99);
+            // Compute empirical systematic variance so we can incorporate idiosyncratic
+            // dispersion (`sigma_h^2 - sigma_sys_h^2`) rather than understating single-name risk.
+            let mean_r = weekly_rets.iter().sum::<f64>() / (n as f64);
+            let var_sys_h = if n > 1 {
+                weekly_rets
+                    .iter()
+                    .map(|r| (r - mean_r).powi(2))
+                    .sum::<f64>()
+                    / ((n - 1) as f64)
+            } else {
+                0.0
+            };
+            let var_total_h = sigma_h * sigma_h;
+            let var_idio_h = (var_total_h - var_sys_h).max(0.0);
+            let idio_sigma_h = var_idio_h.sqrt();
+
+            weekly_rets.sort_by(|a, b| a.total_cmp(b));
+            let k95 = ((0.05 * n as f64).ceil() as usize).clamp(1, n);
+            let k99 = ((0.01 * n as f64).ceil() as usize).clamp(1, n);
+            let idx95 = k95 - 1;
+            let idx99 = k99 - 1;
+            let sys_var_95 = (-weekly_rets[idx95]).max(0.0);
+            let sys_es_95 =
+                (-weekly_rets[..k95].iter().sum::<f64>() / (k95 as f64)).max(sys_var_95);
+            let sys_var_99 = (-weekly_rets[idx99]).max(0.0);
+            let sys_es_99 =
+                (-weekly_rets[..k99].iter().sum::<f64>() / (k99 as f64)).max(sys_var_99);
+
+            // Quadrature combination of empirical systematic tail and independent Student-t5
+            // idiosyncratic tail (matches factor-only when idio_sigma_h == 0, never understates).
+            let var_95 = sys_var_95.hypot(1.561 * idio_sigma_h).min(0.99);
+            let es_95 = sys_es_95.hypot(2.240 * idio_sigma_h).max(var_95).min(0.99);
+            let var_99 = sys_var_99.hypot(2.607 * idio_sigma_h).max(var_95).min(0.99);
+            let es_99 = sys_es_99.hypot(3.450 * idio_sigma_h).max(var_99).min(0.99);
             return VarExpectedShortfall {
                 horizon_weeks,
                 var_95_pct: var_95,
@@ -847,12 +864,15 @@ pub fn compute_reverse_stress(
     }
 
     // s* = (L / (e^T Sigma e)) * Sigma * e
+    // Since s* is the unique rank-1 minimum-Mahalanobis projection along Sigma*e,
+    // its Mahalanobis norm d_maha = |L| / sqrt(e^T Sigma e) is a 1-D standardized
+    // portfolio shock (dof = 1, NOT k_eff — passing k_eff ~ 28 makes 4-5 sigma wipeouts
+    // look "typical" against F(28, 5)).
     let s_star = &sigma_e * (loss_pct / quad);
     let achieved_loss_pct = e.dot(&s_star);
     let d_maha = loss_pct.abs() / quad.sqrt();
-    let k_eff = e.iter().filter(|v| v.abs() > 1e-4).count().max(1);
     let (_tail_p, plausibility_band) =
-        classify_plausibility_student_t(d_maha, k_eff, DEFAULT_STUDENT_T_NU);
+        classify_plausibility_student_t(d_maha, 1, DEFAULT_STUDENT_T_NU);
     let plausibility_label = format!("{plausibility_band:?}").to_ascii_lowercase();
 
     let mut factor_shocks = IndexMap::with_capacity(k);
@@ -1017,5 +1037,24 @@ mod tests {
         assert!((rev.achieved_loss_reporting.unwrap() - (-15_000.0)).abs() < 1e-5);
         assert!((rev.remaining_liquid_assets.unwrap() - 65_000.0).abs() < 1e-5);
         assert!(rev.mahalanobis_distance > 0.0);
+        // 1-D rank-1 projection uses dof=1 so a ~4+ sigma wipeout is never misclassified "typical".
+        let wipeout = compute_reverse_stress(
+            "Synthetic",
+            "USD",
+            Some(100_000.0),
+            Some(80_000.0),
+            &res.factor_exposures,
+            &cov,
+            Some(-0.45),
+            None,
+            4.0,
+            &[],
+        )
+        .unwrap();
+        assert!(wipeout.mahalanobis_distance > 3.5);
+        assert_ne!(
+            wipeout.plausibility_label, "typical",
+            "4+ sigma reverse-stress wipeout must not be labeled typical"
+        );
     }
 }

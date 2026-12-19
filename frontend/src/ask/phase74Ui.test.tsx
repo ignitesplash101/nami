@@ -296,6 +296,9 @@ describe("Phase 74 Frontend Reliability, 9-Currency Sync & Heatmap Contrast", ()
       )
     );
     try {
+      // Pre-resolve the lazy AdminRiskTab chunk before render so Testing Library's
+      // findByLabelText never races Vite's cold module transform under worker load.
+      await import("../panels/AdminRiskTab");
       render(
         <LanguageProvider>
           <AdminRiskArea
@@ -381,6 +384,9 @@ describe("Phase 74 Frontend Reliability, 9-Currency Sync & Heatmap Contrast", ()
     });
     const onClose = vi.fn();
     try {
+      // Pre-resolve the lazy AdminRiskTab chunk before render so Testing Library's
+      // findByLabelText never races Vite's cold module transform under worker load.
+      await import("../panels/AdminRiskTab");
       render(
         <LanguageProvider>
           <AskNamiDock

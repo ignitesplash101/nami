@@ -17,7 +17,8 @@ import type {
   TagDefinition,
   UnifiedPortfolioSelector,
   ValuationMethod,
-  ValuedPosition
+  ValuedPosition,
+  WorkspacePositionSelection
 } from "../types";
 import {
   bulkAssignTags,
@@ -101,6 +102,34 @@ export interface AdminWealthDashboardProps {
   onOpenStress?: () => void;
   onOpenOptimize?: () => void;
   onOpenReports?: () => void;
+  onInspectInRisk?: (
+    ticker: string,
+    account?: string | null,
+    positionId?: string | null,
+    meta?: {
+      instrumentId?: string | null;
+      portfolioId?: string | null;
+      weightPct?: number | null;
+      dailyPnlText?: string | null;
+      triggerId?: string | null;
+    }
+  ) => void;
+  onStressExposure?: (
+    ticker: string,
+    account?: string | null,
+    meta?: {
+      positionId?: string | null;
+      instrumentId?: string | null;
+      portfolioId?: string | null;
+      weightPct?: number | null;
+      dailyPnlText?: string | null;
+      combinedAccountsLabel?: string | null;
+      fromRisk?: boolean;
+      triggerId?: string | null;
+    }
+  ) => void;
+  focusedTicker?: string | null;
+  focusedSelection?: WorkspacePositionSelection | null;
 }
 
 export function AdminWealthDashboard({
@@ -109,7 +138,6 @@ export function AdminWealthDashboard({
   valuationBusy,
   valuationError,
   reportingCurrency,
-  onChangeCurrency,
   onRefreshValuation,
   activeSavedPortfolio,
   activeGroup,
@@ -123,9 +151,10 @@ export function AdminWealthDashboard({
   manualFxOverrides = {},
   onChangeManualFx,
   onOpenVarStudio,
-  onOpenStress,
-  onOpenOptimize,
-  onOpenReports
+  onInspectInRisk,
+  onStressExposure,
+  focusedTicker,
+  focusedSelection
 }: AdminWealthDashboardProps) {
   const { lang } = useLanguage();
   const [view, setView] = useState<WealthViewKey>("holdings");
@@ -164,7 +193,7 @@ export function AdminWealthDashboard({
   const [tableGroupMode, setTableGroupMode] = useState<TableGroupMode>("flat");
   const [showVarCols, setShowVarCols] = useState(false);
   const [showImportTags, setShowImportTags] = useState(false);
-  const [waterfallMode, setWaterfallMode] = useState<"daily" | "account_recon">("account_recon");
+  const [heroChartMode, setHeroChartMode] = useState<"daily_bridge" | "treemap" | "account_recon">("daily_bridge");
   const [varHorizonWeeks, setVarHorizonWeeks] = useState<1 | 4>(1);
   const [holdingsRisk, setHoldingsRisk] = useState<RiskAnalyticsResponse | null>(null);
   const [holdingsRiskBusy, setHoldingsRiskBusy] = useState(false);
@@ -185,11 +214,22 @@ export function AdminWealthDashboard({
     loadTagCatalog();
   }, [loadTagCatalog]);
 
-  // Clear stale position-level risk metrics immediately whenever the active scope changes.
+  // Clear stale position-level risk metrics, bulk checkboxes & inspector immediately on scope change.
   useEffect(() => {
     setHoldingsRisk(null);
     setSelectedPos(null);
+    setSelectedKeys([]);
   }, [selectorSig]);
+
+  // Sync exact focused position when returning from Risk/Stress or navigating Back/Forward (e.g. A -> B same ticker).
+  const focusedPosId = focusedSelection?.positionId ?? null;
+  useEffect(() => {
+    if (!focusedPosId || !valuation) return;
+    const match = (valuation.positions ?? []).find((p) => p.position_id === focusedPosId);
+    if (match) {
+      setSelectedPos((prev) => (prev?.position_id === match.position_id ? prev : match));
+    }
+  }, [focusedPosId, valuation]);
 
   useEffect(() => {
     if (!showVarCols) return;
@@ -872,41 +912,28 @@ export function AdminWealthDashboard({
       aria-label={lang === "ja" ? "管理者 MTM ポートフォリオ・ワークスペース" : "Admin MTM Portfolio Workspace"}
       style={{ marginBottom: 18 }}
     >
-      <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+      <div className="wm-inline-row ov-head">
         <div>
-          <span className="eyebrow">
-            {lang === "ja"
-              ? "管理者専用 · ライブ多通貨 MTM 評価 & 資産管理"
-              : "Admin · Live Multicurrency MTM & Multi-Asset Workspace"}
-          </span>
-          <h3 style={{ margin: "2px 0 0" }}>{title}</h3>
+          <h3>{title}</h3>
+          {valuation ? (
+            <span className="muted">
+              {lang === "ja" ? "時価基準" : "Close"}{" "}
+              <code>{valuation.run_manifest?.effective_pricing_date || valuation.as_of_date}</code>
+              {valuation.run_manifest?.effective_fx_date
+                ? ` · FX ${valuation.run_manifest.effective_fx_date}`
+                : ""}
+              {" · "}
+              {positions.length} {lang === "ja" ? "明細" : "positions"}
+              {(() => {
+                const uniqueCount = new Set(positions.map((p) => p.ticker.toUpperCase())).size;
+                return uniqueCount !== positions.length
+                  ? ` (${uniqueCount} ${lang === "ja" ? "固有銘柄" : "unique"})`
+                  : "";
+              })()}
+            </span>
+          ) : null}
         </div>
         <div className="wm-inline-row">
-          <select
-            aria-label={lang === "ja" ? "評価通貨" : "Reporting currency"}
-            value={reportingCurrency}
-            onChange={(e) => onChangeCurrency(e.target.value as AdminReportingCurrency)}
-          >
-            {ADMIN_CURRENCIES.map((code) => (
-              <option key={code} value={code}>
-                {code}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className={`wm-tab${unitMode === "amt" ? " is-active" : ""}`}
-            onClick={() => setUnitMode("amt")}
-          >
-            {ccy}
-          </button>
-          <button
-            type="button"
-            className={`wm-tab${unitMode === "pct" ? " is-active" : ""}`}
-            onClick={() => setUnitMode("pct")}
-          >
-            %
-          </button>
           <button
             type="button"
             className="ghost-button"
@@ -920,7 +947,7 @@ export function AdminWealthDashboard({
             disabled={reportBusy}
             onClick={() => void handleDownloadReport()}
           >
-            <Download size={14} /> {lang === "ja" ? "月次レポート" : "Report"}
+            <Download size={14} /> {lang === "ja" ? "レポート" : "Report"}
           </button>
           <button
             type="button"
@@ -928,7 +955,7 @@ export function AdminWealthDashboard({
             disabled={valuationBusy}
             onClick={onRefreshValuation}
           >
-            <RefreshCw size={14} /> {valuationBusy ? "…" : lang === "ja" ? "時価更新" : "Refresh MTM"}
+            <RefreshCw size={14} /> {valuationBusy ? "…" : lang === "ja" ? "更新" : "Refresh"}
           </button>
         </div>
       </div>
@@ -1064,106 +1091,77 @@ export function AdminWealthDashboard({
         </div>
       ) : null}
 
-      {/* Core MTM KPI Strip */}
+      {/* Editorial Hero Strip: NAV + Daily Move + Key Facts */}
       {valuation ? (
-        <div className="wm-strip">
-          <div className="wm-kpi">
-            <span className="wm-kpi-label">{lang === "ja" ? "時価純資産 (MTM NAV)" : "MTM Net Assets (NAV)"}</span>
-            <span className="wm-kpi-val">{fmtMoney(valuation.nav, ccy)}</span>
-            <span className="wm-kpi-sub">
-              {lang === "ja" ? "総資産" : "Gross"}: {fmtMoney(valuation.gross_assets, ccy, true)}
-              {valuation.total_liabilities > 0
-                ? ` · Liab: ${fmtMoney(valuation.total_liabilities, ccy, true)}`
-                : ""}
+        <div className="ov-hero">
+          <div>
+            <span>
+              {lang === "ja" ? "時価純資産 (NAV)" : "Net asset value"}
             </span>
-          </div>
-          <div className="wm-kpi">
-            <span className="wm-kpi-label">{lang === "ja" ? "当日損益 (市場 + 為替)" : "Daily MTM Move"}</span>
-            <span className={`wm-kpi-val ${(valuation.daily_pnl ?? 0) >= 0 ? "up" : "down"}`}>
-              {unitMode === "amt"
-                ? fmtSignedMoney(valuation.daily_pnl, ccy)
-                : fmtPct(valuation.daily_return_pct, 2, true)}
-            </span>
-            <span className="wm-kpi-sub">
-              {unitMode === "amt"
-                ? `${fmtPct(valuation.daily_return_pct, 2, true)} · Mkt ${fmtSignedMoney(valuation.daily_local_pnl, ccy, true)} · FX ${fmtSignedMoney(valuation.daily_fx_pnl, ccy, true)}${valuation.daily_cross_pnl != null && Math.abs(valuation.daily_cross_pnl) >= 1 ? ` · Cross ${fmtSignedMoney(valuation.daily_cross_pnl, ccy, true)}` : ""}`
-                : `Mkt ${fmtSignedMoney(valuation.daily_local_pnl, ccy, true)} · FX ${fmtSignedMoney(valuation.daily_fx_pnl, ccy, true)}`}
-            </span>
-          </div>
-          <div className="wm-kpi">
-            <span className="wm-kpi-label">{lang === "ja" ? "評価損益" : "Unrealized P&L"}</span>
-            <span className={`wm-kpi-val ${(valuation.unrealized_pnl ?? 0) >= 0 ? "up" : "down"}`}>
-              {valuation.unrealized_pnl != null ? fmtSignedMoney(valuation.unrealized_pnl, ccy) : "—"}
-            </span>
-            <span className="wm-kpi-sub">
-              {valuation.total_cost_basis != null
-                ? `${lang === "ja" ? "取得原価" : "Cost"}: ${fmtMoney(valuation.total_cost_basis, ccy, true)}`
-                : lang === "ja"
-                  ? "取得価格を設定すると算出"
-                  : "Add avg cost to track"}
-            </span>
-          </div>
-          <div className="wm-kpi">
-            <span className="wm-kpi-label">{lang === "ja" ? "現金・流動性" : "Cash & Liquidity"}</span>
-            <span className="wm-kpi-val">
-              {fmtMoney(valuation.liquidity.immediate_cash + valuation.liquidity.cash_equivalents, ccy)}
-            </span>
-            <span className="wm-kpi-sub">
-              {lang === "ja" ? "即時" : "Immed"}{" "}
-              {fmtPct(
-                valuation.gross_assets > 0
-                  ? (valuation.liquidity.immediate_cash + valuation.liquidity.cash_equivalents) /
-                      valuation.gross_assets
-                  : 0,
-                1
-              )}{" "}
-              · {lang === "ja" ? "流動" : "Liquid"}{" "}
-              {fmtPct(
-                valuation.gross_assets > 0
-                  ? (valuation.liquidity.immediate_cash +
-                      valuation.liquidity.cash_equivalents +
-                      valuation.liquidity.liquid_investments) /
-                      valuation.gross_assets
-                  : 0,
-                0
-              )}{" "}
-              · {lang === "ja" ? "年金" : "Retire"}{" "}
-              {fmtMoney(valuation.liquidity.retirement_assets, ccy, true)}
-            </span>
-          </div>
-          <div className="wm-kpi">
-            <span className="wm-kpi-label">{lang === "ja" ? "時価 / リスクカバー率" : "Pricing & Risk Coverage"}</span>
-            <span className="wm-kpi-val">
-              {fmtCoveragePct(
-                valuation.coverage.directly_priced_weight +
-                  valuation.coverage.manually_valued_weight +
-                  valuation.coverage.cash_par_weight
-              )}{" "}
-              / {fmtCoveragePct(valuation.coverage.direct_modeled_weight + valuation.coverage.proxy_modeled_weight)}
-            </span>
-            <span className="wm-kpi-sub">
-              {valuation.coverage.directly_priced_count} live · {valuation.coverage.manually_valued_count} manual ·{" "}
-              {fmtCoveragePct(valuation.coverage.proxy_modeled_weight)} proxy
-              {(valuation.coverage.unknown_value_count ?? 0) > 0
-                ? ` · ${valuation.coverage.unknown_value_count} unknown`
-                : ""}
-            </span>
-          </div>
-          {topConcentration.top1 ? (
-            <div className="wm-kpi">
-              <span className="wm-kpi-label">
-                {lang === "ja" ? "最大集中銘柄 (Top 5)" : "Top Concentration"}
-              </span>
-              <span className="wm-kpi-val">
-                <code>{topConcentration.top1.ticker}</code>{" "}
-                {fmtPct(topConcentration.top1.weight_gross, 1)}
-              </span>
-              <span className="wm-kpi-sub">
-                Top 5: {fmtPct(topConcentration.top5Wt, 1)} · {topConcentration.count}{" "}
-                {lang === "ja" ? "銘柄" : "holdings"}
+            <div>
+              <strong>{fmtMoney(valuation.nav, ccy)}</strong>
+              <span className={(valuation.daily_pnl ?? 0) >= 0 ? "up" : "down"}>
+                {fmtSignedMoney(valuation.daily_pnl, ccy)}{" "}
+                <small>({fmtPct(valuation.daily_return_pct, 2, true)})</small>
               </span>
             </div>
-          ) : null}
+            <p className="muted">
+              {lang === "ja" ? "1営業日終値比較" : "1D close move"}:{" "}
+              {lang === "ja" ? "市場" : "Price"} {fmtSignedMoney(valuation.daily_local_pnl, ccy, true)}
+              {" · "}FX {fmtSignedMoney(valuation.daily_fx_pnl, ccy, true)}
+              {valuation.daily_cross_pnl != null && Math.abs(valuation.daily_cross_pnl) >= 1
+                ? ` · ${lang === "ja" ? "交差" : "Cross"} ${fmtSignedMoney(valuation.daily_cross_pnl, ccy, true)}`
+                : ""}
+              {valuation.total_liabilities > 0
+                ? ` · ${lang === "ja" ? "負債" : "Liabilities"} ${fmtMoney(valuation.total_liabilities, ccy, true)}`
+                : ""}
+            </p>
+          </div>
+          <dl>
+            <div>
+              <dt>{lang === "ja" ? "評価損益" : "Unrealized"}</dt>
+              <dd className={(valuation.unrealized_pnl ?? 0) >= 0 ? "up" : "down"}>
+                {valuation.unrealized_pnl != null ? fmtSignedMoney(valuation.unrealized_pnl, ccy, true) : "—"}
+              </dd>
+            </div>
+            <div>
+              <dt>{lang === "ja" ? "現金・流動性" : "Cash"}</dt>
+              <dd>
+                {fmtMoney(valuation.liquidity.immediate_cash + valuation.liquidity.cash_equivalents, ccy, true)}
+                <span className="muted">
+                  {" "}
+                  (
+                  {fmtPct(
+                    valuation.gross_assets > 0
+                      ? (valuation.liquidity.immediate_cash + valuation.liquidity.cash_equivalents) /
+                          valuation.gross_assets
+                      : 0,
+                    1
+                  )}
+                  )
+                </span>
+              </dd>
+            </div>
+            <div>
+              <dt>{lang === "ja" ? "時価 / モデル" : "Priced / Modeled"}</dt>
+              <dd>
+                {fmtCoveragePct(
+                  valuation.coverage.directly_priced_weight +
+                    valuation.coverage.manually_valued_weight +
+                    valuation.coverage.cash_par_weight
+                )}{" "}
+                / {fmtCoveragePct(valuation.coverage.direct_modeled_weight + valuation.coverage.proxy_modeled_weight)}
+              </dd>
+            </div>
+            {topConcentration.top1 ? (
+              <div>
+                <dt>{lang === "ja" ? "最大集中" : "Largest"}</dt>
+                <dd>
+                  <code>{topConcentration.top1.ticker}</code> {fmtPct(topConcentration.top1.weight_gross, 1)}
+                </dd>
+              </div>
+            ) : null}
+          </dl>
         </div>
       ) : null}
 
@@ -1187,67 +1185,11 @@ export function AdminWealthDashboard({
         </div>
       ) : null}
 
-      {/* Valuation Basis (RunManifest) & Accounting/Coverage Reconciliation Strip */}
-      {valuation ? (
-        <div className="wm-mtm-bar" style={{ marginBottom: 12, fontSize: "0.76rem" }} aria-label="Valuation basis and reconciliation">
-          <span>
-            {lang === "ja" ? "時価基準日" : "Pricing close"}:{" "}
-            <code>{valuation.run_manifest?.effective_pricing_date || valuation.as_of_date}</code>
-          </span>
-          {valuation.run_manifest?.effective_fx_date ? (
-            <span>
-              {lang === "ja" ? "FX基準日" : "FX close"}:{" "}
-              <code>{valuation.run_manifest.effective_fx_date}</code>
-            </span>
-          ) : null}
-          {valuation.run_manifest?.holdings_basis ? (
-            <span>
-              {lang === "ja" ? "保有基準" : "Holdings"}:{" "}
-              <strong>
-                {valuation.run_manifest.holdings_basis === "current_units_revalued_historically"
-                  ? lang === "ja"
-                    ? "現保有数量の過去再評価"
-                    : "Current units revalued historically"
-                  : valuation.run_manifest.holdings_basis === "historical_snapshot_holdings"
-                    ? lang === "ja"
-                      ? "過去スナップショット保有"
-                      : "Historical snapshot"
-                    : lang === "ja"
-                      ? "ライブ保有数量"
-                      : "Live holdings"}
-              </strong>
-            </span>
-          ) : null}
-          {valuation.coverage.tradable_value_reporting != null ? (
-            <span>
-              {lang === "ja" ? "売買可能額" : "Tradable"}:{" "}
-              <strong>{fmtMoney(valuation.coverage.tradable_value_reporting, ccy, true)}</strong>
-            </span>
-          ) : null}
-          {(valuation.coverage.ring_fenced_cash_reporting ?? 0) > 0 ? (
-            <span>
-              {lang === "ja" ? "制限・年金現金" : "Ring-fenced cash"}:{" "}
-              <strong>{fmtMoney(valuation.coverage.ring_fenced_cash_reporting, ccy, true)}</strong>
-            </span>
-          ) : null}
-          <span>
-            {lang === "ja" ? "未モデル" : "Unmodeled"}:{" "}
-            <strong className={valuation.coverage.unmodeled_weight > 0.05 ? "down" : ""}>
-              {fmtPct(valuation.coverage.unmodeled_weight, 1)}
-            </strong>
-          </span>
-          {valuation.coverage.coverage_denominator_basis ? (
-            <span className="muted">
-              ({lang === "ja" ? "分母" : "Basis"}:{" "}
-              {valuation.coverage.coverage_denominator_basis.startsWith(
-                "gross_valued_assets_excluding_unknown_value"
-              )
-                ? lang === "ja"
-                  ? "評価済み総資産（評価不明・負債除く）"
-                  : "Gross valued assets (excl. unknown & liabilities)"
-                : valuation.coverage.coverage_denominator_basis.replace(/_/g, " ")})
-            </span>
-          ) : null}
+      {valuation &&
+      ((valuation.coverage.unknown_value_count ?? 0) > 0 ||
+        (valuation.run_manifest?.affected_instruments &&
+          valuation.run_manifest.affected_instruments.length > 0)) ? (
+        <div className="wm-mtm-bar" style={{ marginBottom: 10, fontSize: "0.76rem" }} aria-label="Valuation basis warnings">
           {(valuation.coverage.unknown_value_count ?? 0) > 0 ? (
             <span className="wm-tag-pill down" role="status">
               ! {valuation.coverage.unknown_value_count}{" "}
@@ -1256,7 +1198,7 @@ export function AdminWealthDashboard({
           ) : null}
           {valuation.run_manifest?.affected_instruments &&
           valuation.run_manifest.affected_instruments.length > 0 ? (
-            <details style={{ width: "100%", marginTop: 4 }}>
+            <details>
               <summary className="down" style={{ cursor: "pointer", fontSize: "0.75rem" }}>
                 ! {valuation.run_manifest.affected_instruments.length}{" "}
                 {lang === "ja" ? "件の遅延/欠損マーク銘柄を確認" : "stale or missing mark instrument(s)"}
@@ -1274,270 +1216,296 @@ export function AdminWealthDashboard({
       ) : null}
 
       {/* Admin Workspace Sub-Navigation */}
-      <div className="wm-inline-row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 14, gap: 8 }}>
-        <div className="wm-tabs" role="tablist" aria-label="Admin wealth views" style={{ marginBottom: 0 }}>
-          {(
-            [
-              ["holdings", lang === "ja" ? "保有・MTM・ヒートマップ" : "Holdings & MTM"],
-              ["performance", lang === "ja" ? "パフォーマンス・取引台帳" : "Performance & Ledger"],
-              ["risk", lang === "ja" ? "リスク寄与・逆ストレス" : "Risk Drivers"],
-              ["whatif", lang === "ja" ? "What-If シミュレーター" : "What-If"]
-            ] as Array<[WealthViewKey, string]>
-          ).map(([k, label]) => (
-            <button
-              key={k}
-              type="button"
-              role="tab"
-              aria-selected={view === k}
-              className={`wm-tab${view === k ? " is-active" : ""}`}
-              onClick={() => setView(k)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        <div className="wm-inline-row" style={{ gap: 6 }}>
-          {onOpenVarStudio ? (
-            <button type="button" className="ghost-button" onClick={onOpenVarStudio}>
-              {lang === "ja" ? "リスク・VaR →" : "View risk drivers & VaR →"}
-            </button>
-          ) : null}
-          {onOpenStress ? (
-            <button type="button" className="ghost-button" onClick={onOpenStress}>
-              {lang === "ja" ? "ストレス分析 →" : "Run stress →"}
-            </button>
-          ) : null}
-          {onOpenOptimize ? (
-            <button type="button" className="ghost-button" onClick={onOpenOptimize}>
-              {lang === "ja" ? "最適化 →" : "Optimize →"}
-            </button>
-          ) : null}
-          {onOpenReports ? (
-            <button type="button" className="ghost-button" onClick={onOpenReports}>
-              {lang === "ja" ? "レポート →" : "Reports →"}
-            </button>
-          ) : null}
-        </div>
+      <div className="wm-tabs" role="tablist" aria-label="Admin wealth views" style={{ marginBottom: 14 }}>
+        {(
+          [
+            ["holdings", lang === "ja" ? "保有・MTM" : "Holdings & MTM"],
+            ["performance", lang === "ja" ? "パフォーマンス・取引台帳" : "Performance & Ledger"],
+            ["risk", lang === "ja" ? "リスク寄与・逆ストレス" : "Risk Drivers"],
+            ["whatif", lang === "ja" ? "What-If シミュレーター" : "What-If"]
+          ] as Array<[WealthViewKey, string]>
+        ).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            role="tab"
+            aria-selected={view === k}
+            className={`wm-tab${view === k ? " is-active" : ""}`}
+            onClick={() => setView(k)}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
       {view === "holdings" && valuation ? (
         <>
-          {/* Compact Allocation & Liquidity Stacked Bar */}
-          {allocBarSegments.length > 0 ? (
-            <div className="wm-drawer-box" style={{ marginTop: 0, marginBottom: 12, padding: "10px 12px" }}>
-              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
-                <strong style={{ fontSize: "0.82rem" }}>
-                  {lang === "ja" ? "資本配分・流動性バー" : "Capital Allocation & Liquidity Breakdown"}
-                </strong>
-                <div className="wm-inline-row" style={{ gap: 4 }}>
-                  {(
-                    [
-                      ["liquidity", lang === "ja" ? "流動性" : "Liquidity"],
-                      ["asset_class", lang === "ja" ? "資産クラス" : "Asset Class"],
-                      ["currency", lang === "ja" ? "通貨" : "Currency"],
-                      ["owner", lang === "ja" ? "名義" : "Owner"]
-                    ] as Array<[AllocBarMode, string]>
-                  ).map(([k, lbl]) => (
-                    <button
-                      key={k}
-                      type="button"
-                      className={`wm-tab${allocBarMode === k ? " is-active" : ""}`}
-                      style={{ padding: "3px 9px", fontSize: "0.74rem" }}
-                      onClick={() => setAllocBarMode(k)}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <svg
-                className="wm-svg"
-                style={{ border: "none", background: "transparent" }}
-                viewBox="0 0 680 22"
-                role="img"
-                aria-label="Capital allocation bar"
-              >
-                {(() => {
-                  let cursor = 0;
-                  const toneFill = (tone: string) =>
-                    tone === "up"
-                      ? "var(--up)"
-                      : tone === "warn"
-                        ? "var(--warn)"
-                        : tone === "accent2"
-                          ? "var(--accent-2)"
-                          : tone === "down"
-                            ? "var(--down)"
-                            : tone === "muted"
-                              ? "var(--muted)"
-                              : "var(--accent)";
-                  return allocBarSegments.map((seg, i) => {
-                    const w = Math.max(4, seg.pct * 680);
-                    const x = cursor;
-                    cursor += w;
-                    return (
-                      <g key={seg.key}>
-                        <rect
-                          x={x + (i > 0 ? 1.5 : 0)}
-                          y={2}
-                          width={Math.max(2, w - (i > 0 ? 1.5 : 0))}
-                          height={18}
-                          rx={3}
-                          fill={toneFill(seg.tone)}
-                          opacity={0.85}
-                        >
-                          <title>
-                            {seg.key}: {fmtMoney(seg.value, ccy)} ({fmtPct(seg.pct, 1)})
-                          </title>
-                        </rect>
-                      </g>
-                    );
-                  });
-                })()}
-              </svg>
-              <div className="wm-inline-row" style={{ marginTop: 6, gap: 10, fontSize: "0.75rem" }}>
-                {allocBarSegments.map((seg) => {
-                  const dotColor =
-                    seg.tone === "up"
-                      ? "var(--up)"
-                      : seg.tone === "warn"
-                        ? "var(--warn)"
-                        : seg.tone === "accent2"
-                          ? "var(--accent-2)"
-                          : seg.tone === "down"
-                            ? "var(--down)"
-                            : seg.tone === "muted"
-                              ? "var(--muted)"
-                              : "var(--accent)";
-                  return (
-                    <span key={seg.key} className="wm-inline-row" style={{ gap: 5 }}>
-                      <span className="wm-tag-dot" style={{ background: dotColor }} />
-                      <span>{seg.key}:</span>
-                      <strong>{fmtPct(seg.pct, 1)}</strong>
-                      <span className="muted">({fmtMoney(seg.value, ccy, true)})</span>
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
-
-          {/* Treemap + Daily P&L Waterfall */}
-          <div className="wm-grid-2">
-            <div>
-              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+          {/* Primary Top-Half Grid: Daily Move Bridge (or Treemap/Accounts) + Ranked Top Drivers */}
+          <div className="ov-grid">
+            <div className="wm-kpi">
+              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
                 <strong style={{ fontSize: "0.86rem" }}>
-                  {lang === "ja" ? "保有時価ツリーマップ" : "Interactive Holdings Treemap"}
-                </strong>
-                <div className="wm-inline-row">
-                  <select
-                    aria-label="Treemap group by"
-                    value={groupBy}
-                    onChange={(e) => setGroupBy(e.target.value as TreemapGroupBy)}
-                  >
-                    <option value="position">{lang === "ja" ? "銘柄別" : "By Position"}</option>
-                    <option value="asset_class">{lang === "ja" ? "資産クラス" : "By Asset Class"}</option>
-                    <option value="sector">{lang === "ja" ? "セクター" : "By Sector"}</option>
-                    <option value="currency">{lang === "ja" ? "通貨" : "By Currency"}</option>
-                    <option value="account">{lang === "ja" ? "口座" : "By Account"}</option>
-                    <option value="owner">{lang === "ja" ? "名義" : "By Owner"}</option>
-                    <option value="tag">{lang === "ja" ? "タグ・テーマ別" : "By Tag / Theme"}</option>
-                  </select>
-                  <select
-                    aria-label="Treemap color mode"
-                    value={colorMode}
-                    onChange={(e) => setColorMode(e.target.value as TreemapColorMode)}
-                  >
-                    <option value="daily">{lang === "ja" ? "色: 当日騰落" : "Color: Daily %"}</option>
-                    <option value="unrealized">{lang === "ja" ? "色: 評価損益" : "Color: Unrealized"}</option>
-                    <option value="weight">{lang === "ja" ? "色: 構成比" : "Color: Weight"}</option>
-                  </select>
-                </div>
-              </div>
-              <svg className="wm-svg" viewBox="0 0 640 230" role="img" aria-label="Holdings Treemap">
-                {treemapRects.map((rect) => {
-                  const fill =
-                    colorMode === "weight"
-                      ? "color-mix(in srgb, var(--accent) 26%, var(--surface))"
-                      : rect.metric > 0.0005
-                        ? `color-mix(in srgb, var(--up-text) ${Math.min(55, 16 + Math.round(Math.abs(rect.metric) * 700))}%, var(--surface))`
-                        : rect.metric < -0.0005
-                          ? `color-mix(in srgb, var(--down-text) ${Math.min(55, 16 + Math.round(Math.abs(rect.metric) * 700))}%, var(--surface))`
-                          : "var(--surface-2)";
-                  return (
-                    <g
-                      key={rect.id}
-                      style={{ cursor: "pointer" }}
-                      onClick={() => {
-                        const match = positions.find((p) => p.position_id === rect.id);
-                        if (match) openPositionInspector(match);
-                        else if (groupBy === "tag") {
-                          setFilterTag(rect.id === "Untagged" ? "__untagged__" : rect.id);
-                        }
-                      }}
-                    >
-                      <rect
-                        x={rect.x + 1}
-                        y={rect.y + 1}
-                        width={Math.max(1, rect.w - 2)}
-                        height={Math.max(1, rect.h - 2)}
-                        rx={4}
-                        fill={fill}
-                        stroke="var(--line-strong)"
-                        strokeWidth={1}
-                      >
-                        <title>
-                          {rect.label}: {rect.sublabel} ({fmtPct(rect.metric, 2, colorMode !== "weight")})
-                        </title>
-                      </rect>
-                      {rect.w > 54 && rect.h > 28 ? (
-                        <text x={rect.x + 6} y={rect.y + 15} fontSize={11} fontWeight={600} fill="var(--text)">
-                          {rect.label.slice(0, Math.floor(rect.w / 7.5))}
-                        </text>
-                      ) : null}
-                      {rect.w > 64 && rect.h > 44 ? (
-                        <text x={rect.x + 6} y={rect.y + 29} fontSize={9.5} fill="var(--text-2)">
-                          {rect.sublabel} · {fmtPct(rect.metric, 1, colorMode !== "weight")}
-                        </text>
-                      ) : null}
-                    </g>
-                  );
-                })}
-              </svg>
-            </div>
-
-            {/* Account-Level Reconciliation Waterfall OR Daily P&L Waterfall */}
-            <div>
-              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
-                <strong style={{ fontSize: "0.86rem" }}>
-                  {waterfallMode === "account_recon"
+                  {heroChartMode === "daily_bridge"
                     ? lang === "ja"
-                      ? "口座別 資産・負債リコンシリエーション"
-                      : "Account-Level Balance Sheet Reconciliation Waterfall"
-                    : lang === "ja"
-                      ? "当日損益寄与ウォーターフォール (上位銘柄)"
-                      : "Daily P&L Contribution Waterfall"}
+                      ? "当日損益の寄与ブリッジ (1営業日終値)"
+                      : "Daily Move Attribution Bridge (1D close)"
+                    : heroChartMode === "treemap"
+                      ? lang === "ja"
+                        ? "保有時価ツリーマップ"
+                        : "Holdings Treemap"
+                      : lang === "ja"
+                        ? "口座別 資産・負債リコンシリエーション"
+                        : "Accounts → Net Assets Bridge"}
                 </strong>
                 <div className="wm-inline-row" style={{ gap: 4 }}>
                   <button
                     type="button"
-                    className={`wm-tab${waterfallMode === "account_recon" ? " is-active" : ""}`}
-                    style={{ padding: "2px 8px", fontSize: "0.72rem" }}
-                    onClick={() => setWaterfallMode("account_recon")}
+                    className={`wm-tab${heroChartMode === "daily_bridge" ? " is-active" : ""}`}
+                    onClick={() => setHeroChartMode("daily_bridge")}
                   >
-                    {lang === "ja" ? "口座別残高" : "Accounts → Net"}
+                    {lang === "ja" ? "当日損益" : "Daily move"}
                   </button>
                   <button
                     type="button"
-                    className={`wm-tab${waterfallMode === "daily" ? " is-active" : ""}`}
-                    style={{ padding: "2px 8px", fontSize: "0.72rem" }}
-                    onClick={() => setWaterfallMode("daily")}
+                    className={`wm-tab${heroChartMode === "treemap" ? " is-active" : ""}`}
+                    onClick={() => setHeroChartMode("treemap")}
                   >
-                    {lang === "ja" ? "当日損益" : "Daily P&L"}
+                    {lang === "ja" ? "マップ" : "Holdings map"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`wm-tab${heroChartMode === "account_recon" ? " is-active" : ""}`}
+                    onClick={() => setHeroChartMode("account_recon")}
+                  >
+                    {lang === "ja" ? "口座別" : "Accounts"}
                   </button>
                 </div>
               </div>
-              {waterfallMode === "account_recon" ? (
+
+              {heroChartMode === "daily_bridge" ? (
+                waterfallRows.length > 0 ? (
+                  (() => {
+                    const topRows = waterfallRows.slice(0, 7);
+                    const tickerCounts = new Map<string, number>();
+                    for (const r of topRows) {
+                      const tk = r.ticker.toUpperCase();
+                      tickerCounts.set(tk, (tickerCounts.get(tk) ?? 0) + 1);
+                    }
+                    const topSum = topRows.reduce((acc, r) => acc + (r.daily_pnl_reporting ?? 0), 0);
+                    const totalPnl = valuation.daily_pnl ?? topSum;
+                    const residual = totalPnl - topSum;
+                    const items: Array<{ key: string; label: string; value: number; pos?: ValuedPosition; isTotal?: boolean }> =
+                      topRows.map((p) => {
+                        const dup = (tickerCounts.get(p.ticker.toUpperCase()) ?? 0) > 1;
+                        const acctShort = (p.account || p.portfolio_name || "").replace(/^Account\s+/i, "Acct ");
+                        return {
+                          key: p.position_id,
+                          label: dup && acctShort ? `${p.ticker} (${acctShort})` : p.ticker,
+                          value: p.daily_pnl_reporting ?? 0,
+                          pos: p
+                        };
+                      });
+                    if (Math.abs(residual) >= 1) {
+                      items.push({
+                        key: "__other_daily__",
+                        label: lang === "ja" ? "その他・残差" : "Other / FX",
+                        value: residual
+                      });
+                    }
+                    items.push({
+                      key: "__total_daily__",
+                      label: lang === "ja" ? "合計" : "Total",
+                      value: totalPnl,
+                      isTotal: true
+                    });
+                    const maxAbs = Math.max(1, ...items.map((r) => Math.abs(r.value)));
+                    const W = 540;
+                    const rowH = 24;
+                    const H = Math.max(168, items.length * rowH + 22);
+                    const padL = 114;
+                    const padR = 90;
+                    const mid = padL + (W - padL - padR) / 2;
+                    const halfSpan = (W - padL - padR) / 2 - 6;
+                    return (
+                      <svg
+                        className="wm-svg"
+                        viewBox={`0 0 ${W} ${H}`}
+                        role="img"
+                        aria-label={lang === "ja" ? "当日損益寄与ブリッジ" : "Daily move attribution bridge"}
+                      >
+                        <line x1={mid} y1={8} x2={mid} y2={H - 10} stroke="var(--line-strong)" />
+                        <text x={mid} y={H - 1} fontSize={8.5} fill="var(--muted)" textAnchor="middle">
+                          0
+                        </text>
+                        {items.map((item, idx) => {
+                          const y = 10 + idx * rowH;
+                          const barW = Math.max(2, (Math.abs(item.value) / maxAbs) * halfSpan);
+                          const x = item.value >= 0 ? mid : mid - barW;
+                          const isSelected = Boolean(
+                            item.pos &&
+                              (selectedPos?.position_id === item.pos.position_id ||
+                                (focusedPosId
+                                  ? item.pos.position_id === focusedPosId
+                                  : Boolean(
+                                      focusedTicker &&
+                                        item.pos.ticker.toUpperCase() === focusedTicker.toUpperCase()
+                                    )))
+                          );
+                          const fill = item.isTotal
+                            ? "var(--accent)"
+                            : item.value >= 0
+                              ? "var(--up-text)"
+                              : "var(--down-text)";
+                          return (
+                            <g
+                              key={item.key}
+                              style={{ cursor: item.pos ? "pointer" : "default" }}
+                              onClick={() => item.pos && openPositionInspector(item.pos)}
+                            >
+                              {item.isTotal ? (
+                                <line
+                                  x1={padL}
+                                  y1={y - 2}
+                                  x2={W - padR}
+                                  y2={y - 2}
+                                  stroke="var(--line)"
+                                  strokeDasharray="3 3"
+                                />
+                              ) : null}
+                              <text
+                                x={padL - 8}
+                                y={y + 13}
+                                fontSize={10}
+                                fontWeight={item.isTotal || isSelected ? 700 : 500}
+                                fill="var(--text)"
+                                textAnchor="end"
+                              >
+                                {item.label.slice(0, 16)}
+                              </text>
+                              <rect
+                                x={x}
+                                y={y + 3}
+                                width={barW}
+                                height={14}
+                                rx={3}
+                                fill={fill}
+                                opacity={item.isTotal || isSelected ? 0.95 : 0.78}
+                                stroke={isSelected ? "var(--text)" : "none"}
+                                strokeWidth={isSelected ? 1.2 : 0}
+                              >
+                                <title>
+                                  {item.label}: {fmtSignedMoney(item.value, ccy)}
+                                </title>
+                              </rect>
+                              <text
+                                x={W - 6}
+                                y={y + 13}
+                                fontSize={10}
+                                fontWeight={item.isTotal ? 700 : 500}
+                                fill={
+                                  item.isTotal
+                                    ? "var(--text)"
+                                    : item.value >= 0
+                                      ? "var(--up-text)"
+                                      : "var(--down-text)"
+                                }
+                                textAnchor="end"
+                              >
+                                {fmtSignedMoney(item.value, ccy, true)}
+                              </text>
+                            </g>
+                          );
+                        })}
+                      </svg>
+                    );
+                  })()
+                ) : (
+                  <div className="wm-drawer-box">
+                    <p className="muted" style={{ margin: 0 }}>
+                      {lang === "ja"
+                        ? "本日の市場価格変動データはありません（休場日または手動評価銘柄のみ）。"
+                        : "No daily price delta recorded yet (market holiday or manual valuations only)."}
+                    </p>
+                  </div>
+                )
+              ) : heroChartMode === "treemap" ? (
+                <>
+                  <div className="wm-inline-row" style={{ marginBottom: 6 }}>
+                    <select
+                      aria-label="Treemap group by"
+                      value={groupBy}
+                      onChange={(e) => setGroupBy(e.target.value as TreemapGroupBy)}
+                    >
+                      <option value="position">{lang === "ja" ? "銘柄別" : "By Position"}</option>
+                      <option value="asset_class">{lang === "ja" ? "資産クラス" : "By Asset Class"}</option>
+                      <option value="sector">{lang === "ja" ? "セクター" : "By Sector"}</option>
+                      <option value="currency">{lang === "ja" ? "通貨" : "By Currency"}</option>
+                      <option value="account">{lang === "ja" ? "口座" : "By Account"}</option>
+                      <option value="owner">{lang === "ja" ? "名義" : "By Owner"}</option>
+                      <option value="tag">{lang === "ja" ? "タグ・テーマ別" : "By Tag / Theme"}</option>
+                    </select>
+                    <select
+                      aria-label="Treemap color mode"
+                      value={colorMode}
+                      onChange={(e) => setColorMode(e.target.value as TreemapColorMode)}
+                    >
+                      <option value="daily">{lang === "ja" ? "色: 当日騰落" : "Color: Daily %"}</option>
+                      <option value="unrealized">{lang === "ja" ? "色: 評価損益" : "Color: Unrealized"}</option>
+                      <option value="weight">{lang === "ja" ? "色: 構成比" : "Color: Weight"}</option>
+                    </select>
+                  </div>
+                  <svg className="wm-svg" viewBox="0 0 640 230" role="img" aria-label="Holdings Treemap">
+                    {treemapRects.map((rect) => {
+                      const fill =
+                        colorMode === "weight"
+                          ? "color-mix(in srgb, var(--accent) 26%, var(--surface))"
+                          : rect.metric > 0.0005
+                            ? `color-mix(in srgb, var(--up-text) ${Math.min(55, 16 + Math.round(Math.abs(rect.metric) * 700))}%, var(--surface))`
+                            : rect.metric < -0.0005
+                              ? `color-mix(in srgb, var(--down-text) ${Math.min(55, 16 + Math.round(Math.abs(rect.metric) * 700))}%, var(--surface))`
+                              : "var(--surface-2)";
+                      return (
+                        <g
+                          key={rect.id}
+                          style={{ cursor: "pointer" }}
+                          onClick={() => {
+                            const match = positions.find((p) => p.position_id === rect.id);
+                            if (match) openPositionInspector(match);
+                            else if (groupBy === "tag") {
+                              setFilterTag(rect.id === "Untagged" ? "__untagged__" : rect.id);
+                            }
+                          }}
+                        >
+                          <rect
+                            x={rect.x + 1}
+                            y={rect.y + 1}
+                            width={Math.max(1, rect.w - 2)}
+                            height={Math.max(1, rect.h - 2)}
+                            rx={4}
+                            fill={fill}
+                            stroke="var(--line-strong)"
+                            strokeWidth={1}
+                          >
+                            <title>
+                              {rect.label}: {rect.sublabel} ({fmtPct(rect.metric, 2, colorMode !== "weight")})
+                            </title>
+                          </rect>
+                          {rect.w > 54 && rect.h > 28 ? (
+                            <text x={rect.x + 6} y={rect.y + 15} fontSize={11} fontWeight={600} fill="var(--text)">
+                              {rect.label.slice(0, Math.floor(rect.w / 7.5))}
+                            </text>
+                          ) : null}
+                          {rect.w > 64 && rect.h > 44 ? (
+                            <text x={rect.x + 6} y={rect.y + 29} fontSize={9.5} fill="var(--text-2)">
+                              {rect.sublabel} · {fmtPct(rect.metric, 1, colorMode !== "weight")}
+                            </text>
+                          ) : null}
+                        </g>
+                      );
+                    })}
+                  </svg>
+                </>
+              ) : (
                 (() => {
                   const accts = (valuation.by_account ?? []).filter((b) => Math.abs(b.value_reporting) > 1e-6);
                   const steps: Array<{ key: string; label: string; start: number; end: number; delta: number; kind: "acct" | "liab" | "total" }> = [];
@@ -1595,11 +1563,11 @@ export function AdminWealthDashboard({
                     kind: "total"
                   });
                   const maxVal = Math.max(1, valuation.gross_assets, Math.abs(valuation.nav)) * 1.06;
-                  const W = 440;
+                  const W = 520;
                   const rowH = 24;
                   const H = Math.max(150, steps.length * rowH + 20);
-                  const padL = 116;
-                  const padR = 92;
+                  const padL = 124;
+                  const padR = 96;
                   const trackW = W - padL - padR;
                   const toX = (v: number) => padL + (Math.max(0, v) / maxVal) * trackW;
                   return (
@@ -1635,7 +1603,7 @@ export function AdminWealthDashboard({
                               fill="var(--text)"
                               textAnchor="end"
                             >
-                              {st.label.slice(0, 15)}
+                              {st.label.slice(0, 16)}
                             </text>
                             <rect
                               x={x1}
@@ -1668,75 +1636,148 @@ export function AdminWealthDashboard({
                     </svg>
                   );
                 })()
-              ) : waterfallRows.length > 0 ? (
-                (() => {
-                  const maxAbs = Math.max(1, ...waterfallRows.map((r) => Math.abs(r.daily_pnl_reporting ?? 0)));
-                  const H = Math.max(150, waterfallRows.length * 22 + 16);
-                  const W = 440;
-                  const mid = 220;
-                  return (
-                    <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Daily PnL Waterfall">
-                      <line x1={mid} y1={6} x2={mid} y2={H - 6} stroke="var(--line-strong)" />
-                      {waterfallRows.map((p, idx) => {
-                        const val = p.daily_pnl_reporting ?? 0;
-                        const barW = Math.min(130, (Math.abs(val) / maxAbs) * 125);
-                        const y = 10 + idx * 22;
-                        const x = val >= 0 ? mid : mid - barW;
-                        return (
-                          <g key={p.position_id}>
-                            <text x={8} y={y + 12} fontSize={10} fill="var(--text)">
-                              {p.ticker.slice(0, 11)}
-                            </text>
-                            <rect
-                              x={x}
-                              y={y + 2}
-                              width={Math.max(2, barW)}
-                              height={14}
-                              rx={3}
-                              fill={val >= 0 ? "var(--up-text)" : "var(--down-text)"}
-                              opacity={0.75}
-                            />
-                            <text
-                              x={W - 8}
-                              y={y + 12}
-                              fontSize={10}
-                              fill={val >= 0 ? "var(--up-text)" : "var(--down-text)"}
-                              textAnchor="end"
-                            >
-                              {fmtSignedMoney(val, ccy, true)}
-                            </text>
-                          </g>
-                        );
-                      })}
-                    </svg>
-                  );
-                })()
-              ) : (
-                <div className="wm-drawer-box">
-                  <p className="muted" style={{ margin: 0 }}>
-                    {lang === "ja"
-                      ? "本日の市場価格変動データはありません（休場日または手動評価銘柄のみ）。"
-                      : "No daily price delta recorded yet (market holiday or manual valuations only)."}
-                  </p>
-                </div>
               )}
+            </div>
+
+            {/* Ranked Top Daily Drivers (Immediate Scannability on Desktop & Phone) */}
+            <div className="wm-kpi ov-drv">
+              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                <strong style={{ fontSize: "0.86rem" }}>
+                  {waterfallRows.length > 0
+                    ? lang === "ja"
+                      ? "本日の主な寄与銘柄"
+                      : "Top Daily Drivers"
+                    : lang === "ja"
+                      ? "主要保有銘柄"
+                      : "Largest Holdings"}
+                </strong>
+                <span className="muted" style={{ fontSize: "0.74rem" }}>
+                  {lang === "ja" ? "選択して詳細・リスクへ" : "Click to inspect"}
+                </span>
+              </div>
+              <ul>
+                {(waterfallRows.length > 0
+                  ? waterfallRows.slice(0, 5)
+                  : [...positions]
+                      .sort((a, b) => Math.abs(b.reporting_market_value ?? 0) - Math.abs(a.reporting_market_value ?? 0))
+                      .slice(0, 5)
+                ).map((p) => {
+                  const pnl = p.daily_pnl_reporting ?? 0;
+                  const active =
+                    selectedPos?.position_id === p.position_id ||
+                    (focusedPosId
+                      ? p.position_id === focusedPosId
+                      : Boolean(
+                          focusedTicker && p.ticker.toUpperCase() === focusedTicker.toUpperCase()
+                        ));
+                  return (
+                    <li key={p.position_id}>
+                      <button
+                        type="button"
+                        id={`overview-driver-${p.position_id}`}
+                        data-position-id={p.position_id}
+                        className={`overview-driver-row${active ? " is-selected" : ""}`}
+                        onClick={() => openPositionInspector(p)}
+                      >
+                        <span>
+                          <strong>{p.ticker}</strong>
+                          <span className="muted">
+                            {p.account || p.portfolio_name} · {fmtPct(p.weight_gross, 1)}
+                          </span>
+                        </span>
+                        <span className={`num ${pnl >= 0 ? "up" : "down"}`}>
+                          {p.daily_pnl_reporting != null
+                            ? fmtSignedMoney(pnl, ccy, true)
+                            : fmtMoney(p.reporting_market_value, ccy, true)}
+                          {p.daily_return_pct != null ? (
+                            <span className="muted"> ({fmtPct(p.daily_return_pct, 1, true)})</span>
+                          ) : null}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           </div>
 
-          {/* Interactive Position Inspector + Inline Tag & Field Editor */}
+          {/* Interactive Position Inspector + Continuity Handoff + Inline Tag & Field Editor */}
           {selectedPos ? (
-            <form className="wm-drawer-box" style={{ marginBottom: 12 }} onSubmit={(e) => void handleSaveInlinePosition(e)}>
+            <form className="wm-drawer-box overview-inspector-card" style={{ marginBottom: 12 }} onSubmit={(e) => void handleSaveInlinePosition(e)}>
               <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
                 <strong>
-                  {selectedPos.instrument_name} (<code>{selectedPos.ticker}</code>) · {selectedPos.portfolio_name}
+                  {selectedPos.instrument_name} (<code>{selectedPos.ticker}</code>) · {selectedPos.account || selectedPos.portfolio_name}
                 </strong>
-                <button type="button" className="ghost-button" onClick={() => setSelectedPos(null)}>
-                  ×
-                </button>
+                <div className="wm-inline-row" style={{ gap: 6 }}>
+                  {onInspectInRisk ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      onClick={() =>
+                        onInspectInRisk(
+                          selectedPos.ticker,
+                          selectedPos.account || selectedPos.portfolio_name,
+                          selectedPos.position_id,
+                          {
+                            instrumentId: selectedPos.instrument_id ?? null,
+                            portfolioId: selectedPos.portfolio_id,
+                            weightPct: selectedPos.weight_gross ?? selectedPos.weight_nav ?? null,
+                            dailyPnlText:
+                              selectedPos.daily_pnl_reporting != null
+                                ? fmtSignedMoney(selectedPos.daily_pnl_reporting, ccy, true)
+                                : null,
+                            triggerId: `overview-driver-${selectedPos.position_id}`
+                          }
+                        )
+                      }
+                    >
+                      {lang === "ja" ? "リスクで詳しく見る →" : "Inspect in Risk →"}
+                    </button>
+                  ) : null}
+                  {onStressExposure ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      onClick={() =>
+                        onStressExposure(
+                          selectedPos.ticker,
+                          selectedPos.account || selectedPos.portfolio_name,
+                          {
+                            positionId: selectedPos.position_id,
+                            instrumentId: selectedPos.instrument_id ?? null,
+                            portfolioId: selectedPos.portfolio_id,
+                            weightPct: selectedPos.weight_gross ?? selectedPos.weight_nav ?? null,
+                            dailyPnlText:
+                              selectedPos.daily_pnl_reporting != null
+                                ? fmtSignedMoney(selectedPos.daily_pnl_reporting, ccy, true)
+                                : null,
+                            triggerId: `overview-driver-${selectedPos.position_id}`
+                          }
+                        )
+                      }
+                    >
+                      {lang === "ja" ? "この銘柄をストレス検証 →" : "Stress this exposure →"}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    aria-label={lang === "ja" ? "詳細を閉じる" : "Close position inspector"}
+                    onClick={() => setSelectedPos(null)}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
               <div className="wm-inline-row" style={{ marginBottom: 8, fontSize: "0.8rem" }}>
                 <span>Local: {fmtMoney(selectedPos.local_market_value, selectedPos.original_currency)}</span>
                 <span>MTM: <strong>{fmtMoney(selectedPos.reporting_market_value, ccy)}</strong></span>
+                {selectedPos.daily_pnl_reporting != null ? (
+                  <span className={selectedPos.daily_pnl_reporting >= 0 ? "up" : "down"}>
+                    1D: {fmtSignedMoney(selectedPos.daily_pnl_reporting, ccy, true)}
+                    {selectedPos.daily_return_pct != null ? ` (${fmtPct(selectedPos.daily_return_pct, 2, true)})` : ""}
+                  </span>
+                ) : null}
                 <span className="meta-pill">Pricing: {selectedPos.pricing_status} ({selectedPos.price_source})</span>
                 <span className="meta-pill">Risk: {selectedPos.risk_coverage_status}</span>
                 {selectedPos.risk_proxy_summary ? (
@@ -1846,71 +1887,193 @@ export function AdminWealthDashboard({
             ))}
           </datalist>
 
-          {/* Grouped Position / Tag Stats Switcher + On-Demand VaR Columns */}
-          <div className="wm-mtm-bar" style={{ justifyContent: "space-between", marginBottom: 8 }}>
-            <div className="wm-inline-row" style={{ gap: 5 }}>
-              <span className="muted" style={{ fontSize: "0.76rem" }}>
-                {lang === "ja" ? "表示粒度:" : "Group stats:"}
-              </span>
-              {(
-                [
-                  ["flat", lang === "ja" ? "銘柄別 (一覧)" : "Positions (Flat)"],
-                  ["tag", lang === "ja" ? "タグ別" : "By Tag"],
-                  ["sector", lang === "ja" ? "セクター" : "By Sector"],
-                  ["account", lang === "ja" ? "口座" : "By Account"],
-                  ["currency", lang === "ja" ? "通貨" : "By Currency"],
-                  ["asset_class", lang === "ja" ? "資産クラス" : "By Asset Class"],
-                  ["owner", lang === "ja" ? "名義" : "By Owner"]
-                ] as Array<[TableGroupMode, string]>
-              ).map(([k, lbl]) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={`wm-tab${tableGroupMode === k ? " is-active" : ""}`}
-                  style={{ padding: "4px 9px", fontSize: "0.75rem" }}
-                  onClick={() => setTableGroupMode(k)}
-                >
-                  {lbl}
-                </button>
-              ))}
-            </div>
-            <div className="wm-inline-row" style={{ gap: 6 }}>
-              <label className="wm-check-label" style={{ fontSize: "0.76rem" }}>
-                <input
-                  type="checkbox"
-                  checked={showVarCols}
-                  onChange={(e) => setShowVarCols(e.target.checked)}
-                />
-                {holdingsRiskBusy
-                  ? lang === "ja" ? "VaR算出中…" : "Loading VaR…"
-                  : lang === "ja" ? "VaR & リスク列を表示" : "Show VaR & Risk cols"}
-              </label>
-              <label className="wm-check-label" style={{ fontSize: "0.74rem" }}>
-                <input
-                  type="checkbox"
-                  checked={showImportTags}
-                  onChange={(e) => setShowImportTags(e.target.checked)}
-                />
-                {lang === "ja" ? "取込タグ表示" : "Show import tags"}
-              </label>
-              {showVarCols ? (
-                <select
-                  aria-label="VaR horizon"
-                  value={varHorizonWeeks}
-                  onChange={(e) => setVarHorizonWeeks(Number(e.target.value) as 1 | 4)}
-                  style={{ fontSize: "0.76rem" }}
-                >
-                  <option value={1}>1W VaR/ES</option>
-                  <option value={4}>1M VaR/ES</option>
-                </select>
+          {/* Secondary Allocation Bar, Grouping & VaR Column Options */}
+          <details className="opt-advanced" style={{ marginBottom: 12 }}>
+            <summary>
+              {lang === "ja"
+                ? "配分バー・グループ集計・VaR列・単位切替"
+                : "Allocation breakdown, grouping, VaR columns & units"}
+            </summary>
+            <div style={{ marginTop: 10 }}>
+              {allocBarSegments.length > 0 ? (
+                <div className="wm-drawer-box" style={{ marginTop: 0, marginBottom: 10, padding: "10px 12px" }}>
+                  <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                    <strong style={{ fontSize: "0.82rem" }}>
+                      {lang === "ja" ? "資本配分・流動性バー" : "Capital Allocation & Liquidity Breakdown"}
+                    </strong>
+                    <div className="wm-inline-row" style={{ gap: 4 }}>
+                      {(
+                        [
+                          ["liquidity", lang === "ja" ? "流動性" : "Liquidity"],
+                          ["asset_class", lang === "ja" ? "資産クラス" : "Asset Class"],
+                          ["currency", lang === "ja" ? "通貨" : "Currency"],
+                          ["owner", lang === "ja" ? "名義" : "Owner"]
+                        ] as Array<[AllocBarMode, string]>
+                      ).map(([k, lbl]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          className={`wm-tab${allocBarMode === k ? " is-active" : ""}`}
+                          style={{ padding: "3px 9px", fontSize: "0.74rem" }}
+                          onClick={() => setAllocBarMode(k)}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <svg
+                    className="wm-svg"
+                    style={{ border: "none", background: "transparent" }}
+                    viewBox="0 0 680 22"
+                    role="img"
+                    aria-label="Capital allocation bar"
+                  >
+                    {(() => {
+                      let cursor = 0;
+                      const toneFill = (tone: string) =>
+                        tone === "up"
+                          ? "var(--up)"
+                          : tone === "warn"
+                            ? "var(--warn)"
+                            : tone === "accent2"
+                              ? "var(--accent-2)"
+                              : tone === "down"
+                                ? "var(--down)"
+                                : tone === "muted"
+                                  ? "var(--muted)"
+                                  : "var(--accent)";
+                      return allocBarSegments.map((seg, i) => {
+                        const w = Math.max(4, seg.pct * 680);
+                        const x = cursor;
+                        cursor += w;
+                        return (
+                          <g key={seg.key}>
+                            <rect
+                              x={x + (i > 0 ? 1.5 : 0)}
+                              y={2}
+                              width={Math.max(2, w - (i > 0 ? 1.5 : 0))}
+                              height={18}
+                              rx={3}
+                              fill={toneFill(seg.tone)}
+                              opacity={0.85}
+                            >
+                              <title>
+                                {seg.key}: {fmtMoney(seg.value, ccy)} ({fmtPct(seg.pct, 1)})
+                              </title>
+                            </rect>
+                          </g>
+                        );
+                      });
+                    })()}
+                  </svg>
+                  <div className="wm-inline-row" style={{ marginTop: 6, gap: 10, fontSize: "0.75rem" }}>
+                    {allocBarSegments.map((seg) => {
+                      const dotColor =
+                        seg.tone === "up"
+                          ? "var(--up)"
+                          : seg.tone === "warn"
+                            ? "var(--warn)"
+                            : seg.tone === "accent2"
+                              ? "var(--accent-2)"
+                              : seg.tone === "down"
+                                ? "var(--down)"
+                                : seg.tone === "muted"
+                                  ? "var(--muted)"
+                                  : "var(--accent)";
+                      return (
+                        <span key={seg.key} className="wm-inline-row" style={{ gap: 5 }}>
+                          <span className="wm-tag-dot" style={{ background: dotColor }} />
+                          <span>{seg.key}:</span>
+                          <strong>{fmtPct(seg.pct, 1)}</strong>
+                          <span className="muted">({fmtMoney(seg.value, ccy, true)})</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
               ) : null}
-              {predictiveStressEnabled && onOpenVarStudio ? (
-                <button type="button" className="ghost-button" onClick={onOpenVarStudio}>
-                  {lang === "ja" ? "1W モンテカルロ VaR →" : "1W MC VaR Studio →"}
-                </button>
-              ) : null}
+
+              <div className="wm-mtm-bar" style={{ justifyContent: "space-between", marginBottom: 0 }}>
+                <div className="wm-inline-row" style={{ gap: 5 }}>
+                  <span className="muted" style={{ fontSize: "0.76rem" }}>
+                    {lang === "ja" ? "表示粒度:" : "Group stats:"}
+                  </span>
+                  {(
+                    [
+                      ["flat", lang === "ja" ? "銘柄別 (一覧)" : "Positions (Flat)"],
+                      ["tag", lang === "ja" ? "タグ別" : "By Tag"],
+                      ["sector", lang === "ja" ? "セクター" : "By Sector"],
+                      ["account", lang === "ja" ? "口座" : "By Account"],
+                      ["currency", lang === "ja" ? "通貨" : "By Currency"],
+                      ["asset_class", lang === "ja" ? "資産クラス" : "By Asset Class"],
+                      ["owner", lang === "ja" ? "名義" : "By Owner"]
+                    ] as Array<[TableGroupMode, string]>
+                  ).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`wm-tab${tableGroupMode === k ? " is-active" : ""}`}
+                      style={{ padding: "4px 9px", fontSize: "0.75rem" }}
+                      onClick={() => setTableGroupMode(k)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                <div className="wm-inline-row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`wm-tab${unitMode === "amt" ? " is-active" : ""}`}
+                    onClick={() => setUnitMode("amt")}
+                  >
+                    {ccy}
+                  </button>
+                  <button
+                    type="button"
+                    className={`wm-tab${unitMode === "pct" ? " is-active" : ""}`}
+                    onClick={() => setUnitMode("pct")}
+                  >
+                    %
+                  </button>
+                  <label className="wm-check-label" style={{ fontSize: "0.76rem" }}>
+                    <input
+                      type="checkbox"
+                      checked={showVarCols}
+                      onChange={(e) => setShowVarCols(e.target.checked)}
+                    />
+                    {holdingsRiskBusy
+                      ? lang === "ja" ? "VaR算出中…" : "Loading VaR…"
+                      : lang === "ja" ? "VaR & リスク列を表示" : "Show VaR & Risk cols"}
+                  </label>
+                  <label className="wm-check-label" style={{ fontSize: "0.74rem" }}>
+                    <input
+                      type="checkbox"
+                      checked={showImportTags}
+                      onChange={(e) => setShowImportTags(e.target.checked)}
+                    />
+                    {lang === "ja" ? "取込タグ表示" : "Show import tags"}
+                  </label>
+                  {showVarCols ? (
+                    <select
+                      aria-label="VaR horizon"
+                      value={varHorizonWeeks}
+                      onChange={(e) => setVarHorizonWeeks(Number(e.target.value) as 1 | 4)}
+                      style={{ fontSize: "0.76rem" }}
+                    >
+                      <option value={1}>1W VaR/ES</option>
+                      <option value={4}>1M VaR/ES</option>
+                    </select>
+                  ) : null}
+                  {predictiveStressEnabled && onOpenVarStudio ? (
+                    <button type="button" className="ghost-button" onClick={onOpenVarStudio}>
+                      {lang === "ja" ? "1W モンテカルロ VaR →" : "1W MC VaR Studio →"}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
             </div>
-          </div>
+          </details>
 
           {/* Grouped Summary Table (By Tag / Sector / Account / Currency / Asset Class / Owner) */}
           {tableGroupMode !== "flat" ? (
@@ -2370,35 +2533,19 @@ export function AdminWealthDashboard({
                         {p.account || p.portfolio_name}
                         {p.tax_wrapper ? ` · ${p.tax_wrapper}` : ""}
                       </div>
-                      <div className="wm-inline-row" style={{ gap: 3, marginTop: 2 }} onClick={(e) => e.stopPropagation()}>
+                      <div className="wm-inline-row" style={{ gap: 3, marginTop: 2 }}>
                         {filterDisplayTags(p.tags, showImportTags).slice(0, 3).map((tag) => (
-                          <button
-                            key={tag}
-                            type="button"
-                            className="wm-tag-pill"
-                            style={{ cursor: "pointer" }}
-                            title={`Filter by #${tag}`}
-                            onClick={() => setFilterTag((cur) => (cur === tag ? "all" : tag))}
-                          >
+                          <span key={tag} className="wm-tag-pill">
                             {tagColorMap.get(tag.toLowerCase()) ? (
                               <span className="wm-tag-dot" style={{ background: tagColorMap.get(tag.toLowerCase()) }} />
                             ) : null}
                             {tag}
-                          </button>
+                          </span>
                         ))}
-                        <button
-                          type="button"
-                          className="wm-tag-pill"
-                          style={{ cursor: "pointer" }}
-                          title={lang === "ja" ? "タグ編集・詳細" : "Edit tags & position"}
-                          onClick={() => openPositionInspector(p)}
-                        >
-                          +
-                        </button>
                       </div>
                     </td>
                     <td>
-                      <span className="meta-pill">{p.pricing_status.replace("_", " ")}</span>
+                      <span className="meta-pill">{(p.pricing_status ?? "unknown").replace(/_/g, " ")}</span>
                     </td>
                     <td className="num" onClick={(e) => e.stopPropagation()}>
                       <button

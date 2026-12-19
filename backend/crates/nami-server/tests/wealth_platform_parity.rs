@@ -470,11 +470,21 @@ async fn totp_mfa_and_granular_oauth_scopes_enforce_boundaries() {
         .await;
     assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
 
-    // Valid TOTP unlocks admin.
+    // Valid TOTP unlocks admin (and replaying the same TOTP step must be rejected).
     let now_unix = chrono::Utc::now().timestamp() as u64;
     let valid_code = compute_totp_code(b"12345678901234567890", now_unix, 30).unwrap();
     let cookie = h.unlock(Some(&valid_code)).await;
     assert!(cookie.starts_with("nami_admin="));
+    let replay = h
+        .req_json(
+            Method::POST,
+            "/api/auth/unlock",
+            Some(json!({ "passcode": h.passcode, "totp_code": valid_code })),
+            None,
+        )
+        .await;
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    let next_step_code = compute_totp_code(b"12345678901234567890", now_unix + 30, 30).unwrap();
 
     // OAuth metadata advertises both legacy nami:admin and granular scopes.
     let meta = body_json(
@@ -548,7 +558,7 @@ async fn totp_mfa_and_granular_oauth_scopes_enforce_boundaries() {
     let start = html.find(needle).unwrap() + needle.len();
     let csrf_token = &html[start..start + html[start..].find('"').unwrap()];
     let form = format!(
-        "response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&code_challenge={challenge}&code_challenge_method=S256&state=s1&scope=portfolio%3Aread&resource=https%3A%2F%2Fnami.example%2Fmcp&csrf_token={csrf_token}&passcode={}&totp_code={valid_code}&decision=approve",
+        "response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&code_challenge={challenge}&code_challenge_method=S256&state=s1&scope=portfolio%3Aread&resource=https%3A%2F%2Fnami.example%2Fmcp&csrf_token={csrf_token}&passcode={}&totp_code={next_step_code}&decision=approve",
         h.passcode
     );
     let approve = h

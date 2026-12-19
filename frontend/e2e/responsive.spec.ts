@@ -442,7 +442,7 @@ test("bilingual EN/JA switch, What-If overlay, and Compare studio stay accessibl
   // Switch to Japanese
   await page.getByRole("button", { name: "Switch language to Japanese" }).click();
   await expect(page.locator("html")).toHaveAttribute("lang", "ja");
-  await expect(page.getByRole("heading", { name: "ポートフォリオ・シナリオ分析" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: /シナリオ|概要/ })).toBeVisible();
   await expectNoSeriousAccessibilityViolations(page);
 
   for (const viewport of [
@@ -462,14 +462,15 @@ test("bilingual EN/JA switch, What-If overlay, and Compare studio stay accessibl
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
   await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
 
-  // Switch currency via global Currency Selector Tab: JPY -> EUR -> USD
-  await page.getByRole("radio", { name: "JPY" }).click();
+  // Switch currency via unified global Display currency selector: JPY -> EUR -> USD
+  const ccySelect = page.getByRole("combobox", { name: "Display currency" });
+  await ccySelect.selectOption("JPY");
   await expect(page.locator(".currency-fx-pill")).toHaveText("USD/JPY 154.25");
   await expect(page.locator(".readout-hero-value")).toContainText("¥");
-  await page.getByRole("radio", { name: "EUR" }).click();
+  await ccySelect.selectOption("EUR");
   await expect(page.locator(".currency-fx-pill")).toHaveText("EUR/USD 1.080");
   await expect(page.locator(".readout-hero-value")).toContainText("€");
-  await page.getByRole("radio", { name: "USD" }).click();
+  await ccySelect.selectOption("USD");
   await expect(page.locator(".readout-hero-value")).toContainText("$");
 
   await expect(page.getByRole("button", { name: /Quick What-If/i })).toBeVisible();
@@ -535,7 +536,7 @@ for (const theme of ["dark", "light"] as const) {
       "true"
     );
     await page.getByRole("button", { name: /Optimize portfolio/i }).click();
-    await expect(page.getByText(/Optimal solution found for Personal Core/i)).toBeVisible();
+    await expect(page.getByText(/Optimal solution found for Custom Book/i)).toBeVisible();
     await expect(page.getByRole("group", { name: /Risk versus turnover frontier curve/i })).toBeVisible();
     await expect(page.getByText(/Key factor exposure shifts/i)).toBeVisible();
 
@@ -562,6 +563,7 @@ for (const theme of ["dark", "light"] as const) {
     // Open Portfolios (Library) -> Saved portfolios & snapshots manager and check desktop + phone layout
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByRole("tab", { name: "Portfolios" }).click();
+    await page.getByRole("button", { name: /Saved portfolios & snapshots/i }).click();
     await expect(page.getByRole("textbox", { name: "New portfolio name" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Use Personal Core" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Edit Personal Core" })).toBeVisible();

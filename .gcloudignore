@@ -1,7 +1,15 @@
 #!include:.gitignore
 
-# Additional excludes for Cloud Build uploads
-# Keep tests/ uploaded so cloudbuild.yaml's backend-tests gate runs on manual
-# `gcloud builds submit`; .dockerignore still excludes tests/ from the image.
+# Additional excludes for Cloud Build uploads.
+# Keep backend/crates/*/tests/ uploaded so cloudbuild.yaml's backend-tests gate runs on manual
+# `gcloud builds submit`; exclude legacy root-level Python files and local screenshots.
 .git/
 docs/screenshots/
+app/
+/tests/
+pyproject.toml
+uv.lock
+.python-version
+scripts/run_*.py
+scripts/snapshot_live_evals.py
+scripts/refresh_sample_weights.py

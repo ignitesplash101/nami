@@ -1,16 +1,12 @@
 import { useId, useState } from "react";
 import { ChevronDown } from "lucide-react";
-import { formatPercent, formatSignedCurrency } from "../charts";
+import { formatSignedCurrency, signedPercent } from "../charts";
 import { GLOSSARY } from "../copy/glossary";
 import { InfoTip } from "../copy/InfoTip";
 import { formatFactorShock } from "../factors";
 import { useLanguage } from "../i18n";
 import type { TransmissionModel, TransmissionRow } from "../impact";
 import type { FactorMetadataMap } from "../types";
-
-function signedPercent(value: number, digits = 2): string {
-  return `${value > 0 ? "+" : ""}${formatPercent(value, digits)}`;
-}
 
 const SEVERITY_COPY: Record<TransmissionRow["severity"], string | null> = {
   beyond: "Beyond every matched event",

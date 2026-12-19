@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "nami-curate-factors"
 path = "src/main.rs"
 
+[[bin]]
+name = "nami-eval"
+path = "src/bin/nami_eval.rs"
+
 [dependencies]
 chrono.workspace = true
 indexmap.workspace = true

@@ -33,10 +33,11 @@ The *Your book* workbench provides four zero-LLM engine workflows:
 - **Stress sandbox** lets you dial hypothetical factor shocks directly against the
   book's betas and invoke **Complete correlated factors** (Ledoit–Wolf Gaussian
   conditioning + live Mahalanobis plausibility scoring) without spending LLM budget.
-- **9-scenario Stress pack** scores either the active book or **any custom
-  ticker/CSV portfolio** (open to visitors at `$0` LLM cost) across all 9 curated
-  macro scenarios in one vectorized pass, returning a ranked vulnerability scorecard
-  and one-click deep-run seeding.
+- **9-scenario Stress pack** scores the active book — the 4 curated sample books
+  for visitors at `$0` LLM cost, or any saved/custom/group portfolio for
+  authenticated admins — across all 9 curated macro scenarios in one vectorized
+  pass, returning a ranked vulnerability scorecard and one-click deep-run
+  seeding.
 
 Sample books use a dated, frozen snapshot of capitalization weights and descriptive
 tags. That makes runs reproducible and prevents runtime data drift. Custom books can

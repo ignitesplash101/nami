@@ -184,6 +184,16 @@ async fn file_response(path: &Path, cache_control: &'static str, method: &Method
         response
             .headers_mut()
             .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+        if mime.starts_with("text/html") {
+            response.headers_mut().insert(
+                http::header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(SPA_CONTENT_SECURITY_POLICY),
+            );
+            response.headers_mut().insert(
+                http::HeaderName::from_static("cross-origin-opener-policy"),
+                HeaderValue::from_static("same-origin"),
+            );
+        }
         if let Ok(len_header) = HeaderValue::from_str(&meta.len().to_string()) {
             response.headers_mut().insert(CONTENT_LENGTH, len_header);
         }

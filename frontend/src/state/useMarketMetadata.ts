@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { getDisplayFxRates, getFactors } from "../api";
 import { retryBootGet } from "../boot";
-import { factorMap } from "../factors";
 import type { DisplayFxRatesResponse, FactorMetadataMap } from "../types";
 
 /** Each optional feed settles independently. A late response must not replace a newer boot. */
@@ -11,7 +10,11 @@ export function useMarketMetadata(bootSerial: number) {
   useEffect(() => {
     let active = true;
     void retryBootGet(getFactors).catch(() => []).then(data => {
-      if (active) setFactorMeta(factorMap(data));
+      if (active) {
+        const next: FactorMetadataMap = {};
+        for (const item of data) next[item.key] = item;
+        setFactorMeta(next);
+      }
     });
     void getDisplayFxRates().catch(() => null).then(data => {
       if (active) setFxRates(data);

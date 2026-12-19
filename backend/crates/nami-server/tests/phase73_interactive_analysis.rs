@@ -1355,13 +1355,13 @@ async fn phase73_thirty_paired_en_ja_intents_resilience_security_and_mcp_app_res
     assert!(html.contains("ui/initialize") && html.contains("ui/notifications/tool-result"));
     assert_eq!(res_read["contents"][0]["mimeType"], MCP_APP_MIME_TYPE);
 
-    // tools/list count = 45 (39 existing + 6 interactive analysis tools) + _meta.ui.resourceUri
+    // tools/list count = 48 (42 existing + 6 interactive analysis tools) + _meta.ui.resourceUri
     let tools_res = h.mcp_call(&token, "tools/list", json!({})).await;
     let tools = tools_res["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        45,
-        "Expected 39 + 6 = 45 tools when interactive analysis enabled"
+        48,
+        "Expected 42 + 6 = 48 tools in full mode when interactive analysis enabled"
     );
     let ask_tool = tools.iter().find(|t| t["name"] == "ask_analysis").unwrap();
     assert_eq!(ask_tool["_meta"]["ui"]["resourceUri"], MCP_APP_CHART_URI);
@@ -1530,7 +1530,7 @@ async fn phase73_thirty_paired_en_ja_intents_resilience_security_and_mcp_app_res
         .await;
     assert_eq!(st_off_http, StatusCode::NOT_FOUND);
     let tools_off = h_off.mcp_call(&tok_off, "tools/list", json!({})).await;
-    assert_eq!(tools_off["tools"].as_array().unwrap().len(), 39);
+    assert_eq!(tools_off["tools"].as_array().unwrap().len(), 42);
     let res_off = h_off.mcp_call(&tok_off, "resources/list", json!({})).await;
     assert!(
         !res_off["resources"]

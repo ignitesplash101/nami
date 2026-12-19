@@ -12,7 +12,8 @@ import type {
   RiskAnalyticsResponse,
   SavedPortfolioRecord,
   StressMatrixRow,
-  UnifiedPortfolioSelector
+  UnifiedPortfolioSelector,
+  WorkspacePositionSelection
 } from "../types";
 import { evaluateRiskAnalytics, runReverseStress, runStressMatrix } from "../wealthApi";
 import { filterDisplayTags, fmtCoveragePct, fmtMoney, fmtPct, fmtSignedMoney } from "../wealthFormat";
@@ -24,6 +25,9 @@ export function AdminRiskTab({
   groups,
   horizonWeeks,
   onChangeHorizonWeeks,
+  focusedTicker,
+  focusedSelection,
+  onStressExposure,
   onForbidden,
   onDrillToTicker,
   onOpenVarStudio
@@ -34,6 +38,22 @@ export function AdminRiskTab({
   groups: PortfolioGroupRecord[];
   horizonWeeks?: number;
   onChangeHorizonWeeks?: (weeks: number) => void;
+  focusedTicker?: string | null;
+  focusedSelection?: WorkspacePositionSelection | null;
+  onStressExposure?: (
+    ticker: string,
+    account?: string | null,
+    meta?: {
+      positionId?: string | null;
+      instrumentId?: string | null;
+      portfolioId?: string | null;
+      weightPct?: number | null;
+      dailyPnlText?: string | null;
+      combinedAccountsLabel?: string | null;
+      fromRisk?: boolean;
+      triggerId?: string | null;
+    }
+  ) => void;
   onForbidden?: () => void;
   onDrillToTicker?: (ticker: string) => void;
   onOpenVarStudio?: () => void;
@@ -51,7 +71,14 @@ export function AdminRiskTab({
   const [breakdownMode, setBreakdownMode] = useState<"position" | "tag">("position");
   const [breakdownUnit, setBreakdownUnit] = useState<"amt" | "pct">("amt");
   const [showImportTags, setShowImportTags] = useState(false);
-  const [selectedScatterTicker, setSelectedScatterTicker] = useState<string | null>(null);
+  const effectiveFocusTicker = focusedSelection?.ticker ?? focusedTicker ?? null;
+  const [selectedScatterTicker, setSelectedScatterTicker] = useState<string | null>(
+    effectiveFocusTicker
+  );
+
+  useEffect(() => {
+    setSelectedScatterTicker(effectiveFocusTicker);
+  }, [effectiveFocusTicker]);
 
   // Reverse stress state
   const [targetLossPct, setTargetLossPct] = useState("15");
@@ -72,6 +99,7 @@ export function AdminRiskTab({
     setError(null);
     setRisk(null);
     setRevResult(null);
+    setMatrixRows([]);
     try {
       const parsedSel = JSON.parse(selectorKey) as UnifiedPortfolioSelector;
       const r = await evaluateRiskAnalytics(parsedSel, varHorizonWeeks);
@@ -243,86 +271,86 @@ export function AdminRiskTab({
 
       {error ? <p className="down">{error}</p> : null}
 
-      {risk ? (
+      {risk ? (() => {
+        const sortedPts = [...pts].sort((a, b) => b.risk_contribution_share - a.risk_contribution_share);
+        const top1 = sortedPts[0] ?? null;
+        const top2Share = sortedPts.slice(0, 2).reduce((acc, p) => acc + p.risk_contribution_share, 0);
+        const unmodeledW = risk.coverage?.unmodeled_weight ?? 0;
+        const proxyW = risk.coverage?.proxy_modeled_weight ?? 0;
+        const modelCov = (risk.coverage?.direct_modeled_weight ?? 0) + proxyW;
+        const picked =
+          (selectedScatterTicker ? pts.find((p) => p.ticker === selectedScatterTicker) : null) ??
+          top1;
+        const leadHeadline = top1
+          ? lang === "ja"
+            ? `${top1.ticker} が資本比率 ${fmtPct(top1.weight, 1)} に対してポートフォリオリスクの ${fmtPct(top1.risk_contribution_share, 1)}（${Number.isFinite(top1.risk_to_capital_ratio) ? `${top1.risk_to_capital_ratio.toFixed(2)}×` : "—"}）を占有しています。上位2銘柄でリスクの ${fmtPct(top2Share, 1)}。`
+            : `${top1.ticker} drives ${fmtPct(top1.risk_contribution_share, 1)} of portfolio risk on ${fmtPct(top1.weight, 1)} of capital (${Number.isFinite(top1.risk_to_capital_ratio) ? `${top1.risk_to_capital_ratio.toFixed(2)}×` : "—"} risk-to-capital). Top 2 holdings account for ${fmtPct(top2Share, 1)} of modeled risk.`
+          : lang === "ja"
+            ? "モデル対象銘柄のリスク分解データがありません。"
+            : "No modeled holdings available for risk decomposition.";
+        return (
         <>
-          {risk.run_manifest ? (
-            <div className="wm-mtm-bar" style={{ marginBottom: 10, fontSize: "0.76rem" }}>
+          <div className="risk-lead-banner">
+            <p className="risk-lead-statement">{leadHeadline}</p>
+            <div className="risk-provenance-inline muted">
+              <span>{horizonLabel} · 95%/99%</span>
+              <span>28-factor Ledoit–Wolf · {risk.var_es.sample_weeks}W sample</span>
               <span>
-                <strong>{risk.scope_label}</strong> · {ccy}
+                {lang === "ja" ? "モデルカバー" : "Modeled"}: <strong>{fmtCoveragePct(modelCov)}</strong>
+                {proxyW > 0.005 ? ` (${fmtCoveragePct(proxyW)} proxy)` : ""}
+                {unmodeledW > 0.005 ? ` · ${fmtCoveragePct(unmodeledW)} ${lang === "ja" ? "未モデル" : "excluded"}` : ""}
               </span>
-              {risk.run_manifest.effective_pricing_date ? (
-                <span>
-                  {lang === "ja" ? "時価" : "Pricing"}: <code>{risk.run_manifest.effective_pricing_date}</code>
-                </span>
-              ) : null}
-              {risk.run_manifest.effective_fx_date ? (
-                <span>
-                  FX: <code>{risk.run_manifest.effective_fx_date}</code>
-                </span>
-              ) : null}
-              <span>
-                {lang === "ja" ? "ファクター" : "Factor bar"}:{" "}
-                <code>{risk.run_manifest.effective_factor_date || risk.as_of_date}</code>
-              </span>
-              <span>
-                {lang === "ja" ? "直接/プロキシ/未モデル" : "Direct / Proxy / Unmodeled"}:{" "}
-                <strong>{fmtCoveragePct(risk.coverage.direct_modeled_weight)}</strong> /{" "}
-                <strong>{fmtCoveragePct(risk.coverage.proxy_modeled_weight)}</strong> /{" "}
-                <strong>{fmtCoveragePct(risk.coverage.unmodeled_weight)}</strong>
-              </span>
+              <span>{ccy} · {risk.run_manifest?.effective_factor_date || risk.as_of_date}</span>
               {risk.valuation_unresolved ? (
                 <span className="down">
-                  <strong>
-                    {lang === "ja" ? "未解決の集計重複あり" : "Unresolved household overlap"}
-                  </strong>
-                </span>
-              ) : null}
-              {(risk.run_manifest?.affected_instruments?.length ?? 0) > 0 ? (
-                <span className="muted">
-                  {lang === "ja" ? "注意銘柄" : "Affected"}:{" "}
-                  {risk.run_manifest!.affected_instruments!.map((n) => n.ticker).join(", ")}
+                  <strong>{lang === "ja" ? "未解決の集計重複あり" : "Unresolved household overlap"}</strong>
                 </span>
               ) : null}
             </div>
-          ) : null}
+          </div>
+
           <div className="wm-strip">
             <div className="wm-kpi">
               <span className="wm-kpi-label">{lang === "ja" ? "年率ボラティリティ" : "Annualized Vol"}</span>
               <span className="wm-kpi-val">{fmtPct(risk.annualized_vol, 1)}</span>
               <span className="wm-kpi-sub">
                 {lang === "ja"
-                  ? `分散比率: 要因 ${fmtPct(risk.systematic_variance_share, 0)} / 固有 ${fmtPct(risk.idiosyncratic_variance_share, 0)} (固有ボラ ${fmtPct(risk.specific_vol, 1)})`
-                  : `Var share: Factor ${fmtPct(risk.systematic_variance_share, 0)} · Idio ${fmtPct(risk.idiosyncratic_variance_share, 0)} (spec vol ${fmtPct(risk.specific_vol, 1)})`}
+                  ? `要因 ${fmtPct(risk.systematic_variance_share, 0)} / 固有 ${fmtPct(risk.idiosyncratic_variance_share, 0)}`
+                  : `Factor ${fmtPct(risk.systematic_variance_share, 0)} · Idio ${fmtPct(risk.idiosyncratic_variance_share, 0)}`}
               </span>
             </div>
             <div className="wm-kpi">
-              <span className="wm-kpi-label">{horizonLabel} VaR / ES (95%)</span>
+              <span className="wm-kpi-label">{horizonLabel} VaR / ES (95% · {ccy})</span>
               <span className="wm-kpi-val down">
                 {fmtPct(-Math.abs(risk.var_es.var_95_pct), 1)} / {fmtPct(-Math.abs(risk.var_es.es_95_pct), 1)}
               </span>
               <span className="wm-kpi-sub">
                 {risk.var_es.es_95_reporting != null
-                  ? `ES95: ${fmtSignedMoney(-Math.abs(risk.var_es.es_95_reporting), ccy, true)} · ES99: ${fmtPct(-Math.abs(risk.var_es.es_99_pct), 1)}`
-                  : `99% ES: ${fmtPct(-Math.abs(risk.var_es.es_99_pct), 1)}`}
+                  ? `ES95 ${fmtSignedMoney(-Math.abs(risk.var_es.es_95_reporting), ccy, true)} · ES99 ${fmtPct(-Math.abs(risk.var_es.es_99_pct), 1)}`
+                  : `ES99 ${fmtPct(-Math.abs(risk.var_es.es_99_pct), 1)}`}
               </span>
             </div>
             <div className="wm-kpi">
-              <span className="wm-kpi-label">{lang === "ja" ? "集中度 (Top5 / HHI)" : "Concentration"}</span>
-              <span className="wm-kpi-val">{fmtPct(risk.concentration.top_5_weight, 1)}</span>
-              <span className="wm-kpi-sub">
-                Eff-N: {risk.concentration.effective_n_weights.toFixed(1)} · Risk ENB:{" "}
-                {risk.concentration.effective_n_risk.toFixed(1)}
+              <span className="wm-kpi-label">{lang === "ja" ? "実効銘柄数 (リスク)" : "Risk Breadth"}</span>
+              <span className="wm-kpi-val">
+                {Number.isFinite(risk.concentration?.effective_n_risk)
+                  ? risk.concentration.effective_n_risk.toFixed(1)
+                  : "—"}
               </span>
-            </div>
-            <div className="wm-kpi">
-              <span className="wm-kpi-label">{lang === "ja" ? "分散倍率 / カバー率" : "Diversification / Cov"}</span>
-              <span className="wm-kpi-val">{risk.diversification_ratio.toFixed(2)}×</span>
               <span className="wm-kpi-sub">
-                Model cov: {fmtCoveragePct(risk.coverage.direct_modeled_weight + risk.coverage.proxy_modeled_weight)}
+                Cap Eff-N:{" "}
+                {Number.isFinite(risk.concentration?.effective_n_weights)
+                  ? risk.concentration.effective_n_weights.toFixed(1)
+                  : "—"}{" "}
+                · Div:{" "}
+                {Number.isFinite(risk.diversification_ratio)
+                  ? `${risk.diversification_ratio.toFixed(2)}×`
+                  : "—"}
               </span>
             </div>
           </div>
 
+          {/* Primary Paired View: Capital vs Risk Scatterplot (Left) + Synchronized Ranked Driver Table (Right) */}
           <div className="wm-grid-2">
             {/* Risk vs Capital Scatter Plot */}
             <div className="result-card">
@@ -333,8 +361,8 @@ export function AdminRiskTab({
               </h4>
               <p className="muted" style={{ fontSize: "0.78rem", marginTop: 0 }}>
                 {lang === "ja"
-                  ? "対角線より上の銘柄は、保有比率以上にリスクを支配しています。"
-                  : "Positions above the diagonal contribute disproportionately more risk than capital."}
+                  ? "対角線より上の銘柄は、保有比率以上にリスクを支配しています。点または右表を選択すると連動します。"
+                  : "Above the diagonal = risk exceeds capital share. Select any point or table row to inspect."}
               </p>
               {pts.length > 0 ? (
                 (() => {
@@ -350,7 +378,7 @@ export function AdminRiskTab({
                   const maxVal = Math.max(1, ...pts.map((p) => Math.abs(p.mtm_reporting ?? p.weight)));
                   const ticks = sx.ticks(4);
                   return (
-                    <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Risk vs Capital">
+                    <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="group" aria-label="Risk vs Capital">
                       {ticks.map((tk) => (
                         <g key={tk}>
                           <line x1={sx(tk)} y1={pad.t} x2={sx(tk)} y2={H - pad.b} stroke="var(--line)" strokeWidth={0.6} />
@@ -371,7 +399,13 @@ export function AdminRiskTab({
                         stroke="var(--line-strong)"
                         strokeDasharray="4 4"
                       />
-                      <text x={sx(maxAxis * 0.84)} y={sy(maxAxis * 0.87)} fontSize={8} fill="var(--muted)" textAnchor="end">
+                      <text
+                        x={sx(maxAxis * 0.96)}
+                        y={sy(maxAxis * 0.96) + 12}
+                        fontSize={8}
+                        fill="var(--muted)"
+                        textAnchor="end"
+                      >
                         Risk = Cap
                       </text>
                       {pts.map((p, idx) => {
@@ -412,7 +446,11 @@ export function AdminRiskTab({
                             >
                               <title>
                                 {p.ticker}: Weight {fmtPct(p.weight, 1)} → Risk Share{" "}
-                                {fmtPct(p.risk_contribution_share, 1)} ({p.risk_to_capital_ratio.toFixed(2)}×)
+                                {fmtPct(p.risk_contribution_share, 1)} (
+                                {Number.isFinite(p.risk_to_capital_ratio)
+                                  ? `${p.risk_to_capital_ratio.toFixed(2)}×`
+                                  : "—"}
+                                )
                               </title>
                             </circle>
                             {p.weight >= 0.05 || p.risk_contribution_share >= 0.08 || active ? (
@@ -449,154 +487,98 @@ export function AdminRiskTab({
               ) : (
                 <p className="muted">—</p>
               )}
-              {(() => {
-                const picked = selectedScatterTicker
-                  ? pts.find((p) => p.ticker === selectedScatterTicker)
-                  : null;
-                if (!picked) return null;
-                return (
-                  <div className="wm-drawer-box" style={{ marginTop: 8, padding: "7px 10px", fontSize: "0.78rem" }}>
-                    <div className="wm-inline-row" style={{ justifyContent: "space-between" }}>
-                      <strong>
-                        <code>{picked.ticker}</code> — {picked.label}
-                      </strong>
+              {picked ? (
+                <div className="wm-drawer-box" style={{ marginTop: 8, padding: "8px 10px", fontSize: "0.79rem" }}>
+                  <div className="wm-inline-row" style={{ justifyContent: "space-between", gap: 6 }}>
+                    <strong>
+                      <code>{picked.ticker}</code> — {picked.label}
+                    </strong>
+                    <div className="wm-inline-row" style={{ gap: 6 }}>
+                      {onStressExposure ? (
+                        <button
+                          type="button"
+                          className="primary-button"
+                          style={{ padding: "3px 9px", fontSize: "0.74rem" }}
+                          onClick={() =>
+                            onStressExposure(picked.ticker, picked.account ?? null, {
+                              combinedAccountsLabel: picked.account ?? null,
+                              fromRisk: true
+                            })
+                          }
+                        >
+                          {lang === "ja" ? `${picked.ticker} をストレス検証 →` : `Stress ${picked.ticker} →`}
+                        </button>
+                      ) : null}
                       {onDrillToTicker ? (
                         <button
                           type="button"
                           className="ghost-button"
-                          style={{ padding: "2px 8px", fontSize: "0.74rem" }}
+                          style={{ padding: "3px 8px", fontSize: "0.74rem" }}
                           onClick={() => onDrillToTicker(picked.ticker)}
                         >
-                          {lang === "ja" ? "保有詳細を開く →" : "Inspect holding →"}
+                          {lang === "ja" ? "保有詳細 →" : "Inspect →"}
                         </button>
                       ) : null}
                     </div>
-                    <div className="wm-inline-row" style={{ gap: 10, marginTop: 4 }}>
-                      <span>Cap Wt: <strong>{fmtPct(picked.weight, 1)}</strong></span>
-                      <span>Risk Share: <strong className={picked.risk_to_capital_ratio > 1.25 ? "down" : ""}>{fmtPct(picked.risk_contribution_share, 1)} ({picked.risk_to_capital_ratio.toFixed(2)}×)</strong></span>
-                      <span>MCTR: <strong>{fmtPct(picked.marginal_risk, 2)}</strong></span>
-                      {picked.account ? <span className="muted">{picked.account}</span> : null}
-                    </div>
                   </div>
-                );
-              })()}
-            </div>
-
-            {/* Clustered Correlation Heatmap */}
-            <div className="result-card">
-              <h4>{lang === "ja" ? "クラスター相関ヒートマップ" : "Clustered Correlation Matrix"}</h4>
-              {corrTickers.length >= 2 ? (
-                (() => {
-                  const n = Math.min(corrTickers.length, 14);
-                  const cell = 24;
-                  const labelW = 62;
-                  const size = labelW + n * cell + 28;
-                  return (
-                    <svg
-                      className="wm-svg"
-                      viewBox={`0 0 ${size} ${size}`}
-                      role="img"
-                      aria-label="Clustered Correlation Matrix"
+                  {focusedSelection &&
+                  focusedSelection.ticker.toUpperCase() === picked.ticker.toUpperCase() &&
+                  focusedSelection.accountLabel ? (
+                    <div
+                      className="wm-inline-row"
+                      style={{ gap: 6, flexWrap: "wrap", marginTop: 6, marginBottom: 4 }}
+                      data-testid="risk-selection-vs-scope"
                     >
-                      {corrTickers.slice(0, n).map((t, i) => (
-                        <g key={t}>
-                          <text
-                            x={labelW - 4}
-                            y={labelW + i * cell + cell * 0.65}
-                            fontSize={8.5}
-                            fill="var(--text-2)"
-                            textAnchor="end"
-                          >
-                            {t.slice(0, 8)}
-                          </text>
-                          <text
-                            x={labelW + i * cell + cell * 0.5}
-                            y={labelW - 5}
-                            fontSize={8.5}
-                            fill="var(--text-2)"
-                            textAnchor="start"
-                            transform={`rotate(-45 ${labelW + i * cell + cell * 0.5} ${labelW - 5})`}
-                          >
-                            {t.slice(0, 8)}
-                          </text>
-                          {corrTickers.slice(0, n).map((t2, j) => {
-                            const v = corrMat[i]?.[j] ?? 0;
-                            const alpha = Math.min(0.85, Math.abs(v) * 0.85);
-                            const fill =
-                              v >= 0
-                                ? `color-mix(in srgb, var(--accent) ${Math.round(alpha * 100)}%, var(--surface))`
-                                : `color-mix(in srgb, var(--down-text) ${Math.round(alpha * 100)}%, var(--surface))`;
-                            return (
-                              <rect
-                                key={`${t}-${t2}`}
-                                x={labelW + j * cell + 1}
-                                y={labelW + i * cell + 1}
-                                width={cell - 2}
-                                height={cell - 2}
-                                rx={3}
-                                fill={fill}
-                              >
-                                <title>
-                                  {t} × {t2}: {v.toFixed(2)}
-                                </title>
-                              </rect>
-                            );
-                          })}
-                        </g>
-                      ))}
-                    </svg>
-                  );
-                })()
-              ) : (
-                <p className="muted">
-                  {lang === "ja" ? "相関計算には2銘柄以上が必要です。" : "Need 2+ modeled holdings for correlation matrix."}
-                </p>
-              )}
-            </div>
-          </div>
-
-          {/* Position-Level & Tag-Grouped Risk + Component VaR/ES */}
-          {breakdownRows.length > 0 ? (
-            <div className="result-card" style={{ marginBottom: 14 }}>
-              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
-                <div>
-                  <h4 style={{ margin: 0 }}>
-                    {lang === "ja"
-                      ? `銘柄別・タグ別 リスク寄与 & ${horizonLabel} Component VaR / ES`
-                      : `Position & Tag-Grouped Risk Contribution + ${horizonLabel} Component VaR / ES`}
-                  </h4>
-                  <p className="muted" style={{ margin: "2px 0 0", fontSize: "0.76rem" }}>
-                    {breakdownMode === "tag"
+                      <span className="meta-pill" data-testid="risk-selected-position-badge">
+                        {lang === "ja"
+                          ? `選択ポジション · ${focusedSelection.accountLabel}${focusedSelection.weightPct != null ? ` (${fmtPct(focusedSelection.weightPct, 1)})` : ""}${focusedSelection.dailyPnlText ? ` · ${focusedSelection.dailyPnlText}` : ""}`
+                          : `Selected position · ${focusedSelection.accountLabel}${focusedSelection.weightPct != null ? ` (${fmtPct(focusedSelection.weightPct, 1)})` : ""}${focusedSelection.dailyPnlText ? ` · ${focusedSelection.dailyPnlText}` : ""}`}
+                      </span>
+                      {picked.account &&
+                      picked.account.toLowerCase() !== focusedSelection.accountLabel.toLowerCase() ? (
+                        <span className="meta-pill" data-testid="risk-calculation-scope-note">
+                          {lang === "ja"
+                            ? `リスク計算範囲: 合算口座（${picked.account} · 資本 ${fmtPct(picked.weight, 1)} / リスク ${fmtPct(picked.risk_contribution_share, 1)}）`
+                            : `Risk measured across accounts (${picked.account} · ${fmtPct(picked.weight, 1)} capital, ${fmtPct(picked.risk_contribution_share, 1)} risk)`}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <p style={{ margin: "5px 0 4px" }}>
+                    {picked.risk_coverage_status === "unmodeled"
                       ? lang === "ja"
-                        ? "重複テーマ集計：複数タグ銘柄は各タグに計上されます（合計は非加算）。"
-                        : "Overlapping thematic view: multi-tag positions count in each tag (non-additive across tags; portfolio VaR is never inflated)."
+                        ? `${picked.ticker} は資本比率 ${fmtPct(picked.weight, 1)} の非モデル資産（現金等）のため、株式ファクター共分散からは除外されています。`
+                        : `${picked.ticker} represents ${fmtPct(picked.weight, 1)} of capital and is excluded from equity factor covariance (${picked.pricing_status || "unmodeled"}).`
                       : lang === "ja"
-                        ? "オイラー分解による個別銘柄のリスク占有率およびVaR/ES寄与額。"
-                        : "Euler decomposition of structural risk share and proportional Component VaR 95% / ES 99%."}
+                        ? `資本比率 ${fmtPct(picked.weight, 1)} に対しリスク寄与 ${fmtPct(picked.risk_contribution_share, 1)}（${Number.isFinite(picked.risk_to_capital_ratio) ? `${picked.risk_to_capital_ratio.toFixed(2)}×` : "—"}）${picked.risk_proxy_summary ? ` · プロキシ: ${picked.risk_proxy_summary}` : ""}${picked.account ? ` · ${picked.account}` : ""}。`
+                        : `Holds ${fmtPct(picked.weight, 1)} of capital while contributing ${fmtPct(picked.risk_contribution_share, 1)} of risk (${Number.isFinite(picked.risk_to_capital_ratio) ? `${picked.risk_to_capital_ratio.toFixed(2)}×` : "—"})${picked.risk_proxy_summary ? ` · Proxy: ${picked.risk_proxy_summary}` : ""}${picked.account ? ` · ${picked.account}` : ""}.`}
                   </p>
                 </div>
-                <div className="wm-inline-row">
-                  <label className="wm-check-label" style={{ fontSize: "0.74rem" }}>
-                    <input
-                      type="checkbox"
-                      checked={showImportTags}
-                      onChange={(e) => setShowImportTags(e.target.checked)}
-                    />
-                    {lang === "ja" ? "取込タグ表示" : "Show import tags"}
-                  </label>
+              ) : null}
+            </div>
+
+            {/* Synchronized Ranked Risk Contribution Table */}
+            <div className="result-card">
+              <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                <h4 style={{ margin: 0 }}>
+                  {lang === "ja"
+                    ? `リスク寄与ランキング (${horizonLabel})`
+                    : `Ranked Risk Drivers (${horizonLabel})`}
+                </h4>
+                <div className="wm-inline-row" style={{ gap: 4 }}>
                   <button
                     type="button"
                     className={`wm-tab${breakdownMode === "position" ? " is-active" : ""}`}
                     onClick={() => setBreakdownMode("position")}
                   >
-                    {lang === "ja" ? "銘柄別" : "By Position"}
+                    {lang === "ja" ? "銘柄" : "Positions"}
                   </button>
                   <button
                     type="button"
                     className={`wm-tab${breakdownMode === "tag" ? " is-active" : ""}`}
                     onClick={() => setBreakdownMode("tag")}
                   >
-                    {lang === "ja" ? "タグ・テーマ別" : "By Tag / Theme"}
+                    {lang === "ja" ? "タグ" : "Tags"}
                   </button>
                   <button
                     type="button"
@@ -614,107 +596,176 @@ export function AdminRiskTab({
                   </button>
                 </div>
               </div>
-
-              {/* Capital % vs Risk Share % Dual Bar Chart SVG */}
-              {(() => {
-                const top = breakdownRows.slice(0, 10);
-                const W = 680;
-                const rowH = 26;
-                const pad = { l: 118, r: 155, t: 22, b: 8 };
-                const H = pad.t + top.length * rowH + pad.b;
-                const maxP = Math.max(0.15, ...top.map((r) => Math.max(Math.abs(r.weight), Math.abs(r.riskShare)))) * 1.1;
-                const sx = scaleLinear().domain([0, maxP]).range([pad.l, W - pad.r]);
-                return (
-                  <svg
-                    className="wm-svg"
-                    style={{ marginBottom: 10 }}
-                    viewBox={`0 0 ${W} ${H}`}
-                    role="img"
-                    aria-label="Capital Weight vs Risk Share"
-                  >
-                    <rect x={pad.l} y={6} width={9} height={7} rx={2} fill="var(--muted)" opacity={0.5} />
-                    <text x={pad.l + 13} y={13} fontSize={8.5} fill="var(--muted)">Capital Wt %</text>
-                    <rect x={pad.l + 96} y={6} width={9} height={7} rx={2} fill="var(--down)" opacity={0.85} />
-                    <text x={pad.l + 109} y={13} fontSize={8.5} fill="var(--muted)">Risk / VaR Share %</text>
-                    {top.map((r, idx) => {
-                      const y = pad.t + idx * rowH;
-                      const wCap = Math.max(1, sx(Math.max(0, r.weight)) - pad.l);
-                      const wRisk = Math.max(1, sx(Math.max(0, r.riskShare)) - pad.l);
-                      const hot = r.ratio > 1.25;
-                      return (
-                        <g key={r.id}>
-                          <text x={pad.l - 8} y={y + 15} fontSize={10} fontWeight={500} fill="var(--text)" textAnchor="end">
-                            {r.label.slice(0, 15)}
-                          </text>
-                          <rect x={pad.l} y={y + 3} width={wCap} height={7} rx={2} fill="var(--muted)" opacity={0.48} />
-                          <rect
-                            x={pad.l}
-                            y={y + 12}
-                            width={wRisk}
-                            height={9}
-                            rx={2}
-                            fill={hot ? "var(--down)" : "var(--accent)"}
-                            opacity={0.85}
-                          />
-                          <text
-                            x={W - 8}
-                            y={y + 16}
-                            fontSize={9.5}
-                            fill={hot ? "var(--down)" : "var(--text-2)"}
-                            fontWeight={hot ? 600 : 400}
-                            textAnchor="end"
-                          >
-                            {fmtPct(r.riskShare, 1)} · {r.ratio.toFixed(2)}×
-                            {r.compEs99Amt != null ? ` · ES99 ${fmtMoney(r.compEs99Amt, ccy, true)}` : ""}
-                          </text>
-                        </g>
-                      );
-                    })}
-                  </svg>
-                );
-              })()}
-
               <TableScroll>
                 <table className="data-table">
                   <thead>
                     <tr>
                       <th>{breakdownMode === "tag" ? (lang === "ja" ? "タグ" : "Tag") : "Ticker"}</th>
-                      <th className="num">MTM</th>
-                      <th className="num">{lang === "ja" ? "資本比率" : "Cap Wt"}</th>
-                      <th className="num">{lang === "ja" ? "リスク寄与" : "Risk Share"}</th>
-                      <th className="num">Risk / Cap</th>
-                      <th className="num">{horizonLabel} Comp VaR 95%</th>
-                      <th className="num">{horizonLabel} Comp ES 99%</th>
+                      <th className="num">{lang === "ja" ? "資本" : "Cap"}</th>
+                      <th className="num">{lang === "ja" ? "リスク" : "Risk"}</th>
+                      <th className="num">Ratio</th>
+                      <th className="num">Comp ES99</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {breakdownRows.slice(0, 18).map((r) => (
-                      <tr key={r.id}>
-                        <td>
-                          <strong>{r.label}</strong>
-                          {r.sub ? <div className="muted" style={{ fontSize: "0.72rem" }}>{r.sub}</div> : null}
-                        </td>
-                        <td className="num">{r.mtm != null ? fmtMoney(r.mtm, ccy, true) : "—"}</td>
-                        <td className="num">{fmtPct(r.weight, 1)}</td>
-                        <td className="num"><strong>{fmtPct(r.riskShare, 1)}</strong></td>
-                        <td className={`num ${r.ratio > 1.25 ? "down" : ""}`}>{r.ratio.toFixed(2)}×</td>
-                        <td className="num down">
-                          {breakdownUnit === "amt" && r.compVar95Amt != null
-                            ? fmtMoney(r.compVar95Amt, ccy, true)
-                            : fmtPct(r.compVar95Pct, 2)}
-                        </td>
-                        <td className="num down">
-                          {breakdownUnit === "amt" && r.compEs99Amt != null
-                            ? fmtMoney(r.compEs99Amt, ccy, true)
-                            : fmtPct(r.compEs99Pct, 2)}
-                        </td>
-                      </tr>
-                    ))}
+                    {breakdownRows.slice(0, 12).map((r) => {
+                      const isRowSel = breakdownMode === "position" && picked?.ticker === r.id;
+                      return (
+                        <tr
+                          key={r.id}
+                          className={isRowSel ? "is-selected-row" : undefined}
+                          tabIndex={breakdownMode === "position" ? 0 : undefined}
+                          style={{ cursor: breakdownMode === "position" ? "pointer" : "default" }}
+                          aria-selected={isRowSel}
+                          onClick={() => {
+                            if (breakdownMode === "position") setSelectedScatterTicker(r.id);
+                          }}
+                          onKeyDown={(e) => {
+                            if (breakdownMode === "position" && (e.key === "Enter" || e.key === " ")) {
+                              e.preventDefault();
+                              setSelectedScatterTicker(r.id);
+                            }
+                          }}
+                        >
+                          <td>
+                            <strong>{r.label}</strong>
+                            {r.sub ? <div className="muted" style={{ fontSize: "0.72rem" }}>{r.sub}</div> : null}
+                          </td>
+                          <td className="num">{fmtPct(r.weight, 1)}</td>
+                          <td className="num"><strong>{fmtPct(r.riskShare, 1)}</strong></td>
+                          <td className={`num ${r.ratio > 1.25 ? "down" : ""}`}>
+                            {Number.isFinite(r.ratio) ? `${r.ratio.toFixed(2)}×` : "—"}
+                          </td>
+                          <td className="num down">
+                            {breakdownUnit === "amt" && r.compEs99Amt != null
+                              ? fmtMoney(r.compEs99Amt, ccy, true)
+                              : fmtPct(r.compEs99Pct, 2)}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </TableScroll>
             </div>
-          ) : null}
+          </div>
+
+          {/* Secondary Risk Details (Correlation, Dual Bars, Tag filter) on demand */}
+          <details className="overview-secondary-details" style={{ marginBottom: 14 }}>
+            <summary className="overview-secondary-summary">
+              <span>{lang === "ja" ? "相関ヒートマップ・資本vsリスク棒グラフ" : "Correlation matrix & capital vs risk bars"}</span>
+              <span className="muted">
+                {corrTickers.length >= 2
+                  ? `${lang === "ja" ? "平均相関" : "Avg corr"} ${risk.correlation.avg_pairwise_correlation.toFixed(2)}`
+                  : ""}
+              </span>
+            </summary>
+            <div className="overview-secondary-body">
+              <div className="wm-grid-2">
+                <div className="result-card">
+                  <h4>{lang === "ja" ? "クラスター相関ヒートマップ" : "Clustered Correlation Matrix"}</h4>
+                  {corrTickers.length >= 2 ? (
+                    (() => {
+                      const n = Math.min(corrTickers.length, 14);
+                      const cell = 24;
+                      const labelW = 62;
+                      const size = labelW + n * cell + 28;
+                      return (
+                        <svg
+                          className="wm-svg"
+                          viewBox={`0 0 ${size} ${size}`}
+                          role="img"
+                          aria-label="Clustered Correlation Matrix"
+                        >
+                          {corrTickers.slice(0, n).map((t, i) => (
+                            <g key={t}>
+                              <text x={labelW - 4} y={labelW + i * cell + cell * 0.65} fontSize={8.5} fill="var(--text-2)" textAnchor="end">
+                                {t.slice(0, 8)}
+                              </text>
+                              <text
+                                x={labelW + i * cell + cell * 0.5}
+                                y={labelW - 5}
+                                fontSize={8.5}
+                                fill="var(--text-2)"
+                                textAnchor="start"
+                                transform={`rotate(-45 ${labelW + i * cell + cell * 0.5} ${labelW - 5})`}
+                              >
+                                {t.slice(0, 8)}
+                              </text>
+                              {corrTickers.slice(0, n).map((t2, j) => {
+                                const v = corrMat[i]?.[j] ?? 0;
+                                const alpha = Math.min(0.85, Math.abs(v) * 0.85);
+                                const fill =
+                                  v >= 0
+                                    ? `color-mix(in srgb, var(--accent) ${Math.round(alpha * 100)}%, var(--surface))`
+                                    : `color-mix(in srgb, var(--down-text) ${Math.round(alpha * 100)}%, var(--surface))`;
+                                return (
+                                  <rect key={`${t}-${t2}`} x={labelW + j * cell + 1} y={labelW + i * cell + 1} width={cell - 2} height={cell - 2} rx={3} fill={fill}>
+                                    <title>{t} × {t2}: {v.toFixed(2)}</title>
+                                  </rect>
+                                );
+                              })}
+                            </g>
+                          ))}
+                        </svg>
+                      );
+                    })()
+                  ) : (
+                    <p className="muted">
+                      {lang === "ja" ? "相関計算には2銘柄以上が必要です。" : "Need 2+ modeled holdings for correlation matrix."}
+                    </p>
+                  )}
+                </div>
+
+                {breakdownRows.length > 0 ? (
+                  <div className="result-card">
+                    <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                      <h4 style={{ margin: 0 }}>{lang === "ja" ? "資本比率 vs リスク占有率" : "Capital vs Risk Share"}</h4>
+                      <label className="wm-check-label" style={{ fontSize: "0.74rem" }}>
+                        <input
+                          type="checkbox"
+                          checked={showImportTags}
+                          onChange={(e) => setShowImportTags(e.target.checked)}
+                        />
+                        {lang === "ja" ? "取込タグ表示" : "Show import tags"}
+                      </label>
+                    </div>
+                    {(() => {
+                      const top = breakdownRows.slice(0, 8);
+                      const W = 520;
+                      const rowH = 26;
+                      const pad = { l: 92, r: 120, t: 20, b: 8 };
+                      const H = pad.t + top.length * rowH + pad.b;
+                      const maxP = Math.max(0.15, ...top.map((r) => Math.max(Math.abs(r.weight), Math.abs(r.riskShare)))) * 1.1;
+                      const sx = scaleLinear().domain([0, maxP]).range([pad.l, W - pad.r]);
+                      return (
+                        <svg className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Capital Weight vs Risk Share">
+                          {top.map((r, idx) => {
+                            const y = pad.t + idx * rowH;
+                            const wCap = Math.max(1, sx(Math.max(0, r.weight)) - pad.l);
+                            const wRisk = Math.max(1, sx(Math.max(0, r.riskShare)) - pad.l);
+                            const hot = r.ratio > 1.25;
+                            return (
+                              <g key={r.id}>
+                                <text x={pad.l - 8} y={y + 15} fontSize={10} fontWeight={500} fill="var(--text)" textAnchor="end">
+                                  {r.label.slice(0, 12)}
+                                </text>
+                                <rect x={pad.l} y={y + 3} width={wCap} height={7} rx={2} fill="var(--muted)" opacity={0.48} />
+                                <rect x={pad.l} y={y + 12} width={wRisk} height={9} rx={2} fill={hot ? "var(--down)" : "var(--accent)"} opacity={0.85} />
+                                <text x={W - 6} y={y + 16} fontSize={9.5} fill={hot ? "var(--down)" : "var(--text-2)"} textAnchor="end">
+                                  {fmtPct(r.riskShare, 1)} · {Number.isFinite(r.ratio) ? `${r.ratio.toFixed(2)}×` : "—"}
+                                </text>
+                              </g>
+                            );
+                          })}
+                        </svg>
+                      );
+                    })()}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          </details>
 
           {risk.overlapping_exposures.length > 0 ? (
             <div className="result-card" style={{ marginBottom: 14 }}>
@@ -749,7 +800,8 @@ export function AdminRiskTab({
             </div>
           ) : null}
         </>
-      ) : null}
+      );
+      })() : null}
 
       {/* Reverse Stress Test */}
       <div className="result-card" style={{ marginBottom: 14 }}>

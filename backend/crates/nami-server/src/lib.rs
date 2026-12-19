@@ -1,18 +1,22 @@
-pub mod analysis_compare;
-pub mod analysis_matrix;
-pub mod analysis_nl;
+pub use nami_analysis::compare as analysis_compare;
+pub use nami_analysis::matrix as analysis_matrix;
+pub use nami_analysis::nl as analysis_nl;
+pub use nami_analysis::sizing as analysis_sizing;
+
 pub mod analysis_service;
-pub mod analysis_sizing;
 pub mod context;
 pub mod errors;
 pub mod logging;
 pub mod mcp;
 pub mod mcp_analysis;
+pub(crate) mod mcp_common;
+pub mod mcp_gateway;
 pub mod mcp_personal_wealth;
 pub mod mcp_predictive_stress;
 pub mod mcp_wealth;
 pub mod metrics;
 pub mod middleware;
+pub mod monte_carlo_service;
 pub mod oauth;
 pub mod personal_wealth_service;
 pub mod predictive_stress_service;
@@ -82,15 +86,45 @@ async fn api_csrf_middleware(
     next.run(req).await
 }
 
+/// Default per-IP rate limiter for general `/api/*` traffic (honoring `RATE_LIMIT_DEFAULT`),
+/// exempting lightweight health/readiness probes.
+async fn api_default_rate_limit_middleware(
+    State(limiter): State<Option<Arc<InMemoryRateLimiter>>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> axum::response::Response {
+    if let Some(ref lim) = limiter {
+        let path = req.uri().path();
+        if path != "/api/health" && path != "/api/ready" {
+            let key = req
+                .extensions()
+                .get::<crate::context::RequestContext>()
+                .map(|c| c.client_ip.as_str())
+                .unwrap_or("unknown");
+            if let Err(err) = lim.check(key) {
+                return crate::errors::ApiError::rate_limited(err.to_string()).into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
 /// Mount all `/api/*` routes, the built-in OAuth 2.1 authorization server,
 /// the embedded Streamable HTTP MCP server (`/mcp`), the Vite SPA fallback,
 /// SSE-aware gzip compression, structured request-context access logging, and optional CORS.
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.config.cors_allow_origins);
     let spa = spa_router(state.spa_config.clone());
+    let default_limiter = InMemoryRateLimiter::from_spec_str(&state.config.rate_limit_default)
+        .ok()
+        .map(Arc::new);
 
     let api = routes::api_router(state.clone())
-        .layer(from_fn_with_state(state.clone(), api_csrf_middleware));
+        .layer(from_fn_with_state(state.clone(), api_csrf_middleware))
+        .layer(from_fn_with_state(
+            default_limiter,
+            api_default_rate_limit_middleware,
+        ));
 
     let mut router = api
         .merge(oauth::router())
@@ -173,7 +207,18 @@ pub fn build_production_state(config: Config) -> Result<AppState> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => Some(FieldCipher::from_encoded_key(raw)?),
+        Some(raw) => {
+            let mut cipher = FieldCipher::from_encoded_key(raw)?;
+            if let Some(prev) = config
+                .portfolio_encryption_key_previous
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cipher = cipher.with_previous_encoded_keys(prev)?;
+            }
+            Some(cipher)
+        }
         None => None,
     };
     let store: Arc<dyn PersistenceStore> = match config

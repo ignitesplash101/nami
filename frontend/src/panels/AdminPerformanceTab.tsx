@@ -78,6 +78,7 @@ export function AdminPerformanceTab({
     setBusy(true);
     setError(null);
     setPerf(null);
+    setTxs([]);
     try {
       const parsedSel = JSON.parse(selectorKey) as UnifiedPortfolioSelector;
       const [p, list] = await Promise.all([
@@ -492,28 +493,34 @@ export function AdminPerformanceTab({
                 const W = 680;
                 const H = 175;
                 const pad = { l: 64, r: 16, t: 14, b: 24 };
-                const vals = hist.map((p) => p.nav);
-                const minV = Math.min(...vals) * 0.97;
-                const maxV = Math.max(...vals) * 1.03;
+                const vals = hist.map((p) => (Number.isFinite(p.nav) ? p.nav : 0));
+                const rawMin = Math.min(...vals);
+                const rawMax = Math.max(...vals);
+                const minV = rawMin * 0.97;
+                const maxV = rawMax > rawMin ? rawMax * 1.03 : minV + 1;
                 const sx = scaleLinear()
                   .domain([0, Math.max(1, hist.length - 1)])
                   .range([pad.l, W - pad.r]);
                 const sy = scaleLinear().domain([minV, maxV]).range([H - pad.b, pad.t]);
+                const safeX = (i: number) => Number(sx(i) ?? pad.l);
+                const safeY = (v: number) => Number(sy(Number.isFinite(v) ? v : minV) ?? H - pad.b);
                 const navPath = hist
-                  .map((pt, i) => `${i === 0 ? "M" : "L"}${sx(i).toFixed(1)},${sy(pt.nav).toFixed(1)}`)
+                  .map((pt, i) => `${i === 0 ? "M" : "L"}${safeX(i).toFixed(1)},${safeY(pt.nav).toFixed(1)}`)
                   .join(" ");
-                const areaPath = `${navPath} L${sx(hist.length - 1).toFixed(1)},${(H - pad.b).toFixed(1)} L${sx(0).toFixed(1)},${(H - pad.b).toFixed(1)} Z`;
+                const areaPath = `${navPath} L${safeX(hist.length - 1).toFixed(1)},${(H - pad.b).toFixed(1)} L${safeX(0).toFixed(1)},${(H - pad.b).toFixed(1)} Z`;
 
                 const ddH = chartView === "drawdown" ? 140 : 92;
                 const ddPad = { l: 64, r: 16, t: 10, b: 22 };
-                const minDd = Math.min(-0.02, ...hist.map((p) => p.drawdown)) * 1.15;
+                const ddVals = hist.map((p) => (Number.isFinite(p.drawdown) ? p.drawdown : 0));
+                const minDd = Math.min(-0.02, ...ddVals) * 1.15;
                 const syDd = scaleLinear().domain([minDd, 0]).range([ddH - ddPad.b, ddPad.t]);
+                const safeDdY = (v: number) => Number(syDd(Number.isFinite(v) ? v : 0) ?? ddPad.t);
                 const ddLine = hist
-                  .map((pt, i) => `${i === 0 ? "M" : "L"}${sx(i).toFixed(1)},${syDd(pt.drawdown).toFixed(1)}`)
+                  .map((pt, i) => `${i === 0 ? "M" : "L"}${safeX(i).toFixed(1)},${safeDdY(pt.drawdown).toFixed(1)}`)
                   .join(" ");
-                const ddArea = `M${sx(0).toFixed(1)},${syDd(0).toFixed(1)} ${hist
-                  .map((pt, i) => `L${sx(i).toFixed(1)},${syDd(pt.drawdown).toFixed(1)}`)
-                  .join(" ")} L${sx(hist.length - 1).toFixed(1)},${syDd(0).toFixed(1)} Z`;
+                const ddArea = `M${safeX(0).toFixed(1)},${safeDdY(0).toFixed(1)} ${hist
+                  .map((pt, i) => `L${safeX(i).toFixed(1)},${safeDdY(pt.drawdown).toFixed(1)}`)
+                  .join(" ")} L${safeX(hist.length - 1).toFixed(1)},${safeDdY(0).toFixed(1)} Z`;
 
                 return (
                   <>
@@ -530,7 +537,7 @@ export function AdminPerformanceTab({
                         <path d={areaPath} fill="var(--accent-soft)" opacity={0.45} />
                         <path d={navPath} fill="none" stroke="var(--accent)" strokeWidth={2.2} />
                         {hist.map((pt, i) => (
-                          <circle key={pt.date} cx={sx(i)} cy={sy(pt.nav)} r={3} fill="var(--accent)">
+                          <circle key={pt.date} cx={safeX(i)} cy={safeY(pt.nav)} r={3} fill="var(--accent)">
                             <title>
                               {pt.date}: {fmtMoney(pt.nav, ccy)} (DD {fmtPct(pt.drawdown, 1)})
                             </title>

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::analysis::{AnalysisRunRecord, AnalysisThreadRecord, SizingPreviewRecord};
 use crate::curated::{CuratedManifest, CuratedSnapshotBundle};
-use crate::errors::Result;
+use crate::errors::{NamiError, Result};
 use crate::matrix::{CovarianceMatrix, EventReturnsMatrix, TimeSeriesMatrix};
 use crate::personal_wealth::{
     PersonalWealthCollection, PersonalWealthRestoreSummary, PersonalWealthStoredDoc,
@@ -98,6 +98,26 @@ pub trait GeminiTransport: Send + Sync {
     async fn verify_ready(&self) -> Result<()>;
 }
 
+/// Fail-closed transport guard for server-guaranteed zero-AI code paths.
+/// Returns an explicit error if any code path accidentally attempts an upstream LLM call.
+pub struct ZeroCallGuardTransport;
+
+#[async_trait]
+impl GeminiTransport for ZeroCallGuardTransport {
+    async fn generate_content(
+        &self,
+        _req: &GenerateContentRequest,
+    ) -> Result<GenerateContentResponse> {
+        Err(NamiError::Config(
+            "Internal guard: zero-AI path attempted an upstream LLM call.".to_string(),
+        ))
+    }
+
+    async fn verify_ready(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Market data provider abstraction (Yahoo Finance v8 + cache in prod, deterministic stub in tests).
 #[async_trait]
 pub trait MarketDataProvider: Send + Sync {
@@ -159,6 +179,9 @@ pub trait PersistenceStore: Send + Sync {
     async fn save_oauth_client(&self, record: &OAuthClientRecord) -> Result<()>;
     async fn get_oauth_client(&self, client_id: &str) -> Result<Option<OAuthClientRecord>>;
     async fn delete_oauth_client(&self, client_id: &str) -> Result<bool>;
+    async fn count_oauth_clients(&self) -> Result<usize> {
+        Ok(0)
+    }
     async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()>;
     async fn consume_oauth_code(&self, code_hash: &str) -> Result<Option<OAuthAuthCodeRecord>>;
 

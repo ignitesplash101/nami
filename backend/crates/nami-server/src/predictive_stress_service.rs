@@ -1574,6 +1574,12 @@ async fn execute_simulation_run_inner(
     let threshold_rep = run_settings.threshold_loss_reporting;
     let rep_ccy_owned = reporting_ccy.clone();
 
+    let _mc_permit = crate::state::mc_simulation_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| {
+            ApiError::service_unavailable_uncoded("Simulation concurrency limiter closed.")
+        })?;
     let sim_out = tokio::task::spawn_blocking(move || {
         let sim_in = PredictiveSimulationInput {
             as_of_date,

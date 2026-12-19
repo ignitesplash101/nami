@@ -57,14 +57,38 @@ pub struct AppState {
     pub analysis_run_reviews: Arc<Mutex<HashMap<String, Vec<AnalysisReviewRecord>>>>,
 }
 
+const MAX_CACHED_RUN_REVIEW_KEYS: usize = 128;
+const MAX_REVIEWS_PER_RUN: usize = 16;
+/// Process-wide cap on concurrent heavy Monte Carlo simulations (`10k-100k` paths /
+/// `600`-month wealth trajectories) to keep peak heap safely within 512 MiB / 1 vCPU Cloud Run.
+const MAX_CONCURRENT_MC_SIMULATIONS: usize = 2;
+
+pub fn mc_simulation_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MC_SIMULATIONS)))
+}
+
 impl AppState {
     pub fn remember_run_review(&self, run_id: &str, review: AnalysisReviewRecord) {
         let mut guard = self
             .analysis_run_reviews
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_CACHED_RUN_REVIEW_KEYS && !guard.contains_key(run_id) {
+            // Evict the oldest-updated run entry so in-memory reviews stay strictly bounded.
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, recs)| recs.last().map(|r| r.created_at))
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
         let entry = guard.entry(run_id.to_string()).or_default();
         if !entry.iter().any(|r| r.review_id == review.review_id) {
+            if entry.len() >= MAX_REVIEWS_PER_RUN {
+                entry.remove(0);
+            }
             entry.push(review);
         }
     }
@@ -95,7 +119,17 @@ impl AppState {
 
     /// Resolve `"admin"` or `"visitor"` for the request and tag `RequestContext` when present.
     pub fn access_mode(&self, headers: &HeaderMap, ctx: Option<&RequestContext>) -> &'static str {
-        security::access_mode_for_request(headers, ctx, self.passcode_override.as_deref())
+        let prev = if self.passcode_override.is_some() {
+            None
+        } else {
+            self.config.passcode_previous.as_deref()
+        };
+        security::access_mode_for_request_with_fallback(
+            headers,
+            ctx,
+            self.passcode_override.as_deref(),
+            prev,
+        )
     }
 
     /// Enforce admin access or return `403 "{action} requires admin mode."`.

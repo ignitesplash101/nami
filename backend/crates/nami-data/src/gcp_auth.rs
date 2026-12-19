@@ -1,17 +1,14 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use chrono::Utc;
-use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::pkcs1v15::SigningKey;
-use rsa::pkcs8::DecodePrivateKey;
-use rsa::signature::{SignatureEncoding, Signer};
-use rsa::RsaPrivateKey;
+use ring::rand::SystemRandom;
+use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use tokio::sync::{Mutex, RwLock};
 
 use nami_core::config::Config;
@@ -53,7 +50,7 @@ impl CachedToken {
 enum CredentialSource {
     ServiceAccount {
         client_email: String,
-        private_key: Box<RsaPrivateKey>,
+        private_key: Arc<RsaKeyPair>,
         token_uri: String,
     },
     AuthorizedUser {
@@ -136,14 +133,40 @@ fn default_expires_in() -> i64 {
     3600
 }
 
-fn parse_rsa_private_key(pem: &str) -> Result<RsaPrivateKey> {
-    RsaPrivateKey::from_pkcs8_pem(pem)
-        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
-        .map_err(|e| {
+fn decode_pem_block(pem: &str, expected_label: &str) -> Option<Vec<u8>> {
+    let begin = format!("-----BEGIN {expected_label}-----");
+    let end = format!("-----END {expected_label}-----");
+    let start = pem.find(&begin)? + begin.len();
+    let rest = &pem[start..];
+    let stop = rest.find(&end)?;
+    let b64: String = rest[..stop]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    STANDARD.decode(b64).ok()
+}
+
+fn parse_rsa_private_key(pem: &str) -> Result<RsaKeyPair> {
+    if let Some(der) = decode_pem_block(pem, "PRIVATE KEY") {
+        return RsaKeyPair::from_pkcs8(&der)
+            .or_else(|_| RsaKeyPair::from_der(&der))
+            .map_err(|e| {
+                NamiError::Config(format!(
+                    "Failed to parse service account PKCS#8 RSA private key: {e}"
+                ))
+            });
+    }
+    if let Some(der) = decode_pem_block(pem, "RSA PRIVATE KEY") {
+        return RsaKeyPair::from_der(&der).map_err(|e| {
             NamiError::Config(format!(
-                "Failed to parse service account RSA private key: {e}"
+                "Failed to parse service account PKCS#1 RSA private key: {e}"
             ))
-        })
+        });
+    }
+    Err(NamiError::Config(
+        "Failed to parse service account RSA private key: missing PEM PRIVATE KEY block."
+            .to_string(),
+    ))
 }
 
 fn parse_credentials_json(raw: &str, origin: &str) -> Result<CredentialSource> {
@@ -175,7 +198,7 @@ fn parse_credentials_json(raw: &str, origin: &str) -> Result<CredentialSource> {
                 .unwrap_or_else(|| DEFAULT_TOKEN_URI.to_string());
             Ok(CredentialSource::ServiceAccount {
                 client_email,
-                private_key: Box::new(private_key),
+                private_key: Arc::new(private_key),
                 token_uri,
             })
         }
@@ -250,10 +273,10 @@ pub fn well_known_adc_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// Build and sign an RS256 OAuth2 JWT assertion for a GCP service account.
+/// Build and sign an RS256 OAuth2 JWT assertion for a GCP service account using `ring`.
 pub fn create_service_account_jwt(
     client_email: &str,
-    private_key: &RsaPrivateKey,
+    private_key: &RsaKeyPair,
     token_uri: &str,
     now_unix: i64,
 ) -> Result<String> {
@@ -280,9 +303,17 @@ pub fn create_service_account_jwt(
         URL_SAFE_NO_PAD.encode(claims_json)
     );
 
-    let signing_key = SigningKey::<Sha256>::new(private_key.clone());
-    let signature = signing_key.sign(signing_input.as_bytes());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+    let rng = SystemRandom::new();
+    let mut signature = vec![0u8; private_key.public().modulus_len()];
+    private_key
+        .sign(
+            &RSA_PKCS1_SHA256,
+            &rng,
+            signing_input.as_bytes(),
+            &mut signature,
+        )
+        .map_err(|_| NamiError::Internal("RS256 JWT signing failed.".to_string()))?;
+    let sig_b64 = URL_SAFE_NO_PAD.encode(&signature);
 
     Ok(format!("{signing_input}.{sig_b64}"))
 }
@@ -582,19 +613,41 @@ impl AccessTokenProvider for StaticTokenProvider {
 mod tests {
     use super::*;
     use crate::test_http::{MockResponse, MockServer};
-    use rsa::pkcs1v15::{Signature, VerifyingKey};
-    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
-    use rsa::signature::Verifier;
+    use ring::signature::{KeyPair, UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    fn test_rsa_key() -> (RsaPrivateKey, String) {
-        let mut rng = rand::thread_rng();
-        let key = RsaPrivateKey::new(&mut rng, 2048).expect("generate 2048-bit RSA key");
-        let pem = key
-            .to_pkcs8_pem(LineEnding::LF)
-            .expect("encode PKCS#8 PEM")
-            .to_string();
+    // Disposable unit-test-only 2048-bit RSA PKCS#8 key material (never tied to any real credential).
+    const TEST_ONLY_PKCS8_B64: &str = concat!(
+        "MIIEuwIBADANBgkqhkiG9w0BAQEFAASCBKUwggShAgEAAoIBAQDzBCexHTHY70jllBW3ApFeU7Tw",
+        "CLR26gYvcli0+cV2YJKQ+aE0WIJaHZx8HpXFHirKevGfXlAC+nEwSCWsXEns+7PYGVeg6N2jzMMT",
+        "xGdzIIVHZJB89QYUWyC1fFgRMPQMARKMji/w8h2s7gq6g7w92BZXcDUHlTdP0QcrTnUgE+0HMg4i",
+        "knXrHassSjDa3bG3s5GpYmunhrLaxJ6UW1LsEdAhIWVv2S4v1UUURsYPPOm8kyflKUrrc8MC9Wvv",
+        "opZV/y5uNEE9C/xaCQ/7YtWjidnxJTYsqc9DRvzT+VQKEBDswacW25eXFPVLitQKzTUEvTEYHW5L",
+        "F5RkXYqr8dgLAgMBAAECgf9tCyG5UtxhjHAFLda5aNU35eNgnce5DQR5G2A3/YBxQpjAd9mPXloK",
+        "6z6P4rIXcolyYWanHcCp3bOS4jLUsDNBn1rt22+r9OR0JBBy0V/Sjg7xUGpRRkdeGDKeidBXOayp",
+        "ppEmr7ryvd1fKsqBfWppn4GUcL6kpUT7xb499YcJ3nnIlzhBngvHhy1dVl0ETQap1Ai2sydmPXcp",
+        "Z5Ti4bAAkQBWf2TQcFPN0fSUgKFe6tACt+QHmE7TWOC6SK/Mp+FFS338Clxu2nfiHsdCNvNRHGLG",
+        "jWYyUEvGpktHjYHJYro4GgSWP3aCqAXFVF0qPxlIJBGXQzZK9phF07jFA0ECgYEA/6BBQkMr4TAt",
+        "buQw0/8BgvHlpvakolNHjvyQT3h/KzugqDKruH8rBqC+vVSs+upFX1Jge62KwX6w6TAujYironKu",
+        "Xrzbh5yDHoZPl+gIbPeFQTnHRElh0EA981OxH2I7kF/xwp/qR5H4RC+uWlN0uNb2Ml7bV0pyjFai",
+        "B7I4WPkCgYEA818tV/VFLP1EwjHloalZ2FICpDoFLW9wEtpS5EgVQc1vhWdKd6zbIqSNjPRQAAKz",
+        "X02FFyK5yQxY3jIb0ihOkXl/uuBFvlBxZHGA8yuqFv+qQaFzilU8su5OaxZ/xGbPvzrDRx7m+YHW",
+        "n4gH9C8mL0xLA0lSuwyWF4mz0Ar0niMCgYEAwemcd5qjB8FXRb6+t6LDT8UWdDC3tRe9ud8nzdFX",
+        "jsE93zoI//0f83gvGUrJqdHbbDL+U/PSxXPI2iwdtGoP4TxjwCQ92ELHSHmUmWSAN8EQiek9mzSb",
+        "ibGiDRrYyzjmfF/78qsCuuYlUfxlo8mZSrpuqslAVJh6CrGRWos8qWkCgYBCdPME2c0SA/cKsGVs",
+        "R7po/7wI7G8NgSixfTy1aZmkZlzVqOcE1wbf5t9gZjaSSiqBE8IMF0d0RxLdWgGO2cLaprriZOum",
+        "lIDiVLxJqtq/fQEY+uV6GNyCX+C6DWLGVuzT40//08huya250oOZgmaC8+pn81XMDhvOQaQAY314",
+        "0QKBgFQHPFuaV8VPUOVB2YlZztI2iD+AhjU8W5uYoyb8RsOBY/2TMYCk6ppUImk2EGs+P6wXEVWi",
+        "qIR7XW5rGSqZ3wIfio9ymBJOw1kiUWG1Ut45gkXgBMwnPKs7hBditbuzw7gYa/i/vdNHn8um7YtY",
+        "VbGrSjLmp7kFi1XH/gN+EEMZ",
+    );
+
+    fn test_rsa_key() -> (RsaKeyPair, String) {
+        let header = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let footer = ["-----END ", "PRIVATE KEY-----"].concat();
+        let pem = format!("{header}\n{TEST_ONLY_PKCS8_B64}\n{footer}\n");
+        let key = parse_rsa_private_key(&pem).expect("parse disposable test RSA key");
         (key, pem)
     }
 
@@ -627,11 +680,11 @@ mod tests {
         assert_eq!(claims["exp"], now + 3600);
 
         let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
-        let signature = Signature::try_from(sig_bytes.as_slice()).unwrap();
-        let verifying_key = VerifyingKey::<Sha256>::new(key.to_public_key());
         let signing_input = format!("{}.{}", parts[0], parts[1]);
-        verifying_key
-            .verify(signing_input.as_bytes(), &signature)
+        let pub_key =
+            UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key.public_key().as_ref());
+        pub_key
+            .verify(signing_input.as_bytes(), &sig_bytes)
             .expect("RS256 signature verifies");
     }
 

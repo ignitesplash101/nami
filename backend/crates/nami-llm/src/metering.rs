@@ -88,7 +88,7 @@ impl RunTelemetry {
 ///
 /// Cache hits never make a paid model call, so this gate does NOT increment the
 /// counter — [`MeteredGeminiTransport`] books the run on the request's first paid
-/// call. Store outages fail open so the cost breaker remains the hard backstop.
+/// call. Store outages fail CLOSED so unknown quota never permits unbudgeted spend.
 pub async fn enforce_run_cap(
     store: &dyn PersistenceStore,
     config: &Config,
@@ -97,8 +97,10 @@ pub async fn enforce_run_cap(
     let runs = match store.usage_daily(day).await {
         Ok(doc) => doc.runs,
         Err(err) => {
-            tracing::warn!("usage_daily failed during run-cap check (failing open): {err}");
-            0
+            tracing::warn!("usage_daily failed during run-cap check (failing closed): {err}");
+            return Err(NamiError::StoreUnavailable(format!(
+                "Budget store unavailable; refusing unbudgeted Gemini call: {err}"
+            )));
         }
     };
     if runs >= config.daily_llm_run_cap {
@@ -252,12 +254,14 @@ impl GeminiTransport for MeteredGeminiTransport {
                 return Err(err);
             }
             Err(err) => {
-                // Store/infra error — fail open and proceed without a reservation.
-                tracing::warn!("reserve_budget failed (failing open): {err}");
+                // Fail closed on store/contention errors so unknown budget never spends blindly.
                 if should_count_run {
-                    let _ = self.store.increment_daily_run(&self.day).await;
+                    self.release_run_count();
                 }
-                false
+                tracing::warn!("reserve_budget failed (failing closed): {err}");
+                return Err(NamiError::StoreUnavailable(format!(
+                    "Budget store unavailable; refusing unbudgeted Gemini call: {err}"
+                )));
             }
         };
 
@@ -623,7 +627,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enforce_run_cap_is_read_only_enforces_limit_and_fails_open() {
+    async fn enforce_run_cap_is_read_only_enforces_limit_and_fails_closed() {
         let store = StubStore::new();
         let cfg = Config {
             daily_llm_run_cap: 2,
@@ -643,9 +647,10 @@ mod tests {
         let err = enforce_run_cap(&store, &cfg, DAY).await.unwrap_err();
         assert!(matches!(err, NamiError::RunCapExceeded(_)));
 
-        // Store outage fails open.
+        // Store outage fails closed so unknown quota never permits unbudgeted spend.
         store.state.lock().unwrap().fail_usage_daily = true;
-        enforce_run_cap(&store, &cfg, DAY).await.unwrap();
+        let outage_err = enforce_run_cap(&store, &cfg, DAY).await.unwrap_err();
+        assert!(matches!(outage_err, NamiError::StoreUnavailable(_)));
     }
 
     #[tokio::test]
@@ -753,7 +758,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reserve_store_outage_fails_open_and_best_effort_counts_run() {
+    async fn reserve_store_outage_fails_closed_without_calling_upstream() {
         let store = Arc::new(StubStore::new());
         store.state.lock().unwrap().fail_reserve = true;
 
@@ -777,15 +782,14 @@ mod tests {
             Some(DAY.to_string()),
         );
 
-        let resp = metered.generate_content(&dummy_req()).await.unwrap();
-        assert_eq!(resp.text.as_deref(), Some("ok"));
-        assert_eq!(telemetry.calls(), 1);
+        let err = metered.generate_content(&dummy_req()).await.unwrap_err();
+        assert!(matches!(err, NamiError::StoreUnavailable(_)));
+        assert_eq!(telemetry.calls(), 0);
+        assert!(!*metered.run_counted.lock().unwrap());
 
         let st = store.state.lock().unwrap();
-        assert_eq!(st.increment_run_calls, 1);
-        assert_eq!(st.settle_calls.len(), 1);
-        // reserved_amt must be 0.0 since reserve_budget failed open.
-        assert_eq!(st.settle_calls[0].1, 0.0);
+        assert_eq!(st.increment_run_calls, 0);
+        assert!(st.settle_calls.is_empty());
     }
 
     #[tokio::test]

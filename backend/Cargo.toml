@@ -5,12 +5,13 @@ members = [
     "crates/nami-math",
     "crates/nami-data",
     "crates/nami-llm",
+    "crates/nami-analysis",
     "crates/nami-curator",
     "crates/nami-server",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
@@ -32,22 +33,22 @@ indexmap = { version = "2", features = ["serde"] }
 nalgebra = "0.33"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "rustls-tls-webpki-roots"] }
-rsa = { version = "0.9", features = ["sha2", "pem"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yml = "0.0.12"
 sha1 = "0.10"
 sha2 = "0.10"
 statrs = "0.18"
 subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs", "io-util"] }
 tokio-stream = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "fs", "trace"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
+nami-analysis = { path = "crates/nami-analysis" }
 nami-core = { path = "crates/nami-core" }
 nami-math = { path = "crates/nami-math" }
 nami-data = { path = "crates/nami-data" }

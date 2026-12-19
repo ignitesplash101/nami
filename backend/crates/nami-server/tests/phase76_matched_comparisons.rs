@@ -10,17 +10,18 @@
 //!   D. From B, identical trim (27% PLTR + 3% CASH-USD), edited shocks, locks kept. P&L -S$17,432.38.
 //!   E. From A, exit all PLTR (30% CASH-USD), original shocks fixed. P&L -S$11,243.83.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Utc};
+use common::{
+    build_analysis_test_state, mint_oauth_token_with_scope as mint_common_oauth, sgd_fx_rates,
+};
 use indexmap::IndexMap;
 use nami_core::analysis::{
     AnalysisActionKind, AnalysisKind, AnalysisOperationKind, AnalysisRunRecord,
@@ -28,17 +29,12 @@ use nami_core::analysis::{
     ANALYSIS_WIDGET_RESOURCE_VERSION,
 };
 use nami_core::calendar::latest_market_date;
-use nami_core::config::Config;
 use nami_core::matrix::TimeSeriesMatrix;
 use nami_core::traits::{
     GeminiTransport, GenerateContentRequest, GenerateContentResponse, MarketDataProvider,
     UsageTokens,
 };
-use nami_data::{InMemoryCache, InMemoryFirestoreStore, WarmCache};
-use nami_llm::{
-    build_redacted_review_context, run_deterministic_diagnostics, PredictiveRefreshSingleFlight,
-    ScenarioEngineDeps, ScenarioSingleFlight,
-};
+use nami_llm::{build_redacted_review_context, run_deterministic_diagnostics};
 use nami_server::analysis_compare::{
     compute_comparison_set, compute_ordered_comparison, CompareRequestOptions,
 };
@@ -47,20 +43,9 @@ use nami_server::analysis_service::{
     ask_analysis, complete_matrix_cell_run, AskAnalysisInput, DEFAULT_ANALYSIS_OWNER,
 };
 use nami_server::build_router;
-use nami_server::ratelimit::{InMemoryRateLimiter, RateLimitSpec};
-use nami_server::spa::SpaConfig;
-use nami_server::state::{AppState, GcsPingFn, MetricsFetcherFn};
+use nami_server::state::AppState;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tower::ServiceExt;
-
-fn sgd_fx_rates() -> IndexMap<String, f64> {
-    let mut rates = IndexMap::new();
-    rates.insert("USD".to_string(), 1.29760003);
-    rates.insert("SGD".to_string(), 1.0);
-    rates.insert("JPY".to_string(), 1.29760003 / 161.5599976);
-    rates
-}
 
 fn orig_shocks() -> IndexMap<String, f64> {
     let mut s = IndexMap::new();
@@ -649,58 +634,11 @@ impl MarketDataProvider for StubPhase76Market {
 }
 
 fn build_phase76_test_state(calls: Arc<AtomicUsize>) -> AppState {
-    let cfg = Config {
-        interactive_analysis_enabled: true,
-        predictive_stress_enabled: true,
-        personal_wealth_enabled: false,
-        daily_llm_cost_cap_usd: 5.0,
-        daily_llm_run_cap: 20,
-        public_base_url: Some("https://nami-test.example.org".to_string()),
-        ..Config::default()
-    };
-    let market: Arc<dyn MarketDataProvider> = Arc::new(StubPhase76Market);
-    let store = Arc::new(InMemoryFirestoreStore::new());
-    let deps = Arc::new(ScenarioEngineDeps {
-        config: cfg.clone(),
-        market,
-        warm_cache: Arc::new(WarmCache::with_stores(None, None)),
-        scenario_cache: Arc::new(InMemoryCache::new()),
-        decomposition_cache: Arc::new(InMemoryCache::new()),
-        single_flight: Arc::new(ScenarioSingleFlight::new()),
-    });
-    let transport: Arc<dyn GeminiTransport> = Arc::new(StubPhase76Transport { calls });
-    let gcs_bucket_ping: GcsPingFn = Arc::new(|| Box::pin(async { Ok(()) }));
-    let metrics_fetcher: MetricsFetcherFn = Arc::new(|_| Box::pin(async { Ok(Vec::new()) }));
-
-    AppState {
-        config: cfg,
-        deps,
-        store,
-        gemini_transport: transport,
-        auth_provider: None,
-        gcs_bucket_ping,
-        http_client: reqwest::Client::new(),
-        llm_limiter: Arc::new(InMemoryRateLimiter::new(RateLimitSpec {
-            max_requests: 500,
-            window_secs: 60,
-        })),
-        unlock_limiter: Arc::new(InMemoryRateLimiter::new(RateLimitSpec {
-            max_requests: 100,
-            window_secs: 60,
-        })),
-        interest_limiter: Arc::new(InMemoryRateLimiter::new(RateLimitSpec {
-            max_requests: 100,
-            window_secs: 60,
-        })),
-        passcode_override: Some("phase76-admin-pass".to_string()),
-        spa_config: SpaConfig::new(PathBuf::from("/tmp")),
-        docs_dir: None,
-        metrics_fetcher,
-        predictive_refresh_sf: Arc::new(PredictiveRefreshSingleFlight::new()),
-        predictive_jobs: Arc::new(Mutex::new(HashMap::new())),
-        analysis_review_cache: Arc::new(nami_llm::AnalysisReviewCache::new()),
-        analysis_run_reviews: Arc::new(Mutex::new(HashMap::new())),
-    }
+    build_analysis_test_state(
+        Arc::new(StubPhase76Market),
+        Arc::new(StubPhase76Transport { calls }),
+        "phase76-admin-pass",
+    )
 }
 
 async fn seed_five_runs_in_store(
@@ -718,6 +656,7 @@ async fn seed_five_runs_in_store(
         version: 1,
         active_run_id: runs[1].run_id.clone(),
         active_chart_id: None,
+        active_comparison_id: None,
         active_currency: "SGD".to_string(),
         language: "en".to_string(),
         run_ids: runs.iter().map(|r| r.run_id.clone()).collect(),
@@ -1239,152 +1178,11 @@ async fn section3_bilingual_en_ja_currency_preservation_factor_delta_and_paraphr
 }
 
 async fn mint_oauth_token(app: &axum::Router) -> String {
-    let unlock = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/auth/unlock")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::HOST, "nami-test.example.org")
-                .header("origin", "https://nami-test.example.org")
-                .body(Body::from(
-                    json!({"passcode": "phase76-admin-pass"}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(unlock.status(), StatusCode::OK);
-    let _cookie = unlock
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    mint_oauth_token_with_scope(app, "portfolio:read analytics:run").await
+}
 
-    let reg = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/oauth/register")
-                .header(header::HOST, "nami-test.example.org")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "client_name": "Phase76 Test MCP Client",
-                        "redirect_uris": ["https://client.example/cb"],
-                        "grant_types": ["authorization_code", "refresh_token"],
-                        "response_types": ["code"],
-                        "token_endpoint_auth_method": "none"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(reg.status(), StatusCode::CREATED);
-    let reg_json: Value =
-        serde_json::from_slice(&to_bytes(reg.into_body(), usize::MAX).await.unwrap()).unwrap();
-    let client_id = reg_json["client_id"].as_str().unwrap();
-
-    let verifier = "phase76-pkce-code-verifier-secret-string-0123456789";
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let auth_get = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&scope=portfolio%3Aread+analytics%3Arun&state=st76&code_challenge={challenge}&code_challenge_method=S256&resource=https%3A%2F%2Fnami-test.example.org%2Fmcp"
-                ))
-                .header(header::HOST, "nami-test.example.org")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(auth_get.status(), StatusCode::OK);
-    let csrf_cookie = auth_get
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let html = String::from_utf8(
-        to_bytes(auth_get.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    let csrf = html
-        .split("name=\"csrf_token\" value=\"")
-        .nth(1)
-        .and_then(|s| s.split('"').next())
-        .expect("csrf_token");
-
-    let form = format!(
-        "response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&scope=portfolio%3Aread+analytics%3Arun&state=st76&code_challenge={challenge}&code_challenge_method=S256&resource=https%3A%2F%2Fnami-test.example.org%2Fmcp&csrf_token={csrf}&passcode=phase76-admin-pass&decision=approve"
-    );
-    let auth_post = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/oauth/authorize")
-                .header(header::HOST, "nami-test.example.org")
-                .header(header::COOKIE, &csrf_cookie)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(form))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(auth_post.status(), StatusCode::FOUND);
-    let loc = auth_post
-        .headers()
-        .get(header::LOCATION)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    let code = loc
-        .split("code=")
-        .nth(1)
-        .unwrap()
-        .split('&')
-        .next()
-        .unwrap();
-
-    let tok_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/oauth/token")
-                .header(header::HOST, "nami-test.example.org")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!(
-                    "grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&client_id={client_id}&code_verifier={verifier}&resource=https%3A%2F%2Fnami-test.example.org%2Fmcp"
-                )))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(tok_resp.status(), StatusCode::OK);
-    let tok_json: Value =
-        serde_json::from_slice(&to_bytes(tok_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
-    tok_json["access_token"].as_str().unwrap().to_string()
+async fn mint_oauth_token_with_scope(app: &axum::Router, scope: &str) -> String {
+    mint_common_oauth(app, "phase76-admin-pass", scope).await
 }
 
 #[tokio::test]
@@ -1460,7 +1258,7 @@ async fn section4_and_5_persisted_views_stale_member_mcp_old_and_new_clients_com
     // 1. Fresh discovery: tools/list advertises full Phase 76 compare_analyses schema & diagnostics
     let tl = mcp_call(1, "tools/list", json!({})).await;
     let tools = tl["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 45);
+    assert_eq!(tools.len(), 48);
     let cmp_tool = tools
         .iter()
         .find(|t| t["name"] == "compare_analyses")
@@ -1648,7 +1446,8 @@ async fn section4_and_5_persisted_views_stale_member_mcp_old_and_new_clients_com
     assert!(plocks.contains(&"USDJPY") && plocks.contains(&"TNX") && plocks.contains(&"SMH"));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    let rr = mcp_call(
+    // Paid review_and_rerun must fail closed on analytics-only tokens lacking scenario:run.
+    let rr_denied = mcp_call(
         7,
         "tools/call",
         json!({
@@ -1665,6 +1464,48 @@ async fn section4_and_5_persisted_views_stale_member_mcp_old_and_new_clients_com
         }),
     )
     .await;
+    assert_eq!(rr_denied["result"]["isError"], true);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // With scenario:run scope granted, paid review_and_rerun succeeds with 1 Gemini call.
+    let paid_token =
+        mint_oauth_token_with_scope(&app, "portfolio:read analytics:run scenario:run").await;
+    let paid_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {paid_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 8,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "rerun_analysis",
+                            "arguments": {
+                                "run_id": run_b.run_id,
+                                "mode": "review_and_rerun",
+                                "focus_note": "Challenge whether the smaller trim benefit under edited shocks is plausible",
+                                "locked_factors": ["USDJPY", "TNX"],
+                                "max_approved_cost_usd": 0.20,
+                                "reporting_currency": "SGD",
+                                "language": "en"
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paid_resp.status(), StatusCode::OK);
+    let rr: Value =
+        serde_json::from_slice(&to_bytes(paid_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
     let rr_sc = &rr["result"]["structuredContent"];
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(rr_sc["child_run_id"].as_str().is_some());

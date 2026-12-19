@@ -43,7 +43,7 @@ jobs:
 
       - name: Clippy lint
         working-directory: backend
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Cargo test
         working-directory: backend
@@ -67,6 +67,12 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Production dependency audit
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: MCP widget build parity
+        run: npm run check:widget
 
       - name: ESLint
         # Rules-of-Hooks is the gate that matters here: a hook below an early

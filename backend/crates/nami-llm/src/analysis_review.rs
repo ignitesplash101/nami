@@ -36,49 +36,119 @@ use crate::metering::{cost_usd, today_key, MeteredGeminiTransport, RunTelemetry}
 pub const REVIEW_MAX_OUTPUT_TOKENS: u64 = 2_400;
 pub const REVIEW_MAX_COST_USD_CAP: f64 = 0.08;
 
-type RequestIdMap = HashMap<(String, String), (String, Option<String>)>;
 type ThreadLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
-type SizingPreviewMap = HashMap<(String, String), SizingPreviewRecord>;
-type TabPreviewMap = HashMap<(String, String, String), String>;
 
 /// Thread-safe deduplication & owner-scoped hot run cache so identical review requests
 /// (double-click, MCP retry) never double-charge and repeat explain / chart-switch / branch
 /// calls avoid redundant Firestore reads while enforcing strict owner isolation.
-#[derive(Debug, Default)]
+/// Bounded in-memory LRU cache replacing unbounded/cliff-eviction maps so a 512 MiB
+/// Cloud Run container stays strictly bounded without ever wiping all active keys at once.
+#[derive(Debug)]
+struct BoundedLru<K, V> {
+    cap: usize,
+    seq: u64,
+    entries: HashMap<K, (u64, V)>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedLru<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            seq: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, k: &K) -> Option<&V> {
+        if let Some((stamp, _)) = self.entries.get_mut(k) {
+            self.seq = self.seq.wrapping_add(1);
+            *stamp = self.seq;
+        }
+        self.entries.get(k).map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, k: K, v: V) {
+        self.seq = self.seq.wrapping_add(1);
+        let stamp = self.seq;
+        if self.entries.len() >= self.cap && !self.entries.contains_key(&k) {
+            if let Some(oldest_k) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (s, _))| *s)
+                .map(|(ek, _)| ek.clone())
+            {
+                self.entries.remove(&oldest_k);
+            }
+        }
+        self.entries.insert(k, (stamp, v));
+    }
+
+    fn remove(&mut self, k: &K) -> Option<V> {
+        self.entries.remove(k).map(|(_, v)| v)
+    }
+
+    fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F) {
+        self.entries.retain(|k, (_, v)| f(k, v));
+    }
+}
+
+const MAX_REVIEW_CACHE_ENTRIES: usize = 128;
+/// Capped at 64 full `AnalysisRunRecord`s (each up to 900 KiB) to protect 512 MiB RAM.
+const MAX_HOT_RUN_CACHE_ENTRIES: usize = 64;
+const MAX_REQUEST_ID_CACHE_ENTRIES: usize = 512;
+const MAX_SIZING_PREVIEW_CACHE_ENTRIES: usize = 512;
+const MAX_TAB_PREVIEW_CACHE_ENTRIES: usize = 512;
+
+type RequestIdCache = BoundedLru<(String, String), (String, Option<String>)>;
+
+/// In-memory owner-isolated LRU cache for interactive analysis runs, reviews, idempotency
+/// keys, and sizing previews so repeat explain / chart-switch / branch calls avoid redundant
+/// Firestore reads without cliff-evicting active sessions or exhausting 512 MiB container RAM.
+#[derive(Debug)]
 pub struct AnalysisReviewCache {
-    entries: Mutex<HashMap<String, AnalysisReviewRecord>>,
-    hot_runs: Mutex<HashMap<(String, String), AnalysisRunRecord>>,
+    entries: Mutex<BoundedLru<String, AnalysisReviewRecord>>,
+    hot_runs: Mutex<BoundedLru<(String, String), AnalysisRunRecord>>,
     /// Maps `(owner_id, request_id) -> (run_id, optional_request_fingerprint)` so
     /// reusing a `request_id` with different financial inputs is detected as a conflict.
-    request_ids: Mutex<RequestIdMap>,
+    request_ids: Mutex<RequestIdCache>,
     /// Per-`(owner_id, analysis_id)` async locks serializing concurrent thread updates
     /// so parallel branches or comparison saves can never drop `run_ids` or views.
     thread_locks: Mutex<ThreadLockMap>,
     /// Phase 79: Immutable server-resolved sizing previews keyed by `(owner_id, preview_id)`.
-    sizing_previews: Mutex<SizingPreviewMap>,
+    sizing_previews: Mutex<BoundedLru<(String, String), SizingPreviewRecord>>,
     /// Phase 79: Per-tab active preview handle keyed by `(owner_id, comparison_id, tab_key)`.
     /// Unsaved tab-scoped selections never bleed into another tab's confirmation.
-    tab_previews: Mutex<TabPreviewMap>,
+    tab_previews: Mutex<BoundedLru<(String, String, String), String>>,
+}
+
+impl Default for AnalysisReviewCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AnalysisReviewCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: Mutex::new(BoundedLru::new(MAX_REVIEW_CACHE_ENTRIES)),
+            hot_runs: Mutex::new(BoundedLru::new(MAX_HOT_RUN_CACHE_ENTRIES)),
+            request_ids: Mutex::new(BoundedLru::new(MAX_REQUEST_ID_CACHE_ENTRIES)),
+            thread_locks: Mutex::new(HashMap::new()),
+            sizing_previews: Mutex::new(BoundedLru::new(MAX_SIZING_PREVIEW_CACHE_ENTRIES)),
+            tab_previews: Mutex::new(BoundedLru::new(MAX_TAB_PREVIEW_CACHE_ENTRIES)),
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<AnalysisReviewRecord> {
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key)
+            .get(&key.to_string())
             .cloned()
     }
 
     pub fn insert(&self, key: String, rec: AnalysisReviewRecord) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 256 {
-            guard.clear();
-        }
         guard.insert(key, rec);
     }
 
@@ -92,15 +162,9 @@ impl AnalysisReviewCache {
 
     pub fn put_run(&self, run: &AnalysisRunRecord) {
         let mut guard = self.hot_runs.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 256 {
-            guard.clear();
-        }
         guard.insert((run.owner_id.clone(), run.run_id.clone()), run.clone());
         if let Some(ref req_id) = run.request_id {
             let mut rguard = self.request_ids.lock().unwrap_or_else(|e| e.into_inner());
-            if rguard.len() >= 512 {
-                rguard.clear();
-            }
             rguard.insert(
                 (run.owner_id.clone(), req_id.clone()),
                 (run.run_id.clone(), run.request_fingerprint.clone()),
@@ -158,11 +222,8 @@ impl AnalysisReviewCache {
                 .sizing_previews
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= 512 {
+            if guard.entries.len() >= MAX_SIZING_PREVIEW_CACHE_ENTRIES {
                 guard.retain(|_, v| v.expires_at > now);
-                if guard.len() >= 512 {
-                    guard.clear();
-                }
             }
             guard.insert((rec.owner_id.clone(), rec.preview_id.clone()), rec.clone());
         }
@@ -174,9 +235,6 @@ impl AnalysisReviewCache {
             .unwrap_or("__default__")
             .to_string();
         let mut tguard = self.tab_previews.lock().unwrap_or_else(|e| e.into_inner());
-        if tguard.len() >= 512 {
-            tguard.clear();
-        }
         tguard.insert(
             (rec.owner_id.clone(), rec.comparison_id.clone(), tab_key),
             rec.preview_id.clone(),

@@ -47,10 +47,12 @@ export function AdminWhatIfTab({
   const selectorKey = JSON.stringify(selector);
   const seqRef = useRef(0);
 
-  // Clear stale simulation results whenever the active portfolio scope changes.
+  // Clear stale simulation results & pending actions whenever the active portfolio scope changes.
   useEffect(() => {
     seqRef.current += 1;
     setSim(null);
+    setActions([]);
+    setError(null);
     setActCcy(currency || "USD");
   }, [selectorKey, currency]);
 

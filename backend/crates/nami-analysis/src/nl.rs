@@ -1724,6 +1724,10 @@ fn detect_account_inventory_prompt(norm: &str, lower: &str) -> Option<Option<f64
         || lower.contains("unlocked shares")
         || lower.contains("available shares left")
         || lower.contains("what is left in each account")
+        || (lower.contains("how many")
+            && lower.contains("shares")
+            && (lower.contains("left") || lower.contains("remain"))
+            && (lower.contains("account") || lower.contains("each")))
         || norm.contains("残株数")
         || norm.contains("何株残")
         || norm.contains("口座ごとの残")
@@ -1754,6 +1758,136 @@ fn detect_account_inventory_prompt(norm: &str, lower: &str) -> Option<Option<f64
         None
     };
     Some(extra_trim)
+}
+
+/// Extract an explicit ticker symbol referenced in an inventory prompt even if that ticker
+/// is absent from the current portfolio's `known_tickers` (e.g., "How many shares of ORCL
+/// are left in each account?"). Returns `None` when the prompt does not name a specific ticker.
+fn extract_explicit_inventory_ticker(norm: &str, known_matches: &[String]) -> Option<String> {
+    if let Some(tk) = known_matches
+        .iter()
+        .find(|t| !t.to_ascii_uppercase().starts_with("CASH"))
+    {
+        return Some(tk.clone());
+    }
+    const STOPWORDS: &[&str] = &[
+        "HOW",
+        "MANY",
+        "SHARES",
+        "SHARE",
+        "OF",
+        "ARE",
+        "LEFT",
+        "IN",
+        "EACH",
+        "ACCOUNT",
+        "ACCOUNTS",
+        "AND",
+        "CAN",
+        "I",
+        "TRIM",
+        "SELL",
+        "CUT",
+        "REDUCE",
+        "ANOTHER",
+        "MORE",
+        "ONE",
+        "TWO",
+        "THREE",
+        "FOUR",
+        "FIVE",
+        "SIX",
+        "SEVEN",
+        "EIGHT",
+        "NINE",
+        "TEN",
+        "FOR",
+        "THE",
+        "MY",
+        "ON",
+        "TO",
+        "BY",
+        "AT",
+        "NO",
+        "YES",
+        "NEW",
+        "RUN",
+        "RUNS",
+        "ONLY",
+        "ALL",
+        "ANY",
+        "NOT",
+        "NOW",
+        "WHAT",
+        "IS",
+        "IT",
+        "DO",
+        "DOES",
+        "WITH",
+        "FROM",
+        "THAT",
+        "THIS",
+        "REMAIN",
+        "REMAINING",
+        "UNLOCKED",
+        "LOCKED",
+        "AVAILABLE",
+        "USD",
+        "SGD",
+        "JPY",
+        "EUR",
+        "GBP",
+        "HKD",
+        "CHF",
+        "AUD",
+        "CAD",
+        "NAV",
+        "FX",
+        "PNL",
+    ];
+    let is_ticker_tok = |raw: &str| -> Option<String> {
+        let trimmed =
+            raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.');
+        if trimmed.len() < 2 || trimmed.len() > 10 {
+            return None;
+        }
+        // Require original uppercase letters (standard ticker format) to avoid English prose words.
+        if !trimmed
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-' || c == '.')
+        {
+            return None;
+        }
+        if !trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+        {
+            return None;
+        }
+        if STOPWORDS.contains(&trimmed) || trimmed.starts_with("CASH") {
+            return None;
+        }
+        Some(trimmed.to_string())
+    };
+    for tok in norm.split_whitespace() {
+        if let Some(tk) = is_ticker_tok(tok) {
+            return Some(tk);
+        }
+    }
+    // Also check Japanese prompts where uppercase ticker sits directly before Japanese text (e.g. "ORCLは何株残")
+    let mut buf = String::new();
+    for ch in norm.chars() {
+        if ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '-' || ch == '.' {
+            buf.push(ch);
+        } else {
+            if let Some(tk) = is_ticker_tok(&buf) {
+                return Some(tk);
+            }
+            buf.clear();
+        }
+    }
+    is_ticker_tok(&buf)
 }
 
 pub fn parse_sizing_request(
@@ -2747,7 +2881,7 @@ fn parse_shock_edits(text: &str) -> ParsedShockEdits {
     // 3. Generic explicit factor overrides like "set SPY to -15%", "change XLK to -12%"
     if !lower.contains("heatmap") && !norm.contains("ヒートマップ") {
         let upper = norm.to_ascii_uppercase();
-        let has_edit_verb = lower.contains("set ")
+        let has_edit_verb = contains_word(&lower, "set")
             || lower.contains("change ")
             || lower.contains("shock ")
             || lower.contains("override")
@@ -3403,7 +3537,7 @@ pub fn parse_analysis_prompt(
     // 0b-2. Free presentation actions on active comparison ("swap cases", "expand Other")
     if (base.swap_comparison || base.expand_other)
         && !lower.contains("rerun")
-        && !lower.contains("set ")
+        && !contains_word(&lower, "set")
     {
         base.kind = AnalysisActionKind::CompareRuns;
         base.target_chart_type = Some(AnalysisChartType::ScenarioComparison);
@@ -3430,10 +3564,7 @@ pub fn parse_analysis_prompt(
     // ("How many shares are left in each account, and can I trim another two?") — 0 new runs!
     if let Some(extra_trim) = detect_account_inventory_prompt(&norm, &lower) {
         base.kind = AnalysisActionKind::ExplainAccountInventory;
-        base.position_edit_ticker = tickers
-            .iter()
-            .find(|t| !t.to_ascii_uppercase().starts_with("CASH"))
-            .cloned();
+        base.position_edit_ticker = extract_explicit_inventory_ticker(&norm, &tickers);
         base.position_edit_amount = extra_trim;
         base.use_existing_runs_only = true;
         base.summary = "Inspect per-account remaining/locked/unlocked shares and check follow-up trim feasibility without creating runs ($0).".to_string();
@@ -4147,5 +4278,20 @@ mod tests {
         assert_eq!(ja.threshold_rules[1].kind, "max_upside_cost");
         assert!((ja.threshold_rules[1].threshold_value - 300.0).abs() < 1e-9);
         assert_eq!(ja.threshold_rules[1].currency.as_deref(), Some("SGD"));
+    }
+
+    #[test]
+    fn word_boundary_set_does_not_collide_with_asset_offset_or_reset() {
+        assert!(!contains_word("show multi-asset exposure", "set"));
+        assert!(!contains_word("how much does cash offset loss", "set"));
+        assert!(!contains_word("reset comparison view", "set"));
+        assert!(contains_word("set spx to -10%", "set"));
+        let act = parse_analysis_prompt(
+            "How much does cash offset the equity loss?",
+            &[],
+            None,
+            None,
+        );
+        assert_ne!(act.kind, AnalysisActionKind::EditShocks);
     }
 }

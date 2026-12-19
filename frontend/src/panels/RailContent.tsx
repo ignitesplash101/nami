@@ -1,5 +1,5 @@
 import { memo } from "react";
-import type { RefObject } from "react";
+import type { ReactNode, RefObject } from "react";
 import { Activity } from "lucide-react";
 import { AccessPanel } from "./AccessPanel";
 import { PortfolioPanel } from "./PortfolioPanel";
@@ -8,12 +8,16 @@ import { useLanguage } from "../i18n";
 import type {
   AccessResponse,
   PortfolioGroupRecord,
+  PortfolioValuationResponse,
   SamplePortfolio,
   SavedPortfolioRecord
 } from "../types";
 
 export const RailContent = memo(function RailContent({
   access,
+  navSlot,
+  valuation,
+  compactRail = false,
   onAccessChange,
   passcodeInputRef,
   portfolioSelectRef,
@@ -47,6 +51,9 @@ export const RailContent = memo(function RailContent({
   onOpenOperations
 }: {
   access: AccessResponse | null;
+  navSlot?: ReactNode;
+  valuation?: PortfolioValuationResponse | null;
+  compactRail?: boolean;
   onAccessChange: (access: AccessResponse, opts?: { intentional?: boolean }) => void;
   passcodeInputRef?: RefObject<HTMLInputElement>;
   portfolioSelectRef?: RefObject<HTMLSelectElement>;
@@ -89,16 +96,7 @@ export const RailContent = memo(function RailContent({
           <p>{t("Hypothetical stress explorer")}</p>
         </div>
       </div>
-      {access?.access_mode === "admin" && onOpenOperations ? (
-        <button
-          type="button"
-          className="ghost-button rail-ops-button"
-          onClick={onOpenOperations}
-          aria-label="Open operations console"
-        >
-          <Activity size={15} /> {t("Operations console")}
-        </button>
-      ) : null}
+      {navSlot ?? null}
       <PortfolioPanel
         access={access}
         portfolioSelectRef={portfolioSelectRef}
@@ -119,6 +117,8 @@ export const RailContent = memo(function RailContent({
         savedPortfolioId={savedPortfolioId}
         portfolioGroups={portfolioGroups}
         activeGroupId={activeGroupId}
+        valuation={valuation}
+        compactRail={compactRail}
         onSelectSavedPortfolio={onSelectSavedPortfolio}
         onSelectGroup={onSelectGroup}
         onEditSavedPortfolio={onEditSavedPortfolio}
@@ -130,6 +130,16 @@ export const RailContent = memo(function RailContent({
         navInput={navInput}
         onForbidden={onForbidden}
       />
+      {access?.access_mode === "admin" && onOpenOperations ? (
+        <button
+          type="button"
+          className="ghost-button rail-ops-button"
+          onClick={onOpenOperations}
+          aria-label="Open operations console"
+        >
+          <Activity size={15} /> {t("Operations console")}
+        </button>
+      ) : null}
       <AccessPanel
         access={access}
         onAccessChange={onAccessChange}

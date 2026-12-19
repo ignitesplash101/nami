@@ -121,6 +121,40 @@ pub fn compute_totp_code(secret_bytes: &[u8], unix_secs: u64, period_secs: u64) 
     Some(format!("{otp:06}"))
 }
 
+/// Constant-time verification of a 6-digit RFC 6238 TOTP code allowing `±skew_steps` (30s steps),
+/// returning `Some(matched_step)` so callers can enforce single-use replay protection.
+pub fn verify_totp_code_with_step(
+    secret_b32: &str,
+    submitted_code: &str,
+    now_unix: u64,
+    skew_steps: u64,
+) -> Option<u64> {
+    let cleaned: String = submitted_code
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .collect();
+    if cleaned.len() != 6 || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secret_bytes = decode_base32(secret_b32)?;
+    let period = 30_u64;
+    let base_step = now_unix / period;
+    let start_step = base_step.saturating_sub(skew_steps);
+    let end_step = base_step.saturating_add(skew_steps);
+
+    let mut matched_step: Option<u64> = None;
+    for step in start_step..=end_step {
+        if let Some(expected) =
+            compute_totp_code(&secret_bytes, step.saturating_mul(period), period)
+        {
+            if bool::from(expected.as_bytes().ct_eq(cleaned.as_bytes())) {
+                matched_step = Some(step);
+            }
+        }
+    }
+    matched_step
+}
+
 /// Constant-time verification of a 6-digit RFC 6238 TOTP code allowing `±skew_steps` (30s steps).
 pub fn verify_totp_code(
     secret_b32: &str,
@@ -128,32 +162,7 @@ pub fn verify_totp_code(
     now_unix: u64,
     skew_steps: u64,
 ) -> bool {
-    let cleaned: String = submitted_code
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
-        .collect();
-    if cleaned.len() != 6 || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let Some(secret_bytes) = decode_base32(secret_b32) else {
-        return false;
-    };
-    let period = 30_u64;
-    let base_step = now_unix / period;
-    let start_step = base_step.saturating_sub(skew_steps);
-    let end_step = base_step.saturating_add(skew_steps);
-
-    let mut matched = false;
-    for step in start_step..=end_step {
-        if let Some(expected) =
-            compute_totp_code(&secret_bytes, step.saturating_mul(period), period)
-        {
-            if bool::from(expected.as_bytes().ct_eq(cleaned.as_bytes())) {
-                matched = true;
-            }
-        }
-    }
-    matched
+    verify_totp_code_with_step(secret_b32, submitted_code, now_unix, skew_steps).is_some()
 }
 
 #[cfg(test)]

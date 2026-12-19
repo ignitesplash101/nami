@@ -837,6 +837,13 @@ pub struct ProposeHorizonShocksRequest<'a> {
     pub language: &'a str,
 }
 
+const MAX_OUTPUT_TOKENS_ANALOG_SELECTION: u32 = 4_096;
+const MAX_OUTPUT_TOKENS_DECOMPOSITION: u32 = 4_096;
+const MAX_OUTPUT_TOKENS_SHOCK_EDIT: u32 = 4_096;
+const MAX_OUTPUT_TOKENS_NARRATIVE: u32 = 4_096;
+const MAX_OUTPUT_TOKENS_STRUCTURED_SHOCKS: u32 = 8_192;
+const MAX_OUTPUT_TOKENS_HORIZON_PROPOSAL: u32 = 12_288;
+
 /// High-level Gemini scenario service wrapping a [`GeminiTransport`].
 #[derive(Clone)]
 pub struct GeminiService {
@@ -899,7 +906,7 @@ impl GeminiService {
             use_google_search: false,
             response_schema: Some(analog_selection_schema()),
             thinking_level: self.selection_thinking_level.clone(),
-            max_output_tokens: None,
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_ANALOG_SELECTION),
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "analog selection")?;
@@ -921,7 +928,7 @@ impl GeminiService {
             use_google_search: false,
             response_schema: Some(decomposition_schema()),
             thinking_level: self.structured_thinking_level.clone(),
-            max_output_tokens: None,
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_DECOMPOSITION),
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "decomposition")?;
@@ -952,7 +959,7 @@ impl GeminiService {
             use_google_search: false,
             response_schema: Some(shock_edit_schema()),
             thinking_level: self.structured_thinking_level.clone(),
-            max_output_tokens: None,
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_SHOCK_EDIT),
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "shock edit")?;
@@ -985,7 +992,7 @@ impl GeminiService {
             use_google_search: true,
             response_schema: None,
             thinking_level: None,
-            max_output_tokens: None,
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
         };
         let resp = self.transport.generate_content(&req).await?;
         let citations = extract_citations(&resp);
@@ -1019,7 +1026,7 @@ impl GeminiService {
             use_google_search: false,
             response_schema: None,
             thinking_level: None,
-            max_output_tokens: None,
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
         };
         let resp = self.transport.generate_content(&req).await?;
         Ok((resp.text.unwrap_or_default(), Vec::new()))
@@ -1052,7 +1059,7 @@ impl GeminiService {
             use_google_search: false,
             response_schema: Some(shock_proposal_schema()),
             thinking_level: self.structured_thinking_level.clone(),
-            max_output_tokens: None,
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_STRUCTURED_SHOCKS),
         };
         let resp = self.transport.generate_content(&req).await?;
         let text = require_json_text(&resp, "shock extraction")?;
@@ -1120,7 +1127,7 @@ Google Search, so current-market stress context cannot be returned."
 
         let mut prior_errors: Vec<String> = Vec::new();
         for attempt in 0..=max_retries {
-            let mut shock_output = self
+            let mut shock_output = match self
                 .extract_structured_shocks(
                     &narrative,
                     req.envelope,
@@ -1135,7 +1142,21 @@ Google Search, so current-market stress context cannot be returned."
                     req.market_context,
                     req.language,
                 )
-                .await?;
+                .await
+            {
+                Ok(parsed) => parsed,
+                Err(NamiError::Unavailable(msg))
+                    if attempt < max_retries
+                        && (msg.contains("Failed to parse Gemini JSON")
+                            || msg.contains("returned no text")) =>
+                {
+                    prior_errors = vec![format!(
+                        "Previous response was not valid JSON matching ShockProposalOutput ({msg}). Return strictly valid JSON with no markdown fences."
+                    )];
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             // Preserve the grounded narrative verbatim regardless of what Call 2b echoed.
             shock_output.narrative = narrative.clone();
 
@@ -1183,7 +1204,7 @@ Google Search, so current-market stress context cannot be returned."
             use_google_search: !req.is_backdated,
             response_schema: None,
             thinking_level: None,
-            max_output_tokens: None,
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
         };
         let narr_resp = self.transport.generate_content(&narrative_req).await?;
         let narrative = narr_resp.text.clone().unwrap_or_default();
@@ -1222,16 +1243,33 @@ Google Search, so current-market stress context cannot be returned."
                 use_google_search: false,
                 response_schema: Some(horizon_macro_proposal_schema()),
                 thinking_level: self.structured_thinking_level.clone(),
-                max_output_tokens: None,
+                max_output_tokens: Some(MAX_OUTPUT_TOKENS_HORIZON_PROPOSAL),
             };
             let resp = self.transport.generate_content(&struct_req).await?;
-            let text = require_json_text(&resp, "multi-horizon macro extraction")?;
-            let mut proposal: HorizonMacroProposalOutput =
-                serde_json::from_str(text).map_err(|e| {
-                    NamiError::Unavailable(format!(
+            let text = match require_json_text(&resp, "multi-horizon macro extraction") {
+                Ok(t) => t,
+                Err(NamiError::Unavailable(msg)) if attempt < max_retries => {
+                    prior_errors = vec![format!(
+                        "Previous response was empty ({msg}). Return strictly valid JSON matching HorizonMacroProposalOutput."
+                    )];
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let mut proposal: HorizonMacroProposalOutput = match serde_json::from_str(text) {
+                Ok(parsed) => parsed,
+                Err(e) if attempt < max_retries => {
+                    prior_errors = vec![format!(
+                        "Previous response was malformed JSON ({e}). Return strictly valid JSON matching HorizonMacroProposalOutput with no markdown fences."
+                    )];
+                    continue;
+                }
+                Err(e) => {
+                    return Err(NamiError::Unavailable(format!(
                         "Failed to parse model JSON during multi-horizon macro extraction: {e}"
-                    ))
-                })?;
+                    )));
+                }
+            };
             proposal.narrative = narrative.clone();
 
             let errors = validate_fn(&proposal);
@@ -1343,20 +1381,20 @@ mod tests {
     #[test]
     fn vertex_urls_match_location_rules() {
         assert_eq!(
-            vertex_stream_generate_url("my-proj", "global", "gemini-4-hydrogen"),
-            "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/publishers/google/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+            vertex_stream_generate_url("my-proj", "global", "gemini-helium"),
+            "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/publishers/google/models/gemini-helium:streamGenerateContent?alt=sse"
         );
         assert_eq!(
-            vertex_stream_generate_url("my-proj", "us", "gemini-4-hydrogen"),
-            "https://aiplatform.us.rep.googleapis.com/v1/projects/my-proj/locations/us/publishers/google/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+            vertex_stream_generate_url("my-proj", "us", "gemini-helium"),
+            "https://aiplatform.us.rep.googleapis.com/v1/projects/my-proj/locations/us/publishers/google/models/gemini-helium:streamGenerateContent?alt=sse"
         );
         assert_eq!(
-            vertex_stream_generate_url("my-proj", "eu", "gemini-4-hydrogen"),
-            "https://aiplatform.eu.rep.googleapis.com/v1/projects/my-proj/locations/eu/publishers/google/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+            vertex_stream_generate_url("my-proj", "eu", "gemini-helium"),
+            "https://aiplatform.eu.rep.googleapis.com/v1/projects/my-proj/locations/eu/publishers/google/models/gemini-helium:streamGenerateContent?alt=sse"
         );
         assert_eq!(
-            vertex_stream_generate_url("my-proj", "asia-northeast1", "gemini-4-hydrogen"),
-            "https://asia-northeast1-aiplatform.googleapis.com/v1/projects/my-proj/locations/asia-northeast1/publishers/google/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+            vertex_stream_generate_url("my-proj", "asia-northeast1", "gemini-helium"),
+            "https://asia-northeast1-aiplatform.googleapis.com/v1/projects/my-proj/locations/asia-northeast1/publishers/google/models/gemini-helium:streamGenerateContent?alt=sse"
         );
     }
 
@@ -1368,7 +1406,7 @@ mod tests {
             use_google_search: false,
             response_schema: None,
             thinking_level: None,
-            max_output_tokens: None,
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
         };
         assert_eq!(call_shape(&base), "plain");
 
@@ -1419,6 +1457,17 @@ mod tests {
         let grounded_body = build_vertex_request_body(&grounded_req);
         assert_eq!(grounded_body["tools"], json!([{ "googleSearch": {} }]));
         assert!(grounded_body.get("generationConfig").is_none());
+
+        let bounded_grounded_req = GenerateContentRequest {
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
+            ..grounded_req
+        };
+        let bounded_body = build_vertex_request_body(&bounded_grounded_req);
+        let bounded_gen = bounded_body["generationConfig"].as_object().unwrap();
+        assert_eq!(bounded_gen["maxOutputTokens"], MAX_OUTPUT_TOKENS_NARRATIVE);
+        assert!(!bounded_gen.contains_key("temperature"));
+        assert!(!bounded_gen.contains_key("topP"));
+        assert!(!bounded_gen.contains_key("topK"));
     }
 
     #[tokio::test]
@@ -1654,7 +1703,7 @@ mod tests {
             use_google_search: false,
             response_schema: None,
             thinking_level: None,
-            max_output_tokens: None,
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
         };
         let err = transport_400.generate_content(&req).await.unwrap_err();
         handle_400.await.unwrap();
@@ -2091,7 +2140,7 @@ mod tests {
             use_google_search: false,
             response_schema: None,
             thinking_level: None,
-            max_output_tokens: None,
+            max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
         };
         let resp = transport.generate_content(&req).await.unwrap();
         handle.await.unwrap();

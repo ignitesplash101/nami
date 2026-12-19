@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::wealth::{CoverageSummary, PositionRecord, RunManifest, UnifiedPortfolioSelector};
 
 pub const ANALYSIS_CHART_SPEC_VERSION: &str = "nami-chart-v1";
-pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-15.phase80.v1";
-pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-15.phase80.v1";
+pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-17.phase82.v1";
+pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-17.phase82.v1";
 
 /// Typed interactive chart/mark selection passed across Nami Web, MCP Apps widget callbacks,
 /// suggested prompts, and direct MCP tool calls. Server resolves row/col and raw coordinates
@@ -858,6 +858,8 @@ pub struct AnalysisThreadRecord {
     pub active_run_id: String,
     #[serde(default)]
     pub active_chart_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_comparison_id: Option<String>,
     pub active_currency: String,
     #[serde(default)]
     pub run_ids: Vec<String>,
@@ -1467,8 +1469,35 @@ pub struct SizingAccountLeg {
     pub locked_reason: Option<String>,
     #[serde(default)]
     pub cash_available_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_cash_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending_cash_reporting: Option<f64>,
     #[serde(default = "default_true")]
     pub fee_known: bool,
+}
+
+/// Reconciled per-account cash balance row for a hypothetical child portfolio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizingAccountCashLedgerRow {
+    pub account_id: String,
+    pub account_label: String,
+    pub cash_ticker: String,
+    pub position_id: String,
+    pub currency: String,
+    pub opening_local: f64,
+    pub delta_local: f64,
+    pub ending_local: f64,
+    pub opening_reporting: f64,
+    pub delta_reporting: f64,
+    pub ending_reporting: f64,
+    #[serde(default)]
+    pub gross_delta_reporting: f64,
+    #[serde(default)]
+    pub explicit_fee_reporting: f64,
+    #[serde(default)]
+    pub synthesized: bool,
 }
 
 /// Explicit gross-to-net fee & wealth accounting for a candidate size.
@@ -1569,6 +1598,12 @@ pub struct SizingExecutionProvenance {
     pub actual_gross_delta_reporting: Option<f64>,
     #[serde(default)]
     pub actual_net_delta_reporting: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_cash_ledger: Vec<SizingAccountCashLedgerRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reconciliation_warnings: Vec<String>,
 }
 
 impl AnalysisRunRecord {
@@ -2252,6 +2287,25 @@ pub struct ComparisonRankingSummary {
     pub rows: Vec<ComparisonCaseRankRow>,
 }
 
+/// Persisted multi-market verification outcome attached to a saved comparison view so
+/// reopening a saved decision restores exact `verified` / `limit_flipped` / `partial_failure`
+/// evidence across fresh sessions, web, MCP, and exports without rerunning the engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizingVerificationReport {
+    pub verification_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_summary: Option<String>,
+    #[serde(default)]
+    pub predicted_vs_actual: Vec<MultiMarketPredictedVsActualRow>,
+    #[serde(default)]
+    pub partial_failures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_comparison_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+}
+
 /// Persisted comparison view state stored separately from its immutable input runs so either client
 /// can reopen the exact ordered comparison set, active pair, currency, tab, grouping, expanded group,
 /// and selected mark even after newer branches are created.
@@ -2320,6 +2374,8 @@ pub struct PersistedComparisonView {
     /// so confirmations can safely recover across process restarts without silent fallbacks.
     #[serde(default)]
     pub persisted_previews: Vec<SizingPreviewRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_report: Option<SizingVerificationReport>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -2445,6 +2501,8 @@ pub struct AnalysisComparisonResponse {
     pub deep_link_path: Option<String>,
     #[serde(default)]
     pub persisted_view: Option<PersistedComparisonView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_report: Option<SizingVerificationReport>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }

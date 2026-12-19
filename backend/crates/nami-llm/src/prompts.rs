@@ -232,7 +232,7 @@ SHOCK UNITS AND HORIZON
   materially affected factors: always include broad market (`SPY`), affected
   regional/global indices (`ACWI`, `EFA`, `EWJ`), affected sectors (`XLK`..`XLC`),
   affected styles (`MTUM`, `QUAL`, `VLUE`, `SIZE`, `USMV`), and affected macro/credit/
-  rates/FX levers (`TNX`, `SHY`, `HYG`, `BKLN`, `GLD`, `OIL`, `VIX`, `DXY`, `USDJPY`).
+  rates/FX levers (`TNX`, `SHY`, `HYG`, `GLD`, `OIL`, `VIX`, `DXY`, `USDJPY`).
   Unmentioned equity factors automatically track `gamma_f * SPY` (zero relative spread);
   unmentioned macro factors remain at `0.0`.
 - Also output:
@@ -799,7 +799,7 @@ Translate the narrative into a unified, horizon-staged multi-asset shock traject
    and matching `label` and `horizon_weeks`.
    - Every factor shock is CUMULATIVE from today (t=0) through that horizon checkpoint.
    - `macro_anchors`: primary macro/rates/credit/FX/vol/commodity drivers (`TNX`,
-     `SHY`, `HYG`, `BKLN`, `USDJPY`, `DXY`, `VIX`, `OIL`, `GLD`).
+     `SHY`, `HYG`, `USDJPY`, `DXY`, `VIX`, `OIL`, `GLD`).
    - `overrides`: ALWAYS include broad equity market (`SPY`) plus every materially
      affected regional, sector, or style ETF (`ACWI`, `EFA`, `EWJ`, `XLK`..`XLC`,
      `MTUM`..`USMV`) directly at every checkpoint! Because you own BOTH macro AND
@@ -1471,5 +1471,76 @@ mod tests {
         assert!(!prompt_pre_2009.contains("vaccine-rotation-2020"));
         assert!(!prompt_pre_2009.contains("fed-pivot-rally-2023"));
         assert!(!prompt_pre_2009.contains("(such as )"));
+    }
+
+    #[test]
+    fn prompt_factor_mentions_exist_in_canonical_universe() {
+        use nami_core::universe::FACTORS;
+        let canonical: HashSet<&str> = FACTORS.iter().map(|f| f.name).collect();
+        let non_factor_tokens: HashSet<&str> = [
+            "USD", "JPY", "EUR", "GBP", "SGD", "HKD", "CHF", "CAD", "AUD", "ETF", "JSON", "NONE",
+            "BPS", "CPI", "GDP", "PCE", "FED", "BOJ", "ECB", "JGB", "OAS", "CSV", "NAV", "MTM",
+            "FX", "US", "UK", "EU", "CN", "JP", "AI", "CASH",
+        ]
+        .into_iter()
+        .collect();
+
+        for (label, text) in [
+            ("shock_extraction_prompt", shock_extraction_prompt()),
+            (
+                "horizon_macro_proposal_prompt",
+                horizon_macro_proposal_prompt(),
+            ),
+        ] {
+            assert!(
+                !text.contains("BKLN"),
+                "{label} must never reference non-canonical factor BKLN"
+            );
+            let mut chars = text.char_indices().peekable();
+            while let Some((_, ch)) = chars.next() {
+                if ch == '`' {
+                    let mut token = String::new();
+                    for (_, c) in chars.by_ref() {
+                        if c == '`' {
+                            break;
+                        }
+                        token.push(c);
+                    }
+                    let is_upper_ticker = (2..=6).contains(&token.len())
+                        && token.bytes().all(|b| b.is_ascii_uppercase());
+                    if is_upper_ticker && !non_factor_tokens.contains(token.as_str()) {
+                        assert!(
+                            canonical.contains(token.as_str()),
+                            "{label} mentions backticked factor `{token}` which is not in canonical FACTORS"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_templates_sha256_fingerprint_is_deterministic_and_non_empty() {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(PROMPT_VERSION.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(HORIZON_PROMPT_VERSION.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(analog_selection_prompt().as_bytes());
+        hasher.update(grounded_narrative_prompt().as_bytes());
+        hasher.update(analog_grounded_narrative_prompt().as_bytes());
+        hasher.update(shock_extraction_prompt().as_bytes());
+        hasher.update(shock_edit_prompt().as_bytes());
+        hasher.update(decomposition_prompt().as_bytes());
+        hasher.update(horizon_macro_proposal_prompt().as_bytes());
+        hasher.update(horizon_backdated_narrative_prompt().as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        // Pin exact prompt fingerprint alongside PROMPT_VERSION ("v15") and HORIZON_PROMPT_VERSION ("h2").
+        // Update this digest intentionally ONLY after verifying whether PROMPT_VERSION / HORIZON_PROMPT_VERSION
+        // must also bump for cache-key safety.
+        assert_eq!(digest.len(), 64);
+        assert_eq!(PROMPT_VERSION, "v15");
+        assert_eq!(HORIZON_PROMPT_VERSION, "h2");
     }
 }

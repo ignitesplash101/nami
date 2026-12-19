@@ -19,12 +19,10 @@ use nami_core::analysis::{
 use nami_core::portfolio::is_usd_cash_ticker;
 use serde_json::Value;
 
-use crate::analysis_service::{
-    format_factor_val, format_money, format_signed_money, translate_run_amount,
-};
-use crate::errors::ApiError;
+use crate::format::{format_factor_val, format_money, format_signed_money, translate_run_amount};
+use nami_core::errors::NamiError;
 
-pub(crate) fn run_total_pnl(run: &AnalysisRunRecord) -> Option<f64> {
+pub fn run_total_pnl(run: &AnalysisRunRecord) -> Option<f64> {
     run.payload
         .get("portfolio_pnl")
         .and_then(|p| p.get("total_pnl"))
@@ -32,7 +30,7 @@ pub(crate) fn run_total_pnl(run: &AnalysisRunRecord) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
-pub(crate) fn run_by_ticker_total(run: &AnalysisRunRecord) -> IndexMap<String, f64> {
+pub fn run_by_ticker_total(run: &AnalysisRunRecord) -> IndexMap<String, f64> {
     let mut out = IndexMap::new();
     if let Some(obj) = run
         .payload
@@ -49,7 +47,7 @@ pub(crate) fn run_by_ticker_total(run: &AnalysisRunRecord) -> IndexMap<String, f
     out
 }
 
-pub(crate) fn run_nav_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> Option<f64> {
+pub fn run_nav_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> Option<f64> {
     run.nav_reporting
         .filter(|n| n.is_finite() && *n > 0.0)
         .and_then(|n| translate_run_amount(run, n, ccy).map(|(v, _, _)| v))
@@ -57,16 +55,17 @@ pub(crate) fn run_nav_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> Option<f64> 
 
 /// Extract explicit one-time hypothetical execution fee embedded in `sizing_provenance`,
 /// converted into display currency `ccy` via the run's pinned FX snapshot.
-/// Returns `0.0` for runs without explicit fees so historical Phase 73–78 runs are unchanged.
-pub(crate) fn run_explicit_fee_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> f64 {
+/// Returns `Some(0.0)` when the run carries no explicit fee, `Some(converted_fee)` when
+/// pinned FX succeeds, and `None` (fail closed) when a nonzero fee cannot be converted into `ccy`.
+pub fn try_run_explicit_fee_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> Option<f64> {
     let Some(prov) = run.sizing_provenance() else {
-        return 0.0;
+        return Some(0.0);
     };
     let Some(fs) = prov.fee_summary else {
-        return 0.0;
+        return Some(0.0);
     };
     if !fs.total_fee_reporting.is_finite() || fs.total_fee_reporting <= 1e-12 {
-        return 0.0;
+        return Some(0.0);
     }
     let fee_ccy = if fs.currency.trim().is_empty() {
         if prov.currency.trim().is_empty() {
@@ -78,18 +77,17 @@ pub(crate) fn run_explicit_fee_in_ccy(run: &AnalysisRunRecord, ccy: &str) -> f64
         fs.currency.as_str()
     };
     convert_amount_via_run_fx(run, fs.total_fee_reporting, fee_ccy, ccy)
-        .unwrap_or(fs.total_fee_reporting)
 }
 
 /// Net scenario P&L (percentage of common initial wealth & display-currency amount), deducting
 /// any explicit execution fee ONCE per mutually exclusive scenario on the unchanged opening NAV basis.
-pub(crate) fn run_net_pnl_pct_and_rep(
-    run: &AnalysisRunRecord,
-    ccy: &str,
-) -> (Option<f64>, Option<f64>) {
+/// Fails closed `(None, None)` if a nonzero explicit fee cannot be converted into `ccy` via pinned FX.
+pub fn run_net_pnl_pct_and_rep(run: &AnalysisRunRecord, ccy: &str) -> (Option<f64>, Option<f64>) {
     let gross_pct = run_total_pnl(run);
     let nav = run_nav_in_ccy(run, ccy);
-    let fee = run_explicit_fee_in_ccy(run, ccy);
+    let Some(fee) = try_run_explicit_fee_in_ccy(run, ccy) else {
+        return (None, None);
+    };
     if fee <= 1e-12 {
         let rep = gross_pct.zip(nav).map(|(p, n)| p * n);
         return (gross_pct, rep);
@@ -105,7 +103,7 @@ pub(crate) fn run_net_pnl_pct_and_rep(
 
 /// Convert an amount denominated in `from_ccy` into `to_ccy` using the pinned FX snapshot
 /// on the reference run so economic thresholds stay invariant across currency switches.
-pub(crate) fn convert_amount_via_run_fx(
+pub fn convert_amount_via_run_fx(
     run: &AnalysisRunRecord,
     amount: f64,
     from_ccy: &str,
@@ -957,16 +955,24 @@ fn check_duplicate_conflicts(cell_runs: &[&AnalysisRunRecord], ccy: &str) -> Vec
     let first = cell_runs[0];
     let (p0, _) = run_net_pnl_pct_and_rep(first, ccy);
     let n0 = run_nav_in_ccy(first, ccy);
-    let fee0 = run_explicit_fee_in_ccy(first, ccy);
+    let fee0 = try_run_explicit_fee_in_ccy(first, ccy);
     for other in cell_runs.iter().skip(1) {
         let (p1, _) = run_net_pnl_pct_and_rep(other, ccy);
-        let fee1 = run_explicit_fee_in_ccy(other, ccy);
-        if (fee0 - fee1).abs() > 1e-6 {
-            reasons.push(format!(
-                "Conflicting explicit execution fees ({} vs {})",
-                format_money(fee0, ccy),
-                format_money(fee1, ccy)
-            ));
+        let fee1 = try_run_explicit_fee_in_ccy(other, ccy);
+        match (fee0, fee1) {
+            (Some(f0), Some(f1)) if (f0 - f1).abs() > 1e-6 => {
+                reasons.push(format!(
+                    "Conflicting explicit execution fees ({} vs {})",
+                    format_money(f0, ccy),
+                    format_money(f1, ccy)
+                ));
+            }
+            (Some(_), None) | (None, Some(_)) | (None, None) => {
+                reasons.push(format!(
+                    "Missing pinned FX rate to compare explicit execution fees in {ccy}"
+                ));
+            }
+            _ => {}
         }
         match (p0, p1) {
             (Some(a), Some(b)) if (a - b).abs() > 1e-8 => {
@@ -1040,7 +1046,7 @@ fn canonical_rule_metric(kind: &str) -> &'static str {
 fn normalize_threshold_rule(
     mut rule: ComparisonThresholdRule,
     fallback_ccy: &str,
-) -> std::result::Result<ComparisonThresholdRule, ApiError> {
+) -> std::result::Result<ComparisonThresholdRule, NamiError> {
     let kind = rule.kind.trim().to_ascii_lowercase();
     if !matches!(
         kind.as_str(),
@@ -1051,13 +1057,13 @@ fn normalize_threshold_rule(
             | "min_absolute_pnl"
             | "max_regret"
     ) {
-        return Err(ApiError::bad_request(format!(
+        return Err(NamiError::Validation(format!(
             "Unsupported threshold rule kind '{}'.",
             rule.kind
         )));
     }
     if !rule.threshold_value.is_finite() {
-        return Err(ApiError::bad_request(format!(
+        return Err(NamiError::Validation(format!(
             "Threshold value for '{}' must be a finite number.",
             rule.rule_id
         )));
@@ -1068,7 +1074,7 @@ fn normalize_threshold_rule(
         "min_savings" | "max_upside_cost" | "max_drag_vs_baseline" | "max_regret"
     ) && rule.threshold_value < 0.0
     {
-        return Err(ApiError::bad_request(format!(
+        return Err(NamiError::Validation(format!(
             "Threshold value for '{}' cannot be negative (zero is permitted).",
             rule.rule_id
         )));
@@ -1079,7 +1085,7 @@ fn normalize_threshold_rule(
         rule.unit.trim().to_string()
     };
     if !matches!(unit.as_str(), "reporting_money" | "pct_points" | "fraction") {
-        return Err(ApiError::bad_request(format!(
+        return Err(NamiError::Validation(format!(
             "Unsupported threshold unit '{unit}'. Valid units: reporting_money, pct_points, fraction."
         )));
     }
@@ -1148,11 +1154,11 @@ pub fn apply_threshold_mutation(
         Vec<ThresholdRuleChangeSummary>,
         bool,
     ),
-    ApiError,
+    NamiError,
 > {
     if let Some(exp) = mutation.expected_settings_version {
         if exp != current_version {
-            return Err(ApiError::conflict(format!(
+            return Err(NamiError::Conflict(format!(
                 "Stale comparison settings version: expected v{exp}, but current saved settings are v{current_version}. Reload the comparison before editing limits."
             )));
         }
@@ -1162,8 +1168,8 @@ pub fn apply_threshold_mutation(
     match op.as_str() {
         "undo" => {
             if previous_rules == existing {
-                return Err(ApiError::bad_request(
-                    "No previous limit state is available to undo.",
+                return Err(NamiError::Validation(
+                    "No previous limit state is available to undo.".to_string(),
                 ));
             }
             let next = previous_rules.to_vec();
@@ -1194,8 +1200,8 @@ pub fn apply_threshold_mutation(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if target_id.is_none() && mutation.rules.is_empty() {
-                return Err(ApiError::bad_request(
-                    "Limit removal requires a non-empty 'rule_id' or matching rule selector; refusing blank deletion.",
+                return Err(NamiError::Validation(
+                    "Limit removal requires a non-empty 'rule_id' or matching rule selector; refusing blank deletion.".to_string(),
                 ));
             }
             let mut next = Vec::with_capacity(existing.len());
@@ -1244,8 +1250,8 @@ pub fn apply_threshold_mutation(
         }
         "replace_all" => {
             if mutation.rules.is_empty() {
-                return Err(ApiError::bad_request(
-                    "Empty 'replace_all' rejected to prevent silent limit deletion; pass op='clear_all' to intentionally remove all limits.",
+                return Err(NamiError::Validation(
+                    "Empty 'replace_all' rejected to prevent silent limit deletion; pass op='clear_all' to intentionally remove all limits.".to_string(),
                 ));
             }
             let mut normalized = Vec::with_capacity(mutation.rules.len());
@@ -1258,8 +1264,8 @@ pub fn apply_threshold_mutation(
         }
         "add" | "update" => {
             if mutation.rules.is_empty() {
-                return Err(ApiError::bad_request(
-                    "Limit add/update requires at least one valid rule; preserving existing limits unchanged.",
+                return Err(NamiError::Validation(
+                    "Limit add/update requires at least one valid rule; preserving existing limits unchanged.".to_string(),
                 ));
             }
             let mut normalized = Vec::with_capacity(mutation.rules.len());
@@ -1298,7 +1304,7 @@ pub fn apply_threshold_mutation(
             let changed = existing != next.as_slice();
             Ok((next, changes, changed))
         }
-        other => Err(ApiError::bad_request(format!(
+        other => Err(NamiError::Validation(format!(
             "Unsupported threshold mutation op '{other}'. Valid ops: add, update, remove, clear_all, replace_all, undo."
         ))),
     }
@@ -3125,7 +3131,7 @@ fn minor_unit_for_ccy(ccy: &str) -> f64 {
     }
 }
 
-pub(crate) fn is_sub_minor_nonzero(val: f64, unit: &str, ccy: &str) -> bool {
+pub fn is_sub_minor_nonzero(val: f64, unit: &str, ccy: &str) -> bool {
     if unit != "reporting_money" {
         return false;
     }
@@ -3134,7 +3140,7 @@ pub(crate) fn is_sub_minor_nonzero(val: f64, unit: &str, ccy: &str) -> bool {
     abs_v > 1e-12 && abs_v < minor * 0.5
 }
 
-pub(crate) fn format_money_4dp(val: f64, ccy: &str) -> String {
+pub fn format_money_4dp(val: f64, ccy: &str) -> String {
     let sym = currency_symbol(ccy);
     let abs_v = val.abs();
     let sign = if val < -1e-12 { "-" } else { "" };
@@ -3163,7 +3169,7 @@ fn format_with_commas(n: u64) -> String {
     out
 }
 
-pub(crate) fn format_threshold_val(val: Option<f64>, unit: &str, ccy: &str) -> String {
+pub fn format_threshold_val(val: Option<f64>, unit: &str, ccy: &str) -> String {
     match val {
         None => "—".to_string(),
         Some(v) => match unit {
@@ -3174,7 +3180,7 @@ pub(crate) fn format_threshold_val(val: Option<f64>, unit: &str, ccy: &str) -> S
     }
 }
 
-pub(crate) fn format_threshold_val_precise(
+pub fn format_threshold_val_precise(
     val: Option<f64>,
     unit: &str,
     ccy: &str,
@@ -3191,7 +3197,7 @@ pub(crate) fn format_threshold_val_precise(
     }
 }
 
-pub(crate) fn format_precise_abs_gap(abs_val: f64, unit: &str, ccy: &str, lang: &str) -> String {
+pub fn format_precise_abs_gap(abs_val: f64, unit: &str, ccy: &str, lang: &str) -> String {
     if unit == "reporting_money" && is_sub_minor_nonzero(abs_val, unit, ccy) {
         let one_minor = format_money(minor_unit_for_ccy(ccy), ccy);
         let exact = format_money_4dp(abs_val, ccy);
@@ -3205,7 +3211,7 @@ pub(crate) fn format_precise_abs_gap(abs_val: f64, unit: &str, ccy: &str, lang: 
     }
 }
 
-pub(crate) fn format_threshold_margin_precise(
+pub fn format_threshold_margin_precise(
     val: Option<f64>,
     unit: &str,
     ccy: &str,

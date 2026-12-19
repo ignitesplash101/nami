@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useMethodologyDrawer } from "../useMethodologyDrawer";
 import { useOverlay } from "../useOverlay";
-import { closeExpandedCard } from "../useFullscreen";
+import { closeExpandedCard } from "../fullscreenRegistry";
 
 // Before opening any overlay, clear BOTH fullscreen presentations of a chart
 // card: the app-owned expanded card (a window-Esc owner) AND a natively

@@ -30,6 +30,15 @@ pub enum NarrativeMode {
     #[default]
     Grounded,
     AnalogOnly,
+    DeterministicPreset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioExecutionMode {
+    #[default]
+    MeteredAi,
+    DeterministicPreset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,6 +536,8 @@ pub struct ScenarioRunRequest {
     pub shock_completion: Option<ShockCompletionResponse>,
     #[serde(default)]
     pub privacy_mode: bool,
+    #[serde(default)]
+    pub execution_mode: ScenarioExecutionMode,
 }
 
 fn default_market_data_source() -> String {
@@ -2225,5 +2236,16 @@ pub struct PortfolioOptimizeResponse {
     pub effective_constraints: Option<OptimizerConstraintSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_manifest: Option<crate::wealth::RunManifest>,
+    /// Authoritative scope identity echoed back for client-side binding (Phase 82, additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portfolio_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portfolio_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_portfolio_ids: Vec<String>,
     pub disclaimer: String,
 }

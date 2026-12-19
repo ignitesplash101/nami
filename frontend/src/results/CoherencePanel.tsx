@@ -1,7 +1,7 @@
 import { Activity, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { completeShocks } from "../api";
-import { formatPercent } from "../charts";
+import { formatPercent, signedPercent } from "../charts";
 import { factorDisplayName, formatFactorShock } from "../factors";
 import { useLanguage } from "../i18n";
 import type {
@@ -11,10 +11,6 @@ import type {
   ScenarioResult,
   ShockCompletionResponse
 } from "../types";
-
-function signedPercent(value: number): string {
-  return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
-}
 
 function bandLabel(band: PlausibilityBand, lang: "en" | "ja"): string {
   if (lang === "ja") {
@@ -55,6 +51,22 @@ function medianHorizonWeeks(
   return Math.max(1, Math.min(26, Math.round((medianDays / 7) * 10) / 10));
 }
 
+function isCompleteShockCompletion(
+  d: ShockCompletionResponse | null | undefined
+): d is ShockCompletionResponse {
+  return (
+    d != null &&
+    typeof d.horizon_weeks === "number" &&
+    Number.isFinite(d.horizon_weeks) &&
+    typeof d.mahalanobis_distance === "number" &&
+    Number.isFinite(d.mahalanobis_distance) &&
+    typeof d.shrinkage_delta === "number" &&
+    Number.isFinite(d.shrinkage_delta) &&
+    typeof d.chi2_tail_prob === "number" &&
+    Number.isFinite(d.chi2_tail_prob)
+  );
+}
+
 /** Lazy-loaded zero-LLM coherence audit panel on the Results Drivers tab.
  * Hydrates directly from `result.shock_completion` on Phase 58+ payloads, or
  * evaluates on demand against the as-of Ledoit-Wolf shrunk covariance matrix
@@ -69,14 +81,19 @@ export function CoherencePanel({
   factorMeta: FactorMetadataMap;
 }) {
   const { lang, ja, t } = useLanguage();
-  const [data, setData] = useState<ShockCompletionResponse | null>(
-    () => result.shock_completion ?? null
+  const [data, setData] = useState<ShockCompletionResponse | null>(() =>
+    isCompleteShockCompletion(result.shock_completion) ? result.shock_completion : null
+  );
+  const [malformedInline, setMalformedInline] = useState<boolean>(
+    () => result.shock_completion != null && !isCompleteShockCompletion(result.shock_completion)
   );
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    setData(result.shock_completion ?? null);
+    const valid = isCompleteShockCompletion(result.shock_completion);
+    setData(valid ? result.shock_completion! : null);
+    setMalformedInline(result.shock_completion != null && !valid);
     setErr(null);
   }, [result]);
 
@@ -110,7 +127,16 @@ export function CoherencePanel({
               portfolio_name: result.portfolio_name
             })
       });
-      setData(resp);
+      if (isCompleteShockCompletion(resp)) {
+        setData(resp);
+        setMalformedInline(false);
+      } else {
+        setErr(
+          lang === "ja"
+            ? "共分散整合性レスポンスが不完全なため表示できません。"
+            : "Shock coherence response was incomplete and could not be displayed."
+        );
+      }
     } catch (exc) {
       setErr(exc instanceof Error ? exc.message : String(exc));
     } finally {
@@ -123,10 +149,15 @@ export function CoherencePanel({
     return jaFactor ? `${jaFactor.short} (${key})` : factorDisplayName(factorMeta, key, "short");
   };
 
-  const isInlineCompleted = result.shock_completion != null;
+  const isInlineCompleted = isCompleteShockCompletion(result.shock_completion);
   const tailProb = data ? (data.student_t_tail_prob ?? data.chi2_tail_prob) : null;
   const tailLabel = data?.student_t_tail_prob != null ? "p(t₅)" : "p";
   const horizonLabel = data ? Number(data.horizon_weeks.toFixed(1)) : null;
+  const impliedImpacts = Array.isArray(data?.top_implied_impacts) ? data.top_implied_impacts : [];
+  const tensionedShocks = Array.isArray(data?.tensioned_shocks) ? data.tensioned_shocks : [];
+  const impliedShockKeys = data?.implied_shocks && typeof data.implied_shocks === "object"
+    ? Object.keys(data.implied_shocks)
+    : [];
 
   return (
     <div className="coherence-panel" aria-label={t("Shock coherence & correlated completion")}>
@@ -158,6 +189,13 @@ export function CoherencePanel({
       </div>
 
       {err ? <p className="field-note stress-pack-error">{err}</p> : null}
+      {!data && malformedInline && !err ? (
+        <p className="field-note muted" role="status">
+          {lang === "ja"
+            ? "保存データの共分散整合性項目が不完全です。「ショック整合性を検証」で再取得できます（無料・AI不使用）。"
+            : "Saved shock coherence details are incomplete; run Check shock coherence to recompute (free, no LLM)."}
+        </p>
+      ) : null}
 
       {data ? (
         <div className="coherence-body">
@@ -201,13 +239,13 @@ export function CoherencePanel({
             </div>
           </div>
 
-          {data.top_implied_impacts.length > 0 ? (
+          {impliedImpacts.length > 0 ? (
             <div className="coherence-implied">
               <span className="coherence-implied-label">
                 {t("Largest implied moves on unshocked factors:")}
               </span>
               <div className="coherence-implied-chips">
-                {data.top_implied_impacts.slice(0, 5).map((item) => (
+                {impliedImpacts.slice(0, 5).map((item) => (
                   <span key={item.factor} className="stress-pack-driver-chip">
                     {factorLabel(item.factor)}{" "}
                     {formatFactorShock(item.factor, item.implied_shock, factorMeta, 1)} →{" "}
@@ -220,13 +258,13 @@ export function CoherencePanel({
             </div>
           ) : null}
 
-          {data.tensioned_shocks && data.tensioned_shocks.length > 0 ? (
+          {tensionedShocks.length > 0 ? (
             <div className="coherence-implied">
               <span className="coherence-implied-label">
                 {t("Largest conditional tensions (proposed vs. covariance-implied):")}
               </span>
               <div className="coherence-implied-chips">
-                {data.tensioned_shocks.slice(0, 5).map((item) => (
+                {tensionedShocks.slice(0, 5).map((item) => (
                   <span key={item.factor} className="stress-pack-driver-chip">
                     {factorLabel(item.factor)}{" "}
                     {formatFactorShock(item.factor, item.proposed_shock, factorMeta, 1)}{" "}
@@ -234,7 +272,7 @@ export function CoherencePanel({
                     {formatFactorShock(item.factor, item.conditional_expected, factorMeta, 1)}{" "}
                     <strong className="coherence-tension-z">
                       ({item.conditional_z > 0 ? "+" : ""}
-                      {item.conditional_z.toFixed(1)}σ)
+                      {Number.isFinite(item.conditional_z) ? item.conditional_z.toFixed(1) : "—"}σ)
                     </strong>
                   </span>
                 ))}
@@ -244,11 +282,11 @@ export function CoherencePanel({
 
           <p className="hint coherence-note">
             {lang === "ja"
-              ? Object.keys(data.implied_shocks).length === 0
-                ? `全 ${data.dof} ファクターに明示ショックが設定されています。同時発生尤度（Student-t₅）と各ファクターの条件付き乖離（z値）を過去3年のLedoit–Wolf縮小共分散（${horizonLabel}週換算・AR(1) VIXスケーリング）で参考監査しています。`
-                : `明示ショック（${data.dof} ファクター）の同時発生尤度（Student-t₅）を過去3年のLedoit–Wolf縮小共分散（${horizonLabel}週換算・AR(1) VIXスケーリング）で評価した参考値です。ヘッドラインP&LはLLMの直接ショックで計算され、3年共分散補完で上書きされません。`
-              : Object.keys(data.implied_shocks).length === 0
-                ? `All ${data.dof} factors were explicitly shocked. Scores joint Mahalanobis plausibility (Student-t₅) and leave-one-out conditional tensions under the 3y Ledoit–Wolf shrunk covariance (${horizonLabel}w horizon, AR(1) VIX scaling).`
+              ? impliedShockKeys.length === 0
+                ? `全 ${data.dof ?? 0} ファクターに明示ショックが設定されています。同時発生尤度（Student-t₅）と各ファクターの条件付き乖離（z値）を過去3年のLedoit–Wolf縮小共分散（${horizonLabel}週換算・AR(1) VIXスケーリング）で参考監査しています。`
+                : `明示ショック（${data.dof ?? 0} ファクター）の同時発生尤度（Student-t₅）を過去3年のLedoit–Wolf縮小共分散（${horizonLabel}週換算・AR(1) VIXスケーリング）で評価した参考値です。ヘッドラインP&LはLLMの直接ショックで計算され、3年共分散補完で上書きされません。`
+              : impliedShockKeys.length === 0
+                ? `All ${data.dof ?? 0} factors were explicitly shocked. Scores joint Mahalanobis plausibility (Student-t₅) and leave-one-out conditional tensions under the 3y Ledoit–Wolf shrunk covariance (${horizonLabel}w horizon, AR(1) VIX scaling).`
                 : `Advisory 3y Ledoit–Wolf covariance audit (${horizonLabel}w horizon, AR(1) VIX scaling) scoring joint Student-t₅ plausibility and reference implied moves on unshocked factors. Headline P&L is priced directly from the LLM shock vector and is not overwritten by 3y covariance completion.`}
           </p>
         </div>

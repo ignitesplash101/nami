@@ -8,6 +8,8 @@
     "dev": "vite --host 127.0.0.1",
     "dev:lan": "vite --host 0.0.0.0",
     "build": "tsc -b && vite build",
+    "build:widget": "node scripts/build-mcp-widget.mjs",
+    "check:widget": "node scripts/build-mcp-widget.mjs --check",
     "bundle:check": "node scripts/check-bundle-budget.mjs",
     "e2e": "playwright test",
     "e2e:chromium": "playwright test --project=chromium",

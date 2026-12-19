@@ -3,6 +3,8 @@ pub mod completion;
 pub mod diagnostics;
 pub mod envelope;
 pub mod horizon;
+pub(crate) mod linalg;
+pub mod monte_carlo;
 pub mod optimizer;
 pub mod performance;
 pub mod personal_wealth;
@@ -41,6 +43,7 @@ pub use horizon::{
     MAX_HORIZON_CHECKPOINTS, MAX_HORIZON_WEEKS, MIN_EFFECTIVE_BLOCKS_FOR_ROLLING_BAND,
     MIN_HORIZON_CHECKPOINTS,
 };
+pub use monte_carlo::{run_monte_carlo_simulation, MonteCarloInput};
 pub use optimizer::{
     build_universe_fitting_portfolio, ceil_pct_2dp, compute_allocation_drift,
     default_lot_size_for_ticker, optimize_portfolio_math, optimize_portfolio_math_extended,

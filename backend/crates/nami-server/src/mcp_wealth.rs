@@ -54,6 +54,7 @@ pub fn required_scope_for_tool(tool_name: &str, args: &Map<String, Value>) -> &'
         | "replay_historical_events"
         | "complete_factor_shocks"
         | "compute_horizon_path"
+        | "run_monte_carlo"
         | "analyze_by_tags"
         | "get_performance_analytics"
         | "get_risk_analytics"
@@ -94,16 +95,44 @@ pub fn check_tool_scope(
     tool_name: &str,
     args: &Map<String, Value>,
 ) -> Result<(), String> {
+    // Gateway meta-tools (`nami_search`, `nami_execute`) are accessible to any authenticated
+    // Bearer caller; `nami_search` annotates authorization per operation and `nami_execute`
+    // enforces `check_tool_scope` on EVERY executed step fail-closed.
+    if crate::mcp_gateway::is_gateway_tool(tool_name) {
+        return Ok(());
+    }
     if crate::mcp_personal_wealth::is_personal_wealth_tool(tool_name) {
         return crate::mcp_personal_wealth::check_personal_wealth_scope(caller, tool_name, args);
     }
     if let Some(needed) = crate::mcp_analysis::required_scope(tool_name) {
-        if caller.has_scope(needed) {
-            return Ok(());
+        if !caller.has_scope(needed) {
+            return Err(format!(
+                "Insufficient OAuth scope: tool '{tool_name}' requires '{needed}'."
+            ));
         }
-        return Err(format!(
-            "Insufficient OAuth scope: tool '{tool_name}' requires '{needed}'."
-        ));
+        // Paid Gemini review modes inside interactive analysis require `scenario:run`
+        // so analytics-only OAuth tokens cannot trigger billable LLM inference.
+        let is_paid_analysis_mode = match tool_name {
+            "review_analysis" => args
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("gemini")),
+            "rerun_analysis" => args
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("review_and_rerun")),
+            "ask_analysis" => args
+                .get("allow_paid_review")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            _ => false,
+        };
+        if is_paid_analysis_mode && !caller.has_scope(SCOPE_SCENARIO_RUN) {
+            return Err(format!(
+                "Insufficient OAuth scope: paid Gemini mode on '{tool_name}' requires '{SCOPE_SCENARIO_RUN}'."
+            ));
+        }
+        return Ok(());
     }
     let needed = required_scope_for_tool(tool_name, args);
     if caller.has_scope(needed) {
@@ -116,21 +145,7 @@ pub fn check_tool_scope(
     }
 }
 
-fn tool_annotations(
-    title: &str,
-    read_only: bool,
-    destructive: bool,
-    idempotent: bool,
-    open_world: bool,
-) -> Value {
-    json!({
-        "title": title,
-        "readOnlyHint": read_only,
-        "destructiveHint": destructive,
-        "idempotentHint": idempotent,
-        "openWorldHint": open_world,
-    })
-}
+use crate::mcp_common::tool_annotations;
 
 fn unified_selector_schema_props() -> Value {
     json!({

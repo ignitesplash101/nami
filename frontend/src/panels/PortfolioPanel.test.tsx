@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { validatePortfolio } from "../api";
 import type { HoldingRow, HoldingUnits } from "../holdings";
 import type {
@@ -132,6 +132,10 @@ describe("summarizeTopHoldings", () => {
 });
 
 describe("PortfolioPanel holdings context", () => {
+  beforeAll(async () => {
+    await import("./AdminCustomPortfolioEditor");
+  });
+
   beforeEach(() => {
     vi.mocked(validatePortfolio).mockReset();
   });
@@ -183,7 +187,7 @@ describe("PortfolioPanel holdings context", () => {
     expect(screen.queryByText(/Top \d/)).not.toBeInTheDocument();
   });
 
-  it("removes any row, including cash, and keeps one blank row editable", () => {
+  it("removes any row, including cash, and keeps one blank row editable", async () => {
     render(
       <CustomPanelHarness
         initialRows={[
@@ -193,7 +197,7 @@ describe("PortfolioPanel holdings context", () => {
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Remove CASH holding" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove CASH holding" }));
     expect(screen.queryByDisplayValue("CASH")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Remove AAPL holding" }));

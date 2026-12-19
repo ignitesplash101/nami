@@ -8,6 +8,7 @@ pub mod events;
 pub mod hashing;
 pub mod instruments;
 pub mod matrix;
+pub mod monte_carlo;
 pub mod personal_wealth;
 pub mod portfolio;
 pub mod predictive_stress;

@@ -9,13 +9,14 @@
 //! trajectory), metered LLM stress scenarios & adjustments, saved scenario history,
 //! generic `search`/`fetch` connectors, MCP resources, and workflow prompts.
 
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Extension, State};
+use axum::extract::{DefaultBodyLimit, Extension, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -29,7 +30,7 @@ use http::header::{
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use indexmap::IndexMap;
 use nami_core::calendar::{latest_market_date, validate_market_date};
-use nami_core::config::Config;
+use nami_core::config::{Config, McpToolMode};
 use nami_core::disclaimers::DISCLAIMER_SHORT;
 use nami_core::portfolio::{
     sample_portfolios, validate_holdings, validate_nav, validate_quantities, Portfolio,
@@ -126,6 +127,7 @@ const LONG_RUNNING_TOOLS: &[&str] = &[
     "complete_factor_shocks",
     "compute_horizon_path",
     "optimize_portfolio",
+    "run_monte_carlo",
     "get_mtm_valuation",
     "get_risk_analytics",
     "run_reverse_stress_test",
@@ -136,15 +138,34 @@ const LONG_RUNNING_TOOLS: &[&str] = &[
     "replay_predictive_stress",
 ];
 
+const MCP_MODE_HEADER: HeaderName = HeaderName::from_static("x-nami-mcp-mode");
+
 pub fn router() -> Router<AppState> {
-    Router::new().route(
-        "/mcp",
-        post(mcp_post)
-            .get(mcp_get)
-            .delete(mcp_delete)
-            .options(mcp_options)
-            .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES)),
-    )
+    Router::new()
+        .route(
+            "/mcp",
+            post(mcp_post)
+                .get(mcp_get)
+                .delete(mcp_delete)
+                .options(mcp_options)
+                .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES)),
+        )
+        .route(
+            "/mcp/compact",
+            post(mcp_post_compact)
+                .get(mcp_get)
+                .delete(mcp_delete)
+                .options(mcp_options)
+                .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES)),
+        )
+        .route(
+            "/mcp/full",
+            post(mcp_post_full)
+                .get(mcp_get)
+                .delete(mcp_delete)
+                .options(mcp_options)
+                .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES)),
+        )
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -243,7 +264,7 @@ fn apply_mcp_headers(
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
+            "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, X-Nami-Mcp-Mode",
         ),
     );
     headers.insert(
@@ -414,23 +435,91 @@ fn request_wants_sse(headers: &HeaderMap, messages: &[Value]) -> bool {
         return false;
     }
     messages.iter().any(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("tools/call")
-            && msg
-                .get("params")
-                .and_then(|p| p.get("name"))
-                .and_then(Value::as_str)
-                .is_some_and(|name| {
-                    LONG_RUNNING_TOOLS.contains(&name)
-                        || crate::mcp_personal_wealth::PERSONAL_WEALTH_LONG_TOOLS.contains(&name)
-                })
+        if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
+            return false;
+        }
+        let Some(params) = msg.get("params") else {
+            return false;
+        };
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        if name == crate::mcp_gateway::GATEWAY_EXECUTE_TOOL {
+            return params.get("arguments").is_some_and(|args| {
+                crate::mcp_gateway::execute_args_need_sse(args, LONG_RUNNING_TOOLS)
+                    || crate::mcp_gateway::execute_args_need_sse(
+                        args,
+                        crate::mcp_personal_wealth::PERSONAL_WEALTH_LONG_TOOLS,
+                    )
+            });
+        }
+        LONG_RUNNING_TOOLS.contains(&name)
+            || crate::mcp_personal_wealth::PERSONAL_WEALTH_LONG_TOOLS.contains(&name)
     })
+}
+
+fn resolve_effective_mcp_mode(
+    config: &Config,
+    explicit_override: Option<McpToolMode>,
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+) -> McpToolMode {
+    if let Some(m) = explicit_override {
+        return m;
+    }
+    if let Some(raw) = query.get("mode") {
+        if let Ok(m) = McpToolMode::parse(raw) {
+            return m;
+        }
+    }
+    if let Some(raw) = headers.get(&MCP_MODE_HEADER).and_then(|v| v.to_str().ok()) {
+        if let Ok(m) = McpToolMode::parse(raw) {
+            return m;
+        }
+    }
+    config.mcp_tool_mode
 }
 
 async fn mcp_post(
     State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
     body: Bytes,
+) -> Response {
+    let mode = resolve_effective_mcp_mode(&state.config, None, &query, &headers);
+    mcp_post_with_mode(state, headers, ext, body, mode).await
+}
+
+async fn mcp_post_compact(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    body: Bytes,
+) -> Response {
+    let mode =
+        resolve_effective_mcp_mode(&state.config, Some(McpToolMode::Compact), &query, &headers);
+    mcp_post_with_mode(state, headers, ext, body, mode).await
+}
+
+async fn mcp_post_full(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    body: Bytes,
+) -> Response {
+    let mode = resolve_effective_mcp_mode(&state.config, Some(McpToolMode::Full), &query, &headers);
+    mcp_post_with_mode(state, headers, ext, body, mode).await
+}
+
+async fn mcp_post_with_mode(
+    state: AppState,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    body: Bytes,
+    effective_mode: McpToolMode,
 ) -> Response {
     let validated_origin = match validate_mcp_origin(&state.config, &headers) {
         Ok(o) => o,
@@ -564,8 +653,15 @@ async fn mcp_post(
         let caller_bg = caller.clone();
         let origin_bg = origin.clone();
         let worker_handle = tokio::spawn(async move {
-            let responses =
-                execute_messages(&state_bg, &ctx_bg, &caller_bg, &origin_bg, messages).await;
+            let responses = execute_messages(
+                &state_bg,
+                &ctx_bg,
+                &caller_bg,
+                &origin_bg,
+                effective_mode,
+                messages,
+            )
+            .await;
             if let Some(payload) = collapse_responses(responses, is_batch) {
                 if let Ok(serialized) = serde_json::to_string(&payload) {
                     let _ = tx.send(serialized).await;
@@ -621,7 +717,8 @@ async fn mcp_post(
         return resp;
     }
 
-    let responses = execute_messages(&state, &ctx, &caller, &origin, messages).await;
+    let responses =
+        execute_messages(&state, &ctx, &caller, &origin, effective_mode, messages).await;
     match collapse_responses(responses, is_batch) {
         Some(payload) => json_http_response(
             StatusCode::OK,
@@ -657,11 +754,13 @@ async fn execute_messages(
     ctx: &RequestContext,
     caller: &McpCaller,
     origin: &str,
+    effective_mode: McpToolMode,
     messages: Vec<Value>,
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len());
     for msg in messages {
-        if let Some(resp) = dispatch_jsonrpc(state, ctx, caller, origin, msg).await {
+        if let Some(resp) = dispatch_jsonrpc(state, ctx, caller, origin, effective_mode, msg).await
+        {
             out.push(resp);
         }
     }
@@ -673,6 +772,7 @@ async fn dispatch_jsonrpc(
     ctx: &RequestContext,
     caller: &McpCaller,
     origin: &str,
+    effective_mode: McpToolMode,
     msg: Value,
 ) -> Option<Value> {
     let Some(obj) = msg.as_object() else {
@@ -696,10 +796,10 @@ async fn dispatch_jsonrpc(
     let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
     let response = match method {
-        "initialize" => handle_initialize(&state.config, &params),
+        "initialize" => handle_initialize(&state.config, effective_mode, &params),
         "ping" => Ok(json!({})),
         "logging/setLevel" => Ok(json!({})),
-        "tools/list" => Ok(handle_tools_list(&state.config, &params)),
+        "tools/list" => Ok(handle_tools_list(&state.config, effective_mode, &params)),
         "tools/call" => handle_tools_call(state, ctx, caller, origin, &params).await,
         "resources/list" => Ok(json!({
             "resources": static_resource_definitions_for(
@@ -763,6 +863,7 @@ pub fn compute_tools_schema_fingerprint(defs: &[Value]) -> String {
 
 fn handle_initialize(
     config: &nami_core::config::Config,
+    effective_mode: McpToolMode,
     params: &Value,
 ) -> Result<Value, (i64, String)> {
     let requested = params
@@ -775,29 +876,67 @@ fn handle_initialize(
         MCP_PROTOCOL_LATEST
     };
 
-    let defs = tool_definitions_for_flags(
+    let full_defs = tool_definitions_for_flags(
         config.predictive_stress_enabled,
         config.personal_wealth_enabled,
         config.interactive_analysis_enabled,
     );
-    let total_tools = defs.len();
-    let schema_fp = compute_tools_schema_fingerprint(&defs);
+    let advertised_defs = advertised_tool_definitions_for_mode(config, effective_mode);
+    let total_tools = advertised_defs.len();
+    let catalog_ops = full_defs
+        .iter()
+        .filter(|d| {
+            d.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| !crate::mcp_gateway::is_gateway_tool(n))
+        })
+        .count();
+    let advertised_schema_bytes = serde_json::to_string(&advertised_defs).map_or(0, |s| s.len());
+    let full_schema_bytes = serde_json::to_string(&full_defs).map_or(0, |s| s.len());
+    let schema_token_savings_pct = if full_schema_bytes > 0
+        && advertised_schema_bytes <= full_schema_bytes
+    {
+        ((1.0 - advertised_schema_bytes as f64 / full_schema_bytes as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let schema_fp = compute_tools_schema_fingerprint(&advertised_defs);
     let catalog_ver = nami_core::analysis::ANALYSIS_CATALOG_VERSION;
 
-    let instructions = format!(
-        "nami is an admin-only multi-asset household wealth analytics, hypothetical stress explorer, \
-         interactive analysis, and factor-risk portfolio optimizer exposing {total_tools} MCP tools \
-         (catalog {catalog_ver}, schema {schema_fp}). Capabilities include saved portfolios & \
-         multi-asset positions, static/nested/dynamic Boolean-tag portfolio groups, multicurrency MTM \
-         valuation (USD/JPY/SGD/HKD/EUR/GBP/CAD/AUD/CHF), instrument risk proxies, transaction-aware \
-         performance, Euler risk & reverse stress, 9-scenario stress pack, 31-event historical replay, \
-         Ledoit-Wolf shock completion, 1W-3Y macro trajectories, validated executable-share portfolio \
-         optimization with hard constraint enforcement, What-If simulations, dry-run reconciliation, \
-         reconciled 'Why did my result change?' A->B comparison bridges with interactive MCP Apps charts, \
-         and grounded LLM stress scenarios. Start by calling `list_portfolios`, `manage_portfolio_groups`, \
-         or `get_analysis(action='diagnostics')` to verify live capabilities and schema parity. \
-         Always preserve nami's framing: {DISCLAIMER_SHORT}"
-    );
+    let instructions = if effective_mode == McpToolMode::Compact {
+        format!(
+            "nami is an admin-only institutional portfolio analytics, Monte Carlo simulation, \
+             stress testing, interactive charting, and optimization server running in token-efficient \
+             Search + Execute mode (2 gateway tools covering {catalog_ops} enabled operations; \
+             {schema_token_savings_pct:.1}% schema token reduction; catalog {catalog_ver}). \
+             Workflow: 1) Call `nami_search(query=..., category=...)` to discover operations, \
+             multi-step workflows, or request exact parameter schemas (`names=[...], detail='schema'`). \
+             2) Call `nami_execute(tool=..., arguments=..., output={{mode:'compact', select:[...]}})` \
+             OR chain up to 8 steps in ONE round-trip via `nami_execute(steps=[...])` using \
+             `$step_id.path` bindings and `return:false` on intermediate lookups to minimize tokens. \
+             Key zero-AI ($0) engines include `run_monte_carlo` (4 models: student_t_factor, \
+             gaussian_factor, block_bootstrap, regime_switching; rebalancing, cashflows, CRN before/after), \
+             `optimize_portfolio`, `get_mtm_valuation`, `get_risk_analytics`, `run_stress_pack`, \
+             and interactive `ask_analysis`/`compare_analyses`. Direct tool calls also remain supported. \
+             Always preserve nami's framing: {DISCLAIMER_SHORT}"
+        )
+    } else {
+        format!(
+            "nami is an admin-only multi-asset household wealth analytics, Monte Carlo simulation, \
+             hypothetical stress explorer, interactive analysis, and factor-risk portfolio optimizer \
+             exposing {total_tools} MCP tools ({catalog_ops} operations + Search/Execute gateway; \
+             catalog {catalog_ver}, schema {schema_fp}). Capabilities include general-purpose \
+             seeded Monte Carlo (`run_monte_carlo`), token-efficient pipelined execution (`nami_search`, \
+             `nami_execute`), saved portfolios & multi-asset positions, static/nested/dynamic Boolean-tag \
+             portfolio groups, multicurrency MTM valuation (USD/JPY/SGD/HKD/EUR/GBP/CAD/AUD/CHF), \
+             transaction-aware performance, Euler risk & reverse stress, 9-scenario stress pack, \
+             31-event historical replay, Ledoit-Wolf shock completion, 1W-3Y macro trajectories, \
+             validated executable-share optimization, What-If simulations, dry-run reconciliation, \
+             interactive MCP Apps charts, and grounded LLM stress scenarios. Tip: connect to \
+             `/mcp/compact` (or `?mode=compact`) for the 2-tool Search + Execute mode. \
+             Always preserve nami's framing: {DISCLAIMER_SHORT}"
+        )
+    };
 
     Ok(json!({
         "protocolVersion": negotiated,
@@ -812,10 +951,15 @@ fn handle_initialize(
             "version": NAMI_ENGINE_VERSION,
         },
         "_meta": {
+            "mcp_tool_mode": effective_mode.as_str(),
             "catalog_version": catalog_ver,
             "resource_version": nami_core::analysis::ANALYSIS_WIDGET_RESOURCE_VERSION,
             "schema_fingerprint": schema_fp,
             "advertised_tool_count": total_tools,
+            "catalog_operation_count": catalog_ops,
+            "advertised_schema_bytes": advertised_schema_bytes,
+            "full_schema_bytes": full_schema_bytes,
+            "schema_token_savings_pct": schema_token_savings_pct,
         },
         "instructions": instructions,
     }))
@@ -825,21 +969,7 @@ fn handle_initialize(
 // MCP Tool Catalog (20 core + 14 wealth = 34 tools; +5 gated predictive = 39)
 // ---------------------------------------------------------------------------
 
-fn tool_annotations(
-    title: &str,
-    read_only: bool,
-    destructive: bool,
-    idempotent: bool,
-    open_world: bool,
-) -> Value {
-    json!({
-        "title": title,
-        "readOnlyHint": read_only,
-        "destructiveHint": destructive,
-        "idempotentHint": idempotent,
-        "openWorldHint": open_world,
-    })
-}
+use crate::mcp_common::{tool_annotations, tool_err, tool_ok};
 
 fn portfolio_selector_properties() -> Map<String, Value> {
     let mut m = Map::new();
@@ -1292,6 +1422,90 @@ fn tool_definitions() -> Vec<Value> {
         }),
     );
 
+    let mut mc_props = portfolio_selector_properties();
+    mc_props.insert("portfolio_nav".to_string(), json!({ "type": "number", "description": "Initial NAV in reporting currency (defaults to saved/MTM NAV or 100,000)." }));
+    mc_props.insert("benchmark".to_string(), json!({ "type": "string" }));
+    mc_props.insert(
+        "as_of_date".to_string(),
+        json!({ "type": "string", "description": "Optional YYYY-MM-DD market as-of date." }),
+    );
+    mc_props.insert("model".to_string(), json!({ "type": "string", "enum": ["student_t_factor", "gaussian_factor", "block_bootstrap", "regime_switching"], "default": "student_t_factor" }));
+    mc_props.insert(
+        "horizon_weeks".to_string(),
+        json!({ "type": "integer", "minimum": 1, "maximum": 520, "default": 52 }),
+    );
+    mc_props.insert("horizon_days".to_string(), json!({ "type": "integer", "minimum": 1, "maximum": 3650, "description": "Convenience alias (e.g. 252 trading days -> 52 weeks)." }));
+    mc_props.insert("horizon_years".to_string(), json!({ "type": "number", "minimum": 0.02, "maximum": 10.0, "description": "Convenience alias (e.g. 3.0 -> 156 weeks)." }));
+    mc_props.insert(
+        "step_weeks".to_string(),
+        json!({ "type": "integer", "minimum": 1, "maximum": 13 }),
+    );
+    mc_props.insert(
+        "num_paths".to_string(),
+        json!({ "type": "integer", "minimum": 100, "maximum": 50000, "default": 10000 }),
+    );
+    mc_props.insert(
+        "seed".to_string(),
+        json!({ "type": "integer", "default": 42 }),
+    );
+    mc_props.insert(
+        "degrees_of_freedom".to_string(),
+        json!({ "type": "number", "minimum": 3.0, "maximum": 100.0, "default": 5.0 }),
+    );
+    mc_props.insert(
+        "block_weeks".to_string(),
+        json!({ "type": "integer", "minimum": 1, "maximum": 26, "default": 4 }),
+    );
+    mc_props.insert(
+        "vol_multiplier".to_string(),
+        json!({ "type": "number", "minimum": 0.0, "maximum": 4.0, "default": 1.0 }),
+    );
+    mc_props.insert("annual_drift_override".to_string(), json!({ "type": "number", "description": "Optional annualized portfolio drift override (e.g. 0.0 for pure risk view, 0.07 for +7%/yr)." }));
+    mc_props.insert(
+        "factor_drift_overrides".to_string(),
+        json!({ "type": "object", "additionalProperties": { "type": "number" } }),
+    );
+    mc_props.insert("conditional_factor_shocks".to_string(), json!({ "type": "object", "additionalProperties": { "type": "number" }, "description": "Optional initial native-unit factor shocks completed via Ledoit-Wolf Schur complement before path evolution." }));
+    mc_props.insert("rebalance_frequency".to_string(), json!({ "type": "string", "enum": ["buy_and_hold", "periodic", "threshold_band"], "default": "buy_and_hold" }));
+    mc_props.insert(
+        "rebalance_every_weeks".to_string(),
+        json!({ "type": "integer", "minimum": 1, "maximum": 520, "default": 13 }),
+    );
+    mc_props.insert(
+        "rebalance_band".to_string(),
+        json!({ "type": "number", "default": 0.05 }),
+    );
+    mc_props.insert(
+        "transaction_cost_bps".to_string(),
+        json!({ "type": "number", "default": 5.0 }),
+    );
+    mc_props.insert(
+        "antithetic".to_string(),
+        json!({ "type": "boolean", "default": true }),
+    );
+    mc_props.insert("regime_params".to_string(), json!({ "type": "object", "description": "Markov 2-state stress regime params (p_calm_to_stress, p_stress_to_calm, stress_vol_multiplier, stress_corr_boost, stress_drift_annual, start_in_stress)." }));
+    mc_props.insert("cashflow".to_string(), json!({ "type": "object", "description": "Recurring cashflow plan: { periodic_amount (+ deposit / - withdrawal), every_weeks, annual_inflation_rate }." }));
+    mc_props.insert("target_returns".to_string(), json!({ "type": "array", "items": { "type": "number" }, "description": "Return targets evaluated at horizon and first-passage (e.g. [-0.20, 0.0, 0.15])." }));
+    mc_props.insert("target_wealth_levels".to_string(), json!({ "type": "array", "items": { "type": "number" }, "description": "Reporting-currency wealth goals evaluated at horizon and first-passage." }));
+    mc_props.insert("compare_portfolio_holdings".to_string(), json!({ "type": "object", "additionalProperties": { "type": "number" }, "description": "Optional second portfolio weights evaluated on identical CRN paths." }));
+    mc_props.insert(
+        "compare_portfolio_id".to_string(),
+        json!({ "type": "string" }),
+    );
+    mc_props.insert(
+        "compare_portfolio_key".to_string(),
+        json!({ "type": "string" }),
+    );
+    mc_props.insert("compare_label".to_string(), json!({ "type": "string" }));
+    mc_props.insert(
+        "include_histogram".to_string(),
+        json!({ "type": "boolean", "default": true }),
+    );
+    mc_props.insert(
+        "include_fan_chart".to_string(),
+        json!({ "type": "boolean", "default": true }),
+    );
+
     let mut run_scenario_props = portfolio_selector_properties();
     run_scenario_props.insert(
         "scenario_text".to_string(),
@@ -1305,6 +1519,15 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "string",
             "description": "Optional curated sample scenario key (from list_factors_and_samples) when scenario_text is omitted."
+        }),
+    );
+    run_scenario_props.insert(
+        "execution_mode".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["metered_ai", "deterministic_preset"],
+            "default": "metered_ai",
+            "description": "Execution mode: 'metered_ai' (default, uses Gemini grounding) or 'deterministic_preset' ($0 fixed-shock replay for curated sample_scenario_key with zero AI calls)."
         }),
     );
     run_scenario_props.insert(
@@ -1597,6 +1820,15 @@ fn tool_definitions() -> Vec<Value> {
             "annotations": tool_annotations("Optimize Portfolio (Factor Risk & Stress)", false, false, false, false),
         }),
         json!({
+            "name": "run_monte_carlo",
+            "description": "Zero-LLM institutional Monte Carlo simulation engine (nami-mc-v1): simulates 100 to 50,000 reproducible paths over 1 week to 10 years across 4 models (student_t_factor, gaussian_factor, block_bootstrap, regime_switching) on any saved portfolio, group, tag slice, sample book, or custom weights. Supports antithetic variates, rebalancing (buy_and_hold/periodic/threshold_band with bps costs), recurring inflation-adjusted cashflows/withdrawals with depletion probability, optional initial conditional factor shocks, terminal & first-passage goal probabilities, fan-chart trajectories, Manistre-Hancock VaR/ES standard errors, worst-5% tail drivers, and Common-Random-Numbers (CRN) Before-vs-After portfolio comparison.",
+            "inputSchema": {
+                "type": "object",
+                "properties": mc_props,
+            },
+            "annotations": tool_annotations("Run Portfolio Monte Carlo Simulation", true, false, true, false),
+        }),
+        json!({
             "name": "run_stress_scenario",
             "description": "Run a full grounded LLM hypothetical stress scenario on a portfolio: retrieves current macro context and historical analogs, derives 28-factor + periphery shocks, prices portfolio & benchmark P&L, computes Conditional Shapley attribution, severity ladder, and risk diagnostics, and returns a cache_key for follow-up shock adjustments.",
             "inputSchema": {
@@ -1704,12 +1936,28 @@ fn tool_definitions() -> Vec<Value> {
     all_tools
 }
 
-pub(crate) fn tool_definitions_for_flags(
+pub(crate) fn underlying_tool_definitions_for_flags(
     predictive_stress_enabled: bool,
     personal_wealth_enabled: bool,
     interactive_analysis_enabled: bool,
 ) -> Vec<Value> {
     let mut all_tools = tool_definitions();
+    if interactive_analysis_enabled {
+        // Attach MCP Apps chart widget metadata to `run_monte_carlo` when interactive analysis UI is active.
+        for tool in &mut all_tools {
+            if tool.get("name").and_then(Value::as_str) == Some("run_monte_carlo") {
+                if let Some(obj) = tool.as_object_mut() {
+                    obj.insert(
+                        "_meta".to_string(),
+                        crate::mcp_analysis::mcp_app_tool_meta(
+                            "Running Monte Carlo simulation...",
+                            "Monte Carlo distribution ready",
+                        ),
+                    );
+                }
+            }
+        }
+    }
     all_tools.extend(
         crate::mcp_predictive_stress::predictive_stress_tool_definitions(predictive_stress_enabled),
     );
@@ -1722,12 +1970,44 @@ pub(crate) fn tool_definitions_for_flags(
     all_tools
 }
 
-fn handle_tools_list(config: &nami_core::config::Config, params: &Value) -> Value {
-    let all_tools = tool_definitions_for_flags(
-        config.predictive_stress_enabled,
-        config.personal_wealth_enabled,
-        config.interactive_analysis_enabled,
+pub(crate) fn tool_definitions_for_flags(
+    predictive_stress_enabled: bool,
+    personal_wealth_enabled: bool,
+    interactive_analysis_enabled: bool,
+) -> Vec<Value> {
+    let mut all_tools = underlying_tool_definitions_for_flags(
+        predictive_stress_enabled,
+        personal_wealth_enabled,
+        interactive_analysis_enabled,
     );
+    all_tools.extend(crate::mcp_gateway::gateway_tool_definitions(
+        interactive_analysis_enabled,
+    ));
+    all_tools
+}
+
+pub(crate) fn advertised_tool_definitions_for_mode(
+    config: &nami_core::config::Config,
+    mode: McpToolMode,
+) -> Vec<Value> {
+    match mode {
+        McpToolMode::Compact => {
+            crate::mcp_gateway::gateway_tool_definitions(config.interactive_analysis_enabled)
+        }
+        McpToolMode::Full => tool_definitions_for_flags(
+            config.predictive_stress_enabled,
+            config.personal_wealth_enabled,
+            config.interactive_analysis_enabled,
+        ),
+    }
+}
+
+fn handle_tools_list(
+    config: &nami_core::config::Config,
+    effective_mode: McpToolMode,
+    params: &Value,
+) -> Value {
+    let all_tools = advertised_tool_definitions_for_mode(config, effective_mode);
     let cursor = params.get("cursor").and_then(Value::as_str);
     let page_size = params.get("pageSize").and_then(Value::as_u64);
     if cursor.is_none() && page_size.is_none() {
@@ -1758,22 +2038,6 @@ fn handle_tools_list(config: &nami_core::config::Config, params: &Value) -> Valu
 struct ToolOutcome {
     text: String,
     structured: Value,
-}
-
-fn tool_ok(text: String, structured: Value) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": structured,
-        "isError": false,
-    })
-}
-
-fn tool_err(message: impl Into<String>) -> Value {
-    let msg = message.into();
-    json!({
-        "content": [{ "type": "text", "text": msg }],
-        "isError": true,
-    })
 }
 
 fn api_error_text(err: ApiError) -> String {
@@ -2304,6 +2568,93 @@ async fn handle_tools_call(
         ));
     };
 
+    if name == crate::mcp_gateway::GATEWAY_SEARCH_TOOL {
+        let underlying = underlying_tool_definitions_for_flags(
+            state.config.predictive_stress_enabled,
+            state.config.personal_wealth_enabled,
+            state.config.interactive_analysis_enabled,
+        );
+        let resources = static_resource_definitions_for(
+            state.config.personal_wealth_enabled,
+            state.config.interactive_analysis_enabled,
+            origin,
+        );
+        let resp = crate::mcp_gateway::handle_gateway_search(
+            state,
+            caller,
+            origin,
+            args,
+            &underlying,
+            &resources,
+        );
+        let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
+        state
+            .audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx))
+            .await;
+        return Ok(resp);
+    }
+
+    if name == crate::mcp_gateway::GATEWAY_EXECUTE_TOOL {
+        let underlying = underlying_tool_definitions_for_flags(
+            state.config.predictive_stress_enabled,
+            state.config.personal_wealth_enabled,
+            state.config.interactive_analysis_enabled,
+        );
+        let known_names: HashSet<String> = underlying
+            .iter()
+            .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let resp = Box::pin(crate::mcp_gateway::handle_gateway_execute(
+            state,
+            ctx,
+            caller,
+            origin,
+            args,
+            &known_names,
+        ))
+        .await;
+        let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
+        state
+            .audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx))
+            .await;
+        return Ok(resp);
+    }
+
+    Box::pin(dispatch_single_tool(state, ctx, caller, origin, name, args)).await
+}
+
+/// Dispatch any single underlying MCP tool (used identically by direct `tools/call`
+/// and by `nami_execute` pipeline steps so feature flags, OAuth scopes, metering, and
+/// audit logging are never bypassed).
+pub(crate) async fn dispatch_single_tool(
+    state: &AppState,
+    ctx: &RequestContext,
+    caller: &McpCaller,
+    origin: &str,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, (i64, String)> {
+    if name == crate::mcp_gateway::GATEWAY_SEARCH_TOOL {
+        let underlying = underlying_tool_definitions_for_flags(
+            state.config.predictive_stress_enabled,
+            state.config.personal_wealth_enabled,
+            state.config.interactive_analysis_enabled,
+        );
+        let resources = static_resource_definitions_for(
+            state.config.personal_wealth_enabled,
+            state.config.interactive_analysis_enabled,
+            origin,
+        );
+        return Ok(crate::mcp_gateway::handle_gateway_search(
+            state,
+            caller,
+            origin,
+            args,
+            &underlying,
+            &resources,
+        ));
+    }
+
     if crate::mcp_personal_wealth::is_personal_wealth_tool(name) {
         if !state.config.personal_wealth_enabled {
             return Ok(tool_err(
@@ -2314,13 +2665,13 @@ async fn handle_tools_call(
         if let Err(scope_err) = crate::mcp_wealth::check_tool_scope(caller, name, args) {
             return Ok(tool_err(scope_err));
         }
-        let resp = crate::mcp_personal_wealth::dispatch_personal_wealth_tool(
+        let resp = Box::pin(crate::mcp_personal_wealth::dispatch_personal_wealth_tool(
             state,
             caller,
             name,
             args,
             Some(ctx),
-        )
+        ))
         .await;
         let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
         state
@@ -2340,18 +2691,15 @@ async fn handle_tools_call(
                     .to_string(),
             ));
         }
-        let total_tools = tool_definitions_for_flags(
-            state.config.predictive_stress_enabled,
-            state.config.personal_wealth_enabled,
-            state.config.interactive_analysis_enabled,
-        )
-        .len();
+        let total_tools =
+            advertised_tool_definitions_for_mode(&state.config, state.config.mcp_tool_mode).len();
         let outcome = Box::pin(crate::mcp_analysis::dispatch_interactive_analysis_tool(
             state,
             origin,
             name,
             &Value::Object(args.clone()),
             total_tools,
+            Some(ctx),
         ))
         .await;
         let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
@@ -2371,14 +2719,25 @@ async fn handle_tools_call(
     }
 
     if crate::mcp_predictive_stress::is_predictive_stress_tool(name) {
-        let resp = crate::mcp_predictive_stress::dispatch_predictive_stress_tool(
-            state,
-            caller,
-            name,
-            args,
-            Some(ctx),
+        let resp = Box::pin(
+            crate::mcp_predictive_stress::dispatch_predictive_stress_tool(
+                state,
+                caller,
+                name,
+                args,
+                Some(ctx),
+            ),
         )
         .await;
+        let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
+        state
+            .audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx))
+            .await;
+        return Ok(resp);
+    }
+
+    if name == "run_monte_carlo" {
+        let resp = Box::pin(tool_run_monte_carlo(state, ctx, args)).await;
         let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
         state
             .audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx))
@@ -2389,31 +2748,39 @@ async fn handle_tools_call(
     let outcome = match name {
         "list_portfolios" => tool_list_portfolios(state, args).await,
         "get_portfolio" => tool_get_portfolio(state, args).await,
-        "create_portfolio" => tool_create_portfolio(state, ctx, args).await,
-        "update_portfolio" => tool_update_portfolio(state, ctx, args).await,
+        "create_portfolio" => Box::pin(tool_create_portfolio(state, ctx, args)).await,
+        "update_portfolio" => Box::pin(tool_update_portfolio(state, ctx, args)).await,
         "delete_portfolio" => tool_delete_portfolio(state, ctx, args).await,
         "save_portfolio_snapshot" => tool_save_portfolio_snapshot(state, ctx, args).await,
-        "profile_portfolio" => tool_profile_portfolio(state, ctx, args).await,
-        "run_stress_pack" => tool_run_stress_pack(state, ctx, args).await,
-        "replay_historical_events" => tool_replay_historical_events(state, ctx, args).await,
-        "complete_factor_shocks" => tool_complete_factor_shocks(state, ctx, args).await,
-        "compute_horizon_path" => tool_compute_horizon_path(state, ctx, args).await,
-        "optimize_portfolio" => tool_optimize_portfolio(state, ctx, args).await,
-        "run_stress_scenario" => tool_run_stress_scenario(state, ctx, args).await,
-        "adjust_scenario_shocks" => tool_adjust_scenario_shocks(state, ctx, args).await,
-        "run_horizon_scenario" => tool_run_horizon_scenario(state, ctx, args).await,
+        "profile_portfolio" => Box::pin(tool_profile_portfolio(state, ctx, args)).await,
+        "run_stress_pack" => Box::pin(tool_run_stress_pack(state, ctx, args)).await,
+        "replay_historical_events" => {
+            Box::pin(tool_replay_historical_events(state, ctx, args)).await
+        }
+        "complete_factor_shocks" => Box::pin(tool_complete_factor_shocks(state, ctx, args)).await,
+        "compute_horizon_path" => Box::pin(tool_compute_horizon_path(state, ctx, args)).await,
+        "optimize_portfolio" => Box::pin(tool_optimize_portfolio(state, ctx, args)).await,
+        "run_stress_scenario" => Box::pin(tool_run_stress_scenario(state, ctx, args)).await,
+        "adjust_scenario_shocks" => Box::pin(tool_adjust_scenario_shocks(state, ctx, args)).await,
+        "run_horizon_scenario" => Box::pin(tool_run_horizon_scenario(state, ctx, args)).await,
         "list_factors_and_samples" => tool_list_factors_and_samples(args),
         "list_saved_scenarios" => tool_list_saved_scenarios(state, args).await,
         "get_saved_scenario" => tool_get_saved_scenario(state, args).await,
         "search" => tool_search(state, origin, args).await,
         "fetch" => tool_fetch(state, origin, args).await,
-        other => match crate::mcp_wealth::dispatch_wealth_tool(state, ctx, other, args).await {
-            Ok(Some((text, structured))) => Ok(ToolOutcome { text, structured }),
-            Ok(None) => {
-                return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool '{other}'.")));
+        other => {
+            match Box::pin(crate::mcp_wealth::dispatch_wealth_tool(
+                state, ctx, other, args,
+            ))
+            .await
+            {
+                Ok(Some((text, structured))) => Ok(ToolOutcome { text, structured }),
+                Ok(None) => {
+                    return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool '{other}'.")));
+                }
+                Err(msg) => Err(msg),
             }
-            Err(msg) => Err(msg),
-        },
+        }
     };
 
     let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
@@ -2425,6 +2792,42 @@ async fn handle_tools_call(
         Ok(res) => tool_ok(res.text, res.structured),
         Err(err_msg) => tool_err(err_msg),
     })
+}
+
+async fn tool_run_monte_carlo(
+    state: &AppState,
+    ctx: &RequestContext,
+    args: &Map<String, Value>,
+) -> Value {
+    if let Err(err) = state.check_llm_limit(ctx) {
+        return tool_err(api_error_text(err));
+    }
+    let req: crate::monte_carlo_service::MonteCarloRequest =
+        match serde_json::from_value(Value::Object(args.clone())) {
+            Ok(r) => r,
+            Err(err) => {
+                return tool_err(format!("Invalid run_monte_carlo arguments: {err}"));
+            }
+        };
+    let result = match crate::monte_carlo_service::execute_monte_carlo(state, &req, None).await {
+        Ok(r) => r,
+        Err(err) => return tool_err(api_error_text(err)),
+    };
+    let text = crate::monte_carlo_service::format_monte_carlo_summary(&result);
+    let structured = match serde_json::to_value(&result) {
+        Ok(v) => v,
+        Err(err) => return tool_err(format!("Failed to serialize Monte Carlo result: {err}")),
+    };
+    let mut payload = tool_ok(text, structured);
+    if state.config.interactive_analysis_enabled {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "_meta".to_string(),
+                crate::monte_carlo_service::build_monte_carlo_chart_meta(&result),
+            );
+        }
+    }
+    payload
 }
 
 // ---------------------------------------------------------------------------
@@ -4245,9 +4648,47 @@ async fn tool_run_stress_scenario(
     ctx: &RequestContext,
     args: &Map<String, Value>,
 ) -> Result<ToolOutcome, String> {
-    state.check_llm_limit(ctx).map_err(api_error_text)?;
+    let execution_mode = match args
+        .get("execution_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("metered_ai") | Some("ai_grounded") => {
+            nami_core::schemas::ScenarioExecutionMode::MeteredAi
+        }
+        Some("deterministic_preset") => {
+            nami_core::schemas::ScenarioExecutionMode::DeterministicPreset
+        }
+        Some(other) => {
+            return Err(format!(
+                "Invalid execution_mode '{other}'; expected 'metered_ai' or 'deterministic_preset'."
+            ));
+        }
+    };
+    if execution_mode != nami_core::schemas::ScenarioExecutionMode::DeterministicPreset {
+        state.check_llm_limit(ctx).map_err(api_error_text)?;
+    }
     let language = parse_language(args)?;
-    let (scenario_text, sample_tag) = resolve_mcp_scenario_text(args, language, false)?;
+    let sample_key_opt = args
+        .get("sample_scenario_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (scenario_text, sample_tag) = if execution_mode
+        == nami_core::schemas::ScenarioExecutionMode::DeterministicPreset
+    {
+        let key = sample_key_opt.as_deref().ok_or_else(|| {
+            "Deterministic preset replay ($0 / no AI) requires sample_scenario_key.".to_string()
+        })?;
+        let sample = sample_scenario_by_key(key).ok_or_else(|| {
+            format!("Unknown deterministic preset '{key}'. Choose a curated sample_scenario_key.")
+        })?;
+        (sample.text.to_string(), Some(sample.key.to_string()))
+    } else {
+        resolve_mcp_scenario_text(args, language, false)?
+    };
     let as_of = opt_date(args, "as_of_date")?;
     if let Some(d) = as_of {
         if d > latest_market_date() {
@@ -4284,56 +4725,105 @@ async fn tool_run_stress_scenario(
         Some(resolved.portfolio_key.as_str()),
     );
 
-    let (model, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
+    let (result, cache_key) =
+        if execution_mode == nami_core::schemas::ScenarioExecutionMode::DeterministicPreset {
+            let preset_key = sample_key_opt.as_deref().expect("validated preset key");
+            let flight_key = nami_llm::compute_deterministic_preset_cache_key(
+                preset_key,
+                &resolved.portfolio_key,
+                &resolved.portfolio.holdings,
+                &state.config,
+                as_of,
+                resolved.quantities.as_ref(),
+                language,
+            )
+            .map_err(|e| api_error_text(map_run_error(e)))?;
+            let preset_req = nami_llm::RunDeterministicPresetRequest {
+                sample_scenario_key: preset_key.to_string(),
+                portfolio: resolved.portfolio.clone(),
+                portfolio_key: resolved.portfolio_key.clone(),
+                market_date: as_of,
+                position_quantities: resolved.quantities.clone(),
+                portfolio_nav: nav,
+                reporting_currency: currency,
+                benchmark: resolved.benchmark.clone(),
+                language,
+                skip_cache: false,
+            };
+            let result = {
+                let _guard = state.deps.single_flight.acquire(&flight_key).await;
+                nami_llm::run_deterministic_preset_scenario(&state.deps, &preset_req, &NoopProgress)
+                    .await
+                    .map_err(|e| api_error_text(map_run_error(e)))?
+            };
+            let cache_key = if as_of == Some(result.market_date) {
+                flight_key
+            } else {
+                nami_llm::compute_deterministic_preset_cache_key(
+                    preset_key,
+                    &resolved.portfolio_key,
+                    &resolved.portfolio.holdings,
+                    &state.config,
+                    Some(result.market_date),
+                    resolved.quantities.as_ref(),
+                    language,
+                )
+                .map_err(|e| api_error_text(map_run_error(e)))?
+            };
+            (result, cache_key)
+        } else {
+            let (model, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
 
-    let flight_key = compute_scenario_cache_key(
-        &scenario_text,
-        &resolved.portfolio_key,
-        &resolved.portfolio.holdings,
-        &state.config,
-        as_of,
-        resolved.quantities.as_ref(),
-        None,
-        language,
-    )
-    .map_err(|e| api_error_text(map_run_error(e)))?;
+            let flight_key = compute_scenario_cache_key(
+                &scenario_text,
+                &resolved.portfolio_key,
+                &resolved.portfolio.holdings,
+                &state.config,
+                as_of,
+                resolved.quantities.as_ref(),
+                None,
+                language,
+            )
+            .map_err(|e| api_error_text(map_run_error(e)))?;
 
-    let run_req = RunScenarioRequest {
-        scenario_text: scenario_text.clone(),
-        portfolio: resolved.portfolio.clone(),
-        portfolio_key: resolved.portfolio_key.clone(),
-        market_date: as_of,
-        position_quantities: resolved.quantities.clone(),
-        portfolio_nav: nav,
-        reporting_currency: currency,
-        benchmark: resolved.benchmark.clone(),
-        pinned_event_ids: None,
-        language,
-        skip_cache: false,
-    };
+            let run_req = RunScenarioRequest {
+                scenario_text: scenario_text.clone(),
+                portfolio: resolved.portfolio.clone(),
+                portfolio_key: resolved.portfolio_key.clone(),
+                market_date: as_of,
+                position_quantities: resolved.quantities.clone(),
+                portfolio_nav: nav,
+                reporting_currency: currency,
+                benchmark: resolved.benchmark.clone(),
+                pinned_event_ids: None,
+                language,
+                skip_cache: false,
+            };
 
-    let result = {
-        let _guard = state.deps.single_flight.acquire(&flight_key).await;
-        run_scenario(&state.deps, &model, &run_req, &NoopProgress)
-            .await
-            .map_err(|e| api_error_text(map_run_error(e)))?
-    };
+            let result = {
+                let _guard = state.deps.single_flight.acquire(&flight_key).await;
+                run_scenario(&state.deps, &model, &run_req, &NoopProgress)
+                    .await
+                    .map_err(|e| api_error_text(map_run_error(e)))?
+            };
 
-    let cache_key = if as_of == Some(result.market_date) {
-        flight_key
-    } else {
-        compute_scenario_cache_key(
-            &scenario_text,
-            &resolved.portfolio_key,
-            &resolved.portfolio.holdings,
-            &state.config,
-            Some(result.market_date),
-            resolved.quantities.as_ref(),
-            None,
-            language,
-        )
-        .map_err(|e| api_error_text(map_run_error(e)))?
-    };
+            let cache_key = if as_of == Some(result.market_date) {
+                flight_key
+            } else {
+                compute_scenario_cache_key(
+                    &scenario_text,
+                    &resolved.portfolio_key,
+                    &resolved.portfolio.holdings,
+                    &state.config,
+                    Some(result.market_date),
+                    resolved.quantities.as_ref(),
+                    None,
+                    language,
+                )
+                .map_err(|e| api_error_text(map_run_error(e)))?
+            };
+            (result, cache_key)
+        };
 
     let reproducibility = build_reproducibility(
         &state.config,
@@ -4443,7 +4933,18 @@ async fn tool_adjust_scenario_shocks(
         None => None,
     };
 
-    let (model, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
+    // Manual numeric overrides (`overrides` without `adjustment_text`) are strictly $0
+    // deterministic recalculations — enforce via ZeroCallGuardTransport so exhausted daily
+    // AI quota never blocks manual factor tweaks.
+    let model = if overrides.is_some() && adjustment_text.is_none() {
+        nami_llm::GeminiService::new(
+            Arc::new(nami_core::traits::ZeroCallGuardTransport),
+            &state.config,
+        )
+    } else {
+        let (metered, _telemetry) = state.metered_gemini().await.map_err(api_error_text)?;
+        metered
+    };
     let adj_req = AdjustScenarioRequest {
         cache_key: cache_key.clone(),
         overrides,
@@ -5414,7 +5915,7 @@ mod tests {
     #[test]
     fn tool_catalog_has_unique_names_and_valid_schemas() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 34);
+        assert_eq!(tools.len(), 35);
         let mut names = std::collections::HashSet::new();
         for t in &tools {
             let name = t["name"].as_str().expect("tool name");
@@ -5422,18 +5923,59 @@ mod tests {
             assert_eq!(t["inputSchema"]["type"].as_str(), Some("object"));
             assert!(t["annotations"]["title"].as_str().is_some());
         }
+        assert!(names.contains("run_monte_carlo"));
+    }
+
+    #[test]
+    fn compact_mode_advertises_two_gateway_tools_and_cuts_schema_bytes_dramatically() {
+        let cfg = nami_core::config::Config {
+            predictive_stress_enabled: true,
+            interactive_analysis_enabled: true,
+            ..Default::default()
+        };
+        let compact = advertised_tool_definitions_for_mode(&cfg, McpToolMode::Compact);
+        let full = advertised_tool_definitions_for_mode(&cfg, McpToolMode::Full);
+        assert_eq!(compact.len(), 2);
+        assert_eq!(compact[0]["name"], "nami_search");
+        assert_eq!(compact[1]["name"], "nami_execute");
+        assert_eq!(full.len(), 48);
+
+        let compact_bytes = serde_json::to_string(&compact).unwrap().len();
+        let full_bytes = serde_json::to_string(&full).unwrap().len();
+        let savings_pct = (1.0 - compact_bytes as f64 / full_bytes as f64) * 100.0;
+        assert!(
+            savings_pct >= 90.0,
+            "Expected >= 90% schema byte reduction in compact mode; got {savings_pct:.1}% ({compact_bytes}B vs {full_bytes}B)"
+        );
     }
 
     #[test]
     fn initialize_negotiates_latest_and_compat_protocol_versions() {
         let cfg = nami_core::config::Config::default();
-        let latest = handle_initialize(&cfg, &json!({ "protocolVersion": "2025-06-18" })).unwrap();
+        let latest = handle_initialize(
+            &cfg,
+            McpToolMode::Full,
+            &json!({ "protocolVersion": "2025-06-18" }),
+        )
+        .unwrap();
         assert_eq!(latest["protocolVersion"], MCP_PROTOCOL_LATEST);
 
-        let compat = handle_initialize(&cfg, &json!({ "protocolVersion": "2025-03-26" })).unwrap();
+        let compat = handle_initialize(
+            &cfg,
+            McpToolMode::Compact,
+            &json!({ "protocolVersion": "2025-03-26" }),
+        )
+        .unwrap();
         assert_eq!(compat["protocolVersion"], MCP_PROTOCOL_COMPAT);
+        assert_eq!(compat["_meta"]["mcp_tool_mode"], "compact");
+        assert_eq!(compat["_meta"]["advertised_tool_count"], 2);
 
-        let unknown = handle_initialize(&cfg, &json!({ "protocolVersion": "2099-01-01" })).unwrap();
+        let unknown = handle_initialize(
+            &cfg,
+            McpToolMode::Full,
+            &json!({ "protocolVersion": "2099-01-01" }),
+        )
+        .unwrap();
         assert_eq!(unknown["protocolVersion"], MCP_PROTOCOL_LATEST);
     }
 
@@ -5450,13 +5992,23 @@ mod tests {
             "method": "tools/call",
             "params": { "name": "run_stress_scenario", "arguments": {} }
         })];
-        let fast_msg = vec![json!({
+        let mc_via_exec = vec![json!({
             "jsonrpc": "2.0",
             "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "nami_execute",
+                "arguments": { "tool": "run_monte_carlo", "arguments": {} }
+            }
+        })];
+        let fast_msg = vec![json!({
+            "jsonrpc": "2.0",
+            "id": 3,
             "method": "tools/call",
             "params": { "name": "list_portfolios", "arguments": {} }
         })];
         assert!(request_wants_sse(&headers, &long_msg));
+        assert!(request_wants_sse(&headers, &mc_via_exec));
         assert!(!request_wants_sse(&headers, &fast_msg));
 
         let mut json_only = HeaderMap::new();

@@ -185,6 +185,7 @@ fn compact_comparison_structured(cmp: &AnalysisComparisonResponse, open_url: &st
         "factors_shapley_breakdown": cmp.factors_shapley_breakdown,
         "facts": cmp.facts,
         "deep_link_url": open_url,
+        "verification_report": cmp.verification_report,
         "warnings": cmp.warnings,
     })
 }
@@ -479,6 +480,20 @@ fn rerun_analysis_properties() -> Value {
     Value::Object(map)
 }
 
+/// Shared MCP Apps UI metadata attached to chart-producing tools and the compact gateway.
+pub fn mcp_app_tool_meta(invoking: &str, invoked: &str) -> Value {
+    json!({
+        "ui": {
+            "resourceUri": MCP_APP_CHART_URI,
+            "visibility": ["model", "app"]
+        },
+        "openai/outputTemplate": MCP_APP_CHART_URI,
+        "openai/widgetAccessible": true,
+        "openai/toolInvocation/invoking": invoking,
+        "openai/toolInvocation/invoked": invoked
+    })
+}
+
 /// Tool definitions for the 6 cohesive interactive analysis MCP tools.
 pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
     let chart_output_schema = json!({
@@ -498,18 +513,7 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
         "required": ["analysis_id", "run_id", "chart_id", "spec_version", "chart_type", "title", "reporting_currency"]
     });
 
-    let ui_tool_meta = |invoking: &str, invoked: &str| {
-        json!({
-            "ui": {
-                "resourceUri": MCP_APP_CHART_URI,
-                "visibility": ["model", "app"]
-            },
-            "openai/outputTemplate": MCP_APP_CHART_URI,
-            "openai/widgetAccessible": true,
-            "openai/toolInvocation/invoking": invoking,
-            "openai/toolInvocation/invoked": invoked
-        })
-    };
+    let ui_tool_meta = mcp_app_tool_meta;
 
     vec![
         json!({
@@ -819,6 +823,7 @@ pub async fn dispatch_interactive_analysis_tool(
     tool_name: &str,
     args: &Value,
     total_advertised_tools: usize,
+    ctx: Option<&crate::context::RequestContext>,
 ) -> std::result::Result<AnalysisMcpOutcome, String> {
     if !state.config.interactive_analysis_enabled {
         return Err(
@@ -885,6 +890,23 @@ pub async fn dispatch_interactive_analysis_tool(
                         .collect()
                 })
                 .unwrap_or_default();
+            let allow_paid_review = args
+                .get("allow_paid_review")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if allow_paid_review {
+                if let Some(req_ctx) = ctx {
+                    state
+                        .check_llm_limit(req_ctx)
+                        .map_err(|e| {
+                            format!(
+                                "{:?}: {}",
+                                e.status,
+                                e.body["detail"].as_str().unwrap_or("Rate limit exceeded.")
+                            )
+                        })?;
+                }
+            }
             let resp = Box::pin(ask_analysis(
                 state,
                 DEFAULT_ANALYSIS_OWNER,
@@ -1363,6 +1385,17 @@ pub async fn dispatch_interactive_analysis_tool(
                     })
                 }
                 "gemini" => {
+                    if let Some(req_ctx) = ctx {
+                        state
+                            .check_llm_limit(req_ctx)
+                            .map_err(|e| {
+                                format!(
+                                    "{:?}: {}",
+                                    e.status,
+                                    e.body["detail"].as_str().unwrap_or("Rate limit exceeded.")
+                                )
+                            })?;
+                    }
                     let rev = execute_gemini_assumption_review(ExecuteReviewRequest {
                         run: &run,
                         focus_note: focus,
@@ -1704,6 +1737,17 @@ pub async fn dispatch_interactive_analysis_tool(
                     })
                 }
                 "review_and_rerun" => {
+                    if let Some(req_ctx) = ctx {
+                        state
+                            .check_llm_limit(req_ctx)
+                            .map_err(|e| {
+                                format!(
+                                    "{:?}: {}",
+                                    e.status,
+                                    e.body["detail"].as_str().unwrap_or("Rate limit exceeded.")
+                                )
+                            })?;
+                    }
                     let locks: Vec<String> = args
                         .get("locked_factors")
                         .and_then(Value::as_array)
@@ -2064,13 +2108,18 @@ pub async fn dispatch_interactive_analysis_tool(
         "get_analysis" => Box::pin(async {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
             if action == "diagnostics" {
-                let live_defs = crate::mcp::tool_definitions_for_flags(
+                let advertised_defs = crate::mcp::advertised_tool_definitions_for_mode(
+                    &state.config,
+                    state.config.mcp_tool_mode,
+                );
+                let catalog_ops = crate::mcp::underlying_tool_definitions_for_flags(
                     state.config.predictive_stress_enabled,
                     state.config.personal_wealth_enabled,
                     state.config.interactive_analysis_enabled,
-                );
-                let live_count = live_defs.len();
-                let schema_fp = crate::mcp::compute_tools_schema_fingerprint(&live_defs);
+                )
+                .len();
+                let live_count = advertised_defs.len();
+                let schema_fp = crate::mcp::compute_tools_schema_fingerprint(&advertised_defs);
                 let build_rev = std::env::var("K_REVISION")
                     .or_else(|_| std::env::var("NAMI_BUILD_SHA"))
                     .unwrap_or_else(|_| "local-dev".to_string());
@@ -2152,6 +2201,8 @@ pub async fn dispatch_interactive_analysis_tool(
                     "nine_currency_dated_fx",
                     "cash_usd_hypothetical",
                     "quote_first_review",
+                    "search_and_execute_gateway",
+                    "monte_carlo_engine",
                 ] {
                     caps.insert(key.to_string(), Value::Bool(true));
                 }
@@ -2160,11 +2211,13 @@ pub async fn dispatch_interactive_analysis_tool(
                     "engine_version": nami_core::NAMI_ENGINE_VERSION,
                     "build_revision": build_rev,
                     "resource_version": ANALYSIS_WIDGET_RESOURCE_VERSION,
+                    "mcp_tool_mode": state.config.mcp_tool_mode.as_str(),
                     "schema_fingerprint": schema_fp,
                     "interactive_analysis_enabled": state.config.interactive_analysis_enabled,
                     "predictive_stress_enabled": state.config.predictive_stress_enabled,
                     "personal_wealth_enabled": state.config.personal_wealth_enabled,
                     "advertised_tool_count": live_count.max(total_advertised_tools),
+                    "catalog_operation_count": catalog_ops,
                     "mcp_app_resource_uri": MCP_APP_CHART_URI,
                     "mcp_app_mime_type": MCP_APP_MIME_TYPE,
                     "interactive_tool_schemas": tool_schemas,

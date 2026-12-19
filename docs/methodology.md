@@ -90,7 +90,7 @@ User prompt + book (+ optional as-of date, language en|ja)
 A user describes a hypothetical market stress in natural language ("60% US tariffs on
 China imports, prolonged trade war") in English or Japanese. nami:
 
-1. Asks **Gemini 4 Hydrogen** (`gemini-4-hydrogen`) to pick 2–5 **historical analog events**
+1. Asks **Gemini Helium** (`gemini-helium`) to pick 2–5 **historical analog events**
    from a curated registry of 31 episodes whose *mechanism* matches the scenario (the 2–5
    cardinality is enforced in code — an out-of-range selection fails the run with a 422).
 2. Pulls the **realized factor returns** over each analog's exact-day window from yfinance
@@ -120,7 +120,7 @@ Without citations the live pipeline refuses to return.
 
 **Holdings & weights.** A portfolio is a set of equity (or yfinance-supported) tickers with
 weights summing to 1.0. The four sample books are **cap-weighted** — `weightᵢ = marketCapᵢ / Σ
-marketCap` — from a **frozen, dated snapshot** (`app/data/sample_portfolio_weights.json`),
+marketCap` — from a **frozen, dated snapshot** (`data/sample_portfolio_weights.json`),
 regenerated offline by `scripts/refresh_sample_weights.py`. Cap-weighting is a deliberate
 approximation of true free-float index weights: it is reproducible, requires no paid feed, and
 is a large step up in realism from equal-weighting (a developed-world book is ~10% Apple, not
@@ -324,7 +324,7 @@ sections below.)*
 
 ## Historical analog matcher
 
-`app/factors/analogs.py` loads a curated registry of 31 historical market-stress events
+`backend/crates/nami-core/src/events.rs` loads a curated registry of 31 historical market-stress events
 from [`data/historical_events.yaml`](../data/historical_events.yaml), spanning 2000–2025.
 Each event has:
 
@@ -420,7 +420,7 @@ replay_pnl(e) = Σ_t w_t · Σ_f β_{t,f} · r_{e,f}
 ```
 
 — answering *"if this scenario plays out like that analog did, what does this book's
-factor model say?"* (`app/factors/shocks.py::analog_replay_pnl`, surfaced as
+factor model say?"* (`backend/crates/nami-math/src/shocks.rs::analog_replay_pnl`, surfaced as
 `ScenarioResult.analog_replay` and rendered in the **Evidence & bounds** block directly
 beside the Impact summary — every analog's replay as a marker with min / median / max, on
 one shared axis with the other uncertainty surfaces, with one row per analog behind a
@@ -509,8 +509,8 @@ evidence and is preserved byte-for-byte).
 
 ## LLM pipeline
 
-`app/llm/scenario.run_scenario` orchestrates three sequential **Gemini 4 Hydrogen**
-(`gemini-4-hydrogen`, Vertex AI `global` endpoint) calls with distinct tool and schema
+`backend/crates/nami-llm/src/scenario/orchestrator.rs::run_scenario` orchestrates three sequential **Gemini Helium**
+(`gemini-helium`, Vertex AI `global` endpoint) calls with distinct tool and schema
 contracts:
 
 ### Call 1 — Analog selection (`select_analogs`)
@@ -540,26 +540,26 @@ contracts:
 
 **Why the split?** Combining search grounding and `response_schema` in a single request
 risks valid JSON with empty `grounding_metadata` — i.e., a narrative that *looks* current
-but was never actually grounded. nami retains the Call 2a / Call 2b split on Gemini 4
-Hydrogen so live runs guarantee both verified citations (2a) and strict typed extraction
+but was never actually grounded. nami retains the Call 2a / Call 2b split on Gemini
+Helium so live runs guarantee both verified citations (2a) and strict typed extraction
 (2b). The grounded narrative is generated **once** outside the validation retry loop; only
 2b retries on validation errors.
 
 **Model runtime controls.** Deprecated sampling parameters (`temperature`, `top_p`, `top_k`)
 are omitted. Optional reasoning caps (`STRUCTURED_THINKING_LEVEL`, `SELECTION_THINKING_LEVEL`)
-support `LOW`, `MEDIUM`, `HIGH`, or `XHIGH` on `gemini-4-hydrogen` (`MINIMAL` is rejected
-client-side before any paid call). Both default to unset so the model uses its native
+support `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, or `XHIGH` on `gemini-helium` (invalid levels
+are rejected client-side before any paid call). Both default to unset so the model uses its native
 baseline reasoning; setting either folds it into the scenario cache key.
 
 **Bilingual output invariance (`en` / `ja`).** When `language="ja"` is requested, the
-prompts instruct Gemini 4 Hydrogen to write all prose fields (`narrative`, `reasoning`,
+prompts instruct Gemini Helium to write all prose fields (`narrative`, `reasoning`,
 `why_relevant`, `rejection_reason`, `sub_narratives`) in natural institutional Japanese
 while keeping every structured identifier (`event_id`, factor keys `SPY`..`SHY`, portfolio
 tickers, JSON keys, and enum literals) strictly canonical ASCII. Validation, factor math,
 and attribution are 100% language-invariant.
 
 ### Validation + repair
-`app/llm/validation.validate_shock_proposal` rejects:
+`backend/crates/nami-math/src/validation.rs::validate_shock_proposal` rejects:
 - Factor shocks for factors not in `FACTORS`
 - Periphery shocks for tickers not in the portfolio
 - Duplicates
@@ -575,7 +575,7 @@ A second failure raises — every validator string is blocking, not advisory.
 
 ### Iterative adjustment validation
 Shock *adjustments* (sliders or LLM patch) are validated by the stricter
-`app/llm/adjust_validation.validate_factor_overrides`: an override must be inside
+`backend/crates/nami-math/src/validation.rs::validate_factor_overrides`: an override must be inside
 `[p10, p90]`, or exactly `0.0` (the removal sentinel — always accepted), and for
 low-evidence factors (`count < 3`, where the band is interpolation-shaped) the only
 valid moves are **keep the canonical shock or remove it** — no re-tuning without
@@ -838,7 +838,7 @@ When a portfolio value is set, each contribution is also shown in dollars
 
 **UX + cost.** Served over SSE (`/api/scenarios/decompose-stream`) so the UI shows
 "X / Y subset runs". Cost: `2^N − 1` runs (empty subset is the hardcoded zero) — N=4 is
-15 runs plus the decomposition call. At Gemini 4 Hydrogen's standard global
+15 runs plus the decomposition call. At Gemini Helium's standard global
 `$1.50 / $7.50` per MTok rates, a full decomposition typically costs roughly
 **$0.15–$0.80** depending on `N` and reasoning token volume (see
 [`docs/cost-controls.md`](cost-controls.md)). `N` is capped at 4 (`N = 5` would be
@@ -899,13 +899,13 @@ writes the failure audit JSON, and exits with status `1`:
 
 ### Runtime integration & vintage discipline
 
-- **Curated-first with transparent fallback:** `app/factors/warm_cache.py` caches the latest
+- **Curated-first with transparent fallback:** `backend/crates/nami-data/src/warm_cache.rs` caches the latest
   manifest in process for 5 minutes and serves weekly factor returns/SHAP background,
   Ledoit–Wolf covariance, historical event returns, regime indicators, FRED macro curves
   (curated-only, fail-open), and display FX directly from GCS Parquet/JSON. If a snapshot
   is stale or unavailable, daily series fall back transparently to live fetches while
   immutable version-matched `event_returns_matrix` snapshots continue to be reused.
-- **Strict point-in-time FRED grounding:** `app/factors/regime.py::build_market_regime_context`
+- **Strict point-in-time FRED grounding:** `backend/crates/nami-math/src/regime.rs::build_market_regime_context`
   merges FRED rates (`us2y_yield_pct`, `us2s10s_slope_bps`, `us10y_breakeven_pct`) and
   credit OAS (`hy_oas_bps`, `ig_oas_bps`, plus 4-week bps changes) via
   `summarize_fred_macro_context(curves, as_of=as_of_date)`, filtering strictly `index ≤ as_of`
@@ -1026,15 +1026,15 @@ Treasury and corporate credit OAS curves, and fail-closed nightly QA gates.
 ## Reproducibility & caching
 
 - Deprecated sampling parameters are omitted; optional structured-call reasoning uses
-  only the supported `LOW`, `MEDIUM`, `HIGH`, or `XHIGH` thinking levels on
-  `gemini-4-hydrogen`.
+  only the supported `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, or `XHIGH` thinking levels on
+  `gemini-helium`.
 - The scenario response is keyed by SHA-256 of:
   ```text
   scenario_text.strip().lower()
   + sorted(portfolio_holdings)
   + portfolio_key                  # "us_tech_growth" / "custom" / ...
   + market_date.isoformat()
-  + vertex_model_id                # gemini-4-hydrogen
+  + vertex_model_id                # gemini-helium
   + PROMPT_VERSION                 # v15 — bumped for any prompt OR schema change
   + factor_universe_version()      # 12-char hash of FACTORS (28 factors + units)
   + events_version()               # 12-char hash of historical_events.yaml
@@ -1136,7 +1136,7 @@ selected; banking crisis → XLF beats SPY to the downside; Taiwan scenario → 
 in periphery).
 
 **Engine-level tracking** is measured separately by the LLM-free replay harness
-(`app/factors/engine_replay.py`): for every (registry event × sample book) pair it
+(`backend/crates/nami-curator/src/eval.rs`, `nami-eval`): for every (registry event × sample book) pair it
 estimates vintage betas as of the event start, pushes the event's realized factor
 returns through them, and compares against the book's realized buy-and-hold USD return
 over the same window. The regenerated snapshot — summary MAE / bias / sign hit-rate /

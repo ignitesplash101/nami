@@ -11,7 +11,8 @@ import type {
   SamplePortfolio,
   SavedPortfolioRecord,
   StressPackResponse,
-  StressPackScenarioRow
+  StressPackScenarioRow,
+  UnifiedPortfolioSelector
 } from "../types";
 
 const AdminWealthDashboard = lazy(() =>
@@ -43,7 +44,10 @@ export function BookArea({
   onSeedFromStressPack,
   onOpenOptimize,
   adminWealth,
-  headingOverride
+  headingOverride,
+  mcSelector = null,
+  samplePortfolios = [],
+  onForbidden
 }: {
   selectedPortfolio?: SamplePortfolio;
   savedPortfolio?: SavedPortfolioRecord | null;
@@ -70,6 +74,9 @@ export function BookArea({
   onOpenOptimize?: () => void;
   adminWealth?: AdminWealthDashboardProps | null;
   headingOverride?: string;
+  mcSelector?: UnifiedPortfolioSelector | null;
+  samplePortfolios?: SamplePortfolio[];
+  onForbidden?: () => void;
 }) {
   const { lang, ja, t } = useLanguage();
   const activeGroup = adminWealth?.activeGroup ?? null;
@@ -143,34 +150,83 @@ export function BookArea({
   const heading = headingOverride ?? t("Your book");
   return (
     <section className="book-area" aria-label={heading}>
-      <h2 className="area-heading">{heading}</h2>
+      <h2 className="visually-hidden">{heading}</h2>
       {adminWealth ? (
         <Suspense fallback={null}>
           <AdminWealthDashboard {...adminWealth} />
         </Suspense>
       ) : null}
-      <KnowYourBook
-        bookName={name}
-        bookDescription={description}
-        benchmark={benchmark}
-        profile={profile}
-        replay={replay}
-        stressPack={stressPack ?? null}
-        profileBusy={profileBusy}
-        replayBusy={replayBusy}
-        stressPackBusy={stressPackBusy ?? false}
-        onProfile={onProfile}
-        onReplay={onReplay}
-        onStressPack={onStressPack}
-        unavailableReason={unavailableReason}
-        factorMeta={factorMeta}
-        nav={nav}
-        currency={currency}
-        canCustomPortfolio={canCustomPortfolio}
-        onSeedFromEvent={onSeedFromEvent}
-        onSeedFromStressPack={onSeedFromStressPack}
-        onOpenOptimize={onOpenOptimize}
-      />
+      {adminWealth ? (
+        <details className="overview-secondary-details">
+          <summary className="overview-secondary-summary">
+            <span>
+              {lang === "ja"
+                ? "ファクター感応度・過去の危機リプレイ・ストレステスト一覧"
+                : "Factor exposures, historical crisis replay & Stress Pack"}
+            </span>
+            <span className="muted">
+              {benchmark ? `${lang === "ja" ? "ベンチマーク" : "Benchmark"}: ${benchmark}` : ""}
+            </span>
+          </summary>
+          <div className="overview-secondary-body">
+            <KnowYourBook
+              bookName={name}
+              bookDescription={description}
+              benchmark={benchmark}
+              profile={profile}
+              replay={replay}
+              stressPack={stressPack ?? null}
+              profileBusy={profileBusy}
+              replayBusy={replayBusy}
+              stressPackBusy={stressPackBusy ?? false}
+              onProfile={onProfile}
+              onReplay={onReplay}
+              onStressPack={onStressPack}
+              unavailableReason={unavailableReason}
+              factorMeta={factorMeta}
+              nav={nav}
+              currency={currency}
+              canCustomPortfolio={canCustomPortfolio}
+              onSeedFromEvent={onSeedFromEvent}
+              onSeedFromStressPack={onSeedFromStressPack}
+              onOpenOptimize={onOpenOptimize}
+              mcSelector={mcSelector}
+              mcSampleKey={!isSavedBook && !isCustomBook && !activeGroup ? selectedPortfolio?.key ?? null : null}
+              mcBaseHoldings={isCustomBook ? customHoldings : selectedPortfolio?.holdings ?? null}
+              samplePortfolios={samplePortfolios}
+              onForbidden={onForbidden}
+            />
+          </div>
+        </details>
+      ) : (
+        <KnowYourBook
+          bookName={name}
+          bookDescription={description}
+          benchmark={benchmark}
+          profile={profile}
+          replay={replay}
+          stressPack={stressPack ?? null}
+          profileBusy={profileBusy}
+          replayBusy={replayBusy}
+          stressPackBusy={stressPackBusy ?? false}
+          onProfile={onProfile}
+          onReplay={onReplay}
+          onStressPack={onStressPack}
+          unavailableReason={unavailableReason}
+          factorMeta={factorMeta}
+          nav={nav}
+          currency={currency}
+          canCustomPortfolio={canCustomPortfolio}
+          onSeedFromEvent={onSeedFromEvent}
+          onSeedFromStressPack={onSeedFromStressPack}
+          onOpenOptimize={onOpenOptimize}
+          mcSelector={mcSelector}
+          mcSampleKey={!isSavedBook && !isCustomBook && !activeGroup ? selectedPortfolio?.key ?? null : null}
+          mcBaseHoldings={isCustomBook ? customHoldings : selectedPortfolio?.holdings ?? null}
+          samplePortfolios={samplePortfolios}
+          onForbidden={onForbidden}
+        />
+      )}
     </section>
   );
 }

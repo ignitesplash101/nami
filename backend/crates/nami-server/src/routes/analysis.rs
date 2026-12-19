@@ -202,6 +202,9 @@ async fn ask_analysis_handler(
 ) -> std::result::Result<Json<AskAnalysisResponse>, ApiError> {
     let ctx = extract_context(ext);
     require_enabled_and_admin(&state, &headers, &ctx, "Ask Nami")?;
+    if body.allow_paid_review {
+        state.check_llm_limit(&ctx)?;
+    }
     if body.client_surface.is_none() {
         body.client_surface = Some("web".to_string());
     }

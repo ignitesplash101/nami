@@ -316,7 +316,7 @@ describe("Phase 58 long/short custom portfolios", () => {
     );
   }
 
-  it("displays balanced Net and Gross exposure for funded 130/30 and dollar-neutral books", () => {
+  it("displays balanced Net and Gross exposure for funded 130/30 and dollar-neutral books", async () => {
     const { unmount } = render(
       <Harness
         initialRows={[
@@ -326,7 +326,7 @@ describe("Phase 58 long/short custom portfolios", () => {
         ]}
       />
     );
-    const bar = screen.getByText("Net: 100.0% · Gross: 160.0%").closest(".weight-total-bar");
+    const bar = (await screen.findByText("Net: 100.0% · Gross: 160.0%")).closest(".weight-total-bar");
     expect(bar).toHaveClass("is-ok");
     unmount();
 
@@ -338,7 +338,7 @@ describe("Phase 58 long/short custom portfolios", () => {
         ]}
       />
     );
-    const dnBar = screen.getByText("Net: 0.0% · Gross: 100.0%").closest(".weight-total-bar");
+    const dnBar = (await screen.findByText("Net: 0.0% · Gross: 100.0%")).closest(".weight-total-bar");
     expect(dnBar).toHaveClass("is-ok");
   });
 

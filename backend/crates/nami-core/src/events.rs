@@ -46,13 +46,281 @@ pub struct EventSummary {
     pub description: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct RawEventEntry {
-    name: String,
-    start_date: NaiveDate,
-    end_date: NaiveDate,
-    tags: Vec<String>,
-    description: String,
+#[derive(Debug, Default)]
+struct RawEventBuilder {
+    name: Option<String>,
+    start_date: Option<NaiveDate>,
+    end_date: Option<NaiveDate>,
+    tags: Option<Vec<String>>,
+    description: Option<String>,
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_inline_tags(raw: &str) -> Result<Vec<String>> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| {
+            NamiError::Validation(format!("Invalid inline tags list in YAML: '{trimmed}'"))
+        })?;
+    let mut tags = Vec::new();
+    for item in inner.split(',') {
+        let cleaned = unquote_yaml_scalar(item);
+        if !cleaned.is_empty() {
+            tags.push(cleaned);
+        }
+    }
+    Ok(tags)
+}
+
+/// Strict zero-dependency parser for `data/historical_events.yaml`'s flat event registry schema.
+/// Supports comments, inline `[tag, ...]` and block `- tag` sequences, and literal/folded
+/// multiline `description: |` / `>` blocks while rejecting duplicate IDs and missing fields.
+fn parse_events_yaml(
+    yaml_text: &str,
+    source_label: &str,
+) -> Result<IndexMap<String, HistoricalEvent>> {
+    let valid_tags: HashSet<&str> = VALID_TAGS.iter().copied().collect();
+    let lines: Vec<&str> = yaml_text.lines().collect();
+    let mut i = 0;
+    let mut in_events = false;
+    let mut current_id: Option<String> = None;
+    let mut current = RawEventBuilder::default();
+    let mut out = IndexMap::new();
+
+    let flush_event = |id_opt: &mut Option<String>,
+                       builder: &mut RawEventBuilder,
+                       out: &mut IndexMap<String, HistoricalEvent>|
+     -> Result<()> {
+        let Some(id) = id_opt.take() else {
+            return Ok(());
+        };
+        let b = std::mem::take(builder);
+        let name = b.name.filter(|s| !s.is_empty()).ok_or_else(|| {
+            NamiError::Validation(format!("Event '{id}' missing required field 'name'"))
+        })?;
+        let start_date = b.start_date.ok_or_else(|| {
+            NamiError::Validation(format!("Event '{id}' missing required field 'start_date'"))
+        })?;
+        let end_date = b.end_date.ok_or_else(|| {
+            NamiError::Validation(format!("Event '{id}' missing required field 'end_date'"))
+        })?;
+        let tags = b.tags.ok_or_else(|| {
+            NamiError::Validation(format!("Event '{id}' missing required field 'tags'"))
+        })?;
+        let description = b.description.unwrap_or_default().trim().to_string();
+        if description.is_empty() {
+            return Err(NamiError::Validation(format!(
+                "Event '{id}' missing required field 'description'"
+            )));
+        }
+        let days = (end_date - start_date).num_days();
+        if days < MIN_WINDOW_DAYS {
+            return Err(NamiError::Validation(format!(
+                "Event '{id}' window is {days} days; minimum is {MIN_WINDOW_DAYS} days"
+            )));
+        }
+        for tag in &tags {
+            if !valid_tags.contains(tag.as_str()) {
+                return Err(NamiError::Validation(format!(
+                    "Event '{id}' has unknown tag '{tag}'"
+                )));
+            }
+        }
+        if out.contains_key(&id) {
+            return Err(NamiError::Validation(format!(
+                "Duplicate event id in historical_events.yaml: {id}"
+            )));
+        }
+        out.insert(
+            id.clone(),
+            HistoricalEvent {
+                id,
+                name,
+                start_date,
+                end_date,
+                tags,
+                description,
+            },
+        );
+        Ok(())
+    };
+
+    while i < lines.len() {
+        let raw_line = lines[i].trim_end_matches('\r');
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+        if indent == 0 {
+            if trimmed == "events:" {
+                in_events = true;
+            } else {
+                flush_event(&mut current_id, &mut current, &mut out)?;
+                in_events = false;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_events {
+            i += 1;
+            continue;
+        }
+        if indent == 2 {
+            flush_event(&mut current_id, &mut current, &mut out)?;
+            let Some(key) = trimmed.strip_suffix(':') else {
+                return Err(NamiError::Validation(format!(
+                    "Invalid event header in {source_label} line {}: '{trimmed}'",
+                    i + 1
+                )));
+            };
+            let id = unquote_yaml_scalar(key);
+            if id.is_empty() {
+                return Err(NamiError::Validation(format!(
+                    "Empty event id in {source_label} line {}",
+                    i + 1
+                )));
+            }
+            current_id = Some(id);
+            i += 1;
+            continue;
+        }
+        if indent == 4 && current_id.is_some() {
+            let Some((field, raw_val)) = trimmed.split_once(':') else {
+                return Err(NamiError::Validation(format!(
+                    "Invalid event field in {source_label} line {}: '{trimmed}'",
+                    i + 1
+                )));
+            };
+            let field = field.trim();
+            let val = raw_val.trim();
+            match field {
+                "name" => {
+                    current.name = Some(unquote_yaml_scalar(val));
+                    i += 1;
+                }
+                "start_date" => {
+                    let s = unquote_yaml_scalar(val);
+                    let dt = NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|e| {
+                        NamiError::Validation(format!(
+                            "Invalid start_date '{s}' in {source_label} line {}: {e}",
+                            i + 1
+                        ))
+                    })?;
+                    current.start_date = Some(dt);
+                    i += 1;
+                }
+                "end_date" => {
+                    let s = unquote_yaml_scalar(val);
+                    let dt = NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|e| {
+                        NamiError::Validation(format!(
+                            "Invalid end_date '{s}' in {source_label} line {}: {e}",
+                            i + 1
+                        ))
+                    })?;
+                    current.end_date = Some(dt);
+                    i += 1;
+                }
+                "tags" => {
+                    if !val.is_empty() {
+                        current.tags = Some(parse_inline_tags(val)?);
+                        i += 1;
+                    } else {
+                        let mut list = Vec::new();
+                        i += 1;
+                        while i < lines.len() {
+                            let l = lines[i].trim_end_matches('\r');
+                            let t = l.trim();
+                            if t.is_empty() || t.starts_with('#') {
+                                i += 1;
+                                continue;
+                            }
+                            let ind = l.bytes().take_while(|&b| b == b' ').count();
+                            if ind <= 4 {
+                                break;
+                            }
+                            let item = t.strip_prefix('-').ok_or_else(|| {
+                                NamiError::Validation(format!(
+                                    "Expected '- <tag>' in {source_label} line {}",
+                                    i + 1
+                                ))
+                            })?;
+                            let tag = unquote_yaml_scalar(item);
+                            if !tag.is_empty() {
+                                list.push(tag);
+                            }
+                            i += 1;
+                        }
+                        current.tags = Some(list);
+                    }
+                }
+                "description" => {
+                    if val == "|" || val == "|-" || val == ">" || val == ">-" {
+                        let folded = val.starts_with('>');
+                        let mut block_lines: Vec<String> = Vec::new();
+                        let mut block_indent: Option<usize> = None;
+                        i += 1;
+                        while i < lines.len() {
+                            let l = lines[i].trim_end_matches('\r');
+                            if l.trim().is_empty() {
+                                block_lines.push(String::new());
+                                i += 1;
+                                continue;
+                            }
+                            let ind = l.bytes().take_while(|&b| b == b' ').count();
+                            if ind <= 4 {
+                                break;
+                            }
+                            let base = *block_indent.get_or_insert(ind);
+                            let slice_at = ind.min(base);
+                            block_lines.push(l[slice_at..].to_string());
+                            i += 1;
+                        }
+                        let joined = if folded {
+                            block_lines.join(" ")
+                        } else {
+                            block_lines.join("\n")
+                        };
+                        current.description = Some(joined);
+                    } else {
+                        current.description = Some(unquote_yaml_scalar(val));
+                        i += 1;
+                    }
+                }
+                other => {
+                    return Err(NamiError::Validation(format!(
+                        "Unknown event field '{other}' in {source_label} line {}",
+                        i + 1
+                    )));
+                }
+            }
+            continue;
+        }
+        return Err(NamiError::Validation(format!(
+            "Unexpected indentation in {source_label} line {}: '{trimmed}'",
+            i + 1
+        )));
+    }
+    flush_event(&mut current_id, &mut current, &mut out)?;
+    if out.is_empty() {
+        return Err(NamiError::Validation(format!(
+            "No historical events found in {source_label}"
+        )));
+    }
+    Ok(out)
 }
 
 /// Locate a repository data file across local dev (`data/...`, `../../data/...`)
@@ -119,44 +387,7 @@ pub fn load_events_from_path(path: &Path) -> Result<IndexMap<String, HistoricalE
     let raw = std::fs::read_to_string(path)
         .map_err(|e| NamiError::Config(format!("Failed to read {}: {e}", path.display())))?;
     check_duplicate_event_keys(&raw)?;
-
-    #[derive(Deserialize)]
-    struct Root {
-        events: IndexMap<String, RawEventEntry>,
-    }
-
-    let root: Root = serde_yml::from_str(&raw)
-        .map_err(|e| NamiError::Validation(format!("Failed to parse {}: {e}", path.display())))?;
-
-    let valid_tags: HashSet<&str> = VALID_TAGS.iter().copied().collect();
-    let mut out = IndexMap::with_capacity(root.events.len());
-    for (id, entry) in root.events {
-        let days = (entry.end_date - entry.start_date).num_days();
-        if days < MIN_WINDOW_DAYS {
-            return Err(NamiError::Validation(format!(
-                "Event '{id}' window is {days} days; minimum is {MIN_WINDOW_DAYS} days"
-            )));
-        }
-        for tag in &entry.tags {
-            if !valid_tags.contains(tag.as_str()) {
-                return Err(NamiError::Validation(format!(
-                    "Event '{id}' has unknown tag '{tag}'"
-                )));
-            }
-        }
-        out.insert(
-            id.clone(),
-            HistoricalEvent {
-                id,
-                name: entry.name,
-                start_date: entry.start_date,
-                end_date: entry.end_date,
-                tags: entry.tags,
-                description: entry.description.trim().to_string(),
-            },
-        );
-    }
-    Ok(out)
+    parse_events_yaml(&raw, &path.display().to_string())
 }
 
 pub fn load_events() -> Result<&'static IndexMap<String, HistoricalEvent>> {
@@ -247,5 +478,36 @@ mod tests {
         let filtered = filter_events_as_of(events, NaiveDate::from_ymd_opt(2020, 3, 20).unwrap());
         assert!(!filtered.contains_key("covid-crash-2020"));
         assert!(filtered.contains_key("q4-trade-war-2018"));
+    }
+
+    #[test]
+    fn parser_supports_block_tags_and_rejects_duplicates_short_windows_and_unknown_tags() {
+        let valid_block = r#"
+events:
+  sample-block-2024:
+    name: Sample Block Event
+    start_date: 2024-01-01
+    end_date: 2024-01-10
+    tags:
+      - banking
+      - currency
+    description: |
+      Line one of description.
+      Line two of description.
+"#;
+        let parsed = parse_events_yaml(valid_block, "inline-test").unwrap();
+        assert_eq!(parsed.len(), 1);
+        let ev = &parsed["sample-block-2024"];
+        assert_eq!(ev.tags, vec!["banking", "currency"]);
+        assert!(ev.description.contains("Line two"));
+
+        let bad_tag = valid_block.replace("- currency", "- nonexistent-tag");
+        assert!(parse_events_yaml(&bad_tag, "bad-tag").is_err());
+
+        let too_short = valid_block.replace("2024-01-10", "2024-01-02");
+        assert!(parse_events_yaml(&too_short, "short").is_err());
+
+        let dup = format!("{valid_block}\n  sample-block-2024:\n    name: Dup\n    start_date: 2024-02-01\n    end_date: 2024-02-10\n    tags: [banking]\n    description: Dup\n");
+        assert!(check_duplicate_event_keys(&dup).is_err());
     }
 }

@@ -1483,11 +1483,35 @@ async fn section2_saved_child_reconciliation_reload_followup_and_jpy_roundtrip()
         .iter()
         .find(|p| p.account.as_deref() == Some("Account B"))
         .unwrap();
-    let pos_cash = reloaded
+    let cash_rows: Vec<&PositionRecord> = reloaded
         .resolved_positions
         .iter()
-        .find(|p| p.ticker == "CASH-USD")
-        .unwrap();
+        .filter(|p| p.ticker == "CASH-USD")
+        .collect();
+    assert_eq!(
+        cash_rows.len(),
+        2,
+        "Per-account settlement must credit Account A (S$1,999) and Account B (S$898) separately"
+    );
+    let cash_a = cash_rows
+        .iter()
+        .find(|p| p.account.as_deref() == Some("Account A"))
+        .expect("Account A cash row");
+    let cash_b = cash_rows
+        .iter()
+        .find(|p| p.account.as_deref() == Some("Account B"))
+        .expect("Account B cash row");
+    assert!(
+        (cash_a.quantity - 1999.0).abs() < 1e-9,
+        "Account A net cash proceeds must be S$1,999, got {}",
+        cash_a.quantity
+    );
+    assert!(
+        (cash_b.quantity - 898.0).abs() < 1e-9,
+        "Account B net cash proceeds must be S$898, got {}",
+        cash_b.quantity
+    );
+    let total_cash: f64 = cash_rows.iter().map(|p| p.quantity).sum();
     assert!(
         (pos_a.quantity - 180.0).abs() < 1e-9,
         "Account A ending shares must be 180"
@@ -1497,8 +1521,8 @@ async fn section2_saved_child_reconciliation_reload_followup_and_jpy_roundtrip()
         "Account B ending shares must be 91"
     );
     assert!(
-        (pos_cash.quantity - 2897.0).abs() < 1e-9,
-        "Net cash proceeds must be S$2,897"
+        (total_cash - 2897.0).abs() < 1e-9,
+        "Total net cash proceeds must be S$2,897, got {total_cash}"
     );
     let bsa = &reloaded.payload["balance_sheet_after"];
     assert!((bsa["opening_nav_reporting"].as_f64().unwrap() - 100_000.0).abs() < 1e-9);
@@ -2315,7 +2339,7 @@ async fn section2_http_and_oauth_mcp_parity_for_phase80_question() {
     let cookie = mint_admin_cookie(&app).await;
     let token = mint_admin_mcp_token(&app).await;
 
-    // 1. Diagnostics catalog & widget version must report 2026-12-15.phase80.v1
+    // 1. Diagnostics catalog & widget version must match authoritative constants (>= phase80.v1)
     let diag = mcp_call(
         &app,
         &token,
@@ -2324,10 +2348,19 @@ async fn section2_http_and_oauth_mcp_parity_for_phase80_question() {
     )
     .await;
     let diag_sc = &diag["structuredContent"];
-    assert_eq!(diag_sc["catalog_version"], "2026-12-15.phase80.v1");
-    assert_eq!(diag_sc["resource_version"], "2026-12-15.phase80.v1");
-    assert_eq!(ANALYSIS_CATALOG_VERSION, "2026-12-15.phase80.v1");
-    assert_eq!(ANALYSIS_WIDGET_RESOURCE_VERSION, "2026-12-15.phase80.v1");
+    assert_eq!(diag_sc["catalog_version"], ANALYSIS_CATALOG_VERSION);
+    assert_eq!(
+        diag_sc["resource_version"],
+        ANALYSIS_WIDGET_RESOURCE_VERSION
+    );
+    assert!(
+        ANALYSIS_CATALOG_VERSION >= "2026-12-15.phase80.v1",
+        "Expected catalog >= phase80.v1, got {ANALYSIS_CATALOG_VERSION}"
+    );
+    assert!(
+        ANALYSIS_WIDGET_RESOURCE_VERSION >= "2026-12-15.phase80.v1",
+        "Expected resource >= phase80.v1, got {ANALYSIS_WIDGET_RESOURCE_VERSION}"
+    );
 
     // 2. Ask the Phase 80 headline question via BOTH HTTP and OAuth MCP with the fee-jump book!
     let jump_accts = json!([

@@ -9,8 +9,37 @@ RUN npm run build
 FROM rust:1-slim-bookworm AS backend-build
 
 WORKDIR /build/backend
+
+# Cache external Rust dependency compilation in a dedicated Docker layer so
+# edits under backend/crates/*/src/ reuse prebuilt crates from Cargo.lock.
+COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/crates/nami-core/Cargo.toml crates/nami-core/Cargo.toml
+COPY backend/crates/nami-math/Cargo.toml crates/nami-math/Cargo.toml
+COPY backend/crates/nami-data/Cargo.toml crates/nami-data/Cargo.toml
+COPY backend/crates/nami-llm/Cargo.toml crates/nami-llm/Cargo.toml
+COPY backend/crates/nami-analysis/Cargo.toml crates/nami-analysis/Cargo.toml
+COPY backend/crates/nami-curator/Cargo.toml crates/nami-curator/Cargo.toml
+COPY backend/crates/nami-server/Cargo.toml crates/nami-server/Cargo.toml
+RUN mkdir -p \
+      crates/nami-core/src \
+      crates/nami-math/src \
+      crates/nami-data/src \
+      crates/nami-llm/src \
+      crates/nami-analysis/src \
+      crates/nami-curator/src/bin \
+      crates/nami-server/src \
+    && for d in nami-core nami-math nami-data nami-llm nami-analysis nami-curator nami-server; do \
+         printf 'pub fn _stub() {}\n' > "crates/${d}/src/lib.rs"; \
+       done \
+    && printf 'fn main() {}\n' > crates/nami-curator/src/main.rs \
+    && printf 'fn main() {}\n' > crates/nami-curator/src/bin/nami_eval.rs \
+    && printf 'fn main() {}\n' > crates/nami-server/src/main.rs \
+    && cargo build --release --locked --bin nami-server --bin nami-curate-factors \
+    && rm -rf crates/*/src
+
 COPY backend/ ./
-RUN cargo build --release --locked --bin nami-server --bin nami-curate-factors
+RUN touch crates/*/src/lib.rs crates/nami-curator/src/main.rs crates/nami-server/src/main.rs \
+    && cargo build --release --locked --bin nami-server --bin nami-curate-factors
 
 FROM debian:bookworm-slim
 

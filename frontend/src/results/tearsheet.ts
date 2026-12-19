@@ -1,6 +1,7 @@
 import {
   formatCurrency,
   formatPercent,
+  signedPercent,
   formatSignedCurrency,
   selectedFactorAttribution,
   selectMainAttribution
@@ -18,10 +19,6 @@ const DISCLAIMER_TEXT_EN =
   "Hypothetical stress tool; not a forecast, not investment advice, not regulatory stress testing, not a substitute for institutional risk management.";
 const DISCLAIMER_TEXT_JA =
   "仮想ストレス分析ツールです。予測、投資助言、規制ストレステスト、または機関投資家向けリスク管理の代替ではありません。";
-
-function signedPercent(value: number): string {
-  return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
-}
 
 function slugPart(raw: string, fallback: string): string {
   const slug = raw
@@ -194,9 +191,13 @@ export async function renderTearsheetBlob({
       ? isJa
         ? "類似イベント限定"
         : "analog-only"
-      : isJa
-        ? "検索根拠付き"
-        : "grounded"
+      : result.narrative_mode === "deterministic_preset"
+        ? isJa
+          ? "固定ショック試算（AI不使用）"
+          : "fixed-shock ($0)"
+        : isJa
+          ? "検索根拠付き"
+          : "grounded"
   ]
     .filter(Boolean)
     .join("  ·  ");

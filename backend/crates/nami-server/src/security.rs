@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::env;
+use std::sync::{Mutex, OnceLock};
 
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -64,10 +66,17 @@ fn signature(payload: &str, secret: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// Create a signed, server-expiring admin cookie token `"admin.<exp_unix>.<hex-hmac-sha256>"`.
+/// Create a signed, server-expiring admin cookie token `"admin.<exp_unix>.<nonce>.<hex-hmac-sha256>"`
+/// with a unique per-session random nonce so revoking one session never collides with another.
 pub fn create_admin_token(secret: Option<&str>) -> Option<String> {
-    let exp = Utc::now().timestamp() + COOKIE_MAX_AGE_SECONDS as i64;
-    create_admin_token_with_exp(secret, exp)
+    let secret_value = resolve_secret(secret)?;
+    let exp_unix = Utc::now().timestamp() + COOKIE_MAX_AGE_SECONDS as i64;
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let signing_input = format!("{ADMIN_PAYLOAD}.{exp_unix}.{nonce}");
+    Some(format!(
+        "{signing_input}.{}",
+        signature(&signing_input, &secret_value)
+    ))
 }
 
 /// Deterministic helper for creating a signed admin cookie token with an explicit Unix expiry.
@@ -87,6 +96,102 @@ pub fn verify_admin_token(token: Option<&str>, secret: Option<&str>) -> bool {
     verify_admin_token_at(token, secret, Utc::now().timestamp())
 }
 
+/// Process-wide single-use TOTP step replay guard keyed by SHA-256(secret) -> last accepted 30s step.
+/// Prevents replaying a captured 6-digit authenticator code within the 90-second skew window.
+fn totp_replay_guard() -> &'static Mutex<HashMap<String, u64>> {
+    static GUARD: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    GUARD.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Verify a TOTP code and atomically claim its 30s time step so the same code cannot be replayed.
+pub fn verify_and_claim_totp_code(secret_b32: &str, submitted_code: &str, now_unix: u64) -> bool {
+    let Some(step) =
+        nami_core::security::verify_totp_code_with_step(secret_b32, submitted_code, now_unix, 1)
+    else {
+        return false;
+    };
+    let secret_fp = hex::encode(Sha256::digest(secret_b32.trim().as_bytes()));
+    let mut guard = totp_replay_guard()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 && !guard.contains_key(&secret_fp) {
+        guard.clear();
+    }
+    if let Some(&last_step) = guard.get(&secret_fp) {
+        if step <= last_step {
+            return false;
+        }
+    }
+    guard.insert(secret_fp, step);
+    true
+}
+
+/// Bounded in-memory set of explicitly revoked admin cookie digests (`POST /api/auth/lock`)
+/// mapping `sha256(token) -> exp_unix`.
+fn revoked_cookie_digests() -> &'static Mutex<HashMap<String, i64>> {
+    static REVOKED: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    REVOKED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Immediately revoke a signed admin cookie token server-side so a copied cookie cannot be reused
+/// after `POST /api/auth/lock`.
+pub fn revoke_admin_token(token: &str) {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let exp_unix = trimmed
+        .split('.')
+        .nth(1)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or_else(|| Utc::now().timestamp() + COOKIE_MAX_AGE_SECONDS as i64);
+    let now = Utc::now().timestamp();
+    let digest = hex::encode(Sha256::digest(trimmed.as_bytes()));
+    let mut guard = revoked_cookie_digests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 1024 {
+        guard.retain(|_, &mut exp| exp > now);
+        if guard.len() >= 1024 {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+    }
+    guard.insert(digest, exp_unix);
+}
+
+fn is_admin_token_revoked(token: &str, now_unix: i64) -> bool {
+    let digest = hex::encode(Sha256::digest(token.as_bytes()));
+    let guard = revoked_cookie_digests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(&digest)
+        .is_some_and(|&exp_unix| exp_unix >= now_unix)
+}
+
+/// Verify an admin cookie token against either the primary secret or an optional previous secret
+/// (`PASSCODE_PREVIOUS`) for zero-downtime secret rotation.
+pub fn verify_admin_token_with_fallback(
+    token: Option<&str>,
+    primary_secret: Option<&str>,
+    previous_secret: Option<&str>,
+) -> bool {
+    let now = Utc::now().timestamp();
+    if verify_admin_token_at(token, primary_secret, now) {
+        return true;
+    }
+    if let Some(prev) = previous_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        return verify_admin_token_at(token, Some(prev), now);
+    }
+    false
+}
+
 pub fn verify_admin_token_at(token: Option<&str>, secret: Option<&str>, now_unix: i64) -> bool {
     let Some(secret_value) = resolve_secret(secret) else {
         return false;
@@ -94,15 +199,19 @@ pub fn verify_admin_token_at(token: Option<&str>, secret: Option<&str>, now_unix
     let Some(raw_token) = token.filter(|t| !t.is_empty()) else {
         return false;
     };
-    let mut parts = raw_token.splitn(3, '.');
-    let Some(payload) = parts.next() else {
+    if is_admin_token_revoked(raw_token, now_unix) {
         return false;
-    };
-    let Some(exp_str) = parts.next() else {
-        return false;
-    };
-    let Some(supplied_sig) = parts.next() else {
-        return false;
+    }
+    let parts: Vec<&str> = raw_token.split('.').collect();
+    let (payload, exp_str, signing_input, supplied_sig) = match parts.as_slice() {
+        [payload, exp_str, sig] => (*payload, *exp_str, format!("{payload}.{exp_str}"), *sig),
+        [payload, exp_str, nonce, sig] if !nonce.is_empty() => (
+            *payload,
+            *exp_str,
+            format!("{payload}.{exp_str}.{nonce}"),
+            *sig,
+        ),
+        _ => return false,
     };
     if payload != ADMIN_PAYLOAD || supplied_sig.is_empty() {
         return false;
@@ -113,7 +222,6 @@ pub fn verify_admin_token_at(token: Option<&str>, secret: Option<&str>, now_unix
     if now_unix > exp_unix {
         return false;
     }
-    let signing_input = format!("{payload}.{exp_unix}");
     let expected_sig = signature(&signing_input, &secret_value);
     constant_time_secret_eq(supplied_sig, &expected_sig)
 }
@@ -195,12 +303,22 @@ pub fn access_mode_for_request(
     ctx: Option<&RequestContext>,
     secret_override: Option<&str>,
 ) -> &'static str {
+    access_mode_for_request_with_fallback(headers, ctx, secret_override, None)
+}
+
+pub fn access_mode_for_request_with_fallback(
+    headers: &HeaderMap,
+    ctx: Option<&RequestContext>,
+    secret_override: Option<&str>,
+    previous_secret: Option<&str>,
+) -> &'static str {
     let token = extract_cookie(headers, COOKIE_NAME);
-    let mode = if verify_admin_token(token.as_deref(), secret_override) {
-        "admin"
-    } else {
-        "visitor"
-    };
+    let mode =
+        if verify_admin_token_with_fallback(token.as_deref(), secret_override, previous_secret) {
+            "admin"
+        } else {
+            "visitor"
+        };
     if let Some(request_ctx) = ctx {
         request_ctx.tag_access_mode(mode);
     }
@@ -263,11 +381,16 @@ mod tests {
     fn admin_token_create_verify_and_tamper_rejection() {
         let token = create_admin_token(Some("secret-a")).expect("token generated");
         let parts: Vec<&str> = token.split('.').collect();
-        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.len(), 4);
         assert_eq!(parts[0], "admin");
         let exp: i64 = parts[1].parse().expect("numeric expiry");
         assert!(exp > 0);
-        assert_eq!(parts[2].len(), 64);
+        assert_eq!(parts[2].len(), 32);
+        assert_eq!(parts[3].len(), 64);
+
+        // Consecutive tokens minted in the same second get distinct nonces.
+        let token2 = create_admin_token(Some("secret-a")).expect("second token");
+        assert_ne!(token, token2);
 
         assert!(verify_admin_token(Some(&token), Some("secret-a")));
         assert!(!verify_admin_token(Some(&token), Some("secret-b")));
@@ -276,13 +399,14 @@ mod tests {
         assert!(!verify_admin_token(Some("admin"), Some("secret-a")));
         // Legacy non-expiring 2-part format must be rejected.
         assert!(!verify_admin_token(
-            Some(&format!("admin.{}", parts[2])),
+            Some(&format!("admin.{}", parts[3])),
             Some("secret-a")
         ));
 
-        // Server-side expiry enforcement: expired tokens must fail even with valid HMAC.
+        // Server-side expiry enforcement & legacy 3-part token compatibility.
         let past_token =
             create_admin_token_with_exp(Some("secret-a"), 1_700_000_000).expect("token");
+        assert_eq!(past_token.split('.').count(), 3);
         assert!(verify_admin_token_at(
             Some(&past_token),
             Some("secret-a"),
@@ -300,12 +424,12 @@ mod tests {
         tampered.push(if last == '0' { '1' } else { '0' });
         assert!(!verify_admin_token(Some(&tampered), Some("secret-a")));
 
-        // Tampering with expiry invalidates the signature.
-        let extended_exp = format!("admin.{}.{}", exp + 60, parts[2]);
+        // Tampering with expiry or nonce invalidates the signature.
+        let extended_exp = format!("admin.{}.{}.{}", exp + 60, parts[2], parts[3]);
         assert!(!verify_admin_token(Some(&extended_exp), Some("secret-a")));
 
         // Wrong payload prefix with matching signature must also fail.
-        let wrong_payload = format!("visitor.{}.{}", parts[1], parts[2]);
+        let wrong_payload = format!("visitor.{}.{}.{}", parts[1], parts[2], parts[3]);
         assert!(!verify_admin_token(Some(&wrong_payload), Some("secret-a")));
 
         // Empty secret refuses to issue a token.
@@ -461,5 +585,40 @@ mod tests {
         assert!(can_use_custom_portfolio("admin"));
         assert!(can_use_free_text_scenario("admin"));
         assert!(can_use_narrative_decomposition("admin"));
+    }
+
+    #[test]
+    fn admin_cookie_revocation_and_passcode_rotation_work() {
+        let old_pw = "old-passcode-alpha";
+        let new_pw = "new-passcode-beta";
+        let old_tok = create_admin_token(Some(old_pw)).unwrap();
+        assert!(verify_admin_token_with_fallback(
+            Some(&old_tok),
+            Some(new_pw),
+            Some(old_pw)
+        ));
+        assert!(!verify_admin_token_with_fallback(
+            Some(&old_tok),
+            Some(new_pw),
+            None
+        ));
+
+        let fresh_tok = create_admin_token(Some(new_pw)).unwrap();
+        assert!(verify_admin_token(Some(&fresh_tok), Some(new_pw)));
+        revoke_admin_token(&fresh_tok);
+        assert!(!verify_admin_token(Some(&fresh_tok), Some(new_pw)));
+    }
+
+    #[test]
+    fn totp_single_use_replay_guard_rejects_reuse_in_same_window() {
+        let secret = "JBSWY3DPEHPK3PXP";
+        let secret_bytes = nami_core::security::decode_base32(secret).unwrap();
+        let now_unix = 1_700_000_000u64;
+        let code = nami_core::security::compute_totp_code(&secret_bytes, now_unix, 30).unwrap();
+        assert!(verify_and_claim_totp_code(secret, &code, now_unix));
+        assert!(
+            !verify_and_claim_totp_code(secret, &code, now_unix),
+            "reusing the same TOTP code within the same step window must fail closed"
+        );
     }
 }

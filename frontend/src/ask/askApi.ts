@@ -316,7 +316,26 @@ export interface SizingAccountLeg {
   used: boolean;
   locked_reason?: string | null;
   cash_available_reporting?: number | null;
+  opening_cash_reporting?: number | null;
+  ending_cash_reporting?: number | null;
   fee_known?: boolean;
+}
+
+export interface SizingAccountCashLedgerRow {
+  account_id: string;
+  account_label: string;
+  cash_ticker: string;
+  position_id: string;
+  currency: string;
+  opening_local: number;
+  delta_local: number;
+  ending_local: number;
+  opening_reporting: number;
+  delta_reporting: number;
+  ending_reporting: number;
+  gross_delta_reporting?: number;
+  explicit_fee_reporting?: number;
+  synthesized?: boolean;
 }
 
 export interface SizingFeeSummary {
@@ -726,6 +745,7 @@ export interface PersistedComparisonView {
   source_comparison_id?: string | null;
   preview_sizing_value?: number | null;
   preview_sizing_unit?: string | null;
+  verification_report?: SizingVerificationReport | null;
   created_at: string;
   updated_at: string;
 }
@@ -824,6 +844,7 @@ export interface AnalysisComparisonResponse {
   facts: TraceableFact[];
   deep_link_path?: string | null;
   persisted_view?: PersistedComparisonView | null;
+  verification_report?: SizingVerificationReport | null;
   warnings: string[];
 }
 
@@ -1156,6 +1177,7 @@ export interface AnalysisThreadRecord {
   language: string;
   active_run_id: string;
   active_chart_id?: string | null;
+  active_comparison_id?: string | null;
   active_currency: string;
   run_ids: string[];
   turns: AnalysisTurn[];
@@ -1200,31 +1222,9 @@ export interface AskAnalysisResponse {
   disclaimer: string;
 }
 
-async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-    ...init
-  });
-  const text = await res.text();
-  let parsed: unknown = null;
-  try {
-    parsed = text ? JSON.parse(text) : null;
-  } catch {
-    throw new Error(`Invalid JSON from ${url} (HTTP ${res.status})`);
-  }
-  if (!res.ok) {
-    const msg =
-      parsed && typeof parsed === "object" && "detail" in parsed
-        ? String((parsed as { detail: unknown }).detail)
-        : `HTTP ${res.status}`;
-    throw new Error(msg);
-  }
-  if (!parsed || typeof parsed !== "object") {
-    throw new Error(`Unexpected response shape from ${url}`);
-  }
-  return parsed as T;
-}
+import { fetchValidatedRecord } from "../httpClient";
+
+const reqJson = fetchValidatedRecord;
 
 export async function listAnalyses(): Promise<{
   threads: AnalysisThreadRecord[];

@@ -152,11 +152,13 @@ export function AdminPredictiveStressTab({
     [selector, currency, activeScopeLabel]
   );
 
-  // Invalidate any displayed run from a different scope immediately when the active portfolio or currency changes!
+  // Invalidate any displayed run, edits, and extra-book selections from a different scope immediately!
   useEffect(() => {
     runSeqRef.current += 1;
     setActiveRun((prev) => (prev && runMatchesCurrentScope(prev) ? prev : null));
     setActiveBookIdx(0);
+    setEdits([]);
+    setSelectedExtraBookIds([]);
     setEditCurrency(currency || "USD");
   }, [scopeSig, currency, runMatchesCurrentScope]);
 

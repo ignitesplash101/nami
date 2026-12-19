@@ -1,6 +1,6 @@
 import { ArrowUpRight, Download, Play, Sparkles } from "lucide-react";
 import { useMemo, useState } from "react";
-import { formatCurrency, formatPercent, formatSignedCurrency } from "../charts";
+import { formatCurrency, formatSignedCurrency, signedPercent } from "../charts";
 import { csvFilename, downloadCsv } from "../csv";
 import { factorDisplayName } from "../factors";
 import { useLanguage } from "../i18n";
@@ -107,10 +107,6 @@ export function parseQuickHoldings(raw: string): {
     };
   }
   return { holdings: scaled, error: null };
-}
-
-function signedPercent(value: number): string {
-  return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
 }
 
 const SAMPLE_PASTE_PRESET = "NVDA 25, AAPL 20, MSFT 20, GLD 15, SHY 20";

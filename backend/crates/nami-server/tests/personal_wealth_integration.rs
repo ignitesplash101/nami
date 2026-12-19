@@ -655,7 +655,7 @@ async fn disabled_by_default_visitor_isolation_and_existing_admin_intact() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(tool_names.len(), 34);
+    assert_eq!(tool_names.len(), 37);
     for pw_tool in PERSONAL_WEALTH_TOOL_NAMES {
         assert!(
             !tool_names.contains(pw_tool),
@@ -901,13 +901,13 @@ async fn security_permissions_oauth_scopes_revocation_encryption_and_recovery() 
             .as_str()
             .map(ToString::to_string);
     }
-    assert_eq!(page_count, 3, "54 tools at pageSize=20 must span 3 pages");
-    assert_eq!(paged_names.len(), 54);
+    assert_eq!(page_count, 3, "57 tools at pageSize=20 must span 3 pages");
+    assert_eq!(paged_names.len(), 57);
     let name_set: HashSet<&str> = paged_names.iter().map(String::as_str).collect();
     assert_eq!(
         name_set.len(),
-        54,
-        "All 54 MCP tools must have unique names"
+        57,
+        "All 57 MCP tools must have unique names"
     );
     for expected in PERSONAL_WEALTH_TOOL_NAMES {
         assert!(name_set.contains(expected), "Missing MCP tool '{expected}'");
@@ -2365,10 +2365,10 @@ fn benchmark_30y_10000_paths_within_deployment_limits() {
 async fn phase72_integration_four_flag_mcp_matrix_jp_fund_bridge_and_strict_goal_optimizer_block() {
     // 1. Verify all 4 MCP feature-flag combinations expose exact tool counts at version 0.3.0.
     for (pred, pw, expected_count) in [
-        (false, false, 34usize),
-        (true, false, 39usize),
-        (false, true, 54usize),
-        (true, true, 59usize),
+        (false, false, 37usize),
+        (true, false, 42usize),
+        (false, true, 57usize),
+        (true, true, 62usize),
     ] {
         let cfg = Config {
             predictive_stress_enabled: pred,

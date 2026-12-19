@@ -18,7 +18,7 @@ import {
   runHorizonPathStream,
   toApiError
 } from "../api";
-import { formatCurrency, formatPercent, formatSignedCurrency } from "../charts";
+import { formatCurrency, formatPercent, formatSignedCurrency, signedPercent as signedPct } from "../charts";
 import { ChoiceGroup } from "../ChoiceGroup";
 import { ErrorNotice } from "../ErrorNotice";
 import {
@@ -377,11 +377,6 @@ const MACRO_SANDBOX_PRESETS: MacroSandboxPreset[] = [
   }
 ];
 
-function signedPct(v: number, digits = 2): string {
-  const clean = Math.abs(v) < 1e-6 ? 0 : v;
-  return `${clean > 0 ? "+" : ""}${formatPercent(clean, digits)}`;
-}
-
 function plausibilityLabel(band: PlausibilityBand, lang: "en" | "ja"): string {
   if (lang === "ja") {
     return band === "typical"
@@ -461,6 +456,7 @@ export function HorizonsArea({
   const [pathResult, setPathResult] = useState<HorizonPathResponse | null>(initialPath ?? null);
   const [activePresetKey, setActivePresetKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [busyUsesAi, setBusyUsesAi] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [stageText, setStageText] = useState<string | null>(null);
@@ -704,6 +700,7 @@ export function HorizonsArea({
     const controller = new AbortController();
     abortRef.current = controller;
     setBusy(true);
+    setBusyUsesAi(true);
     setReconnecting(false);
     setError(null);
     setStageText(
@@ -780,6 +777,7 @@ export function HorizonsArea({
     const controller = new AbortController();
     abortRef.current = controller;
     setBusy(true);
+    setBusyUsesAi(false);
     setError(null);
     setStageText(lang === "ja" ? "決定論エンジンで計算中（$0 LLM）…" : "Computing trajectory ($0 LLM)…");
     try {
@@ -885,6 +883,7 @@ export function HorizonsArea({
     const controller = new AbortController();
     abortRef.current = controller;
     setBusy(true);
+    setBusyUsesAi(false);
     setError(null);
     setStageText(lang === "ja" ? "選択シナリオを1つの推移ビューに統合中…" : "Merging selected scenarios into one trajectory…");
     try {
@@ -967,6 +966,7 @@ export function HorizonsArea({
     const controller = new AbortController();
     abortRef.current = controller;
     setBusy(true);
+    setBusyUsesAi(true);
     setReconnecting(false);
     setError(null);
     setStageText(
@@ -1143,8 +1143,8 @@ export function HorizonsArea({
   }
 
   return (
-    <section className="horizons-area" aria-label={t("Multi-horizon macro stress")}>
-      <div className="result-card horizons-composer">
+    <section className="hz-area" aria-label={t("Multi-horizon macro stress")}>
+      <div className="result-card hz-box hz-comp">
         <div className="card-heading">
           <div>
             <p className="eyebrow">
@@ -1175,7 +1175,7 @@ export function HorizonsArea({
           </div>
           <ChoiceGroup<HorizonBuilderMode>
             ariaLabel={lang === "ja" ? "マルチホライズン入力モード" : "Multi-horizon mode"}
-            className="segmented horizons-mode-switch"
+            className="segmented hz-mode"
             value={builderMode}
             onChange={(mode) => {
               setBuilderMode(mode);
@@ -1195,12 +1195,12 @@ export function HorizonsArea({
           />
         </div>
 
-        <div className="horizons-controls-row">
-          <div className="horizons-control-group">
-            <span className="horizons-control-label">
+        <div className="opt-row" style={{ alignItems: "flex-end" }}>
+          <div className="opt-fld">
+            <span>
               {lang === "ja" ? "ウェイト推移方式" : "Path compounding"}
               {recalcBusy ? (
-                <span className="horizons-sync-note">
+                <span style={{ color: "var(--accent-ink)", fontWeight: 500 }}>
                   {" "}
                   · {lang === "ja" ? "更新中…" : "Updating…"}
                 </span>
@@ -1218,8 +1218,8 @@ export function HorizonsArea({
             />
           </div>
           {builderMode === "llm" ? (
-            <div className="horizons-control-group">
-              <span className="horizons-control-label">
+            <div className="opt-fld">
+              <span>
                 {lang === "ja" ? "ホライズン軸" : "Horizon grid"}
               </span>
               <ChoiceGroup<HorizonPresetKey>
@@ -1237,8 +1237,8 @@ export function HorizonsArea({
         </div>
 
         {builderMode === "llm" ? (
-          <div className="horizons-llm-box">
-            <div className="horizon-sample-chips">
+          <div className="hz-area hz-llm">
+            <div className="wm-inline-row hz-chips">
               <button
                 type="button"
                 className={`chip${isAutoPrompt ? " active" : ""}`}
@@ -1284,7 +1284,7 @@ export function HorizonsArea({
                 </span>
               </div>
             ) : null}
-            <label className="horizons-prompt-label">
+            <label className="opt-fld">
               <span>
                 {isAutoPrompt
                   ? lang === "ja"
@@ -1322,7 +1322,7 @@ export function HorizonsArea({
                 {lang === "ja" ? "10〜2,000文字で入力してください。" : "Use 10–2,000 characters."}
               </span>}
             </label>
-            <div className="horizons-run-row">
+            <div className="wm-inline-row">
               <button
                 type="button"
                 className="primary-button"
@@ -1342,6 +1342,11 @@ export function HorizonsArea({
                       ? "マルチホライズン推移を生成"
                       : "Generate trajectory"}
               </button>
+              <span className="meta-pill" data-testid="horizons-ai-cost-disclosure">
+                {lang === "ja"
+                  ? "サービスAI利用 · 利用者課金なし（仮説）"
+                  : "Uses service AI · no end-user charge (hypothetical)"}
+              </span>
               <span className="field-note">
                 {lang === "ja"
                   ? "最新ニュース・日米金利カーブ・過去ショック幅を根拠に全期間を一括生成します。"
@@ -1352,16 +1357,18 @@ export function HorizonsArea({
         ) : null}
 
         {builderMode === "sandbox" ? (
-          <div className="horizons-presets-grid">
+          <div className="hz-grid">
             {MACRO_SANDBOX_PRESETS.map((preset) => (
-              <div key={preset.key} className="horizon-preset-card">
-                <div className="horizon-preset-head">
+              <div key={preset.key} className="opt-box">
+                <div className="opt-head">
                   <strong>{lang === "ja" ? preset.labelJa : preset.labelEn}</strong>
                   <span className="muted">
                     {preset.checkpoints.map((c) => c.label).join(" → ")}
                   </span>
                 </div>
-                <p className="muted">{lang === "ja" ? preset.narrativeJa : preset.narrativeEn}</p>
+                <p className="muted" style={{ margin: 0, fontSize: "0.82rem", lineHeight: 1.45 }}>
+                  {lang === "ja" ? preset.narrativeJa : preset.narrativeEn}
+                </p>
                 <button
                   type="button"
                   className="ghost-button"
@@ -1377,7 +1384,7 @@ export function HorizonsArea({
         ) : null}
 
         {builderMode === "merge" ? (
-          <div className="horizons-merge-box">
+          <div className="hz-area">
             {mergeCandidates.length < 2 ? (
               <p className="muted">
                 {lang === "ja"
@@ -1391,7 +1398,7 @@ export function HorizonsArea({
                     ? "ブラウザ保存済み・セッション実行済みのシナリオから2〜5件を選び、それぞれに異なるホライズン期間を割り当てて1本の推移に統合します（$0 LLM）。"
                     : "Assign distinct horizon slots to 2–5 browser-saved or session scenarios and stitch them into one unified compounded trajectory ($0 LLM)."}
                 </p>
-                <div className="merge-candidate-list">
+                <div className="opt-stack">
                   {mergeCandidates.map((cand) => {
                     const assigned = mergeSlots[cand.id] ?? 0;
                     const impliedW = cand.result.pnl_uncertainty?.horizon_weeks;
@@ -1402,8 +1409,8 @@ export function HorizonsArea({
                       impliedW > 0 &&
                       Math.max(assigned / impliedW, impliedW / assigned) >= 2.0;
                     return (
-                      <div key={cand.id} className={`merge-candidate-row${assigned ? " is-picked" : ""}`}>
-                        <div className="merge-candidate-info">
+                      <div key={cand.id} className={`hz-merge${assigned ? " is-picked" : ""}`}>
+                        <div>
                           <strong>{cand.name}</strong>
                           <span className="muted">
                             {cand.source === "browser"
@@ -1459,7 +1466,7 @@ export function HorizonsArea({
                     );
                   })}
                 </div>
-                <div className="horizons-run-row">
+                <div className="wm-inline-row">
                   <button
                     type="button"
                     className="primary-button"
@@ -1488,10 +1495,10 @@ export function HorizonsArea({
         ) : null}
 
         {busy ? (
-          <div className="horizon-progress-card" role="status" aria-live="polite">
-            <div className="horizon-progress-main">
-              <span className="horizon-progress-dot" aria-hidden="true" />
-              <div className="horizon-progress-text">
+          <div className="hz-prog" role="status" aria-live="polite">
+            <div className="wm-inline-row" style={{ gap: 10, minWidth: 0, flexWrap: "nowrap" }}>
+              <span className="hz-dot" aria-hidden="true" />
+              <div style={{ display: "grid", gap: 2, minWidth: 0, fontSize: "0.84rem" }}>
                 <strong>
                   {reconnecting
                     ? lang === "ja"
@@ -1500,13 +1507,21 @@ export function HorizonsArea({
                     : stageText ?? (lang === "ja" ? "処理中…" : "Computing…")}
                 </strong>
                 <span className="muted">
-                  {elapsedSec > 0
-                    ? lang === "ja"
-                      ? `経過 ${elapsedSec}秒 · 初回生成は最大1〜2分かかります`
-                      : `${elapsedSec}s elapsed · first-time runs can take 1–2 min`
-                    : lang === "ja"
-                      ? "初回生成は最大1〜2分かかる場合があります"
-                      : "First-time AI runs can take 1–2 minutes"}
+                  {busyUsesAi
+                    ? elapsedSec > 0
+                      ? lang === "ja"
+                        ? `経過 ${elapsedSec}秒 · 初回AI生成は最大1〜2分かかります`
+                        : `${elapsedSec}s elapsed · first-time AI runs can take 1–2 min`
+                      : lang === "ja"
+                        ? "初回AI生成は最大1〜2分かかる場合があります"
+                        : "First-time AI runs can take 1–2 minutes"
+                    : elapsedSec > 0
+                      ? lang === "ja"
+                        ? `経過 ${elapsedSec}秒 · 決定論エンジンで計算中（$0・AI不使用）`
+                        : `${elapsedSec}s elapsed · deterministic engine ($0 · no AI)`
+                      : lang === "ja"
+                        ? "決定論エンジンで計算中（$0・AI不使用）"
+                        : "Deterministic engine calculation ($0 · no AI)"}
                 </span>
               </div>
             </div>
@@ -1526,10 +1541,10 @@ export function HorizonsArea({
       </div>
 
       {pathResult ? (
-        <div className="horizons-results-stack">
+        <div className="hz-area hz-res">
           {/* 1. Unified Hero KPI Band + Actions */}
-          <div className="result-card horizons-hero-card">
-            <div className="horizons-hero-top">
+          <div className="result-card hz-box">
+            <div className="opt-head" style={{ alignItems: "flex-start" }}>
               <div>
                 <span className="eyebrow">
                   {(lang === "ja"
@@ -1553,7 +1568,7 @@ export function HorizonsArea({
                   {pathResult.checkpoints.map((c) => c.label).join(" → ")}
                 </h3>
               </div>
-              <div className="horizons-hero-actions">
+              <div className="wm-inline-row hz-actions">
                 {nav != null ? (
                   <ChoiceGroup<"pct" | "money">
                     ariaLabel={lang === "ja" ? "表示単位" : "Trajectory units"}
@@ -1590,7 +1605,7 @@ export function HorizonsArea({
             </div>
 
             {savedNotice ? (
-              <p className="local-lib-status">
+              <p className="hz-status">
                 {lang === "ja"
                   ? "マルチホライズン推移をこのブラウザに保存しました。"
                   : "Saved multi-horizon trajectory to browser library."}
@@ -1645,28 +1660,28 @@ export function HorizonsArea({
               );
             })() : null}
 
-            <div className="horizons-kpi-grid">
-              <div className="horizons-kpi">
-                <span className="horizons-kpi-label">
+            <div className="wm-strip" style={{ marginBottom: 0 }}>
+              <div className="wm-kpi">
+                <span className="wm-kpi-label">
                   {lang === "ja" ? "最大ドローダウン（底）" : "Trough drawdown"}
                 </span>
-                <strong className={pathResult.summary.trough_drawdown < 0 ? "down" : "up"}>
+                <strong className={`wm-kpi-val ${pathResult.summary.trough_drawdown < 0 ? "down" : "up"}`}>
                   {signedPct(pathResult.summary.trough_drawdown, 2)}
                 </strong>
-                <span className="muted">
+                <span className="wm-kpi-sub">
                   {lang === "ja"
                     ? `${pathResult.summary.trough_horizon}時点 · 累積 ${fmtPnl(pathResult.summary.trough_pnl, 1)}`
                     : `At ${pathResult.summary.trough_horizon} · ${fmtPnl(pathResult.summary.trough_pnl, 1)} total`}
                 </span>
               </div>
-              <div className="horizons-kpi">
-                <span className="horizons-kpi-label">
+              <div className="wm-kpi">
+                <span className="wm-kpi-label">
                   {lang === "ja" ? "最終ホライズン P&L" : "Terminal P&L"}
                 </span>
-                <strong className={pathResult.summary.terminal_pnl < 0 ? "down" : "up"}>
+                <strong className={`wm-kpi-val ${pathResult.summary.terminal_pnl < 0 ? "down" : "up"}`}>
                   {fmtPnl(pathResult.summary.terminal_pnl, 2)}
                 </strong>
-                <span className="muted">
+                <span className="wm-kpi-sub">
                   {pathResult.checkpoints[pathResult.checkpoints.length - 1]?.label}
                   {nav != null
                     ? ` · ${formatCurrency(nav * (1 + pathResult.summary.terminal_pnl), currency)}`
@@ -1674,16 +1689,16 @@ export function HorizonsArea({
                 </span>
               </div>
               {pathResult.summary.terminal_active_return != null && pathResult.benchmark_ticker ? (
-                <div className="horizons-kpi">
-                  <span className="horizons-kpi-label">
+                <div className="wm-kpi">
+                  <span className="wm-kpi-label">
                     {lang === "ja" ? "最終超過リターン" : "Terminal active return"}
                   </span>
                   <strong
-                    className={pathResult.summary.terminal_active_return < 0 ? "down" : "up"}
+                    className={`wm-kpi-val ${pathResult.summary.terminal_active_return < 0 ? "down" : "up"}`}
                   >
                     {fmtPnl(pathResult.summary.terminal_active_return, 2)}
                   </strong>
-                  <span className="muted">
+                  <span className="wm-kpi-sub">
                     {lang === "ja"
                       ? `対 ${pathResult.benchmark_ticker}`
                       : `vs ${pathResult.benchmark_ticker}`}
@@ -1691,15 +1706,15 @@ export function HorizonsArea({
                 </div>
               ) : null}
               {pathResult.summary.peak_driver_factor ? (
-                <div className="horizons-kpi">
-                  <span className="horizons-kpi-label">
+                <div className="wm-kpi">
+                  <span className="wm-kpi-label">
                     {lang === "ja" ? "最大寄与ファクター" : "Primary cumulative driver"}
                   </span>
-                  <strong>{factorLabel(pathResult.summary.peak_driver_factor)}</strong>
+                  <strong className="wm-kpi-val">{factorLabel(pathResult.summary.peak_driver_factor)}</strong>
                   <span
-                    className={
+                    className={`wm-kpi-sub ${
                       (pathResult.summary.peak_driver_pnl ?? 0) < 0 ? "down" : "up"
-                    }
+                    }`}
                   >
                     {fmtPnl(pathResult.summary.peak_driver_pnl ?? 0, 2)}
                   </span>
@@ -1723,6 +1738,26 @@ export function HorizonsArea({
                 controller={chartFs}
                 surface={lang === "ja" ? "マルチホライズン推移チャート" : "multi-horizon trajectory chart"}
               />
+            </div>
+            <div className="wm-inline-row" data-testid="horizons-basis-strip" style={{ gap: 6, flexWrap: "wrap", marginBottom: 8, fontSize: "0.74rem" }}>
+              <span className="meta-pill">
+                {lang === "ja" ? `基準日 ${pathResult.as_of}` : `As of ${pathResult.as_of}`}
+              </span>
+              <span className="meta-pill">
+                {pathResult.weight_mode === "buy_and_hold"
+                  ? lang === "ja" ? "複利累積 (Buy & hold)" : "Cumulative compounded (Buy & hold)"
+                  : lang === "ja" ? "期間リバランス" : "Period rebalanced"}
+              </span>
+              <span className="meta-pill">
+                {pathResult.source_mode === "llm"
+                  ? lang === "ja" ? "AIマクロ経路（仮説）" : "AI macro path (hypothetical)"
+                  : lang === "ja" ? "決定論エンジン ($0・AI不使用)" : "Deterministic engine ($0 · No AI)"}
+              </span>
+              <span className="muted">
+                {lang === "ja"
+                  ? "※ シナリオ累積損益は各期間の単独ショック（レッグ）を基準時価から複利合算した仮説値です。"
+                  : "Cumulative trajectory compounds each checkpoint leg relative to starting valuation (separate from single-leg shocks)."}
+              </span>
             </div>
             <HorizonTrajectoryChart
               path={pathResult}
@@ -1757,15 +1792,15 @@ export function HorizonsArea({
                     <h3>{lang === "ja" ? "マクロ前提・フェーズ解説" : "Macro thesis & staged assumptions"}</h3>
                   </div>
                 </div>
-                {displayNarrative ? <p className="horizon-narrative">{displayNarrative}</p> : null}
+                {displayNarrative ? <p style={{ margin: 0, fontSize: "0.9rem", lineHeight: 1.55, color: "var(--text-2)" }}>{displayNarrative}</p> : null}
                 {displayAssumptions.length > 0 ? (
-                  <ul className="horizon-assumptions-list">
+                  <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 4, fontSize: "0.82rem", color: "var(--text-2)" }}>
                     {displayAssumptions.map((line, i) => (
                       <li key={i}>{line}</li>
                     ))}
                   </ul>
                 ) : null}
-                <div className="horizon-stage-notes">
+                <div className="hz-stages">
                   {pathResult.checkpoints.map((cp) => {
                     const note = activePreset
                       ? lang === "ja"
@@ -1774,8 +1809,8 @@ export function HorizonsArea({
                           cp.narrative_note
                       : cp.narrative_note;
                     return (
-                      <div key={cp.label} className="horizon-stage-card">
-                        <div className="horizon-stage-head">
+                      <div key={cp.label} className="opt-box" style={{ gap: 4, padding: "8px 10px", fontSize: "0.8rem" }}>
+                        <div className="opt-head" style={{ fontFamily: "var(--font-mono)", fontSize: "0.76rem" }}>
                           <strong>
                             {cp.label} ({cp.horizon_weeks}
                             {weeksSuffix})
@@ -1784,8 +1819,8 @@ export function HorizonsArea({
                             {fmtPnl(cp.cumulative_pnl, 1)}
                           </span>
                         </div>
-                        {note ? <p className="muted">{note}</p> : null}
-                        <div className="horizon-macro-split muted">
+                        {note ? <p className="muted" style={{ margin: "2px 0 0", lineHeight: 1.4 }}>{note}</p> : null}
+                        <div className="wm-inline-row muted" style={{ gap: "4px 10px", fontSize: "0.74rem" }}>
                           <span>
                             {lang === "ja" ? "マクロ連動" : "Macro-implied"}:{" "}
                             {signedPct(cp.macro_implied_cumulative_pnl, 1)}
@@ -1859,7 +1894,7 @@ export function HorizonsArea({
             </div>
 
             <TableScroll>
-              <table className="horizon-matrix-table">
+              <table>
                 <thead>
                   <tr>
                     <th>{t("Factor")}</th>
@@ -1882,7 +1917,7 @@ export function HorizonsArea({
                       <tr key={factor}>
                         <td>
                           <strong>{factorLabel(factor)}</strong>
-                          <span className="horizon-unit-tag">
+                          <span className="hz-tag">
                             {isYield ? "bps" : unit === "log_return" ? "log %" : "%"}
                           </span>
                         </td>
@@ -1911,7 +1946,7 @@ export function HorizonsArea({
                           return (
                             <td key={`${factor}-${cp.label}`} className="num">
                               {matrixView === "cumulative" ? (
-                                <div className="horizon-cell-edit">
+                                <div className="hz-edit">
                                   <input
                                     type="number"
                                     step={isYield ? 5 : 0.5}
@@ -1922,7 +1957,7 @@ export function HorizonsArea({
                                     }
                                   />
                                   <span
-                                    className={`horizon-cell-tag ${
+                                    className={`hz-tag ${
                                       isMacroAnchor
                                         ? "is-macro"
                                         : isOverride
@@ -1952,7 +1987,7 @@ export function HorizonsArea({
                       </tr>
                     );
                   })}
-                  <tr className="horizon-plausibility-row">
+                  <tr>
                     <td>
                       <strong>
                         {lang === "ja" ? "累積妥当性 p(t₅)" : "Cumulative plausibility"}
@@ -1969,7 +2004,7 @@ export function HorizonsArea({
                       </td>
                     ))}
                   </tr>
-                  <tr className="horizon-plausibility-row">
+                  <tr>
                     <td>
                       <strong>
                         {lang === "ja" ? "期間遷移妥当性 (AR1)" : "Leg transition (AR1)"}
@@ -2157,7 +2192,7 @@ export function HorizonsArea({
             );
           })()}
 
-          <p className="hint horizon-method-caveat">
+          <p className="hint" style={{ margin: 0, fontSize: "0.78rem", lineHeight: 1.45 }}>
             {lang === "ja"
               ? "※本推移は直近156週ベータ・定常相関の外挿およびゼロドリフト前提に基づく仮説シミュレーションであり、予測・投資助言・規制ストレステストではありません。"
               : "Note: Trajectories extrapolate trailing 156-week relative-basis betas and 1-week correlation structure under a zero-drift hypothetical stress framing — not a forecast, investment advice, or regulatory stress test."}

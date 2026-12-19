@@ -1,10 +1,17 @@
-# nami — market data, caching & marking (agent notes)
+# nami — market data, caching, auth & persistence (agent notes)
 
-Owns `app/data/*` (yfinance wrapper + GCS market cache, FX, marking/MTM,
-sample portfolios) and `app/utils/calendar.py`. Change a contract here →
+Owns `backend/crates/nami-data/*` (Yahoo Finance v8, GCS/Firestore REST, `ring`
+GCP JWT auth, FRED/MOF JGB, FX, marking/MTM, curated warm cache) and
+`backend/crates/nami-core/src/{calendar,events}.rs`. Change a contract here →
 update this doc in the same commit.
+*(Historical bullets referencing `app/data/*` reflect earlier Python phases; live code is pure Rust.)*
 
 ## Gotchas
+
+- **(2026-12-18) Pure-`ring` GCP Auth, Zero-Dep Event YAML, Document-Bound AAD Encryption & Yahoo Resilience (`nami-core`, `nami-data`).**
+  - **Dependency hardening (`nami-data/src/gcp_auth.rs`, `nami-core/src/events.rs`):** Replaced `rsa 0.9` (RUSTSEC-2023-0071) with `ring` (`0.17`) RS256 signing accepting both PKCS#8 and PKCS#1 service-account PEMs; replaced unmaintained `serde_yml`/`libyml` with a strict zero-dependency YAML parser keeping `data/historical_events.yaml` byte-identical (`events_version() == "5be8155aae73"`, 31 events).
+  - **Firestore modularity & encryption at rest (`nami-data/src/firestore/*`, `personal_wealth_store.rs`):** Split `firestore.rs` into `{mod,codec,rest_client,rest_store,memory,tests}.rs`; upgraded field encryption to document-bound AAD `"{col}/{doc_id}/{field}"` (with legacy `"{col}/{field}"` decrypt fallback), encrypted `saved_scenarios`/`group_snapshots`/`predictive_stress_runs`, added atomic create-only `save_analysis_run`, transactional `save_analysis_thread` conflict checks, `owner_id` filtering before decrypt, and full `PersistenceStore` delegation + restart-persistent `sizing_previews` in `FileBackedPersistenceStore`.
+  - **Market & warm-cache resilience (`market.rs`, `warm_cache.rs`, `valuation.rs`):** Added Yahoo `query2` failover, `401`/`403` transient warning + `Retry-After` cooldown, `latest_market_date()` cache anchor (preserving complete-batch-only caching), single-flight `load_curated_full_returns_cached`, structured `ValuedPosition.risk_proxy_weights`, and fail-closed `cross_fx_rate` handling (removed silent `.unwrap_or(1.0)`).
 
 - **(Phase 72, 2026-12-13) Explicit `RunManifest` Valuation Provenance, Point-in-Time Isolation, Multi-Asset Coverage & Reconciliation Safety (`nami-core`, `nami-data`).**
   - **`RunManifest` & date provenance (`nami-core/src/wealth.rs`, `nami-data/src/valuation.rs`, `nami-data/src/warm_cache.rs`, `nami-data/src/market.rs`):** Root-caused default vs explicit-date starting weight divergence: weekly `1wk` factor bars snap to Monday (`2026-12-07`), whereas MTM share marks use daily `1d` closes (latest close when omitted vs explicit dated close). Every valuation, risk, optimization, stress, and predictive-stress response now carries a reusable `RunManifest` (`requested_as_of_date`, `effective_pricing_date`, `effective_fx_date`, `effective_factor_date`, `pricing_timezone`, `holdings_basis` distinguishing `current_units_live` / `current_units_revalued_historically` / `historical_snapshot_holdings`, `input_pin_hash`, data/model/prompt versions, `stale_or_missing_marks`, and `assumptions`) plus `diff_run_manifests`. Keyed `fx_display_cache` by `(NaiveDate, bool)`, fixed backdated regime slicing & NYSE ET open-ended start anchor, and eliminated look-ahead leakage in dated runs.

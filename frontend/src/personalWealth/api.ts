@@ -1,5 +1,5 @@
-import { ApiError } from "../api";
-import { expectArray, expectArrayOrEnvelope, readValidatedJson } from "../apiValidation";
+import { expectArray, expectArrayOrEnvelope } from "../apiValidation";
+import { fetchValidatedJson, fetchValidatedText } from "../httpClient";
 import type {
   CashflowAnalysisResult,
   CashflowEntryRecord,
@@ -56,27 +56,17 @@ async function pwFetch<T>(
     rawText?: boolean;
   } = {}
 ): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (options.body !== undefined) {
-    headers["Content-Type"] = "application/json";
-  }
-  const res = await fetch(path, {
+  const init = {
     method: options.method ?? "GET",
-    headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    credentials: "include",
-    cache: "no-store",
+    credentials: "include" as const,
+    cache: "no-store" as const,
     signal: options.signal,
-  });
-
-  if (!res.ok) {
-    throw await ApiError.fromResponse(res);
-  }
-
+  };
   if (options.rawText) {
-    return (await res.text()) as unknown as T;
+    return (await fetchValidatedText(path, init)) as unknown as T;
   }
-  return (await readValidatedJson(res, path)) as T;
+  return fetchValidatedJson<T>(path, init);
 }
 
 export function fetchWealthOverview(q: WealthQuery, signal?: AbortSignal): Promise<WealthOverviewResponse> {

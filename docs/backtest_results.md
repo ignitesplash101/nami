@@ -3,7 +3,7 @@
 > ⚠️ **This is a dated snapshot, NOT a stable benchmark.**
 > The engine calls real Gemini with Google Search grounding. News drifts, search rankings
 > change, and the LLM is not deterministic across runs (current requests omit sampling
-> parameters on `gemini-4-hydrogen`; older snapshots below record what they sent).
+> parameters on `gemini-helium`; older snapshots below record what they sent).
 > Re-run `RUN_NETWORK_TESTS=1 uv run pytest tests/test_live_evals.py -v` to refresh.
 
 ---
@@ -35,8 +35,10 @@ These check **mechanism** rather than specific magnitudes — magnitudes drift a
 
 ## In-pipeline calibration guarantees (deterministic — held by code)
 
-These are enforced by `app/llm/validation.validate_shock_proposal` and confirmed in the
-`tests/test_validation.py` suite (not network-gated):
+These are enforced by `backend/crates/nami-math/src/validation.rs::validate_shock_proposal`
+and verified by the offline Rust workspace tests (for `$0` empirical engine
+replay and shock-completion calibration studies, run
+`cd backend && cargo run --bin nami-eval -- engine-replay` or `completion-study`):
 
 - Every factor in a shock proposal is in `FACTORS` (no hallucinated factor names)
 - No duplicate factor names; no duplicate periphery tickers

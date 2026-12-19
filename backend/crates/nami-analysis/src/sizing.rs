@@ -29,12 +29,12 @@ use nami_core::portfolio::is_usd_cash_ticker;
 use nami_core::wealth::{LiquidityTier, PositionInputMode};
 use sha2::{Digest, Sha256};
 
-use crate::analysis_matrix::{
+use crate::format::{format_money, format_signed_money};
+use crate::matrix::{
     convert_amount_via_run_fx, format_money_4dp, format_precise_abs_gap,
     format_threshold_margin_precise, format_threshold_val, localize_threshold_rule_label,
     run_by_ticker_total, run_nav_in_ccy, run_total_pnl, shocks_economically_equal,
 };
-use crate::analysis_service::{format_money, format_signed_money};
 
 /// Hard cap on discrete DP states so unbounded searches cannot hang and always disclose coverage.
 const MAX_DP_STATES: usize = 50_000;
@@ -114,13 +114,7 @@ fn format_size_display_precise(val: f64, unit: &str, inc: f64, ccy: &str, lang: 
     format_size_display_lang(val, unit, eff_inc, ccy, lang)
 }
 
-pub(crate) fn format_size_display_lang(
-    val: f64,
-    unit: &str,
-    inc: f64,
-    ccy: &str,
-    lang: &str,
-) -> String {
+pub fn format_size_display_lang(val: f64, unit: &str, inc: f64, ccy: &str, lang: &str) -> String {
     let dec = increment_decimals(inc).max(2);
     let share_dec = if (val - val.round()).abs() < 1e-6 && inc >= 1.0 - 1e-9 {
         0
@@ -659,6 +653,7 @@ type QuantityAccountsResult =
 fn resolve_quantity_accounts(
     base_sample: &AnalysisRunRecord,
     ticker: &str,
+    proceeds_ticker: &str,
     req: &PositionSizingRequest,
     unit: &str,
     inc: f64,
@@ -1031,46 +1026,115 @@ fn resolve_quantity_accounts(
                             "complete",
                         ));
                     }
-                    convert_amount_via_run_fx(
+                    match convert_amount_via_run_fx(
                         base_sample,
                         ff.max(0.0),
                         &base_sample.reporting_currency,
                         ccy,
-                    )
-                    .unwrap_or(ff.max(0.0))
+                    ) {
+                        Some(v) => v,
+                        None => {
+                            return Err((
+                                format!(
+                                    "Pinned FX conversion from {} to {ccy} unavailable for position '{}' fixed fee.",
+                                    base_sample.reporting_currency, p.position_id
+                                ),
+                                vec![format!(
+                                    "Pinned FX rate {}/{ccy}",
+                                    base_sample.reporting_currency
+                                )],
+                                "missing_data",
+                                "missing_fees",
+                            ));
+                        }
+                    }
                 }
                 None => 0.0,
             };
-            let cash_avail_ccy = note_cash_avail
-                .and_then(|ca| {
-                    convert_amount_via_run_fx(
-                        base_sample,
-                        ca.max(0.0),
-                        &base_sample.reporting_currency,
-                        ccy,
-                    )
-                })
-                .or_else(|| {
-                    let mut sum = 0.0_f64;
-                    let mut found_cash = false;
-                    for cp in &base_sample.resolved_positions {
-                        if (cp.asset_class.is_cash_like() || is_cash_ticker(&cp.ticker))
-                            && cp.account.as_deref().is_some_and(|a| {
-                                a.eq_ignore_ascii_case(&acct_id)
-                                    || a.eq_ignore_ascii_case(&acct_label)
-                            })
-                        {
-                            let raw_val = cp.manual_market_value.unwrap_or(cp.quantity).max(0.0);
-                            if let Some(cv) =
-                                convert_amount_via_run_fx(base_sample, raw_val, &cp.currency, ccy)
-                            {
+            let cash_avail_ccy = if let Some(ca) = note_cash_avail {
+                match convert_amount_via_run_fx(
+                    base_sample,
+                    ca.max(0.0),
+                    &base_sample.reporting_currency,
+                    ccy,
+                ) {
+                    Some(v) => Some(v),
+                    None => {
+                        return Err((
+                            format!(
+                                "Pinned FX conversion from {} to {ccy} unavailable for account '{}' cash balance.",
+                                base_sample.reporting_currency, acct_label
+                            ),
+                            vec![format!(
+                                "Pinned FX rate {}/{ccy}",
+                                base_sample.reporting_currency
+                            )],
+                            "missing_data",
+                            "missing_fx",
+                        ));
+                    }
+                }
+            } else {
+                let mut sum = 0.0_f64;
+                let mut found_cash = false;
+                let mut proceeds_rows_in_acct = 0usize;
+                for cp in &base_sample.resolved_positions {
+                    let acct_hit = cp.account.as_deref().is_some_and(|a| {
+                        a.eq_ignore_ascii_case(&acct_id) || a.eq_ignore_ascii_case(&acct_label)
+                    }) || (cp.account.is_none()
+                        && cp.brokerage.as_deref().is_some_and(|b| {
+                            b.eq_ignore_ascii_case(&acct_id) || b.eq_ignore_ascii_case(&acct_label)
+                        }));
+                    if !acct_hit {
+                        continue;
+                    }
+                    if cp.ticker.eq_ignore_ascii_case(proceeds_ticker) {
+                        proceeds_rows_in_acct += 1;
+                    }
+                    if cp.asset_class.is_cash_like() || is_cash_ticker(&cp.ticker) {
+                        let raw_val = cp
+                            .manual_market_value
+                            .unwrap_or(cp.quantity * cp.unit_multiplier.max(1e-12))
+                            .max(0.0);
+                        match convert_amount_via_run_fx(base_sample, raw_val, &cp.currency, ccy) {
+                            Some(cv) => {
                                 sum += cv;
                                 found_cash = true;
                             }
+                            None => {
+                                return Err((
+                                    format!(
+                                        "Pinned FX conversion from {} to {ccy} unavailable for cash position '{}' in account '{}'.",
+                                        cp.currency, cp.position_id, acct_label
+                                    ),
+                                    vec![format!("Pinned FX rate {}/{ccy}", cp.currency)],
+                                    "missing_data",
+                                    "missing_fx",
+                                ));
+                            }
                         }
                     }
-                    found_cash.then_some(sum)
-                });
+                }
+                if proceeds_rows_in_acct > 1 {
+                    return Err((
+                        if lang == "ja" {
+                            format!(
+                                "口座「{acct_label}」に `{proceeds_ticker}` のキャッシュ明細が {proceeds_rows_in_acct} 件重複しているため、決済先を推測せずプレビューをブロックしました。"
+                            )
+                        } else {
+                            format!(
+                                "Ambiguous duplicate `{proceeds_ticker}` cash rows ({proceeds_rows_in_acct} rows) in account '{acct_label}'; refusing to guess which cash balance to settle."
+                            )
+                        },
+                        vec![format!(
+                            "Single unique `{proceeds_ticker}` cash row per account ({acct_label})"
+                        )],
+                        "missing_data",
+                        "ambiguous_cash_rows",
+                    ));
+                }
+                found_cash.then_some(sum)
+            };
 
             let eff_locked = if user_locked || user_excluded {
                 p.quantity
@@ -1181,7 +1245,10 @@ fn resolve_quantity_accounts(
     }
     if let Some(sleeve_val) = sleeve_value_ccy.filter(|v| v.is_finite() && *v > 0.0) {
         if total_marked_value > 0.0 {
-            let tol = (sleeve_val * 0.005).max(0.50);
+            // Strict reconciliation tolerance (1 bp or 1 display cent): never let a loose
+            // tolerance (such as 0.5% / S$120 on a S$30,000 sleeve) authorize a confirmable
+            // plan whose per-account leg gross disagrees with the portfolio summary transfer.
+            let tol = (sleeve_val * 1e-4).max(0.01);
             if (total_marked_value - sleeve_val).abs() > tol {
                 return Err((
                     if lang == "ja" {
@@ -1204,6 +1271,72 @@ fn resolve_quantity_accounts(
                     "mark_mismatch",
                 ));
             }
+        }
+    }
+
+    // Check duplicate same-account proceeds cash rows even when explicit account_constraints were supplied.
+    for a in &out {
+        let dup_count = base_sample
+            .resolved_positions
+            .iter()
+            .filter(|cp| {
+                cp.ticker.eq_ignore_ascii_case(proceeds_ticker)
+                    && (cp.account.as_deref().is_some_and(|ac| {
+                        ac.eq_ignore_ascii_case(&a.account_id)
+                            || ac.eq_ignore_ascii_case(&a.account_label)
+                    }) || (cp.account.is_none()
+                        && cp.brokerage.as_deref().is_some_and(|b| {
+                            b.eq_ignore_ascii_case(&a.account_id)
+                                || b.eq_ignore_ascii_case(&a.account_label)
+                        })))
+            })
+            .count();
+        if dup_count > 1 {
+            return Err((
+                format!(
+                    "Ambiguous duplicate `{proceeds_ticker}` cash rows ({dup_count} rows) in account '{}'; refusing to guess which cash balance to settle.",
+                    a.account_label
+                ),
+                vec![format!(
+                    "Single unique `{proceeds_ticker}` cash row per account ({})",
+                    a.account_label
+                )],
+                "missing_data",
+                "ambiguous_cash_rows",
+            ));
+        }
+    }
+
+    // Canonical account ordering guarantees 100% permutation invariance regardless of parent row order.
+    out.sort_by(|a, b| {
+        (
+            a.account_id.to_ascii_lowercase(),
+            a.instrument_id
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+            a.account_label.to_ascii_lowercase(),
+        )
+            .cmp(&(
+                b.account_id.to_ascii_lowercase(),
+                b.instrument_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+                b.account_label.to_ascii_lowercase(),
+            ))
+    });
+
+    if !is_trim && out.len() == 1 && out[0].cash_available_reporting.is_none() {
+        let other_account_holds_cash = base_sample.resolved_positions.iter().any(|cp| {
+            (cp.asset_class.is_cash_like() || is_cash_ticker(&cp.ticker))
+                && cp.account.as_deref().is_some_and(|ac| {
+                    !ac.eq_ignore_ascii_case(&out[0].account_id)
+                        && !ac.eq_ignore_ascii_case(&out[0].account_label)
+                })
+        });
+        if other_account_holds_cash {
+            out[0].cash_available_reporting = Some(0.0);
         }
     }
 
@@ -1275,6 +1408,7 @@ fn parse_note_f64(notes: &str, prefix: &str) -> Option<f64> {
 fn extract_valued_position_unit_mark_in_run_ccy(
     vp: &serde_json::Value,
     fallback_qty: f64,
+    fallback_mult: f64,
 ) -> std::result::Result<Option<f64>, String> {
     let qty = vp
         .get("quantity")
@@ -1285,7 +1419,13 @@ fn extract_valued_position_unit_mark_in_run_ccy(
         .get("unit_multiplier")
         .and_then(|v| v.as_f64())
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(1.0);
+        .unwrap_or_else(|| {
+            if fallback_mult.is_finite() && fallback_mult > 0.0 {
+                fallback_mult
+            } else {
+                1.0
+            }
+        });
     let price_local = vp
         .get("current_price_local")
         .and_then(|v| v.as_f64())
@@ -1304,7 +1444,7 @@ fn extract_valued_position_unit_mark_in_run_ccy(
 
     match (mark_from_price, mark_from_mv) {
         (Some(mp), Some(mm)) => {
-            if (mp - mm).abs() > (mp * 0.005).max(1e-3) {
+            if (mp - mm).abs() > (mp * 1e-4).max(1e-3) {
                 return Err(format!(
                     "Inconsistent valuation mark ({mp:.4} from price×multiplier×FX vs {mm:.4} from reporting_market_value/quantity)."
                 ));
@@ -1322,14 +1462,31 @@ fn position_mark_in_ccy(
     p: &nami_core::wealth::PositionRecord,
     ccy: &str,
 ) -> std::result::Result<Option<f64>, String> {
+    let eff_mult = if p.unit_multiplier.is_finite() && p.unit_multiplier > 0.0 {
+        p.unit_multiplier
+    } else {
+        1.0
+    };
     if let Some(mp) = p.manual_price.filter(|v| v.is_finite() && *v > 0.0) {
-        let local_unit = mp * p.unit_multiplier.max(1e-12);
-        return Ok(convert_amount_via_run_fx(run, local_unit, &p.currency, ccy));
+        let local_unit = mp * eff_mult;
+        return match convert_amount_via_run_fx(run, local_unit, &p.currency, ccy) {
+            Some(v) => Ok(Some(v)),
+            None => Err(format!(
+                "Pinned FX conversion from {} to {ccy} unavailable for `{}` manual mark price.",
+                p.currency, p.ticker
+            )),
+        };
     }
     if let Some(mv) = p.manual_market_value.filter(|v| v.is_finite() && *v > 0.0) {
         if p.quantity > 0.0 {
             let local_unit = mv / p.quantity;
-            return Ok(convert_amount_via_run_fx(run, local_unit, &p.currency, ccy));
+            return match convert_amount_via_run_fx(run, local_unit, &p.currency, ccy) {
+                Some(v) => Ok(Some(v)),
+                None => Err(format!(
+                    "Pinned FX conversion from {} to {ccy} unavailable for `{}` manual market value.",
+                    p.currency, p.ticker
+                )),
+            };
         }
     }
     // Resolve dated position mark from normal MTM valuation path (`payload["valuation_positions"]`)
@@ -1395,7 +1552,9 @@ fn position_mark_in_ccy(
             } else if by_tk.len() > 1 {
                 let mut distinct_marks: Vec<f64> = Vec::new();
                 for vp in &by_tk {
-                    if let Some(m) = extract_valued_position_unit_mark_in_run_ccy(vp, p.quantity)? {
+                    if let Some(m) =
+                        extract_valued_position_unit_mark_in_run_ccy(vp, p.quantity, eff_mult)?
+                    {
                         if !distinct_marks
                             .iter()
                             .any(|prev| (*prev - m).abs() <= (m * 1e-4).max(1e-4))
@@ -1411,25 +1570,37 @@ fn position_mark_in_ccy(
                         by_tk.len()
                     ));
                 } else if distinct_marks.len() == 1 {
-                    return Ok(convert_amount_via_run_fx(
+                    return match convert_amount_via_run_fx(
                         run,
                         distinct_marks[0],
                         &run.reporting_currency,
                         ccy,
-                    ));
+                    ) {
+                        Some(v) => Ok(Some(v)),
+                        None => Err(format!(
+                            "Pinned FX conversion from {} to {ccy} unavailable for `{}` valuation mark.",
+                            run.reporting_currency, p.ticker
+                        )),
+                    };
                 }
             }
         }
         if matched.len() == 1 {
             if let Some(m_run_ccy) =
-                extract_valued_position_unit_mark_in_run_ccy(matched[0], p.quantity)?
+                extract_valued_position_unit_mark_in_run_ccy(matched[0], p.quantity, eff_mult)?
             {
-                return Ok(convert_amount_via_run_fx(
+                return match convert_amount_via_run_fx(
                     run,
                     m_run_ccy,
                     &run.reporting_currency,
                     ccy,
-                ));
+                ) {
+                    Some(v) => Ok(Some(v)),
+                    None => Err(format!(
+                        "Pinned FX conversion from {} to {ccy} unavailable for `{}` valuation mark.",
+                        run.reporting_currency, p.ticker
+                    )),
+                };
             }
         } else if matched.len() > 1 {
             return Err(format!(
@@ -1445,12 +1616,13 @@ fn position_mark_in_ccy(
         .and_then(|v| v.as_f64())
         .filter(|v| v.is_finite() && *v > 0.0)
     {
-        return Ok(convert_amount_via_run_fx(
-            run,
-            pm,
-            &run.reporting_currency,
-            ccy,
-        ));
+        return match convert_amount_via_run_fx(run, pm * eff_mult, &run.reporting_currency, ccy) {
+            Some(v) => Ok(Some(v)),
+            None => Err(format!(
+                "Pinned FX conversion from {} to {ccy} unavailable for `{}` pinned mark.",
+                run.reporting_currency, p.ticker
+            )),
+        };
     }
     Ok(None)
 }
@@ -1596,6 +1768,25 @@ pub fn compute_account_plan_digest(
     fee_summary: Option<&SizingFeeSummary>,
     verified_account_level: bool,
 ) -> String {
+    let mut sorted_legs: Vec<&SizingAccountLeg> = account_legs.iter().collect();
+    sorted_legs.sort_by(|a, b| {
+        (
+            a.account_id.to_ascii_lowercase(),
+            a.instrument_id
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+            a.account_label.to_ascii_lowercase(),
+        )
+            .cmp(&(
+                b.account_id.to_ascii_lowercase(),
+                b.instrument_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+                b.account_label.to_ascii_lowercase(),
+            ))
+    });
     let payload = serde_json::json!({
         "ticker": ticker,
         "proceeds_ticker": proceeds_ticker,
@@ -1603,7 +1794,7 @@ pub fn compute_account_plan_digest(
         "exact_holding_fraction": exact_holding_fraction.map(|f| format!("{f:.12}")).unwrap_or_default(),
         "currency": currency,
         "verified_account_level": verified_account_level,
-        "account_legs": account_legs.iter().map(|l| serde_json::json!({
+        "account_legs": sorted_legs.iter().map(|l| serde_json::json!({
             "account_id": l.account_id,
             "instrument_id": l.instrument_id,
             "starting_shares": format!("{:.6}", l.starting_shares),
@@ -2023,6 +2214,7 @@ pub fn compute_feasible_position_size(
     let acct_bundle = match resolve_quantity_accounts(
         base_sample,
         &ticker,
+        &proceeds_ticker,
         req,
         &unit,
         inc,
@@ -3206,6 +3398,10 @@ pub fn compute_feasible_position_size(
                         used: leg_used,
                         locked_reason: acc.locked_reason.clone(),
                         cash_available_reporting: acc.cash_available_reporting,
+                        opening_cash_reporting: acc.cash_available_reporting,
+                        ending_cash_reporting: acc
+                            .cash_available_reporting
+                            .map(|oc| clean_zero(oc + leg_net)),
                         fee_known: acc.fee_known,
                     });
                 }
@@ -3350,6 +3546,37 @@ pub fn compute_feasible_position_size(
         } else {
             None
         };
+        if !account_legs.is_empty() {
+            if let Some(ref fs) = fee_summary {
+                let legs_gross: f64 = account_legs.iter().map(|l| l.gross_value_reporting).sum();
+                let legs_net: f64 = account_legs
+                    .iter()
+                    .map(|l| l.net_cash_delta_reporting)
+                    .sum();
+                let gross_gap = (legs_gross - fs.gross_transfer_reporting).abs();
+                let net_gap = (legs_net - fs.net_cash_delta_reporting).abs();
+                if gross_gap > 0.01 || net_gap > 0.01 {
+                    size_failed_reasons.push(if lang == "ja" {
+                        format!(
+                            "口座明細の合計（グロス {}・純キャッシュ {}）がサマリー（グロス {}・純キャッシュ {}）と整合しないため確定できません。",
+                            format_money(legs_gross, ccy),
+                            format_signed_money(legs_net, ccy),
+                            format_money(fs.gross_transfer_reporting, ccy),
+                            format_signed_money(fs.net_cash_delta_reporting, ccy)
+                        )
+                    } else {
+                        format!(
+                            "Per-account leg totals (gross {}, net cash {}) do not reconcile with portfolio summary (gross {}, net cash {}); blocked before confirmation.",
+                            format_money(legs_gross, ccy),
+                            format_signed_money(legs_net, ccy),
+                            format_money(fs.gross_transfer_reporting, ccy),
+                            format_signed_money(fs.net_cash_delta_reporting, ccy)
+                        )
+                    });
+                }
+            }
+        }
+
         let fee_pct_of_nav = if nav_ccy_val > 0.0 {
             total_fee_rep / nav_ccy_val
         } else {
@@ -5095,4 +5322,214 @@ fn build_sizing_markdown(
     }
 
     (headline, md)
+}
+
+/// Outcome of exact bounded multi-account share-supply reachability check.
+#[derive(Debug, Clone)]
+pub enum AccountStepSupplyCheck {
+    ExactReachable {
+        split: Vec<(String, f64)>,
+    },
+    InsufficientUnlocked {
+        total_unlocked: f64,
+    },
+    StepGridUnreachable {
+        total_unlocked: f64,
+        nearest_reachable: Vec<f64>,
+        step_summary: String,
+    },
+    SearchIncomplete {
+        total_unlocked: f64,
+    },
+}
+
+fn gcd_u64_supply(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// Shared exact bounded subset-sum reachability check for multi-account share supply under
+/// per-account unlocked ceilings and step/lot granularities. Used by both read-only inventory
+/// follow-ups (`ExplainAccountInventory`) and explicit share-trim edits (`EditPosition`).
+pub fn check_accounts_can_supply_shares(
+    accounts: &[(String, f64, f64)],
+    requested_shares: f64,
+) -> AccountStepSupplyCheck {
+    const TICKS_PER_SHARE: f64 = 10_000.0;
+    const MAX_SUPPLY_STATES: usize = 50_000;
+    const MAX_SUPPLY_TRANSITIONS: usize = 500_000;
+
+    let total_unlocked: f64 = accounts.iter().map(|(_, u, _)| u.max(0.0)).sum();
+    if !requested_shares.is_finite() || requested_shares <= 0.0 {
+        return AccountStepSupplyCheck::StepGridUnreachable {
+            total_unlocked,
+            nearest_reachable: Vec::new(),
+            step_summary: String::new(),
+        };
+    }
+    if requested_shares > total_unlocked + 1e-9 {
+        return AccountStepSupplyCheck::InsufficientUnlocked { total_unlocked };
+    }
+
+    let mut active: Vec<(String, f64, f64, u64, usize)> = Vec::new();
+    let mut step_parts: Vec<String> = Vec::new();
+    let mut step_gcd: u64 = 0;
+
+    for (label, unlocked_raw, step_raw) in accounts {
+        let unlocked = unlocked_raw.max(0.0);
+        let step = step_raw.max(1e-4);
+        let max_k = ((unlocked / step) + 1e-9).floor().max(0.0) as usize;
+        if max_k == 0 {
+            continue;
+        }
+        let step_ticks = (step * TICKS_PER_SHARE).round().max(1.0) as u64;
+        step_gcd = if step_gcd == 0 {
+            step_ticks
+        } else {
+            gcd_u64_supply(step_gcd, step_ticks)
+        };
+        let step_fmt = if (step - step.round()).abs() < 1e-6 {
+            format!("{step:.0}")
+        } else {
+            format!("{step:.2}")
+        };
+        let cap_sh = (max_k as f64) * step;
+        let cap_fmt = if (cap_sh - cap_sh.round()).abs() < 1e-6 {
+            format!("{cap_sh:.0}")
+        } else {
+            format!("{cap_sh:.2}")
+        };
+        step_parts.push(format!("{label}: step {step_fmt} (max {cap_fmt})"));
+        active.push((label.clone(), unlocked, step, step_ticks, max_k));
+    }
+
+    let step_summary = if step_parts.is_empty() {
+        "no eligible account can supply a full step".to_string()
+    } else {
+        step_parts.join(", ")
+    };
+
+    if active.is_empty() || step_gcd == 0 {
+        return AccountStepSupplyCheck::StepGridUnreachable {
+            total_unlocked,
+            nearest_reachable: Vec::new(),
+            step_summary,
+        };
+    }
+
+    let req_ticks_f = requested_shares * TICKS_PER_SHARE;
+    let req_ticks_exact = (req_ticks_f - req_ticks_f.round()).abs() < 1e-3;
+    let req_ticks = req_ticks_f.round().max(0.0) as u64;
+    let exact_divisible = req_ticks_exact && req_ticks.is_multiple_of(step_gcd);
+    let req_units_opt = if exact_divisible {
+        Some((req_ticks / step_gcd) as usize)
+    } else {
+        None
+    };
+
+    let quantum_shares = (step_gcd as f64) / TICKS_PER_SHARE;
+    let max_step_units: usize = active
+        .iter()
+        .map(|(_, _, _, st, _)| (st / step_gcd) as usize)
+        .max()
+        .unwrap_or(1);
+    let total_supply_units: usize = active
+        .iter()
+        .map(|(_, _, _, st, mk)| ((st / step_gcd) as usize).saturating_mul(*mk))
+        .sum();
+    let req_ceil_units = req_ticks.div_ceil(step_gcd) as usize;
+    let cap_units = total_supply_units.min(req_ceil_units.saturating_add(max_step_units));
+
+    if cap_units > MAX_SUPPLY_STATES {
+        return AccountStepSupplyCheck::SearchIncomplete { total_unlocked };
+    }
+
+    // dp[u] = Some((account_idx_used, k_taken, prev_u))
+    let mut dp: Vec<Option<(usize, usize, usize)>> = vec![None; cap_units + 1];
+    dp[0] = Some((usize::MAX, 0, 0));
+    let mut transitions: usize = 0;
+
+    for (ai, (_, _, _, st, max_k)) in active.iter().enumerate() {
+        let u_step = (st / step_gcd) as usize;
+        if u_step == 0 || *max_k == 0 {
+            continue;
+        }
+        let mut next_dp = dp.clone();
+        for (u, state) in dp.iter().enumerate() {
+            if state.is_none() {
+                continue;
+            }
+            for k in 1..=*max_k {
+                transitions += 1;
+                if transitions > MAX_SUPPLY_TRANSITIONS {
+                    return AccountStepSupplyCheck::SearchIncomplete { total_unlocked };
+                }
+                let nu = u.saturating_add(k.saturating_mul(u_step));
+                if nu > cap_units {
+                    break;
+                }
+                if next_dp[nu].is_none() {
+                    next_dp[nu] = Some((ai, k, u));
+                }
+            }
+        }
+        dp = next_dp;
+    }
+
+    if let Some(target_u) = req_units_opt {
+        if target_u <= cap_units && dp[target_u].is_some() {
+            let mut per_acct = vec![0.0_f64; active.len()];
+            let mut cur = target_u;
+            while cur > 0 {
+                if let Some((ai, k, prev)) = dp[cur] {
+                    if ai < active.len() {
+                        per_acct[ai] += (k as f64) * active[ai].2;
+                    }
+                    cur = prev;
+                } else {
+                    break;
+                }
+            }
+            let split: Vec<(String, f64)> = active
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (lbl, _, _, _, _))| {
+                    (per_acct[i] > 1e-9).then_some((lbl.clone(), per_acct[i]))
+                })
+                .collect();
+            return AccountStepSupplyCheck::ExactReachable { split };
+        }
+    }
+
+    // Collect nearest strictly-lower (>0) and strictly-higher reachable share counts.
+    let mut lower_near: Option<f64> = None;
+    let mut upper_near: Option<f64> = None;
+    for (u, state) in dp.iter().enumerate().skip(1) {
+        if state.is_none() {
+            continue;
+        }
+        let sh = (u as f64) * quantum_shares;
+        if sh < requested_shares - 1e-6 {
+            lower_near = Some(sh);
+        } else if sh > requested_shares + 1e-6 && upper_near.is_none() {
+            upper_near = Some(sh);
+        }
+    }
+    let mut nearest_reachable = Vec::new();
+    if let Some(lo) = lower_near {
+        nearest_reachable.push(lo);
+    }
+    if let Some(hi) = upper_near {
+        nearest_reachable.push(hi);
+    }
+
+    AccountStepSupplyCheck::StepGridUnreachable {
+        total_unlocked,
+        nearest_reachable,
+        step_summary,
+    }
 }

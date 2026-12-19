@@ -203,13 +203,7 @@ pub fn check_personal_wealth_scope(
 }
 
 fn tool_annotations(title: &str, read_only: bool, destructive: bool, idempotent: bool) -> Value {
-    json!({
-        "title": title,
-        "readOnlyHint": read_only,
-        "destructiveHint": destructive,
-        "idempotentHint": idempotent,
-        "openWorldHint": false,
-    })
+    crate::mcp_common::tool_annotations(title, read_only, destructive, idempotent, false)
 }
 
 fn common_query_props() -> Value {
@@ -743,20 +737,7 @@ pub fn get_personal_wealth_prompt(
     }))
 }
 
-fn tool_ok(summary: String, structured: Value) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": summary }],
-        "structuredContent": structured,
-        "isError": false,
-    })
-}
-
-fn tool_err(msg: String) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": msg }],
-        "isError": true,
-    })
-}
+use crate::mcp_common::{tool_err, tool_ok};
 
 fn api_err_text(err: ApiError) -> String {
     let code = err.code.unwrap_or("error");

@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Extension, State};
 use axum::response::{IntoResponse, Response};
@@ -15,17 +15,18 @@ use nami_core::hashing::default_regression_spec;
 use nami_core::portfolio::{validate_nav, validate_quantities, Portfolio};
 use nami_core::samples::{sample_scenario_by_key, SAMPLE_SCENARIOS};
 use nami_core::schemas::{
-    HorizonPathResponse, HorizonScenarioRunRequest, NarrativeDecompositionRequest,
-    SampleScenarioResponse, ScenarioAdjustRequest, ScenarioReproducibility, ScenarioResult,
-    ScenarioRunRequest, ScenarioRunResponse,
+    HorizonPathResponse, HorizonScenarioRunRequest, NarrativeDecompositionRequest, NarrativeMode,
+    SampleScenarioResponse, ScenarioAdjustRequest, ScenarioExecutionMode, ScenarioReproducibility,
+    ScenarioResult, ScenarioRunRequest, ScenarioRunResponse,
 };
-use nami_core::traits::{NoopProgress, ProgressSink};
+use nami_core::traits::{NoopProgress, ProgressSink, ZeroCallGuardTransport};
 use nami_core::universe::factor_universe_version;
 use nami_core::{NAMI_ENGINE_VERSION, PROMPT_VERSION};
 use nami_llm::{
-    adjust_scenario_shocks, compute_narrative_shapley, compute_scenario_cache_key,
-    default_tactical_horizons, run_horizon_scenario, run_scenario, AdjustScenarioRequest,
-    RunHorizonScenarioRequest, RunScenarioRequest,
+    adjust_scenario_shocks, compute_deterministic_preset_cache_key, compute_narrative_shapley,
+    compute_scenario_cache_key, default_tactical_horizons, run_deterministic_preset_scenario,
+    run_horizon_scenario, run_scenario, AdjustScenarioRequest, GeminiService,
+    RunDeterministicPresetRequest, RunHorizonScenarioRequest, RunScenarioRequest,
 };
 
 use crate::context::RequestContext;
@@ -150,6 +151,20 @@ fn reject_visitor_admin_fields(body: &ScenarioRunRequest, mode: &str) -> Result<
 }
 
 fn resolve_scenario_text(body: &ScenarioRunRequest, mode: &str) -> Result<String, ApiError> {
+    if body.execution_mode == ScenarioExecutionMode::DeterministicPreset {
+        let Some(key) = body.sample_scenario_key.as_deref() else {
+            return Err(ApiError::unprocessable(
+                "Deterministic fixed-shock replay ($0 / no AI) requires selecting a curated preset scenario. Choose a preset or switch to an explicit AI-grounded run for custom text.",
+            ));
+        };
+        let Some(sample) = sample_scenario_by_key(key) else {
+            return Err(ApiError::unprocessable(format!(
+                "Unknown deterministic preset '{key}'. Select a curated preset or run an explicit AI-grounded scenario."
+            )));
+        };
+        return validate_scenario_text(sample.text);
+    }
+
     let text = body.scenario_text.as_deref().unwrap_or("").trim();
     if mode == "visitor" {
         if !text.is_empty() {
@@ -232,6 +247,8 @@ async fn resolve_mtm_and_portfolio(
         }
     }
 
+    let effective_privacy_mode =
+        body.privacy_mode || (mode == "admin" && state.config.default_privacy_mode);
     if let Some(gid) = body
         .group_id
         .as_deref()
@@ -258,7 +275,7 @@ async fn resolve_mtm_and_portfolio(
             &val,
             body.benchmark.clone().or(resolved.benchmark),
         )?;
-        if body.privacy_mode {
+        if effective_privacy_mode {
             p.name = "Private Portfolio".to_string();
             p.description = "Anonymized portfolio weights".to_string();
         }
@@ -279,7 +296,56 @@ async fn resolve_mtm_and_portfolio(
         if mode == "visitor" {
             return Err(ApiError::forbidden("Saved portfolios require admin mode."));
         }
-        let saved = resolve_saved_portfolio(state, saved_id).await?;
+        // Multi-asset saved portfolios storing structured `positions` (Phase 70+) are valued via
+        // the shared MTM engine so both metered AI runs and deterministic fixed-shock replays work
+        // identically to groups and horizons without requiring legacy `position_quantities`.
+        if let Some(rec) = state
+            .store
+            .get_portfolio(saved_id)
+            .await
+            .map_err(crate::routes::map_store_error)?
+        {
+            if !rec.positions.is_empty() {
+                let sel = nami_core::wealth::UnifiedPortfolioSelector {
+                    portfolio_id: Some(rec.id.clone()),
+                    reporting_currency: body
+                        .reporting_currency
+                        .clone()
+                        .or_else(|| rec.reporting_currency.clone()),
+                    as_of_date: body.as_of_date,
+                    include_proxies: true,
+                    ..Default::default()
+                };
+                let (resolved, val) = crate::wealth_service::evaluate_selector_mtm(
+                    state,
+                    &sel,
+                    std::collections::HashMap::new(),
+                )
+                .await?;
+                let mut p =
+                    crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark)?;
+                if let Some(bm) = body.benchmark.clone() {
+                    p.benchmark = Some(bm);
+                }
+                if effective_privacy_mode {
+                    p.name = "Portfolio (Private)".to_string();
+                    p.description.clear();
+                }
+                return Ok(ResolvedMtmPortfolio {
+                    quantities: None,
+                    nav: Some(val.nav),
+                    currency: Some(val.reporting_currency),
+                    benchmark: p.benchmark.clone(),
+                    portfolio: p,
+                    portfolio_key: format!("saved:{}", rec.id),
+                });
+            }
+        }
+        let mut saved = resolve_saved_portfolio(state, saved_id).await?;
+        if effective_privacy_mode {
+            saved.portfolio.name = "Portfolio (Private)".to_string();
+            saved.portfolio.description.clear();
+        }
         let benchmark = body
             .benchmark
             .clone()
@@ -356,19 +422,22 @@ async fn resolve_mtm_and_portfolio(
             .iter()
             .map(|(t, &q)| (t.clone(), q / total))
             .collect();
-        let name = body
-            .portfolio_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Custom (MTM)")
-            .to_string();
-        let mtm_portfolio = Portfolio::new(
-            name,
-            "User mark-to-market portfolio (share quantities)",
-            provisional,
-            None,
-        )
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        let name = if effective_privacy_mode {
+            "Portfolio (Private)".to_string()
+        } else {
+            body.portfolio_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Custom (MTM)")
+                .to_string()
+        };
+        let desc = if effective_privacy_mode {
+            ""
+        } else {
+            "User mark-to-market portfolio (share quantities)"
+        };
+        let mtm_portfolio = Portfolio::new(name, desc, provisional, None)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
         return Ok(ResolvedMtmPortfolio {
             quantities: Some(quantities),
             nav: None,
@@ -455,7 +524,11 @@ pub fn build_reproducibility(
     effective_as_of: NaiveDate,
 ) -> nami_core::errors::Result<ScenarioReproducibility> {
     Ok(ScenarioReproducibility {
-        model_id: config.vertex_model_id.clone(),
+        model_id: if result.narrative_mode == NarrativeMode::DeterministicPreset {
+            "deterministic-fixed-shock".to_string()
+        } else {
+            config.vertex_model_id.clone()
+        },
         prompt_version: PROMPT_VERSION.to_string(),
         factor_universe_version: factor_universe_version().to_string(),
         events_version: events_version()?.to_string(),
@@ -510,6 +583,68 @@ pub async fn run_scenario_handler(
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
     let resolved = validate_and_resolve_run(&state, &headers, &ctx, &body).await?;
+
+    if body.execution_mode == ScenarioExecutionMode::DeterministicPreset {
+        let preset_key = body.sample_scenario_key.clone().ok_or_else(|| {
+            ApiError::unprocessable(
+                "Deterministic fixed-shock replay requires a curated sample_scenario_key.",
+            )
+        })?;
+        let flight_key = compute_deterministic_preset_cache_key(
+            &preset_key,
+            &resolved.portfolio_key,
+            &resolved.portfolio.holdings,
+            &state.config,
+            resolved.requested_as_of,
+            resolved.quantities.as_ref(),
+            body.language,
+        )
+        .map_err(map_run_error)?;
+        let det_req = RunDeterministicPresetRequest {
+            sample_scenario_key: preset_key.clone(),
+            portfolio: resolved.portfolio.clone(),
+            portfolio_key: resolved.portfolio_key.clone(),
+            market_date: resolved.requested_as_of,
+            position_quantities: resolved.quantities.clone(),
+            portfolio_nav: resolved.nav,
+            reporting_currency: resolved.currency.clone(),
+            benchmark: resolved.benchmark.clone(),
+            language: body.language,
+            skip_cache: false,
+        };
+        let progress = CacheHitContextSink { ctx };
+        let result = {
+            let _guard = state.deps.single_flight.acquire(&flight_key).await;
+            run_deterministic_preset_scenario(&state.deps, &det_req, &progress).await
+        }
+        .map_err(map_run_error)?;
+        let cache_key = compute_deterministic_preset_cache_key(
+            &preset_key,
+            &resolved.portfolio_key,
+            &resolved.portfolio.holdings,
+            &state.config,
+            Some(result.market_date),
+            resolved.quantities.as_ref(),
+            body.language,
+        )
+        .map_err(map_run_error)?;
+        let mut reproducibility = build_reproducibility(
+            &state.config,
+            &result,
+            &resolved.portfolio_key,
+            result.requested_as_of_date.unwrap_or(result.market_date),
+            result.market_date,
+        )
+        .map_err(map_run_error)?;
+        reproducibility.privacy_mode = body.privacy_mode;
+        let analog_events = cached_analog_events().map_err(map_run_error)?.clone();
+        return Ok(Json(ScenarioRunResponse {
+            result,
+            analog_events,
+            cache_key: Some(cache_key),
+            reproducibility: Some(reproducibility),
+        }));
+    }
 
     let (gemini, _telemetry) = state.metered_gemini().await?;
 
@@ -588,6 +723,106 @@ pub async fn run_scenario_stream(
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
     let resolved = validate_and_resolve_run(&state, &headers, &ctx, &body).await?;
+
+    if body.execution_mode == ScenarioExecutionMode::DeterministicPreset {
+        let preset_key = body.sample_scenario_key.clone().ok_or_else(|| {
+            ApiError::unprocessable(
+                "Deterministic fixed-shock replay requires a curated sample_scenario_key.",
+            )
+        })?;
+        let (tx, rx) = sse_channel();
+        let deps = state.deps.clone();
+        let config = state.config.clone();
+        let language = body.language;
+        let privacy_mode = body.privacy_mode;
+        let benchmark = resolved.benchmark.clone();
+
+        tokio::spawn(async move {
+            let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
+            let outcome: nami_core::errors::Result<ScenarioRunResponse> = async {
+                let flight_key = compute_deterministic_preset_cache_key(
+                    &preset_key,
+                    &resolved.portfolio_key,
+                    &resolved.portfolio.holdings,
+                    &config,
+                    resolved.requested_as_of,
+                    resolved.quantities.as_ref(),
+                    language,
+                )?;
+                let det_req = RunDeterministicPresetRequest {
+                    sample_scenario_key: preset_key.clone(),
+                    portfolio: resolved.portfolio.clone(),
+                    portfolio_key: resolved.portfolio_key.clone(),
+                    market_date: resolved.requested_as_of,
+                    position_quantities: resolved.quantities.clone(),
+                    portfolio_nav: resolved.nav,
+                    reporting_currency: resolved.currency.clone(),
+                    benchmark,
+                    language,
+                    skip_cache: false,
+                };
+                let result = {
+                    let _guard = deps.single_flight.acquire(&flight_key).await;
+                    run_deterministic_preset_scenario(&deps, &det_req, &sink).await?
+                };
+                let cache_key = if resolved.requested_as_of == Some(result.market_date) {
+                    flight_key
+                } else {
+                    compute_deterministic_preset_cache_key(
+                        &preset_key,
+                        &resolved.portfolio_key,
+                        &resolved.portfolio.holdings,
+                        &config,
+                        Some(result.market_date),
+                        resolved.quantities.as_ref(),
+                        language,
+                    )?
+                };
+                let mut reproducibility = build_reproducibility(
+                    &config,
+                    &result,
+                    &resolved.portfolio_key,
+                    result.requested_as_of_date.unwrap_or(result.market_date),
+                    result.market_date,
+                )?;
+                reproducibility.privacy_mode = privacy_mode;
+                Ok(ScenarioRunResponse {
+                    result,
+                    analog_events: cached_analog_events()?.clone(),
+                    cache_key: Some(cache_key),
+                    reproducibility: Some(reproducibility),
+                })
+            }
+            .await;
+
+            match outcome {
+                Ok(resp) => match serde_json::to_value(resp) {
+                    Ok(result) => {
+                        let _ = tx.send(SseEvent::Done { result }).await;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(SseEvent::Error {
+                                message: format!("Failed to serialize scenario response: {err}"),
+                                code: None,
+                            })
+                            .await;
+                    }
+                },
+                Err(err) => {
+                    let _ = tx
+                        .send(SseEvent::Error {
+                            message: err.to_string(),
+                            code: err.sse_error_code(),
+                        })
+                        .await;
+                }
+            }
+        });
+
+        return Ok(sse_response_from_rx(rx));
+    }
+
     let (gemini, _telemetry) = state.metered_gemini().await?;
 
     let (tx, rx) = sse_channel();
@@ -719,7 +954,16 @@ pub async fn adjust_shocks(
     state.check_llm_limit(&ctx)?;
     validate_adjust_preconditions(&state, &headers, &ctx, &body)?;
 
-    let (gemini, _telemetry) = state.metered_gemini().await?;
+    let gemini = if body
+        .adjustment_text
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        state.metered_gemini().await?.0
+    } else {
+        GeminiService::new(Arc::new(ZeroCallGuardTransport), &state.config)
+    };
     let adj_req = AdjustScenarioRequest {
         cache_key: body.cache_key.clone(),
         overrides: body.overrides,
@@ -750,7 +994,16 @@ pub async fn adjust_shocks_stream(
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
     validate_adjust_preconditions(&state, &headers, &ctx, &body)?;
-    let (gemini, _telemetry) = state.metered_gemini().await?;
+    let gemini = if body
+        .adjustment_text
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        state.metered_gemini().await?.0
+    } else {
+        GeminiService::new(Arc::new(ZeroCallGuardTransport), &state.config)
+    };
 
     let (tx, rx) = sse_channel();
     let deps = state.deps.clone();

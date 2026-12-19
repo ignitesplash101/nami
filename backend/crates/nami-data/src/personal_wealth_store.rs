@@ -136,6 +136,8 @@ struct DiskSnapshot {
     portfolios: Vec<SavedPortfolioRecord>,
     groups: Vec<PortfolioGroupRecord>,
     pw_docs: Vec<DiskPwEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sizing_previews: Vec<nami_core::analysis::SizingPreviewRecord>,
 }
 
 /// Disposable local file-backed persistence store delegating non-disk state to
@@ -209,14 +211,18 @@ impl FileBackedPersistenceStore {
                 updated_at: entry.updated_at,
             });
         }
-        self.inner
-            .hydrate_local_snapshot(snap.portfolios, snap.groups, hydrated)?;
+        self.inner.hydrate_local_snapshot(
+            snap.portfolios,
+            snap.groups,
+            hydrated,
+            snap.sizing_previews,
+        )?;
         Ok(())
     }
 
     fn flush_to_disk(&self) -> Result<()> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (portfolios, groups, pw_docs) = self.inner.extract_local_snapshot();
+        let (portfolios, groups, pw_docs, sizing_previews) = self.inner.extract_local_snapshot();
         let mut disk_entries = Vec::with_capacity(pw_docs.len());
         for doc in pw_docs {
             let encoded = encode_pw_payload(
@@ -244,6 +250,7 @@ impl FileBackedPersistenceStore {
             portfolios,
             groups,
             pw_docs: disk_entries,
+            sizing_previews,
         };
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -446,6 +453,9 @@ impl PersistenceStore for FileBackedPersistenceStore {
     }
     async fn delete_oauth_client(&self, client_id: &str) -> Result<bool> {
         self.inner.delete_oauth_client(client_id).await
+    }
+    async fn count_oauth_clients(&self) -> Result<usize> {
+        self.inner.count_oauth_clients().await
     }
     async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()> {
         self.inner.save_oauth_code(record).await
@@ -859,6 +869,80 @@ impl PersistenceStore for FileBackedPersistenceStore {
             .delete_analysis_thread(owner_id, analysis_id)
             .await
     }
+
+    async fn list_predictive_stress_runs_with_diagnostics(
+        &self,
+        owner_id: &str,
+        limit: usize,
+    ) -> Result<nami_core::predictive_stress::PredictiveRunHistoryReport> {
+        self.inner
+            .list_predictive_stress_runs_with_diagnostics(owner_id, limit)
+            .await
+    }
+
+    async fn list_raw_predictive_stress_run_docs(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<(String, Value)>> {
+        self.inner
+            .list_raw_predictive_stress_run_docs(owner_id)
+            .await
+    }
+
+    async fn put_raw_predictive_stress_run_doc(&self, id: &str, doc: &Value) -> Result<()> {
+        self.inner.put_raw_predictive_stress_run_doc(id, doc).await
+    }
+
+    async fn save_predictive_run_repair_backup(
+        &self,
+        backup: &nami_core::predictive_stress::PredictiveRunRepairBackup,
+    ) -> Result<String> {
+        self.inner.save_predictive_run_repair_backup(backup).await
+    }
+
+    async fn get_predictive_run_repair_backup(
+        &self,
+        backup_id: &str,
+        owner_id: &str,
+    ) -> Result<Option<nami_core::predictive_stress::PredictiveRunRepairBackup>> {
+        self.inner
+            .get_predictive_run_repair_backup(backup_id, owner_id)
+            .await
+    }
+
+    async fn save_household_migration_backup(
+        &self,
+        backup: &nami_core::wealth::HouseholdMigrationBackup,
+    ) -> Result<String> {
+        self.inner.save_household_migration_backup(backup).await
+    }
+
+    async fn get_household_migration_backup(
+        &self,
+        backup_id: &str,
+    ) -> Result<Option<nami_core::wealth::HouseholdMigrationBackup>> {
+        self.inner.get_household_migration_backup(backup_id).await
+    }
+
+    async fn save_sizing_preview(
+        &self,
+        record: &nami_core::analysis::SizingPreviewRecord,
+    ) -> Result<()> {
+        self.inner.save_sizing_preview(record).await?;
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.flush_to_disk())
+            .await
+            .map_err(|e| NamiError::Internal(format!("Local store flush join error: {e}")))??;
+        Ok(())
+    }
+
+    async fn get_sizing_preview(
+        &self,
+        owner_id: &str,
+        preview_id: &str,
+    ) -> Result<Option<nami_core::analysis::SizingPreviewRecord>> {
+        self.inner.get_sizing_preview(owner_id, preview_id).await
+    }
 }
 
 #[cfg(test)]
@@ -958,6 +1042,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(restored.total_restored, 1);
+
+        // Sizing previews must also survive local store restarts.
+        let preview = nami_core::analysis::SizingPreviewRecord {
+            preview_id: "prev_restart_1".to_string(),
+            preview_digest: "digest_restart_1".to_string(),
+            owner_id: "admin".to_string(),
+            analysis_id: "an_restart_1".to_string(),
+            comparison_id: "cmp_restart_1".to_string(),
+            settings_version: 1,
+            client_tab_id: None,
+            run_ids: vec!["run_1".to_string()],
+            parent_run_ids: vec!["run_1".to_string()],
+            input_pin_hashes: Default::default(),
+            locked_factors_by_parent: Default::default(),
+            effective_dates_by_parent: Default::default(),
+            ticker: "PLTR".to_string(),
+            proceeds_ticker: "CASH".to_string(),
+            direction: "trim".to_string(),
+            size_value: 29.0,
+            size_unit: "shares".to_string(),
+            size_display: "29 shares".to_string(),
+            exact_holding_fraction: None,
+            proposed_weights: Default::default(),
+            account_legs: Vec::new(),
+            fee_summary: None,
+            predicted_effects_by_parent: Default::default(),
+            confirmable: true,
+            blocked_reason: None,
+            sizing_request: Default::default(),
+            multi_market_offer: None,
+            created_at: Utc::now(),
+            expires_at: Utc::now() + chrono::Duration::minutes(30),
+            currency: Some("SGD".to_string()),
+            account_plan_digest: Some("plan_1".to_string()),
+            fx_rates_to_preview_ccy: Default::default(),
+        };
+        reopened.save_sizing_preview(&preview).await.unwrap();
+        let reopened_again = FileBackedPersistenceStore::open(
+            &file,
+            Some(FieldCipher::from_encoded_key(hex_key).unwrap()),
+        )
+        .unwrap();
+        let loaded_preview = reopened_again
+            .get_sizing_preview("admin", "prev_restart_1")
+            .await
+            .unwrap()
+            .expect("sizing preview survives restart");
+        assert_eq!(loaded_preview.owner_id, "admin");
+        assert_eq!(loaded_preview.ticker, "PLTR");
+        assert_eq!(loaded_preview.size_value, 29.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -482,6 +482,8 @@ export interface RunScenarioPayload {
   benchmark?: string;
   // Output language for LLM narrative / reasoning ("en" | "ja").
   language?: SupportedLanguage;
+  // Explicit execution mode: "deterministic_preset" guarantees zero upstream AI calls on server.
+  execution_mode?: "metered_ai" | "deterministic_preset";
 }
 
 export function runScenario(payload: RunScenarioPayload): Promise<ScenarioRunResponse> {

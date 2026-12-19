@@ -3,16 +3,13 @@ import {
   buildReadout,
   formatCurrency,
   formatPercent,
+  signedPercent,
   formatSignedCurrency
 } from "../charts";
 import { GLOSSARY } from "../copy/glossary";
 import { InfoTip } from "../copy/InfoTip";
 import { useLanguage } from "../i18n";
 import type { AttributionMethod, FactorMetadataMap, ScenarioResult } from "../types";
-
-function signedPercent(value: number): string {
-  return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
-}
 
 export const ScenarioReadout = memo(function ScenarioReadout({
   result,
@@ -74,7 +71,14 @@ export const ScenarioReadout = memo(function ScenarioReadout({
       className={`scenario-readout ${toneClass}`}
       aria-label={lang === "ja" ? "影響サマリー" : "Impact summary"}
     >
-      <p className="readout-eyebrow">{t("Impact summary")}</p>
+      <p className="readout-eyebrow">
+        {t("Impact summary")}
+        {result.narrative_mode === "deterministic_preset" ? (
+          <span className="meta-pill" data-testid="result-execution-mode-pill" style={{ marginLeft: 8 }}>
+            {lang === "ja" ? "$0 · 固定ショック試算（AI不使用）" : "$0 · Fixed-shock replay (no AI)"}
+          </span>
+        ) : null}
+      </p>
       <p className="readout-headline">{headline}</p>
       <div className="readout-body">
         <div className="readout-hero">

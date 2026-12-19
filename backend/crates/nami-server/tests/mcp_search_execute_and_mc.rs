@@ -1,0 +1,746 @@
+//! End-to-end integration tests for:
+//! 1. Token-efficient Search + Execute MCP Gateway (`compact` vs `full` mode, `/mcp/compact`,
+//!    `/mcp/full`, `?mode=compact`, `nami_search`, `nami_execute` multi-step pipelines with
+//!    `$step.path` binding, `return:false` intermediate suppression, `select`/`omit`/`summary`
+//!    output projection, `dry_run`, recursion/forward-ref/paid-AI guards, and per-step OAuth scopes).
+//! 2. General-purpose Institutional Monte Carlo Simulation Engine (`POST /api/portfolios/monte-carlo`
+//!    and MCP `run_monte_carlo` / `nami_execute`), covering all 4 models (`student_t_factor`,
+//!    `gaussian_factor`, `block_bootstrap`, `regime_switching`), CRN Before-vs-After comparison,
+//!    rebalancing, recurring cashflows/depletion, conditional factor shocks, HTTP↔MCP parity,
+//!    MCP Apps `LossDistribution` chart `_meta`, and visitor isolation.
+
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Method, Request, StatusCode};
+use chrono::{Duration as ChronoDuration, NaiveDate};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use nami_core::config::McpToolMode;
+use nami_core::matrix::TimeSeriesMatrix;
+use nami_core::monte_carlo::MONTE_CARLO_SAMPLER_VERSION;
+use nami_core::traits::MarketDataProvider;
+use nami_server::build_router;
+use nami_server::state::AppState;
+
+use common::{
+    build_analysis_test_state, mcp_rpc, mint_admin_cookie, mint_oauth_token_with_scope,
+    CountingNoCallGemini, TEST_HOST,
+};
+
+const PASSCODE: &str = "search-execute-mc-test-passcode";
+
+/// Deterministic zero-network market data provider yielding realistic weekly & daily prices
+/// for every factor and equity ticker with non-collinear variance.
+struct SyntheticMarket;
+
+fn deterministic_series(ticker: &str, dates: &[NaiveDate]) -> Vec<f64> {
+    let seed: u64 = ticker.bytes().fold(1469598103934665603u64, |acc, b| {
+        acc.wrapping_mul(1099511628211) ^ (b as u64)
+    });
+    let beta_mkt = match ticker {
+        "SPY" | "VTI" => 1.0,
+        "NVDA" | "QQQ" | "XLK" | "SMH" => 1.45,
+        "MSFT" => 1.15,
+        "TLT" | "SHY" => -0.25,
+        "GLD" => 0.10,
+        "^VIX" | "VIX" => -2.2,
+        "^TNX" | "TNX" => 0.35,
+        _ => 0.65 + ((seed % 70) as f64) / 100.0,
+    };
+    let phase = ((seed % 360) as f64).to_radians();
+    let freq = 0.13 + ((seed % 19) as f64) * 0.017;
+    let base_price = if ticker.contains("TNX") {
+        4.2
+    } else if ticker.contains("VIX") {
+        17.5
+    } else if ticker.contains("USDJPY") {
+        152.0
+    } else {
+        100.0 + (seed % 150) as f64
+    };
+    let mut price = base_price;
+    let mut out = Vec::with_capacity(dates.len());
+    for (i, _) in dates.iter().enumerate() {
+        let t = i as f64;
+        let mkt_r = 0.0018 + 0.018 * (0.29 * t).sin() + 0.011 * (0.67 * t + 0.4).cos();
+        let idio_r = 0.009 * (freq * t + phase).sin() + 0.006 * (freq * 1.7 * t - phase).cos();
+        if ticker.contains("TNX") {
+            price = (price + (0.04 * mkt_r + 0.05 * idio_r) * 10.0).clamp(1.0, 9.0);
+        } else {
+            let r = (beta_mkt * mkt_r + idio_r).clamp(-0.18, 0.22);
+            price = (price * (1.0 + r)).max(1.0);
+        }
+        out.push(price);
+    }
+    out
+}
+
+#[async_trait]
+impl MarketDataProvider for SyntheticMarket {
+    async fn fetch_weekly_prices(
+        &self,
+        tickers: &[String],
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+        lookback_weeks: Option<usize>,
+    ) -> nami_core::errors::Result<TimeSeriesMatrix> {
+        let n_weeks = lookback_weeks.unwrap_or(156).max(80);
+        let end_d = end.unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 12, 14).unwrap());
+        let start_d = start.unwrap_or_else(|| end_d - ChronoDuration::weeks(n_weeks as i64));
+        let mut dates = Vec::with_capacity(n_weeks + 2);
+        let mut cur = start_d;
+        while cur < end_d {
+            dates.push(cur);
+            cur += ChronoDuration::weeks(1);
+        }
+        let cols: Vec<Vec<f64>> = tickers
+            .iter()
+            .map(|t| deterministic_series(t, &dates))
+            .collect();
+        let mut rows = Vec::with_capacity(dates.len());
+        for r in 0..dates.len() {
+            rows.push(cols.iter().map(|c| c[r]).collect());
+        }
+        Ok(TimeSeriesMatrix {
+            dates,
+            columns: tickers.to_vec(),
+            rows,
+        })
+    }
+
+    async fn fetch_daily_prices(
+        &self,
+        tickers: &[String],
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+        lookback_days: Option<usize>,
+        _auto_adjust: bool,
+    ) -> nami_core::errors::Result<TimeSeriesMatrix> {
+        let n_days = lookback_days.unwrap_or(30).max(10);
+        let end_d = end.unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 12, 12).unwrap());
+        let start_d = start.unwrap_or_else(|| end_d - ChronoDuration::days(n_days as i64));
+        let mut dates = Vec::new();
+        let mut cur = start_d;
+        while cur < end_d {
+            dates.push(cur);
+            cur += ChronoDuration::days(1);
+        }
+        let cols: Vec<Vec<f64>> = tickers
+            .iter()
+            .map(|t| deterministic_series(t, &dates))
+            .collect();
+        let mut rows = Vec::with_capacity(dates.len());
+        for r in 0..dates.len() {
+            rows.push(cols.iter().map(|c| c[r]).collect());
+        }
+        Ok(TimeSeriesMatrix {
+            dates,
+            columns: tickers.to_vec(),
+            rows,
+        })
+    }
+}
+
+fn make_test_state(
+    mode: McpToolMode,
+    predictive: bool,
+    interactive: bool,
+    api_key: Option<&str>,
+) -> (AppState, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gemini = Arc::new(CountingNoCallGemini {
+        calls: Arc::clone(&calls),
+    });
+    let mut state = build_analysis_test_state(Arc::new(SyntheticMarket), gemini, PASSCODE);
+    state.config.mcp_tool_mode = mode;
+    state.config.predictive_stress_enabled = predictive;
+    state.config.interactive_analysis_enabled = interactive;
+    state.config.personal_wealth_enabled = false;
+    state.config.mcp_api_key = api_key.map(str::to_string);
+    (state, calls)
+}
+
+async fn http_json(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    auth_header: Option<&str>,
+    cookie: Option<&str>,
+    extra_header: Option<(&str, &str)>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, TEST_HOST)
+        .header(header::ORIGIN, format!("https://{TEST_HOST}"));
+    if let Some(auth) = auth_header {
+        b = b.header(header::AUTHORIZATION, auth);
+    }
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    if let Some((hk, hv)) = extra_header {
+        b = b.header(hk, hv);
+    }
+    let req = if let Some(json_body) = body {
+        b.header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json_body.to_string()))
+            .unwrap()
+    } else {
+        b.body(Body::empty()).unwrap()
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let st = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    (st, val)
+}
+
+async fn seed_saved_portfolio_via_mcp(app: &axum::Router, token: &str) -> String {
+    let created = mcp_rpc(
+        app,
+        token,
+        "tools/call",
+        json!({
+            "name": "create_portfolio",
+            "arguments": {
+                "name": "MCP Test Tech Book",
+                "description": "Synthetic tech portfolio for Search+Execute & Monte Carlo QA",
+                "holdings": { "NVDA": 0.40, "MSFT": 0.35, "VTI": 0.25 },
+                "benchmark": "SPY",
+                "default_nav": 250000.0,
+                "is_default": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(created["isError"], false, "seed failed: {created}");
+    created["structuredContent"]["portfolio"]["id"]
+        .as_str()
+        .or_else(|| created["structuredContent"]["id"].as_str())
+        .expect("saved portfolio id")
+        .to_string()
+}
+
+#[tokio::test]
+async fn compact_vs_full_mcp_modes_token_savings_and_oauth_discovery() {
+    let (state, _) = make_test_state(
+        McpToolMode::Compact,
+        true,
+        true,
+        Some("test-compact-mcp-key"),
+    );
+    let app = build_router(state);
+    let auth = "Bearer test-compact-mcp-key";
+
+    // 1. Default /mcp in compact mode advertises ONLY 2 gateway tools & >90% schema byte reduction.
+    let (st_init, init_compact) = http_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        Some(auth),
+        None,
+        None,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "qa", "version": "1" } }
+        })),
+    )
+    .await;
+    assert_eq!(st_init, StatusCode::OK);
+    let meta = &init_compact["result"]["_meta"];
+    assert_eq!(meta["mcp_tool_mode"], "compact");
+    assert_eq!(meta["advertised_tool_count"], 2);
+    assert_eq!(meta["catalog_operation_count"], 46);
+    assert!(
+        meta["schema_token_savings_pct"].as_f64().unwrap() >= 90.0,
+        "Expected >= 90% token savings, got {meta}"
+    );
+
+    let (st_list, list_compact) = http_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        Some(auth),
+        None,
+        None,
+        Some(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK);
+    let compact_tools = list_compact["result"]["tools"].as_array().unwrap();
+    assert_eq!(compact_tools.len(), 2);
+    assert_eq!(compact_tools[0]["name"], "nami_search");
+    assert_eq!(compact_tools[1]["name"], "nami_execute");
+
+    // 2. Explicit /mcp/full, ?mode=full, and X-Nami-Mcp-Mode: full return all 48 tools.
+    for (uri, hdr) in [
+        ("/mcp/full", None),
+        ("/mcp?mode=full", None),
+        ("/mcp", Some(("x-nami-mcp-mode", "full"))),
+    ] {
+        let (st, body) = http_json(
+            &app,
+            Method::POST,
+            uri,
+            Some(auth),
+            None,
+            hdr,
+            Some(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "failed for {uri}");
+        assert_eq!(
+            body["result"]["tools"].as_array().unwrap().len(),
+            48,
+            "full mode via {uri} must advertise 48 tools"
+        );
+    }
+
+    // 3. Explicit /mcp/compact advertises 2 tools AND RFC 9728 metadata endpoints resolve cleanly.
+    let (st_c, body_c) = http_json(
+        &app,
+        Method::POST,
+        "/mcp/compact",
+        Some(auth),
+        None,
+        None,
+        Some(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK);
+    assert_eq!(body_c["result"]["tools"].as_array().unwrap().len(), 2);
+
+    for well_known in [
+        "/.well-known/oauth-protected-resource/mcp/compact",
+        "/.well-known/oauth-protected-resource/mcp/full",
+    ] {
+        let (st_wk, wk_json) =
+            http_json(&app, Method::GET, well_known, None, None, None, None).await;
+        assert_eq!(st_wk, StatusCode::OK);
+        assert!(wk_json["authorization_servers"].is_array());
+    }
+}
+
+#[tokio::test]
+async fn gateway_search_pipeline_chaining_projection_and_security_guards() {
+    let (state, gemini_calls) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+
+    let full_token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let read_only_token = mint_oauth_token_with_scope(&app, PASSCODE, "portfolio:read").await;
+    let saved_id = seed_saved_portfolio_via_mcp(&app, &full_token).await;
+
+    // 1. nami_search synonym expansion finds run_monte_carlo, keeps compact schema omitted, hides disabled flags
+    let srch = mcp_rpc(
+        &app,
+        &full_token,
+        "tools/call",
+        json!({
+            "name": "nami_search",
+            "arguments": { "query": "mc tail risk", "zero_cost_only": true }
+        }),
+    )
+    .await;
+    let srch_sc = &srch["structuredContent"];
+    let ops = srch_sc["operations"].as_array().unwrap();
+    assert!(!ops.is_empty());
+    assert_eq!(ops[0]["name"], "run_monte_carlo");
+    assert!(
+        ops[0].get("inputSchema").is_none(),
+        "compact search must NOT bloat output with full inputSchema"
+    );
+    assert!(
+        !ops.iter()
+            .any(|o| o["name"] == "run_predictive_stress_baseline"),
+        "disabled predictive tool leaked into nami_search"
+    );
+
+    // 2. On-demand exact schema lookup for run_monte_carlo
+    let schema_res = mcp_rpc(
+        &app,
+        &full_token,
+        "tools/call",
+        json!({
+            "name": "nami_search",
+            "arguments": { "names": ["run_monte_carlo"], "detail": "schema" }
+        }),
+    )
+    .await;
+    let sc_ops = schema_res["structuredContent"]["operations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(sc_ops.len(), 1);
+    assert_eq!(sc_ops[0]["name"], "run_monte_carlo");
+    assert!(sc_ops[0]["inputSchema"]["properties"]["model"].is_object());
+
+    // 3. Workflows discovery returns multi-step recipes
+    let wf_res = mcp_rpc(
+        &app,
+        &full_token,
+        "tools/call",
+        json!({
+            "name": "nami_search",
+            "arguments": { "category": "workflows" }
+        }),
+    )
+    .await;
+    assert!(
+        wf_res["structuredContent"]["workflows"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 4
+    );
+
+    // 4. Multi-step pipeline in ONE round-trip:
+    //    Step 1: list_portfolios (return: false -> 0 output tokens)
+    //    Step 2: optimize_portfolio using $books.saved_portfolios[0].id
+    //    Step 3: run_monte_carlo comparing saved portfolio vs $opt.target_weights on identical CRN paths!
+    let pipe = mcp_rpc(
+        &app,
+        &full_token,
+        "tools/call",
+        json!({
+            "name": "nami_execute",
+            "arguments": {
+                "steps": [
+                    {
+                        "id": "books",
+                        "tool": "list_portfolios",
+                        "arguments": { "include_samples": false },
+                        "return": false
+                    },
+                    {
+                        "id": "opt",
+                        "tool": "optimize_portfolio",
+                        "arguments": {
+                            "portfolio_id": "$books.saved_portfolios[0].id",
+                            "goal": "min_volatility",
+                            "max_turnover": 0.40,
+                            "include_frontier": false
+                        },
+                        "select": ["goal", "optimized.holdings"]
+                    },
+                    {
+                        "id": "mc",
+                        "tool": "run_monte_carlo",
+                        "arguments": {
+                            "portfolio_id": "$books.saved_portfolios[0].id",
+                            "compare_portfolio_holdings": "$opt.optimized.holdings",
+                            "compare_label": "Min-Vol Target",
+                            "model": "student_t_factor",
+                            "horizon_weeks": 26,
+                            "num_paths": 500,
+                            "seed": 77,
+                            "target_returns": [-0.15, 0.0, 0.10]
+                        },
+                        "select": [
+                            "portfolio_name",
+                            "distribution.p50_return",
+                            "distribution.es_99_pct",
+                            "drawdowns.max_drawdown_p95",
+                            "comparison.delta_es_99_pct",
+                            "comparison.prob_compare_outperforms"
+                        ]
+                    }
+                ],
+                "output": { "mode": "compact" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(pipe["isError"], false, "pipeline failed: {pipe}");
+    let psc = &pipe["structuredContent"];
+    assert_eq!(psc["pipeline_steps"], 3);
+    assert_eq!(psc["returned_steps"], 2);
+    assert!(
+        psc["results"].get("books").is_none(),
+        "return:false step must not consume output tokens"
+    );
+    assert_eq!(psc["results"]["mc"]["portfolio_name"], "MCP Test Tech Book");
+    assert!(psc["results"]["mc"]["comparison.delta_es_99_pct"].is_number());
+    assert!(psc["results"]["mc"]["comparison.prob_compare_outperforms"].is_number());
+    let eff = &psc["_token_efficiency"];
+    assert!(
+        eff["reduction_pct"].as_f64().unwrap() > 50.0,
+        "Expected >50% response byte reduction via suppression+select, got {eff}"
+    );
+    assert_eq!(
+        pipe["_meta"]["chart_spec"]["chart_type"],
+        "loss_distribution"
+    );
+
+    // 5. dry_run validates pipeline without executing
+    let dry = mcp_rpc(
+        &app,
+        &read_only_token,
+        "tools/call",
+        json!({
+            "name": "nami_execute",
+            "arguments": {
+                "dry_run": true,
+                "steps": [
+                    { "id": "b", "tool": "list_portfolios", "arguments": {} },
+                    { "id": "m", "tool": "run_monte_carlo", "arguments": { "portfolio_id": "$b.saved_portfolios[0].id", "num_paths": 200 } }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(dry["isError"], false);
+    assert_eq!(dry["structuredContent"]["dry_run"], true);
+    assert_eq!(dry["structuredContent"]["authorized"], false);
+    assert_eq!(dry["structuredContent"]["steps"][0]["authorized"], true);
+    assert_eq!(dry["structuredContent"]["steps"][1]["authorized"], false);
+
+    // 6. Security guards:
+    // (a) Read-only OAuth token denied on run_monte_carlo inside nami_execute
+    let scope_denied = mcp_rpc(
+        &app,
+        &read_only_token,
+        "tools/call",
+        json!({
+            "name": "nami_execute",
+            "arguments": {
+                "tool": "run_monte_carlo",
+                "arguments": { "portfolio_id": saved_id, "num_paths": 200 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(scope_denied["isError"], true);
+    assert!(scope_denied["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("analytics:run"));
+
+    // (b) Recursive nami_execute rejected
+    let rec_denied = mcp_rpc(
+        &app,
+        &full_token,
+        "tools/call",
+        json!({
+            "name": "nami_execute",
+            "arguments": { "tool": "nami_execute", "arguments": { "tool": "list_portfolios" } }
+        }),
+    )
+    .await;
+    assert_eq!(rec_denied["isError"], true);
+
+    // (c) Paid AI operation inside multi-step pipeline blocked unless allow_paid_steps=true
+    let paid_blocked = mcp_rpc(
+        &app,
+        &full_token,
+        "tools/call",
+        json!({
+            "name": "nami_execute",
+            "arguments": {
+                "steps": [
+                    { "id": "b", "tool": "list_portfolios", "arguments": {} },
+                    { "id": "s", "tool": "run_stress_scenario", "arguments": { "portfolio_id": "$b.saved_portfolios[0].id", "scenario_text": "Sudden global tariff escalation and rate spike" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(paid_blocked["isError"], true);
+    assert!(paid_blocked["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("allow_paid_steps=true"));
+
+    // (d) Forward reference rejected
+    let fwd_ref = mcp_rpc(
+        &app,
+        &full_token,
+        "tools/call",
+        json!({
+            "name": "nami_execute",
+            "arguments": {
+                "steps": [
+                    { "id": "first", "tool": "get_portfolio", "arguments": { "portfolio_id": "$second.saved_portfolios[0].id" } },
+                    { "id": "second", "tool": "list_portfolios", "arguments": {} }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(fwd_ref["isError"], true);
+
+    assert_eq!(gemini_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn monte_carlo_http_and_mcp_parity_visitor_isolation_and_all_four_models() {
+    let (state, gemini_calls) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+
+    let cookie = mint_admin_cookie(&app, PASSCODE).await;
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let saved_id = seed_saved_portfolio_via_mcp(&app, &token).await;
+
+    // 1. Visitor isolation on POST /api/portfolios/monte-carlo
+    let (st_custom_vis, _) = http_json(
+        &app,
+        Method::POST,
+        "/api/portfolios/monte-carlo",
+        None,
+        None,
+        None,
+        Some(json!({
+            "portfolio_holdings": { "NVDA": 0.5, "MSFT": 0.5 },
+            "num_paths": 300
+        })),
+    )
+    .await;
+    assert_eq!(st_custom_vis, StatusCode::FORBIDDEN);
+
+    let (st_saved_vis, _) = http_json(
+        &app,
+        Method::POST,
+        "/api/portfolios/monte-carlo",
+        None,
+        None,
+        None,
+        Some(json!({
+            "portfolio_id": saved_id,
+            "num_paths": 300
+        })),
+    )
+    .await;
+    assert_eq!(st_saved_vis, StatusCode::FORBIDDEN);
+
+    let (st_cap_vis, _) = http_json(
+        &app,
+        Method::POST,
+        "/api/portfolios/monte-carlo",
+        None,
+        None,
+        None,
+        Some(json!({
+            "portfolio_key": "us_tech_growth",
+            "num_paths": 20000
+        })),
+    )
+    .await;
+    assert_eq!(st_cap_vis, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Visitor CAN simulate curated sample book within cap
+    let (st_sample_vis, vis_res) = http_json(
+        &app,
+        Method::POST,
+        "/api/portfolios/monte-carlo",
+        None,
+        None,
+        None,
+        Some(json!({
+            "portfolio_key": "us_tech_growth",
+            "horizon_weeks": 26,
+            "num_paths": 300,
+            "seed": 19
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_sample_vis,
+        StatusCode::OK,
+        "visitor sample MC failed: {vis_res}"
+    );
+
+    // 2. Admin HTTP vs direct MCP `run_monte_carlo` exact reproducibility parity
+    let payload = json!({
+        "portfolio_id": saved_id,
+        "model": "regime_switching",
+        "horizon_days": 252,
+        "num_paths": 400,
+        "seed": 2026,
+        "rebalance_frequency": "periodic",
+        "rebalance_every_weeks": 13,
+        "transaction_cost_bps": 10.0,
+        "conditional_factor_shocks": { "SPY": -0.05 },
+        "cashflow": { "periodic_amount": -2000.0, "every_weeks": 4, "annual_inflation_rate": 0.02 },
+        "target_returns": [-0.20, 0.10],
+        "target_wealth_levels": [275000.0]
+    });
+
+    let (st_http, http_res) = http_json(
+        &app,
+        Method::POST,
+        "/api/portfolios/monte-carlo",
+        None,
+        Some(&cookie),
+        None,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(st_http, StatusCode::OK, "HTTP MC failed: {http_res}");
+    assert_eq!(http_res["sampler_version"], MONTE_CARLO_SAMPLER_VERSION);
+    assert_eq!(http_res["horizon_weeks"], 52);
+    assert!(http_res["stress_regime_occupancy"].is_number());
+    assert!(http_res["initial_conditional_shock_pnl"].is_number());
+    assert_eq!(http_res["goal_probabilities"].as_array().unwrap().len(), 3);
+
+    // Direct tools/call STILL works even in compact mode!
+    let mcp_res = mcp_rpc(
+        &app,
+        &token,
+        "tools/call",
+        json!({
+            "name": "run_monte_carlo",
+            "arguments": payload
+        }),
+    )
+    .await;
+    assert_eq!(mcp_res["isError"], false, "MCP MC failed: {mcp_res}");
+    let mcp_sc = &mcp_res["structuredContent"];
+    assert_eq!(
+        http_res["distribution"]["p50_return"],
+        mcp_sc["distribution"]["p50_return"]
+    );
+    assert_eq!(
+        http_res["distribution"]["es_99_pct"],
+        mcp_sc["distribution"]["es_99_pct"]
+    );
+    assert_eq!(
+        http_res["drawdowns"]["max_drawdown_p95"],
+        mcp_sc["drawdowns"]["max_drawdown_p95"]
+    );
+
+    // 3. Block bootstrap model works cleanly via nami_execute in summary mode
+    let boot = mcp_rpc(
+        &app,
+        &token,
+        "tools/call",
+        json!({
+            "name": "nami_execute",
+            "arguments": {
+                "tool": "run_monte_carlo",
+                "arguments": {
+                    "portfolio_id": saved_id,
+                    "model": "block_bootstrap",
+                    "block_weeks": 4,
+                    "horizon_weeks": 26,
+                    "num_paths": 300,
+                    "seed": 11
+                },
+                "output": { "mode": "summary", "include_text": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(boot["isError"], false, "bootstrap MC failed: {boot}");
+    assert_eq!(boot["structuredContent"]["model"], "block_bootstrap");
+    assert!(boot["structuredContent"].get("histogram").is_none());
+    assert!(boot["structuredContent"].get("fan_chart").is_none());
+    assert_eq!(gemini_calls.load(Ordering::SeqCst), 0);
+}

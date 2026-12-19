@@ -1,5 +1,5 @@
-import { act, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { ApiError } from "./api";
 import { BOOT_RETRY_DELAYS_MS } from "./boot";
@@ -79,8 +79,11 @@ async function flushAsyncWork(): Promise<void> {
 }
 
 describe("App bootstrap recovery", () => {
+  beforeAll(async () => {
+    await import("./panels/AdminLibraryArea");
+  });
+
   beforeEach(() => {
-    vi.useFakeTimers();
     for (const mock of Object.values(apiMocks)) mock.mockReset();
     apiMocks.getAccess.mockResolvedValue(access);
     apiMocks.getSamplePortfolios.mockResolvedValue(portfolios);
@@ -117,6 +120,7 @@ describe("App bootstrap recovery", () => {
   });
 
   it("recovers a failed boot on reconnect and ignores reconnects after success", async () => {
+    vi.useFakeTimers();
     const interrupted = new ApiError({
       status: null,
       detail: "Network request failed.",
@@ -166,8 +170,7 @@ describe("App bootstrap recovery", () => {
     await flushAsyncWork();
 
     act(() => screen.getByRole("tab", { name: "Portfolios" }).click());
-    await flushAsyncWork();
-    const deleteButton = screen.getByRole("button", { name: "Delete Quarterly stress" });
+    const deleteButton = await screen.findByRole("button", { name: "Delete Quarterly stress" });
     act(() => deleteButton.click());
 
     expect(screen.getByRole("dialog", { name: "Delete saved scenario" })).toBeInTheDocument();
@@ -187,29 +190,31 @@ describe("App bootstrap recovery", () => {
     view.unmount();
   });
 
-  it("exposes a global Currency Selector Tab with persistence and T-1 FX pill", async () => {
+  it("exposes a unified global Display currency selector with persistence and T-1 FX pill", async () => {
     localStorage.removeItem("nami-currency");
     const view = render(<App />);
     await flushAsyncWork();
 
-    const group = screen.getByRole("radiogroup", { name: "Display currency" });
-    expect(group).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: "USD" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByRole("radio", { name: "JPY" })).not.toBeDisabled();
-    expect(screen.getByRole("radio", { name: "EUR" })).not.toBeDisabled();
-    expect(screen.getByRole("radio", { name: "GBP" })).not.toBeDisabled();
+    const select = screen.getByRole("combobox", { name: "Display currency" }) as HTMLSelectElement;
+    expect(select).toBeInTheDocument();
+    expect(select.value).toBe("USD");
+    for (const code of ["JPY", "EUR", "GBP", "SGD", "HKD"]) {
+      const opt = Array.from(select.options).find((o) => o.value === code);
+      expect(opt).toBeDefined();
+      expect(opt?.disabled).toBe(false);
+    }
 
-    act(() => screen.getByRole("radio", { name: "JPY" }).click());
-    expect(screen.getByRole("radio", { name: "JPY" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.change(select, { target: { value: "JPY" } });
+    expect(select.value).toBe("JPY");
     expect(localStorage.getItem("nami-currency")).toBe("JPY");
     expect(screen.getByText("USD/JPY 154.25")).toBeInTheDocument();
 
-    act(() => screen.getByRole("radio", { name: "EUR" }).click());
+    fireEvent.change(select, { target: { value: "EUR" } });
     expect(localStorage.getItem("nami-currency")).toBe("EUR");
     expect(screen.getByText("EUR/USD 1.080")).toBeInTheDocument();
 
     for (const [code, quote] of [["SGD", "USD/SGD 1.3176"], ["HKD", "USD/HKD 7.7831"]] as const) {
-      act(() => screen.getByRole("radio", { name: code }).click());
+      fireEvent.change(select, { target: { value: code } });
       expect(screen.getByText(quote)).toBeInTheDocument();
       expect(localStorage.getItem("nami-currency")).toBe(code);
     }

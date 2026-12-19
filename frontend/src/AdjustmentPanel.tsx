@@ -236,13 +236,20 @@ export function AdjustmentPanel({
           }
           disabled={isAdjusting}
         />
-        <button
-          className="ghost-button"
-          onClick={applyPrompt}
-          disabled={isAdjusting || !adjustmentText.trim()}
-        >
-          {lang === "ja" ? "調整を適用" : "Apply adjustment"}
-        </button>
+        <div className="button-row adjust-prompt-actions">
+          <button
+            className="ghost-button"
+            onClick={applyPrompt}
+            disabled={isAdjusting || !adjustmentText.trim()}
+          >
+            {lang === "ja" ? "調整を適用" : "Apply adjustment"}
+          </button>
+          <span className="meta-pill" data-testid="adjust-nl-cost-disclosure">
+            {lang === "ja"
+              ? "サービスAI利用 · 利用者課金なし"
+              : "Uses service AI · no end-user charge"}
+          </span>
+        </div>
       </div>
 
       {preview.editedCount > 0 ? (
@@ -280,6 +287,9 @@ export function AdjustmentPanel({
         <button className="ghost-button" onClick={resetAll} disabled={isAdjusting}>
           {lang === "ja" ? "正規値に戻す" : "Reset to canonical"}
         </button>
+        <span className="meta-pill" data-testid="adjust-manual-cost-disclosure">
+          {lang === "ja" ? "$0 · AI不使用（エンジン再計算）" : "$0 · No AI (engine recalculate)"}
+        </span>
         {changedFromCanonical > 0 ? (
           <span className="muted adjust-changed-count">
             {lang === "ja"

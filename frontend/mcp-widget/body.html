@@ -1,0 +1,58 @@
+<div class="card" id="app" role="region" aria-label="Nami interactive portfolio chart">
+  <div class="head">
+    <div>
+      <h1 class="title" id="chart-title">Nami Interactive Analysis</h1>
+      <p class="subtitle" id="chart-subtitle">Waiting for chart specification...</p>
+    </div>
+    <div class="toolbar">
+      <select id="ccy-select" aria-label="Display currency">
+        <option value="">Pinned CCY</option>
+        <option value="USD">USD</option>
+        <option value="JPY">JPY</option>
+        <option value="SGD">SGD</option>
+        <option value="HKD">HKD</option>
+        <option value="EUR">EUR</option>
+        <option value="GBP">GBP</option>
+        <option value="CAD">CAD</option>
+        <option value="AUD">AUD</option>
+        <option value="CHF">CHF</option>
+      </select>
+      <button type="button" id="btn-top5" title="Show Top 5 + Other">Top 5</button>
+      <button type="button" id="btn-table">Table</button>
+      <button type="button" id="btn-png">PNG</button>
+      <button type="button" id="btn-csv">CSV</button>
+      <button type="button" id="btn-expand">Fullscreen</button>
+      <button type="button" id="btn-open" class="primary">Open in Nami</button>
+    </div>
+  </div>
+  <div class="view-tabs hidden" id="view-tabs" role="tablist" aria-label="Chart views"></div>
+  <div class="bridge-hero hidden" id="multi-panel"></div>
+  <div class="bridge-hero hidden" id="bridge-hero"></div>
+  <div class="meta-strip" id="meta-strip"></div>
+  <div class="baseline-note hidden" id="baseline-note"></div>
+  <div class="scale-legend hidden" id="scale-legend"></div>
+  <div class="stage" id="chart-stage"></div>
+  <div class="sel-bar hidden" id="selection-bar" aria-live="polite">
+    <div class="sel-top">
+      <strong id="selection-text"></strong>
+      <div class="toolbar">
+        <button type="button" id="btn-explain-sel" class="primary">Explain</button>
+        <button type="button" id="btn-branch-cell" class="hidden">Branch from cell</button>
+        <button type="button" id="btn-compare-sel">Compare</button>
+        <button type="button" id="btn-review-sel">Check / Quote ($0)</button>
+      </div>
+    </div>
+    <div class="sel-drivers hidden" id="selection-drivers"></div>
+  </div>
+  <details class="details-box hidden" id="assumption-details">
+    <summary id="assumption-summary">Assumption diff &amp; calculation details</summary>
+    <div id="assumption-body"></div>
+  </details>
+  <div class="table-wrap hidden" id="table-wrap"></div>
+  <div class="status-line" id="status-line"></div>
+  <div class="foot">
+    <span id="disclaimer">Hypothetical stress explorer; educational/research use only, not investment advice.</span>
+    <span id="run-ref"></span>
+  </div>
+</div>
+

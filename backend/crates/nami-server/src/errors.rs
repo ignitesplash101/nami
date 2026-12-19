@@ -282,6 +282,16 @@ pub fn map_free_engine_error(err: NamiError) -> ApiError {
     }
 }
 
+/// Map domain errors produced by pure `nami-analysis` engines (`apply_threshold_mutation`,
+/// `compute_comparison_set`, `compute_ordered_comparison`), preserving exact HTTP 400 / 409 codes.
+pub fn map_analysis_error(err: NamiError) -> ApiError {
+    match err {
+        NamiError::Validation(msg) => ApiError::bad_request(msg),
+        NamiError::Conflict(msg) => ApiError::conflict(msg),
+        other => map_run_error(other),
+    }
+}
+
 /// Map persistence-store errors on saved-analytics endpoints: preserves 404/413/422
 /// untouched and converts backend/credential/index errors into coded 503 `unavailable`
 /// with `"Saved-analytics store unavailable: {err}"`.

@@ -14,8 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use chrono::{Duration, NaiveDate, Utc};
 use indexmap::IndexMap;
@@ -83,17 +83,30 @@ impl PrincipalScope {
     }
 }
 
-type RuntimeKey = (usize, String, String, String);
+type RuntimeKey = (u64, String, String, String);
 type CancelRegistry = Mutex<HashMap<RuntimeKey, Arc<AtomicBool>>>;
 type ImportLockRegistry = Mutex<HashMap<RuntimeKey, Arc<tokio::sync::Mutex<()>>>>;
 
 /// Process-local runtime coordination state (job registry, cooperative cancellation flags,
-/// and per-preview atomic apply locks) keyed by store pointer + `(owner_id, household_id, id)`.
-#[derive(Default)]
+/// and per-preview atomic apply locks) keyed by ABA-safe monotonic store ID + `(owner_id, household_id, id)`.
 struct PersonalWealthRuntime {
+    store_ids: Mutex<Vec<(Weak<dyn nami_core::traits::PersistenceStore>, u64)>>,
+    next_store_id: AtomicU64,
     jobs: Mutex<HashMap<RuntimeKey, WealthJobStatusRecord>>,
     cancels: CancelRegistry,
     import_locks: ImportLockRegistry,
+}
+
+impl Default for PersonalWealthRuntime {
+    fn default() -> Self {
+        Self {
+            store_ids: Mutex::new(Vec::new()),
+            next_store_id: AtomicU64::new(1),
+            jobs: Mutex::new(HashMap::new()),
+            cancels: Mutex::new(HashMap::new()),
+            import_locks: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 fn runtime() -> &'static PersonalWealthRuntime {
@@ -101,8 +114,19 @@ fn runtime() -> &'static PersonalWealthRuntime {
     RT.get_or_init(PersonalWealthRuntime::default)
 }
 
-fn store_key(state: &AppState) -> usize {
-    Arc::as_ptr(&state.store) as *const () as usize
+fn store_key(state: &AppState) -> u64 {
+    let rt = runtime();
+    let candidate = Arc::downgrade(&state.store);
+    let mut guard = rt.store_ids.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(weak, _)| weak.strong_count() > 0);
+    for (weak, id) in guard.iter() {
+        if Weak::ptr_eq(weak, &candidate) {
+            return *id;
+        }
+    }
+    let id = rt.next_store_id.fetch_add(1, Ordering::Relaxed);
+    guard.push((candidate, id));
+    id
 }
 
 fn import_apply_lock(
@@ -4124,6 +4148,12 @@ pub async fn simulate_wealth_paths(
     record_job(state, scope, job.clone());
     let cancel_flag = register_job_cancel(state, scope, &job_id);
 
+    let _mc_permit = crate::state::mc_simulation_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| {
+            ApiError::service_unavailable_uncoded("Simulation concurrency limiter closed.")
+        })?;
     let cfg_clone = config.clone();
     let sim_res = tokio::task::spawn_blocking(move || {
         run_long_horizon_monte_carlo(

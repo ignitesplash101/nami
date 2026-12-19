@@ -1,13 +1,12 @@
 /** Strictly admin-only Wealth Platform API client.
  * Imported ONLY by lazy admin components so visitor initial bundles pay 0 bytes. */
-import { ApiError } from "./api";
-import {
-  expectArray,
-  expectRecord,
-  expectTagsPayload,
-  readValidatedJson
-} from "./apiValidation";
+import { expectTagsPayload } from "./apiValidation";
 import type { NormalizedTagsPayload } from "./apiValidation";
+import {
+  fetchValidatedArray,
+  fetchValidatedJson,
+  fetchValidatedRecord
+} from "./httpClient";
 import type {
   AllocationDriftResponse,
   GroupSnapshotRecord,
@@ -38,36 +37,9 @@ import type {
   WhatIfSimulationResponse
 } from "./types";
 
-async function adminJson<T>(path: string, init?: RequestInit): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        ...(init?.headers ?? {})
-      },
-      ...init
-    });
-  } catch (exc) {
-    throw ApiError.network(exc);
-  }
-  if (!response.ok) {
-    throw await ApiError.fromResponse(response);
-  }
-  const raw = await readValidatedJson(response, path);
-  return raw as T;
-}
-
-async function adminObject<T>(path: string, init?: RequestInit): Promise<T> {
-  const raw = await adminJson<unknown>(path, init);
-  return expectRecord<Record<string, unknown>>(raw, path) as unknown as T;
-}
-
-async function adminArray<T>(path: string, init?: RequestInit): Promise<T[]> {
-  const raw = await adminJson<unknown>(path, init);
-  return expectArray<T>(raw, path);
-}
+const adminJson = fetchValidatedJson;
+const adminObject = fetchValidatedRecord;
+const adminArray = fetchValidatedArray;
 
 // --- Portfolio lifecycle & multi-asset positions ---
 

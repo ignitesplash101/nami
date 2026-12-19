@@ -19,18 +19,19 @@ use nami_core::portfolio::is_usd_cash_ticker;
 use nami_core::universe::factor_by_name;
 use serde_json::Value;
 
-use crate::analysis_matrix::{
+use crate::charts::build_chart_spec_for_run;
+use crate::format::{
+    build_provenance, format_factor_val, format_money, format_signed_money, make_opaque_id,
+    translate_run_amount,
+};
+use crate::matrix::{
     build_distinguishable_labels_with_ref, build_matched_matrix_with_context,
     build_multi_case_headline_markdown, build_ranking_summary_with_ref,
     holdings_economically_equal, run_net_pnl_pct_and_rep, shocks_economically_equal,
     ThresholdEvalContext,
 };
-use crate::analysis_service::{
-    build_chart_spec_for_run, build_provenance, format_factor_val, format_money,
-    format_signed_money, make_opaque_id, translate_run_amount,
-};
-use crate::analysis_sizing::compute_feasible_position_size;
-use crate::errors::ApiError;
+use crate::sizing::compute_feasible_position_size;
+use nami_core::errors::NamiError;
 
 #[derive(Debug, Clone)]
 pub struct CompareRequestOptions {
@@ -1379,10 +1380,10 @@ pub fn compute_comparison_set(
     explicit_baseline_id: Option<&str>,
     explicit_target_id: Option<&str>,
     opts: &CompareRequestOptions,
-) -> std::result::Result<AnalysisComparisonResponse, ApiError> {
+) -> std::result::Result<AnalysisComparisonResponse, NamiError> {
     if runs.len() < 2 {
-        return Err(ApiError::bad_request(
-            "At least two runs are required to compute a comparison.",
+        return Err(NamiError::Validation(
+            "At least two runs are required to compute a comparison.".to_string(),
         ));
     }
     // Preserve caller click order verbatim (deduplicating identical IDs only if >2 items)
@@ -1529,7 +1530,7 @@ pub fn compute_ordered_comparison(
     target_in: &AnalysisRunRecord,
     extra_runs: &[AnalysisRunRecord],
     opts: &CompareRequestOptions,
-) -> std::result::Result<AnalysisComparisonResponse, ApiError> {
+) -> std::result::Result<AnalysisComparisonResponse, NamiError> {
     let mut full_set: Vec<AnalysisRunRecord> = vec![baseline_in.clone(), target_in.clone()];
     for r in extra_runs {
         if r.run_id != baseline_in.run_id && r.run_id != target_in.run_id {
@@ -1575,7 +1576,7 @@ fn compute_ordered_comparison_inner(
     opts: &CompareRequestOptions,
     ranking: Option<ComparisonRankingSummary>,
     matrix: Option<ComparisonMatrixView>,
-) -> std::result::Result<AnalysisComparisonResponse, ApiError> {
+) -> std::result::Result<AnalysisComparisonResponse, NamiError> {
     let (baseline, target) = if opts.swap {
         (target_in, baseline_in)
     } else {
@@ -2009,28 +2010,26 @@ fn compute_ordered_comparison_inner(
     let has_confirmed_sizing_children = full_ordered_set
         .iter()
         .any(|r| r.sizing_provenance().is_some());
-    let mut position_sizing = if let Some(ref m) = matrix {
-        if let Some(ref sreq) = opts.sizing_request {
-            Some(Box::new(compute_feasible_position_size(
+    let run_sizing = |req: &PositionSizingRequest| {
+        let compute = || {
+            compute_feasible_position_size(
                 full_ordered_set,
-                m,
+                matrix.as_ref().expect("checked matrix"),
                 &opts.threshold_rules,
-                sreq,
+                req,
                 Some(&comparison_id),
                 &ccy,
                 lang,
-            )))
+            )
+        };
+        compute()
+    };
+    let mut position_sizing = if matrix.is_some() {
+        if let Some(ref sreq) = opts.sizing_request {
+            Some(Box::new(run_sizing(sreq)))
         } else if !opts.threshold_rules.is_empty() && !has_confirmed_sizing_children {
             let default_req = PositionSizingRequest::default();
-            let res = compute_feasible_position_size(
-                full_ordered_set,
-                m,
-                &opts.threshold_rules,
-                &default_req,
-                Some(&comparison_id),
-                &ccy,
-                lang,
-            );
+            let res = run_sizing(&default_req);
             if res.preconditions.passed {
                 Some(Box::new(res))
             } else {
@@ -2487,6 +2486,7 @@ fn compute_ordered_comparison_inner(
             .and_then(|p| p.preview_digest.clone()),
         active_sizing_request: opts.sizing_request.clone(),
         persisted_previews: Vec::new(),
+        verification_report: None,
         created_at: now,
         updated_at: now,
     };
@@ -2617,6 +2617,7 @@ fn compute_ordered_comparison_inner(
         facts,
         deep_link_path: Some(deep_link_path),
         persisted_view: Some(persisted_view),
+        verification_report: None,
         warnings,
     })
 }

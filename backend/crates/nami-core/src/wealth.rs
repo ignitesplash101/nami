@@ -1314,6 +1314,10 @@ pub struct ValuedPosition {
     pub pricing_status: PricingStatus,
     pub risk_coverage_status: RiskCoverageStatus,
     pub risk_proxy_summary: Option<String>,
+    /// Structured proxy ticker -> weight mapping used directly by risk analytics
+    /// (avoiding lossy UI summary-string parsing while remaining backward-compatible).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub risk_proxy_weights: IndexMap<String, f64>,
     pub notes: String,
     pub updated_at: DateTime<Utc>,
 }

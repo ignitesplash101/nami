@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useLanguage } from "../i18n";
 import type { SampleScenario } from "../types";
-import "./presets.css";
 
 const groups = [
   ["Rates & currencies", "金利・為替", ["sovereign_yield_shock", "sticky_inflation_hike", "yen_carry_unwind"]],

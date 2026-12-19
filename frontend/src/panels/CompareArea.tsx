@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { ArrowLeftRight, ExternalLink, Sparkles } from "lucide-react";
 import {
   formatCurrency,
-  formatPercent,
+  signedPercent as signedPct,
   formatSignedCurrency,
   selectedFactorAttribution,
   selectMainAttribution
@@ -21,10 +21,6 @@ export interface SessionRunEntry {
   capturedAt: string;
   envelope: ScenarioRunResponse;
   canonical?: ScenarioResult | null;
-}
-
-function signedPct(value: number): string {
-  return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
 }
 
 function signedPp(value: number): string {

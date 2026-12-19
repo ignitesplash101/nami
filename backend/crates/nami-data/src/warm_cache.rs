@@ -583,18 +583,16 @@ impl WarmCache {
         }
     }
 
-    /// Read the complete 1999-present curated weekly factor returns matrix (used for rolling
-    /// multi-horizon empirical envelopes). Falls back cleanly to `None` when no curated store
-    /// is attached or snapshot is absent.
-    pub async fn get_curated_full_factor_returns(&self) -> Option<TimeSeriesMatrix> {
-        let store = self.curated_store.as_ref()?;
-        let manifest = self
-            .get_curated_manifest_for_date(latest_market_date())
-            .await?;
-        if !manifest.published || manifest.schema_version != CURATED_SCHEMA_VERSION {
-            return None;
-        }
-        let as_of = manifest.as_of_date.as_str();
+    /// Shared single-flight cached loader for the curated multi-decade weekly factor archive
+    /// keyed by `as_of_date`, reused across live, multi-horizon, and backdated vintage slices
+    /// so repeated backdated calls never re-download the full archive from GCS.
+    async fn load_curated_full_returns_cached(
+        &self,
+        as_of: &str,
+    ) -> Result<Option<TimeSeriesMatrix>> {
+        let Some(store) = self.curated_store.as_ref() else {
+            return Ok(None);
+        };
         {
             let guard = self
                 .full_returns_cache
@@ -602,7 +600,7 @@ impl WarmCache {
                 .unwrap_or_else(|e| e.into_inner());
             if let Some((cached_as_of, mat)) = guard.as_ref() {
                 if cached_as_of == as_of {
-                    return Some(mat.clone());
+                    return Ok(Some(mat.clone()));
                 }
             }
         }
@@ -615,7 +613,7 @@ impl WarmCache {
                 .unwrap_or_else(|e| e.into_inner());
             if let Some((cached_as_of, mat)) = guard.as_ref() {
                 if cached_as_of == as_of {
-                    return Some(mat.clone());
+                    return Ok(Some(mat.clone()));
                 }
             }
         }
@@ -627,9 +625,28 @@ impl WarmCache {
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
                 *guard = Some((as_of.to_string(), mat.clone()));
-                Some(mat)
+                Ok(Some(mat))
             }
-            Ok(_) => None,
+            Ok(_) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Read the complete 1999-present curated weekly factor returns matrix (used for rolling
+    /// multi-horizon empirical envelopes). Falls back cleanly to `None` when no curated store
+    /// is attached or snapshot is absent.
+    pub async fn get_curated_full_factor_returns(&self) -> Option<TimeSeriesMatrix> {
+        let manifest = self
+            .get_curated_manifest_for_date(latest_market_date())
+            .await?;
+        if !manifest.published || manifest.schema_version != CURATED_SCHEMA_VERSION {
+            return None;
+        }
+        match self
+            .load_curated_full_returns_cached(&manifest.as_of_date)
+            .await
+        {
+            Ok(opt) => opt,
             Err(err) => {
                 tracing::warn!(
                     "Curated full factor returns load failed ({err}) — continuing without"
@@ -708,10 +725,13 @@ impl WarmCache {
 
         // Curated-first read capped strictly at `< market_date + 1 day` so Monday/holiday
         // open bars past the effective market close can never poison the warm factor cache.
-        if let Some(store) = self.curated_store.as_ref() {
+        if self.curated_store.is_some() {
             if let Some(manifest) = self.get_curated_manifest_for_date(market_date).await {
                 if manifest.is_fresh_for(market_date) {
-                    match store.load_factor_returns_weekly(&manifest.as_of_date).await {
+                    match self
+                        .load_curated_full_returns_cached(&manifest.as_of_date)
+                        .await
+                    {
                         Ok(Some(full_returns)) => {
                             let (raw, hist_opt) = slice_curated_factor_returns_with_history(
                                 &full_returns,
@@ -775,7 +795,7 @@ impl WarmCache {
         end_exclusive: NaiveDate,
         market: &dyn MarketDataProvider,
     ) -> Result<(TimeSeriesMatrix, Option<TimeSeriesMatrix>)> {
-        if let Some(store) = self.curated_store.as_ref() {
+        if self.curated_store.is_some() {
             if let Some(manifest) = self
                 .get_curated_manifest_for_date(latest_market_date())
                 .await
@@ -787,7 +807,10 @@ impl WarmCache {
                 let covers_cutoff = NaiveDate::parse_from_str(&manifest.as_of_date, "%Y-%m-%d")
                     .is_ok_and(|as_of| as_of + chrono::Duration::days(1) >= end_exclusive);
                 if schema_ok && covers_cutoff {
-                    match store.load_factor_returns_weekly(&manifest.as_of_date).await {
+                    match self
+                        .load_curated_full_returns_cached(&manifest.as_of_date)
+                        .await
+                    {
                         Ok(Some(full_returns)) => {
                             let (raw, hist_opt) = slice_curated_factor_returns_with_history(
                                 &full_returns,

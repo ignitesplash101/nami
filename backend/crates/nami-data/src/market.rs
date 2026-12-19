@@ -18,6 +18,7 @@ use nami_core::traits::{JsonCache, MarketDataProvider};
 use crate::percent_encode_component;
 
 pub const DEFAULT_YAHOO_BASE_URL: &str = "https://query1.finance.yahoo.com";
+pub const FALLBACK_YAHOO_BASE_URL: &str = "https://query2.finance.yahoo.com";
 pub const MARKET_CACHE_PREFIX: &str = "market_data";
 pub const MARKET_CACHE_TTL_HOURS: u64 = 24;
 pub const YF_DOWNLOAD_TIMEOUT_SECONDS: u64 = 30;
@@ -46,6 +47,35 @@ const TRANSIENT_MARKERS: &[&str] = &[
 fn process_download_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(YF_CONCURRENCY_PERMITS)))
+}
+
+fn rate_limit_cooldown_until() -> &'static std::sync::Mutex<Option<std::time::Instant>> {
+    static COOLDOWN: OnceLock<std::sync::Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    COOLDOWN.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn note_rate_limit_cooldown(secs: u64) {
+    let clamped = secs.clamp(1, 30);
+    let until = std::time::Instant::now() + Duration::from_secs(clamped);
+    let mut guard = rate_limit_cooldown_until()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(match *guard {
+        Some(prev) if prev > until => prev,
+        _ => until,
+    });
+}
+
+async fn wait_for_rate_limit_cooldown() {
+    let sleep_dur = {
+        let guard = rate_limit_cooldown_until()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.and_then(|until| until.checked_duration_since(std::time::Instant::now()))
+    };
+    if let Some(dur) = sleep_dur {
+        tokio::time::sleep(dur.min(Duration::from_secs(5))).await;
+    }
 }
 
 fn is_transient_error_text(msg: &str) -> bool {
@@ -398,60 +428,108 @@ impl YahooMarketData {
             return SymbolOutcome::PermanentEmpty;
         }
         let encoded = percent_encode_component(symbol);
-        let url = format!(
-            "{}/v8/finance/chart/{encoded}?period1={period1}&period2={period2}&interval={interval}&events=div%2Csplits",
-            self.base_url
-        );
-
-        let _permit = match process_download_semaphore().acquire().await {
-            Ok(p) => p,
-            Err(e) => return SymbolOutcome::TransientError(format!("semaphore error: {e}")),
+        let bases: Vec<&str> = if self.base_url == DEFAULT_YAHOO_BASE_URL {
+            vec![DEFAULT_YAHOO_BASE_URL, FALLBACK_YAHOO_BASE_URL]
+        } else {
+            vec![self.base_url.as_str()]
         };
 
-        let resp = match self
-            .client
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                return SymbolOutcome::TransientError(format!("network error for {symbol}: {err}"));
+        let mut last_transient = String::new();
+        for (idx, base) in bases.iter().enumerate() {
+            wait_for_rate_limit_cooldown().await;
+            let url = format!(
+                "{base}/v8/finance/chart/{encoded}?period1={period1}&period2={period2}&interval={interval}&events=div%2Csplits"
+            );
+
+            let _permit = match process_download_semaphore().acquire().await {
+                Ok(p) => p,
+                Err(e) => return SymbolOutcome::TransientError(format!("semaphore error: {e}")),
+            };
+
+            let resp = match self
+                .client
+                .get(&url)
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    last_transient = format!("network error for {symbol}: {err}");
+                    if idx + 1 < bases.len() {
+                        continue;
+                    }
+                    return SymbolOutcome::TransientError(last_transient);
+                }
+            };
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return SymbolOutcome::PermanentEmpty;
             }
-        };
-
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return SymbolOutcome::PermanentEmpty;
-        }
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status == reqwest::StatusCode::REQUEST_TIMEOUT
-            || status.is_server_error()
-        {
-            return SymbolOutcome::TransientError(format!("HTTP {} for {symbol}", status.as_u16()));
-        }
-
-        let body = match crate::read_text_limited(resp, crate::MAX_HTTP_BODY_BYTES).await {
-            Ok(b) => b,
-            Err(err) => {
-                return SymbolOutcome::TransientError(format!(
-                    "body read error for {symbol}: {err}"
-                ));
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(2);
+                note_rate_limit_cooldown(retry_after);
+                last_transient = format!("HTTP 429 for {symbol} (retry-after {retry_after}s)");
+                if idx + 1 < bases.len() {
+                    continue;
+                }
+                return SymbolOutcome::TransientError(last_transient);
             }
-        };
-
-        if !status.is_success() {
-            if is_transient_error_text(&body) {
-                return SymbolOutcome::TransientError(format!(
-                    "HTTP {} for {symbol}: {body}",
-                    status.as_u16()
-                ));
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                tracing::warn!(
+                    symbol = %symbol,
+                    status = status.as_u16(),
+                    host = %base,
+                    "Market data upstream returned auth/bot block status"
+                );
+                last_transient = format!("HTTP {} auth/bot block for {symbol}", status.as_u16());
+                if idx + 1 < bases.len() {
+                    continue;
+                }
+                return SymbolOutcome::TransientError(last_transient);
             }
-            return SymbolOutcome::PermanentEmpty;
+            if status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
+                last_transient = format!("HTTP {} for {symbol}", status.as_u16());
+                if idx + 1 < bases.len() {
+                    continue;
+                }
+                return SymbolOutcome::TransientError(last_transient);
+            }
+
+            let body = match crate::read_text_limited(resp, crate::MAX_HTTP_BODY_BYTES).await {
+                Ok(b) => b,
+                Err(err) => {
+                    last_transient = format!("body read error for {symbol}: {err}");
+                    if idx + 1 < bases.len() {
+                        continue;
+                    }
+                    return SymbolOutcome::TransientError(last_transient);
+                }
+            };
+
+            if !status.is_success() {
+                if is_transient_error_text(&body) {
+                    last_transient = format!("HTTP {} for {symbol}: {body}", status.as_u16());
+                    if idx + 1 < bases.len() {
+                        continue;
+                    }
+                    return SymbolOutcome::TransientError(last_transient);
+                }
+                return SymbolOutcome::PermanentEmpty;
+            }
+
+            return parse_chart_series(&body, interval, end, auto_adjust);
         }
 
-        parse_chart_series(&body, interval, end, auto_adjust)
+        SymbolOutcome::TransientError(last_transient)
     }
 
     async fn fetch_batch_pass(
@@ -496,8 +574,16 @@ impl YahooMarketData {
         sorted_tickers.sort();
         sorted_tickers.dedup();
 
-        let cache_key =
-            market_cache_key(&sorted_tickers, interval, resolved_start, end, auto_adjust);
+        // Bind open-ended live queries to the effective NYSE close date so an intraday fetch
+        // cannot stay pinned under `"open"` for 24h across the market close rollover.
+        let cache_end_anchor = end.or_else(|| Some(nami_core::calendar::latest_market_date()));
+        let cache_key = market_cache_key(
+            &sorted_tickers,
+            interval,
+            resolved_start,
+            cache_end_anchor,
+            auto_adjust,
+        );
 
         if let Some(ref cache) = self.cache {
             if let Ok(Some(val)) = cache.get_json(&cache_key, self.cache_ttl_hours).await {

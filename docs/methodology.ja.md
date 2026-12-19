@@ -87,7 +87,7 @@
 
 ユーザーが自然言語（英語または日本語）で仮想的な市場ストレス（例：「米国が中国輸入品に60%の関税を課し、貿易戦争が長期化」）を入力すると、nami は次の4ステップを実行します。
 
-1. **過去類似イベントの選定**：**Gemini 4 Hydrogen**（`gemini-4-hydrogen`）が31件の歴史的ストレス・レジストリから、見出しではなく市場メカニズムが最も近い **2〜5件** を選定します（件数制約はコードで強制され、範囲外は HTTP 422 で失敗します）。
+1. **過去類似イベントの選定**：**Gemini Helium**（`gemini-helium`）が31件の歴史的ストレス・レジストリから、見出しではなく市場メカニズムが最も近い **2〜5件** を選定します（件数制約はコードで強制され、範囲外は HTTP 422 で失敗します）。
 2. **実証エンベロープの計算**：選定された各イベントの厳密な日次期間について yfinance から実現ファクターリターンを取得し（健全な30日キャッシュ済みイベント行列があれば再利用）、ファクター別の平均・p10・p90・観測件数（count）およびイベント別リターン表を算出します。
 3. **根拠付きナラティブ生成と構造化ショック抽出**：ライブ実行時は Web 検索グラウンディングを有効にして3〜5文の仮想ストレス解説を生成し、続いてツールなしの別コールで `FactorShock`（`count ≥ 3` は `[p10, p90]` で機械検証）および `PeripheryShock`（±75%の上下限、エンベロープなし）を構造化抽出します。
 4. **ベータ推定とP&L・寄与度分解**：3年分の週次リターンに対する標準化リッジ回帰で銘柄別ベータを推定し、ポートフォリオP&L、明示ショック条件付きShapley寄与度、不確実性レンジ、リスク診断、回帰品質を算出します。
@@ -99,7 +99,7 @@
 <!-- slug: portfolio-construction -->
 ## ポートフォリオ構成
 
-- **保有銘柄とウェイト**：ウェイト合計が `1.0` となる株式ポートフォリオを扱います。4つのサンプル・ポートフォリオは凍結・日付管理された時価総額スナップショット（`app/data/sample_portfolio_weights.json`）に基づく時価総額加重で構成され、実行時の自動スクレイピングによるウェイト変動（キャッシュ汚染）を防いでいます。各サンプルは単一通貨で統一されています。
+- **保有銘柄とウェイト**：ウェイト合計が `1.0` となる株式ポートフォリオを扱います。4つのサンプル・ポートフォリオは凍結・日付管理された時価総額スナップショット（`data/sample_portfolio_weights.json`）に基づく時価総額加重で構成され、実行時の自動スクレイピングによるウェイト変動（キャッシュ汚染）を防いでいます。各サンプルは単一通貨で統一されています。
 - **ベンチマークとアクティブリターン**：各サンプルにはベンチマークETFが割り当てられています（MSCI World → `URTH`、US Tech → `QQQ`、Defensive → `SPLV`、Japan → `EWJ`。カスタム・ポートフォリオでも任意指定可能）。ベンチマークを単一銘柄ポートフォリオとして同一のファクターショックに通し、`アクティブリターン = ポートフォリオ損益 − ベンチマーク損益` をキャッシュ後オーバーレイとして算出します。
 - **セクター・国別エクスポージャー**：スナップショットに埋め込まれたセクター・国タグを用いてウェイトとP&L寄与を集計します（表示専用でありファクターモデル計算には入りません）。
 - **キャッシュ（`CASH`）枠**：予約ティッカー `CASH` はベータ0・ショック0の無リスク枠として扱い、残余銘柄のリスクを希釈します。MTM（株数）モードでは `CASH` の数量は「株数」ではなく「USD金額（単価1.0）」として評価されます。キャッシュ100%のポートフォリオはストレス対象がないため拒否されます。
@@ -150,7 +150,7 @@
 <!-- slug: beta-estimation -->
 ## ベータ推定（標準化リッジ回帰）
 
-`app/factors/regression.py::estimate_betas_and_stats` は、直近156週（3年）の週次リターンに対して**標準化（単位分散）リッジ回帰**を実行します（[Hoerl & Kennard, 1970](https://doi.org/10.1080/00401706.1970.10488634)）。
+`backend/crates/nami-math/src/regression.rs::estimate_betas_stats_and_residuals_tiered` は、直近156週（3年）の週次リターンに対して**標準化（単位分散）リッジ回帰**を実行します（[Hoerl & Kennard, 1970](https://doi.org/10.1080/00401706.1970.10488634)）。
 
 ```text
 X̃ = X − mean(X, axis=0)             # T × F ファクターリターン（平均ゼロ化）
@@ -248,9 +248,9 @@ band = √( Σᵢ (wᵢ · σᵢ,idio)² ) · √h
 ---
 
 <!-- slug: llm-pipeline -->
-## LLM パイプライン（Gemini 4 Hydrogen）
+## LLM パイプライン（Gemini Helium）
 
-`app/llm/scenario.run_scenario` は Vertex AI（`global` エンドポイント）上の **Gemini 4 Hydrogen**（`gemini-4-hydrogen`）を3段階に分けて呼び出します。
+`backend/crates/nami-llm/src/scenario/orchestrator.rs::run_scenario` は Vertex AI（`global` エンドポイント）上の **Gemini Helium**（`gemini-helium`）を3段階に分けて呼び出します。
 
 1. **Call 1 — 類似イベント選定（`select_analogs`）**：検索ツールなし・スキーマ制約あり（`AnalogSelectionOutput`）。メカニズム一致の2〜5イベントを選定。
 2. **Call 2a — 根拠付きナラティブ（`_grounded_narrative`）**：Web検索グラウンディング ON・スキーマなし。引用必須の3〜5文の解説を生成（過去日付モードでは検索を無効化し、類似イベントのみを根拠とする `_analog_grounded_narrative` を使用）。
@@ -258,7 +258,7 @@ band = √( Σᵢ (wᵢ · σᵢ,idio)² ) · √h
 
 **2aと2bを分離する理由**：単一コールに検索ツールと `response_schema` を同時指定すると、検索を実行せず引用メタデータが空のJSONを返すリスクがあるため、分離構成を維持しています。
 
-**ランタイム設定とバイリンガル不変性**：非推奨サンプリングパラメータ（`temperature` / `top_p` / `top_k`）は送信しません。オプションの思考レベル（`STRUCTURED_THINKING_LEVEL` / `SELECTION_THINKING_LEVEL`）は `gemini-4-hydrogen` でサポートされる `LOW`, `MEDIUM`, `HIGH`, `XHIGH` のみを受け付け、`MINIMAL` は課金コール前に拒否します。`language="ja"` 指定時は自然言語テキスト（ナラティブ・根拠説明・選定理由・却下理由・サブナラティブ）のみを日本語で出力し、`event_id`・ファクターキー・ティッカー記号・JSONスキーマキーは常に正規のASCII形式を厳守します。
+**ランタイム設定とバイリンガル不変性**：非推奨サンプリングパラメータ（`temperature` / `top_p` / `top_k`）は送信しません。オプションの思考レベル（`STRUCTURED_THINKING_LEVEL` / `SELECTION_THINKING_LEVEL`）は `gemini-helium` でサポートされる `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH` のみを受け付け、未対応値は課金コール前に拒否します。`language="ja"` 指定時は自然言語テキスト（ナラティブ・根拠説明・選定理由・却下理由・サブナラティブ）のみを日本語で出力し、`event_id`・ファクターキー・ティッカー記号・JSONスキーマキーは常に正規のASCII形式を厳守します。
 
 ---
 
@@ -338,14 +338,14 @@ total_pnl              = Σᵢ by_ticker_total[i] = Σ_f by_factor[f] + Σᵢ by
 <!-- slug: theme-sensitivity -->
 ## 固定コンテキスト・テーマ感応度（ナラティブShapley・実験的）
 
-管理者向けのオプション機能として、シナリオ文を `N ∈ {2, 3, 4}` 個の独立サブテーマに分解し、元シナリオの類似イベントを固定したまま（再検索なし）`2^N − 1` 通りの部分集合を並列実行して各テーマの限界寄与（Shapley値）を算出します。因果分解ではなく「元の類似コンテキスト内でのテーマ感応度」を示す実験的機能です。Gemini 4 Hydrogen の標準グローバル料金（入力 `$1.50` / 出力 `$7.50` per MTok）では、1回の実行あたり概ね `$0.15〜$0.80` 程度です。
+管理者向けのオプション機能として、シナリオ文を `N ∈ {2, 3, 4}` 個の独立サブテーマに分解し、元シナリオの類似イベントを固定したまま（再検索なし）`2^N − 1` 通りの部分集合を並列実行して各テーマの限界寄与（Shapley値）を算出します。因果分解ではなく「元の類似コンテキスト内でのテーマ感応度」を示す実験的機能です。Gemini Helium の標準グローバル料金（入力 `$1.50` / 出力 `$7.50` per MTok）では、1回の実行あたり概ね `$0.15〜$0.80` 程度です。
 
 ---
 
 <!-- slug: curated-factor-store -->
 ## 夜間キュレーション・ファクターストアと品質ゲート
 
-ユニバース共通のデータ取得と品質検証をライブのリクエスト処理から分離するため、nami は Google Cloud Storage 上に**バージョン管理された夜間キュレーション・ファクターストア**（`app/factors/curated_store.py` / `app/factors/curator.py`）を備えています。API サーバーと**同一のコンテナイメージ**から構築される Cloud Run Job（`nami-curate-factors`）が、Cloud Scheduler により平日 `15 21 * * 1-5` UTC（日本時間 06:15、サンプル事前ウォームの15分前）に自動実行され、決定論的な品質サーキットブレーカーを通過した場合にのみ不変の日付スナップショットを公開します。
+ユニバース共通のデータ取得と品質検証をライブのリクエスト処理から分離するため、nami は Google Cloud Storage 上に**バージョン管理された夜間キュレーション・ファクターストア**（`backend/crates/nami-data/src/curated_store.rs` / `backend/crates/nami-curator/`）を備えています。API サーバーと**同一のコンテナイメージ**から構築される Cloud Run Job（`nami-curate-factors`）が、Cloud Scheduler により平日 `15 21 * * 1-5` UTC（日本時間 06:15、サンプル事前ウォームの15分前）に自動実行され、決定論的な品質サーキットブレーカーを通過した場合にのみ不変の日付スナップショットを公開します。
 
 ### スナップショット構造と9つの成果物
 
@@ -432,7 +432,7 @@ scenario_text.strip().lower()
 + sorted(portfolio_holdings)
 + portfolio_key
 + market_date.isoformat()
-+ vertex_model_id                # gemini-4-hydrogen
++ vertex_model_id                # gemini-helium
 + PROMPT_VERSION                 # v15
 + factor_universe_version()
 + events_version()

@@ -3,6 +3,43 @@ use std::fmt;
 
 use crate::errors::{NamiError, Result};
 
+/// Default Vertex AI Gemini model ID used across all AI workflows when `VERTEX_MODEL_ID` is unset.
+pub const DEFAULT_VERTEX_MODEL_ID: &str = "gemini-helium";
+
+/// Controls how `/mcp` advertises tools in `tools/list`.
+/// - `Compact`: Token-efficient Search + Execute architecture advertising only `nami_search`
+///   and `nami_execute` (>95% schema token savings; direct `tools/call` remains supported for
+///   MCP Apps widgets and backward compatibility).
+/// - `Full`: Advertises every enabled individual tool alongside `nami_search`, `nami_execute`,
+///   and `run_monte_carlo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpToolMode {
+    /// 2-tool Search + Execute gateway (`nami_search`, `nami_execute`). Default in `load_config()` and prod.
+    Compact,
+    /// Full flat tool catalog. Default in `Config::default()` for unit/integration test harnesses.
+    #[default]
+    Full,
+}
+
+impl McpToolMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" | "search_execute" | "gateway" => Ok(Self::Compact),
+            "full" | "legacy" | "expanded" => Ok(Self::Full),
+            other => Err(NamiError::Config(format!(
+                "Invalid MCP_TOOL_MODE='{other}': expected 'compact' or 'full'."
+            ))),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub google_cloud_project: String,
@@ -40,8 +77,12 @@ pub struct Config {
     pub mcp_allowed_redirect_hosts: Vec<String>,
     /// Optional Base32 RFC 6238 TOTP secret enforcing 6-digit MFA on admin unlock & OAuth consent.
     pub admin_totp_secret: Option<String>,
+    /// Optional previous admin passcode accepted during zero-downtime secret rotation (`PASSCODE_PREVIOUS`).
+    pub passcode_previous: Option<String>,
     /// Optional 32-byte (base64 or hex) AES-256-GCM key encrypting sensitive portfolio fields at rest.
     pub portfolio_encryption_key: Option<String>,
+    /// Optional comma-separated previous 32-byte encryption keys for zero-downtime key rotation.
+    pub portfolio_encryption_key_previous: Option<String>,
     /// Configurable audit log retention policy in days (metadata/pruning guidance; default 365).
     pub audit_retention_days: u64,
     /// Configurable snapshot retention policy in days (default 1825 = 5 years).
@@ -74,6 +115,8 @@ pub struct Config {
     pub personal_wealth_local_store_path: Option<String>,
     /// Feature flag for Phase 73 interactive analysis runs, Ask Nami, Gemini review, and MCP Apps UI (enabled by default).
     pub interactive_analysis_enabled: bool,
+    /// MCP `tools/list` discovery mode (`compact` Search+Execute vs `full` flat catalog).
+    pub mcp_tool_mode: McpToolMode,
 }
 
 impl fmt::Debug for Config {
@@ -133,8 +176,19 @@ impl fmt::Debug for Config {
                 &self.admin_totp_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
+                "passcode_previous",
+                &self.passcode_previous.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
                 "portfolio_encryption_key",
                 &self.portfolio_encryption_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "portfolio_encryption_key_previous",
+                &self
+                    .portfolio_encryption_key_previous
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
             )
             .field("audit_retention_days", &self.audit_retention_days)
             .field("snapshot_retention_days", &self.snapshot_retention_days)
@@ -184,6 +238,11 @@ impl fmt::Debug for Config {
                     .as_ref()
                     .map(|_| "[REDACTED]"),
             )
+            .field(
+                "interactive_analysis_enabled",
+                &self.interactive_analysis_enabled,
+            )
+            .field("mcp_tool_mode", &self.mcp_tool_mode)
             .finish()
     }
 }
@@ -195,7 +254,7 @@ impl Default for Config {
             vertex_ai_location: "global".to_string(),
             gcs_bucket: "test-bucket".to_string(),
             google_application_credentials: None,
-            vertex_model_id: "gemini-4-hydrogen".to_string(),
+            vertex_model_id: DEFAULT_VERTEX_MODEL_ID.to_string(),
             structured_thinking_level: None,
             selection_thinking_level: None,
             market_data_cache_ttl_hours: 24,
@@ -220,7 +279,9 @@ impl Default for Config {
             public_base_url: None,
             mcp_allowed_redirect_hosts: Vec::new(),
             admin_totp_secret: None,
+            passcode_previous: None,
             portfolio_encryption_key: None,
+            portfolio_encryption_key_previous: None,
             audit_retention_days: 365,
             snapshot_retention_days: 1825,
             default_privacy_mode: false,
@@ -237,6 +298,7 @@ impl Default for Config {
             personal_wealth_enabled: false,
             personal_wealth_local_store_path: None,
             interactive_analysis_enabled: false,
+            mcp_tool_mode: McpToolMode::Full,
         }
     }
 }
@@ -261,8 +323,19 @@ pub fn validate_thinking_level(
     model_id: &str,
     value: Option<String>,
 ) -> Result<Option<String>> {
-    if model_id == "gemini-4-hydrogen" {
-        if let Some(ref v) = value {
+    let normalized = value
+        .map(|v| v.trim().to_ascii_uppercase())
+        .filter(|v| !v.is_empty());
+    if model_id == "gemini-helium" {
+        if let Some(ref v) = normalized {
+            if !matches!(v.as_str(), "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH") {
+                return Err(NamiError::Validation(format!(
+                    "{env_name} for gemini-helium must be one of MINIMAL, LOW, MEDIUM, HIGH, XHIGH"
+                )));
+            }
+        }
+    } else if model_id == "gemini-4-hydrogen" {
+        if let Some(ref v) = normalized {
             if !matches!(v.as_str(), "LOW" | "MEDIUM" | "HIGH" | "XHIGH") {
                 return Err(NamiError::Validation(format!(
                     "{env_name} for gemini-4-hydrogen must be one of LOW, MEDIUM, HIGH, XHIGH"
@@ -270,7 +343,7 @@ pub fn validate_thinking_level(
             }
         }
     } else if model_id == "gemini-3.8-flash" {
-        if let Some(ref v) = value {
+        if let Some(ref v) = normalized {
             if !matches!(v.as_str(), "LOW" | "MEDIUM" | "HIGH") {
                 return Err(NamiError::Validation(format!(
                     "{env_name} for gemini-3.8-flash must be one of LOW, MEDIUM, HIGH"
@@ -278,7 +351,7 @@ pub fn validate_thinking_level(
             }
         }
     }
-    Ok(value)
+    Ok(normalized)
 }
 
 pub fn load_config() -> Result<Config> {
@@ -298,7 +371,7 @@ pub fn load_config() -> Result<Config> {
     }
 
     let vertex_model_id =
-        non_empty_env("VERTEX_MODEL_ID").unwrap_or_else(|| "gemini-4-hydrogen".to_string());
+        non_empty_env("VERTEX_MODEL_ID").unwrap_or_else(|| DEFAULT_VERTEX_MODEL_ID.to_string());
     let structured_thinking_level = validate_thinking_level(
         "STRUCTURED_THINKING_LEVEL",
         &vertex_model_id,
@@ -397,7 +470,9 @@ pub fn load_config() -> Result<Config> {
             .filter(|u| !u.is_empty()),
         mcp_allowed_redirect_hosts: split_origins(non_empty_env("MCP_ALLOWED_REDIRECT_HOSTS")),
         admin_totp_secret: non_empty_env("ADMIN_TOTP_SECRET"),
+        passcode_previous: non_empty_env("PASSCODE_PREVIOUS"),
         portfolio_encryption_key: non_empty_env("PORTFOLIO_ENCRYPTION_KEY"),
+        portfolio_encryption_key_previous: non_empty_env("PORTFOLIO_ENCRYPTION_KEY_PREVIOUS"),
         audit_retention_days: parse_u64("AUDIT_RETENTION_DAYS", 365)?,
         snapshot_retention_days: parse_u64("SNAPSHOT_RETENTION_DAYS", 1825)?,
         default_privacy_mode: parse_bool("DEFAULT_PRIVACY_MODE", false),
@@ -425,5 +500,52 @@ pub fn load_config() -> Result<Config> {
         personal_wealth_enabled: parse_bool("PERSONAL_WEALTH_ENABLED", false),
         personal_wealth_local_store_path: non_empty_env("PERSONAL_WEALTH_LOCAL_STORE_PATH"),
         interactive_analysis_enabled: parse_bool("INTERACTIVE_ANALYSIS_ENABLED", true),
+        mcp_tool_mode: match non_empty_env("MCP_TOOL_MODE") {
+            Some(raw) => McpToolMode::parse(&raw)?,
+            None => McpToolMode::Compact,
+        },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_model_is_gemini_helium_with_five_thinking_levels() {
+        let cfg = Config::default();
+        assert_eq!(cfg.vertex_model_id, "gemini-helium");
+        assert_eq!(cfg.vertex_ai_location, "global");
+        assert!((cfg.price_input_per_mtok - 1.50).abs() < 1e-9);
+        assert!((cfg.price_output_per_mtok - 7.50).abs() < 1e-9);
+
+        for level in ["minimal", "LOW", "Medium", "high", "XHIGH"] {
+            let out = validate_thinking_level(
+                "STRUCTURED_THINKING_LEVEL",
+                "gemini-helium",
+                Some(level.to_string()),
+            )
+            .expect("valid helium thinking level");
+            assert_eq!(out.as_deref(), Some(level.to_ascii_uppercase().as_str()));
+        }
+
+        assert!(validate_thinking_level(
+            "STRUCTURED_THINKING_LEVEL",
+            "gemini-helium",
+            Some("TURBO".to_string()),
+        )
+        .is_err());
+
+        // Legacy models keep their historical restrictions.
+        assert!(validate_thinking_level(
+            "STRUCTURED_THINKING_LEVEL",
+            "gemini-4-hydrogen",
+            Some("MINIMAL".to_string()),
+        )
+        .is_err());
+
+        assert_eq!(McpToolMode::parse("compact").unwrap(), McpToolMode::Compact);
+        assert_eq!(McpToolMode::parse("FULL").unwrap(), McpToolMode::Full);
+        assert!(McpToolMode::parse("unknown").is_err());
+    }
 }

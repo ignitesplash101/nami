@@ -1,6 +1,6 @@
 import type { RefObject } from "react";
 import { BarChart3 } from "lucide-react";
-import { formatCurrency, formatPercent } from "../charts";
+import { formatCurrency, formatPercent } from "../numberFormat";
 import { useLanguage } from "../i18n";
 
 export interface EmptyBookSummary {

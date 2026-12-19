@@ -556,6 +556,7 @@ async fn seed_section1_frozen_runs(
         language: "en".to_string(),
         active_run_id: run_b_id.clone(),
         active_chart_id: None,
+        active_comparison_id: None,
         active_currency: "SGD".to_string(),
         run_ids: vec![run_a_id, run_b_id],
         turns: Vec::new(),
@@ -1441,12 +1442,12 @@ async fn mcp_schema_fingerprint_diagnostics_strict_validation_and_flag_off() {
         init["result"]["_meta"]["catalog_version"],
         ANALYSIS_CATALOG_VERSION
     );
-    assert_eq!(init["result"]["_meta"]["advertised_tool_count"], 45);
+    assert_eq!(init["result"]["_meta"]["advertised_tool_count"], 48);
 
-    // 2. tools/list has all 45 tools, annotations on all 6 interactive tools, and full Phase 75 schemas
+    // 2. tools/list has all 48 tools in full mode, annotations on all 6 interactive tools, and full Phase 75 schemas
     let listed = call_mcp(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})).await;
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 45);
+    assert_eq!(tools.len(), 48);
     let ask_tool = tools.iter().find(|t| t["name"] == "ask_analysis").unwrap();
     assert!(ask_tool["annotations"]["title"].is_string());
     let sc_props = &ask_tool["inputSchema"]["properties"]["selection_context"]["properties"];
@@ -1471,7 +1472,7 @@ async fn mcp_schema_fingerprint_diagnostics_strict_validation_and_flag_off() {
     assert_eq!(dsc["catalog_version"], ANALYSIS_CATALOG_VERSION);
     assert_eq!(dsc["resource_version"], ANALYSIS_WIDGET_RESOURCE_VERSION);
     assert_eq!(dsc["schema_fingerprint"], init_fp);
-    assert_eq!(dsc["advertised_tool_count"], 45);
+    assert_eq!(dsc["advertised_tool_count"], 48);
     assert!(dsc["build_revision"].is_string());
     assert_eq!(dsc["capabilities"]["comparison_bridge"], true);
     assert_eq!(dsc["capabilities"]["cash_usd_hypothetical"], true);

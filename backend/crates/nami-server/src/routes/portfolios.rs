@@ -65,6 +65,7 @@ pub fn router() -> Router<AppState> {
             "/api/portfolios/optimize-stream",
             post(optimize_portfolio_stream),
         )
+        .route("/api/portfolios/monte-carlo", post(monte_carlo_route))
         .route("/api/factors/complete-shocks", post(complete_shocks))
         .route(
             "/api/factors/complete-horizon-path",
@@ -999,9 +1000,18 @@ pub async fn optimize_portfolio_route(
     let req = resolve_optimize_engine_request(&state, body).await?;
     let target_id = format!("{}:{}", req.portfolio_key, req.goal.as_str());
 
-    let resp = optimize_portfolio(&state.deps, &req, &NoopProgress)
+    let mut resp = optimize_portfolio(&state.deps, &req, &NoopProgress)
         .await
         .map_err(map_free_engine_error)?;
+    resp.portfolio_key = Some(req.portfolio_key.clone());
+    resp.scope_kind = Some(if req.portfolio_key == "custom" {
+        "custom".to_string()
+    } else {
+        "sample".to_string()
+    });
+    if resp.reporting_currency.is_none() {
+        resp.reporting_currency = Some("USD".to_string());
+    }
 
     state
         .audit(
@@ -1111,7 +1121,16 @@ pub async fn optimize_portfolio_stream(
     let handle = tokio::spawn(async move {
         let sink = ChannelProgressSink::new(tx.clone(), Some(ctx));
         match optimize_portfolio(&deps, &req, &sink).await {
-            Ok(resp) => {
+            Ok(mut resp) => {
+                resp.portfolio_key = Some(req.portfolio_key.clone());
+                resp.scope_kind = Some(if req.portfolio_key == "custom" {
+                    "custom".to_string()
+                } else {
+                    "sample".to_string()
+                });
+                if resp.reporting_currency.is_none() {
+                    resp.reporting_currency = Some("USD".to_string());
+                }
                 state_bg
                     .audit(
                         "portfolio.optimize",
@@ -1146,4 +1165,45 @@ pub async fn optimize_portfolio_stream(
     });
 
     Ok(sse_response_from_rx_abort_on_drop(rx, handle))
+}
+
+/// `POST /api/portfolios/monte-carlo` — zero-LLM seeded portfolio Monte Carlo simulation (`nami-mc-v1`).
+/// Visitors are strictly restricted to the 4 curated sample books (`num_paths <= 10,000`);
+/// admins may simulate saved portfolios, groups, dynamic tag slices, custom weights, or CRN comparisons.
+pub async fn monte_carlo_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Option<Extension<RequestContext>>,
+    AppJson(body): AppJson<crate::monte_carlo_service::MonteCarloRequest>,
+) -> Result<Json<nami_core::monte_carlo::MonteCarloResult>, ApiError> {
+    let ctx = extract_context(ext);
+    let is_admin = state.access_mode(&headers, Some(&ctx)) == "admin";
+    if !is_admin && body.has_admin_only_selector() {
+        return Err(ApiError::forbidden(
+            "Custom, saved, and group portfolios require admin mode; visitors may simulate curated sample portfolios only.",
+        ));
+    }
+    state.check_llm_limit(&ctx)?;
+
+    let max_paths = (!is_admin).then_some(nami_core::monte_carlo::MONTE_CARLO_VISITOR_MAX_PATHS);
+    let result = crate::monte_carlo_service::execute_monte_carlo(&state, &body, max_paths).await?;
+
+    if is_admin {
+        let target = format!(
+            "{}:{}w:{}",
+            result.portfolio_name,
+            result.horizon_weeks,
+            result.model.as_str()
+        );
+        state
+            .audit(
+                "portfolio.monte_carlo",
+                "portfolio",
+                Some(target),
+                Some(&ctx),
+            )
+            .await;
+    }
+
+    Ok(Json(result))
 }

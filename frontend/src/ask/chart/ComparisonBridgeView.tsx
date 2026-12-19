@@ -1,0 +1,1579 @@
+/** Comparison bridge, multi-market matrix, threshold rules, and paired delta waterfall view. */
+import { ArrowLeftRight } from "lucide-react";
+import { useState, type MutableRefObject } from "react";
+import { TableScroll } from "../../TableScroll";
+import { fmtSignedMoney } from "../../wealthFormat";
+import type {
+  AnalysisChartSpec,
+  AnalysisComparisonResponse,
+  ComparisonThresholdRule,
+  MissingCaseOffer,
+  MultiMarketTestOffer,
+  SelectionContext,
+  SensitivityHeatmapCell,
+  SizingVerificationReport
+} from "../askApi";
+import {
+  ALL_NINE_CURRENCIES,
+  cleanZero,
+  isCellPresent,
+  type ChartSelectionEvent,
+  type ComparisonViewChange
+} from "./chartFormat";
+import { FeasibleSizingPanel } from "./FeasibleSizingPanel";
+import { SizingVerificationPanel } from "./SizingVerificationPanel";
+
+export function ComparisonBridgeView({
+  spec,
+  comparison,
+  verificationReport,
+  busy,
+  ccy,
+  lang,
+  isExpandedView,
+  svgRef,
+  activeSelId,
+  pick,
+  makeContext,
+  onChangeComparisonView,
+  onRunMissingCase,
+  onTestSizeAcrossMarkets,
+  onAskInteraction
+}: {
+  spec: AnalysisChartSpec;
+  comparison: AnalysisComparisonResponse | null;
+  verificationReport: SizingVerificationReport | null;
+  busy: boolean;
+  ccy: string;
+  lang: "en" | "ja";
+  isExpandedView: boolean;
+  svgRef: MutableRefObject<SVGSVGElement | null>;
+  activeSelId: string | null;
+  pick: (ev: ChartSelectionEvent) => void;
+  makeContext: (markType: string, markId: string, cell?: SensitivityHeatmapCell) => SelectionContext;
+  onChangeComparisonView?: (change: ComparisonViewChange) => void;
+  onRunMissingCase?: (offer: MissingCaseOffer) => void;
+  onTestSizeAcrossMarkets?: (offer: MultiMarketTestOffer) => void;
+  onAskInteraction?: () => void;
+}) {
+  const [showInteraction, setShowInteraction] = useState(false);
+  const [showFullPrecision, setShowFullPrecision] = useState(false);
+  const [showMathDrawer, setShowMathDrawer] = useState(false);
+  const [showLimitsForm, setShowLimitsForm] = useState(false);
+  const [minSaveInput, setMinSaveInput] = useState("");
+  const [maxCostInput, setMaxCostInput] = useState("");
+  const [focusedPair, setFocusedPair] = useState<string | null>(null);
+  const [multiSubView, setMultiSubView] = useState<"matrix" | "ranked" | "bars">("matrix");
+
+  const br = spec.comparison_bridge!;
+  const matrix = comparison?.matrix ?? br.matrix ?? null;
+  const ranking = comparison?.ranking ?? br.ranking ?? null;
+  const thresholdEval =
+    comparison?.threshold_evaluation ??
+    br.threshold_evaluation ??
+    matrix?.threshold_evaluation ??
+    null;
+  const positionSizing = comparison?.position_sizing ?? br.position_sizing ?? null;
+  const missingOffers = comparison?.missing_case_offers ?? br.missing_case_offers ?? [];
+  const staleIds = comparison?.stale_or_missing_run_ids ?? [];
+  const coverageWarnings = comparison?.coverage_warnings ?? [];
+  const seriesPts = spec.series[0]?.points ?? [];
+  const isMultiCase = Boolean(matrix || (ranking && ranking.rows.length >= 3));
+  const effectiveSubView: "matrix" | "ranked" | "bars" =
+    multiSubView === "matrix" && !matrix ? "ranked" : multiSubView;
+  const bars = spec.waterfall_bars;
+  const W = 660;
+  const rowH = 30;
+  const H = Math.max(185, bars.length * rowH + 38);
+  const padL = 148;
+  const padR = 164;
+  const trackW = W - padL - padR;
+  const lo = Math.min(0, spec.value_domain[0] ?? -0.05);
+  const hi = Math.max(0.005, spec.value_domain[1] ?? 0.05);
+  const span = Math.max(1e-6, hi - lo);
+  const toX = (v: number) => padL + ((v - lo) / span) * trackW;
+  const zeroX = toX(0);
+  const fmtVal = (rep: number | null | undefined, pct: number | null | undefined, signed = true) => {
+    const ppDigits = showFullPrecision ? 6 : 2;
+    if (rep != null) {
+      const r = cleanZero(rep);
+      const m = fmtSignedMoney(r, ccy, false);
+      if (pct != null) {
+        const p0 = cleanZero(pct);
+        return `${m} (${p0 > 0 && signed ? "+" : ""}${(p0 * 100).toFixed(ppDigits)}%)`;
+      }
+      return m;
+    }
+    if (pct != null) {
+      const p0 = cleanZero(pct);
+      return `${p0 > 0 && signed ? "+" : ""}${(p0 * 100).toFixed(ppDigits)}%`;
+    }
+    return "—";
+  };
+
+  const renderTradeoffEffectsSvg = () => {
+    if (!matrix || matrix.portfolio_effects_by_col.length === 0) return null;
+    const effects = matrix.portfolio_effects_by_col;
+    const vals = effects.map((e) =>
+      e.available ? cleanZero(e.delta_reporting ?? (e.delta_pct ?? 0) * 100) : 0
+    );
+    const usesMoney = effects.some((e) => e.available && e.delta_reporting != null);
+    const limitVals: number[] = [];
+    if (thresholdEval) {
+      for (const chk of thresholdEval.checks) {
+        if (chk.kind === "min_savings" || chk.kind === "min_delta_vs_baseline") {
+          limitVals.push(chk.threshold_value);
+        }
+        if (chk.kind === "max_upside_cost" || chk.kind === "max_drag_vs_baseline") {
+          limitVals.push(-chk.threshold_value);
+        }
+      }
+    }
+    const rawMin = Math.min(0, ...vals, ...limitVals);
+    const rawMax = Math.max(0, ...vals, ...limitVals);
+    const pad = Math.max(usesMoney ? 100 : 0.1, (rawMax - rawMin) * 0.16);
+    const minV = rawMin - pad;
+    const maxV = rawMax + pad;
+    const sp = Math.max(1e-6, maxV - minV);
+    const bw = 640;
+    const rH = 34;
+    const bh = Math.max(96, effects.length * rH + 32);
+    const bPadL = 178;
+    const bPadR = 166;
+    const bTrack = bw - bPadL - bPadR;
+    const bx = (v: number) => bPadL + ((v - minV) / sp) * bTrack;
+    const zX = bx(0);
+
+    return (
+      <svg
+        className="wm-svg"
+        viewBox={`0 0 ${bw} ${bh}`}
+        role="img"
+        data-testid="tradeoff-effects-svg"
+        aria-label={
+          lang === "ja"
+            ? "各市場におけるポートフォリオ変更の符号付き効果（共通ゼロ軸）"
+            : "Signed portfolio-change effect across matched markets on a common zero axis"
+        }
+        style={{ marginBottom: 6 }}
+      >
+        <line x1={zX} y1={14} x2={zX} y2={bh - 8} stroke="var(--line-strong)" strokeWidth={1.4} />
+        <text x={zX} y={10} textAnchor="middle" fill="var(--muted)" fontSize={9.5}>
+          0
+        </text>
+        {effects.map((ef, idx) => {
+          const y = 18 + idx * rH;
+          const v = ef.available ? cleanZero(usesMoney ? (ef.delta_reporting ?? 0) : (ef.delta_pct ?? 0) * 100) : 0;
+          const x1 = Math.min(zX, bx(v));
+          const x2 = Math.max(zX, bx(v));
+          const w = ef.available ? Math.max(4, x2 - x1) : 0;
+          const fill = !ef.available
+            ? "var(--muted)"
+            : v > 1e-8
+              ? "var(--up)"
+              : v < -1e-8
+                ? "var(--down)"
+                : "var(--muted)";
+          const marker = !ef.available ? "◯ " : v > 1e-8 ? "▲ " : v < -1e-8 ? "▼ " : "— ";
+          const valStr = ef.available
+            ? ef.delta_reporting != null
+              ? `${fmtSignedMoney(cleanZero(ef.delta_reporting), ccy, false)} (${(ef.delta_pct ?? 0) >= 0 ? "+" : ""}${((ef.delta_pct ?? 0) * 100).toFixed(showFullPrecision ? 6 : 2)} pp)`
+              : `${(ef.delta_pct ?? 0) >= 0 ? "+" : ""}${((ef.delta_pct ?? 0) * 100).toFixed(showFullPrecision ? 6 : 2)} pp`
+            : lang === "ja"
+              ? "未計算"
+              : "Missing";
+          const shortL = ef.label.length > 26 ? `${ef.label.slice(0, 25)}…` : ef.label;
+          const isFocused =
+            ef.from_run_id === br.baseline_run_id && ef.to_run_id === br.target_run_id;
+          const activate = () => {
+            if (ef.available && ef.from_run_id && ef.to_run_id && onChangeComparisonView) {
+              setFocusedPair(ef.label);
+              onChangeComparisonView({
+                baselineRunId: ef.from_run_id,
+                targetRunId: ef.to_run_id,
+                persist: false
+              });
+            }
+          };
+          return (
+            <g
+              key={ef.key}
+              tabIndex={ef.available ? 0 : -1}
+              role={ef.available ? "button" : undefined}
+              aria-label={`${ef.label}: ${valStr}`}
+              style={{ cursor: ef.available ? "pointer" : "default" }}
+              onClick={activate}
+              onKeyDown={(e) => {
+                if (ef.available && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  activate();
+                }
+              }}
+            >
+              <rect
+                x={0}
+                y={y - 3}
+                width={bw}
+                height={30}
+                rx={4}
+                fill={isFocused ? "var(--surface-2)" : "transparent"}
+                fillOpacity={isFocused ? 0.55 : 0}
+              />
+              <text
+                x={bPadL - 8}
+                y={y + 15}
+                textAnchor="end"
+                fill="var(--text)"
+                fontSize={10.8}
+                fontWeight={isFocused ? 700 : 500}
+              >
+                {shortL}
+              </text>
+              {ef.available ? (
+                <rect x={x1} y={y + 2} width={w} height={19} rx={3} fill={fill} />
+              ) : (
+                <rect
+                  x={zX - 18}
+                  y={y + 3}
+                  width={36}
+                  height={17}
+                  rx={3}
+                  fill="none"
+                  stroke="var(--muted)"
+                  strokeDasharray="3 2"
+                />
+              )}
+              <text x={bw - bPadR + 8} y={y + 15} textAnchor="start" fill="var(--text)" fontSize={10.4}>
+                {marker}
+                {valStr}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    );
+  };
+
+  const renderSharedScaleBars = () => {
+    if (seriesPts.length < 2) return null;
+    const maxMag = Math.max(...seriesPts.map((pt) => Math.abs(pt.value)), 0.02);
+    const minV = Math.min(0, ...seriesPts.map((pt) => pt.value)) * 1.15;
+    const maxV = Math.max(0.005, ...seriesPts.map((pt) => pt.value)) * 1.15;
+    const sp = Math.max(1e-6, maxV - minV);
+    const bw = 640;
+    const bh = Math.max(120, seriesPts.length * 32 + 32);
+    const bPadL = 178;
+    const bPadR = 148;
+    const bTrack = bw - bPadL - bPadR;
+    const bx = (v: number) => bPadL + ((v - minV) / sp) * bTrack;
+    const zX = bx(0);
+    return (
+      <svg
+        className="wm-svg"
+        viewBox={`0 0 ${bw} ${bh}`}
+        role="img"
+        aria-label={lang === "ja" ? "全ケース共通スケール比較バー" : "Shared-scale paired case comparison"}
+        style={{ marginBottom: 8 }}
+      >
+        <line x1={zX} y1={14} x2={zX} y2={bh - 8} stroke="var(--line-strong)" strokeDasharray="3 3" />
+        <text x={zX} y={10} textAnchor="middle" fill="var(--muted)" fontSize={9.5}>
+          0%
+        </text>
+        {seriesPts.map((pt, idx) => {
+          const y = 18 + idx * 32;
+          const x1 = Math.min(zX, bx(pt.value));
+          const x2 = Math.max(zX, bx(pt.value));
+          const w = Math.max(4, x2 - x1);
+          const isWinner = ranking?.winner_run_id === pt.id;
+          const isActiveSide = pt.id === br.baseline_run_id || pt.id === br.target_run_id;
+          const fill = isWinner ? "var(--accent)" : pt.value < 0 ? "var(--down)" : "var(--up)";
+          const valStr =
+            pt.secondary_value != null
+              ? `${fmtSignedMoney(pt.secondary_value, ccy, false)} (${(pt.value * 100).toFixed(showFullPrecision ? 4 : 2)}%)`
+              : `${(pt.value * 100).toFixed(showFullPrecision ? 4 : 2)}%`;
+          const shortL = pt.label.length > 26 ? `${pt.label.slice(0, 25)}…` : pt.label;
+          const activate = () => {
+            if (onChangeComparisonView && pt.id !== br.baseline_run_id) {
+              onChangeComparisonView({ baselineRunId: br.baseline_run_id, targetRunId: pt.id });
+            }
+          };
+          return (
+            <g
+              key={pt.id}
+              tabIndex={0}
+              role="button"
+              aria-label={`${pt.label}: ${valStr}`}
+              style={{ cursor: "pointer" }}
+              onClick={activate}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  activate();
+                }
+              }}
+            >
+              <rect
+                x={0}
+                y={y - 3}
+                width={bw}
+                height={28}
+                rx={4}
+                fill={isActiveSide ? "var(--surface-2)" : "transparent"}
+                fillOpacity={isActiveSide ? 0.45 : 0}
+              />
+              <text
+                x={bPadL - 8}
+                y={y + 15}
+                textAnchor="end"
+                fill="var(--text)"
+                fontSize={10.8}
+                fontWeight={isWinner || isActiveSide ? 700 : 400}
+              >
+                {shortL}
+              </text>
+              <rect
+                x={x1}
+                y={y + 1}
+                width={w}
+                height={19}
+                rx={3}
+                fill={fill}
+                opacity={maxMag > 0 ? 0.92 : 0.7}
+              />
+              <text x={bw - bPadR + 8} y={y + 15} textAnchor="start" fill="var(--muted)" fontSize={10.5}>
+                {valStr}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    );
+  };
+
+  return (
+    <div>
+      {staleIds.length > 0 ? (
+        <div className="wm-alert" role="status" style={{ marginBottom: 8, fontSize: "0.75rem" }}>
+          <strong>{lang === "ja" ? "一部の保存ケースが欠落:" : "Stale / missing comparison member(s):"}</strong>{" "}
+          <code>{staleIds.join(", ")}</code>{" "}
+          {lang === "ja"
+            ? "（別のケースへ自動置換していません）"
+            : "(reported explicitly without substituting another run)."}
+        </div>
+      ) : null}
+
+      {coverageWarnings.length > 0 ? (
+        <div className="wm-alert" role="status" style={{ marginBottom: 6, fontSize: "0.74rem" }}>
+          <strong>{lang === "ja" ? "カバレッジ / 整合性注記:" : "Coverage & comparability:"}</strong>{" "}
+          {coverageWarnings.join(" · ")}
+        </div>
+      ) : null}
+
+      {isMultiCase ? (
+        <div
+          className="ask-multi-card"
+          data-testid="phase76-multi-comparison"
+        >
+          {/* Lead single-sentence outcome banner (threshold verdict or neutral trade-off summary) */}
+          {thresholdEval ? (
+            <div
+              className={`wm-alert${thresholdEval.overall_status === "fail" ? " wm-alert-danger" : ""}`}
+              role="status"
+              data-testid="threshold-verdict-banner"
+              style={{ marginBottom: 6, fontSize: "0.78rem" }}
+            >
+              <span
+                className={`meta-pill ${
+                  thresholdEval.overall_status === "pass"
+                    ? "up"
+                    : thresholdEval.overall_status === "fail"
+                      ? "down"
+                      : ""
+                }`}
+                style={{ marginRight: 6, fontWeight: 700 }}
+              >
+                {thresholdEval.overall_status === "pass"
+                  ? lang === "ja"
+                    ? "条件達成 (PASS)"
+                    : "PASS"
+                  : thresholdEval.overall_status === "fail"
+                    ? lang === "ja"
+                      ? "基準超過 (FAIL)"
+                      : "FAIL"
+                    : lang === "ja"
+                      ? "データ不足 (INCOMPLETE)"
+                      : "INCOMPLETE"}
+              </span>
+              <strong>{thresholdEval.headline}</strong>
+              {/* Editable Limit Summary Bar: active chips, change highlights, Saved vs Preview, Undo & Reset */}
+              <div
+                data-testid="editable-limit-summary"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: 5,
+                  marginTop: 6
+                }}
+              >
+                <span
+                  className={`meta-pill ${thresholdEval.is_preview ? "" : "up"}`}
+                  data-testid="limit-state-badge"
+                  style={{ fontSize: "0.68rem" }}
+                >
+                  {thresholdEval.is_preview
+                    ? lang === "ja"
+                      ? `プレビュー（未保存 · 基準 v${thresholdEval.settings_version ?? 1}）`
+                      : `Preview (unsaved · v${thresholdEval.settings_version ?? 1})`
+                    : lang === "ja"
+                      ? `保存済み条件 v${thresholdEval.settings_version ?? 1}`
+                      : `Saved limits v${thresholdEval.settings_version ?? 1}`}
+                </span>
+                {thresholdEval.rules.map((r) => (
+                  <span
+                    key={r.rule_id}
+                    className="meta-pill"
+                    data-testid={`active-limit-chip-${r.rule_id}`}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: "0.7rem" }}
+                  >
+                    <span>
+                      {r.label}: {r.comparator ?? (r.kind.startsWith("max_") ? "<=" : ">=")}{" "}
+                      {r.unit === "reporting_money"
+                        ? fmtSignedMoney(r.threshold_value, r.currency ?? ccy, false).replace(/^\+/, "")
+                        : `${r.threshold_value}`}
+                    </span>
+                    {onChangeComparisonView ? (
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        aria-label={lang === "ja" ? `${r.label} を削除` : `Remove ${r.label}`}
+                        style={{ padding: "0 4px", fontSize: "0.68rem", lineHeight: 1.2 }}
+                        onClick={() =>
+                          onChangeComparisonView({
+                            thresholdMutation: {
+                              op: "remove",
+                              rule_id: r.rule_id,
+                              expected_settings_version: thresholdEval.settings_version ?? 1,
+                              is_preview: false
+                            },
+                            comparisonMode: "matrix",
+                            persist: true
+                          })
+                        }
+                      >
+                        ×
+                      </button>
+                    ) : null}
+                  </span>
+                ))}
+                {thresholdEval.limit_changes
+                  ?.filter((c) => c.action !== "unchanged")
+                  .map((chg) => (
+                    <span
+                      key={`chg_${chg.rule_id}_${chg.action}`}
+                      className="meta-pill"
+                      data-testid="limit-change-pill"
+                      style={{ fontSize: "0.7rem", borderColor: "var(--accent)", fontWeight: 600 }}
+                    >
+                      {chg.action === "updated"
+                        ? `${chg.label}: ${chg.before_display ?? "—"} → ${chg.after_display ?? "—"}`
+                        : chg.action === "added"
+                          ? `+ ${chg.label}: ${chg.after_display ?? "—"}`
+                          : `- ${chg.label} (${chg.before_display ?? "—"})`}
+                    </span>
+                  ))}
+                {thresholdEval.can_undo && onChangeComparisonView ? (
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    data-testid="btn-undo-limits"
+                    style={{ fontSize: "0.69rem", padding: "2px 6px" }}
+                    onClick={() =>
+                      onChangeComparisonView({
+                        thresholdMutation: {
+                          op: "undo",
+                          expected_settings_version: thresholdEval.settings_version ?? 1,
+                          is_preview: false
+                        },
+                        comparisonMode: "matrix",
+                        persist: true
+                      })
+                    }
+                  >
+                    {lang === "ja" ? "条件を元に戻す" : "Undo limit edit"}
+                  </button>
+                ) : null}
+                {thresholdEval.rules.length > 0 && onChangeComparisonView ? (
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    data-testid="btn-reset-limits"
+                    style={{ fontSize: "0.69rem", padding: "2px 6px" }}
+                    onClick={() => {
+                      setMinSaveInput("");
+                      setMaxCostInput("");
+                      onChangeComparisonView({
+                        thresholdMutation: {
+                          op: "clear_all",
+                          expected_settings_version: thresholdEval.settings_version ?? 1,
+                          is_preview: false
+                        },
+                        comparisonMode: "matrix",
+                        persist: true
+                      });
+                    }}
+                  >
+                    {lang === "ja" ? "すべて解除" : "Reset limits"}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : matrix?.dominance_summary ? (
+            <p style={{ margin: "0 0 6px", fontSize: "0.79rem", fontWeight: 600 }}>
+              {matrix.dominance_summary}
+            </p>
+          ) : null}
+
+          {/* Header bar & view switchers */}
+          <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+            <div style={{ fontSize: "0.82rem" }}>
+              <span className="meta-pill" style={{ marginRight: 6, fontSize: "0.68rem" }}>
+                {lang === "ja" ? "仮説試算" : "Hypothetical"}
+              </span>
+              {matrix ? (
+                <strong>
+                  {lang === "ja"
+                    ? `${matrix.rows.length}×${matrix.cols.length} 市場トレードオフ比較（${ccy}）`
+                    : `${matrix.rows.length}×${matrix.cols.length} Market Trade-Off Matrix (${ccy})`}
+                </strong>
+              ) : ranking ? (
+                <strong>
+                  {lang === "ja"
+                    ? `順位比較 (#1 ${ranking.winner_label})`
+                    : `Case ranking (#1 ${ranking.winner_label})`}
+                </strong>
+              ) : null}
+            </div>
+            <div className="wm-inline-row" style={{ gap: 5, flexWrap: "wrap" }}>
+              {matrix ? (
+                <button
+                  type="button"
+                  className={`wm-tab${effectiveSubView === "matrix" ? " is-active" : ""}`}
+                  style={{ fontSize: "0.72rem", padding: "2px 7px" }}
+                  onClick={() => setMultiSubView("matrix")}
+                >
+                  {lang === "ja" ? "マトリクス" : "Matrix"}
+                </button>
+              ) : null}
+              {ranking ? (
+                <button
+                  type="button"
+                  className={`wm-tab${effectiveSubView === "ranked" ? " is-active" : ""}`}
+                  style={{ fontSize: "0.72rem", padding: "2px 7px" }}
+                  onClick={() => setMultiSubView("ranked")}
+                >
+                  {lang === "ja" ? "順位表" : "Ranked"}
+                </button>
+              ) : null}
+              {seriesPts.length >= 2 ? (
+                <button
+                  type="button"
+                  className={`wm-tab${effectiveSubView === "bars" ? " is-active" : ""}`}
+                  style={{ fontSize: "0.72rem", padding: "2px 7px" }}
+                  onClick={() => setMultiSubView("bars")}
+                >
+                  {lang === "ja" ? "比較バー" : "Paired Bars"}
+                </button>
+              ) : null}
+              {focusedPair && matrix && onChangeComparisonView ? (
+                <button
+                  type="button"
+                  className="ghost-button"
+                  data-testid="btn-return-all-markets"
+                  style={{ fontSize: "0.7rem", padding: "2px 6px" }}
+                  onClick={() => {
+                    setFocusedPair(null);
+                    setMultiSubView("matrix");
+                    onChangeComparisonView({ comparisonMode: "matrix", persist: false });
+                  }}
+                >
+                  {lang === "ja" ? "全市場に戻る" : "Return to all markets"}
+                </button>
+              ) : null}
+              {matrix && onChangeComparisonView ? (
+                <button
+                  type="button"
+                  className="ghost-button"
+                  data-testid="btn-toggle-limits"
+                  style={{ fontSize: "0.7rem", padding: "2px 6px" }}
+                  onClick={() => setShowLimitsForm((v) => !v)}
+                >
+                  {lang === "ja" ? "条件を編集 ($0)" : "Edit limits ($0)"}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="ghost-button"
+                data-testid="btn-show-math"
+                style={{ fontSize: "0.7rem", padding: "2px 6px" }}
+                onClick={() => setShowMathDrawer((v) => !v)}
+              >
+                {showMathDrawer
+                  ? lang === "ja"
+                    ? "計算式を閉じる"
+                    : "Hide math"
+                  : lang === "ja"
+                    ? "計算式"
+                    : "Show math"}
+              </button>
+              <button
+                type="button"
+                className="ghost-button"
+                style={{ fontSize: "0.7rem", padding: "2px 6px" }}
+                onClick={() => setShowFullPrecision((v) => !v)}
+              >
+                {showFullPrecision
+                  ? lang === "ja"
+                    ? "簡易桁"
+                    : "2dp"
+                  : lang === "ja"
+                    ? "高精度"
+                    : "Full precision"}
+              </button>
+            </div>
+          </div>
+
+          {/* Optional user-defined protection & upside limit inputs (ZERO defaults/recommendations) */}
+          {showLimitsForm && matrix && onChangeComparisonView ? (
+            <div
+              data-testid="user-limits-form"
+              style={{
+                padding: "7px 9px",
+                border: "1px solid var(--line)",
+                borderRadius: 6,
+                background: "var(--surface)",
+                fontSize: "0.74rem",
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 6,
+                alignItems: "center"
+              }}
+            >
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <span>{lang === "ja" ? `下落回避下限 (${ccy}):` : `Min sell-off saved (${ccy}):`}</span>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  placeholder={lang === "ja" ? "例: 650" : "e.g. 650"}
+                  value={minSaveInput}
+                  onChange={(e) => setMinSaveInput(e.target.value)}
+                  style={{ width: 78, padding: "2px 5px", fontSize: "0.74rem" }}
+                />
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <span>{lang === "ja" ? `反発コスト上限 (${ccy}):` : `Max rebound cost (${ccy}):`}</span>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  placeholder={lang === "ja" ? "例: 300" : "e.g. 300"}
+                  value={maxCostInput}
+                  onChange={(e) => setMaxCostInput(e.target.value)}
+                  style={{ width: 78, padding: "2px 5px", fontSize: "0.74rem" }}
+                />
+              </label>
+              <button
+                type="button"
+                className="primary-button"
+                data-testid="btn-save-limits"
+                style={{ fontSize: "0.72rem", padding: "3px 8px" }}
+                onClick={() => {
+                  const rules: ComparisonThresholdRule[] = [];
+                  const sVal = Number(minSaveInput);
+                  if (minSaveInput.trim() !== "" && Number.isFinite(sVal) && sVal >= 0) {
+                    rules.push({
+                      rule_id: "selloff_protection",
+                      label: lang === "ja" ? "下落時の損失回避下限" : "Minimum sell-off loss avoided",
+                      kind: "min_savings",
+                      market_role: "selloff",
+                      threshold_value: sVal,
+                      currency: ccy,
+                      unit: "reporting_money",
+                      comparator: ">=",
+                      enabled: true
+                    });
+                  }
+                  const cVal = Number(maxCostInput);
+                  if (maxCostInput.trim() !== "" && Number.isFinite(cVal) && cVal >= 0) {
+                    rules.push({
+                      rule_id: "rebound_upside_cap",
+                      label: lang === "ja" ? "反発時の利益放棄上限" : "Maximum rebound upside given up",
+                      kind: "max_upside_cost",
+                      market_role: "rebound",
+                      threshold_value: cVal,
+                      currency: ccy,
+                      unit: "reporting_money",
+                      comparator: "<=",
+                      enabled: true
+                    });
+                  }
+                  if (rules.length === 0) return;
+                  onChangeComparisonView({
+                    thresholdMutation: {
+                      op: rules.length === 1 ? "update" : "replace_all",
+                      rules,
+                      expected_settings_version: thresholdEval?.settings_version ?? 1,
+                      is_preview: false
+                    },
+                    comparisonMode: "matrix",
+                    persist: true
+                  });
+                }}
+              >
+                {lang === "ja" ? "保存して評価 ($0)" : "Save limits ($0)"}
+              </button>
+              <button
+                type="button"
+                className="ghost-button"
+                data-testid="btn-preview-limits"
+                style={{ fontSize: "0.72rem", padding: "3px 7px" }}
+                onClick={() => {
+                  const rules: ComparisonThresholdRule[] = [];
+                  const sVal = Number(minSaveInput);
+                  if (minSaveInput.trim() !== "" && Number.isFinite(sVal) && sVal >= 0) {
+                    rules.push({
+                      rule_id: "selloff_protection",
+                      label: lang === "ja" ? "下落時の損失回避下限" : "Minimum sell-off loss avoided",
+                      kind: "min_savings",
+                      market_role: "selloff",
+                      threshold_value: sVal,
+                      currency: ccy,
+                      unit: "reporting_money",
+                      comparator: ">=",
+                      enabled: true
+                    });
+                  }
+                  const cVal = Number(maxCostInput);
+                  if (maxCostInput.trim() !== "" && Number.isFinite(cVal) && cVal >= 0) {
+                    rules.push({
+                      rule_id: "rebound_upside_cap",
+                      label: lang === "ja" ? "反発時の利益放棄上限" : "Maximum rebound upside given up",
+                      kind: "max_upside_cost",
+                      market_role: "rebound",
+                      threshold_value: cVal,
+                      currency: ccy,
+                      unit: "reporting_money",
+                      comparator: "<=",
+                      enabled: true
+                    });
+                  }
+                  if (rules.length === 0) return;
+                  onChangeComparisonView({
+                    thresholdRules: rules,
+                    thresholdMutation: {
+                      op: rules.length === 1 ? "update" : "replace_all",
+                      rules,
+                      is_preview: true
+                    },
+                    isPreview: true,
+                    comparisonMode: "matrix",
+                    persist: false
+                  });
+                }}
+              >
+                {lang === "ja" ? "プレビュー評価 ($0)" : "Preview / Evaluate ($0)"}
+              </button>
+              {thresholdEval ? (
+                <button
+                  type="button"
+                  className="ghost-button"
+                  style={{ fontSize: "0.72rem", padding: "3px 7px" }}
+                  onClick={() => {
+                    setMinSaveInput("");
+                    setMaxCostInput("");
+                    onChangeComparisonView({
+                      thresholdMutation: {
+                        op: "clear_all",
+                        expected_settings_version: thresholdEval.settings_version ?? 1,
+                        is_preview: false
+                      },
+                      comparisonMode: "matrix",
+                      persist: true
+                    });
+                  }}
+                >
+                  {lang === "ja" ? "すべて解除" : "Clear all"}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {positionSizing ? (
+            <FeasibleSizingPanel
+              positionSizing={positionSizing}
+              specChartId={spec.chart_id}
+              busy={busy}
+              ccy={ccy}
+              lang={lang}
+              onChangeComparisonView={onChangeComparisonView}
+              onTestSizeAcrossMarkets={onTestSizeAcrossMarkets}
+            />
+          ) : null}
+
+          {verificationReport ? (
+            <SizingVerificationPanel verificationReport={verificationReport} ccy={ccy} lang={lang} />
+          ) : null}
+          {/* Common zero-axis signed-effect SVG across all matched markets */}
+          {effectiveSubView === "matrix" && matrix ? renderTradeoffEffectsSvg() : null}
+
+          {/* Direct matched market-effect chips + neutral interaction button */}
+          {matrix && matrix.portfolio_effects_by_col.length > 0 ? (
+            <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap", fontSize: "0.76rem" }}>
+              {matrix.portfolio_effects_by_col.map((ef) => (
+                <button
+                  key={ef.key}
+                  type="button"
+                  className={`meta-pill ${ef.available ? ((ef.delta_pct ?? 0) > 1e-8 ? "up" : (ef.delta_pct ?? 0) < -1e-8 ? "down" : "") : ""}`}
+                  style={{ cursor: ef.available && ef.from_run_id && ef.to_run_id ? "pointer" : "default", fontWeight: 600 }}
+                  disabled={!ef.available || !ef.from_run_id || !ef.to_run_id || !onChangeComparisonView}
+                  onClick={() => {
+                    if (ef.from_run_id && ef.to_run_id && onChangeComparisonView) {
+                      setFocusedPair(ef.label);
+                      onChangeComparisonView({
+                        baselineRunId: ef.from_run_id,
+                        targetRunId: ef.to_run_id,
+                        persist: false
+                      });
+                    }
+                  }}
+                >
+                  {ef.label}:{" "}
+                  {ef.available
+                    ? ef.delta_reporting != null
+                      ? fmtSignedMoney(cleanZero(ef.delta_reporting), ccy, false)
+                      : `${(ef.delta_pct ?? 0) >= 0 ? "+" : ""}${((ef.delta_pct ?? 0) * 100).toFixed(showFullPrecision ? 6 : 2)} pp`
+                    : lang === "ja"
+                      ? "未計算"
+                      : "Unavailable"}
+                </button>
+              ))}
+              {(matrix.interactions && matrix.interactions.length > 0) || matrix.interaction ? (
+                <button
+                  type="button"
+                  className="ghost-button"
+                  data-testid="btn-why-interaction"
+                  style={{ fontSize: "0.73rem", padding: "3px 8px" }}
+                  onClick={() => {
+                    setShowInteraction((v) => !v);
+                    onAskInteraction?.();
+                  }}
+                >
+                  {lang === "ja" ? "市場間で何が変わった？ ($0)" : "What changed between markets? ($0)"}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Expandable cross-market interaction breakdown (keeps downturn-to-downturn distinct from downturn-to-rebound) */}
+          {showInteraction && matrix && ((matrix.interactions && matrix.interactions.length > 0) || matrix.interaction) ? (
+            <div
+              role="region"
+              aria-label={lang === "ja" ? "市場間の変化と交互作用" : "Cross-market interaction breakdown"}
+              data-testid="interaction-detail-panel"
+              style={{
+                fontSize: "0.75rem",
+                padding: "7px 9px",
+                border: "1px solid var(--line)",
+                borderRadius: 6,
+                background: "var(--surface)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6
+              }}
+            >
+              {(matrix.interactions && matrix.interactions.length > 0
+                ? matrix.interactions
+                : matrix.interaction
+                  ? [matrix.interaction]
+                  : []
+              ).map((it, idx) => (
+                <div key={idx} style={{ borderTop: idx > 0 ? "1px solid var(--line)" : undefined, paddingTop: idx > 0 ? 5 : 0 }}>
+                  <p style={{ margin: "0 0 3px" }}>
+                    <strong>{it.label ?? (lang === "ja" ? "交互作用 (D−B) − (C−A)" : "Interaction (D−B) − (C−A)")}:</strong>{" "}
+                    {it.delta_reporting != null ? fmtSignedMoney(cleanZero(it.delta_reporting), ccy, false) : ""}{" "}
+                    ({`${cleanZero(it.delta_pct) >= 0 ? "+" : ""}${(cleanZero(it.delta_pct) * 100).toFixed(showFullPrecision ? 6 : 4)} pp`})
+                  </p>
+                  <p style={{ margin: "0 0 2px" }}>{it.explanation_markdown}</p>
+                  {it.key_ticker ? (
+                    <p className="muted" style={{ margin: 0 }}>
+                      <code>{it.key_ticker}</code>:{" "}
+                      {fmtVal(it.key_ticker_col0_reporting, it.key_ticker_col0_pct)} →{" "}
+                      {fmtVal(it.key_ticker_col1_reporting, it.key_ticker_col1_pct)}
+                    </p>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {/* Threshold Checks Table when user limits are active */}
+          {thresholdEval && thresholdEval.checks.length > 0 ? (
+            <TableScroll>
+              <table className="data-table" data-testid="threshold-checks-table" style={{ fontSize: "0.74rem", marginTop: 4 }}>
+                <thead>
+                  <tr>
+                    <th>{lang === "ja" ? "市場" : "Market"}</th>
+                    <th>{lang === "ja" ? "基準" : "Rule"}</th>
+                    <th className="num">{lang === "ja" ? "実績" : "Observed"}</th>
+                    <th className="num">{lang === "ja" ? "上限/下限" : "Limit"}</th>
+                    <th className="num">{lang === "ja" ? "余裕 / 超過" : "Margin"}</th>
+                    <th>{lang === "ja" ? "判定" : "Status"}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {thresholdEval.checks.map((chk, idx) => (
+                    <tr key={`${chk.rule_id}_${chk.market_col_key}_${idx}`}>
+                      <td>{chk.market_label}</td>
+                      <td>{chk.label}</td>
+                      <td className="num">{chk.observed_display}</td>
+                      <td className="num">{chk.threshold_display}</td>
+                      <td className="num">{chk.margin_display}</td>
+                      <td>
+                        <span className={`meta-pill ${chk.status === "pass" ? "up" : chk.status === "fail" ? "down" : ""}`}>
+                          {chk.status === "pass"
+                            ? lang === "ja"
+                              ? "達成"
+                              : "Pass"
+                            : chk.status === "fail"
+                              ? lang === "ja"
+                                ? "未達"
+                                : "Fail"
+                              : lang === "ja"
+                                ? "不足"
+                                : "Missing"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </TableScroll>
+          ) : null}
+
+          {/* Show Math Drawer: full-precision formulas per market + recorded comparison facts */}
+          {showMathDrawer ? (
+            <div
+              data-testid="show-math-drawer"
+              style={{
+                fontSize: "0.74rem",
+                padding: "7px 9px",
+                border: "1px solid var(--line)",
+                borderRadius: 6,
+                background: "var(--surface)"
+              }}
+            >
+              <strong>{lang === "ja" ? "計算内訳（フル精度）" : "Calculation Breakdown (Full Precision)"}</strong>
+              <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+                {matrix?.portfolio_effects_by_col.map((ef) => (
+                  <li key={ef.key}>
+                    <strong>{ef.label}:</strong> {ef.formula ?? ef.explanation}
+                  </li>
+                ))}
+                {thresholdEval?.checks.map((chk, idx) =>
+                  chk.formula ? (
+                    <li key={`th_${idx}`}>
+                      <strong>{chk.market_label} ({chk.rule_id}):</strong> {chk.formula}
+                    </li>
+                  ) : null
+                )}
+                {positionSizing?.all_bounds.map((b, idx) => (
+                  <li key={`sz_${idx}`}>
+                    <strong>
+                      {b.market_label} ({b.rule_label}
+                      {b.is_binding ? " [BINDING]" : ""}):
+                    </strong>{" "}
+                    <code>{b.equation}</code>
+                  </li>
+                ))}
+                {positionSizing?.preconditions.reasons.map((r, idx) => (
+                  <li key={`szp_${idx}`}>{r}</li>
+                ))}
+                {comparison?.facts.map((f, idx) => (
+                  <li key={`fact_${idx}`}>
+                    <strong>{f.label}:</strong> {f.value_display} · <code>{f.formula}</code>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {/* Dynamic R×C Matrix View (2×2, 2×3, 3×2, sparse; conflict-aware) */}
+          {effectiveSubView === "matrix" && matrix ? (
+            <TableScroll>
+              <table className="data-table" style={{ fontSize: "0.75rem" }}>
+                <thead>
+                  <tr>
+                    <th>
+                      {matrix.row_dimension_label} \ {matrix.col_dimension_label}
+                    </th>
+                    {matrix.cols.map((col) => (
+                      <th key={col.key} className="num">
+                        {col.label}
+                      </th>
+                    ))}
+                    {matrix.cols.length === 2 ? (
+                      <th className="num">{lang === "ja" ? "市場間差" : "Market diff"}</th>
+                    ) : null}
+                  </tr>
+                </thead>
+                <tbody>
+                  {matrix.rows.map((row, rowIdx) => {
+                    const rowDiff = matrix.shock_effects_by_row[rowIdx];
+                    return (
+                      <tr key={row.key}>
+                        <td>
+                          <strong>{row.label}</strong>
+                          {rowIdx === (matrix.reference_row_idx ?? 0) ? (
+                            <span className="meta-pill" style={{ marginLeft: 4, fontSize: "0.65rem" }}>
+                              {lang === "ja" ? "基準" : "Ref"}
+                            </span>
+                          ) : null}
+                        </td>
+                        {matrix.cols.map((col, colIdx) => {
+                          const cell = matrix.cells.find(
+                            (c) => c.row_idx === rowIdx && c.col_idx === colIdx
+                          );
+                          if (cell?.status === "conflict") {
+                            return (
+                              <td key={col.key} className="num">
+                                <span className="meta-pill down" title={cell.conflict_run_ids?.join(", ")}>
+                                  {lang === "ja" ? "重複矛盾" : "Conflict"} ({cell.conflict_run_ids?.length ?? 2})
+                                </span>
+                              </td>
+                            );
+                          }
+                          if (!cell || !isCellPresent(cell)) {
+                            const offer = cell?.missing_offer ?? null;
+                            return (
+                              <td key={col.key} className="num">
+                                <span className="meta-pill" style={{ marginRight: 4 }}>
+                                  {lang === "ja" ? "未計算" : "Missing"}
+                                </span>
+                                {offer && onRunMissingCase ? (
+                                  <button
+                                    type="button"
+                                    className="primary-button"
+                                    data-testid="btn-run-missing-case"
+                                    style={{ fontSize: "0.7rem", padding: "3px 7px", marginTop: 3 }}
+                                    onClick={() => onRunMissingCase(offer)}
+                                    title={`${offer.position_diff_summary} · Locks: ${offer.preserved_locks.join(", ") || "none"} · $0`}
+                                  >
+                                    {lang === "ja" ? "不足ケースを実行 ($0)" : "Run missing case ($0)"}
+                                  </button>
+                                ) : null}
+                              </td>
+                            );
+                          }
+                          const isActiveCell =
+                            cell.run_id === br.baseline_run_id || cell.run_id === br.target_run_id;
+                          return (
+                            <td key={col.key} className="num">
+                              <button
+                                type="button"
+                                className="ghost-button"
+                                style={{
+                                  fontSize: "0.74rem",
+                                  padding: "2px 5px",
+                                  fontWeight: isActiveCell ? 700 : 500,
+                                  borderColor: isActiveCell ? "var(--accent)" : undefined
+                                }}
+                                onClick={() => {
+                                  if (cell.run_id && onChangeComparisonView && cell.run_id !== br.baseline_run_id) {
+                                    setFocusedPair(col.label);
+                                    onChangeComparisonView({
+                                      baselineRunId: br.baseline_run_id,
+                                      targetRunId: cell.run_id,
+                                      persist: false
+                                    });
+                                  }
+                                }}
+                              >
+                                {fmtVal(cell.pnl_reporting, cell.pnl_pct)}
+                              </button>
+                            </td>
+                          );
+                        })}
+                        {matrix.cols.length === 2 ? (
+                          <td className="num">
+                            {rowDiff?.available ? (
+                              <button
+                                type="button"
+                                className="ghost-button"
+                                style={{ fontSize: "0.73rem", padding: "2px 5px" }}
+                                onClick={() => {
+                                  if (rowDiff.from_run_id && rowDiff.to_run_id && onChangeComparisonView) {
+                                    setFocusedPair(rowDiff.label);
+                                    onChangeComparisonView({
+                                      baselineRunId: rowDiff.from_run_id,
+                                      targetRunId: rowDiff.to_run_id,
+                                      persist: false
+                                    });
+                                  }
+                                }}
+                              >
+                                {rowDiff.delta_reporting != null
+                                  ? fmtSignedMoney(cleanZero(rowDiff.delta_reporting), ccy, false)
+                                  : `${((rowDiff.delta_pct ?? 0) * 100).toFixed(2)} pp`}
+                              </button>
+                            ) : (
+                              <span className="muted">—</span>
+                            )}
+                          </td>
+                        ) : null}
+                      </tr>
+                    );
+                  })}
+                  <tr>
+                    <td>
+                      <strong>
+                        {lang === "ja" ? "ポートフォリオ差 (変更 − 基準)" : "Portfolio diff (Alt − Ref)"}
+                      </strong>
+                    </td>
+                    {matrix.cols.map((col, colIdx) => {
+                      const colDiff = matrix.portfolio_effects_by_col.find((d) => d.col_idx === colIdx) ?? matrix.portfolio_effects_by_col[colIdx];
+                      return (
+                        <td key={col.key} className="num">
+                          {colDiff?.available ? (
+                            <button
+                              type="button"
+                              className="ghost-button"
+                              style={{ fontSize: "0.73rem", padding: "2px 5px", fontWeight: 700 }}
+                              onClick={() => {
+                                if (colDiff.from_run_id && colDiff.to_run_id && onChangeComparisonView) {
+                                  setFocusedPair(col.label);
+                                  onChangeComparisonView({
+                                    baselineRunId: colDiff.from_run_id,
+                                    targetRunId: colDiff.to_run_id,
+                                    persist: false
+                                  });
+                                }
+                              }}
+                            >
+                              {colDiff.delta_reporting != null
+                                ? fmtSignedMoney(cleanZero(colDiff.delta_reporting), ccy, false)
+                                : `${((colDiff.delta_pct ?? 0) * 100).toFixed(2)} pp`}
+                            </button>
+                          ) : (
+                            <span className="muted">{lang === "ja" ? "未計算" : "Unavailable"}</span>
+                          )}
+                        </td>
+                      );
+                    })}
+                    {matrix.cols.length === 2 ? (
+                      <td className="num">
+                        {matrix.interaction ? (
+                          <strong>
+                            {matrix.interaction.delta_reporting != null
+                              ? fmtSignedMoney(cleanZero(matrix.interaction.delta_reporting), ccy, false)
+                              : `${(matrix.interaction.delta_pct * 100).toFixed(2)} pp`}
+                          </strong>
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                    ) : null}
+                  </tr>
+                </tbody>
+              </table>
+            </TableScroll>
+          ) : null}
+
+          {/* Separate Portfolio Cross-Market Summary (Max Regret, W/T/L, Coverage — distinct from single-case ranking) */}
+          {effectiveSubView === "matrix" && matrix?.portfolio_summaries && matrix.portfolio_summaries.length > 0 ? (
+            <div style={{ marginTop: 6 }} data-testid="portfolio-cross-market-summary">
+              <div style={{ fontSize: "0.73rem", fontWeight: 600, marginBottom: 3 }}>
+                {lang === "ja"
+                  ? "ポートフォリオ別クロス市場サマリー（最大リグレット・勝敗・カバレッジ）"
+                  : "Portfolio Cross-Market Summary (Max Regret, Wins/Losses & Coverage)"}
+              </div>
+              <TableScroll>
+                <table className="data-table" style={{ fontSize: "0.73rem" }}>
+                  <thead>
+                    <tr>
+                      <th>{lang === "ja" ? "ポートフォリオ" : "Portfolio"}</th>
+                      <th className="num">{lang === "ja" ? "対象市場" : "Coverage"}</th>
+                      <th className="num">{lang === "ja" ? "勝/分/負" : "W/T/L"}</th>
+                      <th className="num">{lang === "ja" ? "最悪市場" : "Worst"}</th>
+                      <th className="num">{lang === "ja" ? "最大リグレット" : "Max regret"}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {matrix.portfolio_summaries.map((ps) => (
+                      <tr key={ps.portfolio_key}>
+                        <td>
+                          <strong>{ps.portfolio_label}</strong>
+                          {ps.row_idx === matrix.minimax_regret_row_idx ? (
+                            <span className="meta-pill up" style={{ marginLeft: 4, fontSize: "0.64rem" }}>
+                              {lang === "ja" ? "最小最大リグレット" : "Minimax regret"}
+                            </span>
+                          ) : null}
+                        </td>
+                        <td className="num">
+                          {ps.present_markets}/{ps.total_markets}
+                          {ps.shared_subset_only ? (lang === "ja" ? " (共通)" : " (shared)") : ""}
+                        </td>
+                        <td className="num">
+                          {ps.wins}/{ps.ties}/{ps.losses}
+                        </td>
+                        <td className="num">{fmtVal(ps.worst_pnl_reporting, ps.worst_pnl_pct)}</td>
+                        <td className="num">
+                          {ps.max_regret_reporting != null
+                            ? `${fmtSignedMoney(-Math.abs(ps.max_regret_reporting), ccy, false).replace("-", "")} (${ps.max_regret_market_label ?? ""})`
+                            : ps.max_regret_pct != null
+                              ? `${(Math.abs(ps.max_regret_pct) * 100).toFixed(2)} pp`
+                              : "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </TableScroll>
+            </div>
+          ) : null}
+
+          {/* Ranked Comparison Table View */}
+          {effectiveSubView === "ranked" && ranking ? (
+            <div>
+              <p style={{ margin: "0 0 6px", fontSize: "0.76rem" }}>
+                <strong>
+                  {ranking.has_tie_for_first
+                    ? lang === "ja"
+                      ? `同率1位 (${ranking.tied_winner_ids.length}ケース)`
+                      : `Tied for #1 (${ranking.tied_winner_ids.length} cases)`
+                    : lang === "ja"
+                      ? `#1 ${ranking.winner_label} が2位（${ranking.runner_up_label ?? "—"}）を ${ranking.lead_over_runner_up_reporting != null ? fmtSignedMoney(ranking.lead_over_runner_up_reporting, ccy, false) : `${((ranking.lead_over_runner_up_pct ?? 0) * 100).toFixed(2)} pp`} 上回る`
+                      : `#1 ${ranking.winner_label} leads #2 ${ranking.runner_up_label ?? "—"} by ${ranking.lead_over_runner_up_reporting != null ? fmtSignedMoney(ranking.lead_over_runner_up_reporting, ccy, false) : `${((ranking.lead_over_runner_up_pct ?? 0) * 100).toFixed(2)} pp`}`}
+                </strong>
+                {ranking.winner_vs_runner_up_diff_summary ? (
+                  <span className="muted"> — {ranking.winner_vs_runner_up_diff_summary}</span>
+                ) : null}
+              </p>
+              <TableScroll>
+                <table className="data-table" style={{ fontSize: "0.75rem" }}>
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>{lang === "ja" ? "ケース" : "Case"}</th>
+                      <th className="num">{lang === "ja" ? `損益 (${ccy})` : `P&L (${ccy})`}</th>
+                      <th className="num">{lang === "ja" ? "1位との差" : "Gap vs #1"}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ranking.rows.map((r) => (
+                      <tr key={r.run_id}>
+                        <td>
+                          {r.rank}
+                          {r.is_tied_with_prev ? "=" : ""}
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className="ghost-button"
+                            style={{ fontSize: "0.74rem", padding: "1px 4px", textAlign: "left" }}
+                            onClick={() => {
+                              if (onChangeComparisonView && r.run_id !== br.baseline_run_id) {
+                                onChangeComparisonView({
+                                  baselineRunId: br.baseline_run_id,
+                                  targetRunId: r.run_id
+                                });
+                              }
+                            }}
+                          >
+                            {r.distinguishable_label}
+                          </button>
+                        </td>
+                        <td className="num">{fmtVal(r.pnl_reporting, r.pnl_pct)}</td>
+                        <td className="num">
+                          {r.rank === 1
+                            ? lang === "ja"
+                              ? "1位"
+                              : "#1"
+                            : r.gap_vs_best_reporting != null
+                              ? fmtSignedMoney(r.gap_vs_best_reporting, ccy, false)
+                              : r.gap_vs_best_pct != null
+                                ? `${(r.gap_vs_best_pct * 100).toFixed(2)} pp`
+                                : "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </TableScroll>
+            </div>
+          ) : null}
+
+          {/* Shared-Scale Paired Bar View */}
+          {effectiveSubView === "bars" ? renderSharedScaleBars() : null}
+
+          {/* Missing case details banner */}
+          {missingOffers.length > 0 && effectiveSubView !== "matrix" && onRunMissingCase ? (
+            <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6, fontSize: "0.74rem" }}>
+              <span className="muted">
+                {lang === "ja"
+                  ? `欠損ケース: ${missingOffers[0].label}（ロック維持: ${missingOffers[0].preserved_locks.join(", ") || "なし"} · $0）`
+                  : `Missing cell: ${missingOffers[0].label} (locks: ${missingOffers[0].preserved_locks.join(", ") || "none"} · $0)`}
+              </span>
+              <button
+                type="button"
+                className="primary-button"
+                style={{ fontSize: "0.72rem", padding: "3px 8px" }}
+                onClick={() => onRunMissingCase(missingOffers[0])}
+              >
+                {lang === "ja" ? "不足ケースを実行 ($0)" : "Run the missing case ($0)"}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div
+        className="wm-mtm-bar"
+        style={{
+          marginBottom: 8,
+          padding: "8px 10px",
+          flexDirection: "column",
+          alignItems: "stretch",
+          gap: 6
+        }}
+      >
+        <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+          <div style={{ fontSize: "0.82rem" }}>
+            <strong>{br.baseline_label}</strong>{" "}
+            <span className="muted">
+              ({br.baseline_pnl_reporting != null
+                ? fmtSignedMoney(br.baseline_pnl_reporting, ccy, false)
+                : `${(br.baseline_pnl_pct * 100).toFixed(2)}%`})
+            </span>{" "}
+            → <strong>{br.target_label}</strong>{" "}
+            <span className="muted">
+              ({br.target_pnl_reporting != null
+                ? fmtSignedMoney(br.target_pnl_reporting, ccy, false)
+                : `${(br.target_pnl_pct * 100).toFixed(2)}%`})
+            </span>
+          </div>
+          <span
+            className={`meta-pill ${br.delta_pnl_pct > 1e-8 ? "up" : br.delta_pnl_pct < -1e-8 ? "down" : ""}`}
+            style={{ fontWeight: 700, fontSize: "0.78rem" }}
+          >
+            {br.delta_pnl_reporting != null ? `${fmtSignedMoney(br.delta_pnl_reporting, ccy, false)} · ` : ""}
+            {`${br.delta_pnl_pct >= 0 ? "+" : ""}${(br.delta_pnl_pct * 100).toFixed(4)} pp`}
+          </span>
+        </div>
+        <div className="wm-inline-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6, fontSize: "0.73rem" }}>
+          <span className="muted">{br.direction_note}</span>
+          {br.only_shocks_changed ? (
+            <span className="meta-pill">
+              {lang === "ja" ? "ショックのみ変更（保有・日付・為替同一）" : "Only shocks changed (scope, dates & FX fixed)"}
+            </span>
+          ) : null}
+        </div>
+
+        {onChangeComparisonView ? (
+          <div className="wm-inline-row" style={{ gap: 6, flexWrap: "wrap", marginTop: 2 }}>
+            <button
+              type="button"
+              className={`wm-tab${br.active_group_by !== "factor" ? " is-active" : ""}`}
+              style={{ fontSize: "0.74rem", padding: "3px 8px" }}
+              onClick={() => onChangeComparisonView({ groupBy: "holding" })}
+            >
+              {lang === "ja" ? "銘柄別" : "Holdings"}
+            </button>
+            <button
+              type="button"
+              className={`wm-tab${br.active_group_by === "factor" ? " is-active" : ""}`}
+              style={{ fontSize: "0.74rem", padding: "3px 8px" }}
+              onClick={() => onChangeComparisonView({ groupBy: "factor", factorMethod: "direct" })}
+            >
+              {lang === "ja" ? "ファクター別" : "Factors"}
+            </button>
+            {br.active_group_by === "factor" && br.has_shapley ? (
+              <button
+                type="button"
+                className={`wm-tab${br.active_factor_method === "shapley" ? " is-active" : ""}`}
+                style={{ fontSize: "0.74rem", padding: "3px 8px" }}
+                onClick={() =>
+                  onChangeComparisonView({
+                    groupBy: "factor",
+                    factorMethod: br.active_factor_method === "shapley" ? "direct" : "shapley"
+                  })
+                }
+              >
+                {br.active_factor_method === "shapley"
+                  ? lang === "ja"
+                    ? "直接寄与へ切替"
+                    : "Direct delta"
+                  : "Shapley"}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ghost-button"
+              style={{ fontSize: "0.74rem", padding: "3px 8px" }}
+              onClick={() => onChangeComparisonView({ swap: true })}
+            >
+              <ArrowLeftRight size={12} aria-hidden="true" /> {lang === "ja" ? "A↔B入替" : "Swap A ↔ B"}
+            </button>
+            {br.other_children.length > 0 || br.other_expanded ? (
+              <button
+                type="button"
+                className="ghost-button"
+                style={{ fontSize: "0.74rem", padding: "3px 8px" }}
+                onClick={() => onChangeComparisonView({ expandOther: !br.other_expanded })}
+              >
+                {br.other_expanded
+                  ? lang === "ja"
+                    ? "その他を折りたたむ"
+                    : "Collapse Other"
+                  : lang === "ja"
+                    ? `その他を展開 (${br.other_children.length})`
+                    : `Expand Other (${br.other_children.length})`}
+              </button>
+            ) : null}
+            <select
+              aria-label={lang === "ja" ? "比較表示通貨" : "Comparison display currency"}
+              value={ccy}
+              onChange={(e) => onChangeComparisonView({ currency: e.target.value })}
+              style={{ fontSize: "0.74rem", padding: "3px 6px", width: "auto" }}
+            >
+              {ALL_NINE_CURRENCIES.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
+      </div>
+
+      <svg
+        ref={isExpandedView ? undefined : svgRef}
+        className="wm-svg"
+        viewBox={`0 0 ${W} ${H}`}
+        role="img"
+        aria-label={spec.title}
+      >
+        <line x1={zeroX} y1={16} x2={zeroX} y2={H - 10} stroke="var(--line-strong)" strokeDasharray="3 3" />
+        <text x={zeroX} y={11} textAnchor="middle" fill="var(--muted)" fontSize={10}>
+          0%
+        </text>
+        {bars.map((b, idx) => {
+          const y = 20 + idx * rowH;
+          const x1 = toX(Math.min(b.start_pct, b.end_pct));
+          const x2 = toX(Math.max(b.start_pct, b.end_pct));
+          const w = Math.max(4, x2 - x1);
+          const prev = idx > 0 ? bars[idx - 1] : null;
+          const connX = !b.is_total && prev ? toX(b.start_pct) : null;
+          const fill = b.is_total
+            ? "var(--accent)"
+            : b.is_residual
+              ? "var(--warn)"
+              : b.delta_pct > 1e-9
+                ? "var(--up)"
+                : b.delta_pct < -1e-9
+                  ? "var(--down)"
+                  : "var(--muted)";
+          const ppTxt = b.is_total
+            ? `${b.delta_pct >= 0 ? "+" : ""}${(b.delta_pct * 100).toFixed(2)}%`
+            : `${b.delta_pct >= 0 ? "+" : ""}${(b.delta_pct * 100).toFixed(2)} pp`;
+          const valTxt =
+            b.delta_reporting != null
+              ? `${fmtSignedMoney(b.delta_reporting, ccy, false)} (${ppTxt})`
+              : ppTxt;
+          const isSel = activeSelId === b.id;
+          const shortLbl = b.label.length > 18 ? `${b.label.slice(0, 17)}…` : b.label;
+          const displayLabel = `${shortLbl}${b.contrarian ? " ↕" : ""}`;
+          const detailSummary =
+            !b.is_total && b.baseline_reporting != null && b.target_reporting != null
+              ? `${b.label}: A ${fmtSignedMoney(b.baseline_reporting, ccy, false)} → B ${fmtSignedMoney(b.target_reporting, ccy, false)} (Δ ${valTxt})${b.contrarian ? " [contrarian offset]" : ""}`
+              : `${b.label}: ${valTxt}`;
+          const selectBar = () => {
+            if (b.is_total) return;
+            pick({
+              kind: "comparison_delta_bar",
+              id: b.id,
+              label: b.label,
+              summary: detailSummary,
+              contrarian: Boolean(b.contrarian),
+              isOther: Boolean(b.is_other),
+              bar: b,
+              selectionContext: makeContext("comparison_delta_bar", b.id)
+            });
+          };
+          return (
+            <g
+              key={b.id}
+              tabIndex={b.is_total ? -1 : 0}
+              role={b.is_total ? undefined : "button"}
+              aria-pressed={b.is_total ? undefined : isSel}
+              aria-label={detailSummary}
+              style={{ cursor: b.is_total ? "default" : "pointer" }}
+              onClick={selectBar}
+              onKeyDown={(e) => {
+                if (!b.is_total && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  selectBar();
+                }
+              }}
+            >
+              <rect
+                x={0}
+                y={y - 3}
+                width={W}
+                height={rowH - 2}
+                rx={4}
+                fill={isSel ? "var(--surface-2)" : "transparent"}
+                fillOpacity={isSel ? 0.55 : 0}
+              />
+              {connX != null ? (
+                <line
+                  x1={connX}
+                  y1={y - 10}
+                  x2={connX}
+                  y2={y + 2}
+                  stroke="var(--line)"
+                  strokeDasharray="2 2"
+                />
+              ) : null}
+              <text
+                x={padL - 8}
+                y={y + 14}
+                textAnchor="end"
+                fill={b.is_total ? "var(--text)" : b.contrarian ? "var(--down)" : "var(--text)"}
+                fontSize={11}
+                fontWeight={isSel || b.is_total || b.contrarian ? 700 : 400}
+              >
+                {displayLabel}
+              </text>
+              <rect
+                x={x1}
+                y={y}
+                width={w}
+                height={19}
+                rx={3}
+                fill={fill}
+                opacity={b.is_total ? 0.88 : 1}
+                stroke={isSel ? "var(--text)" : b.contrarian ? "var(--text)" : "none"}
+                strokeWidth={isSel ? 2 : b.contrarian ? 1 : 0}
+                strokeDasharray={b.contrarian && !isSel ? "3 2" : undefined}
+              />
+              <text x={W - padR + 8} y={y + 14} textAnchor="start" fill="var(--muted)" fontSize={10.8}>
+                {valTxt}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}

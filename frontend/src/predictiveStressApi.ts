@@ -1,13 +1,15 @@
 /** Strictly admin-only, lazy-loaded Predictive Stress Testing API client.
  * Imported ONLY by lazy `AdminPredictiveStressTab` so visitors and disabled
  * deployments pay 0 bytes in the initial JS bundle. */
-import { ApiError } from "./api";
 import {
   ApiMalformedPayloadError,
-  expectArray,
-  expectRecord,
-  readValidatedJson
+  expectRecord
 } from "./apiValidation";
+import {
+  fetchValidatedArray,
+  fetchValidatedJson,
+  fetchValidatedRecord
+} from "./httpClient";
 import type { RunManifest, UnifiedPortfolioSelector } from "./types";
 
 export interface PredictiveFactorShockSpec {
@@ -530,30 +532,11 @@ export interface PredictiveStressStatus {
 }
 
 async function psJson<T>(path: string, init?: RequestInit): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        ...(init?.headers ?? {})
-      },
-      ...init
-    });
-  } catch (exc) {
-    throw ApiError.network(exc);
-  }
-  if (!response.ok) {
-    throw await ApiError.fromResponse(response);
-  }
-  const raw = await readValidatedJson(response, path);
-  return raw as T;
+  return fetchValidatedJson<T>(path, init);
 }
 
 export function getPredictiveStressStatus(): Promise<PredictiveStressStatus> {
-  return psJson<unknown>("/api/predictive-stress/status").then(
-    (raw) => expectRecord<Record<string, unknown>>(raw, "/api/predictive-stress/status") as unknown as PredictiveStressStatus
-  );
+  return fetchValidatedRecord<PredictiveStressStatus>("/api/predictive-stress/status");
 }
 
 export function estimatePredictiveStressRefresh(payload?: {
@@ -563,17 +546,15 @@ export function estimatePredictiveStressRefresh(payload?: {
   scenario_count_target?: number;
   as_of_date?: string;
 }): Promise<PredictiveCostEstimate> {
-  return psJson<unknown>("/api/predictive-stress/estimate", {
+  return fetchValidatedRecord<PredictiveCostEstimate>("/api/predictive-stress/estimate", {
     method: "POST",
     body: JSON.stringify(payload ?? {})
-  }).then(
-    (raw) => expectRecord<Record<string, unknown>>(raw, "/api/predictive-stress/estimate") as unknown as PredictiveCostEstimate
-  );
+  });
 }
 
 export function listPredictiveScenarioSets(limit = 25): Promise<PredictiveScenarioSetRecord[]> {
   const path = `/api/predictive-stress/scenario-sets?limit=${encodeURIComponent(String(limit))}`;
-  return psJson<unknown>(path).then((raw) => expectArray<PredictiveScenarioSetRecord>(raw, path));
+  return fetchValidatedArray<PredictiveScenarioSetRecord>(path);
 }
 
 export function refreshPredictiveScenarioSet(payload: {
@@ -642,7 +623,7 @@ export function replayPredictiveStress(payload: {
 
 export function listPredictiveStressRuns(limit = 25): Promise<PredictiveStressRunRecord[]> {
   const path = `/api/predictive-stress/runs?limit=${encodeURIComponent(String(limit))}`;
-  return psJson<unknown>(path).then((raw) => expectArray<PredictiveStressRunRecord>(raw, path));
+  return fetchValidatedArray<PredictiveStressRunRecord>(path);
 }
 
 export function listPredictiveStressRunsHistory(limit = 25): Promise<PredictiveRunHistoryReport> {

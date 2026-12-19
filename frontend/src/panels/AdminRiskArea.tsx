@@ -5,12 +5,17 @@ import { Suspense, lazy, useEffect, useState } from "react";
 import { useLanguage } from "../i18n";
 import type {
   PortfolioGroupRecord,
+  SamplePortfolio,
   SavedPortfolioRecord,
-  UnifiedPortfolioSelector
+  UnifiedPortfolioSelector,
+  WorkspacePositionSelection
 } from "../types";
 
 const AdminPredictiveStressTab = lazy(() =>
   import("./AdminPredictiveStressTab").then((m) => ({ default: m.AdminPredictiveStressTab }))
+);
+const MonteCarloStudio = lazy(() =>
+  import("./MonteCarloStudio").then((m) => ({ default: m.MonteCarloStudio }))
 );
 const AdminRiskTab = lazy(() =>
   import("./AdminRiskTab").then((m) => ({ default: m.AdminRiskTab }))
@@ -19,7 +24,7 @@ const AdminWhatIfTab = lazy(() =>
   import("./AdminWhatIfTab").then((m) => ({ default: m.AdminWhatIfTab }))
 );
 
-export type RiskSubTab = "var" | "drivers" | "whatif";
+export type RiskSubTab = "var" | "mc" | "drivers" | "whatif";
 
 export interface AdminRiskAreaProps {
   /** Authoritative selector built strictly from the active scope (null if active scope is unsupported, e.g. unsaved custom shares). */
@@ -32,12 +37,32 @@ export interface AdminRiskAreaProps {
   activeMtmNav: number | null;
   predictiveStressEnabled: boolean;
   initialSubTab?: RiskSubTab;
+  onChangeSubTab?: (tab: RiskSubTab) => void;
   savedPortfolios: SavedPortfolioRecord[];
   groups: PortfolioGroupRecord[];
+  samplePortfolios?: SamplePortfolio[];
+  samplePortfolioKey?: string | null;
+  baseHoldings?: Record<string, number> | null;
   onSelectSavedPortfolio: (id: string) => void;
   onSelectGroup: (id: string) => void;
   onOpenOverview: () => void;
   onOpenOptimize: () => void;
+  onStressExposure?: (
+    ticker: string,
+    account?: string | null,
+    meta?: {
+      positionId?: string | null;
+      instrumentId?: string | null;
+      portfolioId?: string | null;
+      weightPct?: number | null;
+      dailyPnlText?: string | null;
+      combinedAccountsLabel?: string | null;
+      fromRisk?: boolean;
+      triggerId?: string | null;
+    }
+  ) => void;
+  focusedTicker?: string | null;
+  focusedSelection?: WorkspacePositionSelection | null;
   onForbidden?: () => void;
 }
 
@@ -50,12 +75,19 @@ export function AdminRiskArea({
   activeMtmNav,
   predictiveStressEnabled,
   initialSubTab,
+  onChangeSubTab,
   savedPortfolios,
   groups,
+  samplePortfolios = [],
+  samplePortfolioKey = null,
+  baseHoldings = null,
   onSelectSavedPortfolio,
   onSelectGroup,
   onOpenOverview,
   onOpenOptimize,
+  onStressExposure,
+  focusedTicker,
+  focusedSelection,
   onForbidden
 }: AdminRiskAreaProps) {
   const { lang } = useLanguage();
@@ -75,6 +107,11 @@ export function AdminRiskArea({
   const effectiveTab: RiskSubTab =
     subTab === "var" && !predictiveStressEnabled ? "drivers" : subTab;
 
+  const selectSubTab = (next: RiskSubTab) => {
+    setSubTab(next);
+    onChangeSubTab?.(next);
+  };
+
   const driversHorizonHeading =
     driversHorizonWeeks === 1
       ? lang === "ja"
@@ -93,11 +130,15 @@ export function AdminRiskArea({
       ? lang === "ja"
         ? "1週間 予測VaR・テール試算"
         : "1-Week Predictive VaR & Tail Stress"
-      : effectiveTab === "whatif"
+      : effectiveTab === "mc"
         ? lang === "ja"
-          ? "What-If 取引リスク検証"
-          : "What-If Risk Sandbox"
-        : driversHorizonHeading;
+          ? "モンテカルロ・シミュレーション ($0)"
+          : "Monte Carlo Simulation Engine ($0)"
+        : effectiveTab === "whatif"
+          ? lang === "ja"
+            ? "What-If 取引リスク検証"
+            : "What-If Risk Sandbox"
+          : driversHorizonHeading;
 
   const renderScopeSwitchCta = (reason: string) => (
     <div className="result-card" role="status">
@@ -171,7 +212,7 @@ export function AdminRiskArea({
             role="tab"
             aria-selected={effectiveTab === "var"}
             className={`wm-tab${effectiveTab === "var" ? " is-active" : ""}`}
-            onClick={() => setSubTab("var")}
+            onClick={() => selectSubTab("var")}
           >
             {lang === "ja" ? "1週間 VaR・テール試算" : "1W VaR & Tail Stress"}
           </button>
@@ -179,9 +220,18 @@ export function AdminRiskArea({
         <button
           type="button"
           role="tab"
+          aria-selected={effectiveTab === "mc"}
+          className={`wm-tab${effectiveTab === "mc" ? " is-active" : ""}`}
+          onClick={() => selectSubTab("mc")}
+        >
+          {lang === "ja" ? "モンテカルロ (4モデル)" : "Monte Carlo"}
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={effectiveTab === "drivers"}
           className={`wm-tab${effectiveTab === "drivers" ? " is-active" : ""}`}
-          onClick={() => setSubTab("drivers")}
+          onClick={() => selectSubTab("drivers")}
         >
           {lang === "ja" ? "リスク寄与・相関・逆ストレス" : "Risk Drivers & Reverse Stress"}
         </button>
@@ -190,7 +240,7 @@ export function AdminRiskArea({
           role="tab"
           aria-selected={effectiveTab === "whatif"}
           className={`wm-tab${effectiveTab === "whatif" ? " is-active" : ""}`}
-          onClick={() => setSubTab("whatif")}
+          onClick={() => selectSubTab("whatif")}
         >
           {lang === "ja" ? "What-If 検証" : "What-If Sandbox"}
         </button>
@@ -219,6 +269,23 @@ export function AdminRiskArea({
         )
       ) : null}
 
+      {effectiveTab === "mc" ? (
+        <Suspense fallback={null}>
+          <MonteCarloStudio
+            selector={varSelector}
+            samplePortfolioKey={samplePortfolioKey}
+            baseHoldings={baseHoldings}
+            samplePortfolios={samplePortfolios}
+            activeBookLabel={activeScopeLabel}
+            currency={currency}
+            initialNav={activeMtmNav}
+            isAdmin
+            unavailableReason={!varSelector ? unsupportedReason : null}
+            onForbidden={onForbidden}
+          />
+        </Suspense>
+      ) : null}
+
       {effectiveTab === "drivers" ? (
         wealthSelector ? (
           <Suspense fallback={null}>
@@ -229,8 +296,11 @@ export function AdminRiskArea({
               groups={groups}
               horizonWeeks={driversHorizonWeeks}
               onChangeHorizonWeeks={setDriversHorizonWeeks}
+              focusedTicker={focusedTicker}
+              focusedSelection={focusedSelection}
+              onStressExposure={onStressExposure}
               onForbidden={onForbidden}
-              onOpenVarStudio={predictiveStressEnabled ? () => setSubTab("var") : undefined}
+              onOpenVarStudio={predictiveStressEnabled ? () => selectSubTab("var") : undefined}
             />
           </Suspense>
         ) : (

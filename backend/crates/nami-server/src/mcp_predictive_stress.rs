@@ -56,21 +56,7 @@ pub fn required_scope_for_predictive_tool(tool_name: &str) -> &'static str {
     }
 }
 
-fn tool_annotations(
-    title: &str,
-    read_only: bool,
-    destructive: bool,
-    idempotent: bool,
-    open_world: bool,
-) -> Value {
-    json!({
-        "title": title,
-        "readOnlyHint": read_only,
-        "destructiveHint": destructive,
-        "idempotentHint": idempotent,
-        "openWorldHint": open_world,
-    })
-}
+use crate::mcp_common::{tool_annotations, tool_err, tool_ok};
 
 /// Resolve canonical owner ID from the authenticated MCP caller.
 pub fn owner_id_for_mcp_caller(_caller: &McpCaller) -> &'static str {
@@ -242,21 +228,6 @@ pub fn get_predictive_stress_prompt(
             }
         }]
     }))
-}
-
-fn tool_ok(summary: String, structured: Value) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": summary }],
-        "structuredContent": structured,
-        "isError": false,
-    })
-}
-
-fn tool_err(msg: String) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": msg }],
-        "isError": true,
-    })
 }
 
 fn api_err_to_mcp(err: ApiError) -> Value {

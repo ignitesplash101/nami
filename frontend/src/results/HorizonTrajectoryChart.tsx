@@ -8,7 +8,7 @@ import {
   type PointerEvent,
   type RefObject
 } from "react";
-import { formatCurrency, formatPercent, formatSignedCurrency } from "../charts";
+import { formatCurrency, formatPercent, formatSignedCurrency, signedPercent as signedPct } from "../charts";
 import { useLanguage } from "../i18n";
 import type { HorizonCheckpointResult, HorizonPathResponse } from "../types";
 
@@ -48,11 +48,6 @@ function useObservedWidth(ref: RefObject<HTMLDivElement>): number {
     return () => obs.disconnect();
   }, [ref]);
   return width;
-}
-
-function signedPct(v: number, digits = 2): string {
-  const clean = Math.abs(v) < 1e-6 ? 0 : v;
-  return `${clean > 0 ? "+" : ""}${formatPercent(clean, digits)}`;
 }
 
 export function HorizonTrajectoryChart({
@@ -196,23 +191,23 @@ export function HorizonTrajectoryChart({
 
   return (
     <div
-      className="horizon-chart-wrap"
+      className="hz-chart"
       ref={containerRef}
       onPointerLeave={() => setTooltip(null)}
     >
-      <div className="horizon-chart-legend" aria-hidden="true">
-        <span className="horizon-legend-item">
-          <span className="horizon-swatch is-portfolio" />
+      <div className="wm-inline-row" style={{ gap: 12, fontSize: "0.76rem", color: "var(--text-2)" }} aria-hidden="true">
+        <span className="wm-inline-row" style={{ gap: 6 }}>
+          <span className="hz-sw is-portfolio" />
           {t("Portfolio path")}
         </span>
         {hasBenchmark && path.benchmark_ticker ? (
-          <span className="horizon-legend-item">
-            <span className="horizon-swatch is-benchmark" />
+          <span className="wm-inline-row" style={{ gap: 6 }}>
+            <span className="hz-sw is-benchmark" />
             {t("Benchmark")} ({path.benchmark_ticker})
           </span>
         ) : null}
-        <span className="horizon-legend-item">
-          <span className="horizon-swatch is-fan" />
+        <span className="wm-inline-row" style={{ gap: 6 }}>
+          <span className="hz-sw is-fan" />
           {lang === "ja" ? "±1σ 固有ボラ帯（フロア）" : "±1σ idio dispersion floor"}
         </span>
       </div>
@@ -409,42 +404,42 @@ export function HorizonTrajectoryChart({
 
       {tooltip ? (
         <div
-          className="horizon-tooltip"
+          className="hz-tip"
           style={{ left: `${tooltip.x}px`, top: `${tooltip.y}px` }}
           role="status"
         >
-          <div className="horizon-tooltip-head">
+          <div>
             <strong>{tooltip.label}</strong>
             <span className="muted">
               {tooltip.weeks}
               {lang === "ja" ? "週" : "w"}
             </span>
           </div>
-          <div className="horizon-tooltip-row">
+          <div>
             <span>{lang === "ja" ? "累積 P&L" : "Cumulative P&L"}</span>
             <strong className={tooltip.cumPnl < 0 ? "down" : "up"}>
               {formatVal(tooltip.cumPnl, 2)}
             </strong>
           </div>
-          <div className="horizon-tooltip-row">
+          <div>
             <span>{lang === "ja" ? "期間増分" : "Leg change"}</span>
             <span>{formatVal(tooltip.legPnl, 2)}</span>
           </div>
-          <div className="horizon-tooltip-row">
+          <div>
             <span>{lang === "ja" ? "最大下落幅" : "Drawdown"}</span>
             <span className={tooltip.drawdown < 0 ? "down" : ""}>
               {signedPct(tooltip.drawdown, 2)}
             </span>
           </div>
           {tooltip.activeReturn != null ? (
-            <div className="horizon-tooltip-row">
+            <div>
               <span>{lang === "ja" ? "超過リターン" : "Active return"}</span>
               <span className={tooltip.activeReturn < 0 ? "down" : "up"}>
                 {formatVal(tooltip.activeReturn, 2)}
               </span>
             </div>
           ) : null}
-          <div className="horizon-tooltip-row">
+          <div>
             <span>±1σ {lang === "ja" ? "フロア" : "floor"}</span>
             <span>±{formatPercent(tooltip.idioBand, 1)}</span>
           </div>

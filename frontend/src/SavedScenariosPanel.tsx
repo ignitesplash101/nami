@@ -8,7 +8,7 @@ import {
   toApiError
 } from "./api";
 import type { ApiError } from "./api";
-import { formatPercent } from "./charts";
+import { formatPercent } from "./numberFormat";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ErrorNotice } from "./ErrorNotice";
 import { relativeTime, slugify } from "./format";
@@ -175,7 +175,11 @@ export function SavedScenariosPanel({
               <div className="saved-row-meta">
                 <span>
                   {item.portfolio_name} · as-of {item.effective_as_of_date}
-                  {item.narrative_mode === "analog_only" ? " · backdated" : ""}
+                  {item.narrative_mode === "analog_only"
+                    ? " · backdated"
+                    : item.narrative_mode === "deterministic_preset"
+                      ? " · fixed-shock ($0)"
+                      : ""}
                 </span>
                 <span>Total P&amp;L: {formatPercent(item.total_pnl, 2)}</span>
               </div>

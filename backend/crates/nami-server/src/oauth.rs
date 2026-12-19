@@ -114,6 +114,14 @@ pub fn router() -> Router<AppState> {
             get(protected_resource_metadata).options(oauth_cors_preflight),
         )
         .route(
+            "/.well-known/oauth-protected-resource/mcp/compact",
+            get(protected_resource_metadata).options(oauth_cors_preflight),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp/full",
+            get(protected_resource_metadata).options(oauth_cors_preflight),
+        )
+        .route(
             "/.well-known/oauth-authorization-server",
             get(authorization_server_metadata).options(oauth_cors_preflight),
         )
@@ -415,22 +423,40 @@ pub async fn authorize_mcp_request(
         ));
     };
 
-    let Some(claims) = verify_signed_token::<OAuthTokenClaims>(
-        &token,
-        ACCESS_TOKEN_PREFIX,
-        &passcode,
-        PURPOSE_ACCESS,
-    ) else {
+    let verify_with_rotation =
+        |prefix: &str, purpose: &str, raw: &str| -> Option<OAuthTokenClaims> {
+            verify_signed_token::<OAuthTokenClaims>(raw, prefix, &passcode, purpose).or_else(|| {
+                if state.passcode_override.is_some() {
+                    return None;
+                }
+                let prev = state
+                    .config
+                    .passcode_previous
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                verify_signed_token::<OAuthTokenClaims>(raw, prefix, prev, purpose)
+            })
+        };
+
+    let Some(claims) = verify_with_rotation(ACCESS_TOKEN_PREFIX, PURPOSE_ACCESS, &token) else {
         if let Some(c) = ctx {
             c.tag_access_mode("visitor");
+            let throttle_key = if c.ip_hash.is_empty() {
+                "unknown"
+            } else {
+                c.ip_hash.as_str()
+            };
+            let _ = state
+                .store
+                .record_failed_unlock(throttle_key, state.config.unlock_window_seconds)
+                .await;
             if state.check_unlock_limit(c).is_err() {
-                return oauth_error_response(
+                return Err(oauth_error_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     "rate_limited",
                     "Too many failed MCP authentication attempts; retry shortly.",
-                )
-                .into_response()
-                .pipe_err();
+                ));
             }
         }
         return Err(mcp_unauthorized_response(
@@ -451,11 +477,19 @@ pub async fn authorize_mcp_request(
         ));
     }
 
-    // Audience check (RFC 8707): fail closed on empty `aud`, accept canonical `<origin>/mcp` or `<origin>`.
+    // Audience check (RFC 8707): fail closed on empty `aud`, accept canonical `<origin>/mcp`,
+    // `<origin>/mcp/compact`, `<origin>/mcp/full`, or `<origin>`.
     let origin = public_origin(&state.config, headers);
     let expected_resource = format!("{origin}/mcp");
+    let expected_compact = format!("{origin}/mcp/compact");
+    let expected_full = format!("{origin}/mcp/full");
     let aud_trimmed = claims.aud.trim().trim_end_matches('/');
-    if aud_trimmed.is_empty() || (aud_trimmed != expected_resource && aud_trimmed != origin) {
+    if aud_trimmed.is_empty()
+        || (aud_trimmed != expected_resource
+            && aud_trimmed != expected_compact
+            && aud_trimmed != expected_full
+            && aud_trimmed != origin)
+    {
         if let Some(c) = ctx {
             c.tag_access_mode("visitor");
         }
@@ -501,13 +535,6 @@ pub async fn authorize_mcp_request(
         scope: claims.scope,
     })
 }
-
-trait PipeErr: Sized {
-    fn pipe_err<T>(self) -> std::result::Result<T, Self> {
-        Err(self)
-    }
-}
-impl PipeErr for Response {}
 
 /// `GET /.well-known/oauth-protected-resource` (RFC 9728)
 async fn protected_resource_metadata(
@@ -625,11 +652,13 @@ fn validate_redirect_uri(
             "redirect_uri '{trimmed}' must use https (or http on localhost)."
         ));
     }
-    if !allowed_hosts.is_empty() && !is_loopback {
+    if !allowed_hosts.is_empty() {
         let allowed = allowed_hosts
             .iter()
             .any(|h| h.trim().eq_ignore_ascii_case(&host));
-        if !allowed {
+        // When an explicit allowlist is configured, allow loopback only if it is either
+        // explicitly listed in the allowlist OR the caller explicitly opted into localhost.
+        if !allowed && !is_loopback {
             return Err(format!(
                 "redirect_uri host '{host}' is not in MCP_ALLOWED_REDIRECT_HOSTS."
             ));
@@ -750,6 +779,17 @@ async fn register_client(
         (None, None)
     };
 
+    const MAX_OAUTH_CLIENTS: usize = 64;
+    if let Ok(existing_count) = state.store.count_oauth_clients().await {
+        if existing_count >= MAX_OAUTH_CLIENTS {
+            return oauth_error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "invalid_client_metadata",
+                "Maximum number of registered OAuth clients reached; revoke unused clients before registering a new one.",
+            );
+        }
+    }
+
     let now = Utc::now();
     let record = OAuthClientRecord {
         client_id: client_id.clone(),
@@ -831,11 +871,17 @@ fn validate_resource_param(
 ) -> std::result::Result<String, String> {
     let origin = public_origin(config, headers);
     let expected = format!("{origin}/mcp");
+    let expected_compact = format!("{origin}/mcp/compact");
+    let expected_full = format!("{origin}/mcp/full");
     let trimmed = resource.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Ok(expected);
     }
-    if trimmed == expected || trimmed == origin {
+    if trimmed == expected
+        || trimmed == expected_compact
+        || trimmed == expected_full
+        || trimmed == origin
+    {
         Ok(expected)
     } else {
         Err(format!(
@@ -1393,13 +1439,26 @@ async fn authorize_post(
     } else {
         ctx.ip_hash.as_str()
     };
-    let locked = state
+    let failure_count = match state
         .store
         .unlock_failure_count(throttle_key, state.config.unlock_window_seconds)
         .await
-        .map(|count| count >= state.config.unlock_max_failures)
-        .unwrap_or(false);
-    if locked {
+    {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(error = %err, "OAuth lockout store unavailable; failing closed");
+            let html = render_consent_page(
+                &client.client_name,
+                &params.redirect_uri,
+                &params,
+                &csrf_token,
+                mfa_required,
+                Some("Authentication verification is temporarily unavailable; please retry."),
+            );
+            return html_consent_response(StatusCode::SERVICE_UNAVAILABLE, html, None);
+        }
+    };
+    if failure_count >= state.config.unlock_max_failures {
         let html = render_consent_page(
             &client.client_name,
             &params.redirect_uri,
@@ -1411,46 +1470,45 @@ async fn authorize_post(
         return html_consent_response(StatusCode::TOO_MANY_REQUESTS, html, None);
     }
 
-    if !security::verify_passcode(&candidate_passcode, Some(&expected_passcode)) {
+    let passcode_ok = security::verify_passcode(&candidate_passcode, Some(&expected_passcode));
+    let mfa_secret = state
+        .config
+        .admin_totp_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mfa_ok = match mfa_secret {
+        Some(secret) => {
+            if passcode_ok {
+                let totp_code = get_field("totp_code");
+                let now_unix = Utc::now().timestamp().max(0) as u64;
+                security::verify_and_claim_totp_code(secret, &totp_code, now_unix)
+            } else {
+                false
+            }
+        }
+        None => true,
+    };
+
+    if !passcode_ok || !mfa_ok {
         let _ = state
             .store
             .record_failed_unlock(throttle_key, state.config.unlock_window_seconds)
             .await;
+        let msg = if mfa_required {
+            "Invalid admin passcode or 6-digit authenticator code."
+        } else {
+            "Incorrect admin passcode."
+        };
         let html = render_consent_page(
             &client.client_name,
             &params.redirect_uri,
             &params,
             &csrf_token,
             mfa_required,
-            Some("Incorrect admin passcode."),
+            Some(msg),
         );
         return html_consent_response(StatusCode::UNAUTHORIZED, html, None);
-    }
-
-    if let Some(secret) = state
-        .config
-        .admin_totp_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let totp_code = get_field("totp_code");
-        let now_unix = Utc::now().timestamp().max(0) as u64;
-        if !nami_core::security::verify_totp_code(secret, &totp_code, now_unix, 1) {
-            let _ = state
-                .store
-                .record_failed_unlock(throttle_key, state.config.unlock_window_seconds)
-                .await;
-            let html = render_consent_page(
-                &client.client_name,
-                &params.redirect_uri,
-                &params,
-                &csrf_token,
-                mfa_required,
-                Some("Valid 6-digit authenticator code is required."),
-            );
-            return html_consent_response(StatusCode::UNAUTHORIZED, html, None);
-        }
     }
 
     let _ = state.store.clear_unlock_failures(throttle_key).await;
@@ -1639,7 +1697,7 @@ async fn token_endpoint(
     body: Bytes,
 ) -> Response {
     let ctx = extract_context(ext);
-    if state.check_llm_limit(&ctx).is_err() {
+    if state.check_unlock_limit(&ctx).is_err() || state.check_llm_limit(&ctx).is_err() {
         return oauth_error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -1827,7 +1885,24 @@ async fn token_endpoint(
                 REFRESH_TOKEN_PREFIX,
                 &passcode,
                 PURPOSE_REFRESH,
-            ) else {
+            )
+            .or_else(|| {
+                if state.passcode_override.is_some() {
+                    return None;
+                }
+                let prev = state
+                    .config
+                    .passcode_previous
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                verify_signed_token::<OAuthTokenClaims>(
+                    &req.refresh_token,
+                    REFRESH_TOKEN_PREFIX,
+                    prev,
+                    PURPOSE_REFRESH,
+                )
+            }) else {
                 return oauth_error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",

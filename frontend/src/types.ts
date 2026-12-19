@@ -110,7 +110,51 @@ export interface ShockAdjustment {
   changed_factors: Record<string, [number, number]>;
 }
 
-export type NarrativeMode = "grounded" | "analog_only";
+export type NarrativeMode = "grounded" | "analog_only" | "deterministic_preset";
+export type ScenarioExecutionMode = "metered_ai" | "deterministic_preset";
+
+export interface WorkspacePositionSelection {
+  scopeKey: string;
+  portfolioId?: string | null;
+  groupId?: string | null;
+  snapshotVersion?: string | null;
+  positionId?: string | null;
+  instrumentId?: string | null;
+  accountId?: string | null;
+  accountLabel?: string | null;
+  ticker: string;
+  weightPct?: number | null;
+  dailyPnlText?: string | null;
+  isPrivate: boolean;
+}
+
+export interface WorkspaceFocusOrigin {
+  area:
+    | "scenario"
+    | "book"
+    | "horizons"
+    | "var"
+    | "wealth"
+    | "optimize"
+    | "compare"
+    | "library";
+  riskSubTab?: "var" | "mc" | "drivers" | "whatif";
+  stressSubView?: "scenarios" | "horizons";
+  positionId?: string | null;
+  scrollY?: number;
+  triggerId?: string | null;
+  parentOrigin?: WorkspaceFocusOrigin | null;
+}
+
+export interface WorkspaceFocusState {
+  selection: WorkspacePositionSelection;
+  calculationScope?: {
+    kind: "combined_instrument_risk" | "whole_book_stress";
+    accountsLabel?: string | null;
+    portfolioLabel?: string | null;
+  } | null;
+  origin: WorkspaceFocusOrigin;
+}
 
 export interface RiskDiagnostic {
   kind:
@@ -1121,6 +1165,11 @@ export interface PortfolioOptimizeResponse {
   requested_constraints?: OptimizerConstraintSummary | null;
   effective_constraints?: OptimizerConstraintSummary | null;
   run_manifest?: RunManifest | null;
+  scope_kind?: string | null;
+  portfolio_id?: string | null;
+  group_id?: string | null;
+  portfolio_key?: string | null;
+  member_portfolio_ids?: string[];
   disclaimer: string;
 }
 

@@ -10,7 +10,207 @@ import { holdingsFromRows, parseCsv } from "../holdings";
 import type { HoldingRow, HoldingUnits } from "../holdings";
 import { useLanguage } from "../i18n";
 import { useToasts } from "../toast";
-import type { PortfolioGroupRecord, SavedPortfolioRecord } from "../types";
+import type {
+  PortfolioGroupRecord,
+  PortfolioValuationResponse,
+  SavedPortfolioRecord
+} from "../types";
+
+export interface HoldingsSummaryRow {
+  key: string;
+  label: string;
+  sublabel?: string;
+  display: string;
+  /** Comparable normalized width in [0, 100], or `null` when valuation is unavailable
+   * across incompatible units/currencies (ungrounded bars MUST be suppressed). */
+  barPct: number | null;
+  negative: boolean;
+  unpriced?: boolean;
+}
+
+export interface HoldingsSummaryModel {
+  rows: HoldingsSummaryRow[];
+  totalPositions: number;
+  uniqueSecurities: number;
+  denominatorLabel: string;
+  barsGrounded: boolean;
+}
+
+/** Builds a truthful holdings summary that NEVER puts shares, fund units, weights,
+ * or different local currencies on the same bar scale. Uses dated reporting-currency
+ * valuation when identity-matched, comparable weights on weight-only books, and
+ * suppresses comparison bars (showing quantities with explicit units) when valuation
+ * is unavailable. */
+export function buildHoldingsSummary(
+  selected: SavedPortfolioRecord,
+  valuation: PortfolioValuationResponse | null | undefined,
+  lang: "en" | "ja"
+): HoldingsSummaryModel {
+  const isJa = lang === "ja";
+  const isShares = selected.holdings_mode === "shares";
+  const rawPositions = selected.positions ?? [];
+  const hasPositions = rawPositions.length > 0;
+  const shareEntries = Object.entries(selected.position_quantities ?? {});
+  const weightEntries = Object.entries(selected.holdings ?? {});
+
+  const valuationMatchesSelected =
+    valuation != null &&
+    valuation.positions.length > 0 &&
+    ((valuation.member_portfolio_ids ?? []).includes(selected.id) ||
+      valuation.positions.some((vp) => vp.portfolio_id === selected.id));
+
+  if (valuationMatchesSelected && valuation) {
+    const ccy = valuation.reporting_currency;
+    const valued = valuation.positions;
+    const uniqueKeys = new Set(
+      valued.map((p) => (p.instrument_id || p.ticker || p.position_id).toUpperCase())
+    );
+    const tickerCounts = new Map<string, number>();
+    for (const p of valued) {
+      const k = (p.ticker || p.instrument_name).toUpperCase();
+      tickerCounts.set(k, (tickerCounts.get(k) ?? 0) + 1);
+    }
+
+    const pricedVals = valued
+      .filter((p) => p.pricing_status !== "missing" && p.reporting_market_value != null && Number.isFinite(p.reporting_market_value))
+      .map((p) => Math.abs(p.reporting_market_value!));
+    const maxAbs = Math.max(...pricedVals, 0);
+
+    const sorted = [...valued].sort((a, b) => {
+      const av = a.pricing_status !== "missing" && a.reporting_market_value != null ? Math.abs(a.reporting_market_value) : -1;
+      const bv = b.pricing_status !== "missing" && b.reporting_market_value != null ? Math.abs(b.reporting_market_value) : -1;
+      if (bv !== av) return bv - av;
+      return (a.ticker || a.instrument_name).localeCompare(b.ticker || b.instrument_name);
+    });
+
+    const rows: HoldingsSummaryRow[] = sorted.map((p) => {
+      const tkr = p.ticker || p.instrument_name || p.position_id;
+      const dup = (tickerCounts.get(tkr.toUpperCase()) ?? 0) > 1;
+      const mv = p.reporting_market_value;
+      const unpriced = p.pricing_status === "missing" || mv == null || !Number.isFinite(mv);
+      const wt = p.weight_nav;
+      const negative = !unpriced && (mv < 0 || p.is_liability);
+      const qtyUnit =
+        p.input_mode === "shares"
+          ? `${p.quantity.toLocaleString("en-US")} sh`
+          : p.input_mode === "fund_units"
+            ? `${p.quantity.toLocaleString("en-US")} u`
+            : p.input_mode === "monetary_balance"
+              ? `${p.original_currency} ${p.quantity.toLocaleString("en-US")}`
+              : `${p.quantity.toLocaleString("en-US")}`;
+      const display = unpriced
+        ? `${qtyUnit} · ${isJa ? "未取得" : "unpriced"}`
+        : wt != null && Number.isFinite(wt)
+          ? `${wt < 0 ? "−" : ""}${formatPercent(Math.abs(wt), 1)}`
+          : formatCurrency(mv, ccy);
+      const barPct =
+        unpriced || maxAbs <= 0
+          ? null
+          : Math.abs(mv) === 0
+            ? 0
+            : Math.min(100, Math.max(1.5, (Math.abs(mv) / maxAbs) * 100));
+      return {
+        key: p.position_id,
+        label: tkr,
+        sublabel: dup && p.account ? p.account : undefined,
+        display,
+        barPct,
+        negative,
+        unpriced
+      };
+    });
+
+    return {
+      rows,
+      totalPositions: valued.length,
+      uniqueSecurities: uniqueKeys.size,
+      denominatorLabel: isJa ? `NAV比 · ${ccy}` : `% of NAV · ${ccy}`,
+      barsGrounded: maxAbs > 0
+    };
+  }
+
+  // Weight-only book (all values are dimensionless comparable portfolio weights)
+  if (!hasPositions && (!isShares || shareEntries.length === 0)) {
+    const sorted = [...weightEntries].sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+    const maxAbs = Math.max(...sorted.map(([, w]) => Math.abs(w)), 0);
+    const rows: HoldingsSummaryRow[] = sorted.map(([tkr, wt]) => ({
+      key: tkr,
+      label: tkr,
+      display: `${wt < 0 ? "−" : ""}${formatPercent(Math.abs(wt), 1)}`,
+      barPct:
+        maxAbs <= 0
+          ? 0
+          : Math.abs(wt) === 0
+            ? 0
+            : Math.min(100, Math.max(1.5, (Math.abs(wt) / maxAbs) * 100)),
+      negative: wt < 0
+    }));
+    return {
+      rows,
+      totalPositions: rows.length,
+      uniqueSecurities: rows.length,
+      denominatorLabel: isJa ? "構成比 (%)" : "% of book",
+      barsGrounded: true
+    };
+  }
+
+  // Multi-asset positions or raw share quantities WITHOUT dated reporting valuation:
+  // suppress comparison bars completely so yen cash and share counts NEVER share a scale.
+  if (hasPositions) {
+    const uniqueKeys = new Set(
+      rawPositions.map((p) => (p.instrument_id || p.ticker || p.position_id).toUpperCase())
+    );
+    const tickerCounts = new Map<string, number>();
+    for (const p of rawPositions) {
+      const k = (p.ticker || p.instrument_name || p.position_id).toUpperCase();
+      tickerCounts.set(k, (tickerCounts.get(k) ?? 0) + 1);
+    }
+    const rows: HoldingsSummaryRow[] = rawPositions.map((pos) => {
+      const label = pos.ticker || pos.instrument_name || pos.position_id;
+      const dup = (tickerCounts.get(label.toUpperCase()) ?? 0) > 1;
+      const display =
+        pos.input_mode === "shares"
+          ? `${pos.quantity.toLocaleString("en-US")} sh`
+          : pos.input_mode === "fund_units"
+            ? `${pos.quantity.toLocaleString("en-US")} u`
+            : pos.input_mode === "crypto_quantity"
+              ? `${pos.quantity.toLocaleString("en-US")} ${pos.ticker}`
+              : pos.input_mode === "weight"
+                ? formatPercent(pos.quantity, 1)
+                : `${pos.currency} ${(pos.manual_market_value ?? pos.quantity).toLocaleString("en-US")}`;
+      return {
+        key: pos.position_id,
+        label,
+        sublabel: dup && pos.account ? pos.account : undefined,
+        display,
+        barPct: null,
+        negative: pos.quantity < 0 || Boolean(pos.is_liability)
+      };
+    });
+    return {
+      rows,
+      totalPositions: rawPositions.length,
+      uniqueSecurities: uniqueKeys.size,
+      denominatorLabel: isJa ? "数量表示 · 時価未取得" : "Quantities · valuation pending",
+      barsGrounded: false
+    };
+  }
+
+  const rows: HoldingsSummaryRow[] = shareEntries.map(([tkr, qty]) => ({
+    key: tkr,
+    label: tkr,
+    display: `${qty.toLocaleString("en-US")} sh`,
+    barPct: null,
+    negative: qty < 0
+  }));
+  return {
+    rows,
+    totalPositions: rows.length,
+    uniqueSecurities: rows.length,
+    denominatorLabel: isJa ? "株数 · 時価未取得" : "Shares · valuation pending",
+    barsGrounded: false
+  };
+}
 
 export interface AdminSavedPortfolioViewProps {
   portfolioSelectRef?: RefObject<HTMLSelectElement>;
@@ -18,6 +218,9 @@ export interface AdminSavedPortfolioViewProps {
   savedPortfolioId: string | null;
   portfolioGroups?: PortfolioGroupRecord[];
   activeGroupId?: string | null;
+  valuation?: PortfolioValuationResponse | null;
+  /** Quiet rail mode: keeps the switcher minimal and tucks holdings & actions inside a disclosure. */
+  compact?: boolean;
   onSelectSavedPortfolio: (id: string) => void;
   onSelectGroup?: (id: string) => void;
   onEditSavedPortfolio: (rec: SavedPortfolioRecord) => void;
@@ -31,6 +234,8 @@ export function AdminSavedPortfolioView({
   savedPortfolioId,
   portfolioGroups = [],
   activeGroupId = null,
+  valuation = null,
+  compact = false,
   onSelectSavedPortfolio,
   onSelectGroup,
   onEditSavedPortfolio,
@@ -70,9 +275,8 @@ export function AdminSavedPortfolioView({
   }
 
   const isShares = selected?.holdings_mode === "shares";
-  const entries = isShares
-    ? Object.entries(selected?.position_quantities ?? {}).sort((a, b) => b[1] - a[1])
-    : Object.entries(selected?.holdings ?? {}).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+  const summaryModel = selected ? buildHoldingsSummary(selected, valuation, lang) : null;
+  const entries = summaryModel?.rows ?? [];
   const visible = expanded ? entries : entries.slice(0, 8);
   const remaining = Math.max(0, entries.length - visible.length);
 
@@ -116,7 +320,7 @@ export function AdminSavedPortfolioView({
                   const count =
                     p.positions && p.positions.length > 0
                       ? p.positions.length
-                      : p.holdings_mode === "shares"
+                      : p.holdings_mode === "shares" && Object.keys(p.position_quantities ?? {}).length > 0
                         ? Object.keys(p.position_quantities ?? {}).length
                         : Object.keys(p.holdings ?? {}).length;
                   const modeTag = p.holdings_mode === "shares" || (p.positions?.length ?? 0) > 0 ? " · MTM" : "";
@@ -135,7 +339,7 @@ export function AdminSavedPortfolioView({
                 const count =
                   p.positions && p.positions.length > 0
                     ? p.positions.length
-                    : p.holdings_mode === "shares"
+                    : p.holdings_mode === "shares" && Object.keys(p.position_quantities ?? {}).length > 0
                       ? Object.keys(p.position_quantities ?? {}).length
                       : Object.keys(p.holdings ?? {}).length;
                 const modeTag = p.holdings_mode === "shares" || (p.positions?.length ?? 0) > 0 ? " · MTM" : "";
@@ -181,98 +385,141 @@ export function AdminSavedPortfolioView({
         </>
       ) : null}
 
-      {selected ? (
-        <>
-          <div className="saved-portfolio-badges">
-            <span className="meta-pill">
-              {isShares ? t("Shares (MTM)") : t("Weights")}
-            </span>
-            {selected.is_default ? (
-              <span className="meta-pill meta-pill-accent">
-                <Star size={11} aria-hidden="true" /> {t("Default")}
-              </span>
-            ) : null}
-            {selected.benchmark ? (
+      {selected ? (() => {
+        const detailBody = (
+          <>
+            <div className="saved-portfolio-badges">
               <span className="meta-pill">
-                {t("Benchmark:")} <code>{selected.benchmark}</code>
+                {isShares ? t("Shares (MTM)") : t("Weights")}
               </span>
-            ) : null}
-            {!isShares && selected.default_nav != null ? (
-              <span className="meta-pill">
-                NAV {formatCurrency(selected.default_nav, "USD")}
-              </span>
-            ) : null}
-          </div>
-
-          {selected.description ? <p className="muted">{selected.description}</p> : null}
-
-          {entries.length === 0 ? (
-            <p className="muted">
-              {lang === "ja"
-                ? "保有銘柄がありません。「カスタムで編集」から追加してください。"
-                : "No inline holdings yet — click Edit in Custom or attach snapshots in Library."}
-            </p>
-          ) : (
-            <div className="mini-holdings-block">
-              <div className="mini-holdings-summary">
-                <span>
-                  {lang === "ja"
-                    ? `${entries.length}銘柄${isShares ? "（株数MTM）" : ""}`
-                    : `${entries.length} positions${isShares ? " · Shares MTM" : ""}`}
+              {selected.is_default ? (
+                <span className="meta-pill meta-pill-accent">
+                  <Star size={11} aria-hidden="true" /> {t("Default")}
                 </span>
+              ) : null}
+              {selected.benchmark ? (
+                <span className="meta-pill">
+                  {t("Benchmark:")} <code>{selected.benchmark}</code>
+                </span>
+              ) : null}
+              {!isShares && selected.default_nav != null ? (
+                <span className="meta-pill">
+                  NAV {formatCurrency(selected.default_nav, "USD")}
+                </span>
+              ) : null}
+            </div>
+
+            {!compact && selected.description ? <p className="muted">{selected.description}</p> : null}
+
+            {entries.length === 0 ? (
+              <p className="muted mini-holdings-empty">
+                {lang === "ja"
+                  ? "保有銘柄がありません。「カスタムで編集」から追加してください。"
+                  : "No inline holdings yet — click Edit in Custom or attach snapshots in Library."}
+              </p>
+            ) : summaryModel ? (
+              <div className="mini-holdings">
+                <p className="mini-holdings-summary">
+                  {lang === "ja"
+                    ? summaryModel.uniqueSecurities !== summaryModel.totalPositions
+                      ? `${summaryModel.totalPositions}明細 · ${summaryModel.uniqueSecurities}銘柄 · ${summaryModel.denominatorLabel}`
+                      : `${summaryModel.totalPositions}銘柄 · ${summaryModel.denominatorLabel}`
+                    : summaryModel.uniqueSecurities !== summaryModel.totalPositions
+                      ? `${summaryModel.totalPositions} positions · ${summaryModel.uniqueSecurities} unique · ${summaryModel.denominatorLabel}`
+                      : `${summaryModel.totalPositions} positions · ${summaryModel.denominatorLabel}`}
+                </p>
+                <ol
+                  className={`mini-holdings-list mini-holdings-saved${expanded ? " is-expanded" : ""}${summaryModel.barsGrounded ? "" : " is-unscaled"}`}
+                  aria-label={t("Saved portfolio holdings")}
+                >
+                  {visible.map((row) => (
+                    <li key={row.key}>
+                      <span className="mini-holding-ticker" title={row.sublabel ? `${row.label} (${row.sublabel})` : row.label}>
+                        {row.label}
+                        {row.sublabel ? <span className="mini-holding-acct"> · {row.sublabel}</span> : null}
+                      </span>
+                      {row.barPct != null ? (
+                        <span className="mini-holding-bar" aria-hidden="true">
+                          <span
+                            className={row.negative ? "is-neg" : undefined}
+                            style={{ width: `${row.barPct}%` }}
+                          />
+                        </span>
+                      ) : null}
+                      <span className={`mini-holding-weight${row.negative ? " down" : ""}`}>{row.display}</span>
+                    </li>
+                  ))}
+                </ol>
+                {remaining > 0 ? (
+                  <button
+                    type="button"
+                    className="mini-holdings-more mini-holdings-more-btn"
+                    aria-expanded={false}
+                    onClick={() => setExpanded(true)}
+                  >
+                    {lang === "ja" ? `他${remaining}件` : `+${remaining} more`}
+                  </button>
+                ) : expanded && entries.length > 8 ? (
+                  <button
+                    type="button"
+                    className="mini-holdings-more mini-holdings-more-btn"
+                    aria-expanded={true}
+                    onClick={() => setExpanded(false)}
+                  >
+                    {lang === "ja" ? "上位8件を表示" : "Show top 8"}
+                  </button>
+                ) : null}
               </div>
-              <ul
-                className="mini-holdings"
-                aria-label={t("Saved portfolio holdings")}
+            ) : null}
+
+            <div className="button-row">
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => onEditSavedPortfolio(selected)}
               >
-                {visible.map(([ticker, val]) => (
-                  <li key={ticker}>
-                    <span>{ticker}</span>
-                    <strong>
-                      {isShares ? `${val.toLocaleString("en-US")} sh` : formatPercent(val, 1)}
-                    </strong>
-                  </li>
-                ))}
-              </ul>
-              {remaining > 0 ? (
-                <button
-                  type="button"
-                  className="mini-holdings-toggle"
-                  onClick={() => setExpanded(true)}
-                >
-                  {lang === "ja" ? `他${remaining}銘柄` : `+${remaining} more`}
-                </button>
-              ) : expanded && entries.length > 8 ? (
-                <button
-                  type="button"
-                  className="mini-holdings-toggle"
-                  onClick={() => setExpanded(false)}
-                >
-                  {lang === "ja" ? "上位8銘柄を表示" : "Show top 8"}
+                <Pencil size={13} aria-hidden="true" /> {t("Edit in Custom")}
+              </button>
+              <button type="button" className="ghost-button" onClick={onCreateNewPortfolio}>
+                <Plus size={13} aria-hidden="true" /> {t("New")}
+              </button>
+              {onManageLibrary ? (
+                <button type="button" className="ghost-button" onClick={onManageLibrary}>
+                  <FolderOpen size={13} aria-hidden="true" /> {t("Library")}
                 </button>
               ) : null}
             </div>
-          )}
-
-          <div className="button-row">
-            <button
-              type="button"
-              className="ghost-button"
-              onClick={() => onEditSavedPortfolio(selected)}
-            >
-              <Pencil size={13} aria-hidden="true" /> {t("Edit in Custom")}
-            </button>
-            <button type="button" className="ghost-button" onClick={onCreateNewPortfolio}>
-              <Plus size={13} aria-hidden="true" /> {t("New")}
-            </button>
-            {onManageLibrary ? (
-              <button type="button" className="ghost-button" onClick={onManageLibrary}>
-                <FolderOpen size={13} aria-hidden="true" /> {t("Library")}
-              </button>
-            ) : null}
-          </div>
-        </>
-      ) : null}
+          </>
+        );
+        if (compact) {
+          const compactMeta = summaryModel
+            ? lang === "ja"
+              ? summaryModel.uniqueSecurities !== summaryModel.totalPositions
+                ? `${summaryModel.totalPositions}明細 · ${summaryModel.uniqueSecurities}銘柄`
+                : `${summaryModel.totalPositions}銘柄`
+              : summaryModel.uniqueSecurities !== summaryModel.totalPositions
+                ? `${summaryModel.totalPositions} positions · ${summaryModel.uniqueSecurities} unique`
+                : `${summaryModel.totalPositions} positions`
+            : "";
+          return (
+            <>
+              {selected.description ? (
+                <p className="muted" style={{ margin: "4px 0 0", fontSize: "0.78rem" }}>
+                  {selected.description}
+                </p>
+              ) : null}
+              <details className="rail-book-details">
+                <summary className="rail-book-summary">
+                  <span>{lang === "ja" ? "構成・編集" : "Holdings & edit"}</span>
+                  {compactMeta ? <span className="muted">{compactMeta}</span> : null}
+                </summary>
+                <div className="rail-book-details-body">{detailBody}</div>
+              </details>
+            </>
+          );
+        }
+        return detailBody;
+      })() : null}
     </div>
   );
 }

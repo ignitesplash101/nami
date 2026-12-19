@@ -1,4 +1,5 @@
 /** Admin-only formatting and SVG layout helpers (lazy-chunk only). */
+import { currencySymbol } from "./currency";
 import type { AdminReportingCurrency } from "./types";
 
 export const ADMIN_CURRENCIES: readonly AdminReportingCurrency[] = [
@@ -13,21 +14,10 @@ export const ADMIN_CURRENCIES: readonly AdminReportingCurrency[] = [
   "CHF"
 ] as const;
 
-const SYMBOLS: Record<string, string> = {
-  USD: "$",
-  JPY: "¥",
-  SGD: "S$",
-  HKD: "HK$",
-  EUR: "€",
-  GBP: "£",
-  CAD: "C$",
-  AUD: "A$",
-  CHF: "CHF "
-};
-
 export function fmtMoney(val: number | null | undefined, currency = "USD", compact = false): string {
   if (val == null || !Number.isFinite(val)) return "—";
-  const sym = SYMBOLS[currency] ?? `${currency} `;
+  const rawSym = currencySymbol(currency);
+  const sym = /^[A-Z]+$/.test(rawSym) ? `${rawSym} ` : rawSym;
   const sign = val < 0 ? "-" : "";
   const abs = Math.abs(val);
   if (compact) {

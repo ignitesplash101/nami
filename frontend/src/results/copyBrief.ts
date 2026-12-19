@@ -2,16 +2,13 @@ import {
   factorReasoningRows,
   formatCurrency,
   formatPercent,
+  signedPercent as signedPct,
   formatSignedCurrency,
   selectMainAttribution
 } from "../charts";
 import { formatFactorShock } from "../factors";
 import type { JaBundle } from "../i18n";
 import type { FactorMetadataMap, ScenarioRunResponse, SupportedLanguage } from "../types";
-
-function signedPct(value: number): string {
-  return `${value > 0 ? "+" : ""}${formatPercent(value)}`;
-}
 
 /** Build a copyable Markdown executive risk brief from the committed canonical
  * result. Always includes the educational/research disclaimer and full

@@ -585,14 +585,18 @@ async fn mcp_tool_catalog_schema_matrix_flag_states_and_access_controls() {
     assert!(init_off["result"]["instructions"]
         .as_str()
         .unwrap()
-        .contains("34"));
+        .contains("37"));
 
     let (st_list_off, list_off) = h_off
         .mcp_call(Some(&h_off.mcp_key), "tools/list", json!({}))
         .await;
     assert_eq!(st_list_off, StatusCode::OK);
     let tools_off = list_off["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_off.len(), 34, "flag-off must expose exactly 34 tools");
+    assert_eq!(
+        tools_off.len(),
+        37,
+        "flag-off full mode must expose exactly 37 tools"
+    );
     assert!(list_off["result"]["nextCursor"].is_null());
 
     // Direct call to gated predictive tool when flag is OFF must return isError=true.
@@ -605,14 +609,18 @@ async fn mcp_tool_catalog_schema_matrix_flag_states_and_access_controls() {
         .await;
     assert!(pred_err, "flag-off predictive call must fail: {pred_txt}");
 
-    // 2. Flag ON -> strictly 39 tools, verify every tool schema & upgraded optimize_portfolio props!
+    // 2. Flag ON -> strictly 42 tools (37 + 5 predictive), verify every tool schema & upgraded optimize_portfolio props!
     let h_on = ParityHarness::new(true);
     let (st_list_on, list_on) = h_on
         .mcp_call(Some(&h_on.mcp_key), "tools/list", json!({}))
         .await;
     assert_eq!(st_list_on, StatusCode::OK);
     let tools_on = list_on["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_on.len(), 39, "flag-on must expose exactly 39 tools");
+    assert_eq!(
+        tools_on.len(),
+        42,
+        "flag-on full mode must expose exactly 42 tools"
+    );
 
     let mut names_on: BTreeSet<String> = BTreeSet::new();
     for t in tools_on {
@@ -621,7 +629,7 @@ async fn mcp_tool_catalog_schema_matrix_flag_states_and_access_controls() {
         assert_eq!(t["inputSchema"]["type"], "object");
         names_on.insert(name);
     }
-    assert_eq!(names_on.len(), 39, "duplicate tool names in tools/list");
+    assert_eq!(names_on.len(), 42, "duplicate tool names in tools/list");
 
     // Verify upgraded optimize_portfolio advertises full wealth/household/selector schema!
     let opt_tool = tools_on

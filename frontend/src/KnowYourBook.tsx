@@ -1,12 +1,13 @@
 import { ArrowUpRight, Download, RotateCcw, Search, Sparkles, Wand2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { completeShocks } from "./api";
 import {
   bookExposureSortMagnitude,
   buildBookProfileRows,
   formatCurrency,
   formatPercent,
-  formatSignedCurrency
+  formatSignedCurrency,
+  signedPercent
 } from "./charts";
 import { ChoiceGroup } from "./ChoiceGroup";
 import { GLOSSARY } from "./copy/glossary";
@@ -23,13 +24,19 @@ import type {
   EventReplayRow,
   EventsReplay,
   FactorMetadataMap,
+  SamplePortfolio,
   ShockCompletionResponse,
   StressPackResponse,
-  StressPackScenarioRow
+  StressPackScenarioRow,
+  UnifiedPortfolioSelector
 } from "./types";
 import { useFullscreen } from "./useFullscreen";
 
-type BookTab = "profile" | "stressPack" | "events" | "sandbox";
+const MonteCarloStudio = lazy(() =>
+  import("./panels/MonteCarloStudio").then((m) => ({ default: m.MonteCarloStudio }))
+);
+
+type BookTab = "profile" | "stressPack" | "events" | "sandbox" | "monteCarlo";
 
 const SANDBOX_PRESETS: Array<{ key: string; label: string; shocks: Record<string, number> }> = [
   { key: "crash", label: "Equity Crash", shocks: { SPY: -0.15, XLK: -0.2, VIX: 0.5, HYG: -0.08 } },
@@ -37,12 +44,6 @@ const SANDBOX_PRESETS: Array<{ key: string; label: string; shocks: Record<string
   { key: "oil", label: "Oil & Inflation", shocks: { OIL: 0.3, TNX: 0.006, SPY: -0.08, XLE: 0.14 } },
   { key: "flight", label: "Flight to Quality", shocks: { SPY: -0.12, GLD: 0.1, SHY: 0.02, HYG: -0.1 } }
 ];
-
-function signedPercent(value: number, digits = 2): string {
-  const threshold = 0.5 * 10 ** -(digits + 2);
-  const clean = Math.abs(value) < threshold ? 0 : value;
-  return `${clean > 0 ? "+" : ""}${formatPercent(clean, digits)}`;
-}
 
 /** The pre-run "know this book" card: free engine-only analytics (book profile,
  * all-events replay with search/tag filtering, and instant client-side factor
@@ -67,7 +68,12 @@ export function KnowYourBook({
   canCustomPortfolio = false,
   onSeedFromEvent,
   onSeedFromStressPack,
-  onOpenOptimize
+  onOpenOptimize,
+  mcSelector = null,
+  mcSampleKey = null,
+  mcBaseHoldings = null,
+  samplePortfolios = [],
+  onForbidden
 }: {
   bookName?: string;
   bookDescription?: string;
@@ -89,12 +95,21 @@ export function KnowYourBook({
   onSeedFromEvent?: (event: EventReplayRow) => void;
   onSeedFromStressPack?: (row: StressPackScenarioRow) => void;
   onOpenOptimize?: () => void;
+  mcSelector?: UnifiedPortfolioSelector | null;
+  mcSampleKey?: string | null;
+  mcBaseHoldings?: Record<string, number> | null;
+  samplePortfolios?: SamplePortfolio[];
+  onForbidden?: () => void;
 }) {
   const { lang, t } = useLanguage();
   const [tab, setTab] = useState<BookTab>("profile");
   const busy = tab === "events" ? replayBusy : profileBusy;
   const hasData =
-    tab === "stressPack" ? true : tab === "events" ? replay != null : profile != null;
+    tab === "stressPack" || tab === "monteCarlo"
+      ? true
+      : tab === "events"
+        ? replay != null
+        : profile != null;
   const fetchActive = tab === "events" ? onReplay : onProfile;
   const ctaLabel =
     tab === "events" ? t("Replay every historical event") : t("Profile this book");
@@ -149,7 +164,8 @@ export function KnowYourBook({
               { key: "profile", label: t("Book profile") },
               { key: "events", label: t("Event replay") },
               { key: "sandbox", label: t("Stress sandbox") },
-              { key: "stressPack", label: t("Stress pack") }
+              { key: "stressPack", label: t("Stress pack") },
+              { key: "monteCarlo", label: lang === "ja" ? "モンテカルロ" : "Monte Carlo" }
             ]}
           />
           <FullscreenButton controller={fs} surface="book analytics" />
@@ -211,6 +227,22 @@ export function KnowYourBook({
       ) : null}
       {tab === "sandbox" && profile ? (
         <SandboxBody profile={profile} factorMeta={factorMeta} nav={nav} currency={currency} />
+      ) : null}
+      {tab === "monteCarlo" ? (
+        <Suspense fallback={null}>
+          <MonteCarloStudio
+            selector={mcSelector}
+            samplePortfolioKey={mcSampleKey}
+            baseHoldings={mcBaseHoldings}
+            samplePortfolios={samplePortfolios}
+            activeBookLabel={bookName || (lang === "ja" ? "現在のブック" : "Active portfolio")}
+            currency={currency}
+            initialNav={nav}
+            isAdmin={canCustomPortfolio}
+            unavailableReason={unavailableReason}
+            onForbidden={onForbidden}
+          />
+        </Suspense>
       ) : null}
     </section>
   );
