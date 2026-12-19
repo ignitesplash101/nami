@@ -263,6 +263,7 @@ export default function App() {
   const hasExplicitInitialViewRef = useRef(initialParsed.explicit);
   const userNavigatedRef = useRef(false);
   const adminDefaultResolvedRef = useRef(false);
+  const [adminBooksReady, setAdminBooksReady] = useState(false);
   const historyPushPendingRef = useRef(false);
   const [bookMounted, setBookMounted] = useState(() => initialArea() === "book");
   const [horizonsMounted, setHorizonsMounted] = useState(() => initialArea() === "horizons");
@@ -976,6 +977,7 @@ export default function App() {
   // immediately and snap back to curated sample mode on lock or session expiry.
   useEffect(() => {
     if (!isAdmin) {
+      setAdminBooksReady(false);
       setSavedPortfolios([]);
       setSavedPortfolioId(null);
       setEditingSavedPortfolioId(null);
@@ -996,6 +998,7 @@ export default function App() {
       const groups = grpRes.status === "fulfilled" ? grpRes.value : [];
       setSavedPortfolios(list);
       setPortfolioGroups(groups);
+      setAdminBooksReady(true);
       setSavedPortfolioId((prev) => {
         if (prev && list.some((p) => p.id === prev)) return prev;
         const def = list.find((p) => p.is_default) ?? list[0];
@@ -2282,10 +2285,12 @@ export default function App() {
         const safePositions = Array.isArray(activeMtmValuation.positions)
           ? activeMtmValuation.positions
           : [];
-        const topHoldings = [...safePositions]
-          .sort((a, b) => (b.weight_gross ?? 0) - (a.weight_gross ?? 0))
-          .slice(0, 4)
-          .map((p) => ({ ticker: p.ticker, weight: p.weight_gross ?? 0 }));
+        const topHoldings = safePositions
+          .flatMap((p) => p.weight_gross != null && Number.isFinite(p.weight_gross)
+            ? [{ ticker: p.ticker, weight: p.weight_gross, account: p.account || p.portfolio_name }]
+            : [])
+          .sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight))
+          .slice(0, 4);
         return {
           name: activePortfolioDisplayName,
           scopeKindLabel: activeGroup
@@ -2581,6 +2586,8 @@ export default function App() {
       <Suspense fallback={null}>
         <BookArea
           key={`book-${sessionIsolationEpoch}`}
+          active={activeArea === "book"}
+          ready={Boolean(access) && (!isAdmin || adminBooksReady)}
           selectedPortfolio={selectedPortfolio}
           savedPortfolio={activeSavedPortfolio}
           isCustomBook={portfolioMode === "custom"}

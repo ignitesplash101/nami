@@ -1,30 +1,11 @@
-//! Token-efficient Search + Execute MCP Gateway (`nami_search` & `nami_execute`).
-//!
-//! # Architecture
-//! Instead of flooding an LLM's system prompt with 48–68 verbose JSON schemas (~85–115 KiB)
-//! on every turn, `/mcp` in `compact` mode advertises ONLY two ultra-lean tools (~2.5 KiB total,
-//! saving >96% of static tool-definition tokens):
-//!
-//! 1. **`nami_search`** — Zero-cost local BM25-style keyword/category/synonym discovery over the
-//!    entire enabled Nami catalog (all operations, resources, and curated multi-step pipeline
-//!    recipes). Returns compact ~40-token cards by default and expands full JSON schemas ONLY
-//!    when requested (`detail="schema"` or `names=[...]`).
-//! 2. **`nami_execute`** — Scope-enforced single-call OR chained multi-step pipeline executor
-//!    (up to 8 steps in 1 MCP round-trip) with:
-//!    - Server-side `$step_id.path.to[0].field` JSON value & string-template interpolation
-//!    - Intermediate payload suppression (`"return": false`) so large lookups never hit LLM tokens
-//!    - Response projection (`select`, `omit`, `max_items`, `max_bytes`, `mode="summary"|"compact"|"full"`)
-//!    - Preflight dry-run (`dry_run: true`) verifying flags, OAuth scopes, step order, and cost
-//!    - Paid-AI guard (`allow_paid_steps` required for paid steps inside multi-step pipelines)
-//!    - Full MCP Apps `_meta.chart_spec` widget pass-through for interactive analysis & Monte Carlo.
-//!
-//! Security invariant: EVERY executed step routes through the exact same feature-flag checks,
-//! OAuth scope checks (`check_tool_scope`), rate-limit/metering chokepoints, and audit logging
-//! as direct `tools/call`. Direct `tools/call` on underlying tools remains active in `compact`
-//! mode so embedded MCP Apps widgets and existing connectors continue working seamlessly.
+//! Two-tool gateway over the enabled catalog. Only static definitions and search
+//! metadata are shared. Dispatch, authorization and accounting remain per step.
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
+use nami_core::config::McpToolMode;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 
 use serde_json::{json, Map, Value};
 
@@ -43,88 +24,66 @@ pub fn is_gateway_tool(name: &str) -> bool {
     matches!(name, GATEWAY_SEARCH_TOOL | GATEWAY_EXECUTE_TOOL)
 }
 
-/// Ultra-lean 2-tool gateway definitions advertised in `compact` mode (~2.5 KiB total vs ~95+ KiB full).
+/// Keep common argument paths visible without sending the operation schemas.
 pub fn gateway_tool_definitions(interactive_analysis_enabled: bool) -> Vec<Value> {
-    let mut execute_def = json!({
+    let paths = json!({"type":"array","items":{"type":"string"}});
+    let cap = json!({"type":"integer","minimum":1,"maximum":200});
+    let mut execute = json!({
         "name": GATEWAY_EXECUTE_TOOL,
-        "description": "Execute any Nami operation (single tool OR up to 8 chained pipeline steps in one round-trip) with server-side $step.path data binding, intermediate suppression (return:false), and token-saving output projection (select/omit/max_items/mode). All OAuth scopes, feature flags, and budget guardrails are enforced per step.",
+        "description": "Run tool + arguments (including workflow cards with execute) or 1–8 steps. Bind $id.path[0], hide intermediates with return:false. Select paths to minimize output. Can write or delete data.",
         "inputSchema": {
-            "type": "object",
+            "type":"object",
             "properties": {
-                "tool": { "type": "string", "description": "Single operation name (from nami_search, e.g. 'run_monte_carlo', 'list_portfolios', 'optimize_portfolio', 'ask_analysis')." },
-                "arguments": { "type": "object", "description": "Arguments for the single operation." },
-                "steps": {
-                    "type": "array",
-                    "maxItems": MAX_PIPELINE_STEPS,
-                    "description": "Ordered multi-step pipeline (1..8 steps). Reference prior outputs via '$step_id.field[0].sub' or '${step_id.field}'.",
-                    "items": {
-                        "type": "object",
-                        "required": ["tool"],
-                        "properties": {
-                            "id": { "type": "string", "description": "Step alias used by downstream $id.path references (defaults to 'step1', 'step2', ...)." },
-                            "tool": { "type": "string", "description": "Nami operation name." },
-                            "arguments": { "type": "object", "description": "Operation arguments; string values may contain '$step.path' references." },
-                            "return": { "type": "boolean", "default": true, "description": "Set false to keep intermediate data server-side without spending output tokens." },
-                            "select": { "type": "array", "items": { "type": "string" }, "description": "Dot/bracket paths to keep from this step's structured output." },
-                            "omit": { "type": "array", "items": { "type": "string" }, "description": "Paths to drop from this step's structured output." },
-                            "max_items": { "type": "integer", "minimum": 1, "maximum": 200 }
-                        }
+                "tool":{"type":"string"},
+                "arguments":{"type":"object"},
+                "steps":{"type":"array","minItems":1,"maxItems":MAX_PIPELINE_STEPS,"items":{
+                    "type":"object","required":["tool"],
+                    "properties":{
+                        "id":{"type":"string"},
+                        "tool":{"type":"string"},
+                        "arguments":{"type":"object"},
+                        "return":{"type":"boolean","default":true},
+                        "select":paths,"omit":paths,"max_items":cap
                     }
-                },
-                "output": {
-                    "type": "object",
-                    "description": "Token-efficiency controls applied to returned payloads.",
-                    "properties": {
-                        "mode": { "type": "string", "enum": ["summary", "compact", "full"], "default": "compact" },
-                        "select": { "type": "array", "items": { "type": "string" }, "description": "Path allowlist for single-tool call." },
-                        "omit": { "type": "array", "items": { "type": "string" }, "description": "Path blocklist for single-tool call." },
-                        "max_items": { "type": "integer", "minimum": 1, "maximum": 200, "default": 25 },
-                        "max_bytes": { "type": "integer", "minimum": 512, "maximum": 200000 },
-                        "include_text": { "type": "boolean", "default": true }
-                    }
-                },
-                "dry_run": { "type": "boolean", "default": false, "description": "Validate tools, scopes, feature flags, $ref bindings, and cost without executing." },
-                "allow_paid_steps": { "type": "boolean", "default": false, "description": "Required true to permit paid AI tools inside multi-step pipelines." },
-                "on_error": { "type": "string", "enum": ["stop", "continue"], "default": "stop" }
+                }},
+                "output":{"type":"object","properties":{
+                    "mode":{"type":"string","enum":["compact","summary","full"]},
+                    "select":paths,"omit":paths,"max_items":cap,
+                    "max_bytes":{"type":"integer","minimum":512,"maximum":200000},
+                    "include_text":{"type":"boolean"}
+                }},
+                "dry_run":{"type":"boolean","description":"Check plan, scopes and AI use only."},
+                "allow_paid_steps":{"type":"boolean","description":"Required for paid AI in steps."},
+                "on_error":{"type":"string","enum":["stop","continue"]}
             }
         },
-        "annotations": tool_annotations("Execute Nami Operation or Pipeline", false, false, false, true),
+        "annotations": tool_annotations("Execute", false, true, false, true)
     });
-
     if interactive_analysis_enabled {
-        if let Some(obj) = execute_def.as_object_mut() {
-            obj.insert(
-                "_meta".to_string(),
-                crate::mcp_analysis::mcp_app_tool_meta(
-                    "Running Nami analytics...",
-                    "Nami analytics ready",
-                ),
-            );
-        }
+        execute["_meta"] = crate::mcp_analysis::mcp_app_tool_meta(
+            "Running Nami analytics...",
+            "Nami analytics ready",
+        );
     }
-
     vec![
         json!({
-            "name": GATEWAY_SEARCH_TOOL,
-            "description": "Discover Nami portfolio, Monte Carlo, risk, stress, optimization, interactive analysis, and wealth operations, workflows, or resources without loading all schemas. Call with a keyword query or category (detail='compact'), then request detail='schema' or exact names=[...] only for the tools you need before calling nami_execute.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Keywords or intent (e.g. 'monte carlo tail risk', 'optimize NISA', 'mtm valuation', 'stress pack', 'why did result change', 'all')." },
-                    "category": {
-                        "type": "string",
-                        "enum": ["all", "portfolios", "valuation", "risk", "monte_carlo", "stress", "optimize", "analysis", "wealth", "search", "workflows", "resources"],
-                        "default": "all"
-                    },
-                    "names": { "type": "array", "items": { "type": "string" }, "description": "Exact operation names to fetch schemas for directly (implies detail='schema' unless detail='full')." },
-                    "detail": { "type": "string", "enum": ["compact", "schema", "full"], "default": "compact" },
-                    "zero_cost_only": { "type": "boolean", "default": false, "description": "If true, exclude all paid-AI operations." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 8 }
+            "name":GATEWAY_SEARCH_TOOL,
+            "description":"Find portfolio operations by intent. Use names for exact schemas or category for workflows and resources. No AI cost.",
+            "inputSchema":{
+                "type":"object",
+                "properties":{
+                    "query":{"type":"string","maxLength":512},
+                    "category":{"type":"string","enum":["all","portfolios","valuation","risk","monte_carlo","stress","optimize","analysis","wealth","search","workflows","resources"]},
+                    "names":paths,
+                    "detail":{"type":"string","enum":["compact","schema","full"]},
+                    "zero_cost_only":{"type":"boolean"},
+                    "limit":{"type":"integer","minimum":1,"maximum":25},
+                    "offset":{"type":"integer","minimum":0}
                 }
             },
-            "annotations": tool_annotations("Search Nami Capabilities & Schemas", true, false, true, false),
+            "annotations":tool_annotations("Search",true,false,true,false)
         }),
-        execute_def,
+        execute,
     ]
 }
 
@@ -140,6 +99,7 @@ struct CatalogEntry {
     scope: &'static str,
     read_only: bool,
     summary: String,
+    search_text: HashSet<String>,
     required_params: Vec<String>,
     key_params: Vec<String>,
     tags: &'static [&'static str],
@@ -516,25 +476,32 @@ fn trim_summary(desc: &str) -> String {
     }
 }
 
+const DAILY_BRIEF: &str = "workflow:daily_risk_and_stress_brief";
+const MC_CHECKUP: &str = "workflow:portfolio_monte_carlo_checkup";
+
+fn recipes() -> &'static [WorkflowRecipe] {
+    static RECIPES: OnceLock<Vec<WorkflowRecipe>> = OnceLock::new();
+    RECIPES.get_or_init(workflow_recipes)
+}
+
 fn workflow_recipes() -> Vec<WorkflowRecipe> {
     vec![
         WorkflowRecipe {
-            id: "workflow:portfolio_monte_carlo_checkup",
+            id: MC_CHECKUP,
             title: "1-Year Fat-Tail Monte Carlo Checkup ($0, 1 round-trip)",
             cost: "$0",
             requires_predictive: false,
             requires_personal_wealth: false,
             requires_interactive: false,
-            summary: "Resolves your default saved portfolio server-side (return:false) and runs a 10,000-path Student-t Monte Carlo returning compact quantiles, VaR/ES, drawdowns, and top tail drivers.",
+            summary: "Simulate one year on a saved portfolio with 10,000 Student-t paths.",
             tags: &["monte", "carlo", "mc", "var", "es", "drawdown", "checkup", "simulation"],
             pipeline: json!({
                 "steps": [
-                    { "id": "books", "tool": "list_portfolios", "arguments": { "include_samples": false }, "return": false },
                     {
                         "id": "mc",
                         "tool": "run_monte_carlo",
                         "arguments": {
-                            "portfolio_id": "$books.saved_portfolios[0].id",
+                            "portfolio_id": "<portfolio_id>",
                             "model": "student_t_factor",
                             "horizon_weeks": 52,
                             "num_paths": 10000,
@@ -587,19 +554,22 @@ fn workflow_recipes() -> Vec<WorkflowRecipe> {
             }),
         },
         WorkflowRecipe {
-            id: "workflow:daily_risk_and_stress_brief",
+            id: DAILY_BRIEF,
             title: "Daily Portfolio Risk + 9-Scenario Stress Pack Brief ($0, 1 round-trip)",
             cost: "$0",
             requires_predictive: false,
             requires_personal_wealth: false,
             requires_interactive: false,
-            summary: "Chains list_portfolios -> MTM valuation + structural risk analytics + 9-scenario Stress Pack with strict field selection for minimal token usage.",
+            summary: "Current valuation, risk and nine-scenario stress summary for one saved portfolio.",
             tags: &["daily", "review", "risk", "stress", "mtm", "valuation", "brief"],
             pipeline: json!({
                 "steps": [
-                    { "id": "books", "tool": "list_portfolios", "arguments": { "include_samples": false }, "return": false },
-                    { "id": "mtm", "tool": "get_mtm_valuation", "arguments": { "portfolio_id": "$books.saved_portfolios[0].id" }, "select": ["summary", "reporting_currency", "as_of_date"] },
-                    { "id": "pack", "tool": "run_stress_pack", "arguments": { "portfolio_id": "$books.saved_portfolios[0].id" }, "select": ["portfolio_name", "scenarios[0..4]"] }
+                    { "id": "mtm", "tool": "get_mtm_valuation", "arguments": { "portfolio_id": "<portfolio_id>" },
+                      "select": ["scope_label","reporting_currency","as_of_date","nav","daily_pnl","daily_return_pct","cash_balance","coverage","warnings"] },
+                    { "id": "risk", "tool": "get_risk_analytics", "arguments": { "portfolio_id": "<portfolio_id>" },
+                      "select": ["annualized_vol","var_es","coverage","valuation_unresolved","warnings"] },
+                    { "id": "pack", "tool": "run_stress_pack", "arguments": { "portfolio_id": "<portfolio_id>" },
+                      "select": ["stress_pack.portfolio_name","stress_pack.as_of","stress_pack.summary","disclaimer"] }
                 ],
                 "output": { "mode": "compact" }
             }),
@@ -624,7 +594,7 @@ fn workflow_recipes() -> Vec<WorkflowRecipe> {
                     {
                         "id": "rev",
                         "tool": "run_reverse_stress_test",
-                        "arguments": { "portfolio_key": "us_tech_growth", "target_loss_pct": 0.20 },
+                        "arguments": { "portfolio_key": "us_tech_growth", "target_loss_pct": -0.20 },
                         "select": ["achieved_loss_pct", "mahalanobis_distance", "plausibility_tier", "top_factor_shocks"]
                     }
                 ],
@@ -684,11 +654,72 @@ fn workflow_recipes() -> Vec<WorkflowRecipe> {
     ]
 }
 
+/// One immutable catalog per combination of the three schema flags. Never retain
+/// a request, an origin, a principal or an operation result in these slots.
+pub(crate) struct GatewayCatalog {
+    definitions: Vec<Value>,
+    entries: Vec<CatalogEntry>,
+    pub(crate) names: HashSet<String>,
+    pub(crate) full_bytes: usize,
+    pub(crate) compact_bytes: usize,
+    compact_fingerprint: OnceLock<String>,
+    full_fingerprint: OnceLock<String>,
+}
+
+pub(crate) fn catalog(config: &nami_core::config::Config) -> &'static GatewayCatalog {
+    static SLOTS: [OnceLock<GatewayCatalog>; 8] = [const { OnceLock::new() }; 8];
+    let key = usize::from(config.predictive_stress_enabled)
+        | (usize::from(config.personal_wealth_enabled) << 1)
+        | (usize::from(config.interactive_analysis_enabled) << 2);
+    SLOTS[key].get_or_init(|| {
+        let definitions = crate::mcp::tool_definitions_for_flags(
+            config.predictive_stress_enabled,
+            config.personal_wealth_enabled,
+            config.interactive_analysis_enabled,
+        );
+        let entries = build_catalog_entries(&definitions);
+        let names = entries.iter().map(|e| e.name.clone()).collect();
+        let compact_bytes = serde_json::to_vec(&definitions[entries.len()..])
+            .expect("tool definitions serialize")
+            .len();
+        let full_bytes = serde_json::to_vec(&definitions)
+            .expect("tool definitions serialize")
+            .len();
+        GatewayCatalog {
+            definitions,
+            entries,
+            names,
+            full_bytes,
+            compact_bytes,
+            compact_fingerprint: OnceLock::new(),
+            full_fingerprint: OnceLock::new(),
+        }
+    })
+}
+
+impl GatewayCatalog {
+    pub(crate) fn advertised(&self, mode: McpToolMode) -> &[Value] {
+        match mode {
+            McpToolMode::Compact => &self.definitions[self.entries.len()..],
+            McpToolMode::Full => &self.definitions,
+        }
+    }
+
+    pub(crate) fn fingerprint(&self, mode: McpToolMode) -> &str {
+        let slot = match mode {
+            McpToolMode::Compact => &self.compact_fingerprint,
+            McpToolMode::Full => &self.full_fingerprint,
+        };
+        slot.get_or_init(|| crate::mcp::compute_tools_schema_fingerprint(self.advertised(mode)))
+    }
+}
+
 fn expand_query_tokens(query: &str) -> Vec<String> {
     let raw: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '&'))
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
+        .take(32)
         .collect();
     let mut expanded = Vec::with_capacity(raw.len() * 2);
     let mut seen = HashSet::new();
@@ -697,9 +728,31 @@ fn expand_query_tokens(query: &str) -> Vec<String> {
             expanded.push(tok);
         }
     };
+    for (term, alias) in [
+        ("モンテカルロ", "run_monte_carlo"),
+        ("シミュレーション", "simulation"),
+        ("時価", "get_mtm_valuation"),
+        ("評価額", "get_mtm_valuation"),
+        ("損益", "get_mtm_valuation"),
+        ("運用成績", "get_performance_analytics"),
+        ("最適化", "optimize_portfolio"),
+        ("リバランス", "optimize_portfolio"),
+        ("リスク", "risk"),
+        ("ストレス", "stress"),
+        ("保有銘柄", "get_portfolio"),
+        ("ポートフォリオ一覧", "list_portfolios"),
+    ] {
+        if query.contains(term) {
+            push(alias.to_string());
+        }
+    }
     for tok in raw {
         let syns: &[&str] = match tok.as_str() {
-            "mc" | "montecarlo" | "monte-carlo" => &["monte", "carlo", "simulation", "var", "es"],
+            "mc" | "montecarlo" | "monte-carlo" => &["monte", "carlo", "simulation"],
+            "mtms" | "pnl" | "p&l" | "worth" | "value" | "valuation" => &["mtm"],
+            "performance" | "returns" | "performing" => &["performance"],
+            "optimise" | "optimization" | "optimizer" => &["optimize"],
+            "what-if" | "whatif" => &["simulate_what_if"],
             "sim" | "simulate" | "simulation" => &["monte", "carlo", "whatif", "paths"],
             "cvar" | "tail" | "tailrisk" => &["es", "var", "monte", "carlo", "drawdown"],
             "ruin" | "depletion" | "swr" | "withdrawal" | "retirement" => {
@@ -707,6 +760,9 @@ fn expand_query_tokens(query: &str) -> Vec<String> {
             }
             "hedge" | "rebalance" | "allocation" => &["optimize", "frontier", "whatif"],
             "nav" | "mark" | "mtm" | "fx" => &["valuation", "mtm", "currency"],
+            "a" | "my" | "the" | "and" | "i" | "in" | "to" | "me" | "of" | "for" | "is" | "how" => {
+                continue
+            }
             "chart" | "plot" | "graph" | "visual" | "visualize" => {
                 &["visualize", "analysis", "waterfall", "heatmap"]
             }
@@ -751,19 +807,42 @@ fn build_catalog_entries(underlying_defs: &[Value]) -> Vec<CatalogEntry> {
                     .collect()
             })
             .unwrap_or_default();
-        let mut key_params: Vec<String> = schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .map(|props| {
-                props
-                    .keys()
-                    .filter(|k| !required_params.contains(k))
-                    .take(8)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        key_params.sort();
+        let props = schema.get("properties").and_then(Value::as_object);
+        let mut key_params: Vec<String> = props
+            .into_iter()
+            .flat_map(|p| p.keys())
+            .filter(|k| !required_params.contains(k))
+            .cloned()
+            .collect();
+        let priority = [
+            "action",
+            "portfolio_id",
+            "group_id",
+            "portfolio_key",
+            "selector",
+            "reporting_currency",
+            "model",
+            "goal",
+            "execution_mode",
+            "mode",
+            "num_paths",
+            "horizon_weeks",
+        ];
+        key_params.sort_by_key(|k| {
+            priority
+                .iter()
+                .position(|s| s == k)
+                .unwrap_or(priority.len())
+        });
+        let summary = trim_summary(desc);
+        let search_text = std::iter::once(&summary)
+            .chain(required_params.iter())
+            .chain(key_params.iter())
+            .flat_map(|s| s.split(|c: char| !c.is_alphanumeric()))
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        key_params.truncate(6);
 
         let (category, cost, tags) = classify_tool_meta(name);
         let scope = if let Some(s) = crate::mcp_analysis::required_scope(name) {
@@ -778,7 +857,8 @@ fn build_catalog_entries(underlying_defs: &[Value]) -> Vec<CatalogEntry> {
             cost,
             scope,
             read_only,
-            summary: trim_summary(desc),
+            summary,
+            search_text,
             required_params,
             key_params,
             tags,
@@ -790,321 +870,265 @@ fn build_catalog_entries(underlying_defs: &[Value]) -> Vec<CatalogEntry> {
     out
 }
 
-fn score_entry(entry: &CatalogEntry, tokens: &[String]) -> f64 {
-    if tokens.is_empty() {
-        return 1.0;
-    }
-    let name_l = entry.name.to_ascii_lowercase();
-    let summary_l = entry.summary.to_ascii_lowercase();
-    let params_l = format!(
-        "{} {}",
-        entry.required_params.join(" "),
-        entry.key_params.join(" ")
-    )
-    .to_ascii_lowercase();
-
-    let mut score = 0.0_f64;
-    for tok in tokens {
-        if name_l == *tok {
-            score += 12.0;
-        } else if name_l.contains(tok) {
-            score += 6.0;
-        }
-        if entry.category == tok {
-            score += 4.5;
-        }
-        if entry.tags.iter().any(|t| *t == tok) {
-            score += 3.5;
-        } else if entry.tags.iter().any(|t| t.contains(tok.as_str())) {
-            score += 1.8;
-        }
-        if summary_l.contains(tok) {
-            score += 2.0;
-        }
-        if params_l.contains(tok) {
-            score += 1.5;
-        }
-    }
-    score
+fn score_entry(entry: &CatalogEntry, tokens: &[String]) -> usize {
+    tokens
+        .iter()
+        .map(|tok| {
+            let mut score = if entry.name == *tok {
+                100
+            } else if entry.name.split('_').any(|part| part == tok) {
+                10
+            } else if tok.len() >= 4 && entry.name.contains(tok) {
+                5
+            } else {
+                0
+            };
+            if entry.category == tok {
+                score += 5;
+            }
+            if entry.tags.contains(&tok.as_str()) {
+                score += 4;
+            }
+            if entry.search_text.contains(tok) {
+                score += 2;
+            }
+            score
+        })
+        .sum()
 }
 
-/// Handle `nami_search` — compact zero-cost capability, schema, workflow, and resource discovery.
+/// Search never stores caller authorization or origin-dependent resources in the index.
 pub fn handle_gateway_search(
     state: &AppState,
     caller: &McpCaller,
     origin: &str,
     args: &Map<String, Value>,
-    underlying_defs: &[Value],
-    static_resources: &[Value],
 ) -> Value {
     let query = args
         .get("query")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .unwrap_or("")
+        .trim();
+    if query.chars().count() > 512 {
+        return tool_err("Use at most 512 characters in query.");
+    }
     let category = args
         .get("category")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "all".to_string());
-    let zero_cost_only = args
-        .get("zero_cost_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let exact_names: Vec<String> = args
-        .get("names")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
+    let zero_cost_only = match args.get("zero_cost_only") {
+        Some(Value::Bool(b)) => *b,
+        None => false,
+        _ => return tool_err("zero_cost_only must be a boolean."),
+    };
+    let names = parse_string_array(args.get("names"));
+    if args.contains_key("names") && (names.is_empty() || names.len() > 25) {
+        return tool_err("Supply 1–25 operation names.");
+    }
     let detail = args
         .get("detail")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "compact" | "schema" | "full"))
-        .unwrap_or_else(|| {
-            if !exact_names.is_empty() {
-                "schema".to_string()
-            } else {
-                "compact".to_string()
-            }
-        });
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, 25))
-        .unwrap_or(if !exact_names.is_empty() {
-            exact_names.len().clamp(1, 25)
+        .unwrap_or(if names.is_empty() {
+            "compact"
         } else {
-            8
+            "schema"
         });
-
-    let entries = build_catalog_entries(underlying_defs);
-    let total_catalog_ops = entries.len();
-    let is_browse_all = query.is_empty() || query.eq_ignore_ascii_case("all") || query == "*";
-    let tokens = if is_browse_all {
-        Vec::new()
+    if !matches!(detail, "compact" | "schema" | "full") {
+        return tool_err("Choose compact, schema or full.");
+    }
+    let entries = &catalog(&state.config).entries;
+    let browse = query.is_empty() || query.eq_ignore_ascii_case("all") || query == "*";
+    let mut tokens = if browse {
+        vec![]
     } else {
         expand_query_tokens(query)
     };
-
-    // Category breakdown counts for quick orientation (~40 tokens)
-    let mut cat_counts: HashMap<&'static str, usize> = HashMap::new();
-    for e in &entries {
-        *cat_counts.entry(e.category).or_insert(0) += 1;
-    }
-
-    // 1. Operations matching
-    let mut matched_ops: Vec<(f64, &CatalogEntry)> = Vec::new();
-    if category != "workflows" && category != "resources" {
-        for e in &entries {
-            if !exact_names.is_empty() {
-                if exact_names.iter().any(|n| n.eq_ignore_ascii_case(&e.name)) {
-                    matched_ops.push((100.0, e));
-                }
-                continue;
-            }
-            if category != "all" && e.category != category {
-                continue;
-            }
-            if zero_cost_only && e.cost == "paid_ai" {
-                continue;
-            }
-            let sc = score_entry(e, &tokens);
-            if is_browse_all || sc > 0.0 {
-                matched_ops.push((sc, e));
-            }
-        }
-        matched_ops.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        matched_ops.truncate(limit);
-    }
-
-    // 2. Workflows matching (included when category is "all" or "workflows", or query mentions workflow/pipeline/recipe)
-    let mut matched_workflows: Vec<Value> = Vec::new();
-    if exact_names.is_empty()
-        && (category == "workflows"
-            || (category == "all"
-                && (is_browse_all
-                    || tokens.iter().any(|t| {
-                        matches!(
-                            t.as_str(),
-                            "workflow"
-                                | "pipeline"
-                                | "recipe"
-                                | "monte"
-                                | "carlo"
-                                | "optimize"
-                                | "daily"
-                        )
-                    }))))
-    {
-        for wf in workflow_recipes() {
-            if wf.requires_predictive && !state.config.predictive_stress_enabled {
-                continue;
-            }
-            if wf.requires_personal_wealth && !state.config.personal_wealth_enabled {
-                continue;
-            }
-            if wf.requires_interactive && !state.config.interactive_analysis_enabled {
-                continue;
-            }
-            let hit = is_browse_all
-                || category == "workflows"
+    let workflow = category == "workflows"
+        || (category == "all"
+            && names.is_empty()
+            && tokens.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "workflow" | "workflows" | "pipeline" | "recipe" | "brief" | "checkup"
+                )
+            }));
+    let resource = category == "resources"
+        || (category == "all"
+            && names.is_empty()
+            && (query.starts_with("nami://")
                 || tokens.iter().any(|t| {
-                    wf.id.contains(t.as_str())
-                        || wf.title.to_ascii_lowercase().contains(t.as_str())
-                        || wf.tags.iter().any(|tag| tag.contains(t.as_str()))
-                });
-            if hit {
-                let mut obj = json!({
-                    "id": wf.id,
-                    "title": wf.title,
-                    "cost": wf.cost,
-                    "summary": wf.summary,
-                });
-                if detail != "compact" || category == "workflows" {
-                    obj["nami_execute_example"] = wf.pipeline;
-                }
-                matched_workflows.push(obj);
+                    matches!(t.as_str(), "resource" | "resources" | "uri" | "methodology")
+                })));
+    let default_limit = if !names.is_empty() {
+        names.len()
+    } else if browse || workflow || resource {
+        8
+    } else {
+        3
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map_or(default_limit, |n| n.clamp(1, 25) as usize);
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let mut result =
+        json!({"detail": detail, "total_enabled_operations": entries.len(), "operations":[]});
+    if browse && names.is_empty() || detail == "full" {
+        let mut counts = HashMap::new();
+        for e in entries {
+            if !zero_cost_only || e.cost == "$0" {
+                *counts.entry(e.category).or_insert(0usize) += 1;
             }
         }
-        matched_workflows.truncate(if category == "workflows" { 10 } else { 3 });
+        result["categories"] = json!(counts);
+    }
+    if detail == "full" {
+        result["query"] = json!(query);
+        result["category"] = json!(category);
+        result["origin"] = json!(origin);
     }
 
-    // 3. Resources matching (when category == "resources" or query explicitly mentions resource/nami://)
-    let mut matched_resources: Vec<Value> = Vec::new();
-    if exact_names.is_empty()
-        && (category == "resources"
-            || tokens
-                .iter()
-                .any(|t| matches!(t.as_str(), "resource" | "resources" | "uri" | "methodology")))
-    {
-        for r in static_resources {
-            let uri = r.get("uri").and_then(Value::as_str).unwrap_or("");
-            let name = r.get("name").and_then(Value::as_str).unwrap_or("");
-            let desc = r.get("description").and_then(Value::as_str).unwrap_or("");
-            let hay = format!("{uri} {name} {desc}").to_ascii_lowercase();
-            if is_browse_all
-                || category == "resources"
-                || tokens.iter().any(|t| hay.contains(t.as_str()))
+    let mut labels = Vec::new();
+    let total;
+    if workflow {
+        tokens.retain(|t| !matches!(t.as_str(), "workflow" | "workflows" | "pipeline" | "recipe"));
+        let mut matches = Vec::new();
+        for wf in recipes() {
+            if (wf.requires_predictive && !state.config.predictive_stress_enabled)
+                || (wf.requires_personal_wealth && !state.config.personal_wealth_enabled)
+                || (wf.requires_interactive && !state.config.interactive_analysis_enabled)
+                || (zero_cost_only && wf.cost != "$0")
             {
-                matched_resources.push(json!({
-                    "uri": uri,
-                    "name": name,
-                    "summary": trim_summary(desc),
-                }));
+                continue;
+            }
+            if query.starts_with("workflow:") && !wf.id.eq_ignore_ascii_case(query) {
+                continue;
+            }
+            let title = wf.title.to_ascii_lowercase();
+            let score = tokens
+                .iter()
+                .filter(|t| {
+                    wf.tags.contains(&t.as_str())
+                        || (t.len() > 2
+                            && (wf.id.contains(t.as_str()) || title.contains(t.as_str())))
+                })
+                .count();
+            if tokens.is_empty() || score > 0 {
+                matches.push((score, wf));
             }
         }
-    }
-
-    // Format matched operation cards according to `detail`
-    let ops_json: Vec<Value> = matched_ops
-        .iter()
-        .map(|(_, e)| {
-            let allowed = caller.has_scope(e.scope);
-            let mut card = json!({
-                "name": e.name,
-                "category": e.category,
-                "cost": e.cost,
-                "read_only": e.read_only,
-                "scope": e.scope,
-                "authorized": allowed,
-                "summary": e.summary,
-                "required_params": e.required_params,
-                "key_params": e.key_params,
-            });
-            if detail == "schema" || detail == "full" {
-                card["inputSchema"] = e.schema.clone();
+        matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        total = matches.len();
+        result["workflows"] = Value::Array(
+            matches
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(_, wf)| {
+                    labels.push(wf.id.to_string());
+                    let mut card = json!({"id":wf.id,"title":wf.title,"cost":wf.cost});
+                    if matches!(wf.id, DAILY_BRIEF | MC_CHECKUP) {
+                        card["execute"] = json!({"tool":wf.id,"arguments":{"portfolio_id":"<id>"}});
+                    }
+                    if detail != "compact" || wf.id.eq_ignore_ascii_case(query) {
+                        card["nami_execute_example"] = wf.pipeline.clone();
+                        card["summary"] = json!(wf.summary);
+                    }
+                    card
+                })
+                .collect(),
+        );
+    } else if resource {
+        tokens.retain(|t| !matches!(t.as_str(), "resource" | "resources" | "uri" | "nami"));
+        let matches: Vec<_> = crate::mcp::static_resource_definitions_for(
+            state.config.personal_wealth_enabled,
+            state.config.interactive_analysis_enabled,
+            origin,
+        )
+        .into_iter()
+        .filter(|r| {
+            let uri = r["uri"].as_str().unwrap_or("");
+            if query.starts_with("nami://") {
+                return uri.starts_with(query);
             }
-            if detail == "full" {
-                card["annotations"] = e.annotations.clone();
-                if !e.example.as_object().is_none_or(Map::is_empty) {
-                    card["example_arguments"] = e.example.clone();
-                }
-            }
-            card
+            let hay = format!("{uri} {} {}", r["name"], r["description"]).to_ascii_lowercase();
+            tokens.is_empty() || tokens.iter().any(|t| hay.contains(t))
         })
         .collect();
-
-    // Concise Markdown summary (strictly token-lean!)
-    let mut md = String::new();
-    let _ = writeln!(
-        md,
-        "**nami_search** ({} matches / {total_catalog_ops} enabled ops · detail={detail})",
-        ops_json.len()
-    );
-    if !ops_json.is_empty() {
-        for op in &ops_json {
-            let name = op["name"].as_str().unwrap_or("");
-            let cat = op["category"].as_str().unwrap_or("");
-            let cost = op["cost"].as_str().unwrap_or("$0");
-            let sum = op["summary"].as_str().unwrap_or("");
-            let auth_tag = if op["authorized"].as_bool().unwrap_or(true) {
-                ""
+        total = matches.len();
+        result["resources"] = Value::Array(matches.into_iter().skip(offset).take(limit).map(|r| {
+            labels.push(r["uri"].as_str().unwrap_or("").to_string());
+            json!({"uri":r["uri"], "name":r["name"], "summary":trim_summary(r["description"].as_str().unwrap_or(""))})
+        }).collect());
+    } else {
+        let mut matches = Vec::new();
+        for e in entries {
+            if (zero_cost_only && e.cost != "$0") || (category != "all" && e.category != category) {
+                continue;
+            }
+            let score = if !names.is_empty() {
+                let Some(i) = names.iter().position(|n| n.eq_ignore_ascii_case(&e.name)) else {
+                    continue;
+                };
+                names.len() - i
+            } else if browse {
+                1
             } else {
-                " [missing scope]"
+                score_entry(e, &tokens)
             };
-            let _ = writeln!(md, "- `{name}` [{cat}, {cost}]{auth_tag}: {sum}");
+            if score > 0 {
+                matches.push((score, e));
+            }
         }
-    }
-    if !matched_workflows.is_empty() {
-        let _ = writeln!(md, "\n**Workflows ({}):**", matched_workflows.len());
-        for wf in &matched_workflows {
-            let _ = writeln!(
-                md,
-                "- `{}` ({}): {}",
-                wf["id"].as_str().unwrap_or(""),
-                wf["cost"].as_str().unwrap_or("$0"),
-                wf["summary"].as_str().unwrap_or("")
-            );
-        }
-    }
-    if !matched_resources.is_empty() {
-        let _ = writeln!(md, "\n**Resources ({}):**", matched_resources.len());
-        for r in &matched_resources {
-            let _ = writeln!(
-                md,
-                "- `{}`: {}",
-                r["uri"].as_str().unwrap_or(""),
-                r["summary"].as_str().unwrap_or("")
-            );
-        }
-    }
-    if ops_json.is_empty() && matched_workflows.is_empty() && matched_resources.is_empty() {
-        let _ = writeln!(
-            md,
-            "No matching operations. Try category='all' or query='monte carlo' / 'optimize' / 'stress' / 'valuation'."
+        matches.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        total = matches.len();
+        result["operations"] = Value::Array(
+            matches
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(_, e)| {
+                    let allowed =
+                        crate::mcp_wealth::check_tool_scope(caller, &e.name, &Map::new()).is_ok();
+                    labels.push(if allowed {
+                        e.name.clone()
+                    } else {
+                        format!("{} (needs {})", e.name, e.scope)
+                    });
+                    let mut card = json!({
+                        "name":e.name, "cost":e.cost, "read_only":e.read_only,
+                        "scope":e.scope, "authorized":allowed, "required_params":e.required_params,
+                    });
+                    if detail != "schema" {
+                        card["summary"] = json!(e.summary);
+                        card["category"] = json!(e.category);
+                        card["key_params"] = json!(e.key_params);
+                    }
+                    if detail != "compact" {
+                        card["inputSchema"] = e.schema.clone();
+                    }
+                    if detail == "full" {
+                        card["annotations"] = e.annotations.clone();
+                        if e.example.as_object().is_some_and(|obj| !obj.is_empty()) {
+                            card["example_arguments"] = e.example.clone();
+                        }
+                    }
+                    card
+                })
+                .collect(),
         );
     }
-
-    let mut structured = json!({
-        "query": query,
-        "category": category,
-        "detail": detail,
-        "total_enabled_operations": total_catalog_ops,
-        "categories": cat_counts,
-        "operations": ops_json,
-        "hint": if detail == "compact" {
-            "Call nami_search(names=[...], detail='schema') for exact parameter schemas, or invoke directly via nami_execute(tool=..., arguments=...) or nami_execute(steps=[...])."
-        } else {
-            "Execute via nami_execute(tool=..., arguments=...) or chain multiple steps in nami_execute(steps=[...])."
-        },
-        "origin": origin,
-    });
-    if !matched_workflows.is_empty() {
-        structured["workflows"] = Value::Array(matched_workflows);
+    if total > offset.saturating_add(limit) {
+        result["next_offset"] = json!(offset + limit);
     }
-    if !matched_resources.is_empty() {
-        structured["resources"] = Value::Array(matched_resources);
-    }
-
-    tool_ok(md, structured)
+    let text = if labels.is_empty() {
+        "No matches. Try a shorter query or browse with query='all'.".to_string()
+    } else {
+        labels.join(", ")
+    };
+    tool_ok(text, result)
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,45 +1199,39 @@ fn parse_path(path: &str) -> Result<Vec<PathSegment>, String> {
 }
 
 fn lookup_path(root: &Value, segs: &[PathSegment]) -> Option<Value> {
-    let mut cur = root.clone();
-    for seg in segs {
-        match seg {
-            PathSegment::Key(k) => {
-                if k == "length" {
-                    if let Some(arr) = cur.as_array() {
-                        cur = json!(arr.len());
-                        continue;
-                    }
-                    if let Some(obj) = cur.as_object() {
-                        cur = json!(obj.len());
-                        continue;
-                    }
-                }
-                cur = cur.get(k)?.clone();
-            }
-            PathSegment::Index(idx) => {
-                let arr = cur.as_array()?;
-                let resolved = if *idx < 0 {
-                    let abs = idx.unsigned_abs();
-                    arr.len().checked_sub(abs)?
-                } else {
-                    *idx as usize
-                };
-                cur = arr.get(resolved)?.clone();
-            }
-            PathSegment::Slice(lo, hi) => {
-                let arr = cur.as_array()?;
-                let start = (*lo).min(arr.len());
-                let end = (*hi).min(arr.len());
-                if start <= end {
-                    cur = Value::Array(arr[start..end].to_vec());
-                } else {
-                    cur = Value::Array(Vec::new());
-                }
+    let Some((head, tail)) = segs.split_first() else {
+        return Some(root.clone());
+    };
+    match head {
+        PathSegment::Key(key) if key == "length" => {
+            let len = match root {
+                Value::Array(items) => items.len(),
+                Value::Object(map) => map.len(),
+                _ => return None,
+            };
+            lookup_path(&json!(len), tail)
+        }
+        PathSegment::Key(key) => lookup_path(root.get(key)?, tail),
+        PathSegment::Index(index) => {
+            let items = root.as_array()?;
+            let pos = if *index < 0 {
+                items.len().checked_sub(index.unsigned_abs())?
+            } else {
+                *index as usize
+            };
+            lookup_path(items.get(pos)?, tail)
+        }
+        PathSegment::Slice(lo, hi) => {
+            let items = root.as_array()?;
+            let end = (*hi).min(items.len());
+            let slice = &items[(*lo).min(end)..end];
+            if tail.is_empty() {
+                Some(Value::Array(slice.to_vec()))
+            } else {
+                lookup_path(&Value::Array(slice.to_vec()), tail)
             }
         }
     }
-    Some(cur)
 }
 
 fn resolve_single_ref(expr: &str, outputs: &HashMap<String, Value>) -> Result<Value, String> {
@@ -1412,7 +1430,7 @@ impl Default for OutputProjection {
             omit: Vec::new(),
             max_items: DEFAULT_COMPACT_MAX_ITEMS,
             max_bytes: None,
-            include_text: true,
+            include_text: false,
         }
     }
 }
@@ -1452,10 +1470,12 @@ fn parse_output_projection(obj: Option<&Map<String, Value>>) -> OutputProjection
         .get("max_bytes")
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(512, 200_000));
-    let include_text = m
-        .get("include_text")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let include_text = m.get("include_text").and_then(Value::as_bool).unwrap_or(
+        mode == "full"
+            && !m.contains_key("select")
+            && !m.contains_key("omit")
+            && max_bytes.is_none(),
+    );
 
     OutputProjection {
         mode,
@@ -1508,7 +1528,7 @@ fn compact_value(val: &Value, max_items: usize, summary_only: bool) -> Value {
                     ) {
                         continue;
                     }
-                    if matches!(v, Value::Array(arr) if arr.len() > 5) {
+                    if k != "warnings" && matches!(v, Value::Array(arr) if arr.len() > 5) {
                         out.insert(
                             format!("{k}_count"),
                             json!(v.as_array().map_or(0, Vec::len)),
@@ -1559,9 +1579,71 @@ fn compact_value(val: &Value, max_items: usize, summary_only: bool) -> Value {
     }
 }
 
+fn serialized_size(value: &Value) -> usize {
+    #[derive(Default)]
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter::default();
+    serde_json::to_writer(&mut counter, value).expect("JSON values serialize");
+    counter.0
+}
+
+/// Limit the actual encoded object, including escaped keys, separators and the
+/// truncation notice. Never replace a value with an ambiguous partial string.
+fn fit_budget(value: Value, budget: usize) -> Value {
+    let len = serialized_size(&value);
+    if len <= budget {
+        return value;
+    }
+    let mut trimmed = json!({"_budget_trimmed":true, "original_bytes":len, "max_bytes":budget});
+    let mut used = serialized_size(&trimmed);
+    if let Value::Object(mut obj) = value {
+        let mut keep = |key: String, v: Value| {
+            if matches!(
+                key.as_str(),
+                "_budget_trimmed" | "original_bytes" | "max_bytes"
+            ) {
+                return;
+            }
+            let piece =
+                serde_json::to_vec(&key).expect("key serializes").len() + serialized_size(&v) + 2;
+            if used + piece <= budget {
+                used += piece;
+                trimmed[&key] = v;
+            }
+        };
+        for key in [
+            "has_errors",
+            "disclaimer",
+            "warnings",
+            "scope_label",
+            "reporting_currency",
+            "as_of_date",
+            "results",
+        ] {
+            if let Some(v) = obj.remove(key) {
+                keep(key.to_string(), v);
+            }
+        }
+        for (key, v) in obj {
+            keep(key, v);
+        }
+    }
+    trimmed
+}
+
 pub(crate) fn apply_projection(raw: &Value, proj: &OutputProjection) -> Value {
-    // 1. Apply `select` allowlist when provided
-    let mut working = if !proj.select.is_empty() {
+    let mut working = if proj.select.is_empty() {
+        Cow::Borrowed(raw)
+    } else {
         let mut selected = Map::new();
         for expr in &proj.select {
             if let Ok(segs) = parse_path(expr) {
@@ -1570,54 +1652,25 @@ pub(crate) fn apply_projection(raw: &Value, proj: &OutputProjection) -> Value {
                 }
             }
         }
-        Value::Object(selected)
-    } else {
-        raw.clone()
+        Cow::Owned(Value::Object(selected))
     };
-
-    // 2. Apply `omit` blocklist
     for expr in &proj.omit {
         if let Ok(segs) = parse_path(expr) {
-            remove_path(&mut working, &segs);
+            if let Some(obj) = working.to_mut().as_object_mut() {
+                obj.remove(expr);
+            }
+            remove_path(working.to_mut(), &segs);
         }
     }
-
-    // 3. Compact or summarize according to mode
-    let mut projected = match proj.mode.as_str() {
-        "full" => working,
+    let projected = match proj.mode.as_str() {
+        "full" => working.into_owned(),
         "summary" => compact_value(&working, proj.max_items, true),
         _ => compact_value(&working, proj.max_items, false),
     };
-
-    // 4. Enforce optional `max_bytes` soft budget by tightening array caps if needed
-    if let Some(budget) = proj.max_bytes {
-        let len = serde_json::to_string(&projected).map_or(0, |s| s.len());
-        if len > budget {
-            let tighter = compact_value(&projected, 5, true);
-            let tight_len = serde_json::to_string(&tighter).map_or(0, |s| s.len());
-            if tight_len <= budget {
-                projected = tighter;
-            } else {
-                let mut trimmed = Map::new();
-                trimmed.insert("_budget_trimmed".to_string(), json!(true));
-                trimmed.insert("original_bytes".to_string(), json!(len));
-                trimmed.insert("max_bytes".to_string(), json!(budget));
-                if let Some(obj) = tighter.as_object() {
-                    let mut used = 128usize;
-                    for (k, v) in obj {
-                        let piece = serde_json::to_string(v).map_or(0, |s| s.len()) + k.len() + 6;
-                        if used + piece <= budget {
-                            trimmed.insert(k.clone(), v.clone());
-                            used += piece;
-                        }
-                    }
-                }
-                projected = Value::Object(trimmed);
-            }
-        }
+    match proj.max_bytes {
+        Some(budget) => fit_budget(projected, budget),
+        None => projected,
     }
-
-    projected
 }
 
 // ---------------------------------------------------------------------------
@@ -1753,7 +1806,7 @@ fn parse_planned_steps(args: &Map<String, Value>) -> Result<(Vec<PlannedStep>, b
 /// Check if an incoming `nami_execute` call contains any long-running step (for SSE keepalive).
 pub fn execute_args_need_sse(args: &Value, long_running_tools: &[&str]) -> bool {
     if let Some(tool) = args.get("tool").and_then(Value::as_str) {
-        return long_running_tools.contains(&tool);
+        return matches!(tool, DAILY_BRIEF | MC_CHECKUP) || long_running_tools.contains(&tool);
     }
     if let Some(steps) = args.get("steps").and_then(Value::as_array) {
         return steps.iter().any(|s| {
@@ -1775,6 +1828,42 @@ pub async fn handle_gateway_execute(
     args: &Map<String, Value>,
     known_tool_names: &HashSet<String>,
 ) -> Value {
+    // Only these two read-only templates can run by id. Require the saved
+    // portfolio explicitly, independent of listing order or default changes.
+    let expanded;
+    let args = match args.get("tool").and_then(Value::as_str) {
+        Some(name @ (DAILY_BRIEF | MC_CHECKUP)) => {
+            let Some(input) = args.get("arguments").and_then(Value::as_object) else {
+                return tool_err("Supply arguments.portfolio_id for this workflow.");
+            };
+            let Some(id) = input
+                .get("portfolio_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('<'))
+            else {
+                return tool_err("Supply arguments.portfolio_id for this workflow.");
+            };
+            if input.len() != 1 || args.contains_key("steps") {
+                return tool_err("Workflow calls accept only portfolio_id and no steps.");
+            }
+            let recipe = recipes()
+                .iter()
+                .find(|r| r.id == name)
+                .expect("registered workflow");
+            let mut pipeline = args.clone();
+            pipeline.remove("tool");
+            pipeline.remove("arguments");
+            let mut steps = recipe.pipeline["steps"].clone();
+            for step in steps.as_array_mut().expect("workflow steps") {
+                step["arguments"]["portfolio_id"] = json!(id);
+            }
+            pipeline.insert("steps".to_string(), steps);
+            expanded = pipeline;
+            &expanded
+        }
+        _ => args,
+    };
     let (steps, is_pipeline) = match parse_planned_steps(args) {
         Ok(v) => v,
         Err(msg) => return tool_err(msg),
@@ -1838,13 +1927,15 @@ pub async fn handle_gateway_execute(
                 return tool_err(format!("Step '{}' ({}): {scope_err}", step.id, step.tool));
             }
         }
-        plan_rows.push(json!({
-            "id": step.id,
-            "tool": step.tool,
-            "paid_ai": paid,
-            "authorized": true,
-            "return": step.return_output,
-        }));
+        if dry_run {
+            plan_rows.push(json!({
+                "id": step.id,
+                "tool": step.tool,
+                "paid_ai": paid,
+                "authorized": true,
+                "return": step.return_output,
+            }));
+        }
         prior_ids.insert(step.id.clone());
     }
 
@@ -1878,26 +1969,33 @@ pub async fn handle_gateway_execute(
     let mut any_error = false;
     let mut raw_total_bytes = 0usize;
 
-    for step in &steps {
-        let resolved_val = match resolve_step_references(&step.raw_args, &step_outputs_full, 0) {
-            Ok(v) => v,
-            Err(err_msg) => {
-                any_error = true;
-                if !continue_on_error {
-                    return tool_err(format!("Step '{}' ({}): {err_msg}", step.id, step.tool));
+    let count = steps.len();
+    for (idx, step) in steps.into_iter().enumerate() {
+        let resolved_val = if !is_pipeline {
+            step.raw_args
+        } else {
+            match resolve_step_references(&step.raw_args, &step_outputs_full, 0) {
+                Ok(v) => v,
+                Err(err_msg) => {
+                    any_error = true;
+                    if !continue_on_error {
+                        return tool_err(format!("Step '{}' ({}): {err_msg}", step.id, step.tool));
+                    }
+                    returned_steps.insert(
+                        step.id.clone(),
+                        json!({ "tool": step.tool, "is_error": true, "error": err_msg }),
+                    );
+                    step_summaries.push(format!(
+                        "- `{}` ({}): ERROR — {err_msg}",
+                        step.id, step.tool
+                    ));
+                    continue;
                 }
-                returned_steps.insert(
-                    step.id.clone(),
-                    json!({ "tool": step.tool, "is_error": true, "error": err_msg }),
-                );
-                step_summaries.push(format!(
-                    "- `{}` ({}): ERROR — {err_msg}",
-                    step.id, step.tool
-                ));
-                continue;
             }
         };
-        let resolved_map = resolved_val.as_object().cloned().unwrap_or_default();
+        let Value::Object(resolved_map) = resolved_val else {
+            return tool_err("Resolved arguments must be an object.");
+        };
 
         // Re-check paid guard AFTER $ref resolution (e.g. if mode/execution_mode came from a prior step)
         if is_pipeline && is_paid_ai_operation(&step.tool, &resolved_map) && !allow_paid_steps {
@@ -1907,7 +2005,7 @@ pub async fn handle_gateway_execute(
             ));
         }
 
-        let inner_resp = match crate::mcp::dispatch_single_tool(
+        let mut inner_resp = match crate::mcp::dispatch_single_tool(
             state,
             ctx,
             caller,
@@ -1931,8 +2029,7 @@ pub async fn handle_gateway_execute(
             .and_then(|a| a.first())
             .and_then(|c| c.get("text"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
 
         if is_err {
             any_error = true;
@@ -1953,18 +2050,36 @@ pub async fn handle_gateway_execute(
             continue;
         }
 
-        let raw_structured = inner_resp
-            .get("structuredContent")
-            .cloned()
-            .unwrap_or_else(|| json!({ "text": inner_text }));
-        raw_total_bytes += serde_json::to_string(&raw_structured).map_or(0, |s| s.len());
-        step_outputs_full.insert(step.id.clone(), raw_structured.clone());
+        let text = if global_proj.include_text {
+            let mut cut: String = inner_text.chars().take(1600).collect();
+            if cut.len() < inner_text.len() {
+                cut.push('…');
+            }
+            cut
+        } else if !is_pipeline && !args.contains_key("output") {
+            inner_text
+                .lines()
+                .next()
+                .unwrap_or("OK")
+                .chars()
+                .take(160)
+                .collect()
+        } else {
+            "OK".to_string()
+        };
 
-        if let Some(meta) = inner_resp.get("_meta").cloned() {
-            last_meta = Some(meta);
+        let raw_structured = if inner_resp.get("structuredContent").is_some() {
+            inner_resp["structuredContent"].take()
+        } else {
+            json!({ "text": inner_text })
+        };
+        if is_pipeline && global_proj.max_bytes.is_none() {
+            raw_total_bytes += serialized_size(&raw_structured);
         }
-
         if step.return_output {
+            if let Some(meta) = inner_resp.get_mut("_meta") {
+                last_meta = Some(meta.take());
+            }
             let eff_proj = OutputProjection {
                 mode: global_proj.mode.clone(),
                 select: if !step.step_select.is_empty() {
@@ -1987,17 +2102,6 @@ pub async fn handle_gateway_execute(
             };
             let projected = apply_projection(&raw_structured, &eff_proj);
             if !is_pipeline {
-                let text = if global_proj.include_text {
-                    if inner_text.len() <= 1_800 {
-                        inner_text
-                    } else {
-                        let mut cut: String = inner_text.chars().take(1_600).collect();
-                        cut.push_str("\n...(text truncated; exact values in structuredContent)");
-                        cut
-                    }
-                } else {
-                    format!("OK: {} executed ({}).", step.tool, eff_proj.mode)
-                };
                 let mut payload = tool_ok(text, projected);
                 if let (Some(meta), Some(obj)) = (last_meta, payload.as_object_mut()) {
                     obj.insert("_meta".to_string(), meta);
@@ -2005,65 +2109,42 @@ pub async fn handle_gateway_execute(
                 return payload;
             }
             returned_steps.insert(step.id.clone(), projected);
-            let first_line = inner_text.lines().next().unwrap_or("ok");
-            step_summaries.push(format!("- `{}` ({}): {first_line}", step.id, step.tool));
-        } else {
-            step_summaries.push(format!(
-                "- `{}` ({}): [kept server-side, 0 output tokens]",
-                step.id, step.tool
-            ));
+            if global_proj.include_text {
+                let first_line = text.lines().next().unwrap_or("ok");
+                step_summaries.push(format!("- {} ({}): {first_line}", step.id, step.tool));
+            }
+        }
+        if idx + 1 < count {
+            step_outputs_full.insert(step.id, raw_structured);
         }
     }
 
-    // Pipeline response envelope
     let mut final_structured = json!({
-        "pipeline_steps": steps.len(),
+        "pipeline_steps": count,
         "returned_steps": returned_steps.len(),
-        "has_errors": any_error,
-        "results": returned_steps,
+        "has_errors": any_error
     });
+    final_structured["results"] = Value::Object(returned_steps);
     if let Some(budget) = global_proj.max_bytes {
-        final_structured = apply_projection(
-            &final_structured,
-            &OutputProjection {
-                mode: "full".to_string(),
-                max_bytes: Some(budget),
-                ..OutputProjection::default()
-            },
-        );
-    }
-    let projected_bytes = serde_json::to_string(&final_structured).map_or(0, |s| s.len());
-    if let Some(obj) = final_structured.as_object_mut() {
-        obj.insert(
-            "_token_efficiency".to_string(),
-            json!({
-                "raw_bytes": raw_total_bytes,
-                "returned_bytes": projected_bytes,
-                "reduction_pct": if raw_total_bytes > 0 && projected_bytes <= raw_total_bytes {
-                    ((1.0 - projected_bytes as f64 / raw_total_bytes as f64) * 1000.0).round() / 10.0
-                } else {
-                    0.0
-                }
-            }),
-        );
-    }
-
-    let text = if global_proj.include_text {
-        let mut md = format!(
-            "**nami_execute pipeline** ({} steps, {} returned, raw {}B -> {}B)\n",
-            steps.len(),
-            steps.iter().filter(|s| s.return_output).count(),
-            raw_total_bytes,
-            projected_bytes
-        );
-        for line in &step_summaries {
-            let _ = writeln!(md, "{line}");
-        }
-        md
+        final_structured = fit_budget(final_structured, budget);
     } else {
-        format!("OK: pipeline completed ({} steps).", steps.len())
-    };
+        let projected_bytes = serialized_size(&final_structured);
+        final_structured["_token_efficiency"] = json!({
+            "raw_bytes": raw_total_bytes,
+            "returned_bytes": projected_bytes,
+            "reduction_pct": if raw_total_bytes > 0 && projected_bytes <= raw_total_bytes {
+                ((1.0 - projected_bytes as f64 / raw_total_bytes as f64) * 1000.0).round() / 10.0
+            } else { 0.0 }
+        });
+    }
 
+    let text = if global_proj.include_text && !step_summaries.is_empty() {
+        step_summaries.join("\n")
+    } else if any_error {
+        "Pipeline completed with errors.".to_string()
+    } else {
+        format!("OK ({count} steps)")
+    };
     let mut payload = tool_ok(text, final_structured);
     if let (Some(meta), Some(obj)) = (last_meta, payload.as_object_mut()) {
         obj.insert("_meta".to_string(), meta);
@@ -2074,6 +2155,19 @@ pub async fn handle_gateway_execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_accounts_for_markers_and_escaped_keys() {
+        let mut raw = json!({"reporting_currency":"JPY","too_large":"あ".repeat(300)});
+        for i in 0..80 {
+            raw[format!("{i}\n\"\\名")] = json!(i);
+        }
+        let result = fit_budget(raw, 512);
+        assert_eq!(result["reporting_currency"], "JPY");
+        assert_eq!(result["_budget_trimmed"], true);
+        assert!(result.to_string().len() <= 512);
+        assert!(!result.as_object().unwrap().contains_key("too_large"));
+    }
 
     #[test]
     fn resolves_exact_typed_and_embedded_template_references() {

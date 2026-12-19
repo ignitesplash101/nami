@@ -304,18 +304,48 @@ test("@smoke run, chart, theme, fullscreen, and keyboard exit", async ({ page })
   expectCleanNetworkPolicy(api);
 });
 
-test("phone scenario strip can reach and select Custom", async ({ page }) => {
+test("phone scenarios including Custom fit without horizontal scrolling", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 });
   const api = await installApiMocks(page);
   await page.goto("/");
 
   const custom = page.getByRole("radio", { name: "Custom" });
-  await custom.scrollIntoViewIfNeeded();
-  await expect(custom).toBeInViewport();
+  await expect(custom).toBeInViewport({ ratio: 1 });
   await custom.click();
   await expect(custom).toHaveAttribute("aria-checked", "true");
   const strip = page.getByRole("radiogroup", { name: "Example scenarios" });
-  expect(await strip.evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
+  expect(await strip.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  for (const option of await strip.getByRole("radio").all()) {
+    await expect(option).toBeInViewport({ ratio: 1 });
+  }
+  expectCleanNetworkPolicy(api);
+});
+
+test("overview opens positions by keyboard and loads factor data on demand", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setPersistedTheme(page, "dark");
+  const api = await installApiMocks(page, { admin: true, richSyntheticBook: true });
+  let profileCalls = 0;
+  page.on("request", (request) => {
+    if (/\/api\/portfolios\/profile(?:-stream)?$/.test(request.url())) profileCalls += 1;
+  });
+  await page.goto("/?view=book");
+  const bridge = page.getByRole("group", { name: "Daily move attribution bridge" });
+  const first = bridge.getByRole("button").first();
+  await expect(first).toBeVisible();
+  await first.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "Close position inspector" })).toBeVisible();
+  const details = page.locator(".overview-secondary-details");
+  await expect(details.locator(".overview-secondary-body")).toHaveCount(0);
+  expect(profileCalls).toBe(0);
+  const toggle = details.locator("summary");
+  await toggle.click();
+  await expect.poll(() => profileCalls).toBe(1);
+  await toggle.click();
+  await toggle.click();
+  await expect(details.locator(".overview-secondary-body")).toBeVisible();
+  expect(profileCalls).toBe(1);
   expectCleanNetworkPolicy(api);
 });
 

@@ -1,6 +1,5 @@
-import { Suspense, lazy, useEffect, useRef } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { useLanguage } from "../i18n";
-import { KnowYourBook } from "../KnowYourBook";
 import type { AdminWealthDashboardProps } from "./AdminWealthDashboard";
 import type { CustomStressPackSpec } from "./StressPackBody";
 import type {
@@ -15,11 +14,16 @@ import type {
   UnifiedPortfolioSelector
 } from "../types";
 
+const KnowYourBook = lazy(() =>
+  import("../KnowYourBook").then((m) => ({ default: m.KnowYourBook }))
+);
 const AdminWealthDashboard = lazy(() =>
   import("./AdminWealthDashboard").then((m) => ({ default: m.AdminWealthDashboard }))
 );
 
 export function BookArea({
+  active = true,
+  ready = true,
   selectedPortfolio,
   savedPortfolio,
   isCustomBook,
@@ -49,6 +53,8 @@ export function BookArea({
   samplePortfolios = [],
   onForbidden
 }: {
+  active?: boolean;
+  ready?: boolean;
   selectedPortfolio?: SamplePortfolio;
   savedPortfolio?: SavedPortfolioRecord | null;
   isCustomBook: boolean;
@@ -115,8 +121,9 @@ export function BookArea({
         ? customBenchmark?.trim() || null
         : selectedPortfolio?.benchmark ?? null;
 
-  // Seamless UX: auto-load Book profile the first time the user lands on Your book
-  // (or switches books / edits custom holdings while here), so they never stare at an empty shell.
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [detailsVisited, setDetailsVisited] = useState(false);
+  const showProfile = ready && active && (!adminWealth || detailsOpen);
   const customHoldingsSig = isCustomBook
     ? Object.entries(customHoldings ?? {})
         .sort(([a], [b]) => a.localeCompare(b))
@@ -132,13 +139,14 @@ export function BookArea({
         : `sample:${selectedPortfolio?.key ?? ""}`;
   const autoRequestedRef = useRef<string | null>(null);
   useEffect(() => {
-    if (unavailableReason || profile) return;
+    if (!showProfile || unavailableReason || profile) return;
     if (!activeGroup && !isCustomBook && !isSavedBook && !selectedPortfolio) return;
     if (autoRequestedRef.current === bookSig) return;
     autoRequestedRef.current = bookSig;
     onProfile();
   }, [
     bookSig,
+    showProfile,
     unavailableReason,
     profile,
     activeGroup,
@@ -148,16 +156,57 @@ export function BookArea({
     onProfile
   ]);
   const heading = headingOverride ?? t("Your book");
+  const pending = <p role="status" className="muted">{lang === "ja" ? "読み込み中…" : "Loading portfolio…"}</p>;
+  // A saved default can replace the sample during sign-in. Wait to mount its analytics.
+  if (!ready) return pending;
+  const analytics = (
+    <Suspense fallback={pending}>
+      <KnowYourBook
+        bookName={name}
+        bookDescription={description}
+        benchmark={benchmark}
+        profile={profile}
+        replay={replay}
+        stressPack={stressPack ?? null}
+        profileBusy={profileBusy}
+        replayBusy={replayBusy}
+        stressPackBusy={stressPackBusy}
+        onProfile={onProfile}
+        onReplay={onReplay}
+        onStressPack={onStressPack}
+        unavailableReason={unavailableReason}
+        factorMeta={factorMeta}
+        nav={nav}
+        currency={currency}
+        canCustomPortfolio={canCustomPortfolio}
+        onSeedFromEvent={onSeedFromEvent}
+        onSeedFromStressPack={onSeedFromStressPack}
+        onOpenOptimize={onOpenOptimize}
+        mcSelector={mcSelector}
+        mcSampleKey={!isSavedBook && !isCustomBook && !activeGroup ? selectedPortfolio?.key ?? null : null}
+        mcBaseHoldings={isCustomBook ? customHoldings : selectedPortfolio?.holdings ?? null}
+        samplePortfolios={samplePortfolios}
+        onForbidden={onForbidden}
+      />
+    </Suspense>
+  );
   return (
     <section className="book-area" aria-label={heading}>
       <h2 className="visually-hidden">{heading}</h2>
       {adminWealth ? (
-        <Suspense fallback={null}>
+        <Suspense fallback={pending}>
           <AdminWealthDashboard {...adminWealth} />
         </Suspense>
       ) : null}
       {adminWealth ? (
-        <details className="overview-secondary-details">
+        <details
+          className="overview-secondary-details"
+          onToggle={(event) => {
+            const open = event.currentTarget.open;
+            setDetailsOpen(open);
+            if (open) setDetailsVisited(true);
+          }}
+        >
           <summary className="overview-secondary-summary">
             <span>
               {lang === "ja"
@@ -168,65 +217,9 @@ export function BookArea({
               {benchmark ? `${lang === "ja" ? "ベンチマーク" : "Benchmark"}: ${benchmark}` : ""}
             </span>
           </summary>
-          <div className="overview-secondary-body">
-            <KnowYourBook
-              bookName={name}
-              bookDescription={description}
-              benchmark={benchmark}
-              profile={profile}
-              replay={replay}
-              stressPack={stressPack ?? null}
-              profileBusy={profileBusy}
-              replayBusy={replayBusy}
-              stressPackBusy={stressPackBusy ?? false}
-              onProfile={onProfile}
-              onReplay={onReplay}
-              onStressPack={onStressPack}
-              unavailableReason={unavailableReason}
-              factorMeta={factorMeta}
-              nav={nav}
-              currency={currency}
-              canCustomPortfolio={canCustomPortfolio}
-              onSeedFromEvent={onSeedFromEvent}
-              onSeedFromStressPack={onSeedFromStressPack}
-              onOpenOptimize={onOpenOptimize}
-              mcSelector={mcSelector}
-              mcSampleKey={!isSavedBook && !isCustomBook && !activeGroup ? selectedPortfolio?.key ?? null : null}
-              mcBaseHoldings={isCustomBook ? customHoldings : selectedPortfolio?.holdings ?? null}
-              samplePortfolios={samplePortfolios}
-              onForbidden={onForbidden}
-            />
-          </div>
+          {detailsVisited && <div className="overview-secondary-body">{analytics}</div>}
         </details>
-      ) : (
-        <KnowYourBook
-          bookName={name}
-          bookDescription={description}
-          benchmark={benchmark}
-          profile={profile}
-          replay={replay}
-          stressPack={stressPack ?? null}
-          profileBusy={profileBusy}
-          replayBusy={replayBusy}
-          stressPackBusy={stressPackBusy ?? false}
-          onProfile={onProfile}
-          onReplay={onReplay}
-          onStressPack={onStressPack}
-          unavailableReason={unavailableReason}
-          factorMeta={factorMeta}
-          nav={nav}
-          currency={currency}
-          canCustomPortfolio={canCustomPortfolio}
-          onSeedFromEvent={onSeedFromEvent}
-          onSeedFromStressPack={onSeedFromStressPack}
-          onOpenOptimize={onOpenOptimize}
-          mcSelector={mcSelector}
-          mcSampleKey={!isSavedBook && !isCustomBook && !activeGroup ? selectedPortfolio?.key ?? null : null}
-          mcBaseHoldings={isCustomBook ? customHoldings : selectedPortfolio?.holdings ?? null}
-          samplePortfolios={samplePortfolios}
-          onForbidden={onForbidden}
-        />
-      )}
+      ) : analytics}
     </section>
   );
 }

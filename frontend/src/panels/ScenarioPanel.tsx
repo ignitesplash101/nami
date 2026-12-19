@@ -78,7 +78,7 @@ export const ScenarioPanel = memo(function ScenarioPanel({
   const isDeterministicPreset =
     scenarioDraftMode === "sample" && presetExecutionMode === "deterministic_preset";
   const invalid = scenarioDraftMode === "custom" && !valid;
-  const runDisabled = isRunning || (!isAuto && (invalid || !scenarioText.trim()));
+  const runDisabled = !access || isRunning || (!isAuto && (invalid || !scenarioText.trim()));
   const autoChoice = "__auto__";
   const customChoice = "__custom__";
   const scenarioChoice = isAuto
@@ -124,11 +124,11 @@ export const ScenarioPanel = memo(function ScenarioPanel({
                 ? [
                     {
                       key: autoChoice,
-                      label: lang === "ja" ? "✨ AI提案（足元マクロ）" : "✨ Auto (Suggest current risk)",
+                      label: lang === "ja" ? "AIで提案" : "AI suggestion",
                       title:
                         lang === "ja"
                           ? "最新ニュースと市場環境からAIが足元の注目ストレスシナリオを提案"
-                          : "Let Gemini suggest a current near-term macro stress hypothesis from live news & market data"
+                          : "Suggest a scenario from current news and market data"
                     }
                   ]
                 : []),
@@ -147,28 +147,19 @@ export const ScenarioPanel = memo(function ScenarioPanel({
       ) : null}
       <div className="scenario-grid visitor-scenario-grid">
         <div className="scenario-text">
-          {isAuto ? (
-            <div className="wm-mtm-bar" style={{ marginBottom: 8 }}>
-              <span>
-                <strong>
-                  {lang === "ja"
-                    ? "AIが足元の注目ストレス仮説を提案します"
-                    : "AI will propose a current macro stress scenario"}
-                </strong>{" "}
-                <span className="muted">
-                  {lang === "ja"
-                    ? "— 最新ニュース・VIX・金利・為替から仮説シナリオを作成して試算します（予測ではなく仮説です。下の欄は任意）。"
-                    : "— Gemini checks live headlines, VIX, yields, and FX to draft a hypothetical stress catalyst (not a forecast). Leave blank or add an optional focus below."}
-                </span>
-              </span>
-            </div>
-          ) : null}
+          {isAuto && (
+            <p id="scenario-auto-note" className="empty-invite">
+              {lang === "ja"
+                ? "最近のニュースや金利、為替の動きをもとに、AIが仮説を立てて損益を試算します。"
+                : "AI uses recent headlines, rates and exchange rates to suggest a hypothetical shock and estimate its impact."}
+            </p>
+          )}
           <div className="scenario-text-head">
             <label htmlFor="scenario-text-input" className="scenario-text-label">
               {isAuto
                 ? lang === "ja"
-                  ? "任意の着目ポイント（空欄なら完全AIおまかせ）"
-                  : "Optional focus angle (leave blank for full AI auto)"
+                  ? "注目するテーマ（任意）"
+                  : "Focus (optional)"
                 : t("Scenario text")}{" "}
               {seededFrom ? (
                 <span className="field-note">{t("Seeded from {name}", { name: seededFrom })}</span>
@@ -190,7 +181,7 @@ export const ScenarioPanel = memo(function ScenarioPanel({
           <textarea
             id="scenario-text-input"
             aria-invalid={invalid}
-            aria-describedby={scenarioDraftMode === "custom" ? "draft-length" : undefined}
+            aria-describedby={isAuto ? "scenario-auto-note" : scenarioDraftMode === "custom" ? "draft-length" : undefined}
             ref={textareaRef}
             className="scenario-text-input"
             rows={isAuto ? 2 : undefined}
@@ -207,8 +198,8 @@ export const ScenarioPanel = memo(function ScenarioPanel({
             placeholder={
               isAuto
                 ? lang === "ja"
-                  ? "空欄のまま「AIおまかせストレス実行」を押すか、気になるテーマ（例：円高・半導体）だけ入力…"
-                  : "Leave blank to let AI decide completely, or add a brief focus (e.g. rates, JPY, tech earnings)…"
+                  ? "例：円高が半導体株に与える影響"
+                  : "For example, a stronger yen or a slowdown in chip demand"
                 : t("Describe a market shock in plain English.")
             }
           />

@@ -22,11 +22,12 @@ pub(crate) fn tool_annotations(
 
 /// Build a successful MCP `tools/call` result envelope with text summary and structured payload.
 pub(crate) fn tool_ok(summary: String, structured: Value) -> Value {
-    json!({
+    let mut result = json!({
         "content": [{ "type": "text", "text": summary }],
-        "structuredContent": structured,
         "isError": false,
-    })
+    });
+    result["structuredContent"] = structured;
+    result
 }
 
 /// Build an MCP `tools/call` error envelope (`isError: true`).

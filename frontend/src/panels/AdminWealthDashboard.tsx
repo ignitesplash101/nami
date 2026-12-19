@@ -290,6 +290,7 @@ export function AdminWealthDashboard({
   const positions = useMemo(() => valuation?.positions ?? [], [valuation?.positions]);
 
   const treemapItems = useMemo(() => {
+    if (heroChartMode !== "treemap") return [];
     if (groupBy === "position") {
       return positions
         .filter((p) => (p.reporting_market_value ?? 0) > 0)
@@ -353,12 +354,12 @@ export function AdminWealthDashboard({
             ? v.unrl / Math.max(1, v.val)
             : v.val / nav
     }));
-  }, [positions, groupBy, colorMode, ccy, valuation?.nav, showImportTags]);
+  }, [heroChartMode, positions, groupBy, colorMode, ccy, valuation?.nav, showImportTags]);
 
   const treemapRects = useMemo(() => layoutTreemap(treemapItems, 640, 230), [treemapItems]);
 
   const waterfallRows = useMemo(() => {
-    return [...positions]
+    return positions
       .filter((p) => p.daily_pnl_reporting != null && Math.abs(p.daily_pnl_reporting) > 1e-4)
       .sort((a, b) => Math.abs(b.daily_pnl_reporting ?? 0) - Math.abs(a.daily_pnl_reporting ?? 0))
       .slice(0, 10);
@@ -1100,27 +1101,29 @@ export function AdminWealthDashboard({
             </span>
             <div>
               <strong>{fmtMoney(valuation.nav, ccy)}</strong>
-              <span className={(valuation.daily_pnl ?? 0) >= 0 ? "up" : "down"}>
-                {fmtSignedMoney(valuation.daily_pnl, ccy)}{" "}
-                <small>({fmtPct(valuation.daily_return_pct, 2, true)})</small>
+              <span className={!valuation.daily_pnl ? undefined : valuation.daily_pnl > 0 ? "up" : "down"}>
+                {fmtSignedMoney(valuation.daily_pnl, ccy)}
+                {valuation.daily_return_pct != null && (
+                  <small> ({fmtPct(valuation.daily_return_pct, 2, true)})</small>
+                )}
               </span>
             </div>
-            <p className="muted">
-              {lang === "ja" ? "1営業日終値比較" : "1D close move"}:{" "}
-              {lang === "ja" ? "市場" : "Price"} {fmtSignedMoney(valuation.daily_local_pnl, ccy, true)}
-              {" · "}FX {fmtSignedMoney(valuation.daily_fx_pnl, ccy, true)}
-              {valuation.daily_cross_pnl != null && Math.abs(valuation.daily_cross_pnl) >= 1
-                ? ` · ${lang === "ja" ? "交差" : "Cross"} ${fmtSignedMoney(valuation.daily_cross_pnl, ccy, true)}`
-                : ""}
-              {valuation.total_liabilities > 0
-                ? ` · ${lang === "ja" ? "負債" : "Liabilities"} ${fmtMoney(valuation.total_liabilities, ccy, true)}`
-                : ""}
+            <p className="muted ov-move">
+              <span>{lang === "ja" ? "1営業日終値比較" : "1D close move"}</span>
+              <span>{lang === "ja" ? "市場" : "Price"} {fmtSignedMoney(valuation.daily_local_pnl, ccy, true)}</span>
+              <span>FX {fmtSignedMoney(valuation.daily_fx_pnl, ccy, true)}</span>
+              {valuation.daily_cross_pnl != null && Math.abs(valuation.daily_cross_pnl) >= 1 && (
+                <span>{lang === "ja" ? "交差" : "Cross"} {fmtSignedMoney(valuation.daily_cross_pnl, ccy, true)}</span>
+              )}
+              {valuation.total_liabilities > 0 && (
+                <span>{lang === "ja" ? "負債" : "Liabilities"} {fmtMoney(valuation.total_liabilities, ccy, true)}</span>
+              )}
             </p>
           </div>
           <dl>
             <div>
               <dt>{lang === "ja" ? "評価損益" : "Unrealized"}</dt>
-              <dd className={(valuation.unrealized_pnl ?? 0) >= 0 ? "up" : "down"}>
+              <dd className={!valuation.unrealized_pnl ? undefined : valuation.unrealized_pnl > 0 ? "up" : "down"}>
                 {valuation.unrealized_pnl != null ? fmtSignedMoney(valuation.unrealized_pnl, ccy, true) : "—"}
               </dd>
             </div>
@@ -1216,7 +1219,7 @@ export function AdminWealthDashboard({
       ) : null}
 
       {/* Admin Workspace Sub-Navigation */}
-      <div className="wm-tabs" role="tablist" aria-label="Admin wealth views" style={{ marginBottom: 14 }}>
+      <div className="wm-tabs ov-tabs" role="tablist" aria-label={lang === "ja" ? "資産の表示" : "Admin wealth views"}>
         {(
           [
             ["holdings", lang === "ja" ? "保有・MTM" : "Holdings & MTM"],
@@ -1292,8 +1295,8 @@ export function AdminWealthDashboard({
                       tickerCounts.set(tk, (tickerCounts.get(tk) ?? 0) + 1);
                     }
                     const topSum = topRows.reduce((acc, r) => acc + (r.daily_pnl_reporting ?? 0), 0);
-                    const totalPnl = valuation.daily_pnl ?? topSum;
-                    const residual = totalPnl - topSum;
+                    const totalPnl = valuation.daily_pnl;
+                    const residual = totalPnl == null ? null : totalPnl - topSum;
                     const items: Array<{ key: string; label: string; value: number; pos?: ValuedPosition; isTotal?: boolean }> =
                       topRows.map((p) => {
                         const dup = (tickerCounts.get(p.ticker.toUpperCase()) ?? 0) > 1;
@@ -1305,32 +1308,35 @@ export function AdminWealthDashboard({
                           pos: p
                         };
                       });
-                    if (Math.abs(residual) >= 1) {
+                    if (residual != null && Math.abs(residual) >= 0.01) {
                       items.push({
                         key: "__other_daily__",
-                        label: lang === "ja" ? "その他・残差" : "Other / FX",
+                        label: lang === "ja" ? "その他・残差" : "Other / residual",
                         value: residual
                       });
                     }
-                    items.push({
-                      key: "__total_daily__",
-                      label: lang === "ja" ? "合計" : "Total",
-                      value: totalPnl,
-                      isTotal: true
-                    });
-                    const maxAbs = Math.max(1, ...items.map((r) => Math.abs(r.value)));
+                    if (totalPnl != null) {
+                      items.push({
+                        key: "__total_daily__",
+                        label: lang === "ja" ? "合計" : "Total",
+                        value: totalPnl,
+                        isTotal: true
+                      });
+                    }
                     const W = 540;
-                    const rowH = 24;
-                    const H = Math.max(168, items.length * rowH + 22);
-                    const padL = 114;
-                    const padR = 90;
-                    const mid = padL + (W - padL - padR) / 2;
-                    const halfSpan = (W - padL - padR) / 2 - 6;
+                    const rowH = 30;
+                    const H = items.length * rowH + 26;
+                    const padL = 126;
+                    const padR = 92;
+                    const min = Math.min(0, ...items.map((r) => r.value));
+                    const max = Math.max(0, ...items.map((r) => r.value));
+                    const scale = (W - padL - padR) / (max - min);
+                    const mid = padL - min * scale;
                     return (
                       <svg
                         className="wm-svg"
                         viewBox={`0 0 ${W} ${H}`}
-                        role="img"
+                        role="group"
                         aria-label={lang === "ja" ? "当日損益寄与ブリッジ" : "Daily move attribution bridge"}
                       >
                         <line x1={mid} y1={8} x2={mid} y2={H - 10} stroke="var(--line-strong)" />
@@ -1339,7 +1345,7 @@ export function AdminWealthDashboard({
                         </text>
                         {items.map((item, idx) => {
                           const y = 10 + idx * rowH;
-                          const barW = Math.max(2, (Math.abs(item.value) / maxAbs) * halfSpan);
+                          const barW = Math.abs(item.value) * scale;
                           const x = item.value >= 0 ? mid : mid - barW;
                           const isSelected = Boolean(
                             item.pos &&
@@ -1359,9 +1365,20 @@ export function AdminWealthDashboard({
                           return (
                             <g
                               key={item.key}
+                              role={item.pos ? "button" : undefined}
+                              tabIndex={item.pos ? 0 : undefined}
+                              aria-label={item.pos ? `${item.label} ${fmtSignedMoney(item.value, ccy)}` : undefined}
+                              aria-pressed={item.pos ? isSelected : undefined}
+                              onKeyDown={(event) => {
+                                if (item.pos && (event.key === "Enter" || event.key === " ")) {
+                                  event.preventDefault();
+                                  openPositionInspector(item.pos);
+                                }
+                              }}
                               style={{ cursor: item.pos ? "pointer" : "default" }}
                               onClick={() => item.pos && openPositionInspector(item.pos)}
                             >
+                              <rect className="driver-hit" x={1} y={y - 5} width={W - 2} height={rowH} rx={4} fill="transparent" />
                               {item.isTotal ? (
                                 <line
                                   x1={padL}
@@ -1375,7 +1392,7 @@ export function AdminWealthDashboard({
                               <text
                                 x={padL - 8}
                                 y={y + 13}
-                                fontSize={10}
+                                fontSize={12}
                                 fontWeight={item.isTotal || isSelected ? 700 : 500}
                                 fill="var(--text)"
                                 textAnchor="end"
@@ -1384,9 +1401,9 @@ export function AdminWealthDashboard({
                               </text>
                               <rect
                                 x={x}
-                                y={y + 3}
+                                y={y + 2}
                                 width={barW}
-                                height={14}
+                                height={16}
                                 rx={3}
                                 fill={fill}
                                 opacity={item.isTotal || isSelected ? 0.95 : 0.78}
@@ -1400,7 +1417,7 @@ export function AdminWealthDashboard({
                               <text
                                 x={W - 6}
                                 y={y + 13}
-                                fontSize={10}
+                                fontSize={12}
                                 fontWeight={item.isTotal ? 700 : 500}
                                 fill={
                                   item.isTotal
@@ -1652,7 +1669,7 @@ export function AdminWealthDashboard({
                       : "Largest Holdings"}
                 </strong>
                 <span className="muted" style={{ fontSize: "0.74rem" }}>
-                  {lang === "ja" ? "選択して詳細・リスクへ" : "Click to inspect"}
+                  {lang === "ja" ? "選択して詳細・リスクへ" : "Select for details"}
                 </span>
               </div>
               <ul>
@@ -1685,11 +1702,11 @@ export function AdminWealthDashboard({
                             {p.account || p.portfolio_name} · {fmtPct(p.weight_gross, 1)}
                           </span>
                         </span>
-                        <span className={`num ${pnl >= 0 ? "up" : "down"}`}>
-                          {p.daily_pnl_reporting != null
+                        <span className={`num ${!pnl ? "" : pnl > 0 ? "up" : "down"}`}>
+                          {waterfallRows.length > 0
                             ? fmtSignedMoney(pnl, ccy, true)
                             : fmtMoney(p.reporting_market_value, ccy, true)}
-                          {p.daily_return_pct != null ? (
+                          {waterfallRows.length > 0 && p.daily_return_pct != null ? (
                             <span className="muted"> ({fmtPct(p.daily_return_pct, 1, true)})</span>
                           ) : null}
                         </span>

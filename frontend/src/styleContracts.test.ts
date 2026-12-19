@@ -59,11 +59,10 @@ describe("responsive composition contracts", () => {
     expect(app).toContain("isOpen={isMobileOrTablet && railDrawer.isOpen}");
   });
 
-  it("gives the phone scenario strip an edge affordance and scroll snapping", () => {
+  it("wraps phone scenarios into visible touch targets", () => {
     expect(scenarioPanel).toContain('className="scenario-chips-wrap"');
-    expect(styles).toMatch(/\.scenario-chips-wrap::after\s*\{/);
-    expect(styles).toMatch(/\.scenario-chips\s*\{[^}]*scroll-snap-type:\s*x\s+proximity/s);
-    expect(styles).toMatch(/\.scenario-chips\s+\.chip\s*\{[^}]*scroll-snap-align:\s*start/s);
+    expect(styles).toMatch(/\.scenario-chips\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fit/);
+    expect(styles).toMatch(/\.scenario-chips \.chip,[^{]+\{[^}]*min-height:\s*44px/);
   });
 
   it("uses an approximately 2:3 book-profile layout from 1600px", () => {

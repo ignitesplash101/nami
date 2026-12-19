@@ -9,7 +9,7 @@
 //! trajectory), metered LLM stress scenarios & adjustments, saved scenario history,
 //! generic `search`/`fetch` connectors, MCP resources, and workflow prompts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
@@ -446,6 +446,9 @@ fn request_wants_sse(headers: &HeaderMap, messages: &[Value]) -> bool {
         };
         if name == crate::mcp_gateway::GATEWAY_EXECUTE_TOOL {
             return params.get("arguments").is_some_and(|args| {
+                if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                    return false;
+                }
                 crate::mcp_gateway::execute_args_need_sse(args, LONG_RUNNING_TOOLS)
                     || crate::mcp_gateway::execute_args_need_sse(
                         args,
@@ -876,23 +879,14 @@ fn handle_initialize(
         MCP_PROTOCOL_LATEST
     };
 
-    let full_defs = tool_definitions_for_flags(
-        config.predictive_stress_enabled,
-        config.personal_wealth_enabled,
-        config.interactive_analysis_enabled,
-    );
-    let advertised_defs = advertised_tool_definitions_for_mode(config, effective_mode);
-    let total_tools = advertised_defs.len();
-    let catalog_ops = full_defs
-        .iter()
-        .filter(|d| {
-            d.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| !crate::mcp_gateway::is_gateway_tool(n))
-        })
-        .count();
-    let advertised_schema_bytes = serde_json::to_string(&advertised_defs).map_or(0, |s| s.len());
-    let full_schema_bytes = serde_json::to_string(&full_defs).map_or(0, |s| s.len());
+    let catalog = crate::mcp_gateway::catalog(config);
+    let total_tools = catalog.advertised(effective_mode).len();
+    let catalog_ops = catalog.names.len();
+    let full_schema_bytes = catalog.full_bytes;
+    let advertised_schema_bytes = match effective_mode {
+        McpToolMode::Compact => catalog.compact_bytes,
+        McpToolMode::Full => full_schema_bytes,
+    };
     let schema_token_savings_pct = if full_schema_bytes > 0
         && advertised_schema_bytes <= full_schema_bytes
     {
@@ -900,24 +894,15 @@ fn handle_initialize(
     } else {
         0.0
     };
-    let schema_fp = compute_tools_schema_fingerprint(&advertised_defs);
+    let schema_fp = catalog.fingerprint(effective_mode);
     let catalog_ver = nami_core::analysis::ANALYSIS_CATALOG_VERSION;
 
     let instructions = if effective_mode == McpToolMode::Compact {
         format!(
-            "nami is an admin-only institutional portfolio analytics, Monte Carlo simulation, \
-             stress testing, interactive charting, and optimization server running in token-efficient \
-             Search + Execute mode (2 gateway tools covering {catalog_ops} enabled operations; \
-             {schema_token_savings_pct:.1}% schema token reduction; catalog {catalog_ver}). \
-             Workflow: 1) Call `nami_search(query=..., category=...)` to discover operations, \
-             multi-step workflows, or request exact parameter schemas (`names=[...], detail='schema'`). \
-             2) Call `nami_execute(tool=..., arguments=..., output={{mode:'compact', select:[...]}})` \
-             OR chain up to 8 steps in ONE round-trip via `nami_execute(steps=[...])` using \
-             `$step_id.path` bindings and `return:false` on intermediate lookups to minimize tokens. \
-             Key zero-AI ($0) engines include `run_monte_carlo` (4 models: student_t_factor, \
-             gaussian_factor, block_bootstrap, regime_switching; rebalancing, cashflows, CRN before/after), \
-             `optimize_portfolio`, `get_mtm_valuation`, `get_risk_analytics`, `run_stress_pack`, \
-             and interactive `ask_analysis`/`compare_analyses`. Direct tool calls also remain supported. \
+            "Nami portfolio research. Search + Execute covers {catalog_ops} operations. \
+             Use nami_search(query) for intent, names for schemas. If known, call nami_execute directly. \
+             Use output.select or summary and return:false on intermediate steps. \
+             Check scope and cost before changes or paid AI. \
              Always preserve nami's framing: {DISCLAIMER_SHORT}"
         )
     } else {
@@ -1989,17 +1974,8 @@ pub(crate) fn tool_definitions_for_flags(
 pub(crate) fn advertised_tool_definitions_for_mode(
     config: &nami_core::config::Config,
     mode: McpToolMode,
-) -> Vec<Value> {
-    match mode {
-        McpToolMode::Compact => {
-            crate::mcp_gateway::gateway_tool_definitions(config.interactive_analysis_enabled)
-        }
-        McpToolMode::Full => tool_definitions_for_flags(
-            config.predictive_stress_enabled,
-            config.personal_wealth_enabled,
-            config.interactive_analysis_enabled,
-        ),
-    }
+) -> &'static [Value] {
+    crate::mcp_gateway::catalog(config).advertised(mode)
 }
 
 fn handle_tools_list(
@@ -2547,6 +2523,43 @@ async fn resolve_mcp_portfolio_full(
     })
 }
 
+// Discovery and plan previews perform no portfolio operation. A slow audit
+// store should not stall either. Every operation itself still awaits its audit.
+const MAX_DISCOVERY_WRITES: u32 = 16;
+static DISCOVERY_WRITES: Semaphore = Semaphore::const_new(MAX_DISCOVERY_WRITES as usize);
+
+async fn submit_discovery_audit(
+    slots: &'static Semaphore,
+    write: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    use futures_util::FutureExt;
+
+    let Ok(slot) = slots.try_acquire() else {
+        // Backpressure keeps the number of detached writes bounded without dropping entries.
+        return write.await;
+    };
+    let mut write = Box::pin(write);
+    if write.as_mut().now_or_never().is_none() {
+        tokio::spawn(async move {
+            write.await;
+            drop(slot);
+        });
+    }
+}
+
+/// Called once after the HTTP listener has drained in-flight requests.
+pub async fn drain_discovery_audits() {
+    if tokio::time::timeout(
+        Duration::from_secs(5),
+        DISCOVERY_WRITES.acquire_many(MAX_DISCOVERY_WRITES),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("Timed out draining pending MCP discovery audit writes");
+    }
+}
+
 async fn handle_tools_call(
     state: &AppState,
     ctx: &RequestContext,
@@ -2557,66 +2570,36 @@ async fn handle_tools_call(
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return Err((JSONRPC_INVALID_PARAMS, "Missing tool 'name'.".to_string()));
     };
-    let args_val = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let Some(args) = args_val.as_object() else {
-        return Err((
-            JSONRPC_INVALID_PARAMS,
-            "Tool 'arguments' must be a JSON object.".to_string(),
-        ));
+    let empty_args = Map::new();
+    let args = match params.get("arguments") {
+        None => &empty_args,
+        Some(Value::Object(args)) => args,
+        Some(_) => {
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                "Tool 'arguments' must be a JSON object.".to_string(),
+            ))
+        }
     };
 
-    if name == crate::mcp_gateway::GATEWAY_SEARCH_TOOL {
-        let underlying = underlying_tool_definitions_for_flags(
-            state.config.predictive_stress_enabled,
-            state.config.personal_wealth_enabled,
-            state.config.interactive_analysis_enabled,
-        );
-        let resources = static_resource_definitions_for(
-            state.config.personal_wealth_enabled,
-            state.config.interactive_analysis_enabled,
-            origin,
-        );
-        let resp = crate::mcp_gateway::handle_gateway_search(
-            state,
-            caller,
-            origin,
-            args,
-            &underlying,
-            &resources,
-        );
-        let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
-        state
-            .audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx))
-            .await;
-        return Ok(resp);
-    }
-
     if name == crate::mcp_gateway::GATEWAY_EXECUTE_TOOL {
-        let underlying = underlying_tool_definitions_for_flags(
-            state.config.predictive_stress_enabled,
-            state.config.personal_wealth_enabled,
-            state.config.interactive_analysis_enabled,
-        );
-        let known_names: HashSet<String> = underlying
-            .iter()
-            .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_string))
-            .collect();
+        let known_names = &crate::mcp_gateway::catalog(&state.config).names;
         let resp = Box::pin(crate::mcp_gateway::handle_gateway_execute(
             state,
             ctx,
             caller,
             origin,
             args,
-            &known_names,
+            known_names,
         ))
         .await;
         let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
-        state
-            .audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx))
-            .await;
+        let audit = state.audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx));
+        if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+            submit_discovery_audit(&DISCOVERY_WRITES, audit).await;
+        } else {
+            audit.await;
+        }
         return Ok(resp);
     }
 
@@ -2635,24 +2618,11 @@ pub(crate) async fn dispatch_single_tool(
     args: &Map<String, Value>,
 ) -> Result<Value, (i64, String)> {
     if name == crate::mcp_gateway::GATEWAY_SEARCH_TOOL {
-        let underlying = underlying_tool_definitions_for_flags(
-            state.config.predictive_stress_enabled,
-            state.config.personal_wealth_enabled,
-            state.config.interactive_analysis_enabled,
-        );
-        let resources = static_resource_definitions_for(
-            state.config.personal_wealth_enabled,
-            state.config.interactive_analysis_enabled,
-            origin,
-        );
-        return Ok(crate::mcp_gateway::handle_gateway_search(
-            state,
-            caller,
-            origin,
-            args,
-            &underlying,
-            &resources,
-        ));
+        let resp = crate::mcp_gateway::handle_gateway_search(state, caller, origin, args);
+        let audit_target = format!("{}:{}:{}", caller.auth_method, caller.client_id, name);
+        let audit = state.audit("mcp.tool_call", "mcp_tool", Some(audit_target), Some(ctx));
+        submit_discovery_audit(&DISCOVERY_WRITES, audit).await;
+        return Ok(resp);
     }
 
     if crate::mcp_personal_wealth::is_personal_wealth_tool(name) {
@@ -5532,7 +5502,7 @@ fn static_resource_definitions() -> Vec<Value> {
     all
 }
 
-fn static_resource_definitions_for(
+pub(crate) fn static_resource_definitions_for(
     personal_wealth_enabled: bool,
     interactive_analysis_enabled: bool,
     origin: &str,
@@ -5912,6 +5882,32 @@ fn handle_prompts_get_for_flags(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn slow_discovery_audits_are_bounded_and_drain_without_loss() {
+        use futures_util::FutureExt;
+        use tokio::sync::oneshot;
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let (release, blocked) = oneshot::channel();
+        let (sent, written) = oneshot::channel();
+        submit_discovery_audit(&SLOTS, async move {
+            blocked.await.unwrap();
+            sent.send(()).unwrap();
+        })
+        .now_or_never()
+        .expect("first write is detached");
+        assert_eq!(SLOTS.available_permits(), 0);
+        let (resume, second) = oneshot::channel();
+        let mut overflow = Box::pin(submit_discovery_audit(&SLOTS, async move {
+            second.await.unwrap();
+        }));
+        assert!(overflow.as_mut().now_or_never().is_none());
+        resume.send(()).unwrap();
+        overflow.await;
+        release.send(()).unwrap();
+        let _drained = SLOTS.acquire().await.unwrap();
+        written.await.unwrap();
+    }
+
     #[test]
     fn tool_catalog_has_unique_names_and_valid_schemas() {
         let tools = tool_definitions();
@@ -6009,6 +6005,9 @@ mod tests {
         })];
         assert!(request_wants_sse(&headers, &long_msg));
         assert!(request_wants_sse(&headers, &mc_via_exec));
+        let mut preview = mc_via_exec.clone();
+        preview[0]["params"]["arguments"]["dry_run"] = json!(true);
+        assert!(!request_wants_sse(&headers, &preview));
         assert!(!request_wants_sse(&headers, &fast_msg));
 
         let mut json_only = HeaderMap::new();

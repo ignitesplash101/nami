@@ -2112,14 +2112,10 @@ pub async fn dispatch_interactive_analysis_tool(
                     &state.config,
                     state.config.mcp_tool_mode,
                 );
-                let catalog_ops = crate::mcp::underlying_tool_definitions_for_flags(
-                    state.config.predictive_stress_enabled,
-                    state.config.personal_wealth_enabled,
-                    state.config.interactive_analysis_enabled,
-                )
-                .len();
+                let catalog = crate::mcp_gateway::catalog(&state.config);
+                let catalog_ops = catalog.names.len();
                 let live_count = advertised_defs.len();
-                let schema_fp = crate::mcp::compute_tools_schema_fingerprint(&advertised_defs);
+                let schema_fp = catalog.fingerprint(state.config.mcp_tool_mode);
                 let build_rev = std::env::var("K_REVISION")
                     .or_else(|_| std::env::var("NAMI_BUILD_SHA"))
                     .unwrap_or_else(|_| "local-dev".to_string());

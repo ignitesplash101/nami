@@ -190,13 +190,14 @@ impl AppState {
     }
 
     /// Best-effort append to the Firestore audit trail (never fails the caller).
-    pub async fn audit(
+    pub fn audit(
         &self,
         action: &str,
         target_type: &str,
         target_id: Option<String>,
         ctx: Option<&RequestContext>,
-    ) {
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let store = Arc::clone(&self.store);
         let entry = AuditEntry {
             action: action.to_string(),
             target_type: target_type.to_string(),
@@ -205,8 +206,10 @@ impl AppState {
             ip_hash: ctx.map(|c| c.ip_hash.clone()),
             at: Utc::now(),
         };
-        if let Err(err) = self.store.write_audit(&entry).await {
-            tracing::warn!("Audit write failed for action '{action}' (continuing): {err}");
+        async move {
+            if let Err(err) = store.write_audit(&entry).await {
+                tracing::warn!(action = %entry.action, "Audit write failed (continuing): {err}");
+            }
         }
     }
 

@@ -2,6 +2,12 @@
 // while allowing a strict `script-src 'self'` Content-Security-Policy (no inline scripts).
 // Keep the two hex values in sync with --bg in src/styles.css and THEME_COLORS in src/theme.ts.
 (function () {
+  // Let the interface paint with local fallbacks while the optional fonts load.
+  document.addEventListener("load", function activateFonts(event) {
+    if (event.target.id !== "typefaces") return;
+    document.removeEventListener("load", activateFonts, true);
+    event.target.media = "all";
+  }, true);
   try {
     var t = localStorage.getItem("nami-theme");
     if (t !== "light" && t !== "dark") {

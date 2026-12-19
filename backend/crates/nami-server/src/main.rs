@@ -100,13 +100,14 @@ async fn main() {
     emit_json_log("INFO", "nami.server", "nami-server listening", Some(extra));
 
     let router = build_router(state);
-    if let Err(err) = axum::serve(
+    let result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
-    .await
-    {
+    .await;
+    nami_server::mcp::drain_discovery_audits().await;
+    if let Err(err) = result {
         emit_json_log(
             "ERROR",
             "nami.server",
