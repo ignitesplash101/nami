@@ -2371,7 +2371,7 @@ pub struct ImportedPositionCandidate {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReconciliationDiffEntry {
-    pub change_kind: String, // "added" | "removed" | "quantity_changed" | "valuation_changed" | "duplicate_skipped" | "unchanged"
+    pub change_kind: String, // "added" | "removed" | "quantity_changed" | "valuation_changed" | "cost_changed" | "duplicate_skipped" | "ambiguous_skipped"
     pub match_key: String,
     pub existing_position_id: Option<String>,
     pub ticker: String,
@@ -2397,6 +2397,8 @@ pub struct ReconciliationReport {
     pub changed_count: usize,
     pub unchanged_count: usize,
     pub duplicate_skipped_count: usize,
+    #[serde(default)]
+    pub ambiguous_skipped_count: usize,
     pub warnings: Vec<String>,
     pub diffs: Vec<ReconciliationDiffEntry>,
     pub proposed_positions: Vec<PositionRecord>,

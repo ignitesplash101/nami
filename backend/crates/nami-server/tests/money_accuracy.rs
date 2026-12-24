@@ -275,7 +275,13 @@ async fn what_if_actions_do_what_they_say_or_fail() {
     )
     .await;
     close(num(&bought["before"]["nav"]), 100_000.0);
-    close(num(&bought["nav_delta"]), 10.0 * price);
+    close(num(&bought["nav_delta"]), 0.0);
+    close(num(&bought["cash_delta"]), -10.0 * price);
+    assert!(
+        bought["notes"][0].as_str().unwrap().contains("borrowed"),
+        "{}",
+        bought["notes"]
+    );
 
     let (_, shocked) = simulate(
         sample,
@@ -303,7 +309,8 @@ async fn what_if_actions_do_what_they_say_or_fail() {
         json!({"type":"set_weight","ticker":"TLT","weight":0.2}),
     )
     .await;
-    close(num(&opened["nav_delta"]), 0.2 * nav);
+    close(num(&opened["nav_delta"]), 0.0);
+    close(num(&opened["cash_delta"]), -0.2 * nav);
     let (_, rebalanced) = simulate(
         book.clone(),
         json!({"type":"rebalance_to_target","target_weights":{"AAPL":0.5,"SPY":0.5}}),
@@ -480,4 +487,144 @@ async fn ask_runs_the_stress_the_user_stated() {
     assert_eq!(run["reporting_currency"], "USD");
     assert_eq!(num(&run["nav_reporting"]), 100_000.0);
     assert_eq!(yen["reporting_currency"], "JPY");
+}
+
+/// Selling once dropped every hand-valued holding, and the money from a sale went nowhere.
+#[tokio::test]
+async fn what_if_trades_move_money_between_holdings_and_cash() {
+    let c = Client::new().await;
+    let loan = json!({"position_id": "loan", "instrument_name": "Loan", "asset_class": "liability",
+        "input_mode": "manual_valuation", "is_liability": true, "currency": "USD",
+        "manual_market_value": 500.0, "valuation_method": "manual_total"});
+    let house = json!({"position_id": "house", "instrument_name": "House", "asset_class": "manual_asset",
+        "input_mode": "manual_valuation", "currency": "USD",
+        "manual_market_value": 9000.0, "valuation_method": "manual_total"});
+    let cash = json!({"position_id": "cash", "instrument_name": "Cash", "asset_class": "cash",
+        "input_mode": "monetary_balance", "currency": "USD", "quantity": 50.0,
+        "valuation_method": "cash_par"});
+    let msft = json!({"position_id": "ms", "ticker": "MSFT", "quantity": 4.0});
+    let id = c
+        .save(
+            "Household",
+            json!({"positions": [aapl(10.0), msft, cash, loan, house]}),
+        )
+        .await;
+    let nav = c.nav(&id).await;
+    let one = c.save("One", json!({"positions": [aapl(1.0)]})).await;
+    let price = c.nav(&one).await;
+    let send = |action: Value| {
+        let (c, id) = (&c, &id);
+        async move {
+            c.send(
+                Method::POST,
+                "/api/what-if/simulate",
+                json!({"selector": {"portfolio_id": id}, "actions": [action]}),
+            )
+            .await
+        }
+    };
+    let value = |sim: &Value, name: &str| -> f64 {
+        sim["after"]["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["ticker"] == name || p["instrument_name"] == name)
+            .map(|p| num(&p["reporting_market_value"]))
+            .sum()
+    };
+
+    let (_, sold) = send(json!({"type": "sell_shares", "ticker": "AAPL", "shares": 4})).await;
+    close(num(&sold["after"]["nav"]), nav);
+    close(num(&sold["cash_delta"]), 4.0 * price);
+    close(value(&sold, "AAPL"), 6.0 * price);
+    close(value(&sold, "House"), 9000.0);
+    close(num(&sold["after"]["total_liabilities"]), 500.0);
+    assert_eq!(sold["notes"], json!([]));
+
+    // A stated price decides what the sale brings in, not what the rest is worth.
+    let (_, above) = send(json!({"type": "sell_shares", "ticker": "AAPL", "shares": 4,
+        "price_local": 2.0 * price}))
+    .await;
+    close(num(&above["nav_delta"]), 4.0 * price);
+    close(value(&above, "AAPL"), 6.0 * price);
+
+    let (_, set) = send(json!({"type": "set_weight", "ticker": "AAPL", "weight": 0.1})).await;
+    close(num(&set["after"]["nav"]), nav);
+    close(value(&set, "AAPL"), 0.1 * nav);
+
+    // Targets cover the traded holdings and cash, so the house and the loan stay put.
+    let (_, target) = send(json!({"type": "rebalance_to_target",
+        "target_weights": {"AAPL": 0.25, "SPY": 0.5}}))
+    .await;
+    let traded = nav - 9000.0 + 500.0;
+    close(num(&target["after"]["nav"]), nav);
+    close(value(&target, "AAPL"), 0.25 * traded);
+    close(value(&target, "SPY"), 0.5 * traded);
+    close(value(&target, "MSFT"), 0.0);
+    close(num(&target["after"]["cash_balance"]), 0.25 * traded);
+
+    // A price move changes the holding's size, not whether its risk is modeled.
+    let (_, moved) =
+        send(json!({"type": "price_shock", "ticker": "AAPL", "pct_change": -0.2})).await;
+    close(num(&moved["nav_delta"]), -2.0 * price);
+    assert!(num(&moved["after"]["risk_weights"]["AAPL"]) > 0.0);
+
+    for bad in [
+        json!({"type": "sell_shares", "ticker": "AAPL", "shares": 11}),
+        json!({"type": "sell_shares", "ticker": "AAPL", "shares": -1}),
+        json!({"type": "price_shock", "ticker": "AAPL", "pct_change": -20}),
+        json!({"type": "fx_override", "currency": "JPY", "rate_to_reporting": 0}),
+    ] {
+        let (status, reply) = send(bad).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn importing_an_updated_quantity_replaces_the_old_one() {
+    let c = Client::new().await;
+    let id = c
+        .save(
+            "Imported",
+            json!({
+                "reporting_currency": "JPY",
+                "positions": [{"position_id": "stock", "ticker": "AAPL", "quantity": 10.0}],
+            }),
+        )
+        .await;
+    let ten = c.nav(&id).await;
+    let import = |text: &str, extra: Value| {
+        let mut body =
+            json!({"portfolio_id": id, "provider": "csv", "raw_text": text, "dry_run": false});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let report = c
+        .post("/api/reconcile", import("AAPL,12\nBAD,abc", json!({})))
+        .await;
+    assert_eq!(report["changed_count"], 1);
+    assert_eq!(report["added_count"], 0);
+    assert!(report["warnings"].to_string().contains("BAD"), "{report}");
+    close(c.nav(&id).await, ten * 1.2);
+
+    // A new row without a currency is priced in its own, not in the reporting currency.
+    c.post("/api/reconcile", import("MSFT,1", json!({}))).await;
+    let valued = c
+        .post("/api/valuation/mtm", json!({"portfolio_id": id}))
+        .await;
+    let msft = valued["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["ticker"] == "MSFT")
+        .unwrap()
+        .clone();
+    assert_eq!(msft["original_currency"], "USD");
+
+    let gone = json!({"mark_missing_removed": true, "confirm_remove_missing": true});
+    let report = c.post("/api/reconcile", import("MSFT,1", gone)).await;
+    assert_eq!(report["removed_count"], 1);
+    assert_eq!(report["proposed_positions"].as_array().unwrap().len(), 1);
 }

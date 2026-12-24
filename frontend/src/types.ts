@@ -1958,7 +1958,8 @@ export type WhatIfAction =
   | { type: "set_weight"; ticker: string; weight: number }
   | { type: "cashflow"; amount_reporting: number; currency?: string | null }
   | { type: "fx_override"; currency: string; rate_to_reporting: number }
-  | { type: "price_shock"; ticker: string; pct_change: number };
+  | { type: "price_shock"; ticker: string; pct_change: number }
+  | { type: "rebalance_to_target"; target_weights: Record<string, number> };
 
 export interface WhatIfSimulationResponse {
   scope_label: string;
@@ -1972,6 +1973,7 @@ export interface WhatIfSimulationResponse {
   worst_stress_before?: number | null;
   worst_stress_after?: number | null;
   applied_actions: number;
+  notes?: string[];
 }
 
 export interface WhatIfScenarioRecord {
@@ -2004,6 +2006,7 @@ export interface ReconciliationReport {
   changed_count: number;
   unchanged_count: number;
   duplicate_skipped_count: number;
+  ambiguous_skipped_count?: number;
   warnings: string[];
   diffs: Array<{
     change_kind: string;

@@ -2091,6 +2091,7 @@ const SELECTOR_ARGUMENTS: &[&str] = &[
 /// Arguments the handlers read but the schemas leave out to stay small.
 fn unlisted_arguments(tool: &str) -> &'static [&'static str] {
     match tool {
+        "run_predictive_stress_baseline" | "replay_predictive_stress" => &["batch_size"],
         "create_portfolio" | "update_portfolio" => &[
             "portfolio_role",
             "account",
@@ -2138,6 +2139,13 @@ pub(crate) fn check_known_arguments(tool: &str, args: &Map<String, Value>) -> Re
             keys.extend(unlisted_arguments(name).iter().map(|k| k.to_string()));
             out.insert(name.to_string(), keys);
         }
+        for def in crate::mcp_predictive_stress::predictive_stress_tool_definitions(true) {
+            if let Some(name) = def["name"].as_str() {
+                let mut keys = names(&def);
+                keys.extend(unlisted_arguments(name).iter().map(|k| k.to_string()));
+                out.insert(name.to_string(), keys);
+            }
+        }
         // The chart widget reuses one argument set across the analysis tools.
         let analysis = crate::mcp_analysis::interactive_analysis_tool_definitions();
         let shared: BTreeSet<String> = analysis.iter().flat_map(names).collect();
@@ -2174,6 +2182,7 @@ fn check_action(tool: &str, args: &Map<String, Value>) -> Result<(), String> {
     let tools = ACTIONS.get_or_init(|| {
         tool_definitions()
             .iter()
+            .chain(&crate::mcp_predictive_stress::predictive_stress_tool_definitions(true))
             .filter_map(|def| {
                 let schema = &def["inputSchema"];
                 let actions = schema["properties"]["action"]["enum"]
@@ -2248,7 +2257,7 @@ fn opt_usize(args: &Map<String, Value>, key: &str) -> Result<Option<usize>, Stri
     }
 }
 
-fn opt_date(args: &Map<String, Value>, key: &str) -> Result<Option<NaiveDate>, String> {
+pub(crate) fn opt_date(args: &Map<String, Value>, key: &str) -> Result<Option<NaiveDate>, String> {
     let Some(raw) = opt_str(args, key) else {
         return Ok(None);
     };

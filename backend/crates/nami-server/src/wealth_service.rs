@@ -5,7 +5,7 @@
 //! financial math, valuation, aggregation, tag filtering, optimization, or reconciliation
 //! logic. Both call these canonical functions over the same persistence store and engines.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{NaiveDate, Utc};
 use indexmap::IndexMap;
@@ -31,12 +31,14 @@ use nami_core::wealth::{
     PerformanceAnalyticsResponse, PortfolioGroupKind, PortfolioGroupRecord, PortfolioRole,
     PortfolioValuationResponse, PositionInputMode, PositionRecord, ProxyTradeMapping,
     ReconciliationReport, ReverseStressRequest, ReverseStressResponse, RiskAnalyticsResponse,
-    ShareRoundingMode, SyncProviderKind, TagCategory, TagFilterExpr, TagOverlapMode, TagRuleRecord,
-    TransactionRecord, UnifiedPortfolioSelector, ValuationMethod, WhatIfAction,
+    RiskProxyConfig, RiskProxyMode, ShareRoundingMode, SyncProviderKind, TagCategory,
+    TagFilterExpr, TagOverlapMode, TagRuleRecord, TransactionRecord, UnifiedPortfolioSelector,
+    ValuationMethod, WhatIfAction,
 };
 use nami_data::{
     cross_fx_rate, evaluate_positions_mtm, parse_delimited_import,
-    reconcile_positions_with_catalog, MtmOptions, PositionContext, SUPPORTED_CURRENCIES,
+    reconcile_positions_with_catalog, MtmOptions, PositionContext, ReconcileOptions,
+    SUPPORTED_CURRENCIES,
 };
 use nami_llm::{
     compute_book_reverse_stress, compute_book_risk_analytics, compute_stress_pack_as_of,
@@ -1432,7 +1434,7 @@ pub async fn evaluate_selector_mtm_with_nav(
         .collect();
     let scoped_txs: Vec<TransactionRecord> = transactions
         .into_iter()
-        .filter(|t| member_set.is_empty() || member_set.contains(t.portfolio_id.as_str()))
+        .filter(|t| member_set.contains(t.portfolio_id.as_str()))
         .collect();
 
     let live_as_of = latest_market_date();
@@ -2343,7 +2345,7 @@ pub async fn compute_selector_performance(
         .collect();
     let mut scoped_txs: Vec<TransactionRecord> = all_txs
         .into_iter()
-        .filter(|t| member_set.is_empty() || member_set.contains(t.portfolio_id.as_str()))
+        .filter(|t| member_set.contains(t.portfolio_id.as_str()))
         .collect();
 
     let mut nav_obs: Vec<(NaiveDate, f64)> = Vec::new();
@@ -2516,7 +2518,7 @@ pub async fn compute_selector_performance(
     }
     if resp.mwr_xirr.is_none() {
         prereqs.push(
-            "XIRR (money-weighted return) requires >= 2 dated NAV points and positive start/end NAV with recorded external cash flows."
+            "XIRR (money-weighted return) requires at least 30 days between the first and last dated NAV, positive start/end NAV, and recorded external cash flows."
                 .to_string(),
         );
     }
@@ -3518,6 +3520,64 @@ pub struct WhatIfSimulationResponse {
     pub worst_stress_before: Option<f64>,
     pub worst_stress_after: Option<f64>,
     pub applied_actions: usize,
+    /// Things to know before reading the result, such as trades that need borrowed cash.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+fn check_what_if_action(action: &WhatIfAction) -> std::result::Result<(), ApiError> {
+    let positive = |name: &str, v: f64| {
+        if v.is_finite() && v > 0.0 {
+            Ok(())
+        } else {
+            Err(ApiError::unprocessable(format!(
+                "'{name}' must be a number above zero."
+            )))
+        }
+    };
+    let finite = |name: &str, v: f64| {
+        if v.is_finite() {
+            Ok(())
+        } else {
+            Err(ApiError::unprocessable(format!(
+                "'{name}' must be a number."
+            )))
+        }
+    };
+    match action {
+        WhatIfAction::BuyShares {
+            shares,
+            price_local,
+            ..
+        }
+        | WhatIfAction::SellShares {
+            shares,
+            price_local,
+            ..
+        } => {
+            positive("shares", *shares)?;
+            price_local.map_or(Ok(()), |px| positive("price_local", px))
+        }
+        WhatIfAction::SetWeight { weight, .. } => finite("weight", *weight),
+        WhatIfAction::Cashflow {
+            amount_reporting, ..
+        } => finite("amount_reporting", *amount_reporting),
+        WhatIfAction::FxOverride {
+            rate_to_reporting, ..
+        } => positive("rate_to_reporting", *rate_to_reporting),
+        WhatIfAction::PriceShock { pct_change, .. } => {
+            finite("pct_change", *pct_change)?;
+            if *pct_change < -1.0 {
+                return Err(ApiError::unprocessable(
+                    "'pct_change' is a fraction (-0.2 for a 20% fall) and cannot be below -1.",
+                ));
+            }
+            Ok(())
+        }
+        WhatIfAction::RebalanceToTarget { target_weights } => target_weights
+            .values()
+            .try_for_each(|w| finite("target_weights", *w)),
+    }
 }
 
 /// Holdings being edited by a What-If run, always in shares so that every action
@@ -3596,19 +3656,172 @@ impl WhatIfBook<'_> {
         Ok(lots)
     }
 
-    /// Value of one unit in the reporting currency; an error when no price or FX rate exists.
-    async fn unit_value(&self, mut position: PositionRecord) -> std::result::Result<f64, ApiError> {
+    /// One unit valued in the reporting currency, and its local price when it has one. An
+    /// error when no price or FX rate exists.
+    async fn price_unit(
+        &self,
+        mut position: PositionRecord,
+    ) -> std::result::Result<(f64, Option<f64>), ApiError> {
         position.quantity = 1.0;
         let name = position.ticker.clone();
         self.value_items(&[Self::context(position)])
             .await?
             .positions
             .first()
-            .and_then(|p| p.reporting_market_value)
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .and_then(|p| Some((p.reporting_market_value?, p.current_price_local)))
+            .filter(|(v, _)| v.is_finite() && *v > 0.0)
             .ok_or_else(|| {
                 ApiError::unprocessable(format!("No price or FX rate is available for '{name}'."))
             })
+    }
+
+    async fn unit_value(&self, position: PositionRecord) -> std::result::Result<f64, ApiError> {
+        Ok(self.price_unit(position).await?.0)
+    }
+
+    fn cash_lot(&self, ccy: &str) -> Option<usize> {
+        self.items.iter().position(|c| {
+            c.position.asset_class == AssetClass::Cash
+                && !c.position.is_liability
+                && c.position.currency.eq_ignore_ascii_case(ccy)
+        })
+    }
+
+    async fn add_cash(
+        &mut self,
+        ccy: &str,
+        amount_reporting: f64,
+    ) -> std::result::Result<(), ApiError> {
+        let mut cash = simulated_position(&format!("CASH:{ccy}"), 0.0);
+        cash.currency = ccy.to_string();
+        cash.asset_class = AssetClass::Cash;
+        cash.input_mode = PositionInputMode::MonetaryBalance;
+        cash.valuation_method = ValuationMethod::CashPar;
+        let local = amount_reporting / self.unit_value(cash.clone()).await?;
+        match self.cash_lot(ccy) {
+            Some(at) => self.items[at].position.quantity += local,
+            None => {
+                cash.quantity = local;
+                self.push(cash);
+            }
+        }
+        Ok(())
+    }
+
+    /// Trades are paid from cash and pay into it: in the currency the holding trades in when
+    /// the book has such cash, else in the reporting currency.
+    async fn settle(
+        &mut self,
+        traded_in: &str,
+        amount_reporting: f64,
+    ) -> std::result::Result<(), ApiError> {
+        let ccy = match self.cash_lot(traded_in) {
+            Some(_) => traded_in.to_ascii_uppercase(),
+            None => self.opts.reporting_currency.clone(),
+        };
+        self.add_cash(&ccy, amount_reporting).await
+    }
+
+    async fn buy(
+        &mut self,
+        ticker: &str,
+        shares: f64,
+        price_local: Option<f64>,
+        currency: Option<&str>,
+    ) -> std::result::Result<(), ApiError> {
+        let held = self.lots(ticker).first().copied();
+        let mut unit = match held {
+            Some(at) => self.items[at].position.clone(),
+            None => {
+                let mut p = simulated_position(ticker, 1.0);
+                if let Some(ccy) = currency {
+                    p.currency = ccy.trim().to_ascii_uppercase();
+                }
+                p
+            }
+        };
+        let cost = match (self.price_unit(unit.clone()).await, price_local) {
+            (Ok((value, Some(market))), Some(paid)) if market > 0.0 => value * paid / market,
+            (Ok((value, _)), _) => value,
+            // Nothing to look up, so the stated price is also what the holding is worth.
+            (Err(_), Some(paid)) => {
+                unit.manual_price = Some(paid);
+                unit.valuation_method = ValuationMethod::ManualPrice;
+                self.unit_value(unit.clone()).await?
+            }
+            (Err(err), None) => return Err(err),
+        };
+        let traded_in = unit.currency.clone();
+        match held {
+            Some(at) => {
+                unit.quantity = self.items[at].position.quantity + shares;
+                self.items[at].position = unit;
+            }
+            None => {
+                unit.quantity = shares;
+                self.push(unit);
+            }
+        }
+        self.settle(&traded_in, -cost * shares).await
+    }
+
+    async fn sell(
+        &mut self,
+        ticker: &str,
+        shares: f64,
+        price_local: Option<f64>,
+    ) -> std::result::Result<(), ApiError> {
+        let lots = self.held_lots(ticker)?;
+        let owned: f64 = lots
+            .iter()
+            .map(|&at| self.items[at].position.quantity.max(0.0))
+            .sum();
+        if shares > owned * (1.0 + 1e-9) {
+            return Err(ApiError::unprocessable(format!(
+                "Cannot sell {shares} of '{}': this selection holds {owned}.",
+                ticker.trim()
+            )));
+        }
+        let valued = self.value().await?;
+        let mut left = shares;
+        let mut proceeds: Vec<(String, f64)> = Vec::new();
+        for &at in &lots {
+            let position = &mut self.items[at].position;
+            let take = left.min(position.quantity.max(0.0));
+            if take <= 0.0 {
+                continue;
+            }
+            let lot = valued
+                .positions
+                .iter()
+                .find(|p| p.position_id == position.position_id);
+            let Some(value) = lot.and_then(|p| p.reporting_market_value) else {
+                return Err(ApiError::unprocessable(format!(
+                    "No price or FX rate is available for '{}'.",
+                    position.ticker
+                )));
+            };
+            let part = take / position.quantity;
+            let price_ratio = match (price_local, lot.and_then(|p| p.current_price_local)) {
+                (Some(px), Some(market)) if market > 0.0 => px / market,
+                _ => 1.0,
+            };
+            proceeds.push((position.currency.clone(), value * part * price_ratio));
+            position.quantity -= take;
+            if let Some(total) = position.manual_market_value.as_mut() {
+                *total *= 1.0 - part;
+            }
+            left -= take;
+        }
+        for &at in lots.iter().rev() {
+            if self.items[at].position.quantity.abs() <= 1e-12 {
+                self.items.remove(at);
+            }
+        }
+        for (ccy, amount) in proceeds {
+            self.settle(&ccy, amount).await?;
+        }
+        Ok(())
     }
 
     async fn weights_to_shares(
@@ -3657,7 +3870,7 @@ impl WhatIfBook<'_> {
     }
 
     /// Resize every lot of `ticker` so together they are worth `target`, opening the
-    /// position when it is not held.
+    /// position when it is not held. The difference is settled in cash.
     async fn set_value(&mut self, ticker: &str, target: f64) -> std::result::Result<(), ApiError> {
         let lots = self.lots(ticker);
         let held: f64 = if lots.is_empty() {
@@ -3675,6 +3888,13 @@ impl WhatIfBook<'_> {
                 })
                 .sum()
         };
+        if target == 0.0 && held.abs() <= 1e-9 {
+            return Ok(());
+        }
+        let traded_in = match lots.first() {
+            Some(&at) => self.items[at].position.currency.clone(),
+            None => simulated_position(ticker, 1.0).currency,
+        };
         if held.abs() > 1e-9 {
             let scale = target / held;
             for at in lots {
@@ -3684,7 +3904,7 @@ impl WhatIfBook<'_> {
                     *total *= scale;
                 }
             }
-            return Ok(());
+            return self.settle(&traded_in, held - target).await;
         }
         let position = match lots.first() {
             Some(&at) => self.items[at].position.clone(),
@@ -3698,6 +3918,54 @@ impl WhatIfBook<'_> {
                 ..position
             }),
         }
+        self.settle(&traded_in, -target).await
+    }
+
+    fn is_traded(position: &PositionRecord) -> bool {
+        !position.is_liability
+            && position.asset_class != AssetClass::Liability
+            && !position.asset_class.is_cash_like()
+            && !position.ticker.trim().is_empty()
+    }
+
+    /// Make the traded holdings match `weights`, measured against those holdings plus cash.
+    /// Anything not listed is sold, and what the weights leave over stays in cash.
+    async fn rebalance(
+        &mut self,
+        weights: &IndexMap<String, f64>,
+    ) -> std::result::Result<(), ApiError> {
+        let valued = self.value().await?;
+        let base: f64 = self
+            .items
+            .iter()
+            .filter(|c| Self::is_traded(&c.position) || c.position.asset_class == AssetClass::Cash)
+            .filter_map(|c| {
+                valued
+                    .positions
+                    .iter()
+                    .find(|p| p.position_id == c.position.position_id)
+                    .and_then(|p| p.reporting_market_value)
+            })
+            .sum();
+        let listed = |ticker: &str| {
+            weights
+                .keys()
+                .any(|k| k.trim().eq_ignore_ascii_case(ticker.trim()))
+        };
+        let dropped: BTreeSet<String> = self
+            .items
+            .iter()
+            .filter(|c| Self::is_traded(&c.position) && !listed(&c.position.ticker))
+            .map(|c| c.position.ticker.trim().to_ascii_uppercase())
+            .collect();
+        for ticker in dropped {
+            self.set_value(&ticker, 0.0).await?;
+        }
+        for (ticker, &weight) in weights {
+            if !ticker.trim().eq_ignore_ascii_case(CASH_TICKER) {
+                self.set_value(ticker, base * weight).await?;
+            }
+        }
         Ok(())
     }
 }
@@ -3707,6 +3975,7 @@ pub async fn simulate_what_if_actions(
     selector: &UnifiedPortfolioSelector,
     actions: &[WhatIfAction],
 ) -> std::result::Result<WhatIfSimulationResponse, ApiError> {
+    actions.iter().try_for_each(check_what_if_action)?;
     let (resolved, before) = evaluate_selector_mtm(state, selector, HashMap::new()).await?;
     let instruments = state
         .store
@@ -3748,37 +4017,14 @@ pub async fn simulate_what_if_actions(
                 price_local,
                 currency,
             } => {
-                let qty = shares.abs();
-                let at = match sim.lots(ticker).first() {
-                    Some(&at) => {
-                        sim.items[at].position.quantity += qty;
-                        at
-                    }
-                    None => {
-                        let mut p = simulated_position(ticker, qty);
-                        if let Some(ccy) = currency {
-                            p.currency = ccy.trim().to_ascii_uppercase();
-                        }
-                        sim.push(p);
-                        sim.items.len() - 1
-                    }
-                };
-                if let Some(px) = price_local {
-                    let position = &mut sim.items[at].position;
-                    position.manual_price = Some(*px);
-                    position.valuation_method = ValuationMethod::ManualPrice;
-                }
+                sim.buy(ticker, *shares, *price_local, currency.as_deref())
+                    .await?;
             }
-            WhatIfAction::SellShares { ticker, shares, .. } => {
-                let mut rem = shares.abs();
-                for at in sim.held_lots(ticker)? {
-                    let position = &mut sim.items[at].position;
-                    let take = rem.min(position.quantity.max(0.0));
-                    position.quantity = (position.quantity - take).max(0.0);
-                    rem -= take;
-                }
-                sim.items.retain(|c| c.position.quantity.abs() > 1e-12);
-            }
+            WhatIfAction::SellShares {
+                ticker,
+                shares,
+                price_local,
+            } => sim.sell(ticker, *shares, *price_local).await?,
             WhatIfAction::Cashflow {
                 amount_reporting,
                 currency,
@@ -3788,21 +4034,7 @@ pub async fn simulate_what_if_actions(
                     .unwrap_or(&before.reporting_currency)
                     .trim()
                     .to_ascii_uppercase();
-                let mut cash = simulated_position(&format!("CASH:{ccy}"), 0.0);
-                cash.currency = ccy.clone();
-                cash.asset_class = AssetClass::Cash;
-                cash.input_mode = PositionInputMode::MonetaryBalance;
-                cash.valuation_method = ValuationMethod::CashPar;
-                let local_amt = *amount_reporting / sim.unit_value(cash.clone()).await?;
-                if let Some(held) = sim.items.iter_mut().find(|c| {
-                    c.position.asset_class == AssetClass::Cash
-                        && c.position.currency.eq_ignore_ascii_case(&ccy)
-                }) {
-                    held.position.quantity += local_amt;
-                } else {
-                    cash.quantity = local_amt;
-                    sim.push(cash);
-                }
+                sim.add_cash(&ccy, *amount_reporting).await?;
             }
             WhatIfAction::FxOverride {
                 currency,
@@ -3829,6 +4061,20 @@ pub async fn simulate_what_if_actions(
                         continue;
                     };
                     if let Some(px) = vp.current_price_local {
+                        // A stated price is normally unmodeled, but this is still the same
+                        // holding, so it keeps its own risk.
+                        if position.risk_proxy.is_none()
+                            && position.valuation_method == ValuationMethod::DirectMarket
+                        {
+                            position.risk_proxy = Some(RiskProxyConfig {
+                                mode: RiskProxyMode::EtfProxy,
+                                proxy_weights: IndexMap::from([(
+                                    position.ticker.trim().to_ascii_uppercase(),
+                                    1.0,
+                                )]),
+                                ..RiskProxyConfig::default()
+                            });
+                        }
                         position.manual_price = Some((px * (1.0 + pct_change)).max(0.0));
                         position.valuation_method = ValuationMethod::ManualPrice;
                     } else if let Some(mv) = vp.local_market_value {
@@ -3838,16 +4084,23 @@ pub async fn simulate_what_if_actions(
                 }
             }
             WhatIfAction::SetWeight { ticker, weight } => {
-                sim.set_value(ticker, before.nav * weight).await?;
+                let nav = sim.value().await?.nav;
+                sim.set_value(ticker, nav * weight).await?;
             }
             WhatIfAction::RebalanceToTarget { target_weights } => {
-                for (ticker, &weight) in target_weights {
-                    sim.set_value(ticker, before.nav * weight).await?;
-                }
+                sim.rebalance(target_weights).await?;
             }
         }
     }
     let after = sim.value().await?;
+    let mut notes = Vec::new();
+    if after.cash_balance < -0.005 && after.cash_balance < before.cash_balance {
+        notes.push(format!(
+            "These trades need {:.2} {} more cash than the selection holds. The result shows it as borrowed cash; add a cashflow to pay it in instead.",
+            before.cash_balance.min(0.0) - after.cash_balance,
+            before.reporting_currency
+        ));
+    }
 
     // Optional fast risk & stress before/after comparison when risk-modeled holdings exist.
     let (risk_before_vol, worst_stress_before) =
@@ -3917,6 +4170,7 @@ pub async fn simulate_what_if_actions(
         worst_stress_before,
         worst_stress_after,
         applied_actions: actions.len(),
+        notes,
     })
 }
 
@@ -3969,13 +4223,7 @@ pub async fn run_portfolio_reconciliation(
     let mut parse_warnings: Vec<String> = Vec::new();
     if let Some(ref raw) = input.raw_text {
         if !raw.trim().is_empty() {
-            let default_ccy = rec.reporting_currency.as_deref().unwrap_or("");
-            let (parsed, warns) = parse_delimited_import(
-                raw,
-                input.provider,
-                default_ccy,
-                rec.account.as_deref().or(Some(rec.name.as_str())),
-            );
+            let (parsed, warns) = parse_delimited_import(raw, input.provider, "", None);
             parse_warnings.extend(warns);
             candidates.extend(parsed);
         }
@@ -3998,9 +4246,13 @@ pub async fn run_portfolio_reconciliation(
         &existing_positions,
         &candidates,
         &custom_instruments,
-        input.provider,
-        input.mark_missing_removed,
-        input.dry_run,
+        ReconcileOptions {
+            provider: input.provider,
+            remove_missing: input.mark_missing_removed,
+            dry_run: input.dry_run,
+            default_account: rec.account.as_deref().or(Some(rec.name.as_str())),
+            default_currency: rec.reporting_currency.as_deref(),
+        },
     );
     if !parse_warnings.is_empty() {
         report.warnings.splice(0..0, parse_warnings);

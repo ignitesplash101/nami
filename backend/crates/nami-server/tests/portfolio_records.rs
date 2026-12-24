@@ -36,6 +36,7 @@ impl Client {
         });
         let mut state = build_analysis_test_state(Arc::new(SyntheticMarket), gemini, PASSCODE);
         state.config.default_privacy_mode = private;
+        state.config.predictive_stress_enabled = true;
         state.llm_limiter = Arc::new(InMemoryRateLimiter::with_disabled(
             state.llm_limiter.spec(),
             true,
@@ -380,4 +381,34 @@ async fn private_runs_keep_the_books_name_out_of_the_stored_result() {
             assert_eq!(stored.contains("Family trust"), !hidden, "{stored:.400}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_simulation_without_anything_to_simulate_is_refused_instead_of_showing_no_risk() {
+    let c = Client::new().await;
+    let run = |args: Value| {
+        c.execute(json!({"tool": "run_predictive_stress_baseline", "arguments": args}))
+    };
+    let err = run(json!({})).await.unwrap_err();
+    assert!(err.contains("nothing to simulate"), "{err}");
+
+    let unmodeled = json!({"position_id": "x", "instrument_name": "A friend's bar",
+        "asset_class": "manual_asset", "input_mode": "manual_valuation", "currency": "USD",
+        "manual_market_value": 5000.0, "valuation_method": "manual_total"});
+    let id = c.save("Private", json!([unmodeled])).await;
+    let err = run(json!({"selector": {"portfolio_id": id}}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("can be simulated"), "{err}");
+
+    let err = run(json!({"as_of_date": "yesterday"})).await.unwrap_err();
+    assert!(
+        err.contains("as_of_date") && err.contains("YYYY-MM-DD"),
+        "{err}"
+    );
+    let err = c
+        .execute(json!({"tool": "predictive_stress_read", "arguments": {"action": "stats"}}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("list_runs"), "{err}");
 }

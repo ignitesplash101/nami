@@ -785,6 +785,11 @@ export function AdminPortfolioManager({
     );
   }, [instruments, instSearch]);
 
+  // Only what was previewed may be applied.
+  useEffect(() => {
+    setRecReport(null);
+  }, [recPortfolioId, recFormat, recRaw, recMarkMissing]);
+
   async function handleReconcile(apply: boolean) {
     if (!recPortfolioId || !recRaw.trim()) return;
     setError(null);
@@ -795,7 +800,8 @@ export function AdminPortfolioManager({
         provider: recFormat,
         raw_text: recRaw,
         dry_run: !apply,
-        mark_missing_removed: recMarkMissing
+        mark_missing_removed: recMarkMissing,
+        confirm_remove_missing: apply && recMarkMissing
       });
       setRecReport(rep);
       if (apply) {
@@ -2262,10 +2268,17 @@ export function AdminPortfolioManager({
             <button
               type="button"
               className="primary-button"
-              disabled={!recReport}
+              disabled={!recReport?.dry_run}
               onClick={() => void handleReconcile(true)}
             >
-              <CheckCircle2 size={14} /> {isJa ? "照合を適用" : "Apply reconciliation"}
+              <CheckCircle2 size={14} />{" "}
+              {isJa
+                ? recReport?.dry_run && recReport.removed_count > 0
+                  ? `照合を適用（${recReport.removed_count}件を削除）`
+                  : "照合を適用"
+                : recReport?.dry_run && recReport.removed_count > 0
+                  ? `Apply and remove ${recReport.removed_count} position(s)`
+                  : "Apply reconciliation"}
             </button>
           </div>
           {recReport ? (
@@ -2274,7 +2287,17 @@ export function AdminPortfolioManager({
                 Added: <strong>{recReport.added_count}</strong> · Changed:{" "}
                 <strong>{recReport.changed_count}</strong> · Removed: <strong>{recReport.removed_count}</strong> ·
                 Unchanged: {recReport.unchanged_count} · Dedup skipped: {recReport.duplicate_skipped_count}
+                {recReport.ambiguous_skipped_count
+                  ? ` · Ambiguous skipped: ${recReport.ambiguous_skipped_count}`
+                  : null}
               </p>
+              {recReport.warnings.length > 0 ? (
+                <ul className="muted" style={{ fontSize: "0.8rem", margin: "0 0 8px" }}>
+                  {recReport.warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+              ) : null}
               <TableScroll>
                 <table className="data-table">
                   <thead>

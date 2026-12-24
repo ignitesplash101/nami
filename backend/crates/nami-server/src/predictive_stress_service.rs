@@ -1493,6 +1493,32 @@ async fn execute_simulation_run_inner(
         });
     }
 
+    // With nothing to simulate every loss would read as zero risk.
+    let live = |positions: &[SimulationPositionInput]| {
+        positions
+            .iter()
+            .any(|p| !p.is_excluded && p.market_value_reporting.abs() > 1e-12)
+    };
+    if !sim_books
+        .iter()
+        .any(|b| live(&b.positions) || b.what_if_variants.iter().any(|v| live(&v.after_positions)))
+    {
+        let excluded: Vec<&str> = sim_books
+            .iter()
+            .flat_map(|b| &b.data_quality.excluded_positions)
+            .map(|p| p.ticker.as_str())
+            .collect();
+        return Err(ApiError::unprocessable(if excluded.is_empty() {
+            "The selection holds no positions with a value, so there is nothing to simulate."
+                .to_string()
+        } else {
+            format!(
+                "None of the selected positions can be simulated (no risk model or too little price history): {}.",
+                excluded.join(", ")
+            )
+        }));
+    }
+
     // Filter selected scenarios from saved set (if any).
     let scenarios = if let Some(ref ss) = args.scenario_set {
         if args.selected_scenario_ids.is_empty() {

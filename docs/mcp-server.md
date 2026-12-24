@@ -124,7 +124,7 @@ Every analytical tool accepts the unified server-side selector (`portfolio_id`, 
 | `compute_horizon_path` | Compounded multi-horizon (`1W–3Y`) Buy & Hold or Rebalanced trajectory with live MTM NAV hydration |
 | `optimize_portfolio` | Factor-risk & stress-aware portfolio optimizer across 6 goal-first presets, candidate hedge sleeves, household guardrails (`preserve_wrappers`, `tag_bounds`, `owner_isolation`, `available_cash_only`), executable share rounding (`integer`, `exchange_lot` 100-share JP/SG/HK lots, `fractional`), post-rounding vol/stress verification, 7-point frontier, and exact Buy/Sell share trade sheet |
 | `manage_optimizations` | Persist, inspect, compare, compute live allocation drift + rebalancing shares, and save separate target portfolios (`list`, `get`, `save`, `delete`, `drift`, `save_target`) |
-| `simulate_what_if` | Non-destructive What-If trade, cashflow, FX override, and price-shock simulator (`simulate`, `list`, `save`, `delete`) |
+| `simulate_what_if` | Non-destructive What-If trade, cashflow, FX override, and price-shock simulator (`simulate`, `list`, `save`, `delete`). Trades are paid from and into cash, so they leave NAV unchanged |
 | `reconcile_portfolio_data` | Dry-run-first multi-source import, reconciliation (`csv`, `tsv`, `rakuten`, `fsm_one`, `money_forward`, `crypto_balance`, `manual_proposal`) with cross-source duplicate prevention, and reversible legacy household migration (`migration_preview`, `migration_apply`, `migration_revert`) |
 | `generate_portfolio_report` | Consolidated household balance sheet & investment report (MTM, risk, performance, stress pack, summary) |
 

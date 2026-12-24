@@ -50,7 +50,7 @@ pub use mof_jgb::{
 };
 pub use personal_wealth_store::FileBackedPersistenceStore;
 pub use reconcile::{
-    parse_delimited_import, reconcile_positions, reconcile_positions_with_catalog,
+    parse_delimited_import, reconcile_positions, reconcile_positions_with_catalog, ReconcileOptions,
 };
 pub use valuation::{evaluate_positions_mtm, MtmOptions, PositionContext};
 pub use warm_cache::{

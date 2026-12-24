@@ -512,7 +512,7 @@ pub fn wealth_tool_definitions() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["simulate", "list", "get", "save", "delete"], "default": "simulate" },
                     "what_if_id": { "type": "string" },
                     "selector": { "type": "object", "properties": sel },
-                    "actions": { "type": "array", "items": { "type": "object" }, "description": "Changes to simulate, each with a type: buy_shares or sell_shares (ticker, shares, optional price_local), set_weight (ticker, weight), cashflow (amount_reporting, optional currency), fx_override (currency, rate_to_reporting), price_shock (ticker, pct_change) or rebalance_to_target (target_weights)." },
+                    "actions": { "type": "array", "items": { "type": "object" }, "description": "Changes to simulate, each with a type: buy_shares or sell_shares (ticker, shares, optional price_local), set_weight (ticker, weight as a share of NAV), cashflow (amount_reporting, optional currency), fx_override (currency, rate_to_reporting), price_shock (ticker, pct_change as a fraction) or rebalance_to_target (target_weights as shares of traded holdings plus cash; unlisted holdings are sold). Trades are paid from and into cash, so only cashflows, price and FX changes move NAV." },
                     "name": { "type": "string" },
                     "notes": { "type": "string" },
                     "tags": { "type": "array", "items": { "type": "string" } }
@@ -2205,7 +2205,7 @@ async fn tool_simulate_what_if(
                 .await
                 .map_err(api_err_str)?;
             let md = format!(
-                "### What-If Simulation — {} ({})\n- **NAV:** {:.2} -> {:.2} ({:+.2} {})\n- **Cash:** {:.2} -> {:.2} ({:+.2})\n- **Vol:** {} -> {}\n- **Worst Stress:** {} -> {}\n\nActual holdings were not modified. _{DISCLAIMER_SHORT}_",
+                "### What-If Simulation — {} ({})\n- **NAV:** {:.2} -> {:.2} ({:+.2} {})\n- **Cash:** {:.2} -> {:.2} ({:+.2})\n- **Vol:** {} -> {}\n- **Worst Stress:** {} -> {}{}\n\nActual holdings were not modified. _{DISCLAIMER_SHORT}_",
                 resp.scope_label,
                 resp.reporting_currency,
                 resp.before.nav,
@@ -2227,6 +2227,10 @@ async fn tool_simulate_what_if(
                 resp.worst_stress_after
                     .map(|v| format!("{:+.2}%", v * 100.0))
                     .unwrap_or_else(|| "n/a".to_string()),
+                resp.notes
+                    .iter()
+                    .map(|n| format!("\n- **Note:** {n}"))
+                    .collect::<String>(),
             );
             Ok((md, serde_json::to_value(&resp).map_err(|e| e.to_string())?))
         }
@@ -2399,15 +2403,19 @@ async fn tool_reconcile_portfolio(
     } else {
         "APPLIED"
     };
-    let md = format!(
-        "### Portfolio Reconciliation — {} [{mode_label}]\n- Added: {} · Changed: {} · Removed: {} · Unchanged: {} · Duplicates skipped: {}\n",
+    let mut md = format!(
+        "### Portfolio Reconciliation — {} [{mode_label}]\n- Added: {} · Changed: {} · Removed: {} · Unchanged: {} · Duplicates skipped: {} · Ambiguous skipped: {}\n",
         report.portfolio_name,
         report.added_count,
         report.changed_count,
         report.removed_count,
         report.unchanged_count,
-        report.duplicate_skipped_count
+        report.duplicate_skipped_count,
+        report.ambiguous_skipped_count
     );
+    for warning in &report.warnings {
+        md.push_str(&format!("- ⚠️ {warning}\n"));
+    }
     Ok((
         md,
         serde_json::to_value(&report).map_err(|e| e.to_string())?,

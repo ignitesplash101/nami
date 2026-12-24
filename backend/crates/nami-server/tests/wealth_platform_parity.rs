@@ -1111,7 +1111,9 @@ async fn end_to_end_multi_asset_mtm_groups_tags_optimization_shares_and_mcp_pari
         .await,
     )
     .await;
-    assert!(whatif["nav_delta"].as_f64().unwrap().abs() > 1.0);
+    // Selling moves money into cash; it doesn't change what the household is worth.
+    assert!(whatif["cash_delta"].as_f64().unwrap() > 1.0);
+    assert!(whatif["nav_delta"].as_f64().unwrap().abs() < 1.0);
 
     // Reconciliation dry-run does not mutate actual positions.
     let rec_dry = body_json(
