@@ -30,6 +30,9 @@ concurrency:
 jobs:
   prewarm:
     name: warm sample combinations
+    # Unset NAMI_BASE_URL is the documented $0-idle-spend switch (docs/cost-controls.md),
+    # so it must skip, not fail.
+    if: ${{ vars.NAMI_BASE_URL != '' }}
     runs-on: ubuntu-latest
     # 16 combinations x ~53s sequential is ~15 min; this is headroom, not a target.
     timeout-minutes: 45

@@ -34,7 +34,6 @@ use crate::analysis_service::{
     CreateAnalysisRunInput, MultiMarketSizeTestInput, ResolveComparisonInput,
     DEFAULT_ANALYSIS_OWNER,
 };
-use crate::errors::ApiError;
 use crate::state::AppState;
 
 pub const MCP_APP_CHART_URI: &str = "ui://nami/analysis-chart.html";
@@ -812,10 +811,6 @@ fn selector_from_args(args: &Value) -> Option<UnifiedPortfolioSelector> {
     })
 }
 
-fn map_api_err(e: ApiError) -> String {
-    format!("{:?}", e)
-}
-
 /// Execute any of the 6 cohesive interactive analysis MCP tools.
 pub async fn dispatch_interactive_analysis_tool(
     state: &AppState,
@@ -990,7 +985,7 @@ pub async fn dispatch_interactive_analysis_tool(
                 },
             ))
             .await
-            .map_err(map_api_err)?;
+            .map_err(crate::mcp::api_error_text)?;
 
             let open_url = format!("{public_origin}{}", resp.deep_link_path);
             let mut text = resp.answer_markdown.clone();
@@ -1165,7 +1160,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     },
                 )
                 .await
-                .map_err(map_api_err)?;
+                .map_err(crate::mcp::api_error_text)?;
                 let prefer_factors = group_by_arg.as_deref() == Some("factor")
                     || (group_by_arg.is_none()
                         && cmp
@@ -1224,7 +1219,7 @@ pub async fn dispatch_interactive_analysis_tool(
             let run = if let Some(rid) = args.get("run_id").and_then(Value::as_str) {
                 get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, rid)
                     .await
-                    .map_err(map_api_err)?
+                    .map_err(crate::mcp::api_error_text)?
                     .ok_or_else(|| format!("Analysis run '{rid}' not found."))?
             } else if let Some(aid) = args.get("analysis_id").and_then(Value::as_str) {
                 let th = state
@@ -1235,7 +1230,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     .ok_or_else(|| format!("Analysis thread '{aid}' not found."))?;
                 get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, &th.active_run_id)
                     .await
-                    .map_err(map_api_err)?
+                    .map_err(crate::mcp::api_error_text)?
                     .ok_or_else(|| format!("Active run '{}' not found.", th.active_run_id))?
             } else {
                 create_analysis_run(
@@ -1256,7 +1251,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     },
                 )
                 .await
-                .map_err(map_api_err)?
+                .map_err(crate::mcp::api_error_text)?
             };
 
             let mut compared = Vec::new();
@@ -1267,7 +1262,7 @@ pub async fn dispatch_interactive_analysis_tool(
                         if let Some(r) =
                             get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, cid)
                                 .await
-                                .map_err(map_api_err)?
+                                .map_err(crate::mcp::api_error_text)?
                         {
                             compared.push(r);
                         } else {
@@ -1503,7 +1498,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     },
                 ))
                 .await
-                .map_err(map_api_err)?;
+                .map_err(crate::mcp::api_error_text)?;
                 let open_url = outcome
                     .new_comparison
                     .as_ref()
@@ -1581,7 +1576,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     let (replayed, md, verification) =
                         replay_analysis_run(state, DEFAULT_ANALYSIS_OWNER, &parent)
                             .await
-                            .map_err(map_api_err)?;
+                            .map_err(crate::mcp::api_error_text)?;
                     Ok(AnalysisMcpOutcome {
                         text: md,
                         structured: json!({
@@ -1661,9 +1656,9 @@ pub async fn dispatch_interactive_analysis_tool(
                         args.get("request_id").and_then(Value::as_str),
                     ))
                     .await
-                    .map_err(map_api_err)?;
+                    .map_err(crate::mcp::api_error_text)?;
                     let cmp = compare_analysis_runs_impl(&[parent, child.clone()], None, lang)
-                        .map_err(map_api_err)?;
+                        .map_err(crate::mcp::api_error_text)?;
                     let open_url = format!("{public_origin}{}", cmp.chart.deep_link_path);
                     let text = format!(
                         "Branched `{}` from parent:\n\n{}\n{}",
@@ -1715,7 +1710,7 @@ pub async fn dispatch_interactive_analysis_tool(
                         lang,
                     ))
                     .await
-                    .map_err(map_api_err)?;
+                    .map_err(crate::mcp::api_error_text)?;
                     let open_url = format!("{public_origin}{}", chart.deep_link_path);
                     let text = format_chart_markdown_table(&chart, &open_url);
                     Ok(AnalysisMcpOutcome {
@@ -1777,7 +1772,7 @@ pub async fn dispatch_interactive_analysis_tool(
                         lang,
                     ))
                     .await
-                    .map_err(map_api_err)?;
+                    .map_err(crate::mcp::api_error_text)?;
                     state.remember_run_review(&parent.run_id, rev.clone());
                     if let Some(ref ch) = child_opt {
                         if let Some(ref c) = cmp_opt {
@@ -1792,7 +1787,7 @@ pub async fn dispatch_interactive_analysis_tool(
                                     },
                                 )
                                 .await
-                                .map_err(map_api_err)?;
+                                .map_err(crate::mcp::api_error_text)?;
                             }
                         }
                     }
@@ -1836,7 +1831,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     let port_source =
                         get_cached_analysis_run(state, DEFAULT_ANALYSIS_OWNER, port_id)
                             .await
-                            .map_err(map_api_err)?
+                            .map_err(crate::mcp::api_error_text)?
                             .ok_or_else(|| {
                                 format!("Portfolio source run '{port_id}' not found.")
                             })?;
@@ -1855,7 +1850,7 @@ pub async fn dispatch_interactive_analysis_tool(
                         lang,
                     ))
                     .await
-                    .map_err(map_api_err)?;
+                    .map_err(crate::mcp::api_error_text)?;
                     let child = *completed.child;
                     let mut all_for_cmp = vec![parent.clone(), port_source.clone(), child.clone()];
                     let req_ccy = args
@@ -1923,7 +1918,7 @@ pub async fn dispatch_interactive_analysis_tool(
                             ..Default::default()
                         },
                     )
-                    .map_err(map_api_err)?;
+                    .map_err(crate::mcp::api_error_text)?;
                     if let Some(ref pv) = cmp.persisted_view {
                         let pv_clone = pv.clone();
                         let _ = mutate_thread_atomic(
@@ -1935,7 +1930,7 @@ pub async fn dispatch_interactive_analysis_tool(
                             },
                         )
                         .await
-                        .map_err(map_api_err)?;
+                        .map_err(crate::mcp::api_error_text)?;
                     }
                     let specs = comparison_chart_specs(&cmp, false);
                     let primary_spec = specs[0].clone();
@@ -2018,7 +2013,7 @@ pub async fn dispatch_interactive_analysis_tool(
                         lang,
                     ))
                     .await
-                    .map_err(map_api_err)?
+                    .map_err(crate::mcp::api_error_text)?
                     {
                         BranchCellOutcome::Branched {
                             child,
@@ -2028,7 +2023,7 @@ pub async fn dispatch_interactive_analysis_tool(
                             let child = *child;
                             let cmp =
                                 compare_analysis_runs_impl(&[parent, child.clone()], None, lang)
-                                    .map_err(map_api_err)?;
+                                    .map_err(crate::mcp::api_error_text)?;
                             let open_url = format!("{public_origin}{}", cmp.chart.deep_link_path);
                             Ok(AnalysisMcpOutcome {
                                 text: format!(
@@ -2081,7 +2076,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     let (refreshed, diff) =
                         refresh_analysis_run(state, DEFAULT_ANALYSIS_OWNER, &parent, lang)
                             .await
-                            .map_err(map_api_err)?;
+                            .map_err(crate::mcp::api_error_text)?;
                     Ok(AnalysisMcpOutcome {
                         text: format!(
                             "Explicitly refreshed `{}` into new run `{}` (pricing date `{}`).",
@@ -2261,7 +2256,7 @@ pub async fn dispatch_interactive_analysis_tool(
                 let (th, runs) =
                     load_reconciled_thread_with_runs(state, DEFAULT_ANALYSIS_OWNER, aid)
                         .await
-                        .map_err(map_api_err)?;
+                        .map_err(crate::mcp::api_error_text)?;
                 return Ok(AnalysisMcpOutcome {
                     text: format!(
                         "Analysis thread `{}` (**{}**, v{}): {} run(s), {} turn(s), active run `{}`.",
@@ -2401,7 +2396,7 @@ pub async fn dispatch_interactive_analysis_tool(
                 },
             )
             .await
-            .map_err(map_api_err)?;
+            .map_err(crate::mcp::api_error_text)?;
             let prefer_factors = group_by_arg.as_deref() == Some("factor")
                 || (group_by_arg.is_none()
                     && cmp

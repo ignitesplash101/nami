@@ -95,7 +95,7 @@ async fn gateway_discovery_is_bounded_ranked_and_scoped() {
         assert_eq!(data["operations"].as_array().unwrap().len(), 1);
         assert_eq!(data["operations"][0]["name"], expected, "{query}: {res}");
         assert!(data.get("workflows").is_none());
-        assert!(res.to_string().len() < 850, "{res}");
+        assert!(data.to_string().len() < 600, "{res}");
     }
     let search = json!({"name":"nami_search","arguments":{"query":"run_monte_carlo","limit":1}});
     for (token, allowed) in [(&owner, true), (&reader, false), (&owner, true)] {
@@ -193,6 +193,276 @@ async fn projected_results_do_not_repeat_hidden_data_in_text_or_widget() {
     assert!(!result.to_string().contains("MCP Test Tech Book"));
 }
 
+/// Hosts that render MCP Apps hand `structuredContent` to the widget and only `content` to the
+/// model, so a bare "OK" leaves the assistant blind. The first text block must carry the data.
+#[tokio::test]
+async fn execute_text_carries_the_projected_data_for_text_only_hosts() {
+    let (state, _) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let saved_id = seed_saved_portfolio_via_mcp(&app, &token).await;
+    let mc = json!({"portfolio_id":saved_id,"num_paths":300,"seed":5});
+    for (label, arguments) in [
+        ("default", json!({"tool":"list_portfolios"})),
+        (
+            "summary",
+            json!({"tool":"run_monte_carlo","arguments":mc,"output":{"mode":"summary"}}),
+        ),
+        (
+            "full",
+            json!({"tool":"list_portfolios","output":{"mode":"full"}}),
+        ),
+        (
+            "select",
+            json!({"tool":"list_portfolios","output":{"select":["saved_portfolios.length"]}}),
+        ),
+        (
+            "budget",
+            json!({"tool":"list_portfolios","output":{"max_bytes":600}}),
+        ),
+        ("dry run", json!({"tool":"list_portfolios","dry_run":true})),
+        (
+            "pipeline",
+            json!({"steps":[
+                {"id":"books","tool":"list_portfolios"},
+                {"id":"mc","tool":"run_monte_carlo","arguments":mc,"select":["distribution.es_99_pct"]}
+            ]}),
+        ),
+        (
+            "partial failure",
+            json!({"on_error":"continue","steps":[
+                {"id":"bad","tool":"get_portfolio","arguments":{"portfolio_id":"pf_missing"}},
+                {"id":"books","tool":"list_portfolios"}
+            ]}),
+        ),
+    ] {
+        let reply = mcp_rpc(
+            &app,
+            &token,
+            "tools/call",
+            json!({"name":"nami_execute","arguments":arguments}),
+        )
+        .await;
+        assert_eq!(reply["isError"], false, "{label}: {reply}");
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        let seen: Value = serde_json::from_str(text)
+            .unwrap_or_else(|e| panic!("{label}: text is not the result ({e}): {text}"));
+        assert_eq!(seen, reply["structuredContent"], "{label}");
+        assert_eq!(reply["content"].as_array().unwrap().len(), 1, "{label}");
+    }
+    let reply = mcp_rpc(
+        &app,
+        &token,
+        "tools/call",
+        json!({"name":"nami_execute","arguments":{
+            "tool":"run_monte_carlo","arguments":mc,"output":{"mode":"summary","include_text":true}
+        }}),
+    )
+    .await;
+    assert!(serde_json::from_str::<Value>(reply["content"][0]["text"].as_str().unwrap()).is_ok());
+    let prose = reply["content"][1]["text"].as_str().unwrap();
+    assert!(prose.contains("Monte Carlo"), "{prose}");
+}
+
+#[tokio::test]
+async fn analysis_tool_errors_are_sentences_not_debug_output() {
+    let (state, _) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    for (tool, arguments) in [
+        ("ask_analysis", json!({"prompt":"stress my book"})),
+        ("get_analysis", json!({"analysis_id":"an_missing"})),
+        (
+            "rerun_analysis",
+            json!({"run_id":"run_missing","analysis_id":"an_missing"}),
+        ),
+    ] {
+        let reply = mcp_rpc(
+            &app,
+            &token,
+            "tools/call",
+            json!({"name":"nami_execute","arguments":{"tool":tool,"arguments":arguments}}),
+        )
+        .await;
+        assert_eq!(reply["isError"], true, "{tool}: {reply}");
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !text.contains("ApiError") && !text.contains("body:"),
+            "{tool}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_pipeline_reports_the_steps_that_already_ran() {
+    let (state, _) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let reply = mcp_rpc(
+        &app,
+        &token,
+        "tools/call",
+        json!({"name":"nami_execute","arguments":{"steps":[
+            {"id":"made","tool":"create_portfolio","arguments":{"name":"Kept book","holdings":{"SPY":1.0}}},
+            {"id":"bad","tool":"get_portfolio","arguments":{"portfolio_id":"nope"}}
+        ]}}),
+    )
+    .await;
+    assert_eq!(reply["isError"], true);
+    let data = &reply["structuredContent"];
+    assert_eq!(data["failed_step"], "bad");
+    assert_eq!(data["completed_steps"][0]["tool"], "create_portfolio");
+    assert!(
+        data["results"]["made"].to_string().contains("Kept book"),
+        "{data}"
+    );
+    assert!(reply["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("nope"));
+    let echoed: Value =
+        serde_json::from_str(reply["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(&echoed, data);
+}
+
+#[tokio::test]
+async fn cashtags_are_plain_text_outside_pipelines_and_escapable_inside() {
+    let (state, _) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    for arguments in [
+        json!({"tool":"search","arguments":{"query":"$NVDA"}}),
+        json!({"steps":[
+            {"id":"a","tool":"search","arguments":{"query":"$$NVDA"}},
+            {"id":"b","tool":"search","arguments":{"query":"tech"}}
+        ]}),
+    ] {
+        let reply = mcp_rpc(
+            &app,
+            &token,
+            "tools/call",
+            json!({"name":"nami_execute","arguments":arguments}),
+        )
+        .await;
+        assert_ne!(reply["isError"], true, "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn unmatched_select_paths_are_reported_with_the_available_fields() {
+    let (state, _) = make_test_state(McpToolMode::Compact, false, false, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    seed_saved_portfolio_via_mcp(&app, &token).await;
+    let reply = mcp_rpc(
+        &app,
+        &token,
+        "tools/call",
+        json!({"name":"nami_execute","arguments":{
+            "tool":"list_portfolios",
+            "output":{"select":["saved_portfolios.length","portfolioz","saved_portfolios[0].nope"]}
+        }}),
+    )
+    .await;
+    let data = &reply["structuredContent"];
+    assert_eq!(data["saved_portfolios.length"], 1);
+    for (path, sibling) in [
+        ("portfolioz", "saved_portfolios"),
+        ("saved_portfolios[0].nope", "name"),
+    ] {
+        let fields = data["_unmatched_select"][path].as_array().unwrap();
+        assert!(fields.contains(&json!(sibling)), "{path}: {data}");
+    }
+}
+
+#[tokio::test]
+async fn search_understands_plain_language_and_never_volunteers_deletion() {
+    let (state, _) = make_test_state(McpToolMode::Compact, true, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let mut misses = Vec::new();
+    for (query, expected) in [
+        (
+            "what happens to my portfolio if the yen strengthens",
+            "run_stress_scenario",
+        ),
+        (
+            "what would a recession do to my book",
+            "run_stress_scenario",
+        ),
+        (
+            "how would my portfolio have done in 2008",
+            "replay_historical_events",
+        ),
+        ("covid crash", "replay_historical_events"),
+        ("what if I sell half my NVDA", "simulate_what_if"),
+        ("how much did I make today", "get_mtm_valuation"),
+        ("what is my worst case", "run_stress_pack"),
+        ("record a trade I made yesterday", "manage_transactions"),
+        ("am I diversified", "get_risk_analytics"),
+        ("which holdings are riskiest", "get_risk_analytics"),
+        ("chance of losing 20% next year", "run_monte_carlo"),
+        ("value at risk", "get_risk_analytics"),
+        ("reduce my volatility", "optimize_portfolio"),
+        ("show me a chart of my exposures", "visualize_analysis"),
+        ("円高になったらどうなる", "run_stress_scenario"),
+        ("分散できているか", "get_risk_analytics"),
+        ("delete portfolio", "delete_portfolio"),
+        ("remove an old portfolio", "delete_portfolio"),
+    ] {
+        let reply = mcp_rpc(
+            &app,
+            &token,
+            "tools/call",
+            json!({"name":"nami_search","arguments":{"query":query}}),
+        )
+        .await;
+        let names: Vec<&str> = reply["structuredContent"]["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op["name"].as_str().unwrap())
+            .collect();
+        if !names.contains(&expected) {
+            misses.push(format!("{query:?} wants {expected}, got {names:?}"));
+        }
+        if expected != "delete_portfolio" && names.contains(&"delete_portfolio") {
+            misses.push(format!("{query:?} volunteered delete_portfolio"));
+        }
+    }
+    assert!(misses.is_empty(), "\n{}", misses.join("\n"));
+}
+
+/// The card is all a client sees before it calls, so it must not cut a sentence mid-word.
+#[tokio::test]
+async fn search_text_matches_the_structured_cards_and_summaries_end_cleanly() {
+    let (state, _) = make_test_state(McpToolMode::Compact, true, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let mut args = json!({"category":"all","limit":25});
+    loop {
+        let reply = mcp_rpc(
+            &app,
+            &token,
+            "tools/call",
+            json!({"name":"nami_search","arguments":args}),
+        )
+        .await;
+        let data = &reply["structuredContent"];
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), data);
+        for op in data["operations"].as_array().unwrap() {
+            let summary = op["summary"].as_str().unwrap();
+            assert!(summary.chars().count() <= 200, "{summary}");
+            assert!(!summary.contains("..."), "{}: {summary}", op["name"]);
+        }
+        let Some(next) = data["next_offset"].as_u64() else {
+            break;
+        };
+        args["offset"] = json!(next);
+    }
+}
+
 #[tokio::test]
 async fn workflow_shortcuts_require_explicit_id_and_enforce_each_scope() {
     let (state, calls) = make_test_state(McpToolMode::Compact, false, false, None);
@@ -237,6 +507,7 @@ async fn shortcut_results_use_live_fields_from_the_selected_book() {
         let results = &data["results"];
         assert_eq!(data["returned_steps"], expected);
         assert_eq!(data["has_errors"], false);
+        assert!(!data.to_string().contains("_unmatched_select"), "{data}");
         if expected == 3 {
             assert!(results["mtm"]["nav"].is_number(), "{data}");
             assert!(results["risk"]["annualized_vol"].is_number(), "{data}");
@@ -246,6 +517,49 @@ async fn shortcut_results_use_live_fields_from_the_selected_book() {
             assert_eq!(results["mc"]["horizon_weeks"], 52);
         }
     }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// Every advertised card must run as printed and select fields that exist.
+#[tokio::test]
+async fn every_workflow_card_runs_as_advertised() {
+    let (mut state, calls) = make_test_state(McpToolMode::Compact, true, true, None);
+    state.config.personal_wealth_enabled = true;
+    let app = build_router(state);
+    let owner = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let saved_id = seed_saved_portfolio_via_mcp(&app, &owner).await;
+    let cards = mcp_rpc(
+        &app,
+        &owner,
+        "tools/call",
+        json!({"name":"nami_search","arguments":{"category":"workflows","detail":"full","limit":25}}),
+    )
+    .await;
+    let cards = cards["structuredContent"]["workflows"].as_array().unwrap();
+    assert!(cards.len() >= 7, "{cards:?}");
+    let mut problems = Vec::new();
+    for card in cards {
+        let printed = card["nami_execute_example"].to_string();
+        let arguments: Value = serde_json::from_str(
+            &printed
+                .replace("<portfolio_id>", &saved_id)
+                .replace("10000", "300"),
+        )
+        .unwrap();
+        let reply = mcp_rpc(
+            &app,
+            &owner,
+            "tools/call",
+            json!({"name":"nami_execute","arguments":arguments}),
+        )
+        .await;
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        if reply["isError"] == true || text.contains("_unmatched_select") {
+            let excerpt: String = text.chars().take(700).collect();
+            problems.push(format!("{}: {excerpt}", card["id"]));
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 

@@ -2016,7 +2016,7 @@ struct ToolOutcome {
     structured: Value,
 }
 
-fn api_error_text(err: ApiError) -> String {
+pub(crate) fn api_error_text(err: ApiError) -> String {
     if let Some(detail) = err.body.get("detail") {
         if let Some(s) = detail.as_str() {
             return s.to_string();
