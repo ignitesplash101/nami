@@ -596,8 +596,8 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
             .sqrt();
         (
             Some(vol),
-            (vol > 1e-8).then(|| mean / vol),
-            (downside > 1e-8).then(|| mean / downside),
+            (vol > 1e-8).then_some(mean / vol),
+            (downside > 1e-8).then_some(mean / downside),
         )
     } else {
         (None, None, None)
@@ -627,7 +627,7 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
                     .collect();
                 let (mean, variance) = annual_mean_and_variance(&diffs);
                 let te_ann = variance.sqrt();
-                let ir_val = (te_ann > 1e-8).then(|| mean / te_ann);
+                let ir_val = (te_ann > 1e-8).then_some(mean / te_ann);
                 (Some(te_ann), ir_val)
             } else {
                 (None, None)

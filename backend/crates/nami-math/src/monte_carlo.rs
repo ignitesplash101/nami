@@ -1663,7 +1663,7 @@ pub fn run_monte_carlo_simulation(input: &MonteCarloInput<'_>) -> Result<MonteCa
     let avg_total_rebalance_cost_pct = base_acc.sum_rebal_cost / nf;
     let stress_regime_occupancy = (params.model == MonteCarloModel::RegimeSwitching
         && total_sim_weeks > 0)
-        .then(|| total_stress_weeks as f64 / total_sim_weeks as f64);
+        .then_some(total_stress_weeks as f64 / total_sim_weeks as f64);
 
     Ok(MonteCarloResult {
         sampler_version: MONTE_CARLO_SAMPLER_VERSION.to_string(),
