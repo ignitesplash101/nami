@@ -400,20 +400,20 @@ export function AdminWealthDashboard({
       if (p.pricing_status === "missing") {
         issues.push({
           kind: "missing",
-          label: `${p.ticker} (${lang === "ja" ? "価格/為替未取得" : "unpriced / missing FX"})`,
+          label: `${p.ticker || p.instrument_name} (${lang === "ja" ? "価格/為替未取得" : "unpriced / missing FX"})`,
           pos: p
         });
       } else if (p.pricing_status === "stale") {
         issues.push({
           kind: "stale",
-          label: `${p.ticker} (${lang === "ja" ? "遅延価格" : "stale close"} ${p.valuation_date ?? ""})`,
+          label: `${p.ticker || p.instrument_name} (${lang === "ja" ? "遅延価格" : "stale close"} ${p.valuation_date ?? ""})`,
           pos: p
         });
       }
-      if (!p.is_liability && !p.sector && p.asset_class !== "cash" && p.asset_class !== "bank_deposit") {
+      if (p.ticker && !p.is_liability && !p.sector && p.asset_class !== "cash" && p.asset_class !== "bank_deposit") {
         issues.push({
           kind: "unclassified",
-          label: `${p.ticker} (${lang === "ja" ? "セクター未分類" : "unclassified sector"})`,
+          label: `${p.ticker || p.instrument_name} (${lang === "ja" ? "セクター未分類" : "unclassified sector"})`,
           pos: p
         });
       }
@@ -1113,6 +1113,10 @@ export function AdminWealthDashboard({
               <span>{lang === "ja" ? "1営業日終値比較" : "1D close move"}</span>
               <span>{lang === "ja" ? "市場" : "Price"} {fmtSignedMoney(valuation.daily_local_pnl, ccy, true)}</span>
               <span>FX {fmtSignedMoney(valuation.daily_fx_pnl, ccy, true)}</span>
+              {valuation.daily_return_pct != null &&
+              positions.some((p) => p.reporting_market_value && p.daily_pnl_reporting == null) ? (
+                <span>{lang === "ja" ? "％は日次価格のある保有分" : "% of holdings with daily prices"}</span>
+              ) : null}
               {valuation.daily_cross_pnl != null && Math.abs(valuation.daily_cross_pnl) >= 1 && (
                 <span>{lang === "ja" ? "交差" : "Cross"} {fmtSignedMoney(valuation.daily_cross_pnl, ccy, true)}</span>
               )}
@@ -1724,7 +1728,8 @@ export function AdminWealthDashboard({
             <form className="wm-drawer-box overview-inspector-card" style={{ marginBottom: 12 }} onSubmit={(e) => void handleSaveInlinePosition(e)}>
               <div className="wm-inline-row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
                 <strong>
-                  {selectedPos.instrument_name} (<code>{selectedPos.ticker}</code>) · {selectedPos.account || selectedPos.portfolio_name}
+                  {selectedPos.instrument_name}
+                  {selectedPos.ticker ? <> (<code>{selectedPos.ticker}</code>)</> : null} · {selectedPos.account || selectedPos.portfolio_name}
                 </strong>
                 <div className="wm-inline-row" style={{ gap: 6 }}>
                   {onInspectInRisk ? (

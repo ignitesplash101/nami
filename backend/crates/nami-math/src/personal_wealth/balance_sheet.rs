@@ -1042,7 +1042,15 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
 
     HouseholdBalanceSheet {
         manifest,
-        scope_label: format!("{} ({:?})", input.household.name, input.entity_view),
+        scope_label: format!(
+            "{} ({})",
+            input.household.name,
+            match input.entity_view {
+                EntityViewMode::HouseholdOnly => "household only",
+                EntityViewMode::BusinessOnly => "business only",
+                EntityViewMode::Combined => "household and business",
+            }
+        ),
         reporting_currency: rep_ccy.clone(),
         data_complete,
         subtotal_label,
