@@ -412,3 +412,56 @@ async fn a_simulation_without_anything_to_simulate_is_refused_instead_of_showing
         .unwrap_err();
     assert!(err.contains("list_runs"), "{err}");
 }
+
+#[tokio::test]
+async fn a_snapshot_of_the_current_book_keeps_every_holding_and_says_where_it_came_from() {
+    let c = Client::new().await;
+    let id = c
+        .save(
+            "Household",
+            json!([
+                shares("stock", "AAPL", 10.0),
+                {"position_id": "home", "instrument_name": "Home", "asset_class": "manual_asset",
+                 "input_mode": "manual_valuation", "valuation_method": "manual_total",
+                 "currency": "USD", "quantity": 1.0, "manual_market_value": 90_000.0},
+            ]),
+        )
+        .await;
+    let uri = format!("/api/portfolios/{id}/snapshots");
+    let (_, book) = c
+        .send(Method::GET, &format!("/api/portfolios/{id}"), json!({}))
+        .await;
+    let quantities = &book["position_quantities"];
+    assert!(quantities["Home"].is_number(), "{book}");
+
+    // The web form sends the book's own ticker-to-quantity list.
+    let snap = c
+        .post(
+            &uri,
+            json!({"as_of_date": "2026-03-02", "position_quantities": quantities}),
+        )
+        .await;
+    assert_eq!(snap["pricing_complete"], true, "{snap}");
+    assert!(snap["nav"].as_f64().unwrap() > 90_000.0, "{snap}");
+    assert_eq!(snap["positions"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["snapshot_provenance"], "backfilled_from_current");
+
+    // Other quantities are what was held on that date.
+    let typed = c
+        .post(
+            &uri,
+            json!({"as_of_date": "2026-03-02", "position_quantities": {"AAPL": 4.0}}),
+        )
+        .await;
+    assert_eq!(typed["snapshot_provenance"], "recorded_point_in_time");
+    assert_eq!(typed["positions"], Value::Null);
+
+    let (status, reply) = c
+        .send(
+            Method::POST,
+            &uri,
+            json!({"as_of_date": "2026-03-02", "corporate_action_basis": "raw"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+}

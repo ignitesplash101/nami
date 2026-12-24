@@ -25,6 +25,7 @@ logic. Change a contract here → update this doc in the same commit.
 - **Predictive-stress edits.** `add_shares` needs a positive `quantity_delta`; a negative one returns `422` and names `remove_shares`. `add_cash` in a currency the book does not hold is converted at the as-of FX rate, and an edit without a price or rate returns `422` instead of assuming 1.0.
 - **Dated share snapshots say how their units were counted.** `create_validated_snapshot` is the only writer, for HTTP and MCP.
   - No basis given: units copied from the live book, or dated on the latest close, are `split_adjusted_current`. Units typed in for a past date are `unspecified`, because either count is possible.
+  - A `position_quantities` list equal to the book's own means the current holdings, so the positions are copied whole. A list cannot carry the value of a house, a loan or cash. For a past date such a snapshot is `backfilled_from_current`.
   - `unadjusted_as_of_date` without explicit units for a past date is `400`: the live book's units were not counted on that date.
   - Split notes reach the reader through the valuation `warnings` and the snapshot's `valuation_manifest.assumptions`. The split rule itself is in [data-market.md](data-market.md).
 - **Sizing arithmetic (`nami-analysis/src/sizing.rs`).** A size is feasible only when shares, marks, fees and account cash add up to it.

@@ -59,7 +59,7 @@ export function PortfolioHistoryPanel({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [snapDate, setSnapDate] = useState(todayIso());
   const [snapNotes, setSnapNotes] = useState("");
-  const [snapCorpActionBasis, setSnapCorpActionBasis] = useState("unadjusted_raw_units");
+  const [snapCorpActionBasis, setSnapCorpActionBasis] = useState("split_adjusted_current");
   const [snapCashFlowKind, setSnapCashFlowKind] = useState<"none" | "deposit" | "withdrawal" | "dividend" | "fee">("none");
   const [snapCashFlowAmt, setSnapCashFlowAmt] = useState("");
   const [error, setError] = useState<ApiError | string | null>(null);
@@ -256,7 +256,6 @@ export function PortfolioHistoryPanel({
         position_quantities: isShares ? resolvedQty : null,
         reporting_currency: targetPortfolio?.reporting_currency ?? null,
         corporate_action_basis: isShares ? snapCorpActionBasis : null,
-        snapshot_provenance: "recorded_point_in_time",
         cash_flows: cashFlows,
         notes: snapNotes,
         owner_label: null
@@ -514,19 +513,16 @@ export function PortfolioHistoryPanel({
                 {activePortfolio.holdings_mode === "shares" ? (
                   <>
                     <label>
-                      {lang === "ja" ? "コーポレートアクション基準" : "Corporate-action basis"}
+                      {lang === "ja" ? "口数の数え方" : "Share counts are"}
                       <select
                         value={snapCorpActionBasis}
                         onChange={(e) => setSnapCorpActionBasis(e.target.value)}
                       >
-                        <option value="unadjusted_raw_units">
-                          {lang === "ja" ? "未調整（実保有口数）" : "Unadjusted raw units"}
+                        <option value="split_adjusted_current">
+                          {lang === "ja" ? "現在の口数（分割反映済み）" : "Today's (past splits included)"}
                         </option>
-                        <option value="split_adjusted">
-                          {lang === "ja" ? "分割調整済み" : "Split-adjusted"}
-                        </option>
-                        <option value="total_return_adjusted">
-                          {lang === "ja" ? "配当再投資調整" : "Total-return adjusted"}
+                        <option value="unadjusted_as_of_date">
+                          {lang === "ja" ? "基準日に保有していた口数" : "As held on that date"}
                         </option>
                       </select>
                     </label>

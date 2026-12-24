@@ -939,9 +939,38 @@ pub async fn create_validated_snapshot(
         }
     }
 
+    if let Some(basis) = corporate_action_basis.as_deref() {
+        const BASES: [&str; 3] = [
+            "split_adjusted_current",
+            nami_data::UNADJUSTED_AS_OF_DATE,
+            "unspecified",
+        ];
+        // Names an earlier web form sent.
+        const LEGACY: [&str; 3] = [
+            "unadjusted_raw_units",
+            "split_adjusted",
+            "total_return_adjusted",
+        ];
+        if !BASES.contains(&basis) && !LEGACY.contains(&basis) {
+            return Err(ApiError::bad_request(format!(
+                "Unsupported corporate_action_basis '{basis}'. Valid: {}.",
+                BASES.join(", ")
+            )));
+        }
+    }
+
     if has_share_or_pos_data {
         holdings_mode = PortfolioHoldingsMode::Shares;
-        if positions.is_empty() && position_quantities.as_ref().is_none_or(|q| q.is_empty()) {
+        // A plain list of the book's own quantities says nothing about hand-valued assets, cash or
+        // loans, so it stands for the current holdings themselves.
+        let is_current_book = position_quantities.as_ref().is_none_or(|sent| {
+            sent.is_empty()
+                || existing_pf
+                    .position_quantities
+                    .as_ref()
+                    .is_some_and(|held| same_quantities(sent, held))
+        });
+        if positions.is_empty() && is_current_book {
             positions = existing_pf.positions.clone();
             position_quantities = existing_pf.position_quantities.clone();
             used_current_fallback = true;
@@ -1210,6 +1239,19 @@ pub async fn create_validated_snapshot(
 
     snap.id = sid;
     Ok(snap)
+}
+
+fn same_quantities(a: &IndexMap<String, f64>, b: &IndexMap<String, f64>) -> bool {
+    let normalized = |m: &IndexMap<String, f64>| -> std::collections::BTreeMap<String, f64> {
+        m.iter()
+            .map(|(k, v)| (k.trim().to_ascii_uppercase(), *v))
+            .collect()
+    };
+    let (a, b) = (normalized(a), normalized(b));
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|((ka, va), (kb, vb))| ka == kb && (va - vb).abs() <= 1e-9 * vb.abs().max(1.0))
 }
 
 /// `POST /api/portfolios/{portfolio_id}/snapshots` — admin-only dated holdings snapshot
