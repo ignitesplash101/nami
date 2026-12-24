@@ -142,6 +142,7 @@ export function StressPackBody({
   const [customRaw, setCustomRaw] = useState("");
   const [parseError, setParseError] = useState<string | null>(null);
 
+  const averageCount = pack?.summary.n_historical_average ?? 0;
   const { lo, span } = useMemo(() => {
     const values = (pack?.scenarios ?? []).map((row) => row.total_pnl).filter(Number.isFinite);
     const minVal = Math.min(0, ...values);
@@ -348,8 +349,8 @@ export function StressPackBody({
           <div className="know-book-subhead">
             <p className="muted book-profile-asof">
               {lang === "ja"
-                ? `${pack.portfolio_name || bookName} · 基準日 ${pack.as_of} · ${pack.n_factors} ファクター · マクロ試算 ${pack.summary.n_cached_macro} 件 / 類似中央値 ${pack.summary.n_historical_median} 件`
-                : `${pack.portfolio_name || bookName} · as of ${pack.as_of} · ${pack.n_factors} factors · ${pack.summary.n_cached_macro} cached macro / ${pack.summary.n_historical_median} analog median`}
+                ? `${pack.portfolio_name || bookName} · 基準日 ${pack.as_of} · ${pack.n_factors} ファクター · マクロ試算 ${pack.summary.n_cached_macro} 件 / 類似中央値 ${pack.summary.n_historical_median} 件${averageCount ? ` / 類似平均 ${averageCount} 件` : ""}`
+                : `${pack.portfolio_name || bookName} · as of ${pack.as_of} · ${pack.n_factors} factors · ${pack.summary.n_cached_macro} cached macro / ${pack.summary.n_historical_median} analog median${averageCount ? ` / ${averageCount} analog average` : ""}`}
             </p>
             <button
               type="button"
@@ -440,14 +441,20 @@ export function StressPackBody({
                               ? lang === "ja"
                                 ? "本日のキャッシュ済みマクロショックを再利用（ファクターモデル試算）"
                                 : "Reuses today's cached grounded macro shocks (factor-model only)"
-                              : lang === "ja"
-                                ? "関連する歴史イベント群の実現ファクター変動の中央値を使用"
-                                : "Median realized factor moves across matching historical stress analogs"
+                              : row.source === "historical_average"
+                                ? lang === "ja"
+                                  ? "関連する歴史イベントをイベント単位で平均した実現ファクター変動を使用"
+                                  : "Average of the matching historical stress analogs, each kept whole"
+                                : lang === "ja"
+                                  ? "関連する歴史イベント群の実現ファクター変動の中央値を使用"
+                                  : "Median realized factor moves across matching historical stress analogs"
                           }
                         >
                           {row.source === "cached_macro_shocks"
                             ? t("Macro shocks")
-                            : t("Analog median")}
+                            : row.source === "historical_average"
+                              ? t("Analog average")
+                              : t("Analog median")}
                         </span>
                       </td>
                       {onSeedScenario ? (
@@ -473,8 +480,8 @@ export function StressPackBody({
               ? `${t("Illustrative NAV")}: ${formatCurrency(nav, currency)}. `
               : ""}
             {lang === "ja"
-              ? "全9シナリオを現在のファクターベータで一括試算（個別銘柄ショックなし）。キャッシュ済みマクロショックを優先し、未キャッシュのシナリオは該当歴史イベントの中央値を使用します。予測・投資助言ではありません。"
-              : "Vectorized factor-model screen across all 9 curated shocks (no single-name periphery). Uses today's cached macro shocks where warmed and falls back to the median of matching historical episodes otherwise. Educational severity screen, not a forecast."}
+              ? "全9シナリオを現在のファクターベータで一括試算（個別銘柄ショックなし）。キャッシュ済みマクロショックを優先し、未キャッシュのシナリオは該当歴史イベントの中央値（AI関連の急落は平均）を使用します。予測・投資助言ではありません。"
+              : "Vectorized factor-model screen across all 9 curated shocks (no single-name periphery). Uses today's cached macro shocks where warmed and falls back to the median of matching historical episodes otherwise (the average for the AI selloff). Educational severity screen, not a forecast."}
           </p>
         </>
       ) : null}

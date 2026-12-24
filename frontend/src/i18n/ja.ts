@@ -535,6 +535,7 @@ export const JA_BUNDLE: JaBundle = {
     "Impact B": "影響 B",
     "Active return": "アクティブリターン",
     "Analog median": "類似中央値",
+    "Analog average": "類似平均",
     "Recent session runs ({n})": "このセッションの履歴（{n} 件）",
 
     // Library

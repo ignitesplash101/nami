@@ -732,7 +732,7 @@ export interface StressPackScenarioRow {
   key: string;
   name: string;
   text: string;
-  source: "cached_macro_shocks" | "historical_median";
+  source: "cached_macro_shocks" | "historical_median" | "historical_average";
   total_pnl: number;
   benchmark_pnl: number | null;
   active_return: number | null;
@@ -755,6 +755,7 @@ export interface StressPackSummary {
   most_fragile_ticker: string | null;
   n_cached_macro: number;
   n_historical_median: number;
+  n_historical_average?: number;
 }
 
 export interface StressPackResponse {

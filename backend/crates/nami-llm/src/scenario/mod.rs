@@ -34,7 +34,7 @@ use nami_core::portfolio::{
     sample_benchmark, sample_portfolios, Portfolio, CASH_TICKER, MAX_PORTFOLIO_POSITIONS,
 };
 use nami_core::samples::{
-    sample_scenario_by_key, scenario_fallback_events, scenario_fallback_tags, SAMPLE_SCENARIOS,
+    sample_scenario_by_key, scenario_fallback_recipe, FallbackBlend, SAMPLE_SCENARIOS,
 };
 use nami_core::schemas::{
     AnalogEventReturns, AnalogReplay, AnalogReplayEntry, AnalogSelection, BookProfileNameFit,
@@ -59,16 +59,16 @@ use nami_math::{
     analog_replay_pnl_in_basis, build_market_regime_context, build_universe_fitting_portfolio,
     complete_and_score_shocks, compute_envelope_from_matrix, compute_horizon_path,
     compute_reverse_stress, compute_risk_analytics, compute_rolling_horizon_envelope,
-    compute_severity_ladder_coherent, empirical_shocks_for_tags, envelope_from_map,
-    envelope_to_map, estimate_betas_stats_and_residuals_tiered, fit_equity_relative_basis,
+    compute_severity_ladder_coherent, envelope_from_map, envelope_to_map,
+    estimate_betas_stats_and_residuals_tiered, fit_equity_relative_basis,
     generate_risk_diagnostics_with_cov, localize_diagnostics_ja, merge_jgb_macro_context,
     optimize_portfolio_math_extended, portfolio_idio_band_empirical, portfolio_pnl,
-    portfolio_pnl_direct_relative, scenario_inputs_from_stress_pack, score_stress_pack_in_basis,
-    select_vintage_factors, shrunk_covariance, validate_factor_overrides,
-    validate_horizon_proposal, validate_shock_proposal, warm_full_conditional_explainer,
-    ExecutablePlanInput, GroupWeightBound, HorizonPathComputeInput, OptimizePortfolioInput,
-    OptimizerScenarioInput, RelativeBasis, RiskAnalyticsInput, StressScenarioSpec,
-    DEFAULT_MIN_BACKGROUND_ROWS,
+    portfolio_pnl_direct_relative, scenario_fallback_shocks, scenario_inputs_from_stress_pack,
+    score_stress_pack_in_basis, select_vintage_factors, shrunk_covariance,
+    validate_factor_overrides, validate_horizon_proposal, validate_shock_proposal,
+    warm_full_conditional_explainer, ExecutablePlanInput, GroupWeightBound,
+    HorizonPathComputeInput, OptimizePortfolioInput, OptimizerScenarioInput, RelativeBasis,
+    RiskAnalyticsInput, StressScenarioSpec, DEFAULT_MIN_BACKGROUND_ROWS,
 };
 
 use crate::gemini_client::{GeminiService, ProposeHorizonShocksRequest, ProposeShocksRequest};

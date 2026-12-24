@@ -350,6 +350,7 @@ pub(super) async fn collect_stress_pack_specs(
     deps: &ScenarioEngineDeps,
     matrix: &EventReturnsMatrix,
     events: &IndexMap<String, HistoricalEvent>,
+    basis: &RelativeBasis,
     samples: &IndexMap<String, Portfolio>,
     live_as_of: NaiveDate,
 ) -> Vec<StressScenarioSpec> {
@@ -376,22 +377,14 @@ pub(super) async fn collect_stress_pack_specs(
                             narrative_summary: template.summary,
                         },
                         None => {
-                            let raw_tags = scenario_fallback_tags(sc.key);
-                            let tags: &[&str] = if raw_tags.is_empty() {
-                                &["volatility"]
-                            } else {
-                                raw_tags
-                            };
-                            let preferred_ids = scenario_fallback_events(sc.key);
-                            let (emp_shocks, matched_ids) =
-                                empirical_shocks_for_tags(matrix, events, tags, preferred_ids);
+                            let fallback = scenario_fallback_shocks(matrix, events, sc.key, basis);
                             StressScenarioSpec {
                                 key: sc.key.to_string(),
                                 name: sc.name.to_string(),
                                 text: sc.text.to_string(),
-                                source: "historical_median".to_string(),
-                                shocks: emp_shocks,
-                                analog_ids: matched_ids,
+                                source: fallback.source.to_string(),
+                                shocks: fallback.shocks,
+                                analog_ids: fallback.analog_ids,
                                 narrative_summary: None,
                             }
                         }
@@ -411,7 +404,7 @@ pub(super) async fn collect_stress_pack_specs(
 /// Concurrently fetches portfolio betas, the full historical event matrix, and
 /// optional benchmark betas; reuses today's cached macro shocks across the 4
 /// sample books (stripping periphery shocks and truncating narratives to 240
-/// chars), falling back transparently to empirical historical-analog medians.
+/// chars), falling back transparently to each scenario's past episodes.
 pub async fn compute_stress_pack(
     deps: &ScenarioEngineDeps,
     portfolio: &Portfolio,
@@ -483,7 +476,9 @@ pub async fn compute_stress_pack_as_of(
     let matrix = matrix_res?;
     let events = load_events()?;
     let samples = sample_portfolios()?;
-    let specs = collect_stress_pack_specs(deps, &matrix, events, samples, effective_date).await;
+    let specs =
+        collect_stress_pack_specs(deps, &matrix, events, &model.basis, samples, effective_date)
+            .await;
     let curated_as_of = deps
         .warm_cache
         .curated_factor_status()
@@ -1031,7 +1026,15 @@ pub async fn optimize_portfolio_extended(
     progress.stage("stress_pack", "start");
     let events = load_events()?;
     let samples = sample_portfolios()?;
-    let specs = collect_stress_pack_specs(deps, &matrix, events, samples, effective_as_of).await;
+    let specs = collect_stress_pack_specs(
+        deps,
+        &matrix,
+        events,
+        &model.basis,
+        samples,
+        effective_as_of,
+    )
+    .await;
     let curated_as_of = deps
         .warm_cache
         .curated_factor_status()

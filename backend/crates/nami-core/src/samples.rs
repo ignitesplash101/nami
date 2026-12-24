@@ -107,6 +107,46 @@ pub fn scenario_fallback_events(key: &str) -> &'static [&'static str] {
     }
 }
 
+/// How the zero-LLM fallback combines several past episodes into one shock vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackBlend {
+    /// Median of each factor on its own. One extreme episode cannot dominate, but the
+    /// result is only coherent when the episodes agree on how sectors move with the market.
+    FactorMedian,
+    /// Average of whole episodes. Pricing is linear, so any portfolio's loss is exactly the
+    /// average of its losses in the episodes.
+    EpisodeAverage,
+}
+
+impl FallbackBlend {
+    /// `source` value reported on the scenario row.
+    pub fn source(self) -> &'static str {
+        match self {
+            Self::FactorMedian => "historical_median",
+            Self::EpisodeAverage => "historical_average",
+        }
+    }
+}
+
+pub fn scenario_fallback_blend(key: &str) -> FallbackBlend {
+    match key {
+        // Technology led these selloffs while the broad market fell anywhere from 1% to 20%.
+        // Separate medians pair one episode's market move with another's technology move.
+        "ai_capex_unwind" => FallbackBlend::EpisodeAverage,
+        _ => FallbackBlend::FactorMedian,
+    }
+}
+
+/// Identifies how a scenario's fallback shocks are built, so results cached under an earlier
+/// episode list or blend are not served again.
+pub fn scenario_fallback_recipe(key: &str) -> String {
+    format!(
+        "{}:{}",
+        scenario_fallback_blend(key).source(),
+        scenario_fallback_events(key).join(",")
+    )
+}
+
 pub fn scenario_fallback_tags(key: &str) -> &'static [&'static str] {
     match key {
         "ai_capex_unwind" => &["technology", "volatility"],

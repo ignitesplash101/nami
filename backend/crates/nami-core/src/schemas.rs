@@ -761,6 +761,8 @@ pub struct StressPackSummary {
     pub most_fragile_ticker: Option<String>,
     pub n_cached_macro: usize,
     pub n_historical_median: usize,
+    #[serde(default)]
+    pub n_historical_average: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
