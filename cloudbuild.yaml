@@ -138,7 +138,7 @@ steps:
 
 # Pure-Rust release compile + parallel test gates on default e2-standard-2
 # (2,500 free build-minutes/month; omit paid E2_HIGHCPU_8).
-timeout: 2400s
+timeout: 3600s
 
 options:
   dynamicSubstitutions: true
