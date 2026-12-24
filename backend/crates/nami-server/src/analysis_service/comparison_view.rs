@@ -35,6 +35,141 @@ pub struct ResolveComparisonInput {
     pub persist: bool,
 }
 
+pub(super) const MAX_COMPARED_CASES: usize = 6;
+
+/// Pick at most `limit` cases when nobody listed them: the first case plus the most recent ones, in
+/// their original order. The second value says which cases were left out.
+pub(super) fn first_and_latest_cases(
+    cases: &[AnalysisRunRecord],
+    limit: usize,
+    lang: &str,
+) -> (Vec<AnalysisRunRecord>, Option<String>) {
+    let mut picked = cases.to_vec();
+    if picked.len() > limit {
+        picked.drain(1..=picked.len() - limit);
+    }
+    let note = left_out_cases_note(cases, &picked, lang);
+    (picked, note)
+}
+
+pub(super) fn left_out_cases_note(
+    cases: &[AnalysisRunRecord],
+    picked: &[AnalysisRunRecord],
+    lang: &str,
+) -> Option<String> {
+    let left_out: Vec<String> = cases
+        .iter()
+        .filter(|r| !picked.iter().any(|p| p.run_id == r.run_id))
+        .map(|r| format!("{} (`{}`)", r.branch_label, r.run_id))
+        .collect();
+    if left_out.is_empty() {
+        return None;
+    }
+    Some(if lang == "ja" {
+        format!(
+            "この分析には {} 件のケースがあり、そのうち {} 件を比較しました。含めていないケース: {}。",
+            cases.len(),
+            picked.len(),
+            left_out.join("、")
+        )
+    } else {
+        format!(
+            "This analysis has {} cases and this compares {} of them. Left out: {}.",
+            cases.len(),
+            picked.len(),
+            left_out.join(", ")
+        )
+    })
+}
+
+/// Make sure an explicitly named baseline takes part in a scenario comparison chart; a chart that
+/// quietly used another baseline would mislabel every delta.
+pub(crate) async fn add_named_baseline(
+    state: &AppState,
+    baseline_run_id: Option<&str>,
+    primary: &AnalysisRunRecord,
+    compared: &mut Vec<AnalysisRunRecord>,
+    lang: &str,
+) -> std::result::Result<(), ApiError> {
+    let Some(id) = baseline_run_id.filter(|id| !id.trim().is_empty()) else {
+        return Ok(());
+    };
+    if primary.run_id == id || compared.iter().any(|r| r.run_id == id) {
+        return Ok(());
+    }
+    let baseline = get_cached_analysis_run(state, &primary.owner_id, id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(if lang == "ja" {
+                format!(
+                    "基準に指定されたケース '{id}' が見つかりません（削除済みまたは期限切れ）。"
+                )
+            } else {
+                format!("Baseline run '{id}' was not found or has expired.")
+            })
+        })?;
+    compared.push(baseline);
+    Ok(())
+}
+
+/// The saved settings of a comparison, for recomputing it with an added case.
+pub(crate) fn options_from_saved_view(
+    saved: Option<&PersistedComparisonView>,
+    lang: &str,
+) -> CompareRequestOptions {
+    let Some(pv) = saved else {
+        return CompareRequestOptions {
+            lang: lang.to_string(),
+            ..Default::default()
+        };
+    };
+    CompareRequestOptions {
+        display_currency: Some(pv.reporting_currency.clone()),
+        sort_metric: pv.sort_metric.clone(),
+        reference_run_id: pv.reference_run_id.clone(),
+        threshold_rules: pv.threshold_rules.clone(),
+        settings_version: pv.settings_version.max(1),
+        previous_threshold_rules: pv.previous_threshold_rules.clone(),
+        previous_settings_version: pv.previous_settings_version,
+        lang: lang.to_string(),
+        ..Default::default()
+    }
+}
+
+/// Store `view`, whose limits were read at settings version `read_version`. A limit edit that lost a
+/// race stores nothing and returns `false`; a plain view refresh keeps the newer stored limits.
+pub(super) fn store_comparison_view(
+    thread: &mut AnalysisThreadRecord,
+    mut view: PersistedComparisonView,
+    read_version: u64,
+    edits_limits: bool,
+) -> bool {
+    if let Some(stored) = thread
+        .comparisons
+        .iter()
+        .find(|c| c.comparison_id == view.comparison_id)
+        .filter(|c| c.settings_version.max(1) != read_version)
+    {
+        if edits_limits {
+            return false;
+        }
+        view.threshold_rules = stored.threshold_rules.clone();
+        view.settings_version = stored.settings_version;
+        view.previous_threshold_rules = stored.previous_threshold_rules.clone();
+        view.previous_settings_version = stored.previous_settings_version;
+    }
+    upsert_thread_comparison(thread, view);
+    true
+}
+
+pub(super) fn limits_changed_elsewhere(lang: &str) -> ApiError {
+    ApiError::conflict(if lang == "ja" {
+        "この比較の条件は別の操作で変更されたため、今回の変更は保存していません。再読み込みしてからもう一度お試しください。"
+    } else {
+        "The limits of this comparison were changed elsewhere, so this change was not saved. Reload and try again."
+    })
+}
+
 /// Shared comparison resolution service honoring exact membership vs. pair-focus separation:
 /// - Opening by `comparison_id` resolves the ENTIRE saved ordered `run_ids` set (up to 6 runs),
 ///   reporting expired/missing IDs without silent substitution.
@@ -100,9 +235,31 @@ pub async fn resolve_comparison_view(
     let mut resolved_targ_id = req.target_run_id.clone();
     let mut membership_changed_from_saved = false;
 
+    let mut case_selection_note: Option<String> = None;
+    let named_ids = [&req.baseline_run_id, &req.target_run_id];
+
     if !req.run_ids.is_empty() {
+        let mut requested: Vec<&String> = Vec::new();
+        for rid in req.run_ids.iter().chain(named_ids.into_iter().flatten()) {
+            if !requested.contains(&rid) {
+                requested.push(rid);
+            }
+        }
+        if requested.len() > MAX_COMPARED_CASES {
+            return Err(ApiError::unprocessable(if lang == "ja" {
+                format!(
+                    "一度に比較できるのは {MAX_COMPARED_CASES} ケースまでです（指定: {} ケース）。比較するケースを減らしてください。",
+                    requested.len()
+                )
+            } else {
+                format!(
+                    "A comparison holds at most {MAX_COMPARED_CASES} cases, and {} were requested. Choose fewer cases.",
+                    requested.len()
+                )
+            }));
+        }
         let mut seen = Vec::new();
-        for rid in req.run_ids.iter().take(6) {
+        for rid in &req.run_ids {
             if seen.contains(rid) {
                 continue;
             }
@@ -114,7 +271,7 @@ pub async fn resolve_comparison_view(
             }
         }
         if let Some(ref bid) = req.baseline_run_id {
-            if !runs.iter().any(|r| &r.run_id == bid) && runs.len() < 6 {
+            if !runs.iter().any(|r| &r.run_id == bid) {
                 if let Some(b) = get_cached_analysis_run(state, owner_id, bid).await? {
                     runs.insert(0, b);
                 } else if !stale_missing.contains(bid) {
@@ -123,7 +280,7 @@ pub async fn resolve_comparison_view(
             }
         }
         if let Some(ref tid) = req.target_run_id {
-            if !runs.iter().any(|r| &r.run_id == tid) && runs.len() < 6 {
+            if !runs.iter().any(|r| &r.run_id == tid) {
                 if let Some(t) = get_cached_analysis_run(state, owner_id, tid).await? {
                     runs.push(t);
                 } else if !stale_missing.contains(tid) {
@@ -152,11 +309,23 @@ pub async fn resolve_comparison_view(
                 stale_missing.push(rid.clone());
             }
         }
-        if resolved_base_id.is_none() {
-            resolved_base_id = Some(pv.baseline_run_id.clone());
+        // Naming one side keeps the saved other side, unless that is the same run: then the saved
+        // pair is simply read in the opposite direction. A saved side whose run was deleted is not
+        // replaced silently; `stale_missing` reports it and a pair is chosen from what is left.
+        let saved = |id: &String, opposite: &String, named: &Option<String>| {
+            let side = if named.as_ref() == Some(id) {
+                opposite
+            } else {
+                id
+            };
+            (!stale_missing.contains(side)).then(|| side.clone())
+        };
+        let (saved_base, saved_targ) = (&pv.baseline_run_id, &pv.target_run_id);
+        if req.baseline_run_id.is_none() {
+            resolved_base_id = saved(saved_base, saved_targ, &req.target_run_id);
         }
-        if resolved_targ_id.is_none() {
-            resolved_targ_id = Some(pv.target_run_id.clone());
+        if req.target_run_id.is_none() {
+            resolved_targ_id = saved(saved_targ, saved_base, &req.baseline_run_id);
         }
     } else if let (Some(bid), Some(tid)) = (&req.baseline_run_id, &req.target_run_id) {
         let b = get_cached_analysis_run(state, owner_id, bid)
@@ -177,12 +346,42 @@ pub async fn resolve_comparison_view(
         runs.push(t);
     } else if let Some(ref aid) = req.analysis_id {
         let (_, all) = load_reconciled_thread_with_runs(state, owner_id, aid).await?;
-        for r in all
+        let cases: Vec<AnalysisRunRecord> = all
             .into_iter()
             .filter(|r| matches!(r.analysis_kind, AnalysisKind::Stress | AnalysisKind::WhatIf))
-            .take(6)
+            .collect();
+        (runs, case_selection_note) = first_and_latest_cases(&cases, MAX_COMPARED_CASES, &lang);
+        for named in cases
+            .iter()
+            .filter(|r| named_ids.into_iter().flatten().any(|id| id == &r.run_id))
         {
-            runs.push(r);
+            if !runs.iter().any(|r| r.run_id == named.run_id) {
+                runs[0] = named.clone();
+                case_selection_note = left_out_cases_note(&cases, &runs, &lang);
+            }
+        }
+    }
+    for id in named_ids.into_iter().flatten() {
+        if stale_missing.contains(id) || (!runs.is_empty() && !runs.iter().any(|r| &r.run_id == id))
+        {
+            return Err(
+                if get_cached_analysis_run(state, owner_id, id)
+                    .await?
+                    .is_some()
+                {
+                    ApiError::conflict(if lang == "ja" {
+                        format!("ケース '{id}' はこの比較に含まれていません。")
+                    } else {
+                        format!("Run '{id}' is not part of this comparison.")
+                    })
+                } else {
+                    ApiError::not_found(if lang == "ja" {
+                        format!("ケース '{id}' が見つかりません（削除済みまたは期限切れ）。")
+                    } else {
+                        format!("Analysis run '{id}' was not found or has expired.")
+                    })
+                },
+            );
         }
     }
 
@@ -217,7 +416,7 @@ pub async fn resolve_comparison_view(
     let ref_run_id = req.reference_run_id.clone().or_else(|| {
         persisted_defaults
             .as_ref()
-            .and_then(|p| p.reference_run_id.clone())
+            .map_or(req.baseline_run_id.clone(), |p| p.reference_run_id.clone())
     });
     let existing_rules = persisted_defaults
         .as_ref()
@@ -260,9 +459,11 @@ pub async fn resolve_comparison_view(
         || req
             .threshold_mutation
             .as_ref()
-            .is_some_and(|m| m.is_preview);
+            .is_some_and(|m| m.is_preview)
+        // A limit change that is not going to be stored is only a preview of that change.
+        || (req.threshold_mutation.is_some() && !req.persist);
 
-    let (rules, limit_changes, next_ver, next_prev_rules, next_prev_ver, _rules_mutated) =
+    let (rules, limit_changes, next_ver, next_prev_rules, next_prev_ver, rules_mutated) =
         if let Some(ref mut_req) = req.threshold_mutation {
             let (next_r, chg, changed) = apply_threshold_mutation(
                 &existing_rules,
@@ -483,6 +684,9 @@ pub async fn resolve_comparison_view(
         lang,
     };
 
+    let limits_as_saved = persisted_defaults
+        .as_ref()
+        .is_some_and(|p| p.threshold_rules == opts.threshold_rules);
     let mut cmp = compute_comparison_set(
         &runs,
         resolved_base_id.as_deref(),
@@ -490,7 +694,7 @@ pub async fn resolve_comparison_view(
         &opts,
     )?;
 
-    if _rules_mutated {
+    if rules_mutated {
         if let Some(ref cid) = cmp.comparison_id {
             state
                 .analysis_review_cache
@@ -524,8 +728,14 @@ pub async fn resolve_comparison_view(
         None
     };
 
+    if let Some(note) = case_selection_note {
+        cmp.summary_markdown = format!("{note}\n\n{}", cmp.summary_markdown);
+        cmp.warnings.push(note);
+    }
+
     // Re-attach durable verification_report when reopening a verified / limit_flipped comparison!
-    if cmp.verification_report.is_none() {
+    // Its verdict only holds for the cases and limits it was computed with.
+    if cmp.verification_report.is_none() && !membership_changed_from_saved && limits_as_saved {
         if let Some(ref vr) = persisted_defaults
             .as_ref()
             .and_then(|p| p.verification_report.clone())
@@ -543,11 +753,29 @@ pub async fn resolve_comparison_view(
             if let Some(ref rec) = registered_preview {
                 pv_clone.persisted_previews.push(rec.clone());
             }
+            // Keep the saved member list when some members were deleted, so later openings still
+            // report them instead of showing a smaller comparison as if it were complete.
+            if let Some(saved) = persisted_defaults
+                .as_ref()
+                .filter(|p| p.comparison_id == pv_clone.comparison_id)
+                .filter(|_| req.run_ids.is_empty() && !cmp.stale_or_missing_run_ids.is_empty())
+            {
+                pv_clone.run_ids = saved.run_ids.clone();
+                pv_clone.baseline_run_id = saved.baseline_run_id.clone();
+                pv_clone.target_run_id = saved.target_run_id.clone();
+            }
+            let mut stored = true;
             let _ = mutate_thread_atomic(state, owner_id, &cmp.analysis_id, |th| {
-                upsert_thread_comparison(th, pv_clone.clone());
-                th.active_comparison_id = Some(pv_clone.comparison_id.clone());
+                stored =
+                    store_comparison_view(th, pv_clone.clone(), cur_settings_ver, rules_mutated);
+                if stored {
+                    th.active_comparison_id = Some(pv_clone.comparison_id.clone());
+                }
             })
             .await?;
+            if !stored {
+                return Err(limits_changed_elsewhere(&opts.lang));
+            }
         }
     } else if let Some(ref rec) = registered_preview {
         persist_sizing_preview_durable(state, owner_id, rec).await;
@@ -616,10 +844,21 @@ pub(super) fn build_explain_tickers_answer(
         .nav_reporting
         .and_then(|n| translate_run_amount(run, n, ccy).map(|(v, _, _)| v));
     let pnl = run.payload.get("portfolio_pnl");
-    let total_pnl = pnl
-        .and_then(|p| p.get("total_pnl"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let total_pnl = pnl.and_then(|p| p.get("total_pnl")).and_then(Value::as_f64);
+    let Some(total_pnl) = total_pnl else {
+        let md = if lang == "ja" {
+            format!(
+                "**{}**（`{}`）にはシナリオ損益の記録がないため、銘柄別の寄与を説明できません。\n",
+                run.branch_label, run.run_id
+            )
+        } else {
+            format!(
+                "**{}** (`{}`) has no recorded scenario P&L, so there are no holding contributions to explain.\n",
+                run.branch_label, run.run_id
+            )
+        };
+        return (md, Vec::new());
+    };
     let by_tk_tot = pnl
         .and_then(|p| p.get("by_ticker_total"))
         .and_then(Value::as_object);
@@ -648,7 +887,8 @@ pub(super) fn build_explain_tickers_answer(
             targets.push(su);
         }
     }
-    if targets.is_empty() {
+    let nobody_named_a_holding = targets.is_empty();
+    if nobody_named_a_holding {
         // Default to top 3 loss drivers
         if let Some(m) = by_tk_tot {
             let mut pairs: Vec<(String, f64)> = m
@@ -664,7 +904,62 @@ pub(super) fn build_explain_tickers_answer(
 
     let mut md = String::new();
     let mut rows = Vec::new();
+    if nobody_named_a_holding {
+        let (net_pct, net_money) = run_net_pnl_pct_and_rep(run, ccy);
+        let net_pct = net_pct.unwrap_or(total_pnl) * 100.0;
+        let total = net_money
+            .map(|v| format!("**{}** ({net_pct:+.2}%)", format_signed_money(v, ccy)))
+            .unwrap_or_else(|| format!("**{net_pct:+.2}%**"));
+        md.push_str(&match (lang == "ja", targets.is_empty()) {
+            (true, true) => format!(
+                "**{}** のポートフォリオ全体の損益は {total} です。\n\n",
+                run.branch_label
+            ),
+            (true, false) => format!(
+                "**{}** のポートフォリオ全体の損益は {total} です。影響の大きい銘柄:\n\n",
+                run.branch_label
+            ),
+            (false, true) => format!(
+                "**{}**: total portfolio P&L is {total}.\n\n",
+                run.branch_label
+            ),
+            (false, false) => format!(
+                "**{}**: total portfolio P&L is {total}. Largest contributions by holding:\n\n",
+                run.branch_label
+            ),
+        });
+    }
     for tk in &targets {
+        let held = run.holdings_weights.get(tk).is_some_and(|w| w.abs() > 1e-9)
+            || by_tk_tot.is_some_and(|m| m.contains_key(tk));
+        if !held {
+            let factor_pct = pnl
+                .and_then(|p| p.get("by_factor_naive"))
+                .and_then(|m| m.get(tk.strip_prefix("FACTOR:").unwrap_or(tk)))
+                .and_then(Value::as_f64);
+            if let Some(pct) = factor_pct {
+                let money = nav_c
+                    .map(|n| format!(" ({})", format_signed_money(pct * n, ccy)))
+                    .unwrap_or_default();
+                md.push_str(&if lang == "ja" {
+                    format!("### `{tk}`\n- 市場ファクターです。このケースの損益への直接寄与は **{:+.2}%**{money} です。\n", pct * 100.0)
+                } else {
+                    format!("### `{tk}`\n- A market factor. Its direct contribution to this case's P&L is **{:+.2}%**{money}.\n", pct * 100.0)
+                });
+                continue;
+            }
+            let proxied = run
+                .resolved_positions
+                .iter()
+                .any(|p| p.ticker.eq_ignore_ascii_case(tk));
+            md.push_str(&match (lang == "ja", proxied) {
+                (true, true) => format!("### `{tk}`\n- 代替指標（プロキシ）を通じて計算しているため、この銘柄単独の損益は記録されていません。\n"),
+                (true, false) => format!("### `{tk}`\n- このケースでは保有していません。\n"),
+                (false, true) => format!("### `{tk}`\n- Modeled through a risk proxy, so this holding has no P&L of its own in this case.\n"),
+                (false, false) => format!("### `{tk}`\n- Not held in this case.\n"),
+            });
+            continue;
+        }
         let weight = run.holdings_weights.get(tk).copied().unwrap_or(0.0);
         let tk_loss = by_tk_tot
             .and_then(|m| m.get(tk))
@@ -726,7 +1021,7 @@ pub(super) fn build_explain_tickers_answer(
 
         if lang == "ja" {
             md.push_str(&format!(
-                "### `{tk}`\n- **構成比:** {:.2}% / **構造リスク寄与 (Euler CCTR):** {} (リスク/資本比 {})\n- **シナリオ損益:** **{:+.2}%**{}（ポートフォリオ総損益 {:+.2}% の **{:.1}%**；銘柄想定リターン {:+.2}% = {:.2}% × {:+.2}%）\n",
+                "### `{tk}`\n- **構成比:** {:.2}% / **構造リスク寄与 (Euler CCTR):** {} (リスク/資本比 {})\n- **シナリオ損益:** **{:+.2}%**{}（ポートフォリオ総損益 {:+.2}% の **{:.1}%**；計算: 構成比 {:.2}% × 銘柄想定リターン {:+.2}% = {:+.2}%）\n",
                 weight * 100.0,
                 risk_share.map(|r| format!("{:.2}%", r * 100.0)).unwrap_or_else(|| "—".into()),
                 ratio.map(|r| format!("{r:.2}×")).unwrap_or_else(|| "—".into()),
@@ -734,9 +1029,9 @@ pub(super) fn build_explain_tickers_answer(
                 money.as_deref().map(|m| format!(" ({m})")).unwrap_or_default(),
                 total_pnl * 100.0,
                 share_of_loss * 100.0,
-                implied_ret * 100.0,
                 weight * 100.0,
                 implied_ret * 100.0,
+                tk_loss * 100.0,
             ));
         } else {
             md.push_str(&format!(
@@ -757,7 +1052,12 @@ pub(super) fn build_explain_tickers_answer(
         }
         if !beta_terms.is_empty() {
             md.push_str(&format!(
-                "- **Top factor β × shock terms:** {}\n",
+                "- **{}:** {}\n",
+                if lang == "ja" {
+                    "主なファクター項（β × ショック）"
+                } else {
+                    "Top factor β × shock terms"
+                },
                 beta_terms.join(" · ")
             ));
         }
@@ -778,6 +1078,10 @@ pub(super) fn build_explain_tickers_answer(
             ),
             detail: beta_terms.join("; "),
         });
+    }
+
+    if rows.is_empty() {
+        return (md, Vec::new());
     }
 
     // Explicit note distinguishing structural risk contribution from scenario attribution
@@ -810,4 +1114,44 @@ pub(super) fn build_explain_tickers_answer(
     }];
 
     (md, facts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limit_edit_based_on_an_older_version_is_not_stored() {
+        let view = |version: u64, savings: f64| -> PersistedComparisonView {
+            serde_json::from_value(json!({
+                "comparison_id": "ancmp_1", "analysis_id": "an_1",
+                "baseline_run_id": "a", "target_run_id": "b", "run_ids": ["a", "b"],
+                "baseline_hash": "", "target_hash": "", "reporting_currency": "USD",
+                "active_tab": "holdings", "settings_version": version,
+                "created_at": Utc::now(), "updated_at": Utc::now(),
+                "threshold_rules": [{"rule_id": "floor", "label": "", "kind": "min_savings",
+                                     "threshold_value": savings, "unit": "reporting_money"}],
+            }))
+            .unwrap()
+        };
+        let mut thread: AnalysisThreadRecord = serde_json::from_value(json!({
+            "analysis_id": "an_1", "owner_id": "o", "title": "", "language": "en",
+            "active_run_id": "a", "active_currency": "USD",
+            "created_at": Utc::now(), "updated_at": Utc::now(),
+        }))
+        .unwrap();
+        let stored = |t: &AnalysisThreadRecord| {
+            let c = &t.comparisons[0];
+            (c.settings_version, c.threshold_rules[0].threshold_value)
+        };
+
+        assert!(store_comparison_view(&mut thread, view(1, 100.0), 1, false));
+        // Two editors both read version 1; only the first one may write version 2.
+        assert!(store_comparison_view(&mut thread, view(2, 200.0), 1, true));
+        assert!(!store_comparison_view(&mut thread, view(2, 300.0), 1, true));
+        assert_eq!(stored(&thread), (2, 200.0));
+        // Saving another tab or currency from the older page keeps the newer limits.
+        assert!(store_comparison_view(&mut thread, view(1, 100.0), 1, false));
+        assert_eq!(stored(&thread), (2, 200.0));
+    }
 }

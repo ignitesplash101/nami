@@ -23,16 +23,17 @@ use nami_llm::{
 };
 
 use crate::analysis_compare::CompareRequestOptions;
+use crate::analysis_nl::default_heatmap_range;
 use crate::analysis_service::{
-    ask_analysis, branch_from_heatmap_cell, branch_stress_run_with_request_id,
+    add_named_baseline, ask_analysis, branch_from_heatmap_cell, branch_stress_run_with_request_id,
     build_chart_spec_for_run_with_baseline, compare_analysis_runs_impl,
     compare_analysis_set_with_options, complete_matrix_cell_run, create_analysis_run,
-    execute_multi_market_size_test, execute_review_and_rerun,
+    describe_refresh, execute_multi_market_size_test, execute_review_and_rerun,
     format_deterministic_diagnostics_markdown, format_review_markdown,
     generate_sensitivity_heatmap_run, get_cached_analysis_run, load_reconciled_thread_with_runs,
-    load_thread_runs, mutate_thread_atomic, refresh_analysis_run, replay_analysis_run,
-    resolve_comparison_view, upsert_thread_comparison, AskAnalysisInput, BranchCellOutcome,
-    CreateAnalysisRunInput, MultiMarketSizeTestInput, ResolveComparisonInput,
+    load_thread_runs, mutate_thread_atomic, options_from_saved_view, refresh_analysis_run,
+    replay_analysis_run, resolve_comparison_view, upsert_thread_comparison, AskAnalysisInput,
+    BranchCellOutcome, CreateAnalysisRunInput, MultiMarketSizeTestInput, ResolveComparisonInput,
     DEFAULT_ANALYSIS_OWNER,
 };
 use crate::state::AppState;
@@ -446,7 +447,7 @@ fn rerun_analysis_properties() -> Value {
         ("selection_context", selection_context_schema()),
         (
             "complete_unspecified",
-            json!({ "type": "boolean", "default": false }),
+            json!({ "type": "boolean", "description": "Omit to keep the parent run's setting." }),
         ),
         (
             "apply_latest_review_patch",
@@ -1332,6 +1333,9 @@ pub async fn dispatch_interactive_analysis_tool(
                     }
                 }
             }
+            add_named_baseline(state, base_id_arg, &run, &mut compared, lang)
+                .await
+                .map_err(crate::mcp::api_error_text)?;
             let mut spec = build_chart_spec_for_run_with_baseline(
                 &run,
                 ctype,
@@ -1711,7 +1715,7 @@ pub async fn dispatch_interactive_analysis_tool(
                         &locks,
                         args.get("complete_unspecified")
                             .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                            .unwrap_or(parent.completion_enabled.unwrap_or(false)),
                         lbl,
                         AnalysisOperationKind::Branch,
                         lang,
@@ -1766,9 +1770,9 @@ pub async fn dispatch_interactive_analysis_tool(
                         DEFAULT_ANALYSIS_OWNER,
                         &parent,
                         xf,
-                        parse_rng("x_range_pct", (-10.0, 10.0, 5.0)),
+                        parse_rng("x_range_pct", default_heatmap_range(xf)),
                         yf,
-                        parse_rng("y_range_pct", (-20.0, 0.0, 5.0)),
+                        parse_rng("y_range_pct", default_heatmap_range(yf)),
                         lang,
                     ))
                     .await
@@ -1970,15 +1974,7 @@ pub async fn dispatch_interactive_analysis_tool(
                                     .map(|p| p.reporting_currency.clone())
                             }),
                             comparison_mode: Some("matrix".to_string()),
-                            reference_run_id: existing_pv_for_cmp
-                                .as_ref()
-                                .and_then(|p| p.reference_run_id.clone()),
-                            threshold_rules: existing_pv_for_cmp
-                                .as_ref()
-                                .map(|p| p.threshold_rules.clone())
-                                .unwrap_or_default(),
-                            lang: lang.to_string(),
-                            ..Default::default()
+                            ..options_from_saved_view(existing_pv_for_cmp.as_ref(), lang)
                         },
                     )
                     .map_err(crate::mcp::api_error_text)?;
@@ -2141,15 +2137,12 @@ pub async fn dispatch_interactive_analysis_tool(
                             .await
                             .map_err(crate::mcp::api_error_text)?;
                     Ok(AnalysisMcpOutcome {
-                        text: format!(
-                            "Explicitly refreshed `{}` into new run `{}` (pricing date `{}`).",
-                            parent.run_id,
-                            refreshed.run_id,
-                            refreshed.effective_pricing_date.as_deref().unwrap_or("n/a")
-                        ),
+                        text: describe_refresh(&parent, &refreshed, lang),
                         structured: json!({
                             "operation_kind": "refresh",
                             "run_id": refreshed.run_id,
+                            "parent_run_id": refreshed.parent_run_id,
+                            "warnings": refreshed.warnings,
                             "assumption_diff": diff,
                             "actual_cost_usd": 0.0,
                         }),
@@ -2366,7 +2359,7 @@ pub async fn dispatch_interactive_analysis_tool(
                 .or_else(|| sel_ctx.as_ref().and_then(|s| s.target_run_id.clone()));
             let mut run_ids = Vec::new();
             if let Some(arr) = args.get("run_ids").and_then(Value::as_array) {
-                for v in arr.iter().take(6) {
+                for v in arr {
                     let rid = v
                         .as_str()
                         .ok_or_else(|| "Each entry in 'run_ids' must be a run ID string.".to_string())?;

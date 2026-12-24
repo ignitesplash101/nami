@@ -339,6 +339,25 @@ describe("Phase 80 Web UI Auditability, Verification & CSV Parity", () => {
     expect(screen.getByTestId("sizing-proof-pill").textContent).toBe("Gross-only estimate");
     expect(screen.getByTestId("btn-preview-multi-market-test")).toBeDisabled();
     expect(screen.getByTestId("sizing-confirm-blocked-reason").textContent).toContain("Gross-only");
+    const grossLead = screen.getByTestId("sizing-lead-summary").textContent;
+    expect(grossLead).toContain("Sell-off protection before fees");
+    expect(grossLead).toContain("Rebound cost before fees");
+    expect(document.body.textContent).not.toContain("after fees.");
+
+    cleanup();
+    window.history.replaceState({}, "", "/?lang=ja");
+    render(
+      <LanguageProvider>
+        <AnalysisChartCard
+          spec={{ ...wrappedGross.spec, language: "ja" }}
+          comparison={wrappedGross.comparison}
+          onTestSizeAcrossMarkets={vi.fn()}
+        />
+      </LanguageProvider>
+    );
+    expect(screen.getByTestId("sizing-lead-summary").textContent).toContain("手数料控除前・下落保護");
+    expect(screen.getByTestId("sizing-lead-summary").textContent).not.toContain("手数料控除後");
+    window.history.replaceState({}, "", "/");
   });
 
   it("renders honest verification status (limit_flipped & partial_failures, never Engine-verified) and exports full Phase 80 CSV metadata", () => {

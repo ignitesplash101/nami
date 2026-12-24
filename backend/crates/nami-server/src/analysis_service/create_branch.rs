@@ -34,12 +34,34 @@ pub struct CreateAnalysisRunInput {
     pub benchmark: Option<String>,
 }
 
+/// Server-side lineage of a run created from an existing one. Kept out of
+/// `CreateAnalysisRunInput` because clients deserialize that type and must not claim a parent.
+#[derive(Debug, Clone)]
+pub(super) struct RunLineage {
+    pub parent_run_id: String,
+    pub operation_kind: AnalysisOperationKind,
+    pub complete_unspecified: bool,
+    /// Set when the holdings are the parent's own weights rather than a re-resolved book.
+    pub carried_holdings_basis: Option<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Create and persist a new immutable, user-scoped `AnalysisRunRecord` + thread anchor.
 pub async fn create_analysis_run(
     state: &AppState,
     owner_id: &str,
     input: CreateAnalysisRunInput,
 ) -> std::result::Result<AnalysisRunRecord, ApiError> {
+    create_analysis_run_with_lineage(state, owner_id, input, None).await
+}
+
+pub(super) async fn create_analysis_run_with_lineage(
+    state: &AppState,
+    owner_id: &str,
+    input: CreateAnalysisRunInput,
+    lineage: Option<RunLineage>,
+) -> std::result::Result<AnalysisRunRecord, ApiError> {
+    let complete_unspecified = lineage.as_ref().is_some_and(|l| l.complete_unspecified);
     let lang = input.language.as_deref().unwrap_or("en");
     let kind = input.analysis_kind.unwrap_or(AnalysisKind::Stress);
 
@@ -222,7 +244,8 @@ pub async fn create_analysis_run(
         (k.to_string(), l.to_string(), s)
     };
 
-    let eval_date = input.as_of_date;
+    // The selector's own date priced the holdings, so the shocks must use the same one.
+    let eval_date = selector_used.as_of_date.or(input.as_of_date);
     // Compute stress P&L first so `ScenarioSingleFlight`'s bounded book-model cache warms once,
     // then `compute_book_risk_analytics` hits the cached fitted betas directly without double regression!
     let outcome = Box::pin(evaluate_shocks_for_portfolio(
@@ -230,7 +253,7 @@ pub async fn create_analysis_run(
         &risk_portfolio,
         &base_shocks,
         None,
-        false,
+        complete_unspecified,
         4.0,
         eval_date,
     ))
@@ -285,6 +308,10 @@ pub async fn create_analysis_run(
         }
     }
 
+    if let Some(ref l) = lineage {
+        warnings.extend(l.warnings.iter().cloned());
+    }
+
     let payload = json!({
         "scenario_key": scenario_key,
         "scenario_label": scenario_label,
@@ -304,18 +331,22 @@ pub async fn create_analysis_run(
     let mut run = AnalysisRunRecord {
         run_id: run_id.clone(),
         analysis_id: analysis_id.clone(),
-        parent_run_id: None,
+        parent_run_id: lineage.as_ref().map(|l| l.parent_run_id.clone()),
         owner_id: owner_id.to_string(),
         branch_label,
-        operation_kind: AnalysisOperationKind::Origin,
+        operation_kind: lineage
+            .as_ref()
+            .map(|l| l.operation_kind)
+            .unwrap_or(AnalysisOperationKind::Origin),
         analysis_kind: kind,
         scope_label: scope_label.clone(),
         selector: selector_used,
         resolved_positions,
         holdings_weights: risk_portfolio.holdings.clone(),
-        holdings_basis: run_manifest
+        holdings_basis: lineage
             .as_ref()
-            .map(|m| m.holdings_basis.clone())
+            .and_then(|l| l.carried_holdings_basis.clone())
+            .or_else(|| run_manifest.as_ref().map(|m| m.holdings_basis.clone()))
             .unwrap_or_else(|| {
                 if valuation_opt.is_some() {
                     "actual_units".to_string()
@@ -336,7 +367,7 @@ pub async fn create_analysis_run(
         effective_fx_date,
         effective_factor_date: Some(outcome.factor_date.clone()),
         effective_factor_observation_end: Some(outcome.factor_date),
-        completion_enabled: Some(false),
+        completion_enabled: Some(complete_unspecified),
         horizon_label: "1M (4W)".to_string(),
         benchmark_ticker: input.benchmark.or(risk_portfolio.benchmark.clone()),
         factor_shocks: base_shocks,
@@ -745,18 +776,51 @@ pub(super) async fn branch_stress_run_inner(
     Ok((child, diff_rows))
 }
 
-pub(super) fn build_axis_steps(lo: f64, hi: f64, step: f64) -> Vec<f64> {
-    let s = step.abs().max(0.5);
-    let mut vals = Vec::new();
-    let mut cur = lo;
-    while cur <= hi + 1e-6 && vals.len() < 7 {
-        vals.push((cur * 100.0).round() / 100.0);
-        cur += s;
+pub(super) const MAX_AXIS_POINTS: usize = 7;
+
+/// Grid points that always reach both ends of the requested range. A step too fine for
+/// `MAX_AXIS_POINTS` is widened by whole multiples; `true` reports that the step was changed.
+pub(super) fn build_axis_steps(lo: f64, hi: f64, step: f64) -> (Vec<f64>, bool) {
+    if !(lo.is_finite() && hi.is_finite() && step.is_finite()) {
+        return (vec![0.0], true);
     }
-    if vals.is_empty() {
-        vals.push(lo);
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    let base = step.abs().max(0.5);
+    let max_intervals = (MAX_AXIS_POINTS - 1) as f64;
+    let intervals = (hi - lo) / base;
+    let fewest = ((intervals - 1e-6) / max_intervals).ceil().max(1.0);
+    // Prefer a multiple that lands on both ends over the finest one that does not.
+    let multiple = [fewest, fewest + 1.0, fewest + 2.0]
+        .into_iter()
+        .find(|m| (intervals / m - (intervals / m).round()).abs() < 1e-6)
+        .filter(|_| fewest > 1.0)
+        .unwrap_or(fewest);
+    let s = base * multiple;
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let mut vals: Vec<f64> = (0..MAX_AXIS_POINTS)
+        .map(|i| lo + s * i as f64)
+        .take_while(|v| *v <= hi + 1e-6)
+        .map(round2)
+        .collect();
+    if vals.len() < MAX_AXIS_POINTS && vals.last().is_some_and(|v| hi - v > 1e-2) {
+        vals.push(round2(hi));
     }
-    vals
+    (vals, (s - step.abs()).abs() > 1e-9)
+}
+
+/// Axis label in the factor's own unit (`bp` for yields) with only the decimals it needs.
+pub(super) fn format_axis_step(factor: &str, value: f64) -> String {
+    let unit = match factor_by_name(factor).map(|f| f.unit) {
+        Some(FactorReturnUnit::YieldChange) => " bp",
+        _ => "%",
+    };
+    let decimals = (0..2)
+        .find(|d| {
+            let scale = 10_f64.powi(*d);
+            ((value * scale).round() / scale - value).abs() < 1e-9
+        })
+        .unwrap_or(2) as usize;
+    format!("{value:+.decimals$}{unit}")
 }
 
 pub(super) fn pct_to_native_shock(factor: &str, pct_points: f64) -> f64 {

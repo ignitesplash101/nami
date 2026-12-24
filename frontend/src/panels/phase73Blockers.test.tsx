@@ -113,6 +113,34 @@ describe("Phase 73 Release Blockers C & D (Frontend)", () => {
     expect(renderedOutputs[1]).toBe(renderedOutputs[2]);
   });
 
+  it("CompareArea compares factor contributions by one method when only one run has the correlation-aware one", () => {
+    const withBoth = makeScenarioResult();
+    withBoth.portfolio_pnl = {
+      ...withBoth.portfolio_pnl,
+      by_factor_naive: { SPY: -0.2 },
+      by_factor_conditional_shapley_explicit: { SPY: -0.05 }
+    };
+    const directOnly = makeScenarioResult();
+    directOnly.portfolio_pnl = {
+      ...directOnly.portfolio_pnl,
+      by_factor_naive: { SPY: -0.2 },
+      by_factor_conditional_shapley_explicit: null
+    };
+    const { container } = render(
+      <LanguageProvider>
+        <CompareArea
+          history={[makeEntry("a", "Run A", withBoth), makeEntry("b", "Run B", directOnly)]}
+          factorMeta={{}}
+          currency="USD"
+          onOpenEnvelope={vi.fn()}
+        />
+      </LanguageProvider>
+    );
+    const text = container.textContent ?? "";
+    expect(text).toContain("both are compared by direct contribution");
+    expect(text).not.toContain("-5.00");
+  });
+
   it("Blocker C: CompareArea pins monetary P&L strictly to each run's own portfolio_nav and currency", () => {
     const entryA = makeEntry(
       "pinned_a",

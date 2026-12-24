@@ -13,6 +13,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use nami_analysis::nl::default_heatmap_range;
 use nami_analysis::nl_shocks::describe_shocks;
 use nami_core::analysis::{
     AnalysisActionKind, AnalysisChartSpec, AnalysisChartType, AnalysisComparisonResponse,
@@ -29,7 +30,7 @@ use nami_core::calendar::latest_market_date;
 use nami_core::disclaimers::DISCLAIMER_SHORT;
 use nami_core::portfolio::{Portfolio, CASH_USD_TICKER};
 use nami_core::schemas::{OptimizationBookMode, OptimizationGoal, PortfolioOptimizeRequest};
-use nami_core::universe::{factor_by_name, FactorReturnUnit};
+use nami_core::universe::{factor_by_name, is_relativized_equity_factor, FactorReturnUnit};
 use nami_core::wealth::{
     AssetClass, PositionInputMode, PositionRecord, RiskAnalyticsResponse, ShareRoundingMode,
     UnifiedPortfolioSelector, ValuationMethod,
@@ -45,11 +46,13 @@ use nami_llm::{
 };
 
 use crate::analysis_compare::{
-    explain_comparison_mark, explain_single_run_ranked, CompareRequestOptions,
+    describe_change_by_account, explain_comparison_mark, explain_single_run_ranked,
+    CompareRequestOptions,
 };
 use crate::analysis_matrix::{
-    build_matched_matrix, convert_amount_via_run_fx, holdings_economically_equal, run_nav_in_ccy,
-    run_net_pnl_pct_and_rep, run_total_pnl, shocks_economically_equal, try_run_explicit_fee_in_ccy,
+    build_matched_matrix, canonical_portfolio_sig, convert_amount_via_run_fx,
+    holdings_economically_equal, run_nav_in_ccy, run_net_pnl_pct_and_rep, run_total_pnl,
+    shocks_economically_equal, try_run_explicit_fee_in_ccy,
 };
 use crate::analysis_nl::{detect_language, parse_analysis_prompt};
 use crate::analysis_sizing::compute_account_plan_digest;

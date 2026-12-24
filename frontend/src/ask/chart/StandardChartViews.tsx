@@ -129,21 +129,29 @@ export function StandardChartViews({
     const padB = 38;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const maxV =
-      Math.max(0.05, ...pts.map((pt) => Math.max(Math.abs(pt.capital_weight), Math.abs(pt.risk_share)))) * 1.14;
-    const toX = (v: number) => padL + (Math.max(0, v) / maxV) * plotW;
-    const toY = (v: number) => padT + plotH - (Math.max(0, v) / maxV) * plotH;
+    // Short positions and hedges have a negative weight or risk share, so the axes extend below zero.
+    const coords = pts.flatMap((pt) => [pt.capital_weight, pt.risk_share]);
+    const maxV = Math.max(0.05, ...coords) * 1.14;
+    const minV = Math.min(0, ...coords) * 1.14;
+    const toX = (v: number) => padL + ((v - minV) / (maxV - minV)) * plotW;
+    const toY = (v: number) => padT + plotH - ((v - minV) / (maxV - minV)) * plotH;
     return (
       <svg ref={isExpandedView ? undefined : svgRef} className="wm-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={spec.title}>
         <rect x={padL} y={padT} width={plotW} height={plotH} fill="none" stroke="var(--line)" />
         <line
-          x1={toX(0)}
-          y1={toY(0)}
+          x1={toX(minV)}
+          y1={toY(minV)}
           x2={toX(maxV)}
           y2={toY(maxV)}
           stroke="var(--line-strong)"
           strokeDasharray="4 4"
         />
+        {minV < 0 ? (
+          <g stroke="var(--line)">
+            <line x1={toX(0)} y1={padT} x2={toX(0)} y2={padT + plotH} />
+            <line x1={padL} y1={toY(0)} x2={padL + plotW} y2={toY(0)} />
+          </g>
+        ) : null}
         <text x={padL + plotW / 2} y={H - 8} textAnchor="middle" fill="var(--muted)" fontSize={11}>
           {lang === "ja" ? "構成比 (%)" : "Capital Weight (%)"}
         </text>
@@ -222,6 +230,7 @@ export function StandardChartViews({
     const W = padL + cols * cellW + 16;
     const H = padT + rows * cellH + 22;
     const maxAbs = heatmapMaxAbs;
+    const parentHasMarkedCell = hm.cells.some((c) => c.is_exact_parent || c.is_nearest_parent);
 
     const selectCell = (c: SensitivityHeatmapCell) => {
       const pct = `${c.pnl_pct >= 0 ? "+" : ""}${(c.pnl_pct * 100).toFixed(2)}%`;
@@ -269,7 +278,13 @@ export function StandardChartViews({
                   : ""}
               </strong>
             </span>
-            {hm.parent_exact_on_grid === false ? (
+            {hm.parent_exact_on_grid === false && !parentHasMarkedCell ? (
+              <span className="muted">
+                {lang === "ja"
+                  ? "親ケースではこの軸のファクターが未設定のため、対応するセルはありません"
+                  : "The parent leaves an axis factor unset, so no cell stands for it"}
+              </span>
+            ) : hm.parent_exact_on_grid === false ? (
               <span className="muted">
                 {lang === "ja"
                   ? "◎ 印はグリッド上の最近傍セル（親の厳密座標とは異なります）"
@@ -290,14 +305,16 @@ export function StandardChartViews({
             {lang === "ja" ? "上昇" : "Gain"}
           </span>
           <span className="muted">
-            ★ {lang === "ja" ? "最悪" : "Worst"} · ◆ {lang === "ja" ? "最良" : "Best"} ·{" "}
-            {hm.parent_exact_on_grid === false
-              ? lang === "ja"
-                ? "◎ 最近傍"
-                : "◎ Nearest"
-              : lang === "ja"
-                ? "● 親ケース"
-                : "● Parent"}
+            ★ {lang === "ja" ? "最悪" : "Worst"} · ◆ {lang === "ja" ? "最良" : "Best"}
+            {!parentHasMarkedCell
+              ? ""
+              : hm.parent_exact_on_grid === false
+                ? lang === "ja"
+                  ? " · ◎ 最近傍"
+                  : " · ◎ Nearest"
+                : lang === "ja"
+                  ? " · ● 親ケース"
+                  : " · ● Parent"}
           </span>
         </div>
 

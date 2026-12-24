@@ -239,6 +239,33 @@ pub async fn get_cached_analysis_run(
     Ok(fetched)
 }
 
+/// Drop payload analytics that describe holdings other than the ones the run now carries, so a
+/// hypothetical child never shows its parent's risk, allocation or performance as its own.
+pub(super) fn clear_inherited_holdings_analytics(payload: &mut Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "risk_analytics",
+        "factor_loadings",
+        "monte_carlo",
+        "decomposition",
+        "historical_analogs",
+        "narrative_decomposition",
+        "optimization",
+        "predictive_stress",
+        "performance",
+        "valuation_positions",
+    ] {
+        obj.remove(key);
+    }
+    obj.insert("inherited_analytics_invalidated".to_string(), json!(true));
+    obj.insert(
+        "inherited_analytics_note".to_string(),
+        json!("Inherited parent risk/factor analytics were cleared because hypothetical holdings changed; rerun analytics on this child if needed."),
+    );
+}
+
 /// Persist run to store and warm owner-scoped hot cache.
 pub(super) async fn save_and_cache_run(
     state: &AppState,

@@ -215,11 +215,12 @@
       const rebEfs = (displayPt.per_market_effects || []).filter((e) => e.market_regime === "gain" || e.market_regime === "rebound" || e.market_regime === "rally");
       const weakSell = sellEfs.length ? sellEfs.slice().sort((a, b) => (a.delta_reporting || 0) - (b.delta_reporting || 0))[0] : null;
       const firstReb = rebEfs[0] || null;
+      const afterFees = !!(feeSummary && feeSummary.fee_schedule_complete && !feeSummary.gross_only_preview);
       const feeTxt = feeSummary && feeSummary.fee_schedule_complete ? fmtSizeVal(feeSummary.total_fee_reporting, "cash", 0.01, ccy, isJa) : "";
       const plainLead = displayPt.feasible
         ? (isJa
-            ? (displayPt.size_display + "は全条件を満たします。" + (weakSell ? "弱い方の下落シナリオで手数料控除後 " + weakSell.delta_display + " 改善します。" : "") + (firstReb ? "反発時の影響は " + firstReb.delta_display : "") + (feeTxt ? "（明示的手数料 " + feeTxt + "）" : "") + "。")
-            : (displayPt.size_display + " meets all active limits." + (weakSell ? " The weaker sell-off improves by " + weakSell.delta_display + " after fees." : "") + (firstReb ? " A rebound gives up " + firstReb.delta_display + "." : "") + (feeTxt ? " Explicit fees: " + feeTxt + "." : "")))
+            ? (displayPt.size_display + "は全条件を満たします。" + (weakSell ? "弱い方の下落シナリオで手数料控除" + (afterFees ? "後 " : "前 ") + weakSell.delta_display + " 改善します。" : "") + (firstReb ? "反発時の影響は " + firstReb.delta_display : "") + (feeTxt ? "（明示的手数料 " + feeTxt + "）" : "") + "。")
+            : (displayPt.size_display + " meets all active limits." + (weakSell ? " The weaker sell-off improves by " + weakSell.delta_display + (afterFees ? " after fees." : " before fees.") : "") + (firstReb ? " A rebound gives up " + firstReb.delta_display + "." : "") + (feeTxt ? " Explicit fees: " + feeTxt + "." : "")))
         : (isJa
             ? (displayPt.size_display + "は条件を満たしません" + ((displayPt.failed_reasons && displayPt.failed_reasons.length) ? "（" + displayPt.failed_reasons.join("・") + "）" : "") + "。")
             : (displayPt.size_display + " does not meet all constraints" + ((displayPt.failed_reasons && displayPt.failed_reasons.length) ? ": " + displayPt.failed_reasons.join("; ").replace(/\.+$/, "") : "") + "."));
@@ -231,8 +232,8 @@
           : ((ps.lower_binding_constraint && ps.lower_binding_constraint.market_label) || (ps.upper_binding_constraint && ps.upper_binding_constraint.market_label) || confirmBlockedReason || (isJa ? "制約なし" : "None"));
       h += '<div id="mp-lead-summary" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;background:var(--surface-2);font-size:11px">' +
         '<div><div style="color:var(--muted)">' + (isJa ? "選択サイズ" : "Selected size") + '</div><strong>' + esc(displayPt.size_display) + '</strong></div>' +
-        '<div><div style="color:var(--muted)">' + (isJa ? "手数料後・下落保護" : "Net protection") + '</div><strong>' + esc(sellEfs.length ? sellEfs.map((e) => e.delta_display).join(" / ") : ((displayPt.per_market_effects && displayPt.per_market_effects[0] && displayPt.per_market_effects[0].delta_display) || "—")) + '</strong></div>' +
-        '<div><div style="color:var(--muted)">' + (isJa ? "手数料後・反発コスト" : "Rebound cost") + '</div><strong>' + esc(rebEfs.length ? rebEfs.map((e) => e.delta_display).join(" / ") : "—") + '</strong></div>' +
+        '<div><div style="color:var(--muted)">' + (isJa ? (afterFees ? "手数料後・下落保護" : "手数料前・下落保護") : (afterFees ? "Net protection" : "Protection before fees")) + '</div><strong>' + esc(sellEfs.length ? sellEfs.map((e) => e.delta_display).join(" / ") : ((displayPt.per_market_effects && displayPt.per_market_effects[0] && displayPt.per_market_effects[0].delta_display) || "—")) + '</strong></div>' +
+        '<div><div style="color:var(--muted)">' + (isJa ? (afterFees ? "手数料後・反発コスト" : "手数料前・反発コスト") : (afterFees ? "Rebound cost" : "Rebound cost before fees")) + '</div><strong>' + esc(rebEfs.length ? rebEfs.map((e) => e.delta_display).join(" / ") : "—") + '</strong></div>' +
         '<div><div style="color:var(--muted)">' + (isJa ? "明示的手数料" : "Explicit fees") + '</div><strong>' + esc(feeSummary ? (feeSummary.fee_schedule_complete ? fmtSizeVal(feeSummary.total_fee_reporting, "cash", 0.01, ccy, isJa) : (isJa ? "未完結" : "Incomplete")) : "n/a") + '</strong></div>' +
         '<div style="grid-column:1 / -1;border-top:1px solid var(--line);padding-top:4px"><div style="color:var(--muted)">' + (isJa ? "決定制約" : "Binding constraint") + '</div><strong>' + esc(bindLbl) + '</strong></div></div>';
     }

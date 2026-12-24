@@ -22,15 +22,15 @@ use nami_llm::{
     merge_review_locks, run_deterministic_diagnostics, ExecuteReviewRequest,
 };
 
+use crate::analysis_nl::default_heatmap_range;
 use crate::analysis_service::{
-    ask_analysis, branch_from_heatmap_cell, branch_stress_run_with_request_id,
+    add_named_baseline, ask_analysis, branch_from_heatmap_cell, branch_stress_run_with_request_id,
     build_chart_spec_for_run_with_baseline, compare_analysis_runs_impl, complete_matrix_cell_run,
     create_analysis_run, execute_multi_market_size_test, execute_review_and_rerun,
     generate_sensitivity_heatmap_run, get_cached_analysis_run, load_reconciled_thread_with_runs,
-    load_thread_runs, mutate_thread_atomic, refresh_analysis_run, replay_analysis_run,
-    resolve_comparison_view, upsert_thread_comparison, AskAnalysisInput, BranchCellOutcome,
-    CreateAnalysisRunInput, MultiMarketSizeTestInput, ResolveComparisonInput,
-    DEFAULT_ANALYSIS_OWNER,
+    mutate_thread_atomic, refresh_analysis_run, replay_analysis_run, resolve_comparison_view,
+    upsert_thread_comparison, AskAnalysisInput, BranchCellOutcome, CreateAnalysisRunInput,
+    MultiMarketSizeTestInput, ResolveComparisonInput, DEFAULT_ANALYSIS_OWNER,
 };
 use crate::context::RequestContext;
 use crate::errors::{map_run_error, map_store_error, ApiError, AppJson};
@@ -183,6 +183,7 @@ async fn delete_run_handler(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let ctx = extract_context(ext);
     require_enabled_and_admin(&state, &headers, &ctx, "Delete analysis run")?;
+    let run = get_cached_analysis_run(&state, DEFAULT_ANALYSIS_OWNER, &run_id).await?;
     state
         .store
         .delete_analysis_run(DEFAULT_ANALYSIS_OWNER, &run_id)
@@ -191,6 +192,22 @@ async fn delete_run_handler(
     state
         .analysis_review_cache
         .evict_run(DEFAULT_ANALYSIS_OWNER, &run_id);
+    if let Some(run) = run {
+        // Saved comparisons keep the ID on purpose: reopening one reports the missing case.
+        mutate_thread_atomic(&state, DEFAULT_ANALYSIS_OWNER, &run.analysis_id, |th| {
+            th.run_ids.retain(|id| *id != run_id);
+            if th.active_run_id == run_id {
+                th.active_run_id = run
+                    .parent_run_id
+                    .clone()
+                    .filter(|id| th.run_ids.contains(id))
+                    .or_else(|| th.run_ids.last().cloned())
+                    .unwrap_or_default();
+                th.active_chart_id = None;
+            }
+        })
+        .await?;
+    }
     Ok(Json(json!({ "deleted": run_id })))
 }
 
@@ -342,13 +359,24 @@ async fn visualize_analysis_handler(
         lang,
     )
     .await?;
-    let compared = if body.compare_run_ids.is_empty() {
-        Vec::new()
-    } else {
-        load_thread_runs(&state, DEFAULT_ANALYSIS_OWNER, &body.compare_run_ids).await
-    };
+    let mut compared = Vec::new();
+    let mut missing_ids = Vec::new();
+    for id in &body.compare_run_ids {
+        match get_cached_analysis_run(&state, DEFAULT_ANALYSIS_OWNER, id).await? {
+            Some(r) => compared.push(r),
+            None => missing_ids.push(id.as_str()),
+        }
+    }
+    add_named_baseline(
+        &state,
+        body.baseline_run_id.as_deref(),
+        &run,
+        &mut compared,
+        lang,
+    )
+    .await?;
     let ctype = body.chart_type.unwrap_or(AnalysisChartType::PnlWaterfall);
-    let spec = build_chart_spec_for_run_with_baseline(
+    let mut spec = build_chart_spec_for_run_with_baseline(
         &run,
         ctype,
         body.reporting_currency.as_deref(),
@@ -359,6 +387,19 @@ async fn visualize_analysis_handler(
         lang,
         &compared,
     );
+    if !missing_ids.is_empty() {
+        spec.warnings.push(if lang == "ja" {
+            format!(
+                "指定されたケースが見つからないため、比較に含めていません（削除済みまたは期限切れ）: {}。",
+                missing_ids.join(", ")
+            )
+        } else {
+            format!(
+                "Requested cases were not found or have expired, so they are not in this comparison: {}.",
+                missing_ids.join(", ")
+            )
+        });
+    }
     Ok(Json(spec))
 }
 
@@ -486,8 +527,9 @@ struct RerunBody {
     factor_deltas: IndexMap<String, f64>,
     #[serde(default)]
     locked_factors: Vec<String>,
+    /// Omitted keeps the parent run's completion setting.
     #[serde(default)]
-    complete_unspecified: bool,
+    complete_unspecified: Option<bool>,
     #[serde(default)]
     apply_latest_review_patch: bool,
     #[serde(default)]
@@ -612,7 +654,8 @@ async fn rerun_analysis_handler(
                 &overrides,
                 &body.factor_deltas,
                 &locks,
-                body.complete_unspecified,
+                body.complete_unspecified
+                    .unwrap_or(parent.completion_enabled.unwrap_or(false)),
                 lbl,
                 AnalysisOperationKind::Branch,
                 lang,
@@ -630,9 +673,13 @@ async fn rerun_analysis_handler(
         }
         "heatmap" => {
             let xf = body.x_factor.as_deref().unwrap_or("USDJPY");
-            let xr = body.x_range_pct.unwrap_or((-10.0, 10.0, 5.0));
+            let xr = body
+                .x_range_pct
+                .unwrap_or_else(|| default_heatmap_range(xf));
             let yf = body.y_factor.as_deref().unwrap_or("SPY");
-            let yr = body.y_range_pct.unwrap_or((-20.0, 0.0, 5.0));
+            let yr = body
+                .y_range_pct
+                .unwrap_or_else(|| default_heatmap_range(yf));
             let (child, chart) = generate_sensitivity_heatmap_run(
                 &state,
                 DEFAULT_ANALYSIS_OWNER,

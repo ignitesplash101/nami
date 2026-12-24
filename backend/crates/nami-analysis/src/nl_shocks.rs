@@ -289,7 +289,19 @@ struct Mention {
     implied: Option<f64>,
 }
 
-fn find_mentions(norm: &str, lower: &str) -> Vec<Mention> {
+/// Every factor named in the text as `(start, end, factor)`, by ticker or everyday name.
+pub(crate) fn factor_mentions(norm: &str, lower: &str) -> Vec<(usize, usize, &'static str)> {
+    let mut out: Vec<(usize, usize, &'static str)> = Vec::new();
+    for m in mention_hits(norm, lower) {
+        if out.last().is_none_or(|prev| m.start >= prev.1) {
+            out.push((m.start, m.end, m.factors[0]));
+        }
+    }
+    out
+}
+
+/// Single-factor matches in text order, longest first where they start together.
+fn mention_hits(norm: &str, lower: &str) -> Vec<Mention> {
     let mut hits: Vec<Mention> = Vec::new();
     let mut push = |start: usize, end: usize, factor: &'static str, implied| {
         hits.push(Mention {
@@ -332,8 +344,12 @@ fn find_mentions(norm: &str, lower: &str) -> Vec<Mention> {
         }
     }
     hits.sort_by_key(|m| (m.start, usize::MAX - m.end));
+    hits
+}
+
+fn find_mentions(norm: &str, lower: &str) -> Vec<Mention> {
     let mut merged: Vec<Mention> = Vec::new();
-    for m in hits {
+    for m in mention_hits(norm, lower) {
         let Some(prev) = merged.last_mut() else {
             merged.push(m);
             continue;

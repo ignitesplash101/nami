@@ -173,6 +173,8 @@ export function FeasibleSizingPanel({
     [];
   const pvFeasible = displayPt ? displayPt.feasible : false;
   const feeSummary = displayPt?.fee_summary ?? null;
+  const effectsAreAfterFees =
+    feeSummary?.fee_schedule_complete === true && !feeSummary.gross_only_preview;
   const accountLegs = displayPt?.account_legs ?? [];
   const tiedSplits = displayPt?.tied_account_splits ?? [];
 
@@ -429,14 +431,14 @@ export function FeasibleSizingPanel({
           ? lang === "ja"
             ? `${displayPt.size_display}は全条件を満たします。${
                 weakestSelloff
-                  ? `弱い方の下落シナリオで手数料控除後 ${weakestSelloff.delta_display} 改善します。`
+                  ? `弱い方の下落シナリオで手数料控除${effectsAreAfterFees ? "後" : "前"} ${weakestSelloff.delta_display} 改善します。`
                   : ""
               }${
                 firstRebound ? `反発時の影響は ${firstRebound.delta_display}` : ""
               }${feeTxt ? `（明示的手数料 ${feeTxt}）` : ""}。`
             : `${displayPt.size_display} meets all active limits.${
                 weakestSelloff
-                  ? ` The weaker sell-off improves by ${weakestSelloff.delta_display} after fees.`
+                  ? ` The weaker sell-off improves by ${weakestSelloff.delta_display} ${effectsAreAfterFees ? "after" : "before"} fees.`
                   : ""
               }${
                 firstRebound ? ` A rebound gives up ${firstRebound.delta_display}.` : ""
@@ -470,7 +472,13 @@ export function FeasibleSizingPanel({
             <strong>{displayPt.size_display}</strong>
           </div>
           <div>
-            <div className="muted">{lang === "ja" ? "手数料控除後・下落保護" : "Net sell-off protection"}</div>
+            <div className="muted">
+              {lang === "ja"
+                ? `手数料控除${effectsAreAfterFees ? "後" : "前"}・下落保護`
+                : effectsAreAfterFees
+                  ? "Net sell-off protection"
+                  : "Sell-off protection before fees"}
+            </div>
             <strong>
               {selloffEffects.length > 0
                 ? selloffEffects.map((e) => e.delta_display).join(" / ")
@@ -478,7 +486,13 @@ export function FeasibleSizingPanel({
             </strong>
           </div>
           <div>
-            <div className="muted">{lang === "ja" ? "手数料控除後・反発コスト" : "Net rebound cost"}</div>
+            <div className="muted">
+              {lang === "ja"
+                ? `手数料控除${effectsAreAfterFees ? "後" : "前"}・反発コスト`
+                : effectsAreAfterFees
+                  ? "Net rebound cost"
+                  : "Rebound cost before fees"}
+            </div>
             <strong>
               {reboundEffects.length > 0
                 ? reboundEffects.map((e) => e.delta_display).join(" / ")

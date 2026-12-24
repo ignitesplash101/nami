@@ -262,55 +262,132 @@ pub async fn replay_analysis_run(
     Ok((run.clone(), reason, ver))
 }
 
+/// Whether the selector can re-resolve a book on its own (saved, grouped, tagged or inline).
+fn selector_identifies_book(sel: &UnifiedPortfolioSelector) -> bool {
+    sel.portfolio_id.is_some()
+        || sel.group_id.is_some()
+        || !sel.portfolio_ids.is_empty()
+        || sel.dynamic_group_id.is_some()
+        || sel.tag_filter.is_some()
+        || !sel.position_ids.is_empty()
+        || sel.snapshot_id.is_some()
+        || sel.portfolio_key.is_some()
+        || sel.portfolio_holdings.is_some()
+}
+
+/// Whether the run's weights were edited away from the book its selector points at.
+fn run_holdings_are_hypothetical(run: &AnalysisRunRecord) -> bool {
+    run.holdings_basis.starts_with("hypothetical")
+        || run
+            .payload
+            .get("inherited_analytics_invalidated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+/// What a refresh did, including anything it could not refresh.
+pub fn describe_refresh(
+    parent: &AnalysisRunRecord,
+    refreshed: &AnalysisRunRecord,
+    lang: &str,
+) -> String {
+    let date = refreshed.effective_pricing_date.as_deref();
+    let mut md = if lang == "ja" {
+        format!(
+            "固定されていたケース `{}` を最新の市場データ（`{}`）で再計算し、新しい子ケース `{}` を作成しました。元のケースは変更していません。",
+            parent.run_id,
+            date.unwrap_or("最新"),
+            refreshed.run_id
+        )
+    } else {
+        format!(
+            "Refreshed pinned run `{}` to the latest market data (`{}`) as the new child run `{}`. The original run is unchanged.",
+            parent.run_id,
+            date.unwrap_or("latest"),
+            refreshed.run_id
+        )
+    };
+    for w in refreshed
+        .warnings
+        .iter()
+        .filter(|w| !parent.warnings.contains(w))
+    {
+        md.push_str(&format!("\n- {w}"));
+    }
+    md
+}
+
+fn payload_str(run: &AnalysisRunRecord, key: &str) -> Option<String> {
+    run.payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 /// Explicitly refresh prices/dates on a pinned run into a new immutable child branch.
+///
+/// A hypothetical run keeps its own edited weights: re-resolving its selector would silently
+/// undo the edit it exists to describe.
 pub async fn refresh_analysis_run(
     state: &AppState,
     owner_id: &str,
     parent: &AnalysisRunRecord,
     lang: &str,
 ) -> std::result::Result<(AnalysisRunRecord, Vec<AssumptionDiffRow>), ApiError> {
+    if parent.analysis_kind == AnalysisKind::Optimization {
+        return Err(ApiError::unprocessable(if lang == "ja" {
+            "最適化の結果にはストレスシナリオがないため、価格を更新して再計算できません。元のストレスケースを選んで更新してください。"
+        } else {
+            "An optimization result carries no stress scenario to reprice. Select the stress case it came from and refresh that."
+        }));
+    }
     let latest = latest_market_date();
-    let mut refreshed = Box::pin(create_analysis_run(
+    let hypothetical = run_holdings_are_hypothetical(parent);
+    let reresolve = !hypothetical && selector_identifies_book(&parent.selector);
+    let warnings = if reresolve {
+        Vec::new()
+    } else if lang == "ja" {
+        vec!["更新したのは市場データ・為替・ベータのみです。この仮定ポートフォリオの保有比率と評価額（NAV）は元のケースの値のままです。".to_string()]
+    } else {
+        vec!["Only market data, FX and betas were refreshed. This hypothetical book keeps the weights and NAV stored on the original case.".to_string()]
+    };
+    let refreshed = Box::pin(create_analysis_run_with_lineage(
         state,
         owner_id,
         CreateAnalysisRunInput {
             analysis_id: Some(parent.analysis_id.clone()),
-            selector: if parent.selector.portfolio_id.is_some()
-                || parent.selector.group_id.is_some()
-                || !parent.selector.portfolio_ids.is_empty()
-            {
+            selector: reresolve.then(|| {
                 let mut s = parent.selector.clone();
                 s.as_of_date = Some(latest);
-                Some(s)
-            } else {
-                None
-            },
-            portfolio_holdings: if parent.selector.portfolio_id.is_none()
-                && parent.selector.group_id.is_none()
-                && parent.selector.portfolio_ids.is_empty()
-            {
-                Some(parent.holdings_weights.clone())
-            } else {
-                None
-            },
+                s
+            }),
+            portfolio_holdings: (!reresolve).then(|| parent.holdings_weights.clone()),
             portfolio_name: Some(parent.scope_label.clone()),
             portfolio_nav: parent.nav_reporting,
             reporting_currency: Some(parent.reporting_currency.clone()),
             as_of_date: Some(latest),
-            scenario_key: None,
-            scenario_text: None,
+            scenario_key: payload_str(parent, "scenario_key"),
+            scenario_text: payload_str(parent, "scenario_label"),
             factor_shocks: Some(parent.factor_shocks.clone()),
             locked_factors: parent.locked_factors.clone(),
-            analysis_kind: Some(parent.analysis_kind),
+            // The refresh reprices the scenario, not the grid drawn around it.
+            analysis_kind: Some(match parent.analysis_kind {
+                AnalysisKind::SensitivityHeatmap => AnalysisKind::Stress,
+                k => k,
+            }),
             branch_label: Some(format!("Refreshed ({})", latest.format("%Y-%m-%d"))),
             language: Some(lang.to_string()),
             benchmark: parent.benchmark_ticker.clone(),
         },
+        Some(RunLineage {
+            parent_run_id: parent.run_id.clone(),
+            operation_kind: AnalysisOperationKind::Refresh,
+            complete_unspecified: parent.completion_enabled.unwrap_or(false),
+            carried_holdings_basis: (!reresolve).then(|| parent.holdings_basis.clone()),
+            warnings,
+        }),
     ))
     .await?;
-    refreshed.parent_run_id = Some(parent.run_id.clone());
-    refreshed.operation_kind = AnalysisOperationKind::Refresh;
-    save_and_cache_run(state, &refreshed).await?;
 
     let diff = vec![AssumptionDiffRow {
         key: "effective_pricing_date".to_string(),
@@ -377,7 +454,7 @@ pub async fn execute_review_and_rerun(
                     &patch.factor_overrides,
                     &IndexMap::new(),
                     &patch.preserved_locks,
-                    false,
+                    parent.completion_enabled.unwrap_or(false),
                     format!("Reviewed ({})", patch.label),
                     AnalysisOperationKind::ReviewAndRerun,
                     lang,
