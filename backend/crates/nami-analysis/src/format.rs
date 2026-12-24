@@ -13,19 +13,19 @@ use crate::nl::{resolve_canonical_scenario_match, ScenarioMatch};
 
 /// Built-in deterministic macro stress presets strictly using canonical 28-factor registry keys
 /// and word-boundary canonical scenario resolution so substrings (e.g. "rate" in "curated")
-/// can NEVER trigger the wrong scenario.
+/// can NEVER trigger the wrong scenario. `None` when the text names no built-in scenario.
 pub fn preset_stress_shocks(
     key_or_text: &str,
-) -> (&'static str, &'static str, IndexMap<String, f64>) {
+) -> Option<(&'static str, &'static str, IndexMap<String, f64>)> {
     let canonical = match resolve_canonical_scenario_match(key_or_text) {
         ScenarioMatch::Exact(k) => k,
         ScenarioMatch::Ambiguous(cands) => {
             cands.first().map(|(k, _)| *k).unwrap_or("ai_capex_unwind")
         }
-        ScenarioMatch::None => "ai_capex_unwind",
+        ScenarioMatch::None => return None,
     };
     let mut shocks = IndexMap::new();
-    match canonical {
+    let (key, label) = match canonical {
         "yen_carry_unwind" => {
             shocks.insert("USDJPY".to_string(), (0.92_f64).ln());
             shocks.insert("EWJ".to_string(), -0.09);
@@ -35,7 +35,7 @@ pub fn preset_stress_shocks(
             shocks.insert("MTUM".to_string(), -0.09);
             shocks.insert("VIX".to_string(), (1.55_f64).ln());
             shocks.insert("TNX".to_string(), -0.0020);
-            ("yen_carry_unwind", "Yen Carry Unwind", shocks)
+            ("yen_carry_unwind", "Yen Carry Unwind")
         }
         "rates_inflation_shock" => {
             shocks.insert("TNX".to_string(), 0.0075);
@@ -46,11 +46,7 @@ pub fn preset_stress_shocks(
             shocks.insert("HYG".to_string(), -0.055);
             shocks.insert("OIL".to_string(), (1.15_f64).ln());
             shocks.insert("VIX".to_string(), (1.45_f64).ln());
-            (
-                "rates_inflation_shock",
-                "US Rates & Inflation Shock",
-                shocks,
-            )
+            ("rates_inflation_shock", "US Rates & Inflation Shock")
         }
         "global_recession" => {
             shocks.insert("SPY".to_string(), -0.16);
@@ -61,11 +57,7 @@ pub fn preset_stress_shocks(
             shocks.insert("OIL".to_string(), (0.78_f64).ln());
             shocks.insert("TNX".to_string(), -0.0065);
             shocks.insert("VIX".to_string(), (1.85_f64).ln());
-            (
-                "global_recession",
-                "Global Recession & Credit Stress",
-                shocks,
-            )
+            ("global_recession", "Global Recession & Credit Stress")
         }
         "oil_energy_shock" => {
             shocks.insert("OIL".to_string(), (1.25_f64).ln());
@@ -76,7 +68,7 @@ pub fn preset_stress_shocks(
             shocks.insert("XLI".to_string(), -0.085);
             shocks.insert("TNX".to_string(), 0.0040);
             shocks.insert("VIX".to_string(), (1.40_f64).ln());
-            ("oil_energy_shock", "Oil & Energy Supply Shock", shocks)
+            ("oil_energy_shock", "Oil & Energy Supply Shock")
         }
         _ => {
             shocks.insert("SPY".to_string(), -0.10);
@@ -87,9 +79,10 @@ pub fn preset_stress_shocks(
             shocks.insert("TNX".to_string(), -0.0020);
             shocks.insert("USDJPY".to_string(), (0.98_f64).ln());
             shocks.insert("VIX".to_string(), (1.50_f64).ln());
-            ("ai_capex_unwind", "AI Capex Unwind", shocks)
+            ("ai_capex_unwind", "AI Capex Unwind")
         }
-    }
+    };
+    Some((key, label, shocks))
 }
 
 pub fn format_factor_val(factor: &str, value: f64) -> String {

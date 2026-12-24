@@ -1817,7 +1817,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "run_monte_carlo",
-            "description": "Zero-LLM institutional Monte Carlo simulation engine (nami-mc-v1): simulates 100 to 50,000 reproducible paths over 1 week to 10 years across 4 models (student_t_factor, gaussian_factor, block_bootstrap, regime_switching) on any saved portfolio, group, tag slice, sample book, or custom weights. Supports antithetic variates, rebalancing (buy_and_hold/periodic/threshold_band with bps costs), recurring inflation-adjusted cashflows/withdrawals with depletion probability, optional initial conditional factor shocks, terminal & first-passage goal probabilities, fan-chart trajectories, Manistre-Hancock VaR/ES standard errors, worst-5% tail drivers, and Common-Random-Numbers (CRN) Before-vs-After portfolio comparison.",
+            "description": "Zero-LLM institutional Monte Carlo simulation engine (nami-mc-v2): simulates 100 to 50,000 reproducible paths over 1 week to 10 years across 4 models (student_t_factor, gaussian_factor, block_bootstrap, regime_switching) on any saved portfolio, group, tag slice, sample book, or custom weights. Supports antithetic variates, rebalancing (buy_and_hold/periodic/threshold_band with bps costs), recurring inflation-adjusted cashflows/withdrawals with depletion probability, optional initial conditional factor shocks, terminal & first-passage goal probabilities, fan-chart trajectories, Manistre-Hancock VaR/ES standard errors, worst-5% tail drivers, and Common-Random-Numbers (CRN) Before-vs-After portfolio comparison.",
             "inputSchema": {
                 "type": "object",
                 "properties": mc_props,

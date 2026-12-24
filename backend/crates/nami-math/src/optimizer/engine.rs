@@ -479,27 +479,16 @@ pub fn optimize_portfolio_math_extended(
         }
         if locked_set.contains(&up) {
             if let Some((mn, mx, tg)) = parsed_tb {
-                let conflict_reason = if let Some(tv) = tg {
-                    if (tv - w0[i]).abs() > TOL_BOX {
-                        Some((tv, format!("target {:.2}%", tv * 100.0)))
-                    } else {
-                        None
-                    }
-                } else if let Some(a) = mn {
-                    if w0[i] < a - TOL_BOX {
-                        Some((a, format!("min {:.2}%", a * 100.0)))
-                    } else {
-                        None
-                    }
-                } else if let Some(c) = mx {
-                    if w0[i] > c + TOL_BOX {
-                        Some((c, format!("max {:.2}%", c * 100.0)))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let conflict_reason = [
+                    tg.filter(|tv| (tv - w0[i]).abs() > TOL_BOX)
+                        .map(|v| (v, "target")),
+                    mn.filter(|a| w0[i] < a - TOL_BOX).map(|v| (v, "min")),
+                    mx.filter(|c| w0[i] > c + TOL_BOX).map(|v| (v, "max")),
+                ]
+                .into_iter()
+                .flatten()
+                .next()
+                .map(|(v, name)| (v, format!("{name} {:.2}%", v * 100.0)));
                 if let Some((lim, desc)) = conflict_reason {
                     proven_infeasible = true;
                     let msg = format!(

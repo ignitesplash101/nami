@@ -34,6 +34,7 @@ use nalgebra::{DMatrix, DVector, SymmetricEigen};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
+use nami_core::calendar::weekly_bar_is_complete;
 use nami_core::errors::{NamiError, Result};
 use nami_core::matrix::{BetaMatrix, TickerRegressionStats, TimeSeriesMatrix};
 use nami_core::portfolio::CASH_TICKER;
@@ -357,7 +358,7 @@ fn ewma_filter_series(values: &[f64], lambda: f64) -> (Vec<f64>, f64, bool) {
 }
 
 fn calibrate_fhs_model(input: &PredictiveSimulationInput<'_>) -> Result<CalibratedFhsModel> {
-    // Filter factor matrix strictly <= as_of_date and drop any incomplete rows.
+    // Keep weeks that finished trading by as_of_date and drop any incomplete rows.
     let mut aligned_dates = Vec::new();
     let mut aligned_rows = Vec::new();
     for (d, row) in input
@@ -366,7 +367,7 @@ fn calibrate_fhs_model(input: &PredictiveSimulationInput<'_>) -> Result<Calibrat
         .iter()
         .zip(input.factor_returns_weekly.rows.iter())
     {
-        if *d <= input.as_of_date && row.iter().all(|v| v.is_finite()) {
+        if weekly_bar_is_complete(*d, input.as_of_date) && row.iter().all(|v| v.is_finite()) {
             aligned_dates.push(*d);
             aligned_rows.push(row.clone());
         }
@@ -3039,7 +3040,7 @@ mod tests {
         let resid = TimeSeriesMatrix::empty();
         let stats = IndexMap::new();
         let input = PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 0.2, // 1 day -> MUST reject!
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3100,7 +3101,7 @@ mod tests {
             tags: vec![],
         };
         let input = PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3204,7 +3205,7 @@ mod tests {
         let exp_es_99 = expected_losses[99];
 
         let input = PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3326,7 +3327,7 @@ mod tests {
 
         // 1. JPY cash reported in USD: yen appreciation is a GAIN (negative loss = -(1/0.95 - 1))!
         let usd_out = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3353,7 +3354,7 @@ mod tests {
 
         // 2. JPY cash reported in JPY: exact 0.0 JPY P&L regardless of USDJPY shock!
         let jpy_out = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "JPY".to_string(),
             factor_returns_weekly: &fac,
@@ -3490,7 +3491,7 @@ mod tests {
 
         // Pass book_corr TWICE (duplicate book!) to verify overlap guard & zero double-summing.
         let make_input = || PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3693,7 +3694,7 @@ mod tests {
         };
 
         let run_ab = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3715,7 +3716,7 @@ mod tests {
 
         // 1. Reorder [Book B, Book A] -> Book A & Book B metrics must be bit-for-bit identical!
         let run_ba = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3753,7 +3754,7 @@ mod tests {
 
         // 2. Add a 3rd ticker CCC with parametric residual -> Book A draws stay bit-for-bit identical!
         let run_plus_c = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3787,7 +3788,7 @@ mod tests {
 
         // 3. Different batch_size (1_250 vs 400) -> bit-for-bit identical!
         let run_batch = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3899,7 +3900,7 @@ mod tests {
             tags: vec![],
         };
         let dup_err = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3961,7 +3962,7 @@ mod tests {
         weights.insert("yen_drop".to_string(), 0.25);
 
         let out = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,

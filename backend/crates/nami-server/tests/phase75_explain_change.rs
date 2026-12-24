@@ -389,7 +389,7 @@ async fn seed_section1_frozen_runs(
 ) -> (AnalysisThreadRecord, AnalysisRunRecord, AnalysisRunRecord) {
     let d11 = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
     let (fx_tbl, fx_snap, _) = resolve_dated_fx_snapshot(state, "SGD", Some(d11), None, None).await;
-    let (_, _, shocks_a) = preset_stress_shocks("ai_capex_unwind");
+    let (_, _, shocks_a) = preset_stress_shocks("ai_capex_unwind").unwrap();
     let mut shocks_b = shocks_a.clone();
     shocks_b.insert("USDJPY".to_string(), (0.92_f64).ln());
     shocks_b.insert("TNX".to_string(), 0.0030);

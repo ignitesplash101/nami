@@ -18,7 +18,10 @@ use nami_core::analysis::{
     AnalysisActionKind, AnalysisChartType, ClarificationOption, ClarificationPrompt,
     ComparisonThresholdRule, ParsedAnalysisAction, PositionSizingRequest, ThresholdRuleMutation,
 };
-use nami_core::universe::{FactorReturnUnit, FACTORS};
+
+use nami_core::universe::FACTORS;
+
+use crate::nl_shocks::{clarify_incomplete_shock, parse_shock_edits, ShockProblem};
 
 /// Normalize Japanese full-width ASCII symbols, digits, minus signs, and whitespace into
 /// canonical ASCII while keeping CJK characters untouched.
@@ -2652,318 +2655,69 @@ fn extract_requested_chart_types(norm: &str, lower: &str) -> Vec<AnalysisChartTy
     charts
 }
 
-type ParsedShockEdits = (
-    IndexMap<String, f64>,
-    IndexMap<String, f64>,
-    Vec<String>,
-    bool,
-    Option<String>,
-);
+const PRESET_SCENARIOS: [(&str, &str); 5] = [
+    ("ai_capex_unwind", "AI Capex Unwind"),
+    ("yen_carry_unwind", "Yen Carry Unwind"),
+    ("rates_inflation_shock", "US Rates & Inflation Shock"),
+    ("global_recession", "Global Recession & Credit Stress"),
+    ("oil_energy_shock", "Oil & Energy Supply Shock"),
+];
 
-/// Parse USD/JPY, TNX, SPY, XLK, etc. shock edits into exact native units from `FACTORS`.
-/// Returns `(overrides, deltas, locks, keep_fixed, rejection_reason)`.
-fn parse_shock_edits(text: &str) -> ParsedShockEdits {
-    let norm = normalize_prompt_text(text);
-    let mut overrides = IndexMap::new();
-    let mut deltas = IndexMap::new();
-    let mut locks = Vec::new();
-    let mut rejection: Option<String> = None;
-    let lower = norm.to_ascii_lowercase();
-
-    let keep_fixed = lower.contains("keep all other shocks fixed")
-        || lower.contains("keep other shocks fixed")
-        || lower.contains("holding other shocks fixed")
-        || lower.contains("all other shocks fixed")
-        || norm.contains("他のショックは固定")
-        || norm.contains("他は固定")
-        || norm.contains("その他のショックは維持");
-
-    let wants_lock_explicit = lower.contains("lock those")
-        || lower.contains("lock both")
-        || lower.contains("keep my")
-        || norm.contains("ロック")
-        || norm.contains("固定して");
-    let _ = wants_lock_explicit;
-
-    // 1. USD/JPY level / % spot move -> native LogReturn (`ln(1 + pct)`)
-    let mentions_usdjpy = lower.contains("usd/jpy")
-        || lower.contains("usdjpy")
-        || norm.contains("ドル円")
-        || norm.contains("円高")
-        || norm.contains("円安")
-        || lower.contains("stronger yen")
-        || lower.contains("weaker yen");
-    if mentions_usdjpy
-        && !lower.contains("heatmap")
-        && !norm.contains("ヒートマップ")
-        && !lower.contains("translation")
-        && !norm.contains("為替換算")
+/// True when the prompt asks for a hypothetical event or named scenario, as opposed to a
+/// question about the current run ("explain this scenario", "run a stress test").
+fn names_unknown_stress(norm: &str, lower: &str) -> bool {
+    if ["what if ", "what happens if ", "suppose "]
+        .iter()
+        .any(|p| lower.contains(p))
+        || ["たらどう", "たらいくら", "したら損失"]
+            .iter()
+            .any(|p| norm.contains(p))
     {
-        let mut usdjpy_positions: Vec<usize> = Vec::new();
-        for pat in ["usd/jpy", "usdjpy", "stronger yen", "weaker yen"] {
-            let mut search_start = 0;
-            while let Some(rel) = lower[search_start..].find(pat) {
-                usdjpy_positions.push(search_start + rel);
-                search_start += rel + pat.len();
-            }
-        }
-        for pat in ["ドル円", "円高", "円安"] {
-            let mut search_start = 0;
-            while let Some(rel) = norm[search_start..].find(pat) {
-                usdjpy_positions.push(search_start + rel);
-                search_start += rel + pat.len();
-            }
-        }
-        usdjpy_positions.sort_unstable();
-        // Coalesce adjacent mentions of the same USD/JPY clause (e.g. "ドル円を8%円高")
-        let mut coalesced: Vec<usize> = Vec::new();
-        for pos in usdjpy_positions {
-            if coalesced
-                .last()
-                .is_some_and(|&prev| pos.saturating_sub(prev) <= 24)
-            {
-                continue;
-            }
-            coalesced.push(pos);
-        }
-
-        // Check for contradictory duplicate USDJPY instructions (e.g. "+5% and -8%")
-        let mut parsed_vals: Vec<f64> = Vec::new();
-        for &anchor_pos in &coalesced {
-            let before = safe_slice(&norm, anchor_pos.saturating_sub(24), anchor_pos);
-            let after_raw = safe_slice(&norm, anchor_pos, anchor_pos.saturating_add(72));
-            // Bound clause at sentence/clause delimiters so adjacent factors (e.g. "、米10年債") never bleed in
-            let after = after_raw
-                .split(['、', '。', ';', '\n'])
-                .next()
-                .unwrap_or(after_raw);
-            let after_l = after.to_ascii_lowercase();
-            let before_l = before.to_ascii_lowercase();
-
-            // Support Japanese "8%円高" (number before 円高) as well as "USD/JPY 8% below" (number after)
-            let num_opt = if after.starts_with("円高") || after.starts_with("円安") {
-                extract_all_numbers(before)
-                    .into_iter()
-                    .last()
-                    .or_else(|| extract_first_number(after))
-            } else {
-                extract_first_number(after)
-            };
-            if let Some(raw_num) = num_opt {
-                // Reject impossible spot drop >= 100% (e.g. "120% below spot")
-                let combined_l = format!("{before_l} {after_l}");
-                let combined_orig = format!("{before} {after}");
-                let is_below = after_l.contains("below")
-                    || after_l.contains("down")
-                    || after_l.contains("drop")
-                    || after_l.contains("fall")
-                    || combined_l.contains("stronger yen")
-                    || combined_orig.contains("円高")
-                    || raw_num < 0.0;
-                let pct_abs = raw_num.abs() / 100.0;
-                if is_below && pct_abs >= 0.80 {
-                    rejection = Some(format!(
-                        "Rejected impossible USD/JPY move ({raw_num:+.1}%): spot cannot fall by >= 80%."
-                    ));
-                } else if pct_abs > 1e-6 && pct_abs < 0.80 {
-                    let spot_mult = if is_below {
-                        1.0 - pct_abs
-                    } else {
-                        1.0 + pct_abs
-                    };
-                    if spot_mult > 0.2 {
-                        let log_ret = spot_mult.ln();
-                        if let Some(&prev) = parsed_vals.first() {
-                            if (prev - log_ret).abs() > 1e-4 {
-                                rejection = Some(
-                                    "Contradictory USD/JPY shock edits detected in one instruction; specify a single target move."
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        parsed_vals.push(log_ret);
-                        overrides.insert("USDJPY".to_string(), log_ret);
-                        if !locks.iter().any(|l| l == "USDJPY") {
-                            locks.push("USDJPY".to_string());
-                        }
-                    }
-                }
-            }
-        }
+        return true;
     }
+    let runs = ["run", "simulate", "stress", "model", "replay"]
+        .iter()
+        .any(|w| contains_word(lower, w));
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    const EVENTS: [&str; 7] = [
+        "scenario", "crisis", "crash", "pandemic", "bubble", "war", "meltdown",
+    ];
+    const GENERIC: [&str; 24] = [
+        "a", "active", "another", "any", "base", "current", "default", "each", "edited", "every",
+        "existing", "my", "new", "original", "previous", "same", "selected", "stress", "that",
+        "the", "this", "trimmed", "worst", "your",
+    ];
+    let named = words
+        .windows(2)
+        .any(|w| EVENTS.contains(&w[1]) && !GENERIC.contains(&w[0]));
+    let named_ja = ["危機", "暴落", "パンデミック", "戦争", "バブル崩壊"]
+        .iter()
+        .any(|w| norm.contains(w))
+        && (norm.contains("実行") || norm.contains("シナリオ") || norm.contains("ストレス"));
+    (runs && named) || named_ja
+}
 
-    // 2. US 10-year yield (TNX) -> native YieldChange (`bp / 10_000.0`)
-    let mentions_tnx = lower.contains("10-year yield")
-        || lower.contains("10y yield")
-        || lower.contains("10-year treasury")
-        || contains_word(&lower, "tnx")
-        || norm.contains("10年債利回り")
-        || norm.contains("米10年");
-    if mentions_tnx && !lower.contains("heatmap") && !norm.contains("ヒートマップ") {
-        let anchor_pos = lower
-            .find("10-year yield")
-            .or_else(|| lower.find("10y yield"))
-            .or_else(|| lower.find("10-year treasury"))
-            .or_else(|| lower.find("tnx"))
-            .or_else(|| norm.find("10年債利回り"))
-            .or_else(|| norm.find("米10年"))
-            .unwrap_or(0);
-        let start = anchor_pos.saturating_sub(32);
-        let slice = safe_slice(&norm, start, anchor_pos.saturating_add(84));
-        let slice_lower = slice.to_ascii_lowercase();
-        let after_start = {
-            let skip = if norm[anchor_pos..].starts_with("米10年") {
-                "米10年".len()
-            } else if norm[anchor_pos..].starts_with("10年債利回り") {
-                "10年債利回り".len()
-            } else if lower[anchor_pos..].starts_with("10-year") {
-                7
-            } else {
-                3
-            };
-            let mut p = (anchor_pos + skip).min(norm.len());
-            while p < norm.len() && !norm.is_char_boundary(p) {
-                p += 1;
-            }
-            p
-        };
-        let after_anchor = safe_slice(&norm, after_start, anchor_pos.saturating_add(84));
-        let before_anchor = safe_slice(&norm, start, anchor_pos);
-        // Support both "TNX +50 bp" (after) and "add 50 bp to TNX" (before)
-        let num_opt = extract_first_number(after_anchor)
-            .or_else(|| extract_all_numbers(before_anchor).into_iter().last());
-        if let Some(raw_num) = num_opt {
-            let is_bp = slice_lower.contains("bp")
-                || slice_lower.contains("basis point")
-                || slice.contains("ベーシス");
-            let mag = if is_bp {
-                raw_num.abs() / 10_000.0
-            } else {
-                raw_num.abs() / 100.0
-            };
-            if mag > 0.10 {
-                rejection = Some(format!(
-                    "Rejected implausible TNX yield shock ({:.0} bp): exceeds ±1,000 bp sanity limit.",
-                    mag * 10_000.0
-                ));
-            } else if mag > 1e-7 && mag <= 0.10 {
-                let is_down = slice_lower.contains("lower")
-                    || slice_lower.contains("cut")
-                    || slice_lower.contains("fall")
-                    || slice_lower.contains("drop")
-                    || slice_lower.contains("reduce")
-                    || slice.contains("低下")
-                    || slice.contains("引下")
-                    || slice.contains("引き下げ")
-                    || raw_num < 0.0;
-                let signed = if is_down { -mag } else { mag };
-                let is_incremental = slice_lower.contains("another")
-                    || slice_lower.contains("further")
-                    || slice_lower.contains("more")
-                    || slice_lower.contains("raise")
-                    || slice_lower.contains("add ")
-                    || slice_lower.contains("increase")
-                    || slice.contains("さらに")
-                    || slice.contains("上乗せ")
-                    || slice.contains("引き上げ");
-                if is_incremental && !slice_lower.contains("set tnx to") {
-                    deltas.insert("TNX".to_string(), signed);
-                } else {
-                    overrides.insert("TNX".to_string(), signed);
-                }
-                if !locks.iter().any(|l| l == "TNX") {
-                    locks.push("TNX".to_string());
-                }
-            }
+fn clarify_unknown_stress(lang: &str) -> ClarificationPrompt {
+    ClarificationPrompt {
+        question: if lang == "ja" {
+            "該当する内蔵シナリオまたはファクター変動が見つかりません。下のシナリオを選ぶか、「SPYを20%下落に設定」のように変動幅を指定してください。その他のストレスは「ストレス」画面で文章から実行できます。"
+        } else {
+            "That does not match a built-in scenario or factor move. Pick a scenario below, or state a move such as \"SPY drops 20%\". Other stresses can be run from a description on the Stress screen."
         }
+        .to_string(),
+        options: PRESET_SCENARIOS
+            .iter()
+            .map(|(key, label)| ClarificationOption {
+                id: (*key).to_string(),
+                label: (*label).to_string(),
+                description: format!("Run canonical scenario `{key}`."),
+                follow_up_prompt: format!("Run scenario {key}"),
+            })
+            .collect(),
     }
-
-    // 3. Generic explicit factor overrides like "set SPY to -15%", "change XLK to -12%"
-    if !lower.contains("heatmap") && !norm.contains("ヒートマップ") {
-        let upper = norm.to_ascii_uppercase();
-        let has_edit_verb = contains_word(&lower, "set")
-            || lower.contains("change ")
-            || lower.contains("shock ")
-            || lower.contains("override")
-            || norm.contains("に設定")
-            || norm.contains("に変更");
-        if has_edit_verb {
-            for f in FACTORS {
-                if f.name == "USDJPY" || f.name == "TNX" {
-                    continue;
-                }
-                if contains_word(&upper, f.name) {
-                    let mut matches: Vec<f64> = Vec::new();
-                    let mut search_start = 0;
-                    while let Some(rel) = upper[search_start..].find(f.name) {
-                        let pos = search_start + rel;
-                        search_start = pos + f.name.len();
-                        let left_ok =
-                            pos == 0 || !upper.as_bytes()[pos - 1].is_ascii_alphanumeric();
-                        let right_ok = pos + f.name.len() == upper.len()
-                            || !upper.as_bytes()[pos + f.name.len()].is_ascii_alphanumeric();
-                        if !left_ok || !right_ok {
-                            continue;
-                        }
-                        let after = safe_slice(&norm, pos + f.name.len(), pos + f.name.len() + 32);
-                        let after_l = after.to_ascii_lowercase();
-                        if after.contains('%') || after_l.contains("bp") {
-                            if let Some(raw_num) = extract_first_number(after) {
-                                let val = match f.unit {
-                                    FactorReturnUnit::YieldChange => raw_num / 10_000.0,
-                                    FactorReturnUnit::LogReturn => {
-                                        let mult = 1.0 + raw_num / 100.0;
-                                        if mult <= 0.1 {
-                                            rejection = Some(format!(
-                                                "Rejected impossible {} shock ({raw_num:+.1}%).",
-                                                f.name
-                                            ));
-                                            continue;
-                                        }
-                                        mult.ln()
-                                    }
-                                    FactorReturnUnit::SimpleReturn => {
-                                        if raw_num <= -100.0 || raw_num > 300.0 {
-                                            rejection = Some(format!(
-                                                "Rejected impossible {} return shock ({raw_num:+.1}%).",
-                                                f.name
-                                            ));
-                                            continue;
-                                        }
-                                        raw_num / 100.0
-                                    }
-                                };
-                                if val.is_finite() {
-                                    if let Some(&prev) = matches.first() {
-                                        if (prev - val).abs() > 1e-4 {
-                                            rejection = Some(format!(
-                                                "Contradictory {} shock values detected in one instruction.",
-                                                f.name
-                                            ));
-                                        }
-                                    }
-                                    matches.push(val);
-                                    if val.abs() <= 0.80 {
-                                        overrides.insert(f.name.to_string(), val);
-                                        if !locks.iter().any(|l| l == f.name) {
-                                            locks.push(f.name.to_string());
-                                        }
-                                    } else {
-                                        rejection = Some(format!(
-                                            "Rejected extreme {} shock ({raw_num:+.1}%) outside ±80% bound.",
-                                            f.name
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    (overrides, deltas, locks, keep_fixed, rejection)
 }
 
 type HeatmapAxesSpec = (String, (f64, f64, f64), String, (f64, f64, f64));
@@ -3958,19 +3712,30 @@ pub fn parse_analysis_prompt(
     }
 
     // 8. Explicit factor shock edits (e.g. USD/JPY -8% below spot, TNX +50 bp)
-    let (overrides, deltas, locks, keep_fixed, rejection) = parse_shock_edits(&norm);
-    if let Some(reason) = rejection {
-        base.kind = AnalysisActionKind::Unsupported;
-        base.parse_rejection_reason = Some(reason.clone());
-        base.summary = reason;
-        return base;
+    let edits = parse_shock_edits(&norm);
+    match edits.problem {
+        Some(ShockProblem::Rejected(ref reason)) => {
+            base.kind = AnalysisActionKind::Unsupported;
+            base.parse_rejection_reason = Some(reason.clone());
+            base.summary = reason.clone();
+            return base;
+        }
+        Some(ShockProblem::Incomplete { factor, size }) => {
+            base.kind = AnalysisActionKind::ClarifyAmbiguity;
+            base.clarification = Some(clarify_incomplete_shock(&edits, factor, size, &lang));
+            base.summary =
+                "A factor move is missing its direction or size; requesting clarification."
+                    .to_string();
+            return base;
+        }
+        None => {}
     }
-    if !overrides.is_empty() || !deltas.is_empty() {
+    if !edits.overrides.is_empty() || !edits.deltas.is_empty() {
         base.kind = AnalysisActionKind::EditShocks;
-        base.factor_overrides = overrides;
-        base.factor_deltas = deltas;
-        base.locked_factors = locks;
-        base.keep_other_shocks_fixed = keep_fixed;
+        base.factor_overrides = edits.overrides;
+        base.factor_deltas = edits.deltas;
+        base.locked_factors = edits.locks;
+        base.keep_other_shocks_fixed = edits.keep_fixed;
         base.summary = "Branch parent run with exact native-unit factor overrides/deltas and compare on matched scale.".to_string();
         return base;
     }
@@ -4077,6 +3842,14 @@ pub fn parse_analysis_prompt(
             requested_charts
         };
         base.summary = "Render or update shared interactive chart specification(s) without altering stored financial inputs.".to_string();
+        return base;
+    }
+
+    // 12b. A stress nami does not have: ask, rather than answer about a different one.
+    if scenario_match == ScenarioMatch::None && names_unknown_stress(&norm, &lower) {
+        base.kind = AnalysisActionKind::ClarifyAmbiguity;
+        base.clarification = Some(clarify_unknown_stress(&lang));
+        base.summary = "No built-in scenario or factor move matches this request; requesting explicit user choice.".to_string();
         return base;
     }
 

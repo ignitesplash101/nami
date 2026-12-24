@@ -612,6 +612,64 @@ fn factor_bounds_turnover_cap_bl_views_ls_and_infeasibility_diagnostics() {
 }
 
 #[test]
+fn locked_position_above_its_maximum_is_infeasible_even_with_a_minimum() {
+    let (tickers, betas_rel, basis, cov_1w, stats, scenarios) = synthetic_fixture();
+    let current: IndexMap<String, f64> = [("NVDA", 0.50), ("JNJ", 0.30), ("TLT", 0.20)]
+        .map(|(t, w)| (t.to_string(), w))
+        .into();
+    let locked = ["NVDA".to_string()];
+    for (min, max, feasible) in [
+        (Some(0.05), Some(0.20), false),
+        (None, Some(0.20), false),
+        (Some(0.60), Some(0.80), false),
+        (Some(0.05), Some(0.60), true),
+    ] {
+        let bounds = IndexMap::from([(
+            "NVDA".to_string(),
+            OptimizerBound {
+                min,
+                max,
+                target: None,
+            },
+        )]);
+        let result = optimize_portfolio_math(&OptimizePortfolioInput {
+            portfolio_name: "Locked",
+            as_of: "2026-12-12",
+            current_holdings: &current,
+            universe_tickers: &tickers,
+            candidate_tickers: &HashSet::new(),
+            betas_rel: &betas_rel,
+            basis: &basis,
+            cov_1w_abs: &cov_1w,
+            stats: &stats,
+            benchmark_ticker: None,
+            benchmark_betas_rel: None,
+            benchmark_idio_weekly: None,
+            portfolio_nav: Some(100_000.0),
+            scenarios: &scenarios,
+            goal: OptimizationGoal::MinVolatility,
+            book_mode: OptimizationBookMode::LongOnly,
+            max_weight: Some(0.70),
+            min_weight: None,
+            max_gross_exposure: None,
+            max_turnover: None,
+            min_position_weight: 0.0,
+            transaction_cost_bps: 0.0,
+            risk_aversion: None,
+            factor_bounds: &IndexMap::new(),
+            ticker_bounds: &bounds,
+            locked_tickers: &locked,
+            excluded_tickers: &[],
+            max_stress_loss: None,
+            views: &[],
+            include_frontier: false,
+        })
+        .unwrap();
+        assert_eq!(result.feasible, feasible, "{min:?} {max:?}");
+    }
+}
+
+#[test]
 fn rejects_invalid_bounds_and_excessive_constraint_counts() {
     let (tickers, betas_rel, basis, cov_1w, stats, scenarios) = synthetic_fixture();
     let mut current = IndexMap::new();

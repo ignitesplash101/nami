@@ -1138,7 +1138,7 @@ pub async fn optimize_portfolio_extended(
     Ok(response)
 }
 
-/// Zero-LLM general-purpose portfolio Monte Carlo simulation (`nami-mc-v1`):
+/// Zero-LLM general-purpose portfolio Monte Carlo simulation (`nami-mc-v2`):
 /// calibrates tiered relative-basis betas, Ledoit-Wolf factor covariance, and aligned
 /// empirical residuals for the union of base holdings, optional CRN comparison holdings,
 /// and optional benchmark, then offloads seeded simulation to `tokio::task::spawn_blocking`.

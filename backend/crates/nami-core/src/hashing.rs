@@ -42,7 +42,7 @@ pub fn sha256_hex_16(input: &str) -> String {
 /// Engine-math cache-key component matching Python `app.factors.regression.regression_spec`.
 pub fn regression_spec(lookback_weeks: usize, alpha: f64, min_obs: usize) -> String {
     format!(
-        "{REGRESSION_ESTIMATOR_ID}|lookback={lookback_weeks}|alpha={}|min_obs={min_obs}",
+        "{REGRESSION_ESTIMATOR_ID}|lookback={lookback_weeks}|alpha={}|min_obs={min_obs}|weeks=complete",
         format_python_g(alpha)
     )
 }
@@ -409,7 +409,10 @@ mod tests {
     #[test]
     fn matches_canonical_hash_contracts() {
         let rspec = default_regression_spec(156, 0.1);
-        assert_eq!(rspec, "ridge-rel-v4|lookback=156|alpha=0.1|min_obs=40");
+        assert_eq!(
+            rspec,
+            "ridge-rel-v4|lookback=156|alpha=0.1|min_obs=40|weeks=complete"
+        );
 
         let mck1 = market_cache_key(
             &["SPY".to_string(), "AAPL".to_string()],

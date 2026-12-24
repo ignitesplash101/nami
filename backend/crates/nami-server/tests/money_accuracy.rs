@@ -394,3 +394,79 @@ async fn visitor_portfolio_key_with_multibyte_text_is_a_client_error() {
         assert!(status.is_client_error(), "{uri}: {status}");
     }
 }
+
+#[tokio::test]
+async fn ask_runs_the_stress_the_user_stated() {
+    let c = Client::new().await;
+    let ask = |prompt: &str, extra: Value| {
+        let mut body = json!({"prompt": prompt, "portfolio_holdings": {"SPY": 0.6, "AAPL": 0.4},
+            "portfolio_nav": 100_000.0, "reporting_currency": "USD", "client_surface": "web"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let c = &c;
+        async move { c.post("/api/analysis/ask", body).await }
+    };
+    let run_of = |reply: Value| {
+        let id = reply["run_id"].as_str().unwrap().to_string();
+        let uri = format!("/api/analysis/runs/{id}");
+        let c = &c;
+        async move { c.send(Method::GET, &uri, Value::Null).await.1 }
+    };
+
+    for prompt in ["What if SPY drops 30%?", "SPYが30%下落したら？"] {
+        let reply = ask(prompt, json!({})).await;
+        assert_eq!(reply["parent_run_id"], Value::Null, "one run, not a branch");
+        let run = run_of(reply).await;
+        assert_eq!(run["factor_shocks"], json!({"SPY": -0.3}), "{prompt}");
+        assert_eq!(run["payload"]["scenario_label"], "SPY -30%");
+        assert!(
+            num(&run["payload"]["portfolio_pnl"]["total_pnl"]) < -0.1,
+            "{}",
+            run["payload"]["portfolio_pnl"]
+        );
+    }
+
+    // Nothing is computed for a stress nami cannot identify.
+    for prompt in [
+        "Run the covid pandemic scenario",
+        "What if aliens land?",
+        "Shock SPY 20%",
+    ] {
+        let reply = ask(prompt, json!({})).await;
+        assert_eq!(reply["run_id"], "", "{prompt}: {reply}");
+        assert!(!reply["clarification"]["options"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+    let (status, _) = c
+        .send(
+            Method::POST,
+            "/api/analysis/runs",
+            json!({"scenario_key": "covid", "portfolio_holdings": {"SPY": 1.0}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // An edit changes only what was edited, and uses the parent's completion setting.
+    let first = ask("Run the AI capex unwind", json!({})).await;
+    let base = run_of(first.clone()).await;
+    let edited = ask(
+        "Set SPY to -20%",
+        json!({"analysis_id": first["analysis_id"], "run_id": first["run_id"]}),
+    )
+    .await;
+    let child = run_of(edited).await;
+    let mut expected = base["factor_shocks"].clone();
+    expected["SPY"] = json!(-0.2);
+    assert_eq!(child["factor_shocks"], expected);
+    assert_eq!(child["completion_enabled"], base["completion_enabled"]);
+
+    // A dollar portfolio value shown in yen is converted, not relabeled.
+    let yen = ask("Run the AI capex unwind in JPY", json!({})).await;
+    let run = run_of(yen.clone()).await;
+    assert_eq!(run["reporting_currency"], "USD");
+    assert_eq!(num(&run["nav_reporting"]), 100_000.0);
+    assert_eq!(yen["reporting_currency"], "JPY");
+}

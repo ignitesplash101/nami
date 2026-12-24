@@ -313,6 +313,10 @@ pub async fn evaluate_positions_mtm(
     let mut market_tickers: BTreeSet<String> = BTreeSet::new();
     let mut major_currencies: BTreeSet<String> = BTreeSet::new();
     major_currencies.insert(reporting_ccy.clone());
+    major_currencies.insert("USD".to_string());
+    for tx in transactions {
+        major_currencies.insert(minor_unit_scale(&tx.currency).0.trim().to_ascii_uppercase());
+    }
 
     for ctx in items {
         let pos = &ctx.position;

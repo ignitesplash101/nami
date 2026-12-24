@@ -71,20 +71,19 @@ pub fn analyze_cashflows(
                 ignored_summaries += 1;
                 continue;
             }
-            let rate = match entry.fx_rate_at_tx.filter(|r| {
-                r.is_finite() && *r > 0.0 && entry.currency.eq_ignore_ascii_case(&rep_ccy)
-            }) {
-                Some(r) => r,
-                None => match fx_rate_between(&entry.currency, &rep_ccy, fx_per_usd) {
-                    Some(r) => r,
-                    None => {
-                        month_warnings.push(format!(
-                            "Missing FX rate {} -> {} for cashflow '{}'; skipped from totals.",
-                            entry.currency, rep_ccy, entry.entry_id
-                        ));
-                        continue;
-                    }
-                },
+            // The recorded rate names no direction or target currency, so it is trusted only
+            // when it is close to the market rate for this conversion.
+            let market = fx_rate_between(&entry.currency, &rep_ccy, fx_per_usd);
+            let recorded = entry.fx_rate_at_tx.filter(|r| {
+                !entry.currency.eq_ignore_ascii_case(&rep_ccy)
+                    && market.is_some_and(|m| (0.5..=2.0).contains(&(r / m)))
+            });
+            let Some(rate) = recorded.or(market) else {
+                month_warnings.push(format!(
+                    "Missing FX rate {} -> {} for cashflow '{}'; skipped from totals.",
+                    entry.currency, rep_ccy, entry.entry_id
+                ));
+                continue;
             };
 
             // Expand splits when present; otherwise evaluate entry itself

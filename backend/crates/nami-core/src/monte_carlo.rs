@@ -1,5 +1,5 @@
 //! Schemas and validation contracts for nami's general-purpose portfolio Monte Carlo
-//! simulation engine (`nami-mc-v1`), callable identically over HTTP (`POST /api/portfolios/monte-carlo`)
+//! simulation engine (`nami-mc-v2`), callable identically over HTTP (`POST /api/portfolios/monte-carlo`)
 //! and MCP (`run_monte_carlo` / `nami_execute`).
 
 use indexmap::IndexMap;
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::disclaimers::DISCLAIMER_SHORT;
 use crate::errors::{NamiError, Result};
 
-pub const MONTE_CARLO_SAMPLER_VERSION: &str = "nami-mc-v1";
+pub const MONTE_CARLO_SAMPLER_VERSION: &str = "nami-mc-v2";
 pub const MONTE_CARLO_MIN_PATHS: usize = 100;
 pub const MONTE_CARLO_MAX_PATHS: usize = 50_000;
 pub const MONTE_CARLO_VISITOR_MAX_PATHS: usize = 10_000;

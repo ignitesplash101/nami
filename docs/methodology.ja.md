@@ -436,7 +436,7 @@ scenario_text.strip().lower()
 + PROMPT_VERSION                 # v15
 + factor_universe_version()
 + events_version()
-+ regression_spec                # ridge-rel-v4|lookback|alpha|min_obs
++ regression_spec                # ridge-rel-v4|lookback|alpha|min_obs|weeks
 + position_quantities            # 株数MTM指定時のみ
 + pinned_event_ids               # テーマ感応度サブセット時のみ
 + structured_thinking_level      # 設定時のみ

@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use nami_core::calendar::weekly_bar_is_complete;
 use nami_core::curated::{
     CuratedArtifactMeta, CuratedManifest, CuratedSnapshotBundle, OrthogonalFactorRow,
     CURATED_PREFIX,
@@ -270,8 +271,8 @@ fn prepare_snapshot_artifacts(
 /// Slice a curated multi-decade weekly factor-returns matrix into a regression window and
 /// demeaned Conditional Shapley background history.
 ///
-/// - When `end` is `Some(cutoff)`, keeps rows strictly before `cutoff` (`date < cutoff`),
-///   matching exclusive-end semantics, and drops pre-launch vintage factors with fewer than
+/// - When `end` is `Some(cutoff)`, keeps only weeks whose last session is before `cutoff`
+///   (exclusive end, no part-week rows), and drops pre-launch vintage factors with fewer than
 ///   `MIN_REGRESSION_WEEKS` finite observations in the sliced window.
 /// - Takes up to the trailing `lookback_weeks` rows.
 /// - Computes `demean_factor_history(&raw, DEFAULT_MIN_COMPLETE_HISTORY_ROWS).ok()`.
@@ -287,7 +288,9 @@ pub fn slice_curated_factor_returns_with_history(
     let is_sorted = returns.dates.windows(2).all(|w| w[0] <= w[1]);
     let mut indices: Vec<usize> = (0..returns.dates.len())
         .filter(|&i| match end {
-            Some(cutoff) => returns.dates[i] < cutoff,
+            Some(cutoff) => cutoff
+                .pred_opt()
+                .is_some_and(|as_of| weekly_bar_is_complete(returns.dates[i], as_of)),
             None => true,
         })
         .collect();
@@ -1230,5 +1233,15 @@ mod tests {
             slice_curated_factor_returns_with_history(&full, Some(exact_boundary), 156);
         assert_eq!(exact_raw.n_rows(), 60);
         assert_eq!(*exact_raw.dates.last().unwrap(), dates[59]);
+
+        // 4. A mid-week cutoff must not see the rest of that week
+        let wednesday_close = dates[60] + ChronoDuration::days(3);
+        let (midweek, _) =
+            slice_curated_factor_returns_with_history(&full, Some(wednesday_close), 156);
+        assert_eq!(*midweek.dates.last().unwrap(), dates[59]);
+        let after_friday = dates[60] + ChronoDuration::days(5);
+        let (week_done, _) =
+            slice_curated_factor_returns_with_history(&full, Some(after_friday), 156);
+        assert_eq!(*week_done.dates.last().unwrap(), dates[60]);
     }
 }

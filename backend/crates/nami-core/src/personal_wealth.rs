@@ -22,10 +22,10 @@ pub const PERSONAL_WEALTH_SCHEMA_VERSION: u32 = 1;
 
 /// Canonical sampler version for seeded long-horizon Monte Carlo projections
 /// (deliberately separate from the 1-week predictive stress `fhs-mc-v1` engine).
-pub const LONG_HORIZON_SAMPLER_VERSION: &str = "pw-lhmc-v1";
+pub const LONG_HORIZON_SAMPLER_VERSION: &str = "pw-lhmc-v2";
 
 /// Canonical deterministic projection engine version.
-pub const DETERMINISTIC_PROJECTION_VERSION: &str = "pw-det-v1";
+pub const DETERMINISTIC_PROJECTION_VERSION: &str = "pw-det-v2";
 
 /// Maximum accepted raw import payload size (2 MiB).
 pub const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;

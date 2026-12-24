@@ -29,36 +29,31 @@ pub struct PerformanceInput<'a> {
     pub benchmark_series: Option<&'a [(NaiveDate, f64)]>,
 }
 
-fn convert_amount(
-    amount: f64,
-    from_ccy: &str,
-    to_ccy: &str,
-    tx_fx_to_usd: Option<f64>,
+/// Reporting-currency value of one unit of the transaction's currency, or `None` when a
+/// rate is missing.
+fn reporting_rate(
+    tx: &TransactionRecord,
+    reporting: &str,
     usd_per_unit: &HashMap<String, f64>,
-) -> f64 {
-    let from = from_ccy.trim().to_ascii_uppercase();
-    let to = to_ccy.trim().to_ascii_uppercase();
+) -> Option<f64> {
+    let from = tx.currency.trim().to_ascii_uppercase();
+    let to = reporting.trim().to_ascii_uppercase();
     if from == to {
-        return amount;
+        return Some(1.0);
     }
-    let from_usd = tx_fx_to_usd
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .or_else(|| {
-            if from == "USD" {
-                Some(1.0)
-            } else {
-                usd_per_unit.get(&from).copied()
-            }
-        });
-    let to_usd = if to == "USD" {
-        Some(1.0)
-    } else {
-        usd_per_unit.get(&to).copied()
+    let usd_per = |ccy: &str| {
+        if ccy == "USD" {
+            Some(1.0)
+        } else {
+            usd_per_unit.get(ccy).copied()
+        }
     };
-    match (from_usd, to_usd) {
-        (Some(f), Some(t)) if f > 0.0 && t > 0.0 => amount * (f / t),
-        _ => amount,
-    }
+    let rate = tx
+        .fx_rate_to_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| usd_per(&from))?
+        / usd_per(&to)?;
+    (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
 /// Solve annualized Money-Weighted Return (XIRR) for dated cashflows `(date, cf)` where
@@ -181,28 +176,21 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
     let mut income_by_date: BTreeMap<NaiveDate, f64> = BTreeMap::new();
     let mut xirr_cfs: Vec<(NaiveDate, f64)> = Vec::new();
 
+    let mut unconverted: Vec<String> = Vec::new();
+
     for tx in &txs {
-        let amt = convert_amount(
-            tx.gross_amount.abs(),
-            &tx.currency,
-            input.reporting_currency,
-            tx.fx_rate_to_usd,
-            input.usd_per_unit,
-        );
-        let fee = convert_amount(
-            tx.fee.abs(),
-            &tx.currency,
-            input.reporting_currency,
-            tx.fx_rate_to_usd,
-            input.usd_per_unit,
-        );
-        let tax = convert_amount(
-            tx.tax.abs(),
-            &tx.currency,
-            input.reporting_currency,
-            tx.fx_rate_to_usd,
-            input.usd_per_unit,
-        );
+        let Some(rate) = reporting_rate(tx, input.reporting_currency, input.usd_per_unit) else {
+            unconverted.push(tx.currency.trim().to_ascii_uppercase());
+            continue;
+        };
+        let amt = tx.gross_amount.abs() * rate;
+        let fee = tx.fee.abs() * rate;
+        let tax = tx.tax.abs() * rate;
+        let traded = if amt > 0.0 {
+            amt
+        } else {
+            tx.quantity.abs() * tx.price.unwrap_or(0.0).abs() * rate
+        };
         total_fees += fee;
         total_taxes += tax;
 
@@ -212,23 +200,14 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
         match tx.kind {
             TransactionKind::Buy => {
                 let qty = tx.quantity.abs();
-                let cost = if amt > 0.0 {
-                    amt + fee
-                } else {
-                    qty * tx.price.unwrap_or(0.0).abs() + fee
-                };
+                let cost = traded + fee;
                 let st = cost_lots.entry(lot_key).or_default();
                 st.shares += qty;
                 st.total_cost_reporting += cost;
             }
             TransactionKind::Sell => {
                 let qty = tx.quantity.abs();
-                let proceeds = (if amt > 0.0 {
-                    amt
-                } else {
-                    qty * tx.price.unwrap_or(0.0).abs()
-                }) - fee
-                    - tax;
+                let proceeds = traded - fee - tax;
                 let st = cost_lots.entry(lot_key).or_default();
                 if st.shares > 1e-12 && qty > 0.0 {
                     let sold = qty.min(st.shares);
@@ -352,6 +331,10 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
     let mut recovery_days: Option<i64> = None;
 
     let first_nav = sorted_navs.first().map(|(_, v)| *v).unwrap_or(0.0);
+    // The first NAV already holds everything paid in or out up to that day.
+    let net_flows_in_first_nav: f64 = sorted_navs.first().map_or(0.0, |(first, _)| {
+        ext_cf_by_date.range(..=*first).map(|(_, v)| *v).sum()
+    });
     let first_bench = sorted_navs.first().and_then(|(d, _)| bench_lookup(*d));
 
     for (idx, &(dt, nav)) in sorted_navs.iter().enumerate() {
@@ -435,7 +418,8 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
             _ => None,
         };
 
-        let cum_gains = nav - first_nav - (running_contrib - running_withdraw);
+        let cum_gains =
+            nav - first_nav - (running_contrib - running_withdraw - net_flows_in_first_nav);
         nav_history.push(NavHistoryPoint {
             date: dt.to_string(),
             nav,
@@ -631,19 +615,33 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
                 e.2 += inc;
             };
 
+        // Valuation may already have folded the ledger into its positions. Only a ticker
+        // where it did not takes the ledger total here, shared equally between its lots.
+        let mut lots: HashMap<String, (f64, f64, f64)> = HashMap::new();
+        for p in &val.positions {
+            let lot = lots
+                .entry(p.ticker.trim().to_ascii_uppercase())
+                .or_default();
+            lot.0 += 1.0;
+            lot.1 += p.realized_pnl_reporting.abs();
+            lot.2 += p.income_reporting.abs();
+        }
+
         for p in &val.positions {
             let tk = p.ticker.trim().to_ascii_uppercase();
             let u = p.unrealized_pnl_reporting.unwrap_or(0.0);
-            let r = if p.realized_pnl_reporting.abs() > 1e-9 {
+            let (count, folded_realized, folded_income) = lots[&tk];
+            let ledger_share =
+                |ledger: &HashMap<String, f64>| ledger.get(&tk).copied().unwrap_or(0.0) / count;
+            let r = if folded_realized > 1e-9 {
                 p.realized_pnl_reporting
             } else {
-                realized_by_ticker.get(&tk).copied().unwrap_or(0.0)
+                ledger_share(&realized_by_ticker)
             };
-            // Avoid 2x double counting when `val.positions` already folded Dividend/Interest txs
-            let inc = if p.income_reporting.abs() > 1e-9 {
+            let inc = if folded_income > 1e-9 {
                 p.income_reporting
             } else {
-                income_by_ticker.get(&tk).copied().unwrap_or(0.0)
+                ledger_share(&income_by_ticker)
             };
             add_triplet(&mut by_sec, p.ticker.clone(), u, r, inc);
             add_triplet(
@@ -701,6 +699,18 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
         }
     }
 
+    let mut prerequisites = Vec::new();
+    if !unconverted.is_empty() {
+        let count = unconverted.len();
+        unconverted.sort();
+        unconverted.dedup();
+        prerequisites.push(format!(
+            "Excluded {count} transaction(s) in {} because no FX rate to {} is available.",
+            unconverted.join(", "),
+            input.reporting_currency
+        ));
+    }
+
     PerformanceAnalyticsResponse {
         scope_label: input.scope_label.to_string(),
         reporting_currency: input.reporting_currency.to_string(),
@@ -708,7 +718,7 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
         data_basis,
         data_basis_note,
         history_provenance: None,
-        prerequisites: Vec::new(),
+        prerequisites,
         twr_total,
         twr_annualized,
         mwr_xirr,
@@ -867,5 +877,95 @@ mod tests {
         assert!((res.max_drawdown.unwrap() - (-0.10)).abs() < 1e-6);
         assert_eq!(res.recovery_days, Some(31));
         assert_eq!(res.monthly_returns.len(), 3);
+    }
+
+    #[test]
+    fn missing_rates_and_flows_before_the_first_nav_do_not_distort_results() {
+        let tx = |id: &str, kind, date, price: Option<f64>, amount: f64, currency: &str| {
+            TransactionRecord {
+                id: id.into(),
+                portfolio_id: "pf1".into(),
+                position_id: None,
+                instrument_id: None,
+                ticker: if price.is_some() { "7203.T" } else { "" }.into(),
+                kind,
+                trade_date: date,
+                quantity: if price.is_some() { 10.0 } else { 0.0 },
+                price,
+                gross_amount: amount,
+                fee: 0.0,
+                tax: 0.0,
+                currency: currency.into(),
+                fx_rate_to_usd: None,
+                account: None,
+                notes: String::new(),
+                source: None,
+                idempotency_key: None,
+                created_at: Utc::now(),
+            }
+        };
+        let txs = [
+            tx(
+                "a",
+                TransactionKind::Deposit,
+                d(2026, 1, 5),
+                None,
+                1_000.0,
+                "USD",
+            ),
+            tx(
+                "b",
+                TransactionKind::Deposit,
+                d(2026, 3, 5),
+                None,
+                500.0,
+                "USD",
+            ),
+            tx(
+                "c",
+                TransactionKind::Buy,
+                d(2026, 2, 5),
+                Some(2_000.0),
+                0.0,
+                "JPY",
+            ),
+            tx(
+                "d",
+                TransactionKind::Sell,
+                d(2026, 3, 6),
+                Some(3_000.0),
+                0.0,
+                "JPY",
+            ),
+            tx(
+                "e",
+                TransactionKind::Deposit,
+                d(2026, 3, 7),
+                None,
+                9_999.0,
+                "HKD",
+            ),
+        ];
+        let rates = HashMap::from([("JPY".to_string(), 0.01)]);
+        let res = compute_performance_analytics(&PerformanceInput {
+            scope_label: "Synthetic",
+            reporting_currency: "USD",
+            as_of_date: d(2026, 4, 1),
+            current_valuation: None,
+            transactions: &txs,
+            nav_observations: &[(d(2026, 2, 1), 1_100.0), (d(2026, 4, 1), 1_700.0)],
+            usd_per_unit: &rates,
+            benchmark_series: None,
+        });
+        assert!(
+            (res.realized_pnl - 100.0).abs() < 1e-9,
+            "{}",
+            res.realized_pnl
+        );
+        assert!((res.net_external_cashflows - 1_500.0).abs() < 1e-9);
+        assert!(res.nav_history[0].cumulative_gains.abs() < 1e-9);
+        assert!((res.nav_history[1].cumulative_gains - 100.0).abs() < 1e-9);
+        assert_eq!(res.prerequisites.len(), 1);
+        assert!(res.prerequisites[0].contains("1 transaction(s) in HKD"));
     }
 }

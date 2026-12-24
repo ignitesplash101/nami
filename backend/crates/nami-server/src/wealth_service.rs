@@ -2385,15 +2385,19 @@ pub async fn compute_selector_performance(
 
     let mut usd_per_unit: HashMap<String, f64> = HashMap::new();
     let rep_ccy = val.reporting_currency.to_ascii_uppercase();
-    let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied().unwrap_or(1.0);
     usd_per_unit.insert("USD".to_string(), 1.0);
-    for (ccy, &rate_to_rep) in &val.fx_rates_to_reporting {
-        if usd_to_rep > 0.0 && rate_to_rep > 0.0 {
-            usd_per_unit.insert(ccy.to_ascii_uppercase(), rate_to_rep / usd_to_rep);
+    let usd_to_rep = if rep_ccy == "USD" {
+        Some(1.0)
+    } else {
+        val.fx_rates_to_reporting.get("USD").copied()
+    };
+    if let Some(usd_to_rep) = usd_to_rep.filter(|r| *r > 0.0) {
+        for (ccy, &rate_to_rep) in &val.fx_rates_to_reporting {
+            if rate_to_rep > 0.0 {
+                usd_per_unit.insert(ccy.to_ascii_uppercase(), rate_to_rep / usd_to_rep);
+            }
         }
-    }
-    if !usd_per_unit.contains_key(&rep_ccy) && usd_to_rep > 0.0 {
-        usd_per_unit.insert(rep_ccy.clone(), 1.0 / usd_to_rep);
+        usd_per_unit.insert(rep_ccy, 1.0 / usd_to_rep);
     }
 
     let as_of = resolved.as_of_date.unwrap_or_else(latest_market_date);
@@ -2422,7 +2426,7 @@ pub async fn compute_selector_performance(
     } else {
         "recorded_point_in_time".to_string()
     });
-    let mut prereqs = Vec::new();
+    let mut prereqs = std::mem::take(&mut resp.prerequisites);
     if nav_obs.len() < 2 {
         prereqs.push(
             "TWR & Drawdown require at least 2 complete dated portfolio snapshots with prices and FX (Nami never fabricates backcast history from today's units)."

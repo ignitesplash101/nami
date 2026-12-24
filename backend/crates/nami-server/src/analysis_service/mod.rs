@@ -13,6 +13,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use nami_analysis::nl_shocks::describe_shocks;
 use nami_core::analysis::{
     AnalysisActionKind, AnalysisChartSpec, AnalysisChartType, AnalysisComparisonResponse,
     AnalysisCostQuote, AnalysisKind, AnalysisOperationKind, AnalysisReviewRecord,

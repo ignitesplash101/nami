@@ -1,5 +1,5 @@
 //! Canonical shared service layer for nami's general-purpose Monte Carlo simulation engine
-//! (`nami-mc-v1`), called identically by HTTP (`POST /api/portfolios/monte-carlo`) and
+//! (`nami-mc-v2`), called identically by HTTP (`POST /api/portfolios/monte-carlo`) and
 //! embedded MCP (`run_monte_carlo` / `nami_execute`).
 
 use std::fmt::Write as _;

@@ -436,15 +436,9 @@ fn scenario_c_compounded_equity_and_fx_stress_exact() {
         .contains(&"acct_pension".to_string()));
 }
 
-#[test]
-fn scenario_d_native_currency_goal_funding_and_single_allocation_exact() {
-    let hh = fixture_household();
-    let fx = fixture_fx_a();
-    let (accts, reserves) = fixture_accounts_a();
-    let as_of = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+fn sgd_goal(as_of: NaiveDate) -> FinancialGoalRecord {
     let now = Utc::now();
-
-    let goal1 = FinancialGoalRecord {
+    FinancialGoalRecord {
         goal_id: "goal_sgd_primary".into(),
         owner_id: "admin".into(),
         household_id: "hh_synth".into(),
@@ -475,7 +469,17 @@ fn scenario_d_native_currency_goal_funding_and_single_allocation_exact() {
         revision: 1,
         created_at: now,
         updated_at: now,
-    };
+    }
+}
+
+#[test]
+fn scenario_d_native_currency_goal_funding_and_single_allocation_exact() {
+    let hh = fixture_household();
+    let fx = fixture_fx_a();
+    let (accts, reserves) = fixture_accounts_a();
+    let as_of = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+
+    let goal1 = sgd_goal(as_of);
     let goal2 = FinancialGoalRecord {
         goal_id: "goal_sgd_second".into(),
         name: "Second SGD Target".into(),
@@ -588,6 +592,20 @@ fn scenario_e_cashflow_accounting_card_settlement_transfer_and_summary_dedup() {
     assert!((m.saving_rate.unwrap() - 0.85).abs() < 1e-9);
     assert_eq!(m.closing_card_debt_delta, 0.0);
     assert_eq!(m.summary_rows_ignored_due_to_itemized, 1);
+
+    let spent = |currency: &str, recorded: Option<f64>| {
+        let mut entry = mk_cf("cf_fx", CashflowKind::Expense, 100.0, false);
+        entry.currency = currency.into();
+        entry.fx_rate_at_tx = recorded;
+        let month_end = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let view = EntityViewMode::HouseholdOnly;
+        analyze_cashflows("hh_synth", &[entry], &fx, month_end, "JPY", view).months[0]
+            .actual_spending
+    };
+    let market = spent("USD", None);
+    assert_eq!(spent("JPY", Some(150.0)), 100.0);
+    assert_eq!(spent("USD", Some(market * 0.9 / 100.0)), market * 0.9);
+    assert_eq!(spent("USD", Some(1.0 / 150.0)), market);
 }
 
 #[test]
@@ -654,6 +672,46 @@ fn scenario_f_zero_vol_mc_matches_deterministic_and_seed_is_reproducible() {
     };
 
     let det = run_deterministic_projection(&bs, &[], &plan, &fx, as_of, 60);
+
+    let free = bs.cash_on_hand - bs.protected_reserves + bs.marketable_proceeds_before_sale_costs;
+    let goal = |id: &str, target: f64, currency: &str, months: u32| FinancialGoalRecord {
+        goal_id: id.into(),
+        name: id.into(),
+        target_amount: target,
+        currency: currency.into(),
+        deadline_date: Some(add_months(as_of, months)),
+        ..sgd_goal(as_of)
+    };
+    let odds = |goals: &[FinancialGoalRecord], months: u32| {
+        let config = MonteCarloConfig {
+            horizon_months: months,
+            num_paths: 100,
+            ..Default::default()
+        };
+        let r = run_long_horizon_monte_carlo(&bs, goals, &plan, None, &config, &fx, as_of, None)
+            .unwrap();
+        let each: Vec<(String, f64)> = r
+            .goal_outcomes
+            .iter()
+            .map(|g| (g.name.clone(), g.on_time_funding_probability))
+            .collect();
+        (each, r.joint_goal_success_probability, r.warnings)
+    };
+    // Two goals that each fit alone cannot both spend the same money.
+    let pair = [
+        goal("a", free * 0.7, "JPY", 1),
+        goal("b", free * 0.7, "JPY", 1),
+    ];
+    assert_eq!(odds(&pair[..1], 12).1, 1.0);
+    let (each, joint, _) = odds(&pair, 12);
+    assert_eq!((each[0].1, each[1].1, joint), (1.0, 0.0, 0.0));
+    // Due this month: tested in the first step, not assumed funded.
+    assert_eq!(odds(&[goal("now", free * 50.0, "JPY", 0)], 12).1, 0.0);
+    // Due after the horizon, or without an FX rate: left out and named, never "funded".
+    let skipped = [goal("late", 1.0, "JPY", 30), goal("fx", 1.0, "XXX", 3)];
+    let (each, _, warnings) = odds(&skipped, 12);
+    assert!(each.is_empty());
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
     let mc_zero = run_long_horizon_monte_carlo(
         &bs,
         &[],

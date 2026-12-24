@@ -194,28 +194,33 @@ pub async fn create_analysis_run(
         ));
     };
 
-    let (scenario_key, scenario_label, base_shocks) =
-        if let Some(ref explicit) = input.factor_shocks {
-            (
-                input
-                    .scenario_key
-                    .clone()
-                    .unwrap_or_else(|| "custom_shocks".to_string()),
-                input
-                    .scenario_text
-                    .clone()
-                    .unwrap_or_else(|| "Custom Factor Shocks".to_string()),
-                explicit.clone(),
-            )
-        } else {
-            let hint = input
+    let (scenario_key, scenario_label, base_shocks) = if let Some(ref explicit) =
+        input.factor_shocks
+    {
+        (
+            input
                 .scenario_key
-                .as_deref()
-                .or(input.scenario_text.as_deref())
-                .unwrap_or("ai_capex_unwind");
-            let (k, l, s) = preset_stress_shocks(hint);
-            (k.to_string(), l.to_string(), s)
-        };
+                .clone()
+                .unwrap_or_else(|| "custom_shocks".to_string()),
+            input
+                .scenario_text
+                .clone()
+                .unwrap_or_else(|| "Custom Factor Shocks".to_string()),
+            explicit.clone(),
+        )
+    } else {
+        let hint = input
+            .scenario_key
+            .as_deref()
+            .or(input.scenario_text.as_deref())
+            .unwrap_or("ai_capex_unwind");
+        let (k, l, s) = preset_stress_shocks(hint).ok_or_else(|| {
+                ApiError::unprocessable(format!(
+                    "'{hint}' is not a built-in scenario. Use ai_capex_unwind, yen_carry_unwind, rates_inflation_shock, global_recession or oil_energy_shock, or pass factor_shocks."
+                ))
+            })?;
+        (k.to_string(), l.to_string(), s)
+    };
 
     let eval_date = input.as_of_date;
     // Compute stress P&L first so `ScenarioSingleFlight`'s bounded book-model cache warms once,

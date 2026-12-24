@@ -224,6 +224,7 @@ pub(super) async fn ask_analysis_inner(
         parse_analysis_prompt(prompt, &[], eff_selected_id.as_deref(), eff_selected_cell);
 
     // 1. Resolve explicit parent run / thread OR bootstrap a fresh pinned origin run
+    let mut started_from_stated_shocks = false;
     let (mut thread, active_run, bootstrapped_fresh) = if let Some(ref rid) = eff_run_id {
         let run = get_cached_analysis_run(state, owner_id, rid)
             .await?
@@ -409,8 +410,27 @@ pub(super) async fn ask_analysis_inner(
                 disclaimer: DISCLAIMER_SHORT.to_string(),
             });
         }
-        // Explicit prompt currency wins over workspace fallback default on fresh start
-        let ccy = fresh_text_ccy.or(fresh_arg_ccy);
+        // A supplied NAV is an amount in `reporting_currency`. The prompt may ask for another
+        // display currency, which is converted later; relabeling the NAV would not convert it.
+        let ccy = if input.portfolio_nav.is_some() {
+            fresh_arg_ccy.or(fresh_text_ccy)
+        } else {
+            fresh_text_ccy.or(fresh_arg_ccy)
+        };
+        // Moves stated without a scenario ("SPY drops 20%") are the whole stress, not edits
+        // to a default scenario the user never mentioned.
+        let stated_shocks: Option<IndexMap<String, f64>> = (pre_parsed.kind
+            == AnalysisActionKind::EditShocks
+            && pre_parsed.scenario_key.is_none())
+        .then(|| {
+            let mut shocks = pre_parsed.factor_overrides.clone();
+            for (factor, delta) in &pre_parsed.factor_deltas {
+                *shocks.entry(factor.clone()).or_insert(0.0) += delta;
+            }
+            shocks
+        })
+        .filter(|shocks| !shocks.is_empty());
+        started_from_stated_shocks = stated_shocks.is_some();
         let origin = Box::pin(create_analysis_run(
             state,
             owner_id,
@@ -423,9 +443,13 @@ pub(super) async fn ask_analysis_inner(
                 reporting_currency: ccy,
                 as_of_date: input.as_of_date,
                 scenario_key: pre_parsed.scenario_key.clone(),
-                scenario_text: Some(prompt.to_string()),
-                factor_shocks: None,
-                locked_factors: Vec::new(),
+                scenario_text: stated_shocks.as_ref().map(describe_shocks),
+                locked_factors: if stated_shocks.is_some() {
+                    pre_parsed.locked_factors.clone()
+                } else {
+                    Vec::new()
+                },
+                factor_shocks: stated_shocks,
                 analysis_kind: Some(AnalysisKind::Stress),
                 branch_label: None,
                 language: Some(lang.clone()),
@@ -481,6 +505,11 @@ pub(super) async fn ask_analysis_inner(
         eff_selected_id.as_deref(),
         eff_selected_cell,
     );
+
+    if started_from_stated_shocks && parsed.kind == AnalysisActionKind::EditShocks {
+        parsed.kind = AnalysisActionKind::ExplainResult;
+        parsed.summary = "Run the stated factor moves as a new stress at $0.".to_string();
+    }
 
     // Phase 75: Explicit current-turn currency resolution & contradiction detection.
     // Explicit current-turn choices ALWAYS override stale `thread.active_currency`;
@@ -2462,7 +2491,8 @@ pub(super) async fn ask_analysis_inner(
                 &overrides,
                 &deltas,
                 &locks,
-                !parsed.keep_other_shocks_fixed && !compare_all_three && deltas.is_empty(),
+                // Same completion setting as the parent, so the edit is the only difference.
+                active_run.completion_enabled.unwrap_or(false),
                 label,
                 AnalysisOperationKind::Branch,
                 &lang,

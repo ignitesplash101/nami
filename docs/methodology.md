@@ -1038,7 +1038,7 @@ Treasury and corporate credit OAS curves, and fail-closed nightly QA gates.
   + PROMPT_VERSION                 # v15 — bumped for any prompt OR schema change
   + factor_universe_version()      # 12-char hash of FACTORS (28 factors + units)
   + events_version()               # 12-char hash of historical_events.yaml
-  + regression_spec                # ridge-rel-v4|lookback|alpha|min_obs — engine-math lever
+  + regression_spec                # ridge-rel-v4|lookback|alpha|min_obs|weeks — engine-math lever
   + position_quantities            # only when present (MTM share counts)
   + pinned_event_ids               # only when present (fixed-context theme-sensitivity subsets)
   + structured_thinking_level      # only when set

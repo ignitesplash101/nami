@@ -15,6 +15,48 @@ pub(super) struct TrajectoryOutput {
     pub(super) goal_funded_on_time: Vec<bool>,
 }
 
+/// Goals a run of this length can test, plus a note for each goal or event it cannot.
+/// An untested goal must never be reported as funded.
+fn testable_goals(
+    goals: &[FinancialGoalRecord],
+    events: &[TimelineEvent],
+    rep_ccy: &str,
+    fx_per_usd: &IndexMap<String, f64>,
+    as_of_date: NaiveDate,
+    horizon_months: u32,
+) -> (Vec<FinancialGoalRecord>, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut tested = Vec::new();
+    for goal in goals.iter().filter(|g| !g.archived) {
+        if goal
+            .deadline_date
+            .is_some_and(|d| months_between(as_of_date, d) > horizon_months)
+        {
+            notes.push(format!(
+                "Goal '{}' was not tested: it is due after this {horizon_months}-month projection ends. Use a longer horizon.",
+                goal.name
+            ));
+        } else if fx_rate_between(&goal.currency, rep_ccy, fx_per_usd).is_none() {
+            notes.push(format!(
+                "Goal '{}' was not tested: no FX rate {} -> {rep_ccy} is available.",
+                goal.name, goal.currency
+            ));
+        } else {
+            tested.push(goal.clone());
+        }
+    }
+    tested.sort_by_key(|g| g.priority);
+    for event in events {
+        if fx_rate_between(&event.currency, rep_ccy, fx_per_usd).is_none() {
+            notes.push(format!(
+                "The {} event is left out: no FX rate {} -> {rep_ccy} is available.",
+                event.date, event.currency
+            ));
+        }
+    }
+    (tested, notes)
+}
+
 /// Shared monthly simulation kernel executed by BOTH deterministic planning and every
 /// Monte Carlo path. With `zero_vol == true`, shocks are identically zero so every MC path
 /// reproduces the deterministic trajectory identically.
@@ -110,12 +152,12 @@ pub(super) fn run_trajectory_kernel(
         .iter()
         .map(|g| {
             g.deadline_date
-                .map(|d| months_between(as_of_date, d))
+                .map(|d| months_between(as_of_date, d).max(1))
                 .unwrap_or(h)
         })
         .collect();
     let mut goal_shortfalls = vec![0.0_f64; active_goals.len()];
-    let mut goal_funded_on_time = vec![true; active_goals.len()];
+    let mut goal_funded_on_time = vec![false; active_goals.len()];
 
     // Pre-index timeline events by month index 1..=h
     let mut events_by_month: HashMap<u32, Vec<&TimelineEvent>> = HashMap::new();
@@ -180,7 +222,9 @@ pub(super) fn run_trajectory_kernel(
         let mut one_off_outflow = 0.0_f64;
         if let Some(evs) = events_by_month.get(&m) {
             for ev in evs {
-                let base_fx = fx_rate_between(&ev.currency, rep_ccy, fx_per_usd).unwrap_or(1.0);
+                let Some(base_fx) = fx_rate_between(&ev.currency, rep_ccy, fx_per_usd) else {
+                    continue;
+                };
                 let eff_fx = if ev.currency.eq_ignore_ascii_case(rep_ccy) {
                     base_fx
                 } else {
@@ -254,9 +298,18 @@ pub(super) fn run_trajectory_kernel(
 
         // Step 3: Goal payments due in month m
         let mut goal_payments = 0.0_f64;
+        let mut spendable = (liquid_cash + inflow_total
+            - expenses_total
+            - actual_debt_service
+            - protected_reserve_floor
+            + investable_eq
+            + investable_bond)
+            .max(0.0);
         for (idx, g) in active_goals.iter().enumerate() {
             if goal_deadlines[idx] == m {
-                let base_fx = fx_rate_between(&g.currency, rep_ccy, fx_per_usd).unwrap_or(1.0);
+                let Some(base_fx) = fx_rate_between(&g.currency, rep_ccy, fx_per_usd) else {
+                    continue;
+                };
                 let eff_fx = if g.currency.eq_ignore_ascii_case(rep_ccy) {
                     base_fx
                 } else {
@@ -271,18 +324,11 @@ pub(super) fn run_trajectory_kernel(
                     g.target_amount
                 };
                 let needed_rep = target_native * eff_fx;
-                let spendable_now = (liquid_cash - protected_reserve_floor).max(0.0)
-                    + investable_eq
-                    + investable_bond;
-                if spendable_now + 1e-6 >= needed_rep {
-                    goal_payments += needed_rep;
-                    goal_funded_on_time[idx] = true;
-                    goal_shortfalls[idx] = 0.0;
-                } else {
-                    goal_payments += spendable_now;
-                    goal_funded_on_time[idx] = false;
-                    goal_shortfalls[idx] = (needed_rep - spendable_now).max(0.0);
-                }
+                let paid = needed_rep.min(spendable);
+                spendable -= paid;
+                goal_payments += paid;
+                goal_shortfalls[idx] = needed_rep - paid;
+                goal_funded_on_time[idx] = needed_rep - paid <= 1e-6;
             }
         }
 
@@ -396,9 +442,11 @@ pub fn run_deterministic_projection(
 ) -> DeterministicProjectionResult {
     let rep_ccy = balance_sheet.reporting_currency.clone();
     let h = horizon_months.clamp(1, 600);
+    let (tested_goals, mut notes) =
+        testable_goals(goals, &plan.events, &rep_ccy, fx_per_usd, as_of_date, h);
     let mut main = run_trajectory_kernel(
         balance_sheet,
-        goals,
+        &tested_goals,
         plan,
         &plan.assumptions,
         fx_per_usd,
@@ -417,7 +465,7 @@ pub fn run_deterministic_projection(
     zero_ret_assump.annual_tax_drag = 0.0;
     let zero_base = run_trajectory_kernel(
         balance_sheet,
-        goals,
+        &tested_goals,
         plan,
         &zero_ret_assump,
         fx_per_usd,
@@ -484,7 +532,10 @@ pub fn run_deterministic_projection(
         terminal_net_worth_real: term_real,
         terminal_zero_return_net_worth: term_zero,
         goal_outcomes: goal_summary.assessments,
-        warnings: goal_summary.warnings,
+        warnings: {
+            notes.extend(goal_summary.warnings);
+            notes
+        },
         disclaimer: PERSONAL_WEALTH_DISCLAIMER.to_string(),
     }
 }
@@ -593,7 +644,14 @@ pub fn run_long_horizon_monte_carlo(
         .map(|(i, &m)| (m, i))
         .collect();
 
-    let active_goals: Vec<&FinancialGoalRecord> = goals.iter().filter(|g| !g.archived).collect();
+    let (active_goals, mut warnings) =
+        testable_goals(goals, &plan.events, &rep_ccy, fx_per_usd, as_of_date, h);
+    if active_goals.is_empty() {
+        warnings.push(
+            "No goal was tested, so the joint goal success probability carries no information."
+                .to_string(),
+        );
+    }
     let n_goals = active_goals.len();
 
     let mut nw_nom_matrix: Vec<Vec<f64>> = vec![Vec::with_capacity(num_paths); num_cp];
@@ -650,7 +708,7 @@ pub fn run_long_horizon_monte_carlo(
 
             let out = run_trajectory_kernel(
                 balance_sheet,
-                goals,
+                &active_goals,
                 plan,
                 assump,
                 fx_per_usd,
@@ -694,7 +752,7 @@ pub fn run_long_horizon_monte_carlo(
             if let Some(cplan) = comparison_plan {
                 let comp_out = run_trajectory_kernel(
                     balance_sheet,
-                    goals,
+                    &active_goals,
                     cplan,
                     &cplan.assumptions,
                     fx_per_usd,
@@ -871,7 +929,7 @@ pub fn run_long_horizon_monte_carlo(
         runtime_ms: started.elapsed().as_millis() as u64,
         peak_batch_memory_bytes: peak_batch_bytes,
         missing_coverage_notes,
-        warnings: vec![],
+        warnings,
         disclaimer: PERSONAL_WEALTH_DISCLAIMER.to_string(),
     })
 }

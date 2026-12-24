@@ -627,7 +627,8 @@ async fn p0_1_explain_selected_heatmap_cell_never_mutates_or_regenerates_grid() 
 fn p0_2_curated_ai_capex_never_matches_rate_and_explain_never_edits() {
     let (key, label, _) = preset_stress_shocks(
         "Run the curated AI capex unwind in SGD. Show the losses by holding as a waterfall.",
-    );
+    )
+    .unwrap();
     assert_eq!(
         key, "ai_capex_unwind",
         "Substring 'rate' in 'curated' must NEVER select US Rates & Inflation Shock (got {key}: {label})"

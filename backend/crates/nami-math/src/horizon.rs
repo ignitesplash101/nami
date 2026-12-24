@@ -16,6 +16,7 @@ use chrono::NaiveDate;
 use indexmap::IndexMap;
 use nalgebra::{DMatrix, DVector};
 
+use nami_core::calendar::weekly_bar_is_complete;
 use nami_core::disclaimers::DISCLAIMER_SHORT;
 use nami_core::errors::{NamiError, Result};
 use nami_core::matrix::{BetaMatrix, CovarianceMatrix, TickerRegressionStats, TimeSeriesMatrix};
@@ -182,7 +183,7 @@ pub fn cumulative_to_leg_periphery(ticker: &str, prev_cum: f64, curr_cum: f64) -
 
 /// Compute vintage-safe rolling `m`-week empirical envelopes from weekly factor returns.
 ///
-/// - Filters rows strictly to `date <= as_of` (zero look-ahead).
+/// - Keeps only weeks that finished trading by `as_of` (zero look-ahead).
 /// - Uses exact integer `m = round(horizon_weeks).max(1)` contiguous weekly bars.
 /// - Rejects any `m`-week window containing a `NaN` week (zero NaN-bridging).
 /// - Compounds `SimpleReturn` windows and sums `YieldChange` / `LogReturn` windows.
@@ -200,7 +201,7 @@ pub fn compute_rolling_horizon_envelope(
     // Collect vintage-eligible row indices in chronological order.
     let mut eligible: Vec<usize> = (0..factor_returns.n_rows())
         .filter(|&i| match as_of {
-            Some(cutoff) => factor_returns.dates[i] <= cutoff,
+            Some(cutoff) => weekly_bar_is_complete(factor_returns.dates[i], cutoff),
             None => true,
         })
         .collect();
