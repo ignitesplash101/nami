@@ -40,6 +40,14 @@ In **`compact` mode** (`MCP_TOOL_MODE=compact`, default in `load_config()` and `
 
 Need legacy direct tool listing? Connect to `https://<your-nami-host>/mcp/full`, pass `?mode=full` or `X-Nami-Mcp-Mode: full`, or set `MCP_TOOL_MODE=full`.
 
+### Argument Checks
+
+Every call is checked before anything runs, so a typing mistake cannot run a different operation or fall back to the default portfolio:
+
+- Unknown fields are refused with the list of accepted ones, for an operation's arguments and for the gateway's own fields (`tool`, `arguments`, `steps`, `output`, `dry_run`, `allow_paid_steps`, `on_error`).
+- `dry_run` and `allow_paid_steps` must be real booleans.
+- A missing or unknown `action` is answered with the actions that operation supports.
+
 ---
 
 ## Security & Token Revocation
@@ -94,9 +102,9 @@ Every analytical tool accepts the unified server-side selector (`portfolio_id`, 
 | `update_portfolio` | Partial/full update of holdings, quantities, multi-asset positions, benchmark, tags, account/tax wrapper, plus optional dated snapshot |
 | `delete_portfolio` | Permanently delete a saved portfolio and its snapshots (requires `confirm: true`) |
 | `save_portfolio_snapshot` | Record a dated point-in-time weight snapshot (`as_of_date <= latest NYSE close`) |
-| `manage_positions` | Multi-asset position CRUD (`add`, `update`, `bulk_update`, `update_quantity`, `update_valuation`, `remove`) + portfolio lifecycle (`duplicate_portfolio`, `archive_portfolio`, `restore_portfolio`) |
-| `manage_portfolio_groups` | Static nested & dynamic Boolean tag portfolio groups (`list`, `get`, `create`, `update`, `delete`, `preview`, `save_snapshot`, `list_snapshots`, `compare`) with cycle prevention and double-count elimination |
-| `manage_tags` | First-class tag catalog, merge, bulk assignment, and auto-classification rules (`list`, `create`, `update`, `delete`, `merge`, `bulk_assign`, `list_rules`, `save_rule`, `delete_rule`) |
+| `manage_positions` | Multi-asset position CRUD (`add`, `update`, `bulk_update`, `update_quantity`, `update_valuation`, `remove`; `position_id` can sit beside or inside `position`) + portfolio lifecycle (`duplicate_portfolio`, `archive_portfolio`, `restore_portfolio`). A duplicate is a book of its own and adds to combined totals until archived |
+| `manage_portfolio_groups` | Static nested & dynamic Boolean tag portfolio groups (`list`, `get`, `create`, `update`, `delete`, `preview`, `save_snapshot`, `list_snapshots`, `compare`) with cycle prevention and double-count elimination. If a member portfolio was deleted, the total is marked incomplete and says so |
+| `manage_tags` | First-class tag catalog, merge, bulk assignment, and auto-classification rules (`list`, `create`, `update`, `delete`, `merge`, `bulk_assign`, `list_rules`, `save_rule`, `delete_rule`). `update` changes only the fields sent |
 | `manage_instruments` | Persistent instrument registry & risk proxies (`list`, `search`, `get`, `upsert_custom`, `delete_custom`) including built-in Japanese mutual funds, DC pension, crypto, ETHx, and 9 cash sleeves |
 
 ### Multicurrency MTM, Performance, Risk & Zero-LLM Analytics
@@ -104,7 +112,7 @@ Every analytical tool accepts the unified server-side selector (`portfolio_id`, 
 | --- | --- |
 | `get_mtm_valuation` | Live multicurrency MTM valuation (`USD, JPY, SGD, HKD, EUR, GBP, CAD, AUD, CHF`), local+FX daily P&L split, liquidity tiers, pricing/risk coverage, and manual FX overrides |
 | `analyze_by_tags` | Tag exposure breakdown across `unique_consolidated`, `overlapping_thematic`, `mutually_exclusive`, and `fractional` modes without inflating consolidated NAV |
-| `manage_transactions` | Idempotent transaction ledger (`list`, `record`, `import`, `delete`) supporting buys, sells, deposits, withdrawals, dividends, interest, fees, taxes, splits, FX |
+| `manage_transactions` | Idempotent transaction ledger (`list`, `record`, `import`, `delete`) supporting buys, sells, deposits, withdrawals, dividends, interest, fees, taxes, splits, FX. An entry without the amount its kind needs is refused, and an import saves nothing if any row is invalid |
 | `get_performance_analytics` | Transaction-aware TWR, MWR/XIRR, realized/unrealized P&L, Sharpe/Sortino/MaxDD, monthly heatmap, and multi-dimensional attribution with honest `data_basis` labeling |
 | `get_risk_analytics` | 28-factor structural covariance, Euler MCTR/CCTR, risk-vs-capital scatter data, clustered correlation matrix, VaR/ES 95%/99%, HHI/Effective-N, and cross-account overlap |
 | `run_reverse_stress_test` | Closed-form minimum-Mahalanobis reverse stress solver finding the most plausible factor shocks causing a target % or monetary loss + remaining liquid assets |

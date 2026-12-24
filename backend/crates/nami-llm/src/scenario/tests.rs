@@ -1249,3 +1249,55 @@ fn deterministic_preset_cache_key_is_invariant_to_llm_model_and_thinking_config(
     .unwrap();
     assert_eq!(k_a, k_b);
 }
+
+#[tokio::test]
+async fn an_unreadable_saved_result_is_recomputed() {
+    let cache = Arc::new(ConfigurableCache::new(true));
+    let deps = make_deps(Arc::new(MockMarketProvider::new()), cache.clone());
+    let transport = Arc::new(DispatchGeminiTransport::standard(
+        vec![
+            "covid-crash-2020".to_string(),
+            "lehman-gfc-2008".to_string(),
+        ],
+        vec![("SPY", -0.14)],
+    ));
+    let gemini = GeminiService::new(transport.clone(), &deps.config);
+    let req = base_req(two_stock_portfolio(None), "custom");
+    let first = run_scenario(&deps, &gemini, &req, &NoopProgress)
+        .await
+        .unwrap();
+    let key = compute_scenario_cache_key(
+        &req.scenario_text,
+        &req.portfolio_key,
+        &req.portfolio.holdings,
+        &deps.config,
+        Some(first.market_date),
+        None,
+        None,
+        SupportedLanguage::En,
+    )
+    .unwrap();
+    let broken = json!({"written_by": "another build"});
+    cache.put_json(&key, &broken).await.unwrap();
+    deps.warm_cache.put_hot_scenario(&key, broken);
+    let calls = transport.call_count();
+    run_scenario(&deps, &gemini, &req, &NoopProgress)
+        .await
+        .expect("recomputed");
+    assert!(transport.call_count() > calls);
+}
+
+#[tokio::test]
+async fn a_failed_background_step_stops_the_run_before_the_next_paid_call() {
+    let failed: AbortOnDrop<Result<u8>> = AbortOnDrop::new(tokio::spawn(async {
+        Err(NamiError::Unavailable("no prices".to_string()))
+    }));
+    let working: AbortOnDrop<Result<u8>> = AbortOnDrop::new(tokio::spawn(async { Ok(7) }));
+    tokio::time::sleep(StdDuration::from_millis(10)).await;
+    assert!(matches!(
+        failed.stop_if_failed("Test").await,
+        Err(NamiError::Unavailable(_))
+    ));
+    let working = working.stop_if_failed("Test").await.unwrap();
+    assert_eq!(working.join().await.unwrap().unwrap(), 7);
+}

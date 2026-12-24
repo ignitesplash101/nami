@@ -150,6 +150,12 @@ fn reject_visitor_admin_fields(body: &ScenarioRunRequest, mode: &str) -> Result<
     Ok(())
 }
 
+/// Prompts carry only tickers and rounded weights; privacy mode also keeps the book's name out
+/// of the stored result. Visitors only run public samples, so the default is the owner's.
+pub(crate) fn effective_privacy_mode(state: &AppState, mode: &str, requested: bool) -> bool {
+    requested || (mode == "admin" && state.config.default_privacy_mode)
+}
+
 fn resolve_scenario_text(body: &ScenarioRunRequest, mode: &str) -> Result<String, ApiError> {
     if body.execution_mode == ScenarioExecutionMode::DeterministicPreset {
         let Some(key) = body.sample_scenario_key.as_deref() else {
@@ -247,8 +253,7 @@ async fn resolve_mtm_and_portfolio(
         }
     }
 
-    let effective_privacy_mode =
-        body.privacy_mode || (mode == "admin" && state.config.default_privacy_mode);
+    let effective_privacy_mode = effective_privacy_mode(state, mode, body.privacy_mode);
     if let Some(gid) = body
         .group_id
         .as_deref()
@@ -583,6 +588,8 @@ pub async fn run_scenario_handler(
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
     let resolved = validate_and_resolve_run(&state, &headers, &ctx, &body).await?;
+    let mode = state.access_mode(&headers, Some(&ctx));
+    let privacy_mode = effective_privacy_mode(&state, mode, body.privacy_mode);
 
     if body.execution_mode == ScenarioExecutionMode::DeterministicPreset {
         let preset_key = body.sample_scenario_key.clone().ok_or_else(|| {
@@ -636,7 +643,7 @@ pub async fn run_scenario_handler(
             result.market_date,
         )
         .map_err(map_run_error)?;
-        reproducibility.privacy_mode = body.privacy_mode;
+        reproducibility.privacy_mode = privacy_mode;
         let analog_events = cached_analog_events().map_err(map_run_error)?.clone();
         return Ok(Json(ScenarioRunResponse {
             result,
@@ -701,7 +708,7 @@ pub async fn run_scenario_handler(
         result.market_date,
     )
     .map_err(map_run_error)?;
-    reproducibility.privacy_mode = body.privacy_mode;
+    reproducibility.privacy_mode = privacy_mode;
 
     let analog_events = cached_analog_events().map_err(map_run_error)?.clone();
 
@@ -723,6 +730,8 @@ pub async fn run_scenario_stream(
     let ctx = extract_context(ext);
     state.check_llm_limit(&ctx)?;
     let resolved = validate_and_resolve_run(&state, &headers, &ctx, &body).await?;
+    let mode = state.access_mode(&headers, Some(&ctx));
+    let privacy_mode = effective_privacy_mode(&state, mode, body.privacy_mode);
 
     if body.execution_mode == ScenarioExecutionMode::DeterministicPreset {
         let preset_key = body.sample_scenario_key.clone().ok_or_else(|| {
@@ -734,7 +743,6 @@ pub async fn run_scenario_stream(
         let deps = state.deps.clone();
         let config = state.config.clone();
         let language = body.language;
-        let privacy_mode = body.privacy_mode;
         let benchmark = resolved.benchmark.clone();
 
         tokio::spawn(async move {
@@ -879,13 +887,14 @@ pub async fn run_scenario_stream(
                 )?
             };
 
-            let reproducibility = build_reproducibility(
+            let mut reproducibility = build_reproducibility(
                 &config,
                 &result,
                 &resolved.portfolio_key,
                 result.requested_as_of_date.unwrap_or(result.market_date),
                 result.market_date,
             )?;
+            reproducibility.privacy_mode = privacy_mode;
 
             Ok(ScenarioRunResponse {
                 result,
@@ -1321,7 +1330,7 @@ async fn resolve_horizon_run_inputs(
         )?
     };
     let real_portfolio_name = portfolio.name.clone();
-    if body.privacy_mode {
+    if effective_privacy_mode(state, mode, body.privacy_mode) {
         portfolio.name = "Private Portfolio".to_string();
         portfolio.description = "Anonymized portfolio weights".to_string();
     }

@@ -71,6 +71,8 @@ pub struct ResolvedSelection {
     pub aggregation_conflicts: Vec<AggregationConflict>,
     pub excluded_snapshot_balance_count: usize,
     pub excluded_snapshot_note: Option<String>,
+    /// Group members that no longer exist, so the group total leaves them out.
+    pub missing_member_count: usize,
 }
 
 fn filter_requires_mtm(expr: &TagFilterExpr) -> bool {
@@ -599,6 +601,7 @@ pub async fn resolve_selector(
     let mut active_filter = selector.tag_filter.clone();
     let mut candidate_portfolios: Vec<&SavedPortfolioRecord> = Vec::new();
     let mut seen_pids: HashSet<String> = HashSet::new();
+    let mut missing_member_count = 0_usize;
     let mut nested_dynamic_children: Vec<(&PortfolioGroupRecord, HashSet<String>)> = Vec::new();
 
     // 1. Dynamic or Static Portfolio Group
@@ -620,6 +623,8 @@ pub async fn resolve_selector(
                             if !pf.archived {
                                 candidate_portfolios.push(pf);
                             }
+                        } else {
+                            missing_member_count += 1;
                         }
                     }
                 }
@@ -747,6 +752,7 @@ pub async fn resolve_selector(
             aggregation_conflicts: Vec::new(),
             excluded_snapshot_balance_count: 0,
             excluded_snapshot_note: None,
+            missing_member_count: 0,
         });
     } else if let Some(pkey) = portfolio_key {
         if let Some(rest) = pkey.strip_prefix("saved:") {
@@ -806,6 +812,7 @@ pub async fn resolve_selector(
             aggregation_conflicts: Vec::new(),
             excluded_snapshot_balance_count: 0,
             excluded_snapshot_note: None,
+            missing_member_count: 0,
         });
     } else if selector.tag_filter.is_some() || !selector.position_ids.is_empty() {
         scope_kind = "tag_filter".to_string();
@@ -1366,6 +1373,7 @@ pub async fn resolve_selector(
         } else {
             Some(excluded_snapshot_notes.join(" "))
         },
+        missing_member_count,
     })
 }
 
@@ -1474,16 +1482,7 @@ pub async fn evaluate_selector_mtm_with_nav(
     .await
     .map_err(map_free_engine_error)?;
 
-    val.excluded_snapshot_balance_count = resolved.excluded_snapshot_balance_count;
-    val.excluded_snapshot_note = resolved.excluded_snapshot_note.clone();
-    if resolved.excluded_snapshot_balance_count > 0 {
-        val.data_complete = false;
-        if let Some(ref note) = resolved.excluded_snapshot_note {
-            if !val.warnings.contains(note) {
-                val.warnings.push(note.clone());
-            }
-        }
-    }
+    disclose_left_out_balances(&resolved, &mut val);
 
     // If the tag filter contained MTM/weight predicates (MinMarketValue/MaxMarketValue/MinWeight/MaxWeight),
     // evaluate those predicates against the real MTM valuation and recompute cleanly on the filtered slice.
@@ -1513,7 +1512,7 @@ pub async fn evaluate_selector_mtm_with_nav(
                 wt,
             )
         });
-        let filtered_val = evaluate_positions_mtm(
+        let mut filtered_val = evaluate_positions_mtm(
             &resolved.items,
             &custom_instruments,
             &scoped_txs,
@@ -1522,10 +1521,32 @@ pub async fn evaluate_selector_mtm_with_nav(
         )
         .await
         .map_err(map_free_engine_error)?;
+        disclose_left_out_balances(&resolved, &mut filtered_val);
         return Ok((resolved, filtered_val));
     }
 
     Ok((resolved, val))
+}
+
+/// Mark a total as incomplete, and say why, when the selection had to leave something out.
+fn disclose_left_out_balances(resolved: &ResolvedSelection, val: &mut PortfolioValuationResponse) {
+    val.excluded_snapshot_balance_count = resolved.excluded_snapshot_balance_count;
+    val.excluded_snapshot_note = resolved.excluded_snapshot_note.clone();
+    if resolved.excluded_snapshot_balance_count > 0 {
+        val.data_complete = false;
+        if let Some(ref note) = resolved.excluded_snapshot_note {
+            if !val.warnings.contains(note) {
+                val.warnings.push(note.clone());
+            }
+        }
+    }
+    if resolved.missing_member_count > 0 {
+        val.data_complete = false;
+        val.warnings.push(format!(
+            "{} portfolio(s) in the group '{}' no longer exist and are not in this total. Update the group's members.",
+            resolved.missing_member_count, resolved.scope_label
+        ));
+    }
 }
 
 /// Build an analytical `Portfolio` from a `PortfolioValuationResponse`'s `risk_weights`.
@@ -1567,7 +1588,7 @@ pub fn risk_portfolio_from_valuation(
 // Position CRUD & Portfolio Lifecycle Helpers (Phases 2 & 3)
 // ============================================================================
 
-fn sync_legacy_maps_from_positions(record: &mut SavedPortfolioRecord) {
+pub(crate) fn sync_legacy_maps_from_positions(record: &mut SavedPortfolioRecord) {
     if record.positions.is_empty() {
         record.holdings.clear();
         record.position_quantities = None;
@@ -1699,6 +1720,58 @@ pub async fn remove_portfolio_position(
     Ok(rec)
 }
 
+pub(crate) fn new_position_id() -> String {
+    format!("pos_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Reject an entry the performance maths would silently read as zero money.
+pub(crate) fn check_transaction(tx: &TransactionRecord) -> std::result::Result<(), String> {
+    use nami_core::wealth::TransactionKind as Kind;
+    let numbers = [
+        ("quantity", Some(tx.quantity)),
+        ("price", tx.price),
+        ("gross_amount", Some(tx.gross_amount)),
+        ("fee", Some(tx.fee)),
+        ("tax", Some(tx.tax)),
+        ("fx_rate_to_usd", tx.fx_rate_to_usd),
+    ];
+    for (name, value) in numbers {
+        if value.is_some_and(|v| !v.is_finite()) {
+            return Err(format!("'{name}' must be a finite number."));
+        }
+    }
+    if tx.portfolio_id.trim().is_empty() {
+        return Err("'portfolio_id' is required.".to_string());
+    }
+    let no_amount = tx.gross_amount == 0.0;
+    match tx.kind {
+        Kind::Buy | Kind::Sell if tx.ticker.trim().is_empty() => {
+            Err("A buy or sell needs 'ticker'.".to_string())
+        }
+        Kind::Buy | Kind::Sell if tx.quantity == 0.0 => {
+            Err("A buy or sell needs 'quantity'.".to_string())
+        }
+        Kind::Buy | Kind::Sell if no_amount && tx.price.is_none() => Err(
+            "A buy or sell needs 'price' or 'gross_amount' (send price 0 for free shares)."
+                .to_string(),
+        ),
+        Kind::Split if tx.quantity <= 0.0 => {
+            Err("A split needs its ratio in 'quantity' (2 for a 2-for-1 split).".to_string())
+        }
+        Kind::Deposit
+        | Kind::Withdrawal
+        | Kind::Dividend
+        | Kind::Interest
+        | Kind::Fee
+        | Kind::Tax
+            if no_amount =>
+        {
+            Err("This kind of transaction needs 'gross_amount'.".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn duplicate_portfolio(
     state: &AppState,
     portfolio_id: &str,
@@ -1721,6 +1794,14 @@ pub async fn duplicate_portfolio(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("{} (Copy)", src.name));
     copy.is_default = false;
+    // Consolidation counts a shared position ID once, so a copy that kept them would
+    // replace the original's amounts in combined totals.
+    for position in &mut copy.positions {
+        position.position_id = new_position_id();
+        if copy.portfolio_role == PortfolioRole::SourceAccount {
+            position.lineage_key = None;
+        }
+    }
     copy.created_at = now;
     copy.updated_at = Some(now);
     let id = state

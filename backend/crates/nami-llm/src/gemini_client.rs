@@ -159,6 +159,8 @@ struct AttemptError {
     is_transient: bool,
     kind: String,
     message: String,
+    /// Tokens the model had already reported when the attempt broke off; they are billed.
+    usage: UsageTokens,
 }
 
 impl AttemptError {
@@ -168,6 +170,7 @@ impl AttemptError {
             is_transient: true,
             kind: "Timeout".to_string(),
             message: format!("timed out after {timeout_secs}s: {}", detail.into()),
+            usage: UsageTokens::default(),
         }
     }
 
@@ -177,6 +180,7 @@ impl AttemptError {
             is_transient: true,
             kind: kind.into(),
             message: message.into(),
+            usage: UsageTokens::default(),
         }
     }
 
@@ -216,6 +220,7 @@ fn classify_vertex_error(
                 is_transient: false,
                 kind,
                 message,
+                usage: UsageTokens::default(),
             };
         }
     }
@@ -237,6 +242,7 @@ fn classify_vertex_error(
         is_transient,
         kind,
         message,
+        usage: UsageTokens::default(),
     }
 }
 
@@ -272,6 +278,7 @@ fn classify_reqwest_error(err: reqwest::Error, timeout_secs: u64) -> AttemptErro
             is_transient: false,
             kind: "RequestBuilder".to_string(),
             message: err.to_string(),
+            usage: UsageTokens::default(),
         };
     }
     if err.is_timeout() {
@@ -461,6 +468,26 @@ where
     S: Stream<Item = std::result::Result<Bytes, E>>,
     F: Fn(E) -> AttemptError,
 {
+    let mut agg = StreamAggregator::default();
+    match read_vertex_sse_stream(stream, chunk_timeout, map_stream_err, &mut agg).await {
+        Ok(()) => Ok(agg.finish()),
+        Err(mut err) => {
+            err.usage = agg.usage;
+            Err(err)
+        }
+    }
+}
+
+async fn read_vertex_sse_stream<S, E, F>(
+    stream: S,
+    chunk_timeout: Duration,
+    map_stream_err: F,
+    agg: &mut StreamAggregator,
+) -> std::result::Result<(), AttemptError>
+where
+    S: Stream<Item = std::result::Result<Bytes, E>>,
+    F: Fn(E) -> AttemptError,
+{
     tokio::pin!(stream);
     let timeout_secs = chunk_timeout.as_secs();
     let deadline = tokio::time::Instant::now()
@@ -468,7 +495,6 @@ where
     let mut total_bytes = 0usize;
     let mut raw_buf: Vec<u8> = Vec::new();
     let mut data_buf = String::new();
-    let mut agg = StreamAggregator::default();
 
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -501,7 +527,7 @@ where
                 let mut start = 0usize;
                 while let Some(rel_nl) = raw_buf[start..].iter().position(|&b| b == b'\n') {
                     let end = start + rel_nl;
-                    process_sse_line(&raw_buf[start..end], &mut data_buf, &mut agg)?;
+                    process_sse_line(&raw_buf[start..end], &mut data_buf, agg)?;
                     start = end + 1;
                 }
                 if start > 0 {
@@ -512,7 +538,7 @@ where
     }
 
     if !raw_buf.is_empty() {
-        process_sse_line(&raw_buf, &mut data_buf, &mut agg)?;
+        process_sse_line(&raw_buf, &mut data_buf, agg)?;
     }
     if !data_buf.is_empty() {
         let val: Value = serde_json::from_str(&data_buf)
@@ -520,7 +546,7 @@ where
         agg.ingest_chunk(&val)?;
     }
 
-    Ok(agg.finish())
+    Ok(())
 }
 
 /// Parse a Vertex AI `:streamGenerateContent?alt=sse` byte stream incrementally
@@ -686,11 +712,12 @@ impl GeminiTransport for VertexGeminiTransport {
         let max_attempts = 1 + self.retry_delays_ms.len();
         let timeout_secs = self.chunk_timeout.as_secs();
         let shape = call_shape(req);
+        let mut failed_usage = UsageTokens::default();
 
         for attempt in 0..max_attempts {
             let token = self.token_provider.access_token().await?;
             match self.send_once(&url, &token, &body).await {
-                Ok(response) => {
+                Ok(mut response) => {
                     tracing::info!(
                         shape = shape,
                         tokens_in = response.usage.tokens_in,
@@ -708,9 +735,15 @@ impl GeminiTransport for VertexGeminiTransport {
                         response.grounding_chunks.len(),
                         response.web_search_queries.len(),
                     );
+                    response.usage.tokens_in += failed_usage.tokens_in;
+                    response.usage.tokens_out += failed_usage.tokens_out;
+                    response.usage.thinking += failed_usage.thinking;
                     return Ok(response);
                 }
                 Err(err) => {
+                    failed_usage.tokens_in += err.usage.tokens_in;
+                    failed_usage.tokens_out += err.usage.tokens_out;
+                    failed_usage.thinking += err.usage.thinking;
                     if err.is_transient && attempt < self.retry_delays_ms.len() {
                         let sleep_dur = retry_sleep_duration(self.retry_delays_ms[attempt]);
                         tracing::warn!(
@@ -834,7 +867,7 @@ pub fn has_grounding(response: &GenerateContentResponse) -> bool {
     !extract_citations(response).is_empty()
 }
 
-fn is_max_tokens_finish(response: &GenerateContentResponse) -> bool {
+pub(crate) fn is_max_tokens_finish(response: &GenerateContentResponse) -> bool {
     response
         .finish_reason
         .as_deref()
@@ -1083,8 +1116,41 @@ impl GeminiService {
             thinking_level: None,
             max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
         };
-        let resp = self.transport.generate_content(&req).await?;
-        Ok((resp.text.unwrap_or_default(), Vec::new()))
+        let narrative = self
+            .ungrounded_narrative_with_retry(req, "Analog-only narrative call")
+            .await?;
+        Ok((narrative, Vec::new()))
+    }
+
+    /// Same completeness rule as the live path, without the citation requirement: an empty or
+    /// cut-off narrative would leave the shock extraction with no scenario to work from.
+    async fn ungrounded_narrative_with_retry(
+        &self,
+        mut req: GenerateContentRequest,
+        context_label: &str,
+    ) -> Result<String> {
+        const ATTEMPTS: usize = 2;
+        for attempt in 1..=ATTEMPTS {
+            let resp = self.transport.generate_content(&req).await?;
+            let truncated = is_max_tokens_finish(&resp);
+            let text = resp.text.unwrap_or_default();
+            if !text.trim().is_empty() && !truncated {
+                return Ok(text);
+            }
+            tracing::warn!(
+                context = context_label,
+                attempt,
+                finish_reason = resp.finish_reason.as_deref().unwrap_or(""),
+                text_len = text.len(),
+                "Narrative attempt incomplete"
+            );
+            if truncated {
+                req.max_output_tokens = Some(MAX_OUTPUT_TOKENS_NARRATIVE_RETRY);
+            }
+        }
+        Err(NamiError::Unavailable(format!(
+            "{context_label} returned no complete narrative; please retry."
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1326,8 +1392,13 @@ before writing the 3-5 sentence plain-text narrative."
             max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
         };
         let (narrative, citations) = if req.is_backdated {
-            let narr_resp = self.transport.generate_content(&narrative_req).await?;
-            (narr_resp.text.unwrap_or_default(), Vec::new())
+            let narrative = self
+                .ungrounded_narrative_with_retry(
+                    narrative_req,
+                    "Backdated multi-horizon narrative call",
+                )
+                .await?;
+            (narrative, Vec::new())
         } else {
             self.grounded_narrative_with_retry(
                 narrative_req,
@@ -2229,7 +2300,8 @@ mod tests {
                 let _ = sock.read(&mut buf).await;
                 *attempts_clone.lock().unwrap() += 1;
                 let body = format!(
-                    "data: {}\n\n",
+                    "data: {}\n\ndata: {}\n\n",
+                    json!({"usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 40}}),
                     json!({"error": {"code": 504, "status": "DEADLINE_EXCEEDED", "message": "timeout"}})
                 );
                 let resp = format!(
@@ -2294,7 +2366,8 @@ mod tests {
 
         assert_eq!(*attempts.lock().unwrap(), 3);
         assert_eq!(resp.text.as_deref(), Some("recovered"));
-        assert_eq!(resp.usage.tokens_out, 5);
+        // The first attempt reported tokens before it broke off; they are billed too.
+        assert_eq!((resp.usage.tokens_in, resp.usage.tokens_out), (107, 45));
     }
 
     #[tokio::test]
@@ -2578,5 +2651,45 @@ mod tests {
             .to_string()
             .contains("invoked web search (2 queries)"));
         assert!(err_searched.to_string().contains("no citations"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_cut_off_analog_narrative_never_reaches_shock_extraction() {
+        let reply = |text: &str, finish: &str| {
+            Ok(GenerateContentResponse {
+                text: Some(text.to_string()),
+                finish_reason: Some(finish.to_string()),
+                ..Default::default()
+            })
+        };
+        let run = |responses| async move {
+            let transport = Arc::new(MockTransport::new(responses));
+            let service = GeminiService::new(transport.clone(), &Config::default());
+            let outcome = service
+                .analog_grounded_narrative(
+                    "Oil spikes",
+                    NaiveDate::from_ymd_opt(2026, 6, 5).unwrap(),
+                    &[],
+                    &sample_envelope(),
+                    &[],
+                    &sample_portfolio(),
+                    None,
+                    "en",
+                )
+                .await;
+            (outcome, transport.captured())
+        };
+
+        let (outcome, sent) = run(vec![
+            reply("", "MAX_TOKENS"),
+            reply("Oil spikes and", "MAX_TOKENS"),
+        ])
+        .await;
+        assert!(matches!(outcome, Err(NamiError::Unavailable(_))));
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].max_output_tokens > sent[0].max_output_tokens);
+
+        let (outcome, _) = run(vec![reply(" ", "STOP"), reply("Oil spikes.", "STOP")]).await;
+        assert_eq!(outcome.unwrap().0, "Oil spikes.");
     }
 }

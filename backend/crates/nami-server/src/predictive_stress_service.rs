@@ -778,12 +778,14 @@ fn apply_hypothetical_edits_in_memory(
             let inst = resolve_instrument(None, &ticker, &ticker, None, catalog);
             let mut pw = IndexMap::new();
             let mut hedged_to = None;
+            let mut unhedged_proxies = Vec::new();
             if !is_cash && !ticker.is_empty() {
                 if let Some(i) = inst {
                     if !i.risk_proxy.proxy_weights.is_empty() {
                         pw = i.risk_proxy.proxy_weights.clone();
                         if i.risk_proxy.currency_hedged {
                             hedged_to = i.risk_proxy.hedge_currency.clone();
+                            unhedged_proxies = i.risk_proxy.unhedged_proxies.clone();
                         }
                     } else {
                         pw.insert(i.ticker.to_ascii_uppercase(), 1.0);
@@ -808,6 +810,7 @@ fn apply_hypothetical_edits_in_memory(
                 is_excluded: false,
                 proxy_weights: pw,
                 currency_hedged_to: hedged_to,
+                unhedged_proxies,
                 tags: edit.tags.clone(),
             });
         }
@@ -970,9 +973,6 @@ async fn execute_simulation_run_inner(
                 }
             }
             let ccy_up = vp.original_currency.trim().to_ascii_uppercase();
-            if !ccy_up.is_empty() && ccy_up != "USD" && ccy_up != "JPY" {
-                all_fx_currencies.insert(ccy_up.clone());
-            }
 
             if matches!(
                 vp.pricing_status,
@@ -1010,6 +1010,7 @@ async fn execute_simulation_run_inner(
                     is_excluded: false,
                     proxy_weights: IndexMap::new(),
                     currency_hedged_to: None,
+                    unhedged_proxies: Vec::new(),
                     tags: vp.tags.clone(),
                 });
                 continue;
@@ -1025,6 +1026,7 @@ async fn execute_simulation_run_inner(
             );
             let mut proxy_weights = IndexMap::new();
             let mut hedged_to: Option<String> = None;
+            let mut unhedged_proxies = Vec::new();
             let mut is_excluded =
                 vp.risk_coverage_status == RiskCoverageStatus::Unmodeled || vp.is_liability;
 
@@ -1040,6 +1042,7 @@ async fn execute_simulation_run_inner(
                                 .hedge_currency
                                 .clone()
                                 .or_else(|| i.hedged_currency.clone());
+                            unhedged_proxies = i.risk_proxy.unhedged_proxies.clone();
                         }
                     } else if i.risk_proxy.mode == RiskProxyMode::Unmodeled {
                         is_excluded = true;
@@ -1088,9 +1091,17 @@ async fn execute_simulation_run_inner(
                 is_excluded,
                 proxy_weights,
                 currency_hedged_to: hedged_to,
+                unhedged_proxies,
                 tags: vp.tags.clone(),
             });
         }
+
+        all_fx_currencies.extend(
+            sim_positions
+                .iter()
+                .filter_map(SimulationPositionInput::fx_exposure_currency)
+                .filter(|c| !c.is_empty() && c != "USD" && c != "JPY"),
+        );
 
         // Prepare non-destructive What-If variant if hypothetical edits were requested.
         let mut what_if_variants = Vec::new();
@@ -1165,9 +1176,10 @@ async fn execute_simulation_run_inner(
                         }
                     }
                 }
-                if !p.currency.is_empty() && p.currency != "USD" && p.currency != "JPY" {
-                    all_fx_currencies.insert(p.currency.clone());
-                }
+                all_fx_currencies.extend(
+                    p.fx_exposure_currency()
+                        .filter(|c| c != "USD" && c != "JPY"),
+                );
             }
             what_if_variants.push(WhatIfBookVariant {
                 label: args
@@ -1737,6 +1749,7 @@ async fn fetch_fx_log_returns_units_per_usd(
     let prices = market
         .fetch_weekly_prices(&symbols, None, end, Some(lookback_weeks))
         .await
+        .inspect_err(|err| tracing::warn!("Weekly exchange-rate history unavailable: {err}"))
         .ok()?;
     if prices.n_rows() < 2 {
         return None;

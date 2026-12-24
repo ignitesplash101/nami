@@ -1520,7 +1520,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_templates_sha256_fingerprint_is_deterministic_and_non_empty() {
+    fn prompt_templates_sha256_fingerprint_is_pinned() {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(PROMPT_VERSION.as_bytes());
@@ -1539,7 +1539,10 @@ mod tests {
         // Pin exact prompt fingerprint alongside PROMPT_VERSION ("v15") and HORIZON_PROMPT_VERSION ("h2").
         // Update this digest intentionally ONLY after verifying whether PROMPT_VERSION / HORIZON_PROMPT_VERSION
         // must also bump for cache-key safety.
-        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            digest,
+            "fb290f90c7b771ff5e3ef92c3310968f582e1e496783deb6fe3e6c38e60b3ee5"
+        );
         assert_eq!(PROMPT_VERSION, "v15");
         assert_eq!(HORIZON_PROMPT_VERSION, "h2");
     }

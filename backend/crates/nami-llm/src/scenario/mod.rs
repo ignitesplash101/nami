@@ -378,6 +378,20 @@ pub fn compute_scenario_cache_key(
 /// before being explicitly awaited (e.g., on early `?` error or client disconnect cancellation).
 struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
 
+impl<T: Send + 'static> AbortOnDrop<Result<T>> {
+    /// Stop before the next paid model call when the background task has already failed.
+    async fn stop_if_failed(self, what: &str) -> Result<Self> {
+        if !self.0.as_ref().is_some_and(|h| h.is_finished()) {
+            return Ok(self);
+        }
+        let value = self
+            .join()
+            .await
+            .map_err(|e| NamiError::Internal(format!("{what} task join failed: {e}")))??;
+        Ok(Self(Some(tokio::spawn(std::future::ready(Ok(value))))))
+    }
+}
+
 impl<T> AbortOnDrop<T> {
     fn new(handle: tokio::task::JoinHandle<T>) -> Self {
         Self(Some(handle))
@@ -436,6 +450,18 @@ pub fn resolve_benchmark(
 // ---------------------------------------------------------------------------
 // Internal cache, MTM, beta, vintage, and result-assembly helpers
 // ---------------------------------------------------------------------------
+
+/// A stored result this build cannot read is a miss: the run is recomputed and overwrites it.
+async fn cached_scenario_or_miss(
+    deps: &ScenarioEngineDeps,
+    key: &str,
+    ttl_hours: u64,
+) -> Option<ScenarioResult> {
+    let stored = cached_json_or_miss(deps, key, ttl_hours).await?;
+    serde_json::from_value(stored)
+        .inspect_err(|err| tracing::warn!("Cached scenario unreadable ({err}) — recomputing"))
+        .ok()
+}
 
 async fn cached_json_or_miss(
     deps: &ScenarioEngineDeps,

@@ -51,6 +51,11 @@ export const EvidenceBlock = memo(function EvidenceBlock({
       ? compactCurrency(nav * value, currency)
       : `${value > 0 ? "+" : ""}${Number((value * 100).toFixed(1))}%`;
   const ladder = result.severity_ladder;
+  // Results saved before the ladder scaled the whole scenario carry no multipliers.
+  const ladderScales =
+    ladder?.mild_scale != null && ladder.severe_scale != null
+      ? { mild: ladder.mild_scale.toFixed(2), severe: ladder.severe_scale.toFixed(2) }
+      : null;
   const band = result.pnl_uncertainty;
   const rangeSep = lang === "ja" ? " 〜 " : " to ";
   const medianWord = lang === "ja" ? "中央値" : "median";
@@ -98,10 +103,14 @@ export const EvidenceBlock = memo(function EvidenceBlock({
         {ladder && gauge.ladder ? (
           <li className="is-range">
             <span className="evidence-row-label">
-              <span className="evidence-swatch ladder" aria-hidden="true" /> {t("Envelope bounds")}
+              <span className="evidence-swatch ladder" aria-hidden="true" />{" "}
+              {ladderScales ? t("Milder to harsher") : t("Envelope bounds")}
               <span className="evidence-row-note">
-                {t("{n} banded", { n: ladder.n_banded })}
-                {ladder.n_held > 0 ? ` · ${t("{n} held", { n: ladder.n_held })}` : ""}
+                {ladderScales
+                  ? t("{mild}× to {severe}×", ladderScales)
+                  : `${t("{n} banded", { n: ladder.n_banded })}${
+                      ladder.n_held > 0 ? ` · ${t("{n} held", { n: ladder.n_held })}` : ""
+                    }`}
               </span>
             </span>
             <EvidenceTrack zeroPct={gauge.zero.pct} basePct={gauge.base.pct}>
@@ -204,9 +213,13 @@ export const EvidenceBlock = memo(function EvidenceBlock({
           ? t("The ±1σ idiosyncratic band is a dispersion floor — not a confidence interval. ")
           : ""}
         {ladder
-          ? t(
-              "Envelope bounds push each banded shock to its adverse (or favorable) analog-envelope edge — an evidence-base bound, not a joint scenario. "
-            )
+          ? ladderScales
+            ? t(
+                "Milder to harsher scales every shock by the same factor — how the result scales, not how likely it is. "
+              )
+            : t(
+                "Envelope bounds push each banded shock to its adverse (or favorable) analog-envelope edge — an evidence-base bound, not a joint scenario. "
+              )
           : ""}
         {gauge.replay
           ? t(

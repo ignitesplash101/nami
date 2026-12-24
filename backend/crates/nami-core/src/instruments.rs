@@ -56,6 +56,7 @@ pub fn builtin_instruments() -> Vec<InstrumentRecord> {
                 proxy_weights: pw,
                 currency_hedged: hedged_currency.is_some(),
                 hedge_currency: hedged_currency.map(str::to_string),
+                unhedged_proxies: Vec::new(),
                 benchmark: benchmark.map(str::to_string),
                 custom_factor_betas: IndexMap::new(),
                 confidence: "high".to_string(),
@@ -317,6 +318,14 @@ pub fn builtin_instruments() -> Vec<InstrumentRecord> {
             Some("Cash"),
             Some("Global"),
         );
+    }
+
+    // The bond sleeve is hedged to JPY; the global equity sleeve is not.
+    if let Some(fund) = items
+        .iter_mut()
+        .find(|i| i.instrument_id == "jp_fund_rakuten_balance_bond")
+    {
+        fund.risk_proxy.unhedged_proxies = vec!["ACWI".to_string()];
     }
 
     items

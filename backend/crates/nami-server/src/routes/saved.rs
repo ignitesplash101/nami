@@ -247,6 +247,17 @@ pub async fn create_validated_portfolio(
         portfolio_role: body.portfolio_role,
     };
 
+    // A book sent only as positions still needs the ticker maps the lists and editors read.
+    if !rec.positions.is_empty()
+        && rec.holdings.is_empty()
+        && rec
+            .position_quantities
+            .as_ref()
+            .is_none_or(IndexMap::is_empty)
+    {
+        crate::wealth_service::sync_legacy_maps_from_positions(&mut rec);
+    }
+
     let pid = state
         .store
         .create_portfolio(&rec)
@@ -270,7 +281,7 @@ fn with_position_ids(mut positions: Vec<PositionRecord>) -> Vec<PositionRecord> 
         .iter_mut()
         .filter(|p| p.position_id.trim().is_empty())
     {
-        position.position_id = format!("pos_{}", uuid::Uuid::new_v4().simple());
+        position.position_id = crate::wealth_service::new_position_id();
     }
     positions
 }

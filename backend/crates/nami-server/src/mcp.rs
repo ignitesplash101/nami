@@ -1023,7 +1023,7 @@ fn portfolio_selector_properties() -> Map<String, Value> {
         json!({
             "type": "boolean",
             "default": false,
-            "description": "When true, keeps portfolio analytics strictly local/deterministic without transmitting portfolio values to an LLM."
+            "description": "When true, stored results leave out the portfolio's name. AI runs only ever send tickers and weights, never names or amounts."
         }),
     );
     m.insert(
@@ -2157,7 +2157,7 @@ pub(crate) fn check_known_arguments(tool: &str, args: &Map<String, Value>) -> Re
         .filter(|k| !keys.contains(*k))
         .collect();
     if unknown.is_empty() {
-        return Ok(());
+        return check_action(tool, args);
     }
     let list = keys.iter().map(String::as_str).collect::<Vec<_>>();
     Err(format!(
@@ -2166,6 +2166,39 @@ pub(crate) fn check_known_arguments(tool: &str, args: &Map<String, Value>) -> Re
         unknown.join(", "),
         list.join(", ")
     ))
+}
+
+/// Name the valid actions when a tool that needs one gets none, or one it doesn't have.
+fn check_action(tool: &str, args: &Map<String, Value>) -> Result<(), String> {
+    static ACTIONS: OnceLock<HashMap<String, (Vec<String>, bool)>> = OnceLock::new();
+    let tools = ACTIONS.get_or_init(|| {
+        tool_definitions()
+            .iter()
+            .filter_map(|def| {
+                let schema = &def["inputSchema"];
+                let actions = schema["properties"]["action"]["enum"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|a| a.as_str().map(str::to_string))
+                    .collect();
+                let required = schema["required"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|k| k == "action"));
+                Some((def["name"].as_str()?.to_string(), (actions, required)))
+            })
+            .collect()
+    });
+    let Some((actions, required)) = tools.get(tool) else {
+        return Ok(());
+    };
+    let given = args.get("action").and_then(Value::as_str).map(str::trim);
+    let problem = match given {
+        None | Some("") if !required => return Ok(()),
+        None | Some("") => format!("{tool} needs an action."),
+        Some(a) if actions.iter().any(|known| known.eq_ignore_ascii_case(a)) => return Ok(()),
+        Some(a) => format!("{tool} has no action '{a}'."),
+    };
+    Err(format!("{problem} Use one of: {}.", actions.join(", ")))
 }
 
 fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -4645,10 +4678,10 @@ fn format_scenario_summary(resp: &ScenarioRunResponse) -> String {
     if let Some(ref ladder) = r.severity_ladder {
         let _ = writeln!(
             md,
-            "**Severity ladder:** Mild {} / Base {} / Severe {}",
-            fmt_pct(ladder.best_pnl),
+            "**Severity ladder:** Worst {} / Base {} / Best {}",
+            fmt_pct(ladder.worst_pnl),
             fmt_pct(ladder.base_pnl),
-            fmt_pct(ladder.worst_pnl)
+            fmt_pct(ladder.best_pnl)
         );
     }
     if let Some(ref unc) = r.pnl_uncertainty {
@@ -4758,6 +4791,21 @@ fn format_horizon_summary(resp: &HorizonPathResponse) -> String {
     md
 }
 
+/// Keep the book's name out of the stored result when the caller, or the owner's default, asks.
+fn hide_name_if_private(
+    state: &AppState,
+    args: &Map<String, Value>,
+    portfolio: &mut Portfolio,
+) -> Result<bool, String> {
+    let requested = opt_bool_strict(args, "privacy_mode")?.unwrap_or(false);
+    let private = crate::routes::scenarios::effective_privacy_mode(state, "admin", requested);
+    if private {
+        portfolio.name = "Private Portfolio".to_string();
+        portfolio.description.clear();
+    }
+    Ok(private)
+}
+
 async fn tool_run_stress_scenario(
     state: &AppState,
     ctx: &RequestContext,
@@ -4810,7 +4858,8 @@ async fn tool_run_stress_scenario(
             return Err("as_of_date cannot be after the latest NYSE close.".to_string());
         }
     }
-    let resolved = resolve_mcp_portfolio_full(state, args).await?;
+    let mut resolved = resolve_mcp_portfolio_full(state, args).await?;
+    let privacy_mode = hide_name_if_private(state, args, &mut resolved.portfolio)?;
 
     let nav = if resolved.quantities.is_some() {
         None
@@ -4940,7 +4989,7 @@ async fn tool_run_stress_scenario(
             (result, cache_key)
         };
 
-    let reproducibility = build_reproducibility(
+    let mut reproducibility = build_reproducibility(
         &state.config,
         &result,
         &resolved.portfolio_key,
@@ -4948,6 +4997,7 @@ async fn tool_run_stress_scenario(
         result.market_date,
     )
     .map_err(|e| api_error_text(map_run_error(e)))?;
+    reproducibility.privacy_mode = privacy_mode;
 
     let analog_events = cached_analog_events()
         .map_err(|e| api_error_text(map_run_error(e)))?
@@ -5106,7 +5156,9 @@ async fn tool_run_horizon_scenario(
         }
     }
     let weight_mode = parse_weight_mode(args)?;
-    let (portfolio, portfolio_key) = resolve_mcp_portfolio_as_weights(state, args, as_of).await?;
+    let (mut portfolio, portfolio_key) =
+        resolve_mcp_portfolio_as_weights(state, args, as_of).await?;
+    hide_name_if_private(state, args, &mut portfolio)?;
     let benchmark = opt_str(args, "benchmark")
         .map(|s| s.to_ascii_uppercase())
         .or_else(|| portfolio.benchmark.clone());

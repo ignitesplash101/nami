@@ -43,7 +43,7 @@ replay and shock-completion calibration studies, run
 - Every factor in a shock proposal is in `FACTORS` (no hallucinated factor names)
 - No duplicate factor names; no duplicate periphery tickers
 - Periphery shocks only reference tickers in the portfolio's holdings
-- Factor shocks with envelope `count ≥ 3` are rejected if outside `[p10, p90]`
+- Factor shocks outside the physical bounds are rejected; shocks beyond the analog range are accepted with a notice
 - `propose_shocks_with_retry` raises if no grounding metadata returned (no citations → no return)
 
 The first time a proposal violates any of the above, the LLM is re-asked with the validation
@@ -141,7 +141,7 @@ Citation source domains (the publisher, not the redirect — see the findings):
 - **Calibration is anchored to historical analogs.** If the LLM picks the "wrong" analogs
   (e.g., picks a 2018 trade-war analog for a banking crisis), the envelope it works against
   is mis-targeted. The Phase 6 tests verify *some* analog matching is correct via tag membership.
-- **Magnitudes are LLM-proposed within the analog band**, not derived from a structural model.
+- **Magnitudes are LLM-proposed with the analog range as guidance**, not derived from a structural model.
   Sensible-looking outputs are not proofs of forecasting power.
 - **Periphery shocks are LLM heuristics** about idiosyncratic exposure. They are not derived
   from named-entity supply-chain data. The UI now surfaces material gross periphery by

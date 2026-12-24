@@ -281,6 +281,13 @@ where
         .or_insert(HeaderValue::from_static(
             "camera=(), microphone=(), geolocation=()",
         ));
+    // API replies can hold private books. A route that is safe to cache says so itself.
+    if path.starts_with("/api/") {
+        parts
+            .headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
+    }
     if is_https {
         parts
             .headers

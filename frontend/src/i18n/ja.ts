@@ -109,7 +109,7 @@ function formatDiagnosticJa(
         typeof ev.material === "number" ? Math.round(ev.material) : diagnostic.factors.length;
       const unbanded =
         typeof ev.unbanded === "number" ? Math.round(ev.unbanded) : diagnostic.factors.length;
-      return `主要なファクターショック ${material} 件中 ${unbanded} 件が、強制的な根拠バンド（類似観測件数 3 件以上）の外にあります（${fList}）。裏付けとなる類似イベントが少ないため、これらの変動幅は判断値として扱ってください。`;
+      return `主要なファクターショック ${material} 件中 ${unbanded} 件は、裏付けとなる類似イベントが3件未満です（${fList}）。これらの変動幅は判断値として扱ってください。`;
     }
     case "correlation_conflict": {
       const left = diagnostic.factors[0] ? fName(diagnostic.factors[0]) : "";
@@ -382,6 +382,10 @@ export const JA_BUNDLE: JaBundle = {
     "Scenario (base)": "シナリオ（ベース）",
     "±1σ idio dispersion": "±1σ 固有リスク分散",
     "Envelope bounds": "エンベロープ境界",
+    "Milder to harsher": "軽度〜重度",
+    "{mild}× to {severe}×": "{mild}倍〜{severe}倍",
+    "Milder to harsher scales every shock by the same factor — how the result scales, not how likely it is. ":
+      "軽度〜重度は全ショックを同じ倍率で拡縮した結果で、起こりやすさを示すものではありません。",
     "Analog replay": "類似イベント・リプレイ",
     "{n} analogs": "類似 {n} 件",
     "{n} banded": "帯域適用 {n} 件",
@@ -943,7 +947,7 @@ export const JA_BUNDLE: JaBundle = {
     envelope_mean: "エンベロープ平均",
     shock: "ショック幅",
     material: "主要ショック数",
-    unbanded: "帯域外ショック数",
+    unbanded: "類似3件未満のショック数",
     correlation: "相関係数",
     factor_contribution: "ファクター寄与",
     periphery_contribution: "個別銘柄寄与",

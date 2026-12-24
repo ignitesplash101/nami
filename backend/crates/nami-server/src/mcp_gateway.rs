@@ -87,6 +87,70 @@ pub fn gateway_tool_definitions(interactive_analysis_enabled: bool) -> Vec<Value
     ]
 }
 
+/// Check a gateway call against its advertised schema. A misspelled `dry_run` or `arguments`
+/// would otherwise run a real change, or run it on the default portfolio.
+fn check_gateway_call(tool: &str, args: &Map<String, Value>) -> Result<(), String> {
+    static SCHEMAS: OnceLock<HashMap<String, Value>> = OnceLock::new();
+    let schemas = SCHEMAS.get_or_init(|| {
+        gateway_tool_definitions(false)
+            .into_iter()
+            .filter_map(|def| {
+                Some((
+                    def["name"].as_str()?.to_string(),
+                    def["inputSchema"].clone(),
+                ))
+            })
+            .collect()
+    });
+    match schemas.get(tool) {
+        Some(schema) => check_fields(schema, args, tool),
+        None => Ok(()),
+    }
+}
+
+fn check_fields(schema: &Value, sent: &Map<String, Value>, path: &str) -> Result<(), String> {
+    // Free-form objects, such as an operation's own arguments, are checked by that operation.
+    let Some(known) = schema["properties"].as_object() else {
+        return Ok(());
+    };
+    for (key, value) in sent.iter().filter(|(_, value)| !value.is_null()) {
+        let Some(field) = known.get(key) else {
+            let accepted = known.keys().map(String::as_str).collect::<Vec<_>>();
+            return Err(format!(
+                "Unknown field '{key}' in {path}. Accepted: {}.",
+                accepted.join(", ")
+            ));
+        };
+        if field["type"] == "boolean" && !value.is_boolean() {
+            return Err(format!("'{key}' in {path} must be true or false."));
+        }
+        if let (Some(choices), Some(choice)) = (field["enum"].as_array(), value.as_str()) {
+            let choices: Vec<&str> = choices.iter().filter_map(Value::as_str).collect();
+            if !choices
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(choice.trim()))
+            {
+                return Err(format!(
+                    "'{key}' in {path} must be one of: {}.",
+                    choices.join(", ")
+                ));
+            }
+        }
+        match value {
+            Value::Object(fields) => check_fields(field, fields, key)?,
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(fields) = item.as_object() {
+                        check_fields(&field["items"], fields, &format!("{key}[{i}]"))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Catalog Metadata, Cost Classification, Synonym Expansion & Workflows
 // ---------------------------------------------------------------------------
@@ -1046,6 +1110,9 @@ pub fn handle_gateway_search(
     origin: &str,
     args: &Map<String, Value>,
 ) -> Value {
+    if let Err(msg) = check_gateway_call(GATEWAY_SEARCH_TOOL, args) {
+        return tool_err(msg);
+    }
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -2090,6 +2157,9 @@ pub async fn handle_gateway_execute(
     args: &Map<String, Value>,
     known_tool_names: &HashSet<String>,
 ) -> Value {
+    if let Err(msg) = check_gateway_call(GATEWAY_EXECUTE_TOOL, args) {
+        return tool_err(msg);
+    }
     // Only these two read-only templates can run by id. Require the saved
     // portfolio explicitly, independent of listing order or default changes.
     let expanded;

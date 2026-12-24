@@ -77,7 +77,38 @@ least-privilege scopes:
 
 Every `/mcp` JSON-RPC tool invocation checks `McpCaller::has_scope(...)` before
 executing. Rotating `PASSCODE` immediately invalidates all issued OAuth access
-and refresh tokens as well as browser admin cookies.
+and refresh tokens as well as browser admin cookies, unless `PASSCODE_PREVIOUS`
+is set: the previous passcode then keeps working until you remove it.
+
+- **Saved books need `portfolio:read`** whichever tool reads them. A token limited to
+  `analytics:run` or `market:read` can use sample portfolios and holdings sent with the
+  call, and is refused when it names a saved book or leaves the portfolio out (which
+  would select the saved default).
+- **Deleting needs `portfolio:admin`**: transactions, tags, tag rules, custom
+  instruments, saved optimizations and saved what-ifs, as well as portfolios.
+- **Consent page:** the form token is signed with a random value from the visitor's own
+  cookie. Nothing on the public page is derived from the passcode.
+- **Client registration:** a client that registers and is never approved gives up its
+  slot after a while, so abandoned registrations cannot block new ones. Approved
+  clients keep theirs.
+- **Bad tokens:** repeated MCP requests with invalid tokens are limited per address,
+  separately from the owner's unlock attempts, so they cannot lock the owner out.
+- **Revocation:** `POST /oauth/revoke` answers `401` for an unknown client and `503`
+  when the revocation could not be stored, so a client never believes a token is dead
+  while it still works.
+- **Private replies are not cached:** every `/api/*` reply carries
+  `Cache-Control: no-store` unless the route sets its own rule.
+
+### Known limits
+
+- The list of locked browser sessions and the "each TOTP code works once" check live in
+  the memory of one server process. With more than one instance, or after a restart, a
+  copied cookie from a locked session or a code used seconds earlier could be accepted
+  once more. Rotating the passcode always invalidates both.
+- Refresh tokens are not replaced on use, and reusing an authorization code is refused
+  but does not revoke the tokens the first use produced. Revoke a leaked token through
+  `/oauth/revoke`, or rotate the passcode.
+- No minimum passcode length is enforced. Use a long random value.
 
 ## 6. Privacy Mode & Data Minimization
 
@@ -85,10 +116,13 @@ and refresh tokens as well as browser admin cookies.
   `Performance`, `Risk Analytics`, `Reverse Stress`, `Optimize`, `What-If`,
   `Reconciliation`) run 100% deterministically in Rust with **zero LLM calls**
   and never transmit portfolio holdings to Vertex AI.
-- For LLM-grounded scenario/horizon endpoints, passing `"privacy_mode": true`
-  (or setting `DEFAULT_PRIVACY_MODE=true`) strips portfolio names, account
-  labels, and actual quantities before invoking Vertex AI, transmitting only
-  anonymized analytical weights/tickers.
+- LLM-grounded scenario and horizon runs send Vertex AI the scenario text, tickers
+  and rounded weights. Portfolio names, account labels, quantities and amounts are
+  never part of a prompt, whatever the setting.
+- `"privacy_mode": true` (or `DEFAULT_PRIVACY_MODE=true` for every run the owner
+  starts, from the app or MCP) also keeps the portfolio's name out of the stored
+  result. It does not make an AI run local: for that, use the fixed-shock replay
+  (`execution_mode=deterministic_preset`).
 - Structured application and audit logs record action type, resource type,
   resource ID, actor hash, and status — never raw holdings, quantities, or
   monetary balances.

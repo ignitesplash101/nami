@@ -151,6 +151,9 @@ pub struct RiskProxyConfig {
     pub currency_hedged: bool,
     #[serde(default)]
     pub hedge_currency: Option<String>,
+    /// Proxies in `proxy_weights` the hedge does not cover; empty when all of them are hedged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unhedged_proxies: Vec<String>,
     #[serde(default)]
     pub benchmark: Option<String>,
     #[serde(default)]
@@ -174,6 +177,7 @@ impl Default for RiskProxyConfig {
             proxy_weights: IndexMap::new(),
             currency_hedged: false,
             hedge_currency: None,
+            unhedged_proxies: Vec::new(),
             benchmark: None,
             custom_factor_betas: IndexMap::new(),
             confidence: default_proxy_confidence(),

@@ -457,6 +457,9 @@ impl PersistenceStore for FileBackedPersistenceStore {
     async fn count_oauth_clients(&self) -> Result<usize> {
         self.inner.count_oauth_clients().await
     }
+    async fn list_oauth_clients(&self) -> Result<Vec<OAuthClientRecord>> {
+        self.inner.list_oauth_clients().await
+    }
     async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()> {
         self.inner.save_oauth_code(record).await
     }

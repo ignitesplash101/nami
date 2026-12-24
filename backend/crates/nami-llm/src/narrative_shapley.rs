@@ -115,6 +115,19 @@ pub async fn compute_narrative_shapley(
     progress: &dyn ProgressSink,
     sub_narratives_override: Option<Vec<String>>,
 ) -> Result<ScenarioResult> {
+    // Identical requests share one paid fan-out: the second finds every subset already cached.
+    let flight_key = format!(
+        "decompose_{}",
+        nami_core::hashing::sha256_hex_16(&format!(
+            "{}|{}|{:?}|{}|{market_date}|{sub_narratives_override:?}",
+            original_result.scenario_text,
+            original_result.portfolio_key,
+            original_result.portfolio_holdings,
+            original_result.language.as_str(),
+        ))
+    );
+    let _in_flight = deps.single_flight.acquire(&flight_key).await;
+
     let sub_narratives = match sub_narratives_override {
         Some(subs) => subs,
         None => {

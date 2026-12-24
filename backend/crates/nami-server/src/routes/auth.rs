@@ -161,8 +161,12 @@ pub async fn unlock(
 /// `POST /api/auth/lock` — clear admin cookie and return visitor access payload.
 /// Accepts empty or `{}` JSON body seamlessly.
 pub async fn lock(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
-    if let Some(raw_cookie) = security::extract_cookie(&headers, security::COOKIE_NAME) {
-        security::revoke_admin_token(&raw_cookie);
+    // Only a genuine session enters the bounded revocation list, or made-up cookies
+    // could push real entries out of it.
+    if state.access_mode(&headers, None) == "admin" {
+        if let Some(raw_cookie) = security::extract_cookie(&headers, security::COOKIE_NAME) {
+            security::revoke_admin_token(&raw_cookie);
+        }
     }
     let (is_https, is_prod) = state.cookie_flags(&headers, &uri);
     let clear_header = security::build_clear_admin_cookie_header(is_https, is_prod);

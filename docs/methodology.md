@@ -63,7 +63,7 @@ User prompt + book (+ optional as-of date, language en|ja)
 | Active return | `R_active = R_p − R_benchmark` (USD-converted benchmark, same explicit relative shocks, no periphery) | Post-cache overlay |
 | Analog replay P&L | `replay(e) = E_relᵀ (T · r_e)` (evaluated in relative basis) | Engine (factor-only) |
 | ±1σ idio dispersion floor | `±1σ = sd_dof(Σᵢ wᵢ e_{t,i}) · √h_med` (empirical portfolio residual series; diagonal fallback) | Engine (dispersion floor) |
-| Severity ladder vertex | `min/max over s_f ∈ [min_f, max_f]` (legacy `[p10_f, p90_f]`) by sign of effective exposure | Engine (`count ≥ 3`) |
+| Severity ladder (scenario ray) | `R_mild = k_mild · R`, `R_severe = k_severe · R`, shown as `min` / `R` / `max` | Engine (zero LLM; the proposal may supply `k`) |
 | Joint plausibility | `d² = aᵀ Σ_{aa}(h)⁻¹ a`, `F = (d² / p) ~ F(p, ν)` with `ν = 5` (multivariate Student-t₅) | Engine (zero LLM) |
 | Client What-If scaling | `R_whatif = (1 − c) · (k · R_p) + c · (k · s_hedge)` (`s_hedge` explicit or covariance-implied) | Client-side overlay |
 | Book Factor Sandbox | `R_sandbox = Σ_f E_f^{abs} · s_f` using `E_abs = Tᵀ E_rel` (zero SPY double-counting) | Client-side (zero LLM) |
@@ -74,8 +74,8 @@ User prompt + book (+ optional as-of date, language en|ja)
 |---|---|---|
 | Selected historical analogs | `2 ≤ unique_events ≤ 5`, all IDs in vintage-filtered registry | Blocking (HTTP 422) |
 | Live-mode citations | At least 1 grounded citation from search metadata | Blocking (error, no fallback) |
-| Factor shock band | `s_f ∈ [min_f, max_f]` (legacy `[p10_f, p90_f]`) whenever analog `count ≥ 3` | Blocking (1 repair retry → error) |
-| Low-evidence adjustments | For `count < 3`: keep canonical shock or set `0.0` (remove) | Blocking (HTTP 400 / disabled slider) |
+| Factor shock physical bounds | Price returns in `(−95%, +500%]`, `|TNX| ≤ 2,500 bp`, `|log change| ≤ 3.5` for VIX, OIL, DXY and USDJPY | Blocking (1 repair retry → error; HTTP 400 on adjustments) |
+| Factor shock outside the analog `[min, max]` | Checked whenever analog `count ≥ 3` | Informational diagnostic (`outside_analog_range`) |
 | Periphery shock hard band | `|pᵢ| ≤ 0.75`, ticker must exist in portfolio (never `CASH`) | Blocking (1 repair retry → error) |
 | Portfolio weights (L/O & L/S) | Funded (`net ∈ [0.999, 1.001]`) or dollar-neutral (`|net| ≤ 0.001`), `gross ≤ 5.0` | Blocking (HTTP 422) |
 | Ticker regression history | `≥ 40` valid non-NaN weekly observations per holding | Blocking (HTTP 422) |
@@ -370,7 +370,7 @@ assumption.** Betas are estimated on 156 weekly returns and applied linearly to
 episode-horizon shocks. A linear factor model has no compounding, so this is exact only
 if betas are horizon-invariant; empirically betas drift across horizons, and the linear
 approximation of a geometric path understates compounding as |shock| grows (two −10%
-weeks compound to −19%, not −20%). For the magnitudes the envelope permits this error is
+weeks compound to −19%, not −20%). For moves of the size seen in the analogs this error is
 second-order, but it grows with shock size — one reason outputs are illustrative, not
 forecasts. A modeled name-level loss can mathematically breach −100% of the position;
 nami never clamps (linearity is the engine contract behind attribution sums and the
@@ -381,9 +381,8 @@ flags it.
 *episode* moves across mechanically similar analogs, not a fixed-horizon return
 distribution. The p10–p90 band therefore blends short crashes and multi-month episodes;
 the per-event table shows which analog drives each band edge. With only 2–5 events the
-percentiles are linear interpolations over a handful of points — which is why the band
-check is enforced only at `count >= 3` and why adjustments to lower-count factors are
-restricted to keep-or-remove.
+percentiles are linear interpolations over a handful of points — which is why the range is
+advice rather than a limit, and why the "outside the analog range" notice needs `count >= 3`.
 
 **Macro factors are level changes.** VIX, TNX, DXY, and OIL shocks are decimal changes
 in the index level. They are level-dependent: +0.50 on VIX means 12 → 18 in a calm
@@ -429,7 +428,7 @@ disclosure).
 Three properties make the replay range the honest companion to the headline number:
 
 - **No zero-holes.** Even before Phase 58 conditional completion, realized analog event vectors have no zero-holes: every factor's actual co-move is included (NaN only where an ETF predates the window; in the market-orthogonal relative basis those pre-launch equity factors contribute `0.0` relative spread rather than `0.0` total return, and the per-event coverage count, e.g. `22/28 factors`, discloses coverage).
-- **No severity cap.** Proposed shocks are validated into the analog envelope's `[min, max]` hard bounds (`[p10, p90]` serves as the typical-range guidance band); the replay range shows each analog's FULL realized severity. A scenario whose shocks sit well inside its own replay range is visibly milder than its own evidence base.
+- **Independent of the proposal.** Proposed shocks may sit inside or beyond the analog envelope, which is guidance rather than a limit; the replay range shows each analog's FULL realized severity. A scenario whose shocks sit well inside its own replay range is visibly milder than its own evidence base.
 - **Deterministic and LLM-free.** Replay is linear algebra over already-fetched data.
   It is cached with the canonical result (like `regression_quality`) and preserved
   byte-for-byte through shock adjustments; older cached/saved results simply omit it.
@@ -477,30 +476,28 @@ One remaining independence assumption still biases the band DOWN: residuals are 
 
 ---
 
-## Severity ladder (envelope bounds)
+## Severity ladder (milder / base / harsher)
 
-The proposed shocks are clamped to the analog envelope's `[p10, p90]` per factor, so the
-headline P&L is capped at the selected analogs' severity **by construction** — a single
-confident number can hide that cap. The severity ladder makes the evidence-base bound
-explicit: the **exact minimum and maximum engine P&L over the per-factor shock box**
-`[p10, p90]^K`, shown as worst / base / best in the **Evidence & bounds** block beside
-the headline (on the same shared axis as the ±1σ band and the analog replay).
+A single confident number hides how the result changes if the same event turns out milder or
+harsher. The severity ladder scales the **whole scenario along its own shock mix** and shows
+worst / base / best in the **Evidence & bounds** block beside the headline (on the same shared
+axis as the ±1σ band and the analog replay).
 
-Because portfolio P&L is linear in each factor's shock, the extremum over the box is
-attained at a vertex: each **banded** shock (envelope `count ≥ 3` with finite p10/p90 —
-the same gate the adjustment sliders enforce) is pushed to whichever band edge is
-adverse (respectively favorable) for **this book's** exposure `E_f = Σᵢ wᵢ·βᵢ,f`.
-Deliberately *not* all-p10 / all-p90 rungs: a negative exposure flips that factor's
-interval, so the base would not be guaranteed to sit inside that pair — whereas
-`worst ≤ base ≤ best` holds by construction whenever every banded shock is inside its
-own band (which the proposal and adjustment validators both enforce).
+- The mild and severe multipliers come from the shock proposal when it supplies them, kept
+  within 0.25–0.90 and 1.10–2.25.
+- Otherwise each is the median ratio between the analogs' `[min, max]` edges and the proposed
+  shock, over factors with `count ≥ 3` and on the same side of zero, kept within 0.35–0.80 and
+  1.20–1.90. With no usable ratio the defaults are 0.55 and 1.50.
 
-Honesty rules: **low-evidence shocks** (`count < 3` — the keep-or-remove domain) are
-held at their proposed values in every rung and counted separately in the display;
-removed shocks (`0.0`) contribute nothing; the periphery total rides along unchanged.
-The ladder is an **evidence-base bound, not a joint scenario** — pushing every factor
-to an adverse edge simultaneously ignores how the analogs actually co-moved — and not
-a forecast. Zero LLM involvement: it is deterministic post-processing cached with the
+Scaling every shock together keeps the relationships between factors intact. Pushing each
+factor separately to its own worst edge would combine moves that never happened together, and
+could turn a crash into a gain. `worst ≤ base ≤ best` always holds, and every rung has the same
+sign as the base result.
+
+Honesty rules: factors with fewer than three analogs are counted separately in the display; the
+periphery shocks scale with the rest of the scenario. The ladder is **not a confidence interval
+and not a forecast**: it says how the modeled result scales, not how likely each rung is. It is
+deterministic post-processing cached with the
 canonical result, and because it depends on the shock values it is **recomputed on
 shock adjustments** (unlike the analog replay range, which is shock-independent
 evidence and is preserved byte-for-byte).
@@ -565,22 +562,25 @@ and attribution are 100% language-invariant.
 - Duplicates
 - Periphery shocks that are non-finite or outside the hard band `|shock| <= 0.75`
   (an advisory diagnostic separately flags `|shock| > 0.35`)
-- Factor shocks outside `[p10, p90]` **when `count >= 3`**. Below that threshold the
-  band collapses (count=1: a single point; count=2: a 2-point span) and rejection on
-  floating-point divergence between the emitted value and the envelope is unjustifiable,
-  so the band check is skipped while the prompt instructs down-weighting low-count factors.
+- Factor shocks that are non-finite or physically implausible: price returns outside
+  `(−95%, +500%]`, yield changes beyond ±2,500 bp, log changes beyond ±3.5
+- A horizon outside 0.25–156 weeks, or a mild/severe scale outside its allowed range
+
+The analog envelope is **advisory**. A shock beyond the analogs' `[min, max]` is accepted and
+reported as an `outside_analog_range` diagnostic when `count >= 3`, so a genuinely new regime
+is not forced back into history. Below three analogs the range is too thin to compare against,
+and the prompt asks the model to give those factors less weight.
 
 On validation failure, 2b is re-asked once with the errors embedded in the user message.
 A second failure raises — every validator string is blocking, not advisory.
 
 ### Iterative adjustment validation
-Shock *adjustments* (sliders or LLM patch) are validated by the stricter
-`backend/crates/nami-math/src/validation.rs::validate_factor_overrides`: an override must be inside
-`[p10, p90]`, or exactly `0.0` (the removal sentinel — always accepted), and for
-low-evidence factors (`count < 3`, where the band is interpolation-shaped) the only
-valid moves are **keep the canonical shock or remove it** — no re-tuning without
-evidence. The UI disables those sliders; the server-side rule binds direct API calls
-and LLM patches identically.
+Shock *adjustments* (sliders or LLM patch) go through
+`backend/crates/nami-math/src/validation.rs::validate_factor_overrides`. Every factor of the
+original scenario must be present and none may be added; `0.0` removes a factor; any other value
+must be finite and inside the same physical bounds as a proposal. Factors with few analogs can
+be adjusted freely and carry a "thin analog evidence" label. The rules are the same for sliders,
+LLM patches and direct API calls.
 
 ---
 
@@ -976,8 +976,9 @@ workflows into one deterministic trajectory view:
 - **Rolling-`m` historical envelopes (no NaN bridging, `n_eff ≥ 3`):** For each horizon $m$
   weeks, `compute_rolling_horizon_envelope` slices curated history strictly `date ≤ as_of`,
   rejects any rolling window containing a `NaN` (no NaN-bridging), computes
-  `n_effective_blocks = n_valid_weeks / m`, and enforces hard `[min, max]` validation bounds
-  only when `n_effective_blocks ≥ 3.0`.
+  `n_effective_blocks = n_valid_weeks / m`, and gives the model the `[min, max]` range as
+  guidance only when `n_effective_blocks ≥ 3.0`. Proposed checkpoints are limited by the
+  physical bounds, not by this range.
 - **Compounded path pricing, equity price floor, and `1e-12` reconciliation:**
   - `K = 1` delegates directly to Phase 58's `portfolio_pnl_completed` (unfloored linear,
     explicit anchor Shapley) for bit-for-bit parity.

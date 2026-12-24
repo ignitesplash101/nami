@@ -1110,6 +1110,10 @@ pub struct OAuthClientRecord {
     #[serde(default)]
     pub client_secret_hash: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Registered but not yet approved by the admin. Omitted once approved, so older
+    /// servers can still read the record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

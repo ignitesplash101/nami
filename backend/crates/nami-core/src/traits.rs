@@ -186,6 +186,9 @@ pub trait PersistenceStore: Send + Sync {
     async fn count_oauth_clients(&self) -> Result<usize> {
         Ok(0)
     }
+    async fn list_oauth_clients(&self) -> Result<Vec<OAuthClientRecord>> {
+        Ok(Vec::new())
+    }
     async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()>;
     async fn consume_oauth_code(&self, code_hash: &str) -> Result<Option<OAuthAuthCodeRecord>>;
 

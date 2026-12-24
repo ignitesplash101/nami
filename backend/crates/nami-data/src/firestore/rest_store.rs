@@ -367,6 +367,18 @@ impl PersistenceStore for FirestoreRestStore {
         Ok(docs.len())
     }
 
+    async fn list_oauth_clients(&self) -> Result<Vec<OAuthClientRecord>> {
+        let docs = self.list_all_documents(COL_OAUTH_CLIENTS).await?;
+        docs.iter()
+            .map(|doc| {
+                let map = firestore_fields_to_json(&doc.fields);
+                serde_json::from_value(Value::Object(map)).map_err(|e| {
+                    NamiError::StoreUnavailable(format!("Failed to decode an OAuth client: {e}"))
+                })
+            })
+            .collect()
+    }
+
     async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()> {
         validate_document_id(&record.code_hash)?;
         let val = serde_json::to_value(record)

@@ -473,7 +473,7 @@ fn band_coverage(
             RiskDiagnosticSeverity::Info
         },
         message: format!(
-            "{n_unbanded} of {n_material} material factor shocks lie outside any enforced evidence band (envelope count < 3): {names}. Too few matched events back their magnitudes, so treat them as judgment."
+            "{n_unbanded} of {n_material} material factor shocks have fewer than three matched events behind them: {names}. Treat their magnitudes as judgment."
         ),
         factors: unbanded,
         evidence,

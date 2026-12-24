@@ -363,6 +363,11 @@ impl PersistenceStore for InMemoryFirestoreStore {
         Ok(st.oauth_clients.len())
     }
 
+    async fn list_oauth_clients(&self) -> Result<Vec<OAuthClientRecord>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st.oauth_clients.values().cloned().collect())
+    }
+
     async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()> {
         let mut st = self.state.lock().expect("in-memory store lock");
         st.oauth_codes
