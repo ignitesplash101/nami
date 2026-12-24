@@ -11,7 +11,8 @@ pub const SUPPORTED_CURRENCIES: [&str; 9] = [
     "USD", "JPY", "SGD", "HKD", "EUR", "GBP", "CAD", "AUD", "CHF",
 ];
 
-/// Infer quote-currency unit from a Yahoo exchange suffix.
+/// Infer quote-currency unit from a Yahoo exchange suffix. A fallback only: use
+/// [`resolve_quote_units`] wherever a market data provider is at hand.
 /// Returns `"GBp"` (London pence = 0.01 GBP) for `.L`, major codes for known exchanges,
 /// and `"USD"` for no suffix or unknown suffixes (logging a warning on unknown suffixes).
 pub fn currency_for_ticker(ticker: &str) -> &'static str {
@@ -34,6 +35,35 @@ pub fn currency_for_ticker(ticker: &str) -> &'static str {
     } else {
         "USD"
     }
+}
+
+/// Unit each ticker is quoted in. The provider's own answer wins, because one exchange lists
+/// pounds, pence and dollars side by side (`.L`); the suffix decides only when it names none.
+/// Fails closed when a ticker could not be looked up.
+pub async fn resolve_quote_units(
+    tickers: &[String],
+    market: &dyn MarketDataProvider,
+) -> Result<HashMap<String, String>> {
+    let reported = market.fetch_quote_currencies(tickers).await;
+    tickers
+        .iter()
+        .map(|t| {
+            let unit = quote_unit(t, reported.get(t)).ok_or_else(|| {
+                NamiError::MarkingUnavailable(format!(
+                    "The quote currency of {t} could not be confirmed with the market data provider."
+                ))
+            })?;
+            Ok((t.clone(), unit))
+        })
+        .collect()
+}
+
+/// `reported` is the ticker's entry in `fetch_quote_currencies`; `None` when it had none.
+pub(crate) fn quote_unit(ticker: &str, reported: Option<&Option<String>>) -> Option<String> {
+    Some(match reported? {
+        Some(unit) => unit.clone(),
+        None => currency_for_ticker(ticker).to_string(),
+    })
 }
 
 /// Resolve a quote unit into `(major_currency, price_scale_to_major)`.
@@ -114,10 +144,11 @@ pub async fn convert_weekly_returns_to_usd(
         return Ok(local_returns.clone());
     }
 
+    let units = resolve_quote_units(&local_returns.columns, market).await?;
     let majors_by_col: Vec<String> = local_returns
         .columns
         .iter()
-        .map(|t| major_currency(currency_for_ticker(t)).to_string())
+        .map(|t| major_currency(&units[t]).to_string())
         .collect();
 
     let needed: BTreeSet<String> = majors_by_col
@@ -405,5 +436,35 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, NamiError::MarkingUnavailable(_)));
         assert!(err.to_string().contains("FX series unavailable for JPY"));
+    }
+
+    /// One exchange lists pence, pound and dollar lines side by side, so only a line the provider
+    /// quotes in sterling may pick up GBPUSD moves.
+    #[tokio::test]
+    async fn weekly_returns_convert_from_the_quoted_currency_not_the_suffix() {
+        let weeks = [("2026-11-02", 1.0), ("2026-11-09", 1.1)];
+        let market = crate::test_market::FactsMarket::default()
+            .with_closes("GBPUSD=X", &weeks)
+            .quoted_in("BP.L", "GBp")
+            .quoted_in("VUSA.L", "GBP")
+            .quoted_in("CSPX.L", "USD");
+        let tickers = ["BP.L", "VUSA.L", "CSPX.L", "UNNAMED.L"].map(str::to_string);
+        let local = TimeSeriesMatrix {
+            dates: vec![crate::test_market::day("2026-11-09")],
+            columns: tickers.to_vec(),
+            rows: vec![vec![0.02; 4]],
+        };
+        let usd = convert_weekly_returns_to_usd(&local, &market, None)
+            .await
+            .unwrap();
+        let with_fx = 1.02 * 1.1 - 1.0;
+        for (got, want) in usd.rows[0].iter().zip([with_fx, with_fx, 0.02, with_fx]) {
+            assert!((got - want).abs() < 1e-12, "{:?}", usd.rows[0]);
+        }
+
+        let err = convert_weekly_returns_to_usd(&local, &market.unreachable("CSPX.L"), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("CSPX.L"), "{err}");
     }
 }

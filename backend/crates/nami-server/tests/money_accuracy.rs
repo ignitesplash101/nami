@@ -3,14 +3,21 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
+use chrono::{Duration, NaiveDate};
 use common::{
-    build_analysis_test_state, mint_admin_cookie, CountingNoCallGemini, SyntheticMarket, TEST_HOST,
+    build_analysis_test_state, mcp_call, mint_admin_cookie, mint_oauth_token_with_scope,
+    CountingNoCallGemini, SyntheticMarket, TEST_HOST,
 };
+use nami_core::calendar::latest_market_date;
+use nami_core::matrix::TimeSeriesMatrix;
+use nami_core::traits::{MarketDataProvider, SplitEvent};
 use nami_server::build_router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -24,10 +31,14 @@ struct Client {
 
 impl Client {
     async fn new() -> Self {
+        Self::on(Arc::new(SyntheticMarket)).await
+    }
+
+    async fn on(market: Arc<dyn MarketDataProvider>) -> Self {
         let gemini = Arc::new(CountingNoCallGemini {
             calls: Arc::new(AtomicUsize::new(0)),
         });
-        let mut state = build_analysis_test_state(Arc::new(SyntheticMarket), gemini, PASSCODE);
+        let mut state = build_analysis_test_state(market, gemini, PASSCODE);
         state.llm_limiter = Arc::new(nami_server::ratelimit::InMemoryRateLimiter::with_disabled(
             state.llm_limiter.spec(),
             true,
@@ -627,4 +638,271 @@ async fn importing_an_updated_quantity_replaces_the_old_one() {
     let report = c.post("/api/reconcile", import("MSFT,1", gone)).await;
     assert_eq!(report["removed_count"], 1);
     assert_eq!(report["proposed_positions"].as_array().unwrap().len(), 1);
+}
+
+/// Constant daily closes in the unit the provider reports, plus one 4-for-1 split.
+struct QuotedMarket;
+
+const QUOTES: &[(&str, f64, &str)] = &[
+    ("AAPL", 200.0, "USD"),
+    ("VOD.L", 80.0, "GBp"),
+    ("DOLLARS.L", 500.0, "USD"),
+    ("SPY", 600.0, "USD"),
+    ("GBPUSD=X", 1.25, "USD"),
+    ("USDJPY=X", 150.0, "JPY"),
+];
+
+fn split_day() -> NaiveDate {
+    latest_market_date() - Duration::days(10)
+}
+
+#[async_trait]
+impl MarketDataProvider for QuotedMarket {
+    async fn fetch_weekly_prices(
+        &self,
+        tickers: &[String],
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+        lookback_weeks: Option<usize>,
+    ) -> nami_core::errors::Result<TimeSeriesMatrix> {
+        SyntheticMarket
+            .fetch_weekly_prices(tickers, start, end, lookback_weeks)
+            .await
+    }
+
+    async fn fetch_daily_prices(
+        &self,
+        tickers: &[String],
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+        lookback_days: Option<usize>,
+        auto_adjust: bool,
+    ) -> nami_core::errors::Result<TimeSeriesMatrix> {
+        let mut prices = SyntheticMarket
+            .fetch_daily_prices(tickers, start, end, lookback_days, auto_adjust)
+            .await?;
+        for row in &mut prices.rows {
+            for (px, ticker) in row.iter_mut().zip(&prices.columns) {
+                if let Some((_, quote, _)) = QUOTES.iter().find(|(t, _, _)| t == ticker) {
+                    *px = *quote;
+                }
+            }
+        }
+        Ok(prices)
+    }
+
+    async fn fetch_quote_currencies(&self, tickers: &[String]) -> HashMap<String, Option<String>> {
+        let unit = |ticker: &str| {
+            let quote = QUOTES.iter().find(|(t, _, _)| *t == ticker);
+            quote.map(|(_, _, unit)| unit.to_string())
+        };
+        tickers.iter().map(|t| (t.clone(), unit(t))).collect()
+    }
+
+    async fn fetch_splits(
+        &self,
+        tickers: &[String],
+        since: NaiveDate,
+    ) -> HashMap<String, Vec<SplitEvent>> {
+        let splits = |ticker: &str| {
+            let split = SplitEvent {
+                date: split_day(),
+                numerator: 4.0,
+                denominator: 1.0,
+            };
+            let applies = ticker == "AAPL" && split.date > since;
+            applies.then_some(split).into_iter().collect()
+        };
+        tickers.iter().map(|t| (t.clone(), splits(t))).collect()
+    }
+}
+
+#[tokio::test]
+async fn london_lines_are_valued_and_shocked_in_the_unit_the_provider_quotes() {
+    let c = Client::on(Arc::new(QuotedMarket)).await;
+    let line = |ticker: &str, extra: Value| {
+        let mut position = json!({"position_id": "line", "ticker": ticker, "quantity": 100.0});
+        position
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"positions": [position]})
+    };
+    let typed =
+        json!({"currency": "GBP", "manual_price": 50.0, "valuation_method": "manual_price"});
+    for (name, fields, expected) in [
+        ("Pence", line("VOD.L", json!({})), 100.0 * 0.80 * 1.25),
+        ("Dollars", line("DOLLARS.L", json!({})), 100.0 * 500.0),
+        ("Typed pence", line("VOD.L", typed), 100.0 * 0.50 * 1.25),
+    ] {
+        let id = c.save(name, fields).await;
+        close(c.nav(&id).await, expected);
+        let ticker = if name == "Dollars" {
+            "DOLLARS.L"
+        } else {
+            "VOD.L"
+        };
+        let shocked = c
+            .post(
+                "/api/what-if/simulate",
+                json!({"selector": {"portfolio_id": id},
+                    "actions": [{"type": "price_shock", "ticker": ticker, "pct_change": -0.1}]}),
+            )
+            .await;
+        close(num(&shocked["nav_delta"]), -0.1 * expected);
+    }
+}
+
+#[tokio::test]
+async fn share_plan_converts_a_dollar_quoted_london_line_from_dollars() {
+    let c = Client::on(Arc::new(QuotedMarket)).await;
+    let plan = c
+        .post(
+            "/api/portfolios/optimize",
+            json!({"portfolio_holdings": {"AAPL": 0.5, "DOLLARS.L": 0.5}, "portfolio_nav": 100_000.0, "reporting_currency": "USD"}),
+        )
+        .await;
+    let rows = plan["executable_plan"]["rows"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["ticker"] == "DOLLARS.L").unwrap();
+    assert_eq!(row["currency"], "USD", "{row}");
+    close(num(&row["mark_price_local"]), 500.0);
+    close(num(&row["fx_rate_to_reporting"]), 1.0);
+}
+
+#[tokio::test]
+async fn hypothetical_edits_use_real_units_and_rates_or_are_refused() {
+    let c = Client::on(Arc::new(QuotedMarket)).await;
+    let id = c.save("Book", json!({"positions": [aapl(10.0)]})).await;
+    let edit = |edit: Value| {
+        let c = &c;
+        let body = json!({"selector": {"portfolio_id": id}, "num_paths": 2000,
+            "hypothetical_edits": [edit]});
+        async move {
+            c.send(Method::POST, "/api/predictive-stress/baseline", body)
+                .await
+        }
+    };
+    for (accepted, expected) in [
+        (
+            json!({"action": "add_shares", "ticker": "VOD.L", "quantity_delta": 100.0}),
+            100.0,
+        ),
+        (
+            json!({"action": "add_shares", "ticker": "DOLLARS.L", "quantity_delta": 2.0}),
+            1_000.0,
+        ),
+        (
+            json!({"action": "add_cash", "ticker": "CASH", "currency": "GBP", "quantity_delta": 400.0}),
+            500.0,
+        ),
+    ] {
+        let (status, run) = edit(accepted).await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        let change = &run["books"][0]["before_after"][0];
+        close(
+            num(&change["after_nav_reporting"]) - num(&change["before_nav_reporting"]),
+            expected,
+        );
+    }
+    for refused in [
+        json!({"action": "add_shares", "ticker": "AAPL", "quantity_delta": -5.0}),
+        json!({"action": "add_cash", "ticker": "CASH", "currency": "KRW", "quantity_delta": 1.0}),
+    ] {
+        let (status, reply) = edit(refused).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn units_counted_before_a_split_are_restated_or_named_in_a_warning() {
+    let c = Client::on(Arc::new(QuotedMarket)).await;
+    let id = c.save("Book", json!({"positions": [aapl(40.0)]})).await;
+    let uri = format!("/api/portfolios/{id}/snapshots");
+    let before_split = split_day() - Duration::days(20);
+    let snapshot = |fields: Value| {
+        let mut body = json!({"as_of_date": before_split, "holdings_mode": "shares"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let (c, uri) = (&c, &uri);
+        async move { c.send(Method::POST, uri, body).await }
+    };
+    let mtm = |snapshot_id: Value| {
+        let (c, id) = (&c, &id);
+        async move {
+            c.post(
+                "/api/valuation/mtm",
+                json!({"portfolio_id": id, "snapshot_id": snapshot_id}),
+            )
+            .await
+        }
+    };
+    let warning = |value: &Value| {
+        let lines = value.as_array().unwrap().iter();
+        lines
+            .filter_map(Value::as_str)
+            .find(|w| w.contains("AAPL") && w.contains("4") && w.contains("split"))
+            .map(str::to_string)
+    };
+    let ten = json!({"AAPL": 10.0});
+
+    // Ten shares before a 4-for-1 split are forty of the shares that today's prices refer to.
+    let (status, counted) = snapshot(json!({"position_quantities": ten,
+        "corporate_action_basis": "unadjusted_as_of_date"}))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{counted}");
+    close(num(&counted["nav"]), 40.0 * 200.0);
+    close(num(&counted["position_quantities"]["AAPL"]), 10.0);
+    close(num(&counted["mark_prices"]["AAPL"]), 800.0);
+    let valued = mtm(counted["id"].clone()).await;
+    close(num(&valued["nav"]), 40.0 * 200.0);
+    assert!(
+        warning(&valued["warnings"]).is_some(),
+        "{}",
+        valued["warnings"]
+    );
+
+    // Nothing says how these ten were counted: keep the number and say what happened since.
+    let (status, unknown) = snapshot(json!({"position_quantities": ten})).await;
+    assert_eq!(status, StatusCode::OK, "{unknown}");
+    assert_eq!(unknown["corporate_action_basis"], "unspecified");
+    let valued = mtm(unknown["id"].clone()).await;
+    close(num(&valued["nav"]), 10.0 * 200.0);
+    let note = warning(&valued["warnings"]).expect("split warning");
+    assert!(note.contains(&split_day().to_string()), "{note}");
+
+    // Units copied from the live book were counted today, whatever date the snapshot carries.
+    let (status, copied) = snapshot(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{copied}");
+    assert_eq!(copied["corporate_action_basis"], "split_adjusted_current");
+    let valued = mtm(copied["id"].clone()).await;
+    assert!(
+        warning(&valued["warnings"]).is_none(),
+        "{}",
+        valued["warnings"]
+    );
+    let (status, reply) =
+        snapshot(json!({"corporate_action_basis": "unadjusted_as_of_date"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+}
+
+#[tokio::test]
+async fn a_backdated_mcp_snapshot_says_its_units_are_the_current_ones() {
+    let c = Client::on(Arc::new(QuotedMarket)).await;
+    let id = c.save("Book", json!({"positions": [aapl(40.0)]})).await;
+    let token =
+        mint_oauth_token_with_scope(&c.app, PASSCODE, "portfolio:read portfolio:write").await;
+    let reply = mcp_call(
+        &c.app,
+        &token,
+        "save_portfolio_snapshot",
+        json!({"portfolio_id": id, "as_of_date": split_day() - Duration::days(20)}),
+    )
+    .await;
+    let snapshot = &reply["structuredContent"]["snapshot"];
+    assert_eq!(
+        snapshot["snapshot_provenance"], "backfilled_from_current",
+        "{reply}"
+    );
+    assert_eq!(snapshot["corporate_action_basis"], "split_adjusted_current");
 }

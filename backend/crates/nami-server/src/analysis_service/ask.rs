@@ -649,7 +649,7 @@ pub(super) async fn ask_analysis_inner(
                 parsed.position_edit_amount,
                 &turn_disp_ccy,
                 &lang,
-            );
+            )?;
             answer_md = md;
             facts = inv_facts;
             chart_out = inv_run.charts.first().cloned();
@@ -1414,32 +1414,25 @@ pub(super) async fn ask_analysis_inner(
                         base_run.run_id
                     )));
                 }
+                let mut total_shares = 0.0_f64;
+                let acct_supply: Vec<(String, f64, f64)> = holdings_by_account(
+                    base_run
+                        .resolved_positions
+                        .iter()
+                        .filter(|p| p.ticker.eq_ignore_ascii_case(&tk)),
+                )?
+                .into_iter()
+                .map(|h| {
+                    let unlocked = (h.quantity - h.locked.unwrap_or(0.0)).max(0.0);
+                    total_shares += h.quantity;
+                    (h.label, unlocked, h.step.unwrap_or(1.0))
+                })
+                .collect();
+                let total_unlocked: f64 = acct_supply.iter().map(|(_, sh, _)| sh).sum();
                 let after_w = match unit.as_str() {
                     "weight_pp" => (before_w - amt / 100.0).max(0.0),
                     "position_pct" => (before_w * (1.0 - (amt / 100.0).clamp(0.0, 1.0))).max(0.0),
                     "shares" => {
-                        let mut total_shares = 0.0_f64;
-                        let mut acct_supply: Vec<(String, f64, f64)> = Vec::new();
-                        for p in base_run
-                            .resolved_positions
-                            .iter()
-                            .filter(|p| p.ticker.eq_ignore_ascii_case(&tk))
-                        {
-                            let q = p.quantity.abs();
-                            let locked = parse_note_f64_service(&p.notes, "locked_shares=")
-                                .unwrap_or(0.0)
-                                .clamp(0.0, q);
-                            let step = parse_note_f64_service(&p.notes, "step_shares=")
-                                .unwrap_or(1.0)
-                                .max(1e-6);
-                            let lbl = p
-                                .account
-                                .clone()
-                                .or_else(|| p.brokerage.clone())
-                                .unwrap_or_else(|| p.position_id.clone());
-                            total_shares += q;
-                            acct_supply.push((lbl, (q - locked).max(0.0), step));
-                        }
                         if total_shares <= 0.0 {
                             return Err(ApiError::bad_request(format!(
                                 "No recorded share quantity for '{tk}' to subtract {amt} shares."
@@ -1491,6 +1484,12 @@ pub(super) async fn ask_analysis_inner(
                     _ => before_w,
                 };
                 let freed = (before_w - after_w).max(0.0);
+                let shares_to_trim = total_shares * freed / before_w;
+                if shares_to_trim > total_unlocked + 1e-6 {
+                    return Err(ApiError::unprocessable(format!(
+                        "Cannot trim {shares_to_trim:.2} shares of '{tk}': only {total_unlocked:.2} unlocked share(s) remain out of {total_shares:.2} total shares (respecting account locks)."
+                    )));
+                }
                 if after_w <= 1e-6 {
                     next_weights.shift_remove(&tk);
                 } else {

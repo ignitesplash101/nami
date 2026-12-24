@@ -1419,6 +1419,8 @@ export interface ValuedPosition {
   cost_basis_reporting?: number | null;
   current_price_local?: number | null;
   prev_price_local?: number | null;
+  /** Minor unit a typed manual price is read in ("GBp": pence); absent when it is the currency itself. */
+  manual_price_unit?: string | null;
   price_source: string;
   valuation_date?: string | null;
   fx_rate_to_reporting?: number | null;

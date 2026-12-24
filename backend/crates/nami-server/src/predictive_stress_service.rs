@@ -41,7 +41,7 @@ use nami_core::wealth::{
     PricingStatus, RiskCoverageStatus, RiskProxyMode, UnifiedPortfolioSelector,
 };
 use nami_core::MIN_REGRESSION_WEEKS;
-use nami_data::{convert_weekly_returns_to_usd, fx_pair_for_currency};
+use nami_data::{convert_weekly_returns_to_usd, fetch_fx_to_usd, fx_pair_for_currency, mark_book};
 use nami_llm::predictive_stress::{
     estimate_refresh_cost, refresh_predictive_scenario_set, RefreshScenarioSetOutcome,
     RefreshScenarioSetRequest,
@@ -696,6 +696,40 @@ struct SimulationRunArgs {
     allow_stale_replay: bool,
 }
 
+/// The book's FX rates plus those a cash edit in a currency the book does not hold needs.
+async fn fx_rates_for_cash_edits(
+    book_rates: &IndexMap<String, f64>,
+    edits: &[HypotheticalPositionEdit],
+    reporting_currency: &str,
+    as_of: NaiveDate,
+    market: &dyn nami_core::traits::MarketDataProvider,
+) -> std::result::Result<IndexMap<String, f64>, ApiError> {
+    let mut rates = book_rates.clone();
+    let reporting = reporting_currency.trim().to_ascii_uppercase();
+    for edit in edits {
+        if !edit.action.trim().eq_ignore_ascii_case("add_cash") || edit.notional_reporting.is_some()
+        {
+            continue;
+        }
+        let Some(ccy) = edit
+            .currency
+            .as_deref()
+            .map(|c| c.trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty() && *c != reporting && !rates.contains_key(c))
+        else {
+            continue;
+        };
+        let usd_per_unit = fetch_fx_to_usd(&[ccy.clone(), reporting.clone()], as_of, market)
+            .await
+            .map_err(|e| {
+                ApiError::unprocessable(format!("Cannot evaluate add_cash in {ccy}: {e}"))
+            })?;
+        let rate = usd_per_unit[&ccy].0 / usd_per_unit[&reporting].0;
+        rates.insert(ccy, rate);
+    }
+    Ok(rates)
+}
+
 fn apply_hypothetical_edits_in_memory(
     base_positions: &[SimulationPositionInput],
     base_nav: f64,
@@ -717,13 +751,24 @@ fn apply_hypothetical_edits_in_memory(
             .map(|c| c.trim().to_ascii_uppercase())
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| rep_up.clone());
-        let fx_to_rep = fx_rates_to_reporting.get(&edit_ccy).copied().unwrap_or(1.0);
 
         let delta_mv = match action.as_str() {
-            "add_cash" => edit
-                .notional_reporting
-                .or_else(|| edit.quantity_delta.map(|q| q * fx_to_rep))
-                .unwrap_or(0.0),
+            "add_cash" => match (edit.notional_reporting, edit.quantity_delta) {
+                (Some(notional), _) => notional,
+                (None, Some(amount)) => {
+                    let fx_to_rep = if edit_ccy == rep_up {
+                        1.0
+                    } else {
+                        *fx_rates_to_reporting.get(&edit_ccy).ok_or_else(|| {
+                            ApiError::unprocessable(format!(
+                                "Cannot evaluate add_cash in {edit_ccy}: no FX rate to {rep_up} on the simulation date (provide notional_reporting instead)."
+                            ))
+                        })?
+                    };
+                    amount * fx_to_rep
+                }
+                (None, None) => 0.0,
+            },
             "add_notional" => edit.notional_reporting.unwrap_or(0.0),
             "set_weight" => {
                 let w_delta = edit.weight_delta.unwrap_or(0.0);
@@ -735,7 +780,13 @@ fn apply_hypothetical_edits_in_memory(
                         "Cannot evaluate add_shares for '{ticker}': no market mark available on the simulation date (provide notional_reporting or a priced ticker instead of inventing a placeholder price)."
                     ))
                 })?;
-                edit.quantity_delta.unwrap_or(0.0).abs() * px_rep
+                let shares = edit.quantity_delta.unwrap_or(0.0);
+                if shares < 0.0 {
+                    return Err(ApiError::unprocessable(format!(
+                        "add_shares for '{ticker}' needs a positive quantity_delta (got {shares}); use remove_shares to sell."
+                    )));
+                }
+                shares * px_rep
             }
             "remove_shares" => {
                 let px_rep = *price_by_ticker_reporting.get(&ticker).ok_or_else(|| {
@@ -1121,50 +1172,37 @@ async fn execute_simulation_run_inner(
                     !t.is_empty() && t != CASH_TICKER && !price_by_ticker_rep.contains_key(t)
                 })
                 .collect();
-            if !missing_edit_tks.is_empty() {
-                let px_start = mkt.as_of_date - Duration::days(14);
-                let px_end = mkt.as_of_date + Duration::days(1);
-                if let Ok(mat) = state
-                    .deps
-                    .market
-                    .fetch_daily_prices(
-                        &missing_edit_tks,
-                        Some(px_start),
-                        Some(px_end),
-                        None,
-                        false,
-                    )
-                    .await
-                {
-                    let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied().unwrap_or(1.0);
-                    for tk in &missing_edit_tks {
-                        if let Some(vals) = mat.col_values(tk) {
-                            if let Some(px) = vals
-                                .iter()
-                                .zip(mat.dates.iter())
-                                .rev()
-                                .find(|(v, d)| **d <= mkt.as_of_date && v.is_finite() && **v > 0.0)
-                                .map(|(v, _)| *v)
-                            {
-                                let q_ccy = nami_data::fx::currency_for_ticker(tk);
-                                let maj_ccy = nami_data::fx::major_currency(q_ccy);
-                                let fx = val
-                                    .fx_rates_to_reporting
-                                    .get(maj_ccy)
-                                    .copied()
-                                    .unwrap_or(if maj_ccy == "USD" { usd_to_rep } else { 1.0 });
-                                price_by_ticker_rep.insert(tk.clone(), px * fx);
-                            }
-                        }
-                    }
-                }
+            for tk in missing_edit_tks {
+                // One share marked in the reporting currency carries the quote unit and FX.
+                let one_share = IndexMap::from([(tk.clone(), 1.0)]);
+                let marked = mark_book(
+                    &one_share,
+                    mkt.as_of_date,
+                    &reporting_ccy,
+                    state.deps.market.as_ref(),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::unprocessable(format!(
+                        "Cannot evaluate the share edit for '{tk}': no market mark available on the simulation date ({e})"
+                    ))
+                })?;
+                price_by_ticker_rep.insert(tk.clone(), marked.position_values[&tk]);
             }
+            let fx_rates_to_reporting = fx_rates_for_cash_edits(
+                &val.fx_rates_to_reporting,
+                &args.hypothetical_edits,
+                &reporting_ccy,
+                mkt.as_of_date,
+                state.deps.market.as_ref(),
+            )
+            .await?;
             let (after_positions, after_nav) = apply_hypothetical_edits_in_memory(
                 &sim_positions,
                 val.nav,
                 &args.hypothetical_edits,
                 &reporting_ccy,
-                &val.fx_rates_to_reporting,
+                &fx_rates_to_reporting,
                 &price_by_ticker_rep,
                 &catalog,
             )?;

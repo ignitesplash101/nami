@@ -1076,21 +1076,28 @@ Both surface the same **original → stressed** view:
 `stressed_value = value + NAV·by_ticker_total[t]`, `stressed_NAV = NAV·(1 + total_pnl)`,
 and per-name `Δ% = delta / value` (the position's scenario return).
 
-**Marking (share-quantity mode).** For each holding nami fetches the **last valid raw**
-(un-split/dividend-adjusted) daily close **on or before the as-of date** — rejected as
+**Marking (share-quantity mode).** For each holding nami fetches the **last valid daily
+close, not adjusted for dividends,** on or before the as-of date — rejected as
 stale if more than 7 calendar days older (`MAX_STALENESS_DAYS`) — a dedicated fetch,
-distinct from the adjusted-close series used for return modelling, because valuing a
-share count needs the actual traded price. Each position is converted to USD:
+distinct from the adjusted-close series used for return modelling. Each position is
+converted to USD:
 
 ```text
-position_value_usd[i] = shares[i] · raw_close[i] · pence_scale[i] · fx_to_usd[ccy(i)]
+position_value_usd[i] = shares[i] · close[i] · pence_scale[i] · fx_to_usd[ccy(i)]
 NAV                    = Σ position_value_usd[i]
 weight[i]              = position_value_usd[i] / NAV        (price-derived; drifts from any target)
 ```
 
-The exchange suffix determines the assumed quote currency. Examples include `.SI` → SGD, `.HK` → HKD, `.T` → JPY and `.L` → GBP
-quoted in **pence**, so the price is divided by 100. No suffix means USD. An **unknown**
-suffix falls back to USD with a logged warning. Verify the trading currency for dual-currency listings. FX uses explicit, direction-checked pairs (e.g. `USDJPY=X`
+The provider restates its closes for every later split, so a past close prices **today's
+share count**, not the count held on that date. Units recorded as
+`unadjusted_as_of_date` are multiplied by the splits since then before they are valued.
+When the basis is not stated, nami leaves the number alone and shows a warning with the
+ticker, ratio and date of the split.
+
+The quote currency is the one the price provider reports for the ticker. A price quoted
+in **pence** is divided by 100. Only when the provider names no currency does the exchange
+suffix decide: `.SI` → SGD, `.HK` → HKD, `.T` → JPY, `.L` → pence, no suffix → USD, and an
+**unknown** suffix → USD with a logged warning. FX uses explicit, direction-checked pairs (e.g. `USDJPY=X`
 inverted to USD-per-JPY) marked at the **last valid close on or before the as-of date**
 (same 7-day staleness rule), and the per-instrument close date and per-currency FX date
 are recorded independently.
@@ -1140,10 +1147,12 @@ in periphery).
 (`backend/crates/nami-curator/src/eval.rs`, `nami-eval`): for every (registry event × sample book) pair it
 estimates vintage betas as of the event start, pushes the event's realized factor
 returns through them, and compares against the book's realized buy-and-hold USD return
-over the same window. The regenerated snapshot — summary MAE / bias / sign hit-rate /
-Pearson r plus every per-pair row and skip reason — lives in
-[`docs/engine-replay-validation.md`](engine-replay-validation.md)
-(`uv run python scripts/run_engine_replay.py` to refresh). Read together with
+over the same window. Holdings quoted in another currency are converted at the FX rates of
+their first and last close. `nami-eval engine-replay` uses the production ridge settings
+and prints MAE, RMSE, sign hit-rate and mean R², every pair and every skip reason; it exits
+with an error when nothing could be evaluated. The full run of 2026-12-24 for the current
+engine, and the July 2026 run of an earlier one, are in
+[`docs/engine-replay-validation.md`](engine-replay-validation.md). Read together with
 [`docs/backdated-case-studies.md`](backdated-case-studies.md), it decomposes full-run
 error into its two layers: how much comes from the linear engine itself versus from the
 severity of the LLM-proposed, envelope-banded shocks.

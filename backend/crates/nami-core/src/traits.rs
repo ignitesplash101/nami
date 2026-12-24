@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::analysis::{AnalysisRunRecord, AnalysisThreadRecord, SizingPreviewRecord};
@@ -122,6 +123,21 @@ impl GeminiTransport for ZeroCallGuardTransport {
     }
 }
 
+/// One share split: from `date` on, `numerator` new units stand for `denominator` old ones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SplitEvent {
+    pub date: NaiveDate,
+    pub numerator: f64,
+    pub denominator: f64,
+}
+
+impl SplitEvent {
+    /// New units per old unit (`10.0` for a 10-for-1 split, `0.1` for a 1-for-10 consolidation).
+    pub fn ratio(&self) -> f64 {
+        self.numerator / self.denominator
+    }
+}
+
 /// Market data provider abstraction (Yahoo Finance v8 + cache in prod, deterministic stub in tests).
 #[async_trait]
 pub trait MarketDataProvider: Send + Sync {
@@ -141,6 +157,24 @@ pub trait MarketDataProvider: Send + Sync {
         lookback_days: Option<usize>,
         auto_adjust: bool,
     ) -> Result<TimeSeriesMatrix>;
+
+    /// Unit each ticker is quoted in, as the provider reports it (`"USD"`, `"GBP"`, `"GBp"` for
+    /// pence). `None` means the provider names no currency, so the exchange suffix decides; a
+    /// ticker absent from the map could not be looked up and must not be guessed.
+    async fn fetch_quote_currencies(&self, tickers: &[String]) -> HashMap<String, Option<String>> {
+        tickers.iter().map(|t| (t.clone(), None)).collect()
+    }
+
+    /// Splits effective after `since`, oldest first. Closes are already restated for them, so a
+    /// share count written down on `since` is not. A ticker absent from the map could not be
+    /// checked.
+    async fn fetch_splits(
+        &self,
+        tickers: &[String],
+        _since: NaiveDate,
+    ) -> HashMap<String, Vec<SplitEvent>> {
+        tickers.iter().map(|t| (t.clone(), Vec::new())).collect()
+    }
 }
 
 /// Firestore / persistence store abstraction (Firestore REST v1 in prod, `InMemoryFirestoreStore` in tests).

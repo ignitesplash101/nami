@@ -1274,6 +1274,10 @@ pub struct ValuedPosition {
     pub cost_basis_reporting: Option<f64>,
     pub current_price_local: Option<f64>,
     pub prev_price_local: Option<f64>,
+    /// Minor unit a typed `manual_price` is read in (`"GBp"`: pence) when that is not
+    /// `original_currency`. `current_price_local` is always in `original_currency`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_price_unit: Option<String>,
     pub price_source: String,
     pub valuation_date: Option<String>,
     pub fx_rate_to_reporting: Option<f64>,

@@ -3,6 +3,7 @@
 import { Download, Plus, RefreshCw, Search, SlidersHorizontal, Tag, Trash2 } from "lucide-react";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { csvFilename, downloadCsv } from "../csv";
+import { typedManualPrice } from "../currency";
 import { useLanguage } from "../i18n";
 import { TableScroll } from "../TableScroll";
 import type {
@@ -258,8 +259,8 @@ export function AdminWealthDashboard({
     setEditManualVal(
       pos.input_mode === "manual_valuation"
         ? String(pos.local_market_value ?? "")
-        : pos.pricing_status === "manual" && pos.current_price_local != null
-          ? String(pos.current_price_local)
+        : pos.pricing_status === "manual"
+          ? typedManualPrice(pos)
           : ""
     );
     setEditAccount(pos.account ?? "");
@@ -1868,6 +1869,7 @@ export function AdminWealthDashboard({
                     {selectedPos.input_mode === "manual_valuation"
                       ? lang === "ja" ? "手動評価総額" : "Manual Total Value"
                       : lang === "ja" ? "手動価格 (任意)" : "Manual Price (opt)"}
+                    {selectedPos.manual_price_unit ? ` · ${selectedPos.manual_price_unit}` : ""}
                   </span>
                   <input type="number" step="any" value={editManualVal} onChange={(e) => setEditManualVal(e.target.value)} />
                 </label>

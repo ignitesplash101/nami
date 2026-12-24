@@ -11,6 +11,7 @@ pub mod marking;
 pub mod mof_jgb;
 pub mod personal_wealth_store;
 pub mod reconcile;
+pub mod splits;
 pub mod valuation;
 pub mod warm_cache;
 
@@ -35,7 +36,7 @@ pub use fred::{
 };
 pub use fx::{
     convert_weekly_returns_to_usd, cross_fx_rate, currency_for_ticker, fx_pair_for_currency,
-    major_currency, minor_unit_scale, SUPPORTED_CURRENCIES,
+    major_currency, minor_unit_scale, resolve_quote_units, SUPPORTED_CURRENCIES,
 };
 pub use gcp_auth::{create_service_account_jwt, GcpAuthProvider, StaticTokenProvider};
 pub use gcs_cache::{GcsJsonCache, InMemoryCache};
@@ -52,6 +53,7 @@ pub use personal_wealth_store::FileBackedPersistenceStore;
 pub use reconcile::{
     parse_delimited_import, reconcile_positions, reconcile_positions_with_catalog, ReconcileOptions,
 };
+pub use splits::{restate_for_splits, units_recorded_on, UNADJUSTED_AS_OF_DATE};
 pub use valuation::{evaluate_positions_mtm, MtmOptions, PositionContext};
 pub use warm_cache::{
     cacheable_event_matrix, demean_factor_history, fetch_factor_returns,
@@ -143,6 +145,9 @@ pub fn validate_document_id(id: &str) -> nami_core::errors::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) mod test_market;
 
 #[cfg(test)]
 pub(crate) mod test_http {

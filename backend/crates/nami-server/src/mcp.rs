@@ -1749,7 +1749,7 @@ fn tool_definitions() -> Vec<Value> {
                         "items": { "type": "object" },
                         "description": "External cash flows (deposit, withdrawal, dividend, interest, fee, tax, transfer)."
                     },
-                    "corporate_action_basis": { "type": "string", "enum": ["split_adjusted_current", "unadjusted_as_of_date", "unspecified"] },
+                    "corporate_action_basis": { "type": "string", "enum": ["split_adjusted_current", "unadjusted_as_of_date", "unspecified"], "description": "How the units are counted. unadjusted_as_of_date: as held on that date, so later splits are applied when valuing." },
                     "snapshot_provenance": { "type": "string", "enum": ["recorded_point_in_time", "backfilled_from_current", "hypothetical_backcast"] },
                     "effective_pricing_date": { "type": "string" },
                     "effective_fx_date": { "type": "string" },
@@ -3528,20 +3528,10 @@ async fn tool_save_portfolio_snapshot(
         } else {
             PortfolioHoldingsMode::Weights
         },
-        position_quantities: explicit_qtys.or_else(|| {
-            if is_shares {
-                existing.position_quantities.clone()
-            } else {
-                None
-            }
-        }),
-        positions: if !explicit_positions.is_empty() {
-            explicit_positions
-        } else if is_shares {
-            existing.positions.clone()
-        } else {
-            Vec::new()
-        },
+        // Left empty when not given: the shared validator then records the portfolio's current
+        // units and labels them as such.
+        position_quantities: explicit_qtys,
+        positions: explicit_positions,
         reporting_currency: opt_str(args, "reporting_currency")
             .map(str::to_string)
             .or_else(|| existing.reporting_currency.clone()),

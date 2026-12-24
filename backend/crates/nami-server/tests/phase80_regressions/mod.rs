@@ -1138,7 +1138,7 @@ fn offer_parent_ids(offer: &nami_core::analysis::MultiMarketTestOffer) -> Vec<St
 
 /// Build 6 deterministic runs whose P&Ls come directly from `evaluate_shocks_for_portfolio`
 /// on `Phase79Market`, so linear sizing previews agree with engine recomputation to < 1e-6!
-async fn make_engine_consistent_six_runs(
+pub(super) async fn make_engine_consistent_six_runs(
     state: &AppState,
     analysis_id: &str,
     positions: Vec<PositionRecord>,

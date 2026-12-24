@@ -8,6 +8,7 @@ import {
   relativeTime,
   slugify
 } from "./format";
+import { typedManualPrice } from "./currency";
 
 describe("formatShares", () => {
   it("adds thousands separators and caps at 2 decimals", () => {
@@ -61,6 +62,14 @@ describe("formatDateTime", () => {
 describe("formatEvidence", () => {
   it("fixes 4 decimals", () => {
     expect(formatEvidence(0.123449)).toBe("0.1234");
+  });
+});
+
+describe("typedManualPrice", () => {
+  it("offers a pence price for editing in pence, not in pounds", () => {
+    expect(typedManualPrice({ current_price_local: 5.61, manual_price_unit: "GBp" })).toBe("561");
+    expect(typedManualPrice({ current_price_local: 5.61 })).toBe("5.61");
+    expect(typedManualPrice({ current_price_local: null })).toBe("");
   });
 });
 

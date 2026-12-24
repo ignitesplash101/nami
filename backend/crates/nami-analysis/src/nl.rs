@@ -22,6 +22,7 @@ use nami_core::analysis::{
 use nami_core::universe::FACTORS;
 
 use crate::nl_shocks::{clarify_incomplete_shock, parse_shock_edits, ShockProblem};
+use crate::sizing::names_retirement_account;
 
 /// Normalize Japanese full-width ASCII symbols, digits, minus signs, and whitespace into
 /// canonical ASCII while keeping CJK characters untouched.
@@ -1553,87 +1554,158 @@ fn parse_compare_sizes(norm: &str, lower: &str) -> Vec<f64> {
     out
 }
 
-fn parse_locked_accounts(norm: &str, lower: &str) -> Vec<String> {
-    let mut locked = Vec::new();
-    let mentions_lock = lower.contains("lock")
-        || lower.contains("do not touch")
-        || lower.contains("don't touch")
-        || lower.contains("keep ")
-        || norm.contains("ロック")
-        || norm.contains("固定")
-        || norm.contains("動かさない");
-    if !mentions_lock {
-        return locked;
+/// Accounts the user asks to leave alone. Every clause decides for the accounts it names, so
+/// "lock Account A and trim from Account B" locks only Account A.
+fn parse_locked_accounts(lower: &str) -> Vec<String> {
+    let any = |text: &str, phrases: &[&str]| phrases.iter().any(|p| text.contains(p));
+    let any_word = |text: &str, words: &[&str]| words.iter().any(|w| contains_word(text, w));
+    let japanese = any(lower, &["ロック", "固定", "動かさない"]);
+    let asks_to_lock = |clause: &str| -> Option<bool> {
+        if any(
+            clause,
+            &["unlock", "don't lock", "do not lock", "not locked"],
+        ) {
+            Some(false)
+        } else if any_word(clause, &["lock", "locks", "locked", "locking", "exclude"])
+            || any(
+                clause,
+                &[
+                    "do not touch",
+                    "don't touch",
+                    "do not trim",
+                    "don't trim",
+                    "do not sell",
+                    "don't sell",
+                    "keep ",
+                    "ロック",
+                    "固定",
+                    "動かさない",
+                ],
+            )
+        {
+            Some(true)
+        } else if any_word(
+            clause,
+            &["trim", "sell", "cut", "reduce", "use", "take", "add", "buy"],
+        ) || any(clause, &["削減", "売", "使", "減ら"])
+        {
+            Some(false)
+        } else {
+            None
+        }
+    };
+
+    let mut locked_text = String::new();
+    for sentence in lower.split(['.', '?', '!', ';', '\n', '。', '？', '！']) {
+        let mut clauses = vec![sentence];
+        for separator in [
+            ",", "、", "(", ")", " and ", " but ", " then ", " while ", " with ",
+        ] {
+            clauses = clauses.iter().flat_map(|c| c.split(separator)).collect();
+        }
+        let mut states: Vec<Option<bool>> = clauses.iter().map(|c| asks_to_lock(c)).collect();
+        // A clause without a verb shares its neighbour's: the one before it in English, the one
+        // after it in Japanese, where the verb comes last.
+        for backwards in [japanese, !japanese] {
+            let order: Vec<usize> = if backwards {
+                (0..states.len()).rev().collect()
+            } else {
+                (0..states.len()).collect()
+            };
+            let mut neighbour = None;
+            for i in order {
+                states[i] = states[i].or(neighbour);
+                neighbour = states[i];
+            }
+        }
+        for (clause, state) in clauses.iter().zip(states) {
+            if state == Some(true) {
+                locked_text.push_str(clause);
+                locked_text.push('\n');
+            }
+        }
     }
-    if lower.contains("retirement")
-        || lower.contains("401k")
-        || lower.contains("ira")
-        || lower.contains("pension")
-        || lower.contains("ideco")
-        || norm.contains("退職")
-        || norm.contains("年金")
-        || norm.contains("確定拠出")
-    {
+
+    let mut locked = Vec::new();
+    if names_retirement_account(&locked_text) {
         locked.push("retirement".to_string());
     }
-    if lower.contains("nisa") || norm.contains("nisa") || norm.contains("ＮＩＳＡ") {
+    if locked_text.contains("nisa") {
         locked.push("nisa".to_string());
     }
-    for acct in ["account a", "account b", "account c"] {
-        if lower.contains(acct) && (lower.contains("lock") || lower.contains("exclude")) {
-            let label = acct
-                .split_whitespace()
-                .map(|w| {
-                    let mut cs = w.chars();
-                    match cs.next() {
-                        Some(c) => format!("{}{}", c.to_ascii_uppercase(), cs.as_str()),
-                        None => String::new(),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !locked.iter().any(|x| x.eq_ignore_ascii_case(&label)) {
-                locked.push(label);
-            }
+    for (name, label) in [
+        ("account a", "Account A"),
+        ("account b", "Account B"),
+        ("account c", "Account C"),
+    ] {
+        if contains_word(&locked_text, name) {
+            locked.push(label.to_string());
         }
     }
     locked
 }
 
-fn parse_sizing_preview_value(norm: &str, lower: &str, size_unit: &str) -> Option<f64> {
+/// Leading number of `text` with the sizing unit written next to it. The number must follow
+/// directly, apart from a ticker, a currency or a word such as "a" or "trimming".
+fn parse_stated_size(text: &str) -> Option<(f64, Option<&'static str>)> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let follows_directly = text[..start].split_whitespace().all(|word| {
+        let is_upper = |c: char| c.is_ascii_uppercase() || c == '.' || c == '-';
+        word.chars().all(is_upper)
+            || word.ends_with(['$', '¥', '￥', '€', '£'])
+            || [
+                "a", "an", "the", "of", "exactly", "trim", "trimming", "cut", "cutting", "sell",
+                "selling", "add", "adding", "buy", "buying",
+            ]
+            .iter()
+            .any(|filler| word.eq_ignore_ascii_case(filler))
+    });
+    if !follows_directly {
+        return None;
+    }
+    let number_len = text[start..]
+        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+        .unwrap_or(text.len() - start);
+    let after = text[start + number_len..].trim_start().to_ascii_lowercase();
+    // "a 10-share lot" states the lot size.
+    if ["-share", "share lot", "株単元", "株ロット"]
+        .iter()
+        .any(|lot| after.starts_with(lot))
+    {
+        return None;
+    }
+    let (value, currency, _) = extract_threshold_amount_and_unit(text)?;
+    let word = after
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    let unit = match word {
+        "pp" | "percentage" => Some("weight_pp"),
+        "percent" | "pct" => Some("pct_of_holding"),
+        "share" | "shares" | "sh" | "whole" => Some("shares"),
+        "lot" | "lots" => Some("lots"),
+        _ if after.starts_with("%ポイント") || after.starts_with("ポイント") => {
+            Some("weight_pp")
+        }
+        _ if after.starts_with('%') => Some("pct_of_holding"),
+        _ if after.starts_with('株') => Some("shares"),
+        _ if after.starts_with("単元") => Some("lots"),
+        _ => currency.map(|_| "cash"),
+    };
+    Some((value, unit))
+}
+
+/// The one size the user asks to look at, with its unit when they wrote one.
+fn parse_sizing_preview_value(norm: &str, lower: &str) -> Option<(f64, Option<&'static str>)> {
     // 1. Explicit English anchors: "Preview 9.80%", "Preview 2.9 pp", "Preview S$2,900", "Preview 29 shares", "Preview 3 lots"
     for anchor in ["preview ", "at ", "try "] {
-        if let Some(pos) = lower.find(anchor) {
-            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 32);
-            let tail_l = tail.to_ascii_lowercase();
-            // Skip "preview only" / "preview mode" (not a numeric size!)
-            if tail_l.starts_with("only") || tail_l.starts_with("mode") {
+        for (pos, _) in lower.match_indices(anchor) {
+            if lower[..pos].ends_with(|c: char| c.is_alphanumeric()) {
                 continue;
             }
-            let has_unit_hint = tail.contains('%')
-                || tail_l.contains("pp")
-                || tail_l.contains("share")
-                || tail_l.contains("lot")
-                || tail.contains('$')
-                || tail.contains('¥')
-                || tail.contains('€')
-                || tail.contains('£')
-                || tail_l.contains("sgd")
-                || tail_l.contains("usd")
-                || tail_l.contains("jpy")
-                || size_unit == "shares"
-                || size_unit == "lots"
-                || size_unit == "cash";
-            if has_unit_hint {
-                if let Some((v, _, _)) = extract_threshold_amount_and_unit(tail) {
-                    let valid = match size_unit {
-                        "pct_of_holding" | "weight_pp" => (0.0..=100.0).contains(&v),
-                        _ => v.is_finite() && v >= 0.0,
-                    };
-                    if valid {
-                        return Some(v);
-                    }
-                }
+            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 32);
+            if let Some(size) = parse_stated_size(tail) {
+                return Some(size);
             }
         }
     }
@@ -1645,20 +1717,18 @@ fn parse_sizing_preview_value(norm: &str, lower: &str, size_unit: &str) -> Optio
             pos + "プレビュー".len(),
             pos + "プレビュー".len() + 24,
         );
-        for slice in [before, after] {
-            if slice.contains('%')
-                || slice.contains("％")
-                || slice.contains("株")
-                || slice.contains("単元")
-                || slice.contains('$')
-                || slice.contains('¥')
-                || slice.to_ascii_lowercase().contains("pp")
-            {
-                if let Some((v, _, _)) = extract_threshold_amount_and_unit(slice) {
-                    if v.is_finite() && v >= 0.0 {
-                        return Some(v);
-                    }
-                }
+        let nearest_before = before
+            .rfind(|c: char| c.is_ascii_digit())
+            .map(|last| {
+                let is_number = |c: char| c.is_ascii_digit() || c == '.' || c == ',';
+                let number = before[..last].trim_end_matches(is_number);
+                let sign = |c: char| c.is_ascii_alphabetic() || "$¥￥€£".contains(c);
+                &before[number.trim_end_matches(sign).len()..]
+            })
+            .unwrap_or("");
+        for slice in [nearest_before, after] {
+            if let Some((v, Some(unit))) = parse_stated_size(slice) {
+                return Some((v, Some(unit)));
             }
         }
     }
@@ -1669,7 +1739,7 @@ fn parse_sizing_preview_value(norm: &str, lower: &str, size_unit: &str) -> Optio
             if tail.to_ascii_lowercase().contains("fail") {
                 if let Some(v) = extract_first_number(tail) {
                     if v.is_finite() && v >= 0.0 {
-                        return Some(v);
+                        return Some((v, None));
                     }
                 }
             }
@@ -1961,6 +2031,8 @@ pub fn parse_sizing_request(
         return None;
     }
 
+    let stated_preview = parse_sizing_preview_value(norm, lower);
+
     let size_unit = if lower.contains("percentage points of portfolio")
         || lower.contains("percentage points of weight")
         || lower.contains("percentage points of nav")
@@ -2001,7 +2073,9 @@ pub fn parse_sizing_request(
     {
         "cash"
     } else {
-        "pct_of_holding"
+        stated_preview
+            .and_then(|(_, unit)| unit)
+            .unwrap_or("pct_of_holding")
     };
 
     let (increment, invalid_increment_error) = match parse_sizing_increment(norm, lower, size_unit)
@@ -2079,8 +2153,18 @@ pub fn parse_sizing_request(
         || lower.contains("weight only research")
         || norm.contains("ウェイト専用リサーチ");
 
-    let locked_accounts = parse_locked_accounts(norm, lower);
-    let preview_size = parse_sizing_preview_value(norm, lower, size_unit);
+    let locked_accounts = parse_locked_accounts(lower);
+    // A number in another unit ("at S$650" while sizing in shares) is not the size to preview.
+    let preview_size = stated_preview
+        .filter(|(v, unit)| match unit {
+            Some("pct_of_holding") if size_unit == "weight_pp" => *v <= 100.0,
+            Some(unit) => {
+                *unit == size_unit
+                    && (!matches!(size_unit, "pct_of_holding" | "weight_pp") || *v <= 100.0)
+            }
+            None => matches!(size_unit, "shares" | "lots" | "cash"),
+        })
+        .map(|(v, _)| v);
 
     let ticker = tickers
         .iter()
@@ -3891,6 +3975,80 @@ pub fn parse_analysis_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sizing(prompt: &str) -> PositionSizingRequest {
+        let norm = normalize_prompt_text(prompt);
+        parse_sizing_request(&norm, &norm.to_lowercase(), &[], true)
+            .unwrap_or_else(|| panic!("not a sizing question: {prompt}"))
+    }
+
+    #[test]
+    fn a_limit_or_a_step_is_not_mistaken_for_the_size_to_preview() {
+        for (prompt, unit, preview) in [
+            (
+                "How many shares must I trim to protect at least S$650 after fees?",
+                "shares",
+                None,
+            ),
+            (
+                "What trim size in increments of 0.05% meets both limits?",
+                "pct_of_holding",
+                None,
+            ),
+            (
+                "Preview the smallest change that costs at most S$300",
+                "pct_of_holding",
+                None,
+            ),
+            ("Preview 29 shares", "shares", Some(29.0)),
+            ("Preview PLTR trim of 29 shares", "shares", Some(29.0)),
+            ("Preview 9.80%", "pct_of_holding", Some(9.8)),
+            ("Preview 2.9 pp", "weight_pp", Some(2.9)),
+            ("Preview S$2,900", "cash", Some(2900.0)),
+            (
+                "How many shares meet both limits? Try 28.",
+                "shares",
+                Some(28.0),
+            ),
+            (
+                "What trim size meets both limits at 9.8%?",
+                "pct_of_holding",
+                Some(9.8),
+            ),
+            ("最小サイズは？29株をプレビュー", "shares", Some(29.0)),
+        ] {
+            let req = sizing(prompt);
+            assert_eq!(
+                (req.size_unit.as_str(), req.preview_size),
+                (unit, preview),
+                "{prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_accounts_named_with_the_lock_are_locked() {
+        for (rest, locked) in [
+            ("Lock Account A and trim from Account B.", vec!["Account A"]),
+            ("Trim from Account B, lock Account A.", vec!["Account A"]),
+            (
+                "Lock Account A and Account B.",
+                vec!["Account A", "Account B"],
+            ),
+            (
+                "Don't trim from Account B, keep Account A locked.",
+                vec!["Account A", "Account B"],
+            ),
+            ("Keep my retirement account locked.", vec!["retirement"]),
+            ("Lock my IRA.", vec!["retirement"]),
+            ("Lock this aspirational Akira portfolio.", vec![]),
+            ("退職口座はロックして、NISAから削減。", vec!["retirement"]),
+            ("退職口座、NISAはロック。", vec!["retirement", "nisa"]),
+        ] {
+            let req = sizing(&format!("How many shares meet both limits? {rest}"));
+            assert_eq!(req.locked_accounts, locked, "{rest}");
+        }
+    }
 
     #[test]
     fn parses_exact_native_units_for_usdjpy_and_tnx_edits() {

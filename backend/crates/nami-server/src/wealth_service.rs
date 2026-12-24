@@ -75,6 +75,8 @@ pub struct ResolvedSelection {
     pub excluded_snapshot_note: Option<String>,
     /// Group members that no longer exist, so the group total leaves them out.
     pub missing_member_count: usize,
+    /// One line per snapshot holding restated for splits after the snapshot date.
+    pub split_notes: Vec<String>,
 }
 
 fn filter_requires_mtm(expr: &TagFilterExpr) -> bool {
@@ -731,6 +733,7 @@ pub async fn resolve_selector(
                     now,
                 ),
                 lineage_note: None,
+                units_recorded_on: None,
             })
             .collect();
         return Ok(ResolvedSelection {
@@ -755,6 +758,7 @@ pub async fn resolve_selector(
             excluded_snapshot_balance_count: 0,
             excluded_snapshot_note: None,
             missing_member_count: 0,
+            split_notes: Vec::new(),
         });
     } else if let Some(pkey) = portfolio_key {
         if let Some(rest) = pkey.strip_prefix("saved:") {
@@ -791,6 +795,7 @@ pub async fn resolve_selector(
                     now,
                 ),
                 lineage_note: None,
+                units_recorded_on: None,
             })
             .collect();
         return Ok(ResolvedSelection {
@@ -815,6 +820,7 @@ pub async fn resolve_selector(
             excluded_snapshot_balance_count: 0,
             excluded_snapshot_note: None,
             missing_member_count: 0,
+            split_notes: Vec::new(),
         });
     } else if selector.tag_filter.is_some() || !selector.position_ids.is_empty() {
         scope_kind = "tag_filter".to_string();
@@ -1037,8 +1043,10 @@ pub async fn resolve_selector(
     let mut included_source_pids: HashSet<String> = HashSet::new();
     let mut holdings_snapshot_id: Option<String> = None;
     let mut holdings_as_of_date: Option<String> = None;
+    let mut split_notes: Vec<String> = Vec::new();
 
     for pf in &candidate_portfolios {
+        let mut snapshot_units_recorded_on: Option<NaiveDate> = None;
         // Optional snapshot override: fail closed with 404 if caller explicitly requested a snapshot_id not found!
         let positions: Vec<PositionRecord> = if let Some(ref snap_id) = selector.snapshot_id {
             let snap = state
@@ -1054,7 +1062,8 @@ pub async fn resolve_selector(
                 })?;
             holdings_snapshot_id = Some(snap.id.clone());
             holdings_as_of_date = Some(snap.as_of_date.format("%Y-%m-%d").to_string());
-            if !snap.positions.is_empty() {
+            snapshot_units_recorded_on = nami_data::units_recorded_on(&snap);
+            let mut recorded: Vec<PositionRecord> = if !snap.positions.is_empty() {
                 snap.positions
             } else if let Some(ref qtys) = snap.position_quantities {
                 qtys.iter()
@@ -1085,7 +1094,19 @@ pub async fn resolve_selector(
                         )
                     })
                     .collect()
+            };
+            if snapshot_units_recorded_on.is_none() {
+                split_notes.extend(
+                    nami_data::restate_for_splits(
+                        &mut recorded,
+                        snap.as_of_date,
+                        state.deps.market.as_ref(),
+                    )
+                    .await
+                    .map_err(map_free_engine_error)?,
+                );
             }
+            recorded
         } else {
             effective_positions_for_portfolio(pf)
         };
@@ -1132,6 +1153,11 @@ pub async fn resolve_selector(
                 portfolio_id: pf.id.clone(),
                 portfolio_name: pf.name.clone(),
                 portfolio_tags: pf.tags.clone(),
+                units_recorded_on: if selector.snapshot_id.is_some() {
+                    snapshot_units_recorded_on
+                } else {
+                    Some(pos.updated_at.date_naive())
+                },
                 position: pos,
                 lineage_note: None,
             });
@@ -1208,6 +1234,7 @@ pub async fn resolve_selector(
                 portfolio_id: snap.id.clone(),
                 portfolio_name: snap.name.clone(),
                 portfolio_tags: snap.tags.clone(),
+                units_recorded_on: Some(pos.updated_at.date_naive()),
                 position: pos,
                 lineage_note: Some(format!(
                     "Unique balance retained once from reference snapshot '{}' (source-linked holdings deduplicated by lineage).",
@@ -1269,6 +1296,7 @@ pub async fn resolve_selector(
                     portfolio_id: pf.id.clone(),
                     portfolio_name: pf.name.clone(),
                     portfolio_tags: pf.tags.clone(),
+                    units_recorded_on: Some(pos.updated_at.date_naive()),
                     position: pos,
                     lineage_note: None,
                 });
@@ -1376,6 +1404,7 @@ pub async fn resolve_selector(
             Some(excluded_snapshot_notes.join(" "))
         },
         missing_member_count,
+        split_notes,
     })
 }
 
@@ -1485,6 +1514,7 @@ pub async fn evaluate_selector_mtm_with_nav(
     .map_err(map_free_engine_error)?;
 
     disclose_left_out_balances(&resolved, &mut val);
+    val.warnings.extend(resolved.split_notes.iter().cloned());
 
     // If the tag filter contained MTM/weight predicates (MinMarketValue/MaxMarketValue/MinWeight/MaxWeight),
     // evaluate those predicates against the real MTM valuation and recompute cleanly on the filtered slice.
@@ -1524,6 +1554,9 @@ pub async fn evaluate_selector_mtm_with_nav(
         .await
         .map_err(map_free_engine_error)?;
         disclose_left_out_balances(&resolved, &mut filtered_val);
+        filtered_val
+            .warnings
+            .extend(resolved.split_notes.iter().cloned());
         return Ok((resolved, filtered_val));
     }
 
@@ -3235,19 +3268,17 @@ pub async fn run_wealth_optimization(
         let as_of = resolved.as_of_date.unwrap_or_else(latest_market_date);
         let start = as_of - chrono::Duration::days(14);
         let end = as_of + chrono::Duration::days(1);
-        if let Ok(mat) = state
-            .deps
-            .market
+        let market = state.deps.market.as_ref();
+        let prices = market
             .fetch_daily_prices(&fetch_quote_tickers, Some(start), Some(end), None, false)
-            .await
-        {
+            .await;
+        let quote_units = nami_data::resolve_quote_units(&fetch_quote_tickers, market).await;
+        if let (Ok(mat), Ok(quote_units)) = (prices, quote_units) {
             let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied();
             for tk in &fetch_quote_tickers {
                 if let Some(vals) = mat.col_values(tk) {
                     if let Some(px) = vals.into_iter().rev().find(|v| v.is_finite() && *v > 0.0) {
-                        // Resolve ticker -> quote currency -> major currency (e.g., GLD -> USD, 7203.T -> JPY)
-                        let quote_ccy = nami_data::fx::currency_for_ticker(tk);
-                        let (ccy, minor_scale) = nami_data::fx::minor_unit_scale(quote_ccy);
+                        let (ccy, minor_scale) = nami_data::fx::minor_unit_scale(&quote_units[tk]);
                         let fx_opt = if ccy.eq_ignore_ascii_case(&val.reporting_currency) {
                             Some(1.0)
                         } else {
@@ -3258,10 +3289,9 @@ pub async fn run_wealth_optimization(
                         };
                         let scaled_px = px * minor_scale;
                         if let Some(existing) = quotes.get_mut(tk) {
+                            existing.currency = ccy.to_string();
                             existing.mark_price_local = Some(scaled_px);
-                            if existing.fx_rate_to_reporting.is_none() {
-                                existing.fx_rate_to_reporting = fx_opt;
-                            }
+                            existing.fx_rate_to_reporting = fx_opt;
                         } else {
                             quotes.insert(
                                 tk.clone(),
@@ -3628,6 +3658,7 @@ impl WhatIfBook<'_> {
             portfolio_tags: vec!["what-if".to_string()],
             position,
             lineage_note: None,
+            units_recorded_on: None,
         }
     }
 
@@ -4075,7 +4106,12 @@ pub async fn simulate_what_if_actions(
                                 ..RiskProxyConfig::default()
                             });
                         }
-                        position.manual_price = Some((px * (1.0 + pct_change)).max(0.0));
+                        let unit_scale = vp
+                            .manual_price_unit
+                            .as_deref()
+                            .map_or(1.0, |unit| nami_data::fx::minor_unit_scale(unit).1);
+                        position.manual_price =
+                            Some((px * (1.0 + pct_change) / unit_scale).max(0.0));
                         position.valuation_method = ValuationMethod::ManualPrice;
                     } else if let Some(mv) = vp.local_market_value {
                         position.manual_market_value = Some((mv * (1.0 + pct_change)).max(0.0));
@@ -4878,6 +4914,7 @@ async fn plan_household_migration(
             portfolio_tags: Vec::new(),
             position: pos.clone(),
             lineage_note: None,
+            units_recorded_on: None,
         })
         .collect();
     let unique_items: Vec<PositionContext> = extracted_unique_positions
@@ -4888,6 +4925,7 @@ async fn plan_household_migration(
             portfolio_tags: Vec::new(),
             position: pos.clone(),
             lineage_note: None,
+            units_recorded_on: None,
         })
         .collect();
     let mut naive_items = source_items.clone();
@@ -4899,6 +4937,7 @@ async fn plan_household_migration(
                 portfolio_tags: snap.tags.clone(),
                 position: pos,
                 lineage_note: None,
+                units_recorded_on: None,
             });
         }
     }

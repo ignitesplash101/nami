@@ -76,7 +76,7 @@
 | 類似イベントの `[min, max]` を超えるショック | 観測件数 `count ≥ 3` のときに照合 | 情報表示の診断（`outside_analog_range`） |
 | 個別（ペリフェリー）ショック上限 | `|pᵢ| ≤ 0.75`、保有銘柄のみ許可（`CASH`不可） | ブロッキング（1回修正再試行→失敗） |
 | 銘柄別の回帰履歴下限 | 各銘柄に欠損なし `40` 週以上の週次リターンが必要 | ブロッキング（HTTP 422） |
-| 時価評価（MTM）の鮮度 | 基準日以前の直近生終値およびFXが `7` 暦日以内 | ブロッキング（HTTP 503 フェイルクローズ） |
+| 時価評価（MTM）の鮮度 | 基準日以前の直近終値およびFXが `7` 暦日以内 | ブロッキング（HTTP 503 フェイルクローズ） |
 | 回帰フィット低下の警告 | 標本内 `R² < 0.30` または `(n − 1) / (p_eff + 1) < 3` | 注意喚起（アドバイザリー診断） |
 | 大幅個別ショック / −100%超損失 | `|pᵢ| > 0.35`、個別寄与が支配的、または `rᵢ < −1.0` | 注意喚起（アドバイザリー診断） |
 
@@ -458,14 +458,14 @@ scenario_text.strip().lower()
 
 - **想定ドル表示（全ユーザー）**：結果ツールバーにポートフォリオ金額（NAV）を入力すると、線形モデルにより `項目 × NAV` をブラウザ上で即時ドル換算します（再計算・再課金なし）。
 - **無料 T-1 為替レートによる多通貨（USD / JPY / EUR / GBP / SGD / HKD）・円建て（JPY）ストレス表示**：ナビゲーションバー常設の通貨切替タブ（`$ USD` / `¥ JPY` / `€ EUR` / `£ GBP` / `S$ SGD` / `HK$ HKD`）で通貨を選ぶと、直近営業日終値（T-1）の無料為替レート（`USDJPY=X` / `EURUSD=X` / `GBPUSD=X`、`USDSGD=X`、`USDHKD=X`、市場データから取得・日付別キャッシュ・フェイルクローズ設計）を用いて、見出しP&L・ストレス後NAV・ドライバー図・銘柄別評価表・ポートフォリオ分析・比較・What-If・ティアシートまで一貫して換算表示します。使用レートと基準日はツールバーに明示され、取得不能な通貨は自動的に無効化され推測値で補完することはありません。
-- **株数ベース時価評価（管理者・MTM）**：各銘柄の株数を入力すると、基準日以前の直近生終値（未調整終値）および対応する為替レート（7暦日以内の鮮度チェック付き）で USD 時価を算出し、時価加重ウェイトを導出します。価格または為替が欠損・陳腐化している場合はフェイルクローズ（HTTP 503）で停止します。
+- **株数ベース時価評価（管理者・MTM）**：各銘柄の株数を入力すると、基準日以前の直近終値（配当は未調整、株式分割は現在の株数基準に調整済み）および対応する為替レート（7暦日以内の鮮度チェック付き）で USD 時価を算出し、時価加重ウェイトを導出します。価格または為替が欠損・陳腐化している場合はフェイルクローズ（HTTP 503）で停止します。
 
 ---
 
 <!-- slug: calibration-evidence -->
 ## 較正・検証エビデンス
 
-ライブLLMの意味的評価スナップショットは [`docs/backtest_results.md`](backtest_results.md)、LLM不使用のエンジン再現検証（全イベント×サンプルポートフォリオ、MAE 3.25%・相関 r 0.976）は [`docs/engine-replay-validation.md`](engine-replay-validation.md)、過去日付ケーススタディは [`docs/backdated-case-studies.md`](backdated-case-studies.md)、Phase 42 の共分散補完・ショック較正研究は [`docs/completion-study.md`](completion-study.md) および [`docs/shock-calibration.md`](shock-calibration.md) に記録されています。
+ライブLLMの意味的評価スナップショットは [`docs/backtest_results.md`](backtest_results.md)、LLM不使用のエンジン再現検証（全イベント×サンプルポートフォリオ。現行エンジンの2026年12月24日の計測では88組で MAE 2.86%・相関 r 0.98。2026年7月の旧エンジンの結果も過去の記録として掲載）は [`docs/engine-replay-validation.md`](engine-replay-validation.md)、過去日付ケーススタディは [`docs/backdated-case-studies.md`](backdated-case-studies.md)、Phase 42 の共分散補完・ショック較正研究は [`docs/completion-study.md`](completion-study.md) および [`docs/shock-calibration.md`](shock-calibration.md) に記録されています。
 
 ---
 

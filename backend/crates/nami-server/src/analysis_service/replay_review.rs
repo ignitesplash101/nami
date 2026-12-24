@@ -525,6 +525,63 @@ pub(super) fn parse_note_f64_service(notes: &str, prefix: &str) -> Option<f64> {
     tok.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Shares of one ticker held in one account and tax wrapper, whatever the number of lots.
+pub(super) struct AccountHolding<'a> {
+    pub label: String,
+    pub first: &'a PositionRecord,
+    pub quantity: f64,
+    /// Terms recorded in the position notes, when any lot has them.
+    pub locked: Option<f64>,
+    pub step: Option<f64>,
+}
+
+pub(super) fn holdings_by_account<'a>(
+    positions: impl Iterator<Item = &'a PositionRecord>,
+) -> std::result::Result<Vec<AccountHolding<'a>>, ApiError> {
+    let same_wrapper = |a: &PositionRecord, b: &PositionRecord| {
+        a.tax_wrapper.as_deref().map(str::to_ascii_lowercase)
+            == b.tax_wrapper.as_deref().map(str::to_ascii_lowercase)
+    };
+    let mut out: Vec<AccountHolding> = Vec::new();
+    for p in positions {
+        let label = p
+            .account
+            .clone()
+            .or_else(|| p.brokerage.clone())
+            .unwrap_or_else(|| p.position_id.clone());
+        let quantity = p.quantity.abs();
+        let locked =
+            parse_note_f64_service(&p.notes, "locked_shares=").map(|v| v.clamp(0.0, quantity));
+        let step = parse_note_f64_service(&p.notes, "step_shares=").map(|v| v.max(1e-6));
+        if let Some(row) = out
+            .iter_mut()
+            .find(|r| r.label.eq_ignore_ascii_case(&label) && same_wrapper(r.first, p))
+        {
+            row.quantity += quantity;
+            row.locked = match (row.locked, locked) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => a.or(b),
+            };
+            row.step = match (row.step, step) {
+                (Some(a), Some(b)) => Some(
+                    crate::analysis_sizing::intersect_step_and_lot(a, b)
+                        .map_err(ApiError::unprocessable)?,
+                ),
+                (a, b) => a.or(b),
+            };
+        } else {
+            out.push(AccountHolding {
+                label,
+                first: p,
+                quantity,
+                locked,
+                step,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Read-only inspection of per-account holdings, locked/unlocked shares, post-fee cash/NAV,
 /// and optional feasibility check for an additional hypothetical trim (creates 0 runs, $0).
 pub(super) fn build_account_inventory_answer(
@@ -533,7 +590,7 @@ pub(super) fn build_account_inventory_answer(
     extra_trim_shares: Option<f64>,
     disp_ccy: &str,
     lang: &str,
-) -> (String, Vec<TraceableFact>) {
+) -> std::result::Result<(String, Vec<TraceableFact>), ApiError> {
     let prov = run.sizing_provenance();
     let target_ticker = requested_ticker
         .map(|s| s.trim().to_ascii_uppercase())
@@ -564,17 +621,14 @@ pub(super) fn build_account_inventory_answer(
     }
 
     let mut rows: Vec<AcctInvRow> = Vec::new();
-    let pos_matches: Vec<&PositionRecord> = run
-        .resolved_positions
-        .iter()
-        .filter(|p| {
-            p.ticker.eq_ignore_ascii_case(&target_ticker)
-                && !matches!(
-                    p.input_mode,
-                    PositionInputMode::Weight | PositionInputMode::MonetaryBalance
-                )
-        })
-        .collect();
+    let holdings = holdings_by_account(run.resolved_positions.iter().filter(|p| {
+        p.ticker.eq_ignore_ascii_case(&target_ticker)
+            && p.quantity >= 0.0
+            && !matches!(
+                p.input_mode,
+                PositionInputMode::Weight | PositionInputMode::MonetaryBalance
+            )
+    }))?;
 
     // Strictly bind provenance to `target_ticker` so an absent ticker NEVER inherits
     // another ticker's (e.g. PLTR's) account legs or fee summary!
@@ -582,14 +636,9 @@ pub(super) fn build_account_inventory_answer(
         .as_ref()
         .is_some_and(|pr| pr.ticker.eq_ignore_ascii_case(&target_ticker));
 
-    if !pos_matches.is_empty() {
-        for p in pos_matches {
-            let lbl = p
-                .account
-                .clone()
-                .or_else(|| p.brokerage.clone())
-                .unwrap_or_else(|| p.position_id.clone());
-            let ending = p.quantity.max(0.0);
+    if !holdings.is_empty() {
+        for holding in holdings {
+            let (p, lbl, ending) = (holding.first, holding.label, holding.quantity);
             let leg_opt = if prov_matches_target {
                 prov.as_ref().and_then(|pr| {
                     pr.account_legs.iter().find(|l| {
@@ -600,17 +649,24 @@ pub(super) fn build_account_inventory_answer(
                             (Some(pi), Some(li)) => pi == li,
                             _ => true,
                         };
-                        acct_ok && inst_ok
+                        let wrapper_ok = match (p.tax_wrapper.as_deref(), l.tax_wrapper.as_deref())
+                        {
+                            (Some(pw), Some(lw)) => pw.eq_ignore_ascii_case(lw),
+                            _ => true,
+                        };
+                        acct_ok && inst_ok && wrapper_ok
                     })
                 })
             } else {
                 None
             };
-            let locked = parse_note_f64_service(&p.notes, "locked_shares=")
+            let locked = holding
+                .locked
                 .or_else(|| leg_opt.map(|l| l.locked_shares))
                 .unwrap_or(0.0)
                 .clamp(0.0, ending);
-            let step = parse_note_f64_service(&p.notes, "step_shares=")
+            let step = holding
+                .step
                 .or_else(|| leg_opt.map(|l| l.step_shares))
                 .unwrap_or(1.0)
                 .max(1e-6);
@@ -738,7 +794,7 @@ pub(super) fn build_account_inventory_answer(
                 "No per-account share inventory is attached to this run (weight-only hypothetical book; 0 new runs, $0)."
             });
         }
-        return (md, facts);
+        return Ok((md, facts));
     }
 
     let fmt_sh = |v: f64| {
@@ -1129,5 +1185,5 @@ pub(super) fn build_account_inventory_answer(
         });
     }
 
-    (md, facts)
+    Ok((md, facts))
 }

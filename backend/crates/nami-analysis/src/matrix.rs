@@ -2737,21 +2737,22 @@ fn evaluate_threshold_rules(
 
         // Resolve target market columns explicitly from `market_col_keys`, `market_run_ids`, or `market_role`.
         let mut target_col_indices: Vec<usize> = Vec::new();
+        let mut absent_markets: Vec<&str> = Vec::new();
         for ck in &rule.market_col_keys {
-            if let Some(ci) = cols.iter().position(|c| &c.key == ck) {
-                if !target_col_indices.contains(&ci) {
-                    target_col_indices.push(ci);
-                }
+            match cols.iter().position(|c| &c.key == ck) {
+                Some(ci) if target_col_indices.contains(&ci) => {}
+                Some(ci) => target_col_indices.push(ci),
+                None => absent_markets.push(ck),
             }
         }
         for rid in &rule.market_run_ids {
-            for ((_, ci), r) in grid {
-                if &r.run_id == rid && !target_col_indices.contains(ci) {
-                    target_col_indices.push(*ci);
-                }
+            match grid.iter().find(|(_, r)| &r.run_id == rid) {
+                Some(((_, ci), _)) if target_col_indices.contains(ci) => {}
+                Some(((_, ci), _)) => target_col_indices.push(*ci),
+                None => absent_markets.push(rid),
             }
         }
-        if target_col_indices.is_empty() {
+        if target_col_indices.is_empty() && absent_markets.is_empty() {
             let role = rule.market_role.as_deref().unwrap_or("");
             for ci in 0..cols.len() {
                 let col_runs: Vec<&AnalysisRunRecord> = (0..rows.len())
@@ -2770,7 +2771,16 @@ fn evaluate_threshold_rules(
             }
         }
 
-        if target_col_indices.is_empty() {
+        let unmatched: Vec<Option<&str>> = if absent_markets.is_empty() {
+            target_col_indices
+                .is_empty()
+                .then_some(None)
+                .into_iter()
+                .collect()
+        } else {
+            absent_markets.into_iter().map(Some).collect()
+        };
+        for absent in unmatched {
             checks.push(ComparisonThresholdCheck {
                 rule_id: rule.rule_id.clone(),
                 label: rule.label.clone(),
@@ -2798,14 +2808,18 @@ fn evaluate_threshold_rules(
                 observed_display: "—".to_string(),
                 threshold_display: format_threshold_val(Some(eff_threshold), &rule.unit, ccy),
                 margin_display: "—".to_string(),
-                missing_reason: Some(if lang == "ja" {
-                    "選択されたケースに対象市場が含まれていません。".to_string()
-                } else {
-                    "No matching market was found in the selected cases.".to_string()
+                missing_reason: Some(match (absent, lang) {
+                    (Some(id), "ja") => {
+                        format!("このルールが指定する市場「{id}」が選択されたケースに含まれていません。")
+                    }
+                    (Some(id), _) => {
+                        format!("The market '{id}' named by this rule is not in the selected cases.")
+                    }
+                    (None, "ja") => "選択されたケースに対象市場が含まれていません。".to_string(),
+                    (None, _) => "No matching market was found in the selected cases.".to_string(),
                 }),
                 formula: None,
             });
-            continue;
         }
 
         for ci in target_col_indices {

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,13 +7,13 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Utc};
 use chrono_tz::Tz;
 use futures_util::stream::{self, StreamExt};
 use rand::Rng;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use nami_core::errors::{NamiError, Result};
 use nami_core::hashing::market_cache_key;
 use nami_core::matrix::{CachedTimeSeries, TimeSeriesMatrix};
-use nami_core::traits::{JsonCache, MarketDataProvider};
+use nami_core::traits::{JsonCache, MarketDataProvider, SplitEvent};
 
 use crate::percent_encode_component;
 
@@ -23,6 +23,7 @@ pub const MARKET_CACHE_PREFIX: &str = "market_data";
 pub const MARKET_CACHE_TTL_HOURS: u64 = 24;
 pub const YF_DOWNLOAD_TIMEOUT_SECONDS: u64 = 30;
 pub const YF_CONCURRENCY_PERMITS: usize = 4;
+const INSTRUMENT_FACTS_INTERVAL: &str = "facts";
 
 const YAHOO_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const YF_RETRY_DELAYS_MS: &[u64] = &[600, 1600];
@@ -117,6 +118,21 @@ struct ChartResult {
     meta: ChartMeta,
     timestamp: Option<Vec<i64>>,
     indicators: Option<ChartIndicators>,
+    #[serde(default)]
+    events: Option<ChartEvents>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChartEvents {
+    #[serde(default)]
+    splits: BTreeMap<String, ChartSplit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChartSplit {
+    date: i64,
+    numerator: f64,
+    denominator: f64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -124,6 +140,7 @@ struct ChartMeta {
     #[serde(rename = "exchangeTimezoneName")]
     exchange_timezone_name: Option<String>,
     gmtoffset: Option<i32>,
+    currency: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +164,54 @@ enum SymbolOutcome {
     Series(BTreeMap<NaiveDate, f64>),
     PermanentEmpty,
     TransientError(String),
+}
+
+/// What the provider reports about an instrument besides its closes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct InstrumentFacts {
+    #[serde(default)]
+    quote_currency: Option<String>,
+    #[serde(default)]
+    splits: Vec<SplitEvent>,
+}
+
+impl InstrumentFacts {
+    fn from_chart(chart: &ChartResult) -> Self {
+        let mut splits: Vec<SplitEvent> = chart
+            .events
+            .iter()
+            .flat_map(|e| e.splits.values())
+            .filter(|s| {
+                s.numerator.is_finite()
+                    && s.denominator.is_finite()
+                    && s.numerator > 0.0
+                    && s.denominator > 0.0
+            })
+            .filter_map(|s| {
+                Some(SplitEvent {
+                    date: timestamp_to_local_date(s.date, &chart.meta)?,
+                    numerator: s.numerator,
+                    denominator: s.denominator,
+                })
+            })
+            .collect();
+        splits.sort_by_key(|s| s.date);
+        Self {
+            quote_currency: chart.quote_currency(),
+            splits,
+        }
+    }
+}
+
+impl ChartResult {
+    fn quote_currency(&self) -> Option<String> {
+        self.meta
+            .currency
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+    }
 }
 
 fn timestamp_to_local_date(ts: i64, meta: &ChartMeta) -> Option<NaiveDate> {
@@ -174,35 +239,33 @@ fn normalize_bar_date(d: NaiveDate, interval: &str) -> NaiveDate {
     }
 }
 
-fn parse_chart_series(
-    body: &str,
-    interval: &str,
-    end: Option<NaiveDate>,
-    auto_adjust: bool,
-) -> SymbolOutcome {
-    let envelope: ChartEnvelope = match serde_json::from_str(body) {
-        Ok(e) => e,
-        Err(err) => {
-            return SymbolOutcome::TransientError(format!("invalid chart JSON response: {err}"));
-        }
-    };
+/// `Ok(None)` when the provider has nothing for the symbol, `Err` when a retry may help.
+fn parse_chart(body: &str) -> std::result::Result<Option<ChartResult>, String> {
+    let envelope: ChartEnvelope =
+        serde_json::from_str(body).map_err(|err| format!("invalid chart JSON response: {err}"))?;
 
     if let Some(err) = envelope.chart.error {
         let code = err.code.unwrap_or_default();
         let desc = err.description.unwrap_or_default();
         let combined = format!("{code}: {desc}");
         if is_transient_error_text(&combined) {
-            return SymbolOutcome::TransientError(combined);
+            return Err(combined);
         }
-        return SymbolOutcome::PermanentEmpty;
+        return Ok(None);
     }
 
-    let Some(results) = envelope.chart.result else {
-        return SymbolOutcome::PermanentEmpty;
-    };
-    let Some(first) = results.into_iter().next() else {
-        return SymbolOutcome::PermanentEmpty;
-    };
+    Ok(envelope
+        .chart
+        .result
+        .and_then(|results| results.into_iter().next()))
+}
+
+fn chart_series(
+    first: ChartResult,
+    interval: &str,
+    end: Option<NaiveDate>,
+    auto_adjust: bool,
+) -> SymbolOutcome {
     let Some(timestamps) = first.timestamp else {
         return SymbolOutcome::PermanentEmpty;
     };
@@ -360,6 +423,8 @@ pub struct YahooMarketData {
     base_url: String,
     retry_delays_ms: Vec<u64>,
     jitter_max_ms: u64,
+    quote_currencies: Mutex<HashMap<String, Option<String>>>,
+    instrument_facts: Mutex<HashMap<String, (NaiveDate, InstrumentFacts)>>,
 }
 
 struct FetchPricesParams<'a> {
@@ -405,6 +470,8 @@ impl YahooMarketData {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             retry_delays_ms: YF_RETRY_DELAYS_MS.to_vec(),
             jitter_max_ms: YF_JITTER_MAX_MS,
+            quote_currencies: Mutex::new(HashMap::new()),
+            instrument_facts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -424,8 +491,33 @@ impl YahooMarketData {
         end: Option<NaiveDate>,
         auto_adjust: bool,
     ) -> SymbolOutcome {
+        match self.fetch_chart(symbol, period1, period2, interval).await {
+            Ok(Some(chart)) => {
+                self.note_quote_currency(symbol, chart.quote_currency());
+                chart_series(chart, interval, end, auto_adjust)
+            }
+            Ok(None) => SymbolOutcome::PermanentEmpty,
+            Err(msg) => SymbolOutcome::TransientError(msg),
+        }
+    }
+
+    fn note_quote_currency(&self, symbol: &str, currency: Option<String>) {
+        self.quote_currencies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(symbol.to_string(), currency);
+    }
+
+    /// `Ok(None)` when the provider has nothing for the symbol, `Err` when a retry may help.
+    async fn fetch_chart(
+        &self,
+        symbol: &str,
+        period1: i64,
+        period2: i64,
+        interval: &str,
+    ) -> std::result::Result<Option<ChartResult>, String> {
         if nami_core::portfolio::validate_ticker_symbol(symbol).is_err() {
-            return SymbolOutcome::PermanentEmpty;
+            return Ok(None);
         }
         let encoded = percent_encode_component(symbol);
         let bases: Vec<&str> = if self.base_url == DEFAULT_YAHOO_BASE_URL {
@@ -443,7 +535,7 @@ impl YahooMarketData {
 
             let _permit = match process_download_semaphore().acquire().await {
                 Ok(p) => p,
-                Err(e) => return SymbolOutcome::TransientError(format!("semaphore error: {e}")),
+                Err(e) => return Err(format!("semaphore error: {e}")),
             };
 
             let resp = match self
@@ -459,13 +551,13 @@ impl YahooMarketData {
                     if idx + 1 < bases.len() {
                         continue;
                     }
-                    return SymbolOutcome::TransientError(last_transient);
+                    return Err(last_transient);
                 }
             };
 
             let status = resp.status();
             if status == reqwest::StatusCode::NOT_FOUND {
-                return SymbolOutcome::PermanentEmpty;
+                return Ok(None);
             }
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 let retry_after = resp
@@ -479,7 +571,7 @@ impl YahooMarketData {
                 if idx + 1 < bases.len() {
                     continue;
                 }
-                return SymbolOutcome::TransientError(last_transient);
+                return Err(last_transient);
             }
             if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
@@ -494,14 +586,14 @@ impl YahooMarketData {
                 if idx + 1 < bases.len() {
                     continue;
                 }
-                return SymbolOutcome::TransientError(last_transient);
+                return Err(last_transient);
             }
             if status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
                 last_transient = format!("HTTP {} for {symbol}", status.as_u16());
                 if idx + 1 < bases.len() {
                     continue;
                 }
-                return SymbolOutcome::TransientError(last_transient);
+                return Err(last_transient);
             }
 
             let body = match crate::read_text_limited(resp, crate::MAX_HTTP_BODY_BYTES).await {
@@ -511,7 +603,7 @@ impl YahooMarketData {
                     if idx + 1 < bases.len() {
                         continue;
                     }
-                    return SymbolOutcome::TransientError(last_transient);
+                    return Err(last_transient);
                 }
             };
 
@@ -521,15 +613,118 @@ impl YahooMarketData {
                     if idx + 1 < bases.len() {
                         continue;
                     }
-                    return SymbolOutcome::TransientError(last_transient);
+                    return Err(last_transient);
                 }
-                return SymbolOutcome::PermanentEmpty;
+                return Ok(None);
             }
 
-            return parse_chart_series(&body, interval, end, auto_adjust);
+            return parse_chart(&body);
         }
 
-        SymbolOutcome::TransientError(last_transient)
+        Err(last_transient)
+    }
+
+    async fn retry_pause(&self, delay_base_ms: u64) {
+        let jitter_ms = if self.jitter_max_ms > 0 {
+            rand::thread_rng().gen_range(0..=self.jitter_max_ms)
+        } else {
+            0
+        };
+        let sleep_ms = delay_base_ms + jitter_ms;
+        if sleep_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        }
+    }
+
+    /// Quote currency and full split history of one symbol, looked up once per market date.
+    /// `None` when the provider could not be reached.
+    ///
+    /// Splits after the latest closed session are left out: prices cached under that session
+    /// date still count in the old shares until the date rolls.
+    async fn instrument_facts(&self, symbol: &str) -> Option<InstrumentFacts> {
+        let anchor = nami_core::calendar::latest_market_date();
+        let memoized = self
+            .instrument_facts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(symbol)
+            .filter(|(date, _)| *date == anchor)
+            .map(|(_, facts)| facts.clone());
+        if memoized.is_some() {
+            return memoized;
+        }
+
+        let cache_key = market_cache_key(
+            &[symbol.to_string()],
+            INSTRUMENT_FACTS_INTERVAL,
+            None,
+            Some(anchor),
+            true,
+        );
+        let mut cached = None;
+        if let Some(ref cache) = self.cache {
+            if let Ok(Some(val)) = cache.get_json(&cache_key, self.cache_ttl_hours).await {
+                cached = serde_json::from_value::<InstrumentFacts>(val).ok();
+            }
+        }
+        let facts = match cached {
+            Some(facts) => facts,
+            None => {
+                let facts = self.fetch_instrument_facts(symbol, anchor).await?;
+                if let Some(ref cache) = self.cache {
+                    if let Ok(val) = serde_json::to_value(&facts) {
+                        let _ = cache.put_json(&cache_key, &val).await;
+                    }
+                }
+                facts
+            }
+        };
+        self.note_quote_currency(symbol, facts.quote_currency.clone());
+        self.instrument_facts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(symbol.to_string(), (anchor, facts.clone()));
+        Some(facts)
+    }
+
+    async fn fetch_instrument_facts(
+        &self,
+        symbol: &str,
+        anchor: NaiveDate,
+    ) -> Option<InstrumentFacts> {
+        let mut delays = self.retry_delays_ms.iter();
+        loop {
+            // Quarterly bars keep the response small; split events carry their exact date.
+            match self
+                .fetch_chart(symbol, 0, Utc::now().timestamp(), "3mo")
+                .await
+            {
+                Ok(chart) => {
+                    let mut facts = chart
+                        .as_ref()
+                        .map(InstrumentFacts::from_chart)
+                        .unwrap_or_default();
+                    facts.splits.retain(|s| s.date <= anchor);
+                    return Some(facts);
+                }
+                Err(msg) => {
+                    tracing::warn!("Instrument lookup failed for {symbol}: {msg}");
+                    self.retry_pause(*delays.next()?).await;
+                }
+            }
+        }
+    }
+
+    async fn facts_for(&self, tickers: Vec<String>) -> HashMap<String, InstrumentFacts> {
+        stream::iter(tickers)
+            .map(|ticker| async move {
+                let facts = self.instrument_facts(&ticker).await;
+                facts.map(|f| (ticker, f))
+            })
+            .buffer_unordered(YF_CONCURRENCY_PERMITS)
+            .filter_map(|entry| async move { entry })
+            .collect()
+            .await
     }
 
     async fn fetch_batch_pass(
@@ -587,9 +782,13 @@ impl YahooMarketData {
 
         if let Some(ref cache) = self.cache {
             if let Ok(Some(val)) = cache.get_json(&cache_key, self.cache_ttl_hours).await {
-                if let Ok(payload) = serde_json::from_value::<CachedTimeSeries>(val) {
+                if let Ok(mut payload) = serde_json::from_value::<CachedTimeSeries>(val) {
+                    let quote_currencies = std::mem::take(&mut payload.quote_currencies);
                     if let Some(mat) = TimeSeriesMatrix::from_cache_payload(payload) {
                         if !mat.is_empty() {
+                            for (ticker, currency) in quote_currencies {
+                                self.note_quote_currency(&ticker, currency);
+                            }
                             return Ok(mat);
                         }
                     }
@@ -636,15 +835,7 @@ impl YahooMarketData {
             if pending.is_empty() {
                 break;
             }
-            let jitter_ms = if self.jitter_max_ms > 0 {
-                rand::thread_rng().gen_range(0..=self.jitter_max_ms)
-            } else {
-                0
-            };
-            let sleep_ms = delay_base_ms + jitter_ms;
-            if sleep_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-            }
+            self.retry_pause(delay_base_ms).await;
 
             let retry_results = self
                 .fetch_batch_pass(&pending, period1, period2, interval, end, auto_adjust)
@@ -679,7 +870,16 @@ impl YahooMarketData {
                     .iter()
                     .all(|t| matrix.columns.iter().any(|c| c == t));
             if all_present {
-                if let Ok(val) = serde_json::to_value(matrix.to_cache_payload()) {
+                let mut payload = matrix.to_cache_payload();
+                payload.quote_currencies = self
+                    .quote_currencies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .filter(|(t, _)| matrix.columns.contains(*t))
+                    .map(|(t, c)| (t.clone(), c.clone()))
+                    .collect();
+                if let Ok(val) = serde_json::to_value(payload) {
                     let _ = cache.put_json(&cache_key, &val).await;
                 }
             }
@@ -729,6 +929,44 @@ impl MarketDataProvider for YahooMarketData {
         })
         .await
     }
+
+    async fn fetch_quote_currencies(&self, tickers: &[String]) -> HashMap<String, Option<String>> {
+        let mut out: HashMap<String, Option<String>> = {
+            let known = self
+                .quote_currencies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tickers
+                .iter()
+                .filter_map(|t| known.get(t).map(|c| (t.clone(), c.clone())))
+                .collect()
+        };
+        let unknown: BTreeSet<String> = tickers
+            .iter()
+            .filter(|t| !out.contains_key(*t))
+            .cloned()
+            .collect();
+        for (ticker, facts) in self.facts_for(unknown.into_iter().collect()).await {
+            out.insert(ticker, facts.quote_currency);
+        }
+        out
+    }
+
+    async fn fetch_splits(
+        &self,
+        tickers: &[String],
+        since: NaiveDate,
+    ) -> HashMap<String, Vec<SplitEvent>> {
+        let unique: BTreeSet<String> = tickers.iter().cloned().collect();
+        self.facts_for(unique.into_iter().collect())
+            .await
+            .into_iter()
+            .map(|(ticker, mut facts)| {
+                facts.splits.retain(|s| s.date > since);
+                (ticker, facts.splits)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -738,7 +976,6 @@ mod tests {
     use crate::test_http::{MockResponse, MockServer};
     use chrono::TimeZone;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
 
     fn chart_json(
         tz: &str,
@@ -1011,6 +1248,7 @@ mod tests {
         let meta_offset = ChartMeta {
             exchange_timezone_name: Some("Invalid/Zone".to_string()),
             gmtoffset: Some(32_400),
+            currency: None,
         };
         assert_eq!(
             timestamp_to_local_date(ts, &meta_offset),
@@ -1019,6 +1257,7 @@ mod tests {
         let meta_utc = ChartMeta {
             exchange_timezone_name: None,
             gmtoffset: None,
+            currency: None,
         };
         assert_eq!(
             timestamp_to_local_date(ts, &meta_utc),
@@ -1073,5 +1312,89 @@ mod tests {
             .unwrap();
         assert_eq!(mat.columns, vec!["SPY"]);
         assert!((mat.rows[0][0] - 450.0).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn quote_currency_and_splits_come_from_the_chart_response() {
+        let stamp = |y, m, d| {
+            Utc.with_ymd_and_hms(y, m, d, 14, 30, 0)
+                .unwrap()
+                .timestamp()
+        };
+        let bar = stamp(2026, 1, 5);
+        let splits = serde_json::json!({
+            "a": { "date": stamp(2024, 6, 10), "numerator": 10.0, "denominator": 1.0 },
+            "b": { "date": stamp(2021, 7, 20), "numerator": 4.0, "denominator": 1.0 },
+            "c": { "date": stamp(2020, 1, 2), "numerator": 0.0, "denominator": 1.0 }
+        });
+        let hits = Arc::new(AtomicUsize::new(0));
+        let served = hits.clone();
+        let server = MockServer::start(move |req| {
+            served.fetch_add(1, Ordering::SeqCst);
+            if req.path.contains("DOWN") {
+                return MockResponse::text(500, "try later");
+            }
+            let mut body = chart_json("America/New_York", -18000, &[bar], &[Some(100.0)], None);
+            let chart = &mut body["chart"]["result"][0];
+            if req.path.contains("VUSA.L") {
+                chart["meta"]["currency"] = "GBP".into();
+            }
+            if req.path.contains("NVDA") {
+                chart["events"] = serde_json::json!({ "splits": splits });
+            }
+            MockResponse::json(200, body)
+        })
+        .await;
+        let cache = Arc::new(InMemoryCache::new());
+        let provider = || {
+            YahooMarketData::with_base_url(server.base_url(), Some(cache.clone()))
+                .unwrap()
+                .with_retry_config(vec![0], 0)
+        };
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let prices = || (Some(day(2026, 1, 1)), Some(day(2026, 1, 19)));
+        let vusa = ["VUSA.L".to_string()];
+        let in_pounds = HashMap::from([("VUSA.L".to_string(), Some("GBP".to_string()))]);
+
+        // The price response already names the unit, and its cache entry keeps it.
+        for market in [provider(), provider()] {
+            let (start, end) = prices();
+            market
+                .fetch_daily_prices(&vusa, start, end, None, false)
+                .await
+                .unwrap();
+            assert_eq!(market.fetch_quote_currencies(&vusa).await, in_pounds);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+
+        // Entries cached before the unit was kept load as before and cost one lookup.
+        let old: CachedTimeSeries = serde_json::from_value(serde_json::json!({
+            "dates": ["2026-01-05"], "columns": ["VUSA.L"], "rows": [[100.0]]
+        }))
+        .unwrap();
+        assert!(old.quote_currencies.is_empty());
+        assert_eq!(provider().fetch_quote_currencies(&vusa).await, in_pounds);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let asked = ["NVDA".to_string(), "DOWN".to_string()];
+        let market = provider();
+        for (since, ratios) in [
+            (day(2020, 1, 1), vec![4.0, 10.0]),
+            (day(2024, 6, 9), vec![10.0]),
+            (day(2024, 6, 10), vec![]),
+        ] {
+            let found = market.fetch_splits(&asked, since).await;
+            let got: Vec<f64> = found["NVDA"].iter().map(SplitEvent::ratio).collect();
+            assert_eq!(got, ratios, "since {since}");
+            assert!(
+                !found.contains_key("DOWN"),
+                "a failed lookup is not 'no split'"
+            );
+        }
+        // Answered without naming a currency: the caller may use the suffix.
+        assert_eq!(
+            market.fetch_quote_currencies(&asked[..1]).await["NVDA"],
+            None
+        );
     }
 }
