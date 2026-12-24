@@ -327,6 +327,15 @@ impl StreamAggregator {
             };
         }
 
+        // A blocked prompt gets no candidate at all, only this field.
+        if let Some(reason) = value
+            .get("promptFeedback")
+            .and_then(|f| f.get("blockReason"))
+            .and_then(Value::as_str)
+        {
+            self.finish_reason = Some(format!("{PROMPT_BLOCKED_PREFIX}{reason}"));
+        }
+
         if let Some(first_candidate) = value
             .get("candidates")
             .and_then(Value::as_array)
@@ -874,7 +883,28 @@ pub(crate) fn is_max_tokens_finish(response: &GenerateContentResponse) -> bool {
         .is_some_and(|fr| fr.eq_ignore_ascii_case("MAX_TOKENS"))
 }
 
+const PROMPT_BLOCKED_PREFIX: &str = "PROMPT_BLOCKED_";
+
+/// Error for a reply the provider's content filters blocked or cut off. What text arrived is not
+/// an answer, and asking again with the same words costs another call for the same result.
+pub(crate) fn content_refusal(response: &GenerateContentResponse) -> Option<NamiError> {
+    let reason = response.finish_reason.as_deref()?.to_ascii_uppercase();
+    let refused = reason.starts_with(PROMPT_BLOCKED_PREFIX)
+        || matches!(
+            reason.as_str(),
+            "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
+        );
+    refused.then(|| {
+        NamiError::Validation(format!(
+            "The AI model's content filter stopped this answer ({reason}), so there is no result to show. Rephrase the scenario and try again."
+        ))
+    })
+}
+
 fn require_json_text<'a>(response: &'a GenerateContentResponse, label: &str) -> Result<&'a str> {
+    if let Some(refusal) = content_refusal(response) {
+        return Err(refusal);
+    }
     match response.text.as_deref() {
         Some(text) if !text.trim().is_empty() => Ok(text),
         _ if is_max_tokens_finish(response) => Err(NamiError::Unavailable(format!(
@@ -1083,6 +1113,9 @@ impl GeminiService {
             max_output_tokens: Some(MAX_OUTPUT_TOKENS_NARRATIVE),
         };
         let resp = self.transport.generate_content(&req).await?;
+        if let Some(refusal) = content_refusal(&resp) {
+            return Err(refusal);
+        }
         let citations = extract_citations(&resp);
         Ok((resp.text.unwrap_or_default(), citations))
     }
@@ -1132,6 +1165,9 @@ impl GeminiService {
         const ATTEMPTS: usize = 2;
         for attempt in 1..=ATTEMPTS {
             let resp = self.transport.generate_content(&req).await?;
+            if let Some(refusal) = content_refusal(&resp) {
+                return Err(refusal);
+            }
             let truncated = is_max_tokens_finish(&resp);
             let text = resp.text.unwrap_or_default();
             if !text.trim().is_empty() && !truncated {
@@ -1200,6 +1236,9 @@ impl GeminiService {
 
         for attempt in 0..=MAX_GROUNDING_RETRIES {
             let resp = self.transport.generate_content(&req).await?;
+            if let Some(refusal) = content_refusal(&resp) {
+                return Err(refusal);
+            }
             let citations = extract_citations(&resp);
             let text = resp.text.clone().unwrap_or_default();
             let truncated = is_max_tokens_finish(&resp);
@@ -2500,6 +2539,21 @@ mod tests {
         assert!(resp.grounding_chunks.is_empty());
     }
 
+    #[test]
+    fn a_blocked_prompt_is_a_refusal_not_an_empty_reply() {
+        let mut agg = StreamAggregator::default();
+        agg.ingest_chunk(&json!({
+            "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"},
+            "usageMetadata": {"promptTokenCount": 120}
+        }))
+        .unwrap();
+        let resp = agg.finish();
+        assert_eq!(resp.usage.tokens_in, 120);
+        let err = require_json_text(&resp, "decomposition").unwrap_err();
+        assert!(err.to_string().contains("PROHIBITED_CONTENT"), "{err}");
+        assert!(content_refusal(&GenerateContentResponse::default()).is_none());
+    }
+
     #[tokio::test]
     async fn grounded_horizon_narrative_retries_max_tokens_and_reports_honest_grounding_errors() {
         // Guard against regressing Gemini Helium token ceilings back to 4k where deep thinking
@@ -2691,5 +2745,14 @@ mod tests {
 
         let (outcome, _) = run(vec![reply(" ", "STOP"), reply("Oil spikes.", "STOP")]).await;
         assert_eq!(outcome.unwrap().0, "Oil spikes.");
+
+        // Filtered text is not a narrative, and the same words are not paid for twice.
+        for reason in ["SAFETY", "RECITATION", "PROMPT_BLOCKED_OTHER"] {
+            let (outcome, sent) = run(vec![reply("Oil spikes and", reason)]).await;
+            let err = outcome.unwrap_err();
+            assert!(matches!(err, NamiError::Validation(_)), "{err}");
+            assert!(err.to_string().contains(reason), "{err}");
+            assert_eq!(sent.len(), 1);
+        }
     }
 }

@@ -1308,6 +1308,9 @@ async fn execute_budgeted_gemini_refresh(
 
         reservation.book(actual_cost, t_in, t_out, 1).await;
 
+        if let Some(refusal) = crate::gemini_client::content_refusal(&resp) {
+            return Err(refusal);
+        }
         let raw_text = resp.text.unwrap_or_default();
         match parse_and_validate_scenario_set_json(&raw_text, req.horizon_weeks, market_as_of, 2) {
             Ok((proposal, warnings)) => {

@@ -32,7 +32,7 @@ use nami_core::traits::{GeminiTransport, GenerateContentRequest, PersistenceStor
 use nami_core::universe::{FactorReturnUnit, FACTORS};
 use nami_math::validation::LOG_RETURN_ABS_CAP;
 
-use crate::gemini_client::is_max_tokens_finish;
+use crate::gemini_client::{content_refusal, is_max_tokens_finish};
 use crate::metering::{cost_usd, today_key, MeteredGeminiTransport, RunTelemetry};
 
 pub const REVIEW_MAX_OUTPUT_TOKENS: u64 = 2_400;
@@ -1024,6 +1024,9 @@ pub async fn execute_gemini_assumption_review(
 
     // Single bounded attempt — ZERO retry amplification!
     let resp = metered.generate_content_single_attempt(&gen_req).await?;
+    if let Some(refusal) = content_refusal(&resp) {
+        return Err(refusal);
+    }
     let actual_cost = telemetry.est_cost_usd();
 
     let raw_text = resp.text.as_deref().unwrap_or("").trim();
