@@ -6,13 +6,13 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM rust:1-slim-bookworm AS backend-build
+FROM rust:1.100.1-slim-bookworm AS backend-build
 
 WORKDIR /build/backend
 
 # Cache external Rust dependency compilation in a dedicated Docker layer so
 # edits under backend/crates/*/src/ reuse prebuilt crates from Cargo.lock.
-COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/Cargo.toml backend/Cargo.lock backend/rust-toolchain.toml ./
 COPY backend/crates/nami-core/Cargo.toml crates/nami-core/Cargo.toml
 COPY backend/crates/nami-math/Cargo.toml crates/nami-math/Cargo.toml
 COPY backend/crates/nami-data/Cargo.toml crates/nami-data/Cargo.toml

@@ -11,15 +11,15 @@ steps:
   # frontend test suites are green. GitHub Actions CI runs the same checks in
   # parallel but cannot block this trigger, so the gate lives here.
   - id: backend-tests
-    name: rust:1-slim-bookworm
+    name: rust:1.100.1-slim-bookworm
     waitFor: ['-']
     entrypoint: sh
     args:
       - -c
       - |
         set -e
-        rustup component add clippy rustfmt
         cd backend
+        rustup component add clippy rustfmt
         cargo fmt --all -- --check
         cargo clippy --workspace --all-targets --locked -- -D warnings
         cargo test --workspace --locked

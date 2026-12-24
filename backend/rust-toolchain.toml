@@ -1,0 +1,4 @@
+# Every build uses this version: local, GitHub checks and Cloud Build.
+# How to upgrade: docs/agents/deploy-ops.md
+[toolchain]
+channel = "1.100.1"
