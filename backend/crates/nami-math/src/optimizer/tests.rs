@@ -654,7 +654,7 @@ fn locked_position_above_its_maximum_is_infeasible_even_with_a_minimum() {
             max_gross_exposure: None,
             max_turnover: None,
             min_position_weight: 0.0,
-            transaction_cost_bps: 0.0,
+            transaction_cost_bps: 10.0,
             risk_aversion: None,
             factor_bounds: &IndexMap::new(),
             ticker_bounds: &bounds,
@@ -666,6 +666,14 @@ fn locked_position_above_its_maximum_is_infeasible_even_with_a_minimum() {
         })
         .unwrap();
         assert_eq!(result.feasible, feasible, "{min:?} {max:?}");
+        // Every sale and purchase costs money; the change in cash is not a trade.
+        let traded: f64 = result
+            .trades
+            .iter()
+            .filter(|t| t.ticker != "CASH")
+            .map(|t| t.delta_weight.abs())
+            .sum();
+        assert!((result.estimated_cost_bps - traded * 10.0).abs() < 1e-6);
     }
 }
 

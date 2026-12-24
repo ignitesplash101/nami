@@ -15,7 +15,7 @@ vi.mock("../monteCarloApi", async () => {
 
 function sampleMonteCarloResult(): MonteCarloResult {
   return {
-    sampler_version: "nami-mc-v1",
+    sampler_version: "nami-mc-v2",
     model: "student_t_factor",
     portfolio_name: "Global Quality",
     reporting_currency: "USD",

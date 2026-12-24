@@ -165,8 +165,8 @@ export function CompareArea({
   const pnlA = resA.portfolio_pnl.total_pnl;
   const pnlB = resB.portfolio_pnl.total_pnl;
   const deltaPnl = pnlB - pnlA;
-  const ccyA = resA.reporting_currency ?? "USD";
-  const ccyB = resB.reporting_currency ?? "USD";
+  const ccyA = resA.reporting_currency ?? displayCurrency ?? "USD";
+  const ccyB = resB.reporting_currency ?? displayCurrency ?? "USD";
   const sameBook =
     resA.portfolio_key === resB.portfolio_key &&
     resA.portfolio_name === resB.portfolio_name;

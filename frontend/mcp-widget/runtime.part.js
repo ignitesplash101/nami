@@ -115,8 +115,47 @@
     if (el) el.textContent = msg || "";
   }
 
+  // Tool text is plain Markdown: escape it first, then allow only bold, code and line breaks.
+  function markdownToHtml(md) {
+    return String(md).trim().split(/\n{2,}/).map((block) => {
+      const lines = block.split("\n").map((line) =>
+        esc(line.replace(/^#{1,6}\s+/, "").replace(/^\s*[-*]\s+/, "• "))
+          .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+          .replace(/`([^`]+)`/g, "<code>$1</code>")
+      );
+      return "<p>" + lines.join("<br>") + "</p>";
+    }).join("");
+  }
+
+  function answerText(payload, sc) {
+    if (payload.isError || (sc && (sc.answer_markdown || sc.cost_quote))) {
+      const blocks = Array.isArray(payload.content) ? payload.content : [];
+      const text = blocks.filter((b) => b && b.type === "text" && b.text).map((b) => b.text).join("\n\n");
+      return (sc && sc.answer_markdown) || text;
+    }
+    return "";
+  }
+
+  // The host shows the model a button's result only as data, so the answer must appear here.
+  function showAnswer(payload, sc) {
+    const text = answerText(payload, sc);
+    const box = document.getElementById("answer-box");
+    box.innerHTML = text ? markdownToHtml(text) : "";
+    box.classList.toggle("hidden", !text);
+    document.getElementById("app").classList.toggle("no-chart", !currentSpec);
+    if (!currentSpec) {
+      document.getElementById("chart-subtitle").textContent = "This result has no chart.";
+    }
+    reportSize();
+  }
+
   function ingestToolResult(payload) {
     if (!payload || typeof payload !== "object") return;
+    applyToolResult(payload);
+    showAnswer(payload, payload.structuredContent || payload.structured_content || null);
+  }
+
+  function applyToolResult(payload) {
     const meta = payload._meta || payload.meta || (window.openai && window.openai.toolResponseMetadata) || null;
     const sc = payload.structuredContent || payload.structured_content || payload;
     if (sc && sc.analysis_id) currentAnalysisId = sc.analysis_id;

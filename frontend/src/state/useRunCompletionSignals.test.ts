@@ -11,6 +11,7 @@ function harness(overrides: Partial<RunCompletionSignals> = {}) {
     runSerial: 0,
     isScenarioArea: true,
     headlinePnl: "-1.00%",
+    t: (english) => english,
     pushToast,
     goToScenarioArea,
     scrollToResults,

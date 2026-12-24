@@ -202,7 +202,7 @@ export function CoherencePanel({
           <div className="coherence-metrics">
             {data.anchored_pnl != null ? (
               <div>
-                <span className="coherence-metric-label">{t("Modeled LLM factor P&L")}</span>
+                <span className="coherence-metric-label">{t("Modeled factor P&L")}</span>
                 <strong className={data.anchored_pnl < 0 ? "down" : "up"}>
                   {signedPercent(data.anchored_pnl)}
                 </strong>

@@ -19,6 +19,7 @@ Change a contract here → update this doc in the same commit.
   - **Performance:** flows dated on or before the first NAV are already in it and are not counted again as gains. Ledger income, fees and trades of a security held in several lots are shared equally between the lots.
   - **Household goals (`pw-lhmc-v2`, `pw-det-v2`):** a goal due after the horizon is reported as not tested, never as funded. Goals due in the same month share one pot of money in priority order. A goal already due is tested in the first month.
   - **Optimizer locks** are checked against the ticker's target, minimum and maximum together; any conflict is `lock_vs_bound` infeasible.
+  - **Optimizer trading cost (`optimizer/engine.rs`).** `estimated_cost_bps` charges the rate on every non-cash amount bought or sold, as the executable plan does. One-way turnover counts a switch between two holdings once, so it must not be used for cost.
 
 - **(2026-12-18) Quant Accuracy Fixes, Module Decomposition & Rust `nami-eval` Harness (`nami-math`, `nami-curator`).**
   - **Quant bugfixes (`risk_analytics.rs`, `predictive_stress.rs`):** Switched risk-proxy lookup from fragile string matching to structured `ValuedPosition.risk_proxy_weights`; fixed 1-D Mahalanobis `dof = 1` in `compute_reverse_stress` (regression-tested); included idiosyncratic variance in `compute_var_es`; clamped predictive-stress loss histogram tails to `[p0.5, p99.9]` and avoided storing unused `sc_losses` when unweighted.

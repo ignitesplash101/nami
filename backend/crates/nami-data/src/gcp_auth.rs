@@ -423,7 +423,8 @@ impl GcpAuthProvider {
                     .await
                     .map_err(|e| {
                         NamiError::Unavailable(format!(
-                            "GCP service account token exchange failed: {e}"
+                            "GCP service account token exchange failed: {}",
+                            e.without_url()
                         ))
                     })?;
 
@@ -470,7 +471,8 @@ impl GcpAuthProvider {
                     .await
                     .map_err(|e| {
                         NamiError::Unavailable(format!(
-                            "GCP authorized_user token refresh failed: {e}"
+                            "GCP authorized_user token refresh failed: {}",
+                            e.without_url()
                         ))
                     })?;
 
@@ -507,7 +509,8 @@ impl GcpAuthProvider {
                     .await
                     .map_err(|e| {
                         NamiError::Unavailable(format!(
-                            "GCP metadata server token request failed: {e}"
+                            "GCP metadata server token request failed: {}",
+                            e.without_url()
                         ))
                     })?;
 

@@ -455,7 +455,7 @@ impl YahooMarketData {
             {
                 Ok(r) => r,
                 Err(err) => {
-                    last_transient = format!("network error for {symbol}: {err}");
+                    last_transient = format!("network error for {symbol}: {}", err.without_url());
                     if idx + 1 < bases.len() {
                         continue;
                     }

@@ -1993,8 +1993,12 @@ export default function OptimizePortfolioBody({
               ? activeFrontierPoint.turnover
               : result.turnover_one_way;
             const tcNum = tcBps.trim() && Number.isFinite(Number(tcBps)) ? Math.max(0, Number(tcBps)) : 10;
+            // Each amount bought or sold is charged, matching the server's estimate.
+            const previewTraded = displayTrades
+              .filter((row) => row.ticker !== "CASH")
+              .reduce((sum, row) => sum + Math.abs(row.delta_weight), 0);
             const shownCostBps = isFrontierPreview
-              ? shownTurnover * tcNum
+              ? previewTraded * tcNum
               : result.estimated_cost_bps;
             const shownCostRep = isFrontierPreview
               ? result.portfolio_nav != null

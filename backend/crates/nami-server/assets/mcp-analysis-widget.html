@@ -234,6 +234,18 @@
     font-size: 11px;
     color: var(--muted);
   }
+  .answer-box {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .answer-box p { margin: 0 0 6px; }
+  .answer-box p:last-child { margin-bottom: 0; }
+  .no-chart .stage, .no-chart .toolbar button:not(#btn-open), .no-chart #ccy-select { display: none; }
   .status-line { font-size: 11.5px; color: var(--muted); margin-top: 6px; }
   .hidden { display: none; }
 </style>
@@ -243,7 +255,7 @@
   <div class="head">
     <div>
       <h1 class="title" id="chart-title">Nami Interactive Analysis</h1>
-      <p class="subtitle" id="chart-subtitle">Waiting for chart specification...</p>
+      <p class="subtitle" id="chart-subtitle">Loading...</p>
     </div>
     <div class="toolbar">
       <select id="ccy-select" aria-label="Display currency">
@@ -273,6 +285,7 @@
   <div class="baseline-note hidden" id="baseline-note"></div>
   <div class="scale-legend hidden" id="scale-legend"></div>
   <div class="stage" id="chart-stage"></div>
+  <div class="answer-box hidden" id="answer-box" role="status"></div>
   <div class="sel-bar hidden" id="selection-bar" aria-live="polite">
     <div class="sel-top">
       <strong id="selection-text"></strong>
@@ -414,8 +427,47 @@
     if (el) el.textContent = msg || "";
   }
 
+  // Tool text is plain Markdown: escape it first, then allow only bold, code and line breaks.
+  function markdownToHtml(md) {
+    return String(md).trim().split(/\n{2,}/).map((block) => {
+      const lines = block.split("\n").map((line) =>
+        esc(line.replace(/^#{1,6}\s+/, "").replace(/^\s*[-*]\s+/, "• "))
+          .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+          .replace(/`([^`]+)`/g, "<code>$1</code>")
+      );
+      return "<p>" + lines.join("<br>") + "</p>";
+    }).join("");
+  }
+
+  function answerText(payload, sc) {
+    if (payload.isError || (sc && (sc.answer_markdown || sc.cost_quote))) {
+      const blocks = Array.isArray(payload.content) ? payload.content : [];
+      const text = blocks.filter((b) => b && b.type === "text" && b.text).map((b) => b.text).join("\n\n");
+      return (sc && sc.answer_markdown) || text;
+    }
+    return "";
+  }
+
+  // The host shows the model a button's result only as data, so the answer must appear here.
+  function showAnswer(payload, sc) {
+    const text = answerText(payload, sc);
+    const box = document.getElementById("answer-box");
+    box.innerHTML = text ? markdownToHtml(text) : "";
+    box.classList.toggle("hidden", !text);
+    document.getElementById("app").classList.toggle("no-chart", !currentSpec);
+    if (!currentSpec) {
+      document.getElementById("chart-subtitle").textContent = "This result has no chart.";
+    }
+    reportSize();
+  }
+
   function ingestToolResult(payload) {
     if (!payload || typeof payload !== "object") return;
+    applyToolResult(payload);
+    showAnswer(payload, payload.structuredContent || payload.structured_content || null);
+  }
+
+  function applyToolResult(payload) {
     const meta = payload._meta || payload.meta || (window.openai && window.openai.toolResponseMetadata) || null;
     const sc = payload.structuredContent || payload.structured_content || payload;
     if (sc && sc.analysis_id) currentAnalysisId = sc.analysis_id;

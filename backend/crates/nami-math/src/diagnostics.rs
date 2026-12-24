@@ -473,7 +473,7 @@ fn band_coverage(
             RiskDiagnosticSeverity::Info
         },
         message: format!(
-            "{n_unbanded} of {n_material} material factor shocks lie outside any enforced evidence band (envelope count < 3): {names}. Their magnitudes are LLM judgment, not analog-anchored."
+            "{n_unbanded} of {n_material} material factor shocks lie outside any enforced evidence band (envelope count < 3): {names}. Too few matched events back their magnitudes, so treat them as judgment."
         ),
         factors: unbanded,
         evidence,

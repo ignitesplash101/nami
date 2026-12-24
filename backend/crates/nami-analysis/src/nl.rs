@@ -2665,14 +2665,34 @@ const PRESET_SCENARIOS: [(&str, &str); 5] = [
 
 /// True when the prompt asks for a hypothetical event or named scenario, as opposed to a
 /// question about the current run ("explain this scenario", "run a stress test").
-fn names_unknown_stress(norm: &str, lower: &str) -> bool {
+fn names_unknown_stress(norm: &str, lower: &str, names_holding: bool) -> bool {
     if ["what if ", "what happens if ", "suppose "]
         .iter()
         .any(|p| lower.contains(p))
-        || ["たらどう", "たらいくら", "したら損失"]
-            .iter()
-            .any(|p| norm.contains(p))
+        || [
+            "たらどう",
+            "たらいくら",
+            "したら損失",
+            "起きたら",
+            "起こったら",
+        ]
+        .iter()
+        .any(|p| norm.contains(p))
     {
+        return true;
+    }
+    // "What would a zombie apocalypse do?" asks about an event; "What would a trim do?"
+    // asks about a trade.
+    let asks_effect_of_event = ["would a ", "would an "].iter().any(|p| lower.contains(p))
+        && ["do", "affect", "impact", "hit", "hurt", "mean"]
+            .iter()
+            .any(|w| contains_word(lower, w))
+        && ![
+            "trim", "sale", "sell", "buy", "purchase", "hedge", "trade", "smaller", "larger",
+        ]
+        .iter()
+        .any(|w| contains_word(lower, w));
+    if asks_effect_of_event && !names_holding {
         return true;
     }
     let runs = ["run", "simulate", "stress", "model", "replay"]
@@ -3846,7 +3866,9 @@ pub fn parse_analysis_prompt(
     }
 
     // 12b. A stress nami does not have: ask, rather than answer about a different one.
-    if scenario_match == ScenarioMatch::None && names_unknown_stress(&norm, &lower) {
+    if scenario_match == ScenarioMatch::None
+        && names_unknown_stress(&norm, &lower, !tickers.is_empty())
+    {
         base.kind = AnalysisActionKind::ClarifyAmbiguity;
         base.clarification = Some(clarify_unknown_stress(&lang));
         base.summary = "No built-in scenario or factor move matches this request; requesting explicit user choice.".to_string();

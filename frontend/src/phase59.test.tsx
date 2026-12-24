@@ -337,6 +337,69 @@ describe("Phase 59: Multi-Horizon Studio & Browser Local Library", () => {
     expect(apiMocks.completeHorizonPath.mock.calls[2][0].weight_mode).toBe("rebalanced");
   });
 
+  function horizons(props: Partial<Parameters<typeof HorizonsArea>[0]> = {}) {
+    return (
+      <LanguageProvider>
+        <HorizonsArea
+          portfolioKey="japan_equity"
+          portfolioName="Japan Large-Cap"
+          isCustomBook={false}
+          customHoldings={{}}
+          isAdmin={false}
+          scenarios={[]}
+          factorMeta={FACTOR_META}
+          nav={100_000}
+          currency="USD"
+          localScenarios={[]}
+          runHistory={[]}
+          {...props}
+        />
+      </LanguageProvider>
+    );
+  }
+
+  it("accepts a negative yield move typed one character at a time", () => {
+    render(horizons({ initialPath: sampleHorizonResponse() }));
+    const input = screen.getByLabelText<HTMLInputElement>("TNX 1M");
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.change(input, { target: { value: "-2" } });
+    fireEvent.change(input, { target: { value: "-25" } });
+    expect(input.value).toBe("-25");
+  });
+
+  it("lets the next run start after a portfolio change stops the current one", async () => {
+    apiMocks.completeHorizonPath.mockReturnValue(new Promise(() => {}));
+    const view = render(horizons());
+    fireEvent.click(screen.getByRole("radio", { name: /Macro Presets/i }));
+    const run = () => screen.getAllByRole("button", { name: /Run trajectory/i })[0];
+    fireEvent.click(run());
+    expect(screen.getByRole("button", { name: /Cancel/i })).toBeInTheDocument();
+
+    view.rerender(horizons({ portfolioKey: "global_60_40" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Cancel/i })).toBeNull());
+    expect(run()).toBeEnabled();
+  });
+
+  it("retries a failed recalculation with the edited numbers", async () => {
+    apiMocks.completeHorizonPath
+      .mockRejectedValueOnce(new Error("Service unavailable"))
+      .mockResolvedValue(sampleHorizonResponse());
+    render(horizons({ initialPath: sampleHorizonResponse() }));
+    fireEvent.change(screen.getByLabelText("TNX 1M"), { target: { value: "80" } });
+    fireEvent.click(screen.getByRole("button", { name: /Recalculate/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Retry/i }));
+    await waitFor(() => expect(apiMocks.completeHorizonPath).toHaveBeenCalledTimes(2));
+    const retried = apiMocks.completeHorizonPath.mock.calls[1][0];
+    expect(retried.checkpoints[0].macro_anchors.TNX).toBeCloseTo(0.008, 6);
+  });
+
+  it("values a saved path for another book on that book's own money", () => {
+    const path = { ...sampleHorizonResponse(), portfolio_nav: 2_000_000, reporting_currency: "JPY" };
+    const { container } = render(horizons({ portfolioKey: "global_60_40", initialPath: path }));
+    expect(container.textContent).toContain("¥1,916,000");
+    expect(container.textContent).not.toContain("$95,800");
+  });
+
   it("CompareArea immediately compares 2 browser-saved scenarios even with empty session history", async () => {
     const s1 = await saveLocalScenario({
       name: "Saved Scenario One",

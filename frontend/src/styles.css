@@ -2288,13 +2288,14 @@ input[type="range"]::-moz-range-thumb {
 
 .results-skeleton {
   display: grid;
+  justify-items: stretch;
   gap: var(--space-4);
   align-content: start;
   padding: var(--space-5);
 }
 .skeleton-block {
   border-radius: var(--radius);
-  background: linear-gradient(100deg, var(--surface) 35%, var(--surface-2) 50%, var(--surface) 65%);
+  background: linear-gradient(100deg, var(--surface-2) 35%, var(--line) 50%, var(--surface-2) 65%);
   background-size: 240% 100%;
   animation: nami-shimmer 1.4s linear infinite;
 }
@@ -4972,7 +4973,9 @@ th.sortable.num button {
 
 @media (min-width: 1280px) {
   .scenario-workspace.is-first-run { grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); }
-  .scenario-workspace.is-first-run .scenario-card { min-height: 100%; }
+  /* Fill by flexing, not min-height: the run progress card shares this column. */
+  .is-first-run .scenario-input-column { display: flex; flex-direction: column; }
+  .is-first-run .scenario-card { flex: 1 0 auto; }
   .is-first-run .onboarding-empty {
     flex-direction: column;
     align-items: stretch;

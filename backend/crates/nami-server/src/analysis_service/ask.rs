@@ -225,6 +225,7 @@ pub(super) async fn ask_analysis_inner(
 
     // 1. Resolve explicit parent run / thread OR bootstrap a fresh pinned origin run
     let mut started_from_stated_shocks = false;
+    let mut started_from_default_scenario = false;
     let (mut thread, active_run, bootstrapped_fresh) = if let Some(ref rid) = eff_run_id {
         let run = get_cached_analysis_run(state, owner_id, rid)
             .await?
@@ -431,6 +432,8 @@ pub(super) async fn ask_analysis_inner(
         })
         .filter(|shocks| !shocks.is_empty());
         started_from_stated_shocks = stated_shocks.is_some();
+        started_from_default_scenario =
+            stated_shocks.is_none() && pre_parsed.scenario_key.is_none();
         let origin = Box::pin(create_analysis_run(
             state,
             owner_id,
@@ -3797,6 +3800,30 @@ pub(super) async fn ask_analysis_inner(
             result_run = refreshed.clone();
             chart_out = refreshed.charts.first().cloned();
         }
+    }
+
+    // Wording can slip past the unknown-scenario check, so a stress nobody named is always
+    // disclosed next to its numbers.
+    let depends_on_scenario = !chart_out.as_ref().is_some_and(|c| {
+        matches!(
+            c.chart_type,
+            AnalysisChartType::AllocationLiquidity
+                | AnalysisChartType::NavDrawdown
+                | AnalysisChartType::LossDistribution
+                | AnalysisChartType::RiskTurnoverFrontier
+        )
+    });
+    if started_from_default_scenario
+        && depends_on_scenario
+        && clarification_out.is_none()
+        && !answer_md.is_empty()
+    {
+        let note = if lang == "ja" {
+            "シナリオの指定がなかったため、内蔵の「AI Capex Unwind」シナリオで計算しています。別のストレスはシナリオ名か変動幅（例：「SPYが20%下落」）で指定してください。"
+        } else {
+            "No scenario was named, so this uses the built-in **AI Capex Unwind** scenario. Name another scenario, or state a move such as \"SPY drops 20%\", to test something else."
+        };
+        answer_md = format!("{note}\n\n{answer_md}");
     }
 
     // Persist thread turn and active pointers atomically so concurrent child-run registrations

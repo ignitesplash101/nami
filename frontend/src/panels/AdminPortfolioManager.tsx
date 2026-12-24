@@ -231,6 +231,7 @@ function summarizeRule(expr: TagFilterExpr | null | undefined): string {
 export function AdminPortfolioManager({
   savedPortfolios,
   groups,
+  loadFailed = false,
   reportingCurrency,
   valuation,
   activeScopeLabel,
@@ -243,6 +244,8 @@ export function AdminPortfolioManager({
 }: {
   savedPortfolios: SavedPortfolioRecord[];
   groups: PortfolioGroupRecord[];
+  /** The lists could not be read, so what is shown may be missing portfolios. */
+  loadFailed?: boolean;
   reportingCurrency: string;
   valuation?: PortfolioValuationResponse | null;
   activeScopeLabel?: string;
@@ -951,6 +954,13 @@ export function AdminPortfolioManager({
                 {isJa ? "保存済みポートフォリオ & グループ" : "Saved Portfolios & Groups"} ({directoryData.filteredBooks.length})
               </strong>
             </div>
+            {loadFailed ? (
+              <p className="muted" role="status" style={{ margin: "6px 0" }}>
+                {isJa
+                  ? "保存済みポートフォリオを読み込めませんでした。一覧は不完全な可能性があります。"
+                  : "Your saved portfolios could not be loaded, so this list may be incomplete."}
+              </p>
+            ) : null}
             {directoryData.filteredBooks.length > 0 ? (
               <TableScroll>
                 <table className="data-table">
@@ -991,7 +1001,7 @@ export function AdminPortfolioManager({
                   </tbody>
                 </table>
               </TableScroll>
-            ) : (
+            ) : loadFailed ? null : (
               <p className="muted" style={{ margin: "6px 0" }}>
                 {isJa ? "条件に一致するポートフォリオはありません。" : "No saved portfolios or groups match this filter."}
               </p>

@@ -106,6 +106,7 @@ export interface ValuationSort {
 export const ResultsPanel = memo(function ResultsPanel({
   envelope,
   factorMeta,
+  scenarioText,
   displayMode,
   setDisplayMode,
   selectedCurrency,
@@ -142,6 +143,8 @@ export const ResultsPanel = memo(function ResultsPanel({
 }: {
   envelope: ScenarioRunResponse | null;
   factorMeta: FactorMetadataMap;
+  /** Translated text of the sample scenario that was run; defaults to the text sent. */
+  scenarioText?: string;
   displayMode: DisplayUnits;
   setDisplayMode: (mode: DisplayUnits) => void;
   selectedCurrency?: DisplayCurrency;
@@ -789,7 +792,10 @@ export const ResultsPanel = memo(function ResultsPanel({
       aria-busy={isStale || undefined}
     >
       <div className="run-receipt" data-testid="results-decision-strip">
-        <strong>{lang === "ja" ? "計算対象" : "Results for"} {result.portfolio_name}</strong>
+        <strong>
+          {lang === "ja" ? "計算対象" : "Results for"}{" "}
+          {(lang === "ja" && ja?.portfolios[result.portfolio_key]?.name) || result.portfolio_name}
+        </strong>
         <time dateTime={result.market_date}>{result.market_date}</time>
         <span className="meta-pill">
           {result.shock_completion?.horizon_weeks
@@ -809,7 +815,7 @@ export const ResultsPanel = memo(function ResultsPanel({
               ? "仮説ストレス試算"
               : "Hypothetical stress"}
         </span>
-        <span>{result.scenario_text}</span>
+        <span>{scenarioText ?? result.scenario_text}</span>
       </div>
       {onShare && manualLink?.run === committedEnvelope && (
         <div className="result-card" role="status">
@@ -992,6 +998,14 @@ export const ResultsPanel = memo(function ResultsPanel({
                 onFocus={(event) => event.currentTarget.select()}
                 placeholder={lang === "ja" ? "例: $1,000,000" : "e.g. $1,000,000"}
                 inputMode="decimal"
+                aria-invalid={navInput.trim() !== "" && parseNav(navInput) == null}
+                title={
+                  navInput.trim() !== "" && parseNav(navInput) == null
+                    ? lang === "ja"
+                      ? "米ドルの金額を入力してください（例: 1,000,000）。"
+                      : "Enter an amount in US dollars, such as 1,000,000."
+                    : undefined
+                }
                 aria-label={
                   lang === "ja"
                     ? "金額表示用のポートフォリオ評価額（USD）"

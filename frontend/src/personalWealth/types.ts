@@ -472,6 +472,9 @@ export interface MonteCarloSimulationResult {
   horizon_months: number;
   reporting_currency: string;
   percentile_bands: MonteCarloPercentileBand[];
+  /** Empty when no goal could be tested; the joint probability means nothing then. */
+  goal_outcomes: Array<{ goal_id: string }>;
+  warnings: string[];
   joint_goal_success_probability: number;
   joint_success_standard_error: number;
   liquidity_breach_probability: number;

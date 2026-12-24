@@ -1,6 +1,6 @@
 /** Phase 81 Regression Tests for Section 4 Visual Misrepresentation,
  * Independent Coverage Semantics, Widget Structured Limit Chips & Malformed Data Isolation. */
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { describeCoverageStates } from "../coverageStatus";
@@ -10,6 +10,7 @@ import {
   buildHoldingsSummary
 } from "../panels/AdminPortfolioControls";
 import { CoherencePanel } from "../results/CoherencePanel";
+import { AskNamiDock, selectorMatchesResult } from "./AskNamiDock";
 import type {
   PortfolioValuationResponse,
   SavedPortfolioRecord,
@@ -424,6 +425,40 @@ describe("Phase 81 Section 4: Visual misrepresentation, coverage & defensive con
     expect(html).toContain("formatRuleBoundText");
   });
 
+  it("widget shows the answer to its buttons and says when a result has no chart", async () => {
+    const html = readFileSync("../backend/crates/nami-server/assets/mcp-analysis-widget.html", "utf8");
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    const win = frame.contentWindow as Window & typeof globalThis;
+    const doc = win.document;
+    doc.body.innerHTML = html.slice(html.indexOf('<div class="card"'), html.indexOf("<script"));
+    const source = html.slice(html.indexOf("<script"), html.lastIndexOf("</script>"));
+    new Function("window", "document", source.slice(source.indexOf(">") + 1))(win, doc);
+    const deliver = (params: unknown) =>
+      win.dispatchEvent(
+        new MessageEvent("message", {
+          source: win.parent,
+          data: { jsonrpc: "2.0", method: "ui/notifications/tool-result", params }
+        })
+      );
+    const box = doc.getElementById("answer-box")!;
+
+    deliver({
+      structuredContent: { answer_markdown: "**NVDA** fell <img src=x onerror=alert(1)>\n- largest loss" }
+    });
+    expect(box.classList.contains("hidden")).toBe(false);
+    expect(box.querySelector("strong")?.textContent).toBe("NVDA");
+    expect(box.querySelector("img")).toBeNull();
+    expect(box.textContent).toContain("• largest loss");
+    expect(doc.getElementById("chart-subtitle")!.textContent).toBe("This result has no chart.");
+
+    deliver({ structuredContent: { cost_quote: {} }, content: [{ type: "text", text: "Up to $0.02" }] });
+    expect(box.textContent).toBe("Up to $0.02");
+    deliver({ structuredContent: { run_id: "r1" }, content: [{ type: "text", text: "raw data" }] });
+    expect(box.classList.contains("hidden")).toBe(true);
+    frame.remove();
+  });
+
   it("CoherencePanel isolates incomplete shock_completion payloads without crashing", () => {
     const malformedResult = {
       scenario_text: "Test shock",
@@ -460,5 +495,75 @@ describe("Phase 81 Section 4: Visual misrepresentation, coverage & defensive con
       )
     ).not.toThrow();
     expect(screen.getByRole("button", { name: /Check shock coherence/i })).toBeTruthy();
+  });
+});
+
+describe("Explaining a result from another book", () => {
+  const result = (key: string, nav: number | null) =>
+    ({
+      scenario_text: `Stress on ${key}`,
+      portfolio_key: key,
+      portfolio_name: `Book ${key}`,
+      portfolio_holdings: { AAPL: 0.7, TLT: 0.3 },
+      portfolio_nav: nav,
+      reporting_currency: "USD",
+      market_date: "2026-12-11",
+      factor_shocks: [{ factor: "SPY", shock: -0.1, reasoning: "" }]
+    }) as unknown as ScenarioResult;
+
+  it("matches a selector only to the book that produced the result", () => {
+    expect(selectorMatchesResult({ portfolio_id: "p1" }, result("saved:p1", null))).toBe(true);
+    expect(selectorMatchesResult({ portfolio_id: "p2" }, result("saved:p1", null))).toBe(false);
+    expect(selectorMatchesResult({ group_id: "p1" }, result("saved:p1", null))).toBe(false);
+    expect(selectorMatchesResult(null, result("custom", null))).toBe(false);
+  });
+
+  it("prices each side on its own holdings and value, not the selected book's", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      // Only the two priced sides matter here, so the comparison that follows them fails.
+      const isSide = "factor_shocks" in body;
+      if (isSide) bodies.push(body);
+      return new Response(
+        JSON.stringify(isSide ? { analysis_id: "an_1", run_id: `r${bodies.length}` } : { detail: "stop" }),
+        { status: isSide ? 200 : 500, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    try {
+      render(
+        <LanguageProvider>
+          <AskNamiDock
+            isOpen
+            isDesktop
+            onClose={() => {}}
+            activeScopeLabel="Book saved:p1"
+            activeSelector={{ portfolio_id: "p1" }}
+            activeHoldings={{ NVDA: 1 }}
+            activeNav={999}
+            currency="USD"
+            launchIntent={{
+              id: 1,
+              baseline: result("custom", 5_000),
+              target: result("saved:p1", null),
+              currency: "USD"
+            }}
+          />
+        </LanguageProvider>
+      );
+      await waitFor(() => expect(bodies).toHaveLength(2));
+      expect(bodies[0]).toMatchObject({
+        selector: null,
+        portfolio_holdings: { AAPL: 0.7, TLT: 0.3 },
+        portfolio_nav: 5_000
+      });
+      expect(bodies[1]).toMatchObject({
+        selector: { portfolio_id: "p1" },
+        portfolio_holdings: null,
+        portfolio_nav: 999
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

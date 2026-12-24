@@ -663,3 +663,38 @@ test("mobile 390x844 persistent chrome stays <= 180px and ?view=library reloads 
   expect(pageErrors).toEqual([]);
   expectCleanNetworkPolicy(api);
 });
+
+test("a first run in progress keeps its cards apart and shows the loading placeholder", async ({ page }) => {
+  await installApiMocks(page);
+  let finish = () => {};
+  const held = new Promise<void>((resolve) => { finish = resolve; });
+  await page.route("**/api/scenarios/run-stream", async (route) => {
+    await held;
+    await route.fallback();
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /Run (AI-suggested|hypothetical) stress/ }).click();
+  const progress = page.locator(".scenario-input-column > :last-child");
+  await expect(progress).toContainText("Cancel run");
+
+  for (const viewport of viewports) {
+    await page.setViewportSize(viewport);
+    const at = `${viewport.width}px`;
+    // The placeholder is remounted once when the lazy results panel arrives.
+    await expect(async () => {
+      const box = async (selector: string) => (await page.locator(selector).first().boundingBox())!;
+      const card = await box(".scenario-card");
+      const steps = (await progress.boundingBox())!;
+      const footer = await box(".app-footer");
+      const placeholder = await box(".skeleton-block");
+      expect(card.y + card.height, `scenario card above progress at ${at}`).toBeLessThanOrEqual(steps.y);
+      expect(steps.y + steps.height, `progress above footer at ${at}`).toBeLessThanOrEqual(footer.y);
+      expect(placeholder.width, `placeholder width at ${at}`).toBeGreaterThan(100);
+    }).toPass({ timeout: 5_000 });
+  }
+
+  finish();
+  await expect(
+    page.getByRole("group", { name: "How the scenario reaches this portfolio" })
+  ).toBeVisible();
+});

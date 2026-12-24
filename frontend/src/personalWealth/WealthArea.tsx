@@ -1657,12 +1657,28 @@ export function WealthArea({
                 </div>
                 <div className="wm-kpi">
                   <span className="wm-kpi-label">Joint Goal Success</span>
-                  <span className="wm-kpi-val">{formatPct(mcResult.joint_goal_success_probability)}</span>
+                  <span className="wm-kpi-val">
+                    {mcResult.goal_outcomes.length > 0
+                      ? formatPct(mcResult.joint_goal_success_probability)
+                      : lang === "ja"
+                        ? "対象の目標なし"
+                        : "No goals tested"}
+                  </span>
                   <span className="wm-kpi-sub">
-                    SE ±{formatPct(mcResult.joint_success_standard_error, 2)} · Seed {mcResult.seed} · {mcResult.num_paths} paths ({mcResult.runtime_ms} ms)
+                    {mcResult.goal_outcomes.length > 0
+                      ? `SE ±${formatPct(mcResult.joint_success_standard_error, 2)} · `
+                      : ""}
+                    Seed {mcResult.seed} · {mcResult.num_paths} paths ({mcResult.runtime_ms} ms)
                   </span>
                 </div>
               </div>
+              {mcResult.warnings.length > 0 ? (
+                <ul className="wm-kpi-sub" role="note">
+                  {mcResult.warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+              ) : null}
               <p className="wm-kpi-sub">{mcResult.calibration_and_limitations.join(" ")}</p>
             </div>
           ) : null}

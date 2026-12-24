@@ -14,6 +14,28 @@ import {
 import type { LocalSavedHorizonPath, LocalSavedScenario } from "../localLibrary";
 import type { HorizonPathResponse, ScenarioResult, ScenarioRunResponse } from "../types";
 
+function importNotice(
+  counts: { scenarios: number; paths: number; duplicates: number; noRoom: number },
+  isJa: boolean
+): string {
+  const parts = isJa
+    ? [
+        `${counts.scenarios}件のシナリオ、${counts.paths}件のマルチホライズン推移をインポートしました。`,
+        counts.duplicates > 0 ? `${counts.duplicates}件は保存済みのため省略しました。` : "",
+        counts.noRoom > 0
+          ? `${counts.noRoom}件は保存上限に達したため追加していません。不要な項目を削除してから再度お試しください。`
+          : ""
+      ]
+    : [
+        `Imported ${counts.scenarios} scenario(s) and ${counts.paths} horizon path(s).`,
+        counts.duplicates > 0 ? `${counts.duplicates} already saved here.` : "",
+        counts.noRoom > 0
+          ? `${counts.noRoom} not added because this library is full. Delete some saved items and import again.`
+          : ""
+      ];
+  return parts.filter(Boolean).join(isJa ? "" : " ");
+}
+
 export function LocalLibraryPanel({
   scenarios,
   horizonPaths,
@@ -37,7 +59,7 @@ export function LocalLibraryPanel({
   const [statusNotice, setStatusNotice] = useState<
     | { kind: "cleared" }
     | { kind: "exported"; scenarios: number; paths: number }
-    | { kind: "imported"; scenarios: number; paths: number }
+    | { kind: "imported"; scenarios: number; paths: number; duplicates: number; noRoom: number }
     | null
   >(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -52,9 +74,7 @@ export function LocalLibraryPanel({
         ? lang === "ja"
           ? `${statusNotice.scenarios}件のシナリオと${statusNotice.paths}件のマルチホライズン推移をJSON書き出ししました。`
           : `Exported ${statusNotice.scenarios} scenario(s) and ${statusNotice.paths} horizon path(s) to JSON.`
-        : lang === "ja"
-          ? `${statusNotice.scenarios}件のシナリオ、${statusNotice.paths}件のマルチホライズン推移をインポートしました。`
-          : `Imported ${statusNotice.scenarios} scenario(s) and ${statusNotice.paths} horizon path(s).`
+        : importNotice(statusNotice, lang === "ja")
     : null;
 
   const allTags = useMemo(
@@ -141,7 +161,9 @@ export function LocalLibraryPanel({
       setStatusNotice({
         kind: "imported",
         scenarios: res.importedScenarios,
-        paths: res.importedHorizonPaths
+        paths: res.importedHorizonPaths,
+        duplicates: res.skippedDuplicates,
+        noRoom: res.skippedNoRoom
       });
     } catch (exc) {
       setErrorMsg(exc instanceof Error ? exc.message : String(exc));
@@ -290,7 +312,11 @@ export function LocalLibraryPanel({
       {filteredScenarios.length === 0 && filteredPaths.length === 0 ? (
         <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
           <FolderArchive size={15} aria-hidden="true" />{" "}
-          {lang === "ja"
+          {scenarios.length + horizonPaths.length > 0
+            ? lang === "ja"
+              ? "条件に一致する保存済みシナリオはありません。"
+              : "No saved scenarios match this search."
+            : lang === "ja"
             ? "ブラウザに保存されたシナリオはまだありません。実行結果ツールバーの「ブラウザに保存」から保存できます。"
             : "No browser-saved scenarios yet. Run a scenario or horizon path and click \"Save to browser\" to archive it on this device."}
         </p>

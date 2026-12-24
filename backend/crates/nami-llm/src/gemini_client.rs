@@ -263,7 +263,9 @@ fn extract_vertex_error_fields(value: &Value) -> Option<(Option<u16>, Option<Str
     Some((code, status, message))
 }
 
-fn classify_reqwest_error(err: &reqwest::Error, timeout_secs: u64) -> AttemptError {
+fn classify_reqwest_error(err: reqwest::Error, timeout_secs: u64) -> AttemptError {
+    // The request URL names the cloud project, and this message can reach the browser.
+    let err = err.without_url();
     if err.is_builder() {
         return AttemptError {
             is_timeout: false,
@@ -628,7 +630,7 @@ impl VertexGeminiTransport {
         let resp = tokio::time::timeout(self.chunk_timeout, req.send())
             .await
             .map_err(|_| AttemptError::timeout(timeout_secs, "waiting for response headers"))?
-            .map_err(|e| classify_reqwest_error(&e, timeout_secs))?;
+            .map_err(|e| classify_reqwest_error(e, timeout_secs))?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -667,7 +669,7 @@ impl VertexGeminiTransport {
         }
 
         parse_vertex_sse_stream_attempt(resp.bytes_stream(), self.chunk_timeout, |e| {
-            classify_reqwest_error(&e, timeout_secs)
+            classify_reqwest_error(e, timeout_secs)
         })
         .await
     }
@@ -1660,6 +1662,20 @@ mod tests {
         assert_eq!(citations[0].snippet, None);
         assert!(citations[0].grounding_metadata.is_some());
         assert!(has_grounding(&resp));
+    }
+
+    #[tokio::test]
+    async fn transport_errors_do_not_expose_the_request_url() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = client
+            .get("http://127.0.0.1:1/v1/projects/private-project/locations/global")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("private-project"));
+        let message = classify_reqwest_error(err, 5).message;
+        assert!(!message.contains("private-project"), "{message}");
+        assert!(!message.contains("127.0.0.1"), "{message}");
     }
 
     #[tokio::test]

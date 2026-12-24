@@ -786,8 +786,8 @@ Diagnostics flag review points when:
 - A name's modeled P&L is dominated by its periphery shock rather than the factor
   model (the factor attribution views do not explain that name's result).
 - **Band coverage** — K of the N material factor shocks have NO enforced
-  evidence band (envelope `count < 3`), so their magnitudes are LLM judgment rather
-  than analog-anchored (info when a minority, warning when more than half).
+  evidence band (envelope `count < 3`), so their magnitudes are judgment rather than
+  analog-anchored (info when a minority, warning when more than half).
 - **Scenario vs replay** — the scenario's total P&L lands OUTSIDE the
   selected analogs' replayed severity range (milder than every analog, or harsher
   than every analog). Threshold-free: the bounds are the scenario's own evidence base.

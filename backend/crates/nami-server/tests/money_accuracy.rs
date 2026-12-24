@@ -431,6 +431,8 @@ async fn ask_runs_the_stress_the_user_stated() {
     for prompt in [
         "Run the covid pandemic scenario",
         "What if aliens land?",
+        "What would a zombie apocalypse do?",
+        "火山が噴火する災害が起きたら？",
         "Shock SPY 20%",
     ] {
         let reply = ask(prompt, json!({})).await;
@@ -448,6 +450,15 @@ async fn ask_runs_the_stress_the_user_stated() {
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A default nobody asked for is named beside its numbers.
+    let default_note = "No scenario was named";
+    let vague = ask("Explain my loss", json!({})).await;
+    let text = vague["answer_markdown"].as_str().unwrap();
+    assert!(text.starts_with(default_note), "{text}");
+    let named = ask("Run the AI capex unwind", json!({})).await;
+    let text = named["answer_markdown"].as_str().unwrap();
+    assert!(!text.contains(default_note), "{text}");
 
     // An edit changes only what was edited, and uses the parent's completion setting.
     let first = ask("Run the AI capex unwind", json!({})).await;

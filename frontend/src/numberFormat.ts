@@ -37,13 +37,15 @@ export function formatSignedCurrency(value: number, currency = "USD", digits = 0
 }
 
 /**
- * Parse a free-text portfolio value into a positive number, or null.
+ * Parse a free-text US-dollar portfolio value into a positive number, or null.
+ * An amount marked with another currency is refused: reading ¥1,000,000 as
+ * $1,000,000 would overstate it more than a hundredfold.
  * Accepts "$1,000,000", "1,000,000", "1m", "250k", "2.5b". Rejects junk,
  * non-finite, and non-positive (so JSON never carries a silent NaN/null NAV).
  */
 export function parseNav(input: string): number | null {
   if (!input) return null;
-  const cleaned = input.trim().toLowerCase().replace(/[¥￥$€£,\s]/g, "");
+  const cleaned = input.trim().toLowerCase().replace(/[$,\s]/g, "");
   const match = cleaned.match(/^([0-9]*\.?[0-9]+)([kmb])?$/);
   if (!match) return null;
   const mult = match[2] === "k" ? 1e3 : match[2] === "m" ? 1e6 : match[2] === "b" ? 1e9 : 1;

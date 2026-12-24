@@ -389,12 +389,24 @@ export function factorReasoningRows(
     .sort((a, b) => a.contribution - b.contribution);
 }
 
+/** Within ±5bps, where a result has no direction worth explaining. */
+function isFlat(total: number): boolean {
+  return Math.abs(total) <= 0.0005;
+}
+
+/**
+ * The factor that best explains the total: the largest one moving the same way, since a factor
+ * that gained cannot be what drove a loss. Falls back to the largest overall when none do.
+ */
 export function topContributor(
   result: ScenarioResult,
   method: AttributionMethod,
   factors?: FactorMetadataMap
 ) {
-  const entries = Object.entries(selectedFactorAttribution(result, method));
+  const all = Object.entries(selectedFactorAttribution(result, method));
+  const total = result.portfolio_pnl.total_pnl;
+  const sameWay = isFlat(total) ? [] : all.filter(([, value]) => value * total > 0);
+  const entries = sameWay.length > 0 ? sameWay : all;
   if (entries.length === 0) {
     return { factor: "None", factorLabel: "None", contribution: 0, shockApplied: 0 };
   }
@@ -472,7 +484,7 @@ export function buildReadout(
     (sum, value) => sum + value,
     0
   );
-  const direction = total > 0.0005 ? "gain" : total < -0.0005 ? "loss" : "flat";
+  const direction = isFlat(total) ? "flat" : total > 0 ? "gain" : "loss";
   const magnitude = formatPercent(Math.abs(total));
   const headline =
     direction === "flat"

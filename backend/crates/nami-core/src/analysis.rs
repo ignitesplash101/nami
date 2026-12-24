@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::wealth::{CoverageSummary, PositionRecord, RunManifest, UnifiedPortfolioSelector};
 
 pub const ANALYSIS_CHART_SPEC_VERSION: &str = "nami-chart-v1";
-pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-17.phase82.v1";
-pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-17.phase82.v1";
+pub const ANALYSIS_CATALOG_VERSION: &str = "2026-12-24.phase82.v2";
+pub const ANALYSIS_WIDGET_RESOURCE_VERSION: &str = "2026-12-24.phase82.v2";
 
 /// Typed interactive chart/mark selection passed across Nami Web, MCP Apps widget callbacks,
 /// suggested prompts, and direct MCP tool calls. Server resolves row/col and raw coordinates

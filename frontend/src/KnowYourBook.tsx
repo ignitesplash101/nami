@@ -755,11 +755,12 @@ function EventsBody({
       if (!q) return true;
       return (
         row.name.toLowerCase().includes(q) ||
+        (ja?.events[row.event_id] ?? "").toLowerCase().includes(q) ||
         row.event_id.toLowerCase().includes(q) ||
-        row.tags.some((tag) => tag.toLowerCase().includes(q))
+        row.tags.some((tag) => `${tag} ${ja?.tags[tag] ?? ""}`.toLowerCase().includes(q))
       );
     });
-  }, [replay.per_event, activeTag, query]);
+  }, [replay.per_event, activeTag, query, ja]);
 
   const exportCsv = () =>
     downloadCsv(
@@ -821,7 +822,7 @@ function EventsBody({
           />
         </label>
         {allTags.length ? (
-          <div className="events-tag-strip" role="group" aria-label="Event tags">
+          <div className="events-tag-strip" role="group" aria-label={t("Event tags")}>
             <button
               type="button"
               className={`events-tag-pill${activeTag === "__all__" ? " is-active" : ""}`}
@@ -856,6 +857,13 @@ function EventsBody({
             </tr>
           </thead>
           <tbody>
+            {filtered.length === 0 ? (
+              <tr>
+                <td colSpan={onSeedFromEvent ? 7 : 6} className="muted">
+                  {lang === "ja" ? "条件に一致するイベントはありません。" : "No events match this filter."}
+                </td>
+              </tr>
+            ) : null}
             {filtered.map((row) => (
               <tr key={row.event_id}>
                 <td>{lang === "ja" ? ja?.events[row.event_id] ?? row.name : row.name}</td>

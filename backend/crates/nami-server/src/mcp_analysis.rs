@@ -14,6 +14,7 @@ use nami_core::analysis::{
     ComparisonThresholdRule, PositionSizingRequest, SelectionContext, ThresholdRuleMutation,
     ANALYSIS_CATALOG_VERSION, ANALYSIS_WIDGET_RESOURCE_VERSION,
 };
+use nami_core::portfolio::{get_sample_portfolio, Portfolio};
 use nami_core::security::{SCOPE_ANALYTICS_RUN, SCOPE_PORTFOLIO_READ};
 use nami_core::wealth::UnifiedPortfolioSelector;
 use nami_llm::{
@@ -542,6 +543,7 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                     "client_tab_id": { "type": "string", "description": "Per-tab identifier isolating unsaved preview selections across tabs." },
                     "is_preview": { "type": "boolean", "default": false },
                     "confirm_multi_market_test": { "type": "boolean", "default": false },
+                    "portfolio_key": { "type": "string", "description": "Sample book key, or saved:<id> / group:<id>." },
                     "portfolio_id": { "type": "string" },
                     "group_id": { "type": "string" },
                     "dynamic_group_id": { "type": "string" },
@@ -616,6 +618,7 @@ pub fn interactive_analysis_tool_definitions() -> Vec<Value> {
                     "selected_id": { "type": "string" },
                     "compare_run_ids": { "type": "array", "items": { "type": "string" } },
                     "language": { "type": "string", "enum": ["en", "ja"], "default": "en" },
+                    "portfolio_key": { "type": "string", "description": "Sample book key, or saved:<id> / group:<id>." },
                     "portfolio_id": { "type": "string" },
                     "group_id": { "type": "string" },
                     "dynamic_group_id": { "type": "string" },
@@ -801,14 +804,42 @@ fn chart_table(spec: &AnalysisChartSpec) -> Value {
     })
 }
 
+/// The sample book named by `portfolio_key`. `saved:` and `group:` keys go to the selector.
+fn sample_book_from_args(args: &Value) -> Result<Option<Portfolio>, String> {
+    let Some(key) = args.get("portfolio_key").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let other = [
+        "portfolio_id",
+        "group_id",
+        "dynamic_group_id",
+        "portfolio_holdings",
+    ]
+    .into_iter()
+    .find(|name| args.get(name).is_some_and(|v| !v.is_null()));
+    if let Some(other) = other {
+        return Err(format!("Give either portfolio_key or {other}, not both."));
+    }
+    if key.starts_with("saved:") || key.starts_with("group:") {
+        return Ok(None);
+    }
+    get_sample_portfolio(key)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
 fn selector_from_args(args: &Value) -> Result<Option<UnifiedPortfolioSelector>, String> {
+    let key = args.get("portfolio_key").and_then(Value::as_str);
     let pid = args
         .get("portfolio_id")
         .and_then(Value::as_str)
-        .map(|s| s.strip_prefix("saved:").unwrap_or(s).to_string());
+        .map(|s| s.strip_prefix("saved:").unwrap_or(s))
+        .or_else(|| key.and_then(|k| k.strip_prefix("saved:")))
+        .map(str::to_string);
     let gid = args
         .get("group_id")
         .and_then(Value::as_str)
+        .or_else(|| key.and_then(|k| k.strip_prefix("group:")))
         .map(str::to_string);
     let dgid = args
         .get("dynamic_group_id")
@@ -857,6 +888,7 @@ pub async fn dispatch_interactive_analysis_tool(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Missing required 'prompt' argument.".to_string())?
                 .to_string();
+            let sample = sample_book_from_args(args)?;
             let portfolio_holdings = args
                 .get("portfolio_holdings")
                 .and_then(Value::as_object)
@@ -966,11 +998,12 @@ pub async fn dispatch_interactive_analysis_tool(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     selector: selector_from_args(args)?,
-                    portfolio_holdings,
                     portfolio_name: args
                         .get("portfolio_name")
                         .and_then(Value::as_str)
-                        .map(str::to_string),
+                        .map(str::to_string)
+                        .or_else(|| sample.as_ref().map(|p| p.name.clone())),
+                    portfolio_holdings: sample.map(|p| p.holdings).or(portfolio_holdings),
                     portfolio_nav: args.get("portfolio_nav").and_then(Value::as_f64),
                     reporting_currency: args
                         .get("reporting_currency")
@@ -1258,11 +1291,14 @@ pub async fn dispatch_interactive_analysis_tool(
                     .map_err(crate::mcp::api_error_text)?
                     .ok_or_else(|| format!("Active run '{}' not found.", th.active_run_id))?
             } else {
+                let sample = sample_book_from_args(args)?;
                 create_analysis_run(
                     state,
                     DEFAULT_ANALYSIS_OWNER,
                     CreateAnalysisRunInput {
                         selector: selector_from_args(args)?,
+                        portfolio_name: sample.as_ref().map(|p| p.name.clone()),
+                        portfolio_holdings: sample.map(|p| p.holdings),
                         scenario_key: args
                             .get("scenario_key")
                             .and_then(Value::as_str)

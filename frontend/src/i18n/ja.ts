@@ -109,7 +109,7 @@ function formatDiagnosticJa(
         typeof ev.material === "number" ? Math.round(ev.material) : diagnostic.factors.length;
       const unbanded =
         typeof ev.unbanded === "number" ? Math.round(ev.unbanded) : diagnostic.factors.length;
-      return `主要なファクターショック ${material} 件中 ${unbanded} 件が、強制的な根拠バンド（類似観測件数 3 件以上）の外にあります（${fList}）。これらの変動幅は過去類似イベントによる制約ではなくLLMの判断に基づいています。`;
+      return `主要なファクターショック ${material} 件中 ${unbanded} 件が、強制的な根拠バンド（類似観測件数 3 件以上）の外にあります（${fList}）。裏付けとなる類似イベントが少ないため、これらの変動幅は判断値として扱ってください。`;
     }
     case "correlation_conflict": {
       const left = diagnostic.factors[0] ? fName(diagnostic.factors[0]) : "";
@@ -239,6 +239,7 @@ export const JA_BUNDLE: JaBundle = {
     "Country": "国",
     "Contribution to P&L": "P&L寄与度",
     "Model diagnostics": "モデル診断",
+    "Risk diagnostics": "リスク診断",
     "Conditional attribution unavailable for this result — showing the engine's naive algebra.":
       "この結果では条件付き寄与分解が利用できないため、単純線形寄与を表示しています。",
 
@@ -492,6 +493,7 @@ export const JA_BUNDLE: JaBundle = {
     "Loading historical events…": "過去イベント読込中…",
     "Filter events by keyword…": "イベント名・タグで検索…",
     "All tags": "すべて",
+    "Event tags": "イベントのタグ",
     "Explore similar": "類似シナリオ作成",
     "Days": "日数",
     "Modeled P&L": "モデル化 P&L",
@@ -609,6 +611,15 @@ export const JA_BUNDLE: JaBundle = {
     "Viewing shared read-only snapshot": "閲覧専用の共有スナップショットを表示中",
     "expires": "有効期限",
     "Dismiss": "閉じる",
+    "Dismiss notification": "通知を閉じる",
+    "How the scenario reaches this portfolio": "シナリオがポートフォリオに波及する経路",
+    "Loading cached result": "保存済みの結果を読み込み中",
+    "Running scenario": "シナリオを実行中",
+    "Scenario complete": "シナリオの試算が完了しました",
+    "modeled portfolio P&L": "モデル化ポートフォリオ P&L",
+    "View": "表示",
+    "This shared snapshot link is unavailable or expired.": "この共有リンクは無効か、有効期限が切れています。",
+    "Could not reach nami to open this shared snapshot. Check your connection and reload.": "共有スナップショットを開けませんでした。通信状況を確認して再読み込みしてください。",
 
     // Phase 50: Complete Japanese Localization & Free T-1 JPY Display
     "Loading methodology…": "メソドロジーを読み込み中…",
@@ -668,7 +679,7 @@ export const JA_BUNDLE: JaBundle = {
     "Delete": "削除",
     "All": "すべて",
     // Phase 61: LLM-first direct pricing & advisory coherence
-    "Modeled LLM factor P&L": "モデル化ファクターP&L（LLM直接）",
+    "Modeled factor P&L": "モデル化ファクターP&L",
     "3y-covariance completed reference": "3年共分散補完の参考P&L",
     "Fine-tune shocks": "ショック幅を微調整",
     "Thin analog evidence": "類似観測少",

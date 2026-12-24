@@ -1407,7 +1407,7 @@ pub async fn dispatch_personal_wealth_tool(
             match personal_wealth_service::simulate_wealth_paths(state, &scope, &cfg, ctx).await {
                 Ok((res, job, saved_run_id)) => tool_ok(
                     format!(
-                        "Long-horizon MC ({}m x {} paths, seed {}): P10 {:.2}, P50 {:.2}, P90 {:.2} {}, joint goal success {:.1}%.",
+                        "Long-horizon MC ({}m x {} paths, seed {}): P10 {:.2}, P50 {:.2}, P90 {:.2} {}, {}.{}",
                         res.horizon_months,
                         res.num_paths,
                         res.seed,
@@ -1415,7 +1415,15 @@ pub async fn dispatch_personal_wealth_tool(
                         res.terminal_net_worth_p50_nominal,
                         res.terminal_net_worth_p90_nominal,
                         res.reporting_currency,
-                        res.joint_goal_success_probability * 100.0
+                        if res.goal_outcomes.is_empty() {
+                            "no goals were tested".to_string()
+                        } else {
+                            format!(
+                                "joint goal success {:.1}%",
+                                res.joint_goal_success_probability * 100.0
+                            )
+                        },
+                        res.warnings.iter().map(|w| format!(" {w}")).collect::<String>()
                     ),
                     json!({ "result": res, "job": job, "saved_run_id": saved_run_id }),
                 ),
