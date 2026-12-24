@@ -631,9 +631,9 @@ mod tests {
                 -0.0127, NAN, NAN, -0.2301, 0.1073, 0.2186, 0.0838, NAN, NAN, NAN, 0.1972, 0.0006,
                 0.0508,
             ],
-            "volmageddon-2018" => vec![
-                -0.0875, -0.0890, -0.0885, -0.0818, -0.0750, -0.0852, -0.0486, -0.0844, -0.0844,
-                -0.0912, 0.9642, 0.0017, 0.0153,
+            "inflation-ukraine-2022" => vec![
+                -0.2044, -0.2038, -0.1934, -0.2725, -0.3438, -0.0525, 0.0041, -0.2480, -0.2255,
+                -0.1740, 0.5478, 0.0134, 0.0884,
             ],
             other => panic!("add the realized moves for '{other}' to this fixture"),
         }
@@ -744,6 +744,19 @@ mod tests {
                 (scenario - average).abs() < 1e-12,
                 "{book} book: scenario {scenario:.4} is not the average of {episodes:.4?}"
             );
+        }
+    }
+
+    #[test]
+    fn every_ai_selloff_episode_has_technology_leading_and_defensives_holding_up() {
+        let matrix = ai_selloff_matrix();
+        let col = |factor: &str| matrix.factors.iter().position(|f| f == factor).unwrap();
+        for (id, row) in matrix.event_ids.iter().zip(&matrix.rows) {
+            let market = row[col("SPY")];
+            let defensives = (row[col("XLP")] + row[col("XLU")]) / 2.0;
+            assert!(market < 0.0, "{id}: the market did not fall");
+            assert!(row[col("XLK")] < market, "{id}: technology did not lead");
+            assert!(defensives > market, "{id}: defensives did not hold up");
         }
     }
 

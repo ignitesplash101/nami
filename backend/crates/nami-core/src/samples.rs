@@ -73,7 +73,7 @@ pub fn scenario_fallback_events(key: &str) -> &'static [&'static str] {
         "ai_capex_unwind" => &[
             "ai-capex-shock-2025",
             "dotcom-crash-2000",
-            "volmageddon-2018",
+            "inflation-ukraine-2022",
         ],
         "sovereign_yield_shock" => &[
             "uk-gilt-crisis-2022",
