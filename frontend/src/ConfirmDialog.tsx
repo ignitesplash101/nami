@@ -12,6 +12,7 @@ interface ConfirmDialogProps {
   title: string;
   body: ReactNode;
   confirmLabel?: string;
+  cancelLabel?: string;
   // Destructive confirms: the confirm button takes the loss-red treatment.
   danger?: boolean;
   // Exact-match gate (e.g. "DELETE") — confirm stays disabled until typed.
@@ -26,6 +27,7 @@ export function ConfirmDialog({
   title,
   body,
   confirmLabel = "Confirm",
+  cancelLabel = "Cancel",
   danger = false,
   typeToConfirm,
   busy = false
@@ -78,7 +80,7 @@ export function ConfirmDialog({
             onClick={onClose}
             disabled={busy}
           >
-            Cancel
+            {cancelLabel}
           </button>
           <button
             type="button"

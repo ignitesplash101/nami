@@ -22,16 +22,17 @@ pub const PERSONAL_WEALTH_SCHEMA_VERSION: u32 = 1;
 
 /// Canonical sampler version for seeded long-horizon Monte Carlo projections
 /// (deliberately separate from the 1-week predictive stress `fhs-mc-v1` engine).
-pub const LONG_HORIZON_SAMPLER_VERSION: &str = "pw-lhmc-v2";
+pub const LONG_HORIZON_SAMPLER_VERSION: &str = "pw-lhmc-v3";
 
 /// Canonical deterministic projection engine version.
-pub const DETERMINISTIC_PROJECTION_VERSION: &str = "pw-det-v2";
+pub const DETERMINISTIC_PROJECTION_VERSION: &str = "pw-det-v3";
 
 /// Maximum accepted raw import payload size (2 MiB).
 pub const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum rows parsed from a single import file/paste.
-pub const MAX_IMPORT_ROWS: usize = 5_000;
+/// Maximum rows in a single import. A preview is one stored document and is applied one
+/// record at a time, so larger files have to be split.
+pub const MAX_IMPORT_ROWS: usize = 1_000;
 
 /// Maximum length of individual text fields in imports/records.
 pub const MAX_TEXT_FIELD_CHARS: usize = 512;
@@ -912,6 +913,12 @@ pub struct ImportAuditRecord {
     pub created_doc_refs: Vec<(PersonalWealthCollection, String)>,
     #[serde(default)]
     pub prior_docs: Vec<PersonalWealthStoredDoc>,
+    /// Accounts the import deleted; their earlier state is in `prior_docs`.
+    #[serde(default)]
+    pub removed_doc_ids: Vec<String>,
+    /// False while the import is still being written, so an interrupted one can be resumed.
+    #[serde(default = "default_true")]
+    pub completed: bool,
     pub summary: String,
 }
 
@@ -1363,7 +1370,15 @@ pub struct WealthRunManifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BalanceSheetInclusion {
     pub item_id: String,
+    /// Identity of the item across dates and sources; `item_id` can differ between snapshots.
+    #[serde(default)]
+    pub canonical_key: String,
+    /// Saved account this line belongs to; an itemised account has several lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticker: Option<String>,
     pub account_kind: WealthAccountKind,
     pub entity_scope: EntityScope,
     #[serde(default)]
@@ -1387,6 +1402,9 @@ pub struct BalanceSheetInclusion {
     pub restrictions: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Repayment terms of a loan, in `currency`, with the monthly payment always filled in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loan_terms: Option<MortgageTerms>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1537,6 +1555,9 @@ pub struct CashflowMonthlySummary {
     pub owner_distributions: f64,
     pub economic_saving: f64,
     pub liquid_cash_movement: f64,
+    /// Investment purchases minus sales.
+    #[serde(default)]
+    pub net_investment: f64,
     pub saving_rate: Option<f64>,
     pub saving_rate_denominator: String,
     pub data_detail_status: String,

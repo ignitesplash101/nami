@@ -127,6 +127,44 @@ const JA: Record<string, string> = {
   "Price effect": "価格要因",
   "FX effect": "為替要因",
   "Compounded interaction": "複合交差要因",
+  Skipped: "スキップ",
+  "Already saved": "保存済み",
+  Conflicts: "競合",
+  "Rows that will not be imported": "取り込まれない行",
+  "Please check before applying": "反映前にご確認ください",
+  Change: "変更",
+  Before: "変更前",
+  After: "変更後",
+  Difference: "差額",
+  add: "追加",
+  update: "更新",
+  unchanged: "変更なし",
+  remove: "削除",
+  "Needs review": "要確認",
+  "Propose removing saved accounts that are not in this file": "このファイルにない保存済み口座の削除を提案する",
+  "Also import transactions that look already saved": "保存済みと思われる取引も取り込む",
+  "The import changed after the last preview. Preview it again before applying.":
+    "前回のプレビュー後に取込内容が変わりました。反映する前にもう一度プレビューしてください。",
+  "Full backup": "全データのバックアップ",
+  "Download file": "ファイルをダウンロード",
+  "Only the beginning is shown here. Download the file for the complete content.":
+    "ここには冒頭のみ表示しています。全内容はファイルをダウンロードしてください。",
+  Edit: "編集",
+  Cancel: "キャンセル",
+  "Add reserve": "リザーブを追加",
+  "Save changes": "変更を保存",
+  "Delete reserve": "リザーブを削除",
+  "Delete account": "口座を削除",
+  "Delete goal": "目標を削除",
+  "This money will count as available cash again. This cannot be undone.":
+    "この金額は再び利用可能な現金として扱われます。元に戻せません。",
+  "This removes the account and its balance for good. Archive it instead to keep the record.":
+    "口座と残高を完全に削除します。記録を残す場合はアーカイブしてください。",
+  "This removes the goal for good. This cannot be undone.": "目標を完全に削除します。元に戻せません。",
+  "Not found": "見つかりません",
+  "Saved a copy of": "コピーを保存しました：",
+  "Saved a new plan with the default assumptions. It has no monthly income, spending, or events yet.":
+    "標準の前提で新しいプランを保存しました。月次の収入・支出・イベントはまだ設定されていません。",
 };
 
 export function pwT(lang: SupportedLanguage, en: string): string {

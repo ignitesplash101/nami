@@ -6097,6 +6097,7 @@ th.sortable.num button {
 .pw-full-label { display: flex; flex-direction: column; gap: 4px; font-size: .78rem; color: var(--text-2); }
 .pw-full-label textarea { font-family: var(--font-mono); font-size: .78rem; }
 .pw-mt-sm { margin-top: 8px; }
+.pw-message-list { margin: 6px 0; padding-left: 18px; max-height: 220px; overflow: auto; overflow-wrap: anywhere; }
 .pw-subblock { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
 .pw-subblock h4 { margin: 0 0 6px; font-size: .8rem; color: var(--text-2); }
 .pw-export-pre { margin: 0; padding: 10px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; font-size: .74rem; max-height: 300px; overflow: auto; white-space: pre-wrap; word-break: break-word; }

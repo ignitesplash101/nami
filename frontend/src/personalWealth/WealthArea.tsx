@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api";
+import { ConfirmDialog } from "../ConfirmDialog";
+import { downloadText } from "../csv";
 import type { PortfolioGroupRecord, SavedPortfolioRecord, SupportedLanguage } from "../types";
+import { useOverlay } from "../useOverlay";
 import {
   analyzeWealthCashflows,
   applyWealthImport,
@@ -8,11 +11,12 @@ import {
   compareWealthPlans,
   deleteWealthAccount,
   deleteWealthGoal,
+  deleteWealthReserve,
   exportWealthReportText,
+  fetchCashflowBundle,
   fetchHouseholdConfig,
   fetchWealthHistory,
   fetchWealthOverview,
-  listCashflowEntries,
   listWealthAccounts,
   listWealthGoals,
   listWealthPlans,
@@ -33,6 +37,8 @@ import {
 } from "./api";
 import type { WealthQuery } from "./api";
 import { formatMoney, formatPct, formatSignedMoney, pwT } from "./copy";
+import { ImportPreviewReview } from "./ImportPreviewReview";
+import { MessageList } from "./MessageList";
 import type {
   CashflowAnalysisResult,
   CashflowEntryRecord,
@@ -50,6 +56,7 @@ import type {
   ImportSourceKind,
   MonteCarloSimulationResult,
   PlanComparisonResult,
+  ReservePolicyRecord,
   WealthAccountKind,
   WealthAccountRecord,
   WealthHistoryResponse,
@@ -85,7 +92,22 @@ export interface WealthAreaProps {
   onForbidden: () => void;
 }
 
+type ExportFormat = "json" | "markdown" | "csv" | "backup";
+
+interface PendingDelete {
+  title: string;
+  body: string;
+  run: () => Promise<unknown>;
+}
+
 const CURRENCY_CHOICES = ["JPY", "USD", "SGD", "HKD", "EUR", "GBP"];
+const EXPORT_FILES: Record<ExportFormat, { name: string; mimeType: string }> = {
+  json: { name: "nami_household_report.json", mimeType: "application/json;charset=utf-8" },
+  markdown: { name: "nami_household_report.md", mimeType: "text/markdown;charset=utf-8" },
+  csv: { name: "nami_household_report.csv", mimeType: "text/csv;charset=utf-8" },
+  backup: { name: "nami_household_backup.json", mimeType: "application/json;charset=utf-8" },
+};
+const EXPORT_ON_SCREEN_CHARS = 6000;
 
 function initialSubTab(): WealthSubTab {
   if (typeof window === "undefined") return "overview";
@@ -147,6 +169,7 @@ export function WealthArea({
   const [cashflowAnalysis, setCashflowAnalysis] = useState<CashflowAnalysisResult | null>(null);
   const [accounts, setAccounts] = useState<WealthAccountRecord[]>([]);
   const [cashflowEntries, setCashflowEntries] = useState<CashflowEntryRecord[]>([]);
+  const [reserves, setReserves] = useState<ReservePolicyRecord[]>([]);
   const [goals, setGoals] = useState<FinancialGoalRecord[]>([]);
   const [plans, setPlans] = useState<WealthPlanRecord[]>([]);
   const [runs, setRuns] = useState<WealthRunRecord[]>([]);
@@ -169,13 +192,16 @@ export function WealthArea({
   const [reserveName, setReserveName] = useState("Emergency Reserve");
   const [reserveCcy, setReserveCcy] = useState("JPY");
   const [reserveAmount, setReserveAmount] = useState("");
+  const [editedReserve, setEditedReserve] = useState<ReservePolicyRecord | null>(null);
 
   // Import & Reconcile state
   const [importSource, setImportSource] = useState<ImportSourceKind>("csv");
   const [importShape, setImportShape] = useState<ImportDataShape>("dated_account_balances");
   const [importLabel, setImportLabel] = useState("Statement import");
   const [importText, setImportText] = useState("");
-  const [importPreview, setImportPreview] = useState<ImportPreviewRecord | null>(null);
+  const [importProposeRemovals, setImportProposeRemovals] = useState(false);
+  const [importDuplicates, setImportDuplicates] = useState(false);
+  const [previewed, setPreviewed] = useState<{ input: string; preview: ImportPreviewRecord } | null>(null);
   const [importAllowRemovals, setImportAllowRemovals] = useState(false);
   const [lastImportApply, setLastImportApply] = useState<ImportApplyResponse | null>(null);
 
@@ -222,7 +248,10 @@ export function WealthArea({
   const [allocResult, setAllocResult] = useState<GoalAllocationProposalResult | null>(null);
 
   // Export preview drawer
-  const [exportOutput, setExportOutput] = useState<{ format: string; content: string } | null>(null);
+  const [exportOutput, setExportOutput] = useState<{ format: ExportFormat; content: string } | null>(null);
+
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
+  const deleteDialog = useOverlay();
 
   const abortRef = useRef<AbortController | null>(null);
   const genRef = useRef(0);
@@ -266,7 +295,7 @@ export function WealthArea({
         fetchWealthHistory(query, ac.signal),
         analyzeWealthCashflows(query, ac.signal),
         listWealthAccounts(false, ac.signal),
-        listCashflowEntries(ac.signal),
+        fetchCashflowBundle(ac.signal),
         listWealthGoals(ac.signal),
         listWealthPlans(ac.signal),
         listWealthRuns(20, ac.signal),
@@ -277,7 +306,8 @@ export function WealthArea({
       setHistory(hist);
       setCashflowAnalysis(cfAn);
       setAccounts(accts);
-      setCashflowEntries(cfs);
+      setCashflowEntries(cfs.entries);
+      setReserves(cfs.reserves);
       setGoals(gs);
       setPlans(pls);
       setRuns(rns);
@@ -325,6 +355,20 @@ export function WealthArea({
     }
   };
 
+  const askToDelete = (request: PendingDelete) => {
+    setPendingDelete(request);
+    deleteDialog.open();
+  };
+
+  const handleConfirmDelete = async () => {
+    deleteDialog.close();
+    if (!pendingDelete) return;
+    await withAction("delete", async () => {
+      await pendingDelete.run();
+      await loadWorkspace();
+    });
+  };
+
   const handleSaveAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!acctName.trim()) return;
@@ -355,14 +399,25 @@ export function WealthArea({
     if (!reserveName.trim() || !Number.isFinite(amt) || amt <= 0) return;
     await withAction("save_reserve", async () => {
       await upsertWealthReserve({
+        ...(editedReserve
+          ? { reserve_id: editedReserve.reserve_id, expected_revision: editedReserve.revision }
+          : {}),
         name: reserveName.trim(),
         currency: reserveCcy.toUpperCase(),
         target_amount: amt,
       });
+      setEditedReserve(null);
       setReserveAmount("");
       setStatusMsg(tr("Protected reserves") + " OK");
       await loadWorkspace();
     });
+  };
+
+  const handleEditReserve = (reserve: ReservePolicyRecord) => {
+    setEditedReserve(reserve);
+    setReserveName(reserve.name);
+    setReserveCcy(reserve.currency);
+    setReserveAmount(String(reserve.target_amount));
   };
 
   const handleToggleLinkedPortfolio = async (pid: string) => {
@@ -391,34 +446,43 @@ export function WealthArea({
     });
   };
 
+  const importRequest = {
+    source_kind: importSource,
+    data_shape: importShape,
+    source_label: importLabel.trim() || "Statement import",
+    balance_as_of_date: asOfDate || undefined,
+    raw_text: importText,
+    allow_removals_proposal: importProposeRemovals,
+    include_probable_duplicates: importDuplicates,
+  };
+  // A preview describes one exact input, so it is only shown and applied while that input stands.
+  const importInput = JSON.stringify(importRequest);
+  const importPreview = previewed?.input === importInput ? previewed.preview : null;
+
   const handlePreviewImport = async () => {
     if (!importText.trim()) return;
     await withAction("preview_import", async () => {
-      const prev = await previewWealthImport({
-        source_kind: importSource,
-        data_shape: importShape,
-        source_label: importLabel.trim() || "Statement import",
-        balance_as_of_date: asOfDate || undefined,
-        raw_text: importText,
-      });
-      setImportPreview(prev);
+      const preview = await previewWealthImport(importRequest);
+      setPreviewed({ input: importInput, preview });
+      setImportAllowRemovals(false);
       setLastImportApply(null);
     });
   };
 
   const handleApplyImport = async () => {
     if (!importPreview) return;
+    const removing = importAllowRemovals && importPreview.diff.proposed_removals > 0;
     await withAction("apply_import", async () => {
       const applied = await applyWealthImport(importPreview.preview_id, {
         preview_id: importPreview.preview_id,
         expected_input_digest: importPreview.normalized_input_digest,
         confirm_apply: true,
-        allow_removals: importAllowRemovals,
-        confirm_removals: importAllowRemovals,
+        allow_removals: removing,
+        confirm_removals: removing,
         idempotency_key: `ui_${importPreview.preview_id}`,
       });
       setLastImportApply(applied);
-      setImportPreview(null);
+      setPreviewed(null);
       setImportText("");
       setStatusMsg(applied.summary);
       await loadWorkspace();
@@ -480,14 +544,36 @@ export function WealthArea({
     });
   };
 
+  const planInUse = plans.find((p) => p.plan_id === (selectedPlanId || overview?.active_plan_id));
+
   const handleSavePlan = async () => {
     if (!newPlanName.trim()) return;
     await withAction("save_plan", async () => {
       const saved = await upsertWealthPlan({
+        ...(planInUse
+          ? {
+              assumptions: planInUse.assumptions,
+              events: planInUse.events,
+              goal_priority_overrides: planInUse.goal_priority_overrides,
+              goal_contribution_overrides: planInUse.goal_contribution_overrides,
+              monthly_income_by_currency: planInUse.monthly_income_by_currency,
+              monthly_essential_expense_by_currency: planInUse.monthly_essential_expense_by_currency,
+              monthly_discretionary_expense_by_currency: planInUse.monthly_discretionary_expense_by_currency,
+              monthly_business_distribution_by_currency: planInUse.monthly_business_distribution_by_currency,
+              notes: planInUse.notes ?? undefined,
+            }
+          : {}),
         name: newPlanName.trim(),
-        reporting_currency: reportingCurrency,
+        reporting_currency: planInUse?.reporting_currency ?? reportingCurrency,
       });
       setSelectedPlanId(saved.plan_id);
+      setStatusMsg(
+        planInUse
+          ? `${tr("Saved a copy of")} ${planInUse.name} → ${saved.name}`
+          : tr(
+              "Saved a new plan with the default assumptions. It has no monthly income, spending, or events yet."
+            )
+      );
       await loadWorkspace();
     });
   };
@@ -591,11 +677,19 @@ export function WealthArea({
     });
   };
 
-  const handleExport = async (format: "json" | "markdown" | "csv" | "backup") => {
+  const handleExport = async (format: ExportFormat) => {
     await withAction("export", async () => {
       const content = await exportWealthReportText(format, query);
       setExportOutput({ format, content });
     });
+  };
+
+  const handleDownloadExport = () => {
+    if (!exportOutput) return;
+    const file = EXPORT_FILES[exportOutput.format];
+    // Spreadsheets need the byte-order mark to read Japanese names in a CSV file.
+    const prefix = exportOutput.format === "csv" ? String.fromCharCode(0xfeff) : "";
+    downloadText(file.name, prefix + exportOutput.content, file.mimeType);
   };
 
   const bs = overview?.balance_sheet;
@@ -603,6 +697,16 @@ export function WealthArea({
   const goalSummary = overview?.goals_summary;
   const insights = overview?.insights;
   const ccy = bs?.reporting_currency ?? reportingCurrency;
+
+  // A link to something that no longer exists must stay visible, or it could never be removed.
+  const withMissing = (known: Array<{ id: string; name: string }>, linkedIds: string[]) => [
+    ...known,
+    ...linkedIds
+      .filter((id) => !known.some((item) => item.id === id))
+      .map((id) => ({ id, name: `${tr("Not found")}: ${id}` })),
+  ];
+  const linkablePortfolios = withMissing(savedPortfolios, household?.linked_portfolio_ids ?? []);
+  const linkableGroups = withMissing(groups, household?.linked_group_ids ?? []);
 
   const topGoal = useMemo(() => {
     if (!goalSummary || goalSummary.assessments.length === 0) return null;
@@ -688,6 +792,9 @@ export function WealthArea({
           <button type="button" className="ghost-button" onClick={() => void handleExport("csv")}>
             {tr("Export")} CSV
           </button>
+          <button type="button" className="ghost-button" onClick={() => void handleExport("backup")}>
+            {tr("Full backup")}
+          </button>
           <button type="button" className="ghost-button" onClick={() => onNavigateArea("book")}>
             {tr("Open Book")}
           </button>
@@ -758,9 +865,10 @@ export function WealthArea({
                   {overview.latest_waterfall.start_date} → {overview.latest_waterfall.end_date}:{" "}
                   <strong>{formatSignedMoney(overview.latest_waterfall.total_change, ccy)}</strong>
                 </p>
-              ) : (
+              ) : null}
+              {!overview.latest_waterfall || !bs.data_complete ? (
                 <p className="wm-kpi-sub">{bs.subtotal_label}</p>
-              )}
+              ) : null}
               <button type="button" className="ghost-button" onClick={() => setSubTab("balance_sheet")}>
                 {tr("Drill down")}
               </button>
@@ -872,6 +980,7 @@ export function WealthArea({
                 currency={ccy}
                 lang={lang}
               />
+              <MessageList messages={history?.warnings ?? []} />
             </div>
             <div className="result-card">
               <h3>{tr("Liquidity by currency")}</h3>
@@ -945,6 +1054,7 @@ export function WealthArea({
               </span>
             </div>
           </div>
+          <MessageList messages={bs.warnings} />
 
           <div className="wm-grid-2">
             <form className="result-card" onSubmit={(e) => void handleSaveAccount(e)}>
@@ -969,7 +1079,7 @@ export function WealthArea({
                     <option value="mortgage">Mortgage (liability)</option>
                     <option value="credit_card">Credit Card (liability)</option>
                     <option value="manual_asset">Manual Asset</option>
-                    <option value="future_purchase_commitment">Future Purchase Commitment</option>
+                    <option value="future_commitment">Future Purchase Commitment</option>
                   </select>
                 </label>
                 <label>
@@ -1012,7 +1122,7 @@ export function WealthArea({
                 <label>
                   {tr("Currency")}
                   <select value={reserveCcy} onChange={(e) => setReserveCcy(e.target.value)}>
-                    {CURRENCY_CHOICES.map((c) => (
+                    {[...new Set([...CURRENCY_CHOICES, reserveCcy])].map((c) => (
                       <option key={c} value={c}>{c}</option>
                     ))}
                   </select>
@@ -1023,16 +1133,71 @@ export function WealthArea({
                 </label>
                 <div className="wm-inline-row">
                   <button type="submit" className="primary-button" disabled={busyAction === "save_reserve"}>
-                    {tr("Protected")}
+                    {editedReserve ? tr("Save changes") : tr("Add reserve")}
                   </button>
+                  {editedReserve ? (
+                    <button
+                      type="button"
+                      className="ghost-button"
+                      onClick={() => {
+                        setEditedReserve(null);
+                        setReserveAmount("");
+                      }}
+                    >
+                      {tr("Cancel")}
+                    </button>
+                  ) : null}
                 </div>
               </form>
+              {reserves.length > 0 ? (
+                <div className="table-scroll">
+                  <table className="data-table" aria-label={tr("Protected reserves")}>
+                    <tbody>
+                      {reserves.map((reserve) => (
+                        <tr key={reserve.reserve_id}>
+                          <td>{reserve.name}</td>
+                          <td className="num">{formatMoney(reserve.target_amount, reserve.currency)}</td>
+                          <td>
+                            <div className="wm-inline-row">
+                              <button
+                                type="button"
+                                className="ghost-button"
+                                aria-label={`${tr("Edit")} ${reserve.name}`}
+                                onClick={() => handleEditReserve(reserve)}
+                              >
+                                {tr("Edit")}
+                              </button>
+                              <button
+                                type="button"
+                                className="ghost-button"
+                                aria-label={`${tr("Delete")} ${reserve.name}`}
+                                onClick={() =>
+                                  askToDelete({
+                                    title: `${tr("Delete reserve")}: ${reserve.name}`,
+                                    body: tr("This money will count as available cash again. This cannot be undone."),
+                                    run: async () => {
+                                      await deleteWealthReserve(reserve.reserve_id, reserve.revision);
+                                      if (editedReserve?.reserve_id === reserve.reserve_id) setEditedReserve(null);
+                                    },
+                                  })
+                                }
+                              >
+                                {tr("Delete")}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
 
-              {savedPortfolios.length > 0 && household ? (
+              {linkablePortfolios.length > 0 && household ? (
                 <div className="pw-subblock">
                   <h4>{tr("Link portfolios")}</h4>
                   <div className="wm-inline-row">
-                    {savedPortfolios.map((p) => {
+                    {linkablePortfolios.map((p) => {
                       const linked = household.linked_portfolio_ids.includes(p.id);
                       return (
                         <label key={p.id} className="wm-tag-pill">
@@ -1048,11 +1213,11 @@ export function WealthArea({
                   </div>
                 </div>
               ) : null}
-              {groups.length > 0 && household ? (
+              {linkableGroups.length > 0 && household ? (
                 <div className="pw-subblock">
                   <h4>{lang === "ja" ? "ポートフォリオ・グループ連携" : "Link portfolio groups"}</h4>
                   <div className="wm-inline-row">
-                    {groups.map((g) => {
+                    {linkableGroups.map((g) => {
                       const linked = (household.linked_group_ids ?? []).includes(g.id);
                       return (
                         <label key={g.id} className="wm-tag-pill">
@@ -1080,7 +1245,7 @@ export function WealthArea({
                 <select value={importSource} onChange={(e) => setImportSource(e.target.value as ImportSourceKind)}>
                   <option value="csv">CSV</option>
                   <option value="tsv">TSV</option>
-                  <option value="json">JSON</option>
+                  <option value="structured_json">JSON</option>
                   <option value="paste">Paste</option>
                   <option value="assistant_handoff">Assistant Handoff</option>
                 </select>
@@ -1090,7 +1255,7 @@ export function WealthArea({
                 <select value={importShape} onChange={(e) => setImportShape(e.target.value as ImportDataShape)}>
                   <option value="dated_account_balances">Dated Account / Category Balances</option>
                   <option value="latest_named_holdings">Latest Named Holdings</option>
-                  <option value="monthly_category_summaries">Monthly Category Summaries</option>
+                  <option value="monthly_category_summary">Monthly Category Summaries</option>
                   <option value="dated_transactions">Dated Non-Transfer Transactions</option>
                   <option value="overseas_brokerage_statement">Overseas Brokerage Statement</option>
                   <option value="business_summary">Business Summary</option>
@@ -1110,6 +1275,24 @@ export function WealthArea({
                 placeholder="date,account_id,name,kind,currency,amount"
               />
             </label>
+            <div className="wm-inline-row pw-mt-sm">
+              <label className="wm-check-label">
+                <input
+                  type="checkbox"
+                  checked={importProposeRemovals}
+                  onChange={(e) => setImportProposeRemovals(e.target.checked)}
+                />
+                <span>{tr("Propose removing saved accounts that are not in this file")}</span>
+              </label>
+              <label className="wm-check-label">
+                <input
+                  type="checkbox"
+                  checked={importDuplicates}
+                  onChange={(e) => setImportDuplicates(e.target.checked)}
+                />
+                <span>{tr("Also import transactions that look already saved")}</span>
+              </label>
+            </div>
             <div className="wm-inline-row pw-mt-sm">
               <button
                 type="button"
@@ -1132,64 +1315,18 @@ export function WealthArea({
             </div>
 
             {importPreview ? (
-              <div className="wm-drawer-box">
-                <div className="ps-step-head">
-                  <strong>
-                    Preview {importPreview.preview_id} (rev {importPreview.expected_household_revision})
-                  </strong>
-                  <span className="ps-step-badge">
-                    +{importPreview.diff.additions} / ~{importPreview.diff.updates} / -{importPreview.diff.proposed_removals}
-                  </span>
-                </div>
-                <p className="wm-kpi-sub">
-                  Digest: <code>{importPreview.normalized_input_digest.slice(0, 16)}…</code> · Skipped:{" "}
-                  {importPreview.diff.skipped_rows} · Conflicts: {importPreview.diff.conflicts.length}
-                </p>
-                {importPreview.diff.account_deltas.length > 0 ? (
-                  <div className="table-scroll">
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          <th>{tr("Name")}</th>
-                          <th>{tr("Currency")}</th>
-                          <th>Before</th>
-                          <th>After</th>
-                          <th>Delta</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {importPreview.diff.account_deltas.map((d) => (
-                          <tr key={d.account_key}>
-                            <td>{d.account_name}</td>
-                            <td>{d.currency}</td>
-                            <td className="num">{formatMoney(d.before_value, d.currency)}</td>
-                            <td className="num">{formatMoney(d.after_value, d.currency)}</td>
-                            <td className="num">{formatSignedMoney(d.delta_value, d.currency)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : null}
-                <div className="wm-inline-row pw-mt-sm">
-                  <label className="wm-check-label">
-                    <input
-                      type="checkbox"
-                      checked={importAllowRemovals}
-                      onChange={(e) => setImportAllowRemovals(e.target.checked)}
-                    />
-                    <span>{tr("Allow removals (separate confirmation)")}</span>
-                  </label>
-                  <button
-                    type="button"
-                    className="primary-button"
-                    onClick={() => void handleApplyImport()}
-                    disabled={busyAction === "apply_import"}
-                  >
-                    {tr("Confirm & apply preview")}
-                  </button>
-                </div>
-              </div>
+              <ImportPreviewReview
+                preview={importPreview}
+                lang={lang}
+                allowRemovals={importAllowRemovals}
+                onAllowRemovalsChange={setImportAllowRemovals}
+                onApply={() => void handleApplyImport()}
+                busy={busyAction === "apply_import"}
+              />
+            ) : previewed && importText.trim() ? (
+              <p className="wm-kpi-sub" role="status">
+                {tr("The import changed after the last preview. Preview it again before applying.")}
+              </p>
             ) : null}
           </div>
 
@@ -1210,9 +1347,12 @@ export function WealthArea({
                 </thead>
                 <tbody>
                   {bs.inclusions.map((inc) => {
-                    const acct = accounts.find((a) => a.account_id === inc.item_id);
+                    const accountId = inc.account_id ?? inc.item_id;
+                    const isFirstLine =
+                      bs.inclusions.find((i) => (i.account_id ?? i.item_id) === accountId) === inc;
+                    const acct = isFirstLine ? accounts.find((a) => a.account_id === accountId) : undefined;
                     return (
-                      <tr key={inc.item_id}>
+                      <tr key={inc.canonical_key ?? inc.item_id}>
                         <td>
                           {inc.name}
                           {inc.is_stale ? " [stale]" : ""}
@@ -1247,10 +1387,14 @@ export function WealthArea({
                               <button
                                 type="button"
                                 className="ghost-button"
+                                aria-label={`${tr("Delete")} ${acct.name}`}
                                 onClick={() =>
-                                  void withAction("delete_acct", async () => {
-                                    await deleteWealthAccount(acct.account_id, acct.revision);
-                                    await loadWorkspace();
+                                  askToDelete({
+                                    title: `${tr("Delete account")}: ${acct.name}`,
+                                    body: tr(
+                                      "This removes the account and its balance for good. Archive it instead to keep the record."
+                                    ),
+                                    run: () => deleteWealthAccount(acct.account_id, acct.revision),
                                   })
                                 }
                               >
@@ -1312,6 +1456,7 @@ export function WealthArea({
               </span>
             </div>
           </div>
+          <MessageList messages={[...runway.warnings, ...cashflowAnalysis.warnings]} />
 
           <div className="wm-grid-2">
             <div className="result-card">
@@ -1482,10 +1627,12 @@ export function WealthArea({
                               <button
                                 type="button"
                                 className="ghost-button"
+                                aria-label={`${tr("Delete")} ${rec.name}`}
                                 onClick={() =>
-                                  void withAction("del_goal", async () => {
-                                    await deleteWealthGoal(rec.goal_id, rec.revision);
-                                    await loadWorkspace();
+                                  askToDelete({
+                                    title: `${tr("Delete goal")}: ${rec.name}`,
+                                    body: tr("This removes the goal for good. This cannot be undone."),
+                                    run: () => deleteWealthGoal(rec.goal_id, rec.revision),
                                   })
                                 }
                               >
@@ -1499,6 +1646,7 @@ export function WealthArea({
                   </tbody>
                 </table>
               </div>
+              <MessageList messages={[...goalSummary.conflicts, ...goalSummary.warnings]} />
             </div>
 
             <div className="ps-workbench">
@@ -1638,6 +1786,7 @@ export function WealthArea({
                   <span className="wm-kpi-val">{formatMoney(detResult.terminal_zero_return_net_worth, detResult.reporting_currency)}</span>
                 </div>
               </div>
+              <MessageList messages={detResult.warnings} />
               <p className="wm-kpi-sub">{detResult.step_ordering.join(" → ")}</p>
             </div>
           ) : null}
@@ -1672,13 +1821,7 @@ export function WealthArea({
                   </span>
                 </div>
               </div>
-              {mcResult.warnings.length > 0 ? (
-                <ul className="wm-kpi-sub" role="note">
-                  {mcResult.warnings.map((warning) => (
-                    <li key={warning}>{warning}</li>
-                  ))}
-                </ul>
-              ) : null}
+              <MessageList messages={mcResult.warnings} />
               <p className="wm-kpi-sub">{mcResult.calibration_and_limitations.join(" ")}</p>
             </div>
           ) : null}
@@ -1783,6 +1926,7 @@ export function WealthArea({
                 <span className="ps-step-badge">{stressResult.scenario_name}</span>
               </div>
               <div className="notice ps-banner">{stressResult.what_breaks_first}</div>
+              <MessageList messages={stressResult.warnings} />
               <div className="wm-grid-2 pw-mt-sm">
                 <StressBeforeAfterChart result={stressResult} lang={lang} />
                 <div className="ps-estimate-box">
@@ -1856,6 +2000,7 @@ export function WealthArea({
               {allocResult.blocking_reasons.length > 0 ? (
                 <div className="notice pw-alert-danger">{allocResult.blocking_reasons.join(" ")}</div>
               ) : null}
+              <MessageList messages={allocResult.warnings} />
               <div className="table-scroll pw-mt-sm">
                 <table className="data-table">
                   <thead>
@@ -1893,10 +2038,33 @@ export function WealthArea({
         <div className="result-card">
           <div className="ps-step-head">
             <strong>{tr("Export")} ({exportOutput.format})</strong>
-            <button type="button" className="ghost-button" onClick={() => setExportOutput(null)}>×</button>
+            <div className="wm-inline-row">
+              <button type="button" className="primary-button" onClick={handleDownloadExport}>
+                {tr("Download file")}
+              </button>
+              <button type="button" className="ghost-button" onClick={() => setExportOutput(null)}>×</button>
+            </div>
           </div>
-          <pre className="pw-export-pre">{exportOutput.content.slice(0, 6000)}</pre>
+          {exportOutput.content.length > EXPORT_ON_SCREEN_CHARS ? (
+            <p className="wm-kpi-sub">
+              {tr("Only the beginning is shown here. Download the file for the complete content.")}
+            </p>
+          ) : null}
+          <pre className="pw-export-pre">{exportOutput.content.slice(0, EXPORT_ON_SCREEN_CHARS)}</pre>
         </div>
+      ) : null}
+
+      {pendingDelete ? (
+        <ConfirmDialog
+          isOpen={deleteDialog.isOpen}
+          onClose={deleteDialog.close}
+          onConfirm={handleConfirmDelete}
+          title={pendingDelete.title}
+          body={<p>{pendingDelete.body}</p>}
+          confirmLabel={tr("Delete")}
+          cancelLabel={tr("Cancel")}
+          danger
+        />
       ) : null}
 
       <p className="wm-kpi-sub">

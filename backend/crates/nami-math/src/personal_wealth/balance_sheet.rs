@@ -27,7 +27,7 @@ pub(super) struct CandidateLine {
     available_from_date: Option<NaiveDate>,
     maturity_date: Option<NaiveDate>,
     restrictions: Vec<String>,
-    monthly_debt_service: f64,
+    loan_terms: Option<MortgageTerms>,
     lot_key: Option<String>,
     tags: Vec<String>,
     priority_rank: u8,
@@ -100,7 +100,7 @@ pub(super) fn canonical_key_for_account(a: &WealthAccountRecord) -> String {
         a.source_lineage.linked_portfolio_id.as_deref(),
         a.source_lineage.linked_position_id.as_deref(),
     ) {
-        return format!("portfolio::{pid}::{pos_id}");
+        return linked_position_key(pid, pos_id, None);
     }
     let lot = a.source_lineage.lot_key.as_deref().unwrap_or("");
     if let Some(ext) = a
@@ -114,12 +114,134 @@ pub(super) fn canonical_key_for_account(a: &WealthAccountRecord) -> String {
     format!("account::{}::{lot}", a.account_id)
 }
 
+fn linked_position_key(portfolio_id: &str, position_id: &str, lot: Option<&str>) -> String {
+    match lot.filter(|l| !l.is_empty()) {
+        Some(lot) => format!("portfolio::{portfolio_id}::{position_id}::{lot}"),
+        None => format!("portfolio::{portfolio_id}::{position_id}"),
+    }
+}
+
 pub(super) fn canonical_key_for_linked(item: &LinkedPortfolioItem) -> String {
-    let lot = item.lot_key.as_deref().unwrap_or("");
-    format!(
-        "portfolio::{}::{}::{lot}",
-        item.portfolio_id, item.position_id
+    linked_position_key(
+        &item.portfolio_id,
+        &item.position_id,
+        item.lot_key.as_deref(),
     )
+}
+
+fn canonical_key_for_snapshot_item(item: &SnapshotItem) -> String {
+    let lineage = &item.source_lineage;
+    if let (Some(pid), Some(pos_id)) = (
+        lineage.linked_portfolio_id.as_deref(),
+        lineage.linked_position_id.as_deref(),
+    ) {
+        return linked_position_key(pid, pos_id, None);
+    }
+    let lot = lineage.lot_key.as_deref().unwrap_or("");
+    if let Some(ext) = lineage
+        .external_account_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        format!("external::{ext}::{lot}")
+    } else if let Some(aid) = item.account_id.as_deref() {
+        format!("account::{aid}::{lot}")
+    } else {
+        format!("snap_item::{}", item.item_id)
+    }
+}
+
+/// Repayment terms on `as_of_date`, in the loan's own currency, with the monthly payment worked
+/// out. A rate change that has already happened is the current rate.
+fn loan_terms_in_force(
+    account: &WealthAccountRecord,
+    as_of_date: NaiveDate,
+) -> Option<MortgageTerms> {
+    let mut terms = account.mortgage_terms.clone()?;
+    if let Some(apr) = terms
+        .rate_reset_apr
+        .filter(|_| terms.rate_reset_date.is_some_and(|d| d <= as_of_date))
+    {
+        terms.interest_rate_apr = apr;
+        terms.rate_reset_date = None;
+        terms.rate_reset_apr = None;
+    }
+    terms.monthly_payment = Some(terms.monthly_payment.unwrap_or_else(|| {
+        monthly_mortgage_payment(
+            account.native_valuation().unwrap_or(0.0),
+            terms.interest_rate_apr,
+            terms.remaining_months.unwrap_or(240),
+        )
+    }));
+    Some(terms)
+}
+
+/// Whether a balance sheet line is, or is part of, the account named by a goal, bill or event.
+pub(super) fn belongs_to_account(line: &BalanceSheetInclusion, id: &str) -> bool {
+    line.item_id == id || line.account_id.as_deref() == Some(id)
+}
+
+/// Label of the headline total, which must say when known parts of the household are missing.
+fn subtotal_label(unknown_value_count: usize) -> String {
+    if unknown_value_count == 0 {
+        "Reconciled total".to_string()
+    } else {
+        format!("Known subtotal ({unknown_value_count} item(s) missing valuation or FX)")
+    }
+}
+
+/// Record holdings that could not be read at all, so the totals are never presented as complete.
+pub fn mark_unresolved_sources(sheet: &mut HouseholdBalanceSheet, unresolved: usize) {
+    if unresolved == 0 {
+        return;
+    }
+    sheet.unknown_value_count += unresolved;
+    sheet.data_complete = false;
+    sheet.subtotal_label = subtotal_label(sheet.unknown_value_count);
+}
+
+/// Lines that share one canonical identity and come from one source record: an account, a linked
+/// position, or the items one snapshot reports for the same account.
+type CandidateGroup = Vec<CandidateLine>;
+
+fn insert_or_supersede(
+    selected: &mut IndexMap<String, CandidateGroup>,
+    cand: CandidateGroup,
+    exclusions: &mut Vec<BalanceSheetExclusion>,
+) {
+    let Some(first) = cand.first() else { return };
+    let key = first.canonical_key.clone();
+    let Some(existing) = selected.get(&key).and_then(|group| group.first()) else {
+        selected.insert(key, cand);
+        return;
+    };
+    // On the same date an itemised account is more precise than the single line kept for it.
+    let rank = |group: &CandidateGroup| (group.len() > 1, group[0].priority_rank);
+    let replace = match (first.valuation_as_of, existing.valuation_as_of) {
+        (Some(cd), Some(ed)) => cd > ed || (cd == ed && rank(&cand) > rank(&selected[&key])),
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => rank(&cand) > rank(&selected[&key]),
+    };
+    let (kept_id, reason_code, dropped) = if replace {
+        let kept_id = first.item_id.clone();
+        let dropped = selected.insert(key.clone(), cand).unwrap_or_default();
+        (kept_id, "superseded_snapshot", dropped)
+    } else {
+        (existing.item_id.clone(), "duplicate_or_superseded", cand)
+    };
+    for line in dropped {
+        exclusions.push(BalanceSheetExclusion {
+            item_id: line.item_id,
+            name: line.name,
+            currency: line.currency,
+            native_value: line.native_value,
+            reason_code: reason_code.into(),
+            explanation: format!(
+                "Already represented by the newer or higher-precedence record '{kept_id}' for canonical key '{key}'."
+            ),
+        });
+    }
 }
 
 /// Compute a reconciled, deduplicated, explainable household balance sheet as of `as_of_date`.
@@ -129,54 +251,10 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
     let mut warnings: Vec<String> = Vec::new();
     let mut control_totals_raw: Vec<nami_core::personal_wealth::ControlTotalEntry> = Vec::new();
 
-    // Map canonical_key -> selected CandidateLine (keeping latest valuation_as_of <= as_of_date)
-    let mut selected: IndexMap<String, CandidateLine> = IndexMap::new();
+    // canonical_key -> selected lines (keeping latest valuation_as_of <= as_of_date)
+    let mut selected: IndexMap<String, CandidateGroup> = IndexMap::new();
     let mut used_snapshot_ids: Vec<String> = Vec::new();
     let mut future_commitments_total = 0.0_f64;
-
-    let mut insert_or_supersede =
-        |cand: CandidateLine, exclusions: &mut Vec<BalanceSheetExclusion>| {
-            if let Some(existing) = selected.get(&cand.canonical_key) {
-                let existing_date = existing.valuation_as_of;
-                let cand_date = cand.valuation_as_of;
-                let replace = match (cand_date, existing_date) {
-                    (Some(cd), Some(ed)) => {
-                        cd > ed || (cd == ed && cand.priority_rank > existing.priority_rank)
-                    }
-                    (Some(_), None) => true,
-                    (None, Some(_)) => false,
-                    (None, None) => cand.priority_rank > existing.priority_rank,
-                };
-                if replace {
-                    exclusions.push(BalanceSheetExclusion {
-                        item_id: existing.item_id.clone(),
-                        name: existing.name.clone(),
-                        currency: existing.currency.clone(),
-                        native_value: existing.native_value,
-                        reason_code: "superseded_snapshot".into(),
-                        explanation: format!(
-                            "Superseded by newer or higher-precedence record '{}' for canonical key '{}'.",
-                            cand.item_id, cand.canonical_key
-                        ),
-                    });
-                    selected.insert(cand.canonical_key.clone(), cand);
-                } else {
-                    exclusions.push(BalanceSheetExclusion {
-                        item_id: cand.item_id.clone(),
-                        name: cand.name.clone(),
-                        currency: cand.currency.clone(),
-                        native_value: cand.native_value,
-                        reason_code: "duplicate_or_superseded".into(),
-                        explanation: format!(
-                            "Deduplicated against canonical key '{}' already represented by '{}'.",
-                            cand.canonical_key, existing.item_id
-                        ),
-                    });
-                }
-            } else {
-                selected.insert(cand.canonical_key.clone(), cand);
-            }
-        };
 
     // 1. Direct household accounts & manual assets/liabilities
     for acct in input.accounts {
@@ -257,21 +335,6 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
             continue;
         }
 
-        let debt_service = acct
-            .mortgage_terms
-            .as_ref()
-            .map(|m| {
-                m.monthly_payment.unwrap_or_else(|| {
-                    let bal = acct.native_valuation().unwrap_or(0.0);
-                    monthly_mortgage_payment(
-                        bal,
-                        m.interest_rate_apr,
-                        m.remaining_months.unwrap_or(240),
-                    )
-                })
-            })
-            .unwrap_or(0.0);
-
         let cand = CandidateLine {
             canonical_key: canonical_key_for_account(acct),
             item_id: acct.account_id.clone(),
@@ -298,12 +361,12 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
             available_from_date: acct.available_from_date,
             maturity_date: acct.maturity_date,
             restrictions: acct.restrictions.clone(),
-            monthly_debt_service: debt_service,
+            loan_terms: loan_terms_in_force(acct, input.as_of_date),
             lot_key: acct.source_lineage.lot_key.clone(),
             tags: acct.tags.clone(),
             priority_rank: 2,
         };
-        insert_or_supersede(cand, &mut exclusions);
+        insert_or_supersede(&mut selected, vec![cand], &mut exclusions);
     }
 
     // 2. Linked saved portfolios / groups / tag selections (deduplicated by portfolio_id + position_id)
@@ -365,18 +428,30 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
             } else {
                 vec![]
             },
-            monthly_debt_service: 0.0,
+            loan_terms: None,
             lot_key: lp.lot_key.clone(),
             tags: lp.tags.clone(),
             priority_rank: 3,
         };
-        insert_or_supersede(cand, &mut exclusions);
+        insert_or_supersede(&mut selected, vec![cand], &mut exclusions);
     }
 
     // 3. Dated snapshots (strictly <= as_of_date, sorted oldest -> newest so newer supersedes older)
     let mut ordered_snaps: Vec<&WealthSnapshotRecord> =
         input.snapshots.iter().filter(|s| !s.archived).collect();
     ordered_snaps.sort_by_key(|s| (s.as_of_date, s.created_at));
+
+    let account_by_id: HashMap<&str, &WealthAccountRecord> = input
+        .accounts
+        .iter()
+        .map(|a| (a.account_id.as_str(), a))
+        .collect();
+    let (archived, active): (Vec<_>, Vec<_>) = input.accounts.iter().partition(|a| a.archived);
+    let account_by_key: HashMap<String, &WealthAccountRecord> = archived
+        .into_iter()
+        .chain(active)
+        .map(|a| (canonical_key_for_account(a), a))
+        .collect();
 
     for snap in ordered_snaps {
         if snap.as_of_date > input.as_of_date {
@@ -433,8 +508,17 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
         }
         used_snapshot_ids.push(snap.snapshot_id.clone());
 
+        let mut groups: IndexMap<String, CandidateGroup> = IndexMap::new();
         for item in &snap.items {
-            if !input.entity_view.matches(item.entity_scope) {
+            let own_key = canonical_key_for_snapshot_item(item);
+            let account = item
+                .account_id
+                .as_deref()
+                .and_then(|id| account_by_id.get(id))
+                .or_else(|| account_by_key.get(&own_key))
+                .copied();
+            let entity_scope = account.map_or(item.entity_scope, |a| a.entity_scope);
+            if !input.entity_view.matches(entity_scope) {
                 continue;
             }
             if item.source_lineage.is_aggregate_total {
@@ -475,7 +559,21 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
                 continue;
             }
 
-            let is_liab = item.is_liability || item.account_kind.is_default_liability();
+            if account.is_some_and(|a| a.archived) {
+                exclusions.push(BalanceSheetExclusion {
+                    item_id: item.item_id.clone(),
+                    name: item.name.clone(),
+                    currency: item.currency.clone(),
+                    native_value: item.reported_value,
+                    reason_code: "archived".into(),
+                    explanation: "Dated balance of an archived account excluded.".into(),
+                });
+                continue;
+            }
+
+            let is_liab = item.is_liability
+                || item.account_kind.is_default_liability()
+                || account.is_some_and(|a| a.effective_is_liability());
             let native_val = match item.quote_basis {
                 QuoteBasis::PerUnit => item
                     .units
@@ -493,34 +591,17 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
             }
             .map(|v| if is_liab { v.abs() } else { v });
 
-            let ckey = if let (Some(pid), Some(pos_id)) = (
-                item.source_lineage.linked_portfolio_id.as_deref(),
-                item.source_lineage.linked_position_id.as_deref(),
-            ) {
-                format!("portfolio::{pid}::{pos_id}")
-            } else if let Some(ext) = item
-                .source_lineage
-                .external_account_key
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                let lot = item.source_lineage.lot_key.as_deref().unwrap_or("");
-                format!("external::{ext}::{lot}")
-            } else if let Some(aid) = item.account_id.as_deref() {
-                let lot = item.source_lineage.lot_key.as_deref().unwrap_or("");
-                format!("account::{aid}::{lot}")
-            } else {
-                format!("snap_item::{}", item.item_id)
-            };
-
             let cand = CandidateLine {
-                canonical_key: ckey,
+                canonical_key: account.map_or(own_key, canonical_key_for_account),
                 item_id: item.item_id.clone(),
                 name: item.name.clone(),
                 ticker: item.ticker.clone(),
                 account_kind: item.account_kind,
-                entity_scope: item.entity_scope,
-                member_label: item.member_label.clone(),
+                entity_scope,
+                member_label: item
+                    .member_label
+                    .clone()
+                    .or_else(|| account.and_then(|a| a.member_label.clone())),
                 currency: item.currency.to_ascii_uppercase(),
                 is_liability: is_liab,
                 units: item.units,
@@ -530,29 +611,59 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
                 value_only: item.quote_basis == QuoteBasis::ValueOnly || item.units.is_none(),
                 liquidity_tier: item
                     .liquidity_tier
+                    .or(account.map(|a| a.liquidity_tier))
                     .unwrap_or_else(|| item.account_kind.default_liquidity()),
-                risk_modeled: item.risk_modeled.unwrap_or(matches!(
-                    item.account_kind,
-                    WealthAccountKind::Equity
-                        | WealthAccountKind::BrokerageInvestment
-                        | WealthAccountKind::MutualFundPer10k
-                        | WealthAccountKind::DigitalAsset
-                )),
+                risk_modeled: item
+                    .risk_modeled
+                    .or(account.map(|a| a.risk_modeled))
+                    .unwrap_or(matches!(
+                        item.account_kind,
+                        WealthAccountKind::Equity
+                            | WealthAccountKind::BrokerageInvestment
+                            | WealthAccountKind::MutualFundPer10k
+                            | WealthAccountKind::DigitalAsset
+                    )),
                 source_system: if item.source_lineage.source_system.is_empty() {
                     snap.source_label.clone()
                 } else {
                     item.source_lineage.source_system.clone()
                 },
                 valuation_as_of: item.valuation_as_of.or(Some(snap.as_of_date)),
-                available_from_date: None,
-                maturity_date: None,
-                restrictions: vec![],
-                monthly_debt_service: 0.0,
+                available_from_date: account.and_then(|a| a.available_from_date),
+                maturity_date: account.and_then(|a| a.maturity_date),
+                restrictions: account.map_or_else(Vec::new, |a| a.restrictions.clone()),
+                loan_terms: account.and_then(|a| loan_terms_in_force(a, input.as_of_date)),
                 lot_key: item.source_lineage.lot_key.clone(),
-                tags: item.tags.clone(),
+                tags: match account {
+                    Some(a) if item.tags.is_empty() => a.tags.clone(),
+                    _ => item.tags.clone(),
+                },
                 priority_rank: 1,
             };
-            insert_or_supersede(cand, &mut exclusions);
+            let group = groups.entry(cand.canonical_key.clone()).or_default();
+            let repeated = group.iter().any(|line| {
+                line.name == cand.name && line.ticker == cand.ticker && line.lot_key == cand.lot_key
+            });
+            if repeated {
+                exclusions.push(BalanceSheetExclusion {
+                    item_id: cand.item_id,
+                    name: cand.name,
+                    currency: cand.currency,
+                    native_value: cand.native_value,
+                    reason_code: "duplicate_or_superseded".into(),
+                    explanation: "The same item appears more than once in this snapshot.".into(),
+                });
+            } else {
+                group.push(cand);
+            }
+        }
+        for (key, mut group) in groups {
+            // A single line is the account itself, so goals, reserves and links that name the
+            // account keep finding it.
+            if let ([line], Some(account)) = (group.as_mut_slice(), account_by_key.get(&key)) {
+                line.item_id = account.account_id.clone();
+            }
+            insert_or_supersede(&mut selected, group, &mut exclusions);
         }
     }
 
@@ -560,7 +671,7 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
     let mut ambiguous_matches = Vec::new();
     let mut fingerprint_groups: HashMap<(String, String, i64), Vec<&CandidateLine>> =
         HashMap::new();
-    for line in selected.values() {
+    for line in selected.values().flatten() {
         if let (Some(ticker), Some(val)) = (line.ticker.as_deref(), line.native_value) {
             if line.lot_key.is_none() {
                 fingerprint_groups
@@ -608,7 +719,21 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
     let mut digest_parts: Vec<String> = Vec::with_capacity(selected.len());
     let mut itemized_net_by_ccy: HashMap<String, f64> = HashMap::new();
 
-    for line in selected.values() {
+    for (line, line_key) in selected.values().flat_map(|group| {
+        group.iter().map(|line| {
+            let own_key = if group.len() == 1 {
+                line.canonical_key.clone()
+            } else {
+                format!(
+                    "{}::{}::{}",
+                    line.canonical_key,
+                    line.name,
+                    line.ticker.as_deref().unwrap_or("")
+                )
+            };
+            (line, own_key)
+        })
+    }) {
         let fx = fx_rate_between(&line.currency, &rep_ccy, input.fx_per_usd);
         let is_stale = line
             .valuation_as_of
@@ -665,10 +790,9 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
                 if line.account_kind == WealthAccountKind::CreditCard {
                     entry.card_settlement_set_aside_native += nv;
                 }
-                if line.monthly_debt_service > 0.0 {
-                    if let Some(rate) = fx {
-                        monthly_debt_service += line.monthly_debt_service * rate;
-                    }
+                let payment = line.loan_terms.as_ref().and_then(|t| t.monthly_payment);
+                if let (Some(payment), Some(rate)) = (payment, fx) {
+                    monthly_debt_service += payment.max(0.0) * rate;
                 }
             } else {
                 gross_assets += rv;
@@ -706,17 +830,23 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
         }
 
         digest_parts.push(format!(
-            "{}:{}:{:?}:{:?}",
-            line.canonical_key, line.currency, line.native_value, line.valuation_as_of
+            "{line_key}:{}:{:?}:{:?}",
+            line.currency, line.native_value, line.valuation_as_of
         ));
 
         inclusions.push(BalanceSheetInclusion {
             item_id: line.item_id.clone(),
+            canonical_key: line_key,
+            account_id: account_by_key
+                .get(&line.canonical_key)
+                .map(|a| a.account_id.clone()),
             name: line.name.clone(),
+            ticker: line.ticker.clone(),
             account_kind: line.account_kind,
             entity_scope: line.entity_scope,
             member_label: line.member_label.clone(),
             currency: line.currency.clone(),
+            loan_terms: line.loan_terms.clone().filter(|_| line.is_liability),
             is_liability: line.is_liability,
             liquidity_tier: line.liquidity_tier,
             quote_basis: line.quote_basis,
@@ -775,7 +905,7 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
             for aid in &goal.reserved_account_ids {
                 if earmarked_account_ids.insert(aid.clone()) {
                     for inc in &inclusions {
-                        if inc.item_id == *aid
+                        if belongs_to_account(inc, aid)
                             && !inc.is_liability
                             && inc.currency == ccy
                             && matches!(
@@ -875,11 +1005,7 @@ pub fn compute_household_balance_sheet(input: &BalanceSheetInput<'_>) -> Househo
     illiquid_assets = round_currency(illiquid_assets, &rep_ccy);
 
     let data_complete = unknown_value_count == 0;
-    let subtotal_label = if data_complete {
-        "Reconciled total".to_string()
-    } else {
-        format!("Known subtotal ({unknown_value_count} item(s) missing valuation or FX)")
-    };
+    let subtotal_label = subtotal_label(unknown_value_count);
 
     digest_parts.sort();
     let holdings_digest = short_digest(&digest_parts.join("|"));

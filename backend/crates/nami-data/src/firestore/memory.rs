@@ -1387,7 +1387,7 @@ impl PersistenceStore for InMemoryFirestoreStore {
                 .cmp(&a.updated_at)
                 .then_with(|| a.doc_id.cmp(&b.doc_id))
         });
-        out.truncate(limit.clamp(1, 2_000));
+        out.truncate(limit);
         Ok(out)
     }
 
@@ -1426,7 +1426,7 @@ impl PersistenceStore for InMemoryFirestoreStore {
         let mut by_col = IndexMap::new();
         for col in PersonalWealthCollection::ALL {
             let docs = self
-                .pw_list_docs(col, owner_id, household_id, 2_000)
+                .pw_list_docs(col, owner_id, household_id, usize::MAX)
                 .await?;
             by_col.insert(col, docs);
         }

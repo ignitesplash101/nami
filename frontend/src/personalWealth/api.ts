@@ -2,6 +2,7 @@ import { expectArray, expectArrayOrEnvelope } from "../apiValidation";
 import { fetchValidatedJson, fetchValidatedText } from "../httpClient";
 import type {
   CashflowAnalysisResult,
+  CashflowBundle,
   CashflowEntryRecord,
   DeterministicProjectionResult,
   EntityViewMode,
@@ -18,6 +19,7 @@ import type {
   LiquidityRunwayResult,
   MonteCarloSimulationResult,
   PlanComparisonResult,
+  ReservePolicyRecord,
   WealthAccountRecord,
   WealthHistoryResponse,
   WealthOverviewResponse,
@@ -125,8 +127,18 @@ export function deleteWealthAccount(accountId: string, expectedRevision?: number
   });
 }
 
-export function upsertWealthReserve(payload: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+export function upsertWealthReserve(payload: Record<string, unknown>, signal?: AbortSignal): Promise<ReservePolicyRecord> {
   return pwFetch("/api/personal-wealth/reserves", { method: "POST", body: payload, signal });
+}
+
+/** Reserves live in the cash-flow collection and are deleted through its route. */
+export function deleteWealthReserve(reserveId: string, expectedRevision?: number, signal?: AbortSignal): Promise<{ deleted: boolean }> {
+  const qs = new URLSearchParams({ confirm: "true" });
+  if (expectedRevision != null) qs.set("expected_revision", String(expectedRevision));
+  return pwFetch(`/api/personal-wealth/cashflows/${encodeURIComponent(reserveId)}?${qs.toString()}`, {
+    method: "DELETE",
+    signal,
+  });
 }
 
 export function previewWealthImport(
@@ -136,6 +148,8 @@ export function previewWealthImport(
     source_label?: string;
     balance_as_of_date?: string;
     raw_text: string;
+    allow_removals_proposal?: boolean;
+    include_probable_duplicates?: boolean;
   },
   signal?: AbortSignal
 ): Promise<ImportPreviewRecord> {
@@ -168,10 +182,13 @@ export function revertWealthImport(auditId: string, signal?: AbortSignal): Promi
   });
 }
 
-export async function listCashflowEntries(signal?: AbortSignal): Promise<CashflowEntryRecord[]> {
+export async function fetchCashflowBundle(signal?: AbortSignal): Promise<CashflowBundle> {
   const path = "/api/personal-wealth/cashflows";
   const raw = await pwFetch<unknown>(path, { signal });
-  return expectArrayOrEnvelope<CashflowEntryRecord>(raw, "entries", path);
+  return {
+    entries: expectArrayOrEnvelope<CashflowEntryRecord>(raw, "entries", path),
+    reserves: expectArrayOrEnvelope<ReservePolicyRecord>(raw, "reserves", path),
+  };
 }
 
 export function upsertCashflowEntry(payload: Record<string, unknown>, signal?: AbortSignal): Promise<CashflowEntryRecord> {

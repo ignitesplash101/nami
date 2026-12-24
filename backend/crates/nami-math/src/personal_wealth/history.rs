@@ -39,15 +39,17 @@ pub fn compute_wealth_history_and_waterfall(
 
     let mut sheets: Vec<(NaiveDate, HouseholdBalanceSheet)> = Vec::with_capacity(dates.len());
     let mut points: Vec<NetWorthHistoryPoint> = Vec::with_capacity(dates.len());
+    let mut warnings: Vec<String> = Vec::new();
 
     for d in dates {
-        // Use snapshot's own FX table when present for that date, falling back to current FX.
-        let date_fx = snapshots
+        // Rates saved with that date's snapshot come first; current rates fill the gaps.
+        let saved_fx = snapshots
             .iter()
             .rev()
             .find(|s| !s.archived && s.as_of_date == d && !s.fx_rates_per_usd.is_empty())
-            .map(|s| &s.fx_rates_per_usd)
-            .unwrap_or(fx_per_usd);
+            .map(|s| &s.fx_rates_per_usd);
+        let mut date_fx = fx_per_usd.clone();
+        date_fx.extend(saved_fx.into_iter().flatten().map(|(c, r)| (c.clone(), *r)));
         let sheet = compute_household_balance_sheet(&BalanceSheetInput {
             household,
             accounts,
@@ -55,12 +57,27 @@ pub fn compute_wealth_history_and_waterfall(
             linked_positions,
             reserves,
             goals,
-            fx_per_usd: date_fx,
+            fx_per_usd: &date_fx,
             as_of_date: d,
             reporting_currency: &rep_ccy,
             entity_view,
             stale_days_threshold: 30,
         });
+        if d < as_of_date {
+            let converted: BTreeSet<&str> = sheet
+                .inclusions
+                .iter()
+                .filter(|i| i.currency != rep_ccy)
+                .flat_map(|i| [i.currency.as_str(), rep_ccy.as_str()])
+                .filter(|c| *c != "USD" && !saved_fx.is_some_and(|fx| fx.contains_key(*c)))
+                .collect();
+            if !converted.is_empty() {
+                warnings.push(format!(
+                    "No exchange rates were saved for {d} ({}); amounts on that date are converted at current rates, so currency moves since then are not shown.",
+                    converted.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
         let snap_id = snapshots
             .iter()
             .rev()
@@ -114,7 +131,7 @@ pub fn compute_wealth_history_and_waterfall(
         manifest,
         points,
         latest_waterfall,
-        warnings: vec![],
+        warnings,
         disclaimer: PERSONAL_WEALTH_DISCLAIMER.to_string(),
     }
 }
@@ -139,39 +156,49 @@ pub(super) fn reconcile_net_worth_waterfall(
         .filter(|c| !c.archived && c.date > start_date && c.date <= end_date)
         .cloned()
         .collect();
-    let external_flows = if period_flows.is_empty() {
+    let (external_flows, card_debt_built, principal_repaid, mut net_investment) = if period_flows
+        .is_empty()
+    {
         reasons.push(format!(
             "No classified cashflow records found in ({start_date}, {end_date}]; external flows default to 0 and flow-driven change appears in residual."
         ));
-        0.0
+        (0.0, 0.0, 0.0, 0.0)
     } else {
-        let cf_analysis = analyze_cashflows(
+        let months = analyze_cashflows(
             &open.manifest.household_id,
             &period_flows,
             fallback_fx,
             end_date,
             rep_ccy,
             entity_view,
-        );
-        cf_analysis.months.iter().map(|m| m.economic_saving).sum()
+        )
+        .months;
+        let total = |field: fn(&CashflowMonthlySummary) -> f64| months.iter().map(field).sum();
+        (
+            total(|m| m.economic_saving),
+            total(|m| m.closing_card_debt_delta),
+            total(|m| m.loan_principal_paid),
+            total(|m| m.net_investment),
+        )
     };
 
-    // 2. Match items by item_id to separate coverage change, market price moves, FX, and debt change
+    // 2. Match items by identity to separate coverage change, market price moves, FX, and debt change
     let open_map: HashMap<&str, &BalanceSheetInclusion> = open
         .inclusions
         .iter()
-        .map(|i| (i.item_id.as_str(), i))
+        .map(|i| (i.canonical_key.as_str(), i))
         .collect();
     let close_map: HashMap<&str, &BalanceSheetInclusion> = close
         .inclusions
         .iter()
-        .map(|i| (i.item_id.as_str(), i))
+        .map(|i| (i.canonical_key.as_str(), i))
         .collect();
 
     let mut market_moves = 0.0_f64;
     let mut fx_effect = 0.0_f64;
     let mut debt_change = 0.0_f64;
     let mut coverage_change = 0.0_f64;
+    let mut investment_coverage_change = 0.0_f64;
 
     for (id, c_item) in &close_map {
         let sign = if c_item.is_liability { -1.0 } else { 1.0 };
@@ -204,14 +231,9 @@ pub(super) fn reconcile_net_worth_waterfall(
                 if c_item.is_liability {
                     // Net worth impact of debt change at opening FX (excluding pure cash settlement already in flows)
                     debt_change += sign * (c_nat - o_nat) * f0;
-                } else if matches!(
-                    c_item.account_kind,
-                    WealthAccountKind::Equity
-                        | WealthAccountKind::BrokerageInvestment
-                        | WealthAccountKind::MutualFundPer10k
-                        | WealthAccountKind::DigitalAsset
-                        | WealthAccountKind::Property
-                ) {
+                } else if is_investment_kind(c_item.account_kind)
+                    || c_item.account_kind == WealthAccountKind::Property
+                {
                     market_moves += (c_nat - o_nat) * f0;
                 }
             } else {
@@ -220,6 +242,9 @@ pub(super) fn reconcile_net_worth_waterfall(
         } else {
             // Item present only at closing -> source coverage addition
             coverage_change += sign * c_rep;
+            if is_investment_kind(c_item.account_kind) {
+                investment_coverage_change += c_rep;
+            }
         }
     }
 
@@ -228,9 +253,26 @@ pub(super) fn reconcile_net_worth_waterfall(
             if let Some(o_rep) = o_item.reporting_value {
                 let sign = if o_item.is_liability { -1.0 } else { 1.0 };
                 coverage_change -= sign * o_rep;
+                if is_investment_kind(o_item.account_kind) {
+                    investment_coverage_change -= o_rep;
+                }
             }
         }
     }
+
+    // Money moved between cash and investments, or used to repay debt, changes no net worth.
+    // Recorded purchases and sales first explain holdings that appeared or disappeared.
+    if net_investment * investment_coverage_change > 0.0 {
+        let explained = if net_investment > 0.0 {
+            net_investment.min(investment_coverage_change)
+        } else {
+            net_investment.max(investment_coverage_change)
+        };
+        coverage_change -= explained;
+        net_investment -= explained;
+    }
+    market_moves -= net_investment;
+    debt_change += card_debt_built - principal_repaid;
 
     let external_flows = round_currency(external_flows, rep_ccy);
     let market_moves = round_currency(market_moves, rep_ccy);
@@ -264,4 +306,14 @@ pub(super) fn reconcile_net_worth_waterfall(
         attribution_complete: reasons.is_empty() && unexplained_residual.abs() <= 1.0,
         insufficient_attribution_reasons: reasons,
     }
+}
+
+fn is_investment_kind(kind: WealthAccountKind) -> bool {
+    matches!(
+        kind,
+        WealthAccountKind::Equity
+            | WealthAccountKind::BrokerageInvestment
+            | WealthAccountKind::MutualFundPer10k
+            | WealthAccountKind::DigitalAsset
+    )
 }

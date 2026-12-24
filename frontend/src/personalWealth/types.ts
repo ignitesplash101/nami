@@ -15,7 +15,7 @@ export type WealthAccountKind =
   | "credit_card"
   | "manual_asset"
   | "manual_liability"
-  | "future_purchase_commitment";
+  | "future_commitment";
 
 export type WealthLiquidityTier =
   | "immediate_cash"
@@ -24,7 +24,7 @@ export type WealthLiquidityTier =
   | "restricted"
   | "illiquid";
 
-export type QuoteBasis = "per_unit" | "per_10000_units" | "value_only" | "face_value";
+export type QuoteBasis = "per_unit" | "per10000_units" | "value_only" | "face_value";
 export type GoalKind =
   | "home_purchase"
   | "emergency_reserve"
@@ -57,15 +57,14 @@ export type ImportSourceKind =
   | "paste"
   | "csv"
   | "tsv"
-  | "json"
+  | "structured_json"
   | "manual"
-  | "mcp_import"
   | "assistant_handoff";
 
 export type ImportDataShape =
   | "dated_account_balances"
   | "latest_named_holdings"
-  | "monthly_category_summaries"
+  | "monthly_category_summary"
   | "dated_transactions"
   | "overseas_brokerage_statement"
   | "business_summary";
@@ -145,6 +144,9 @@ export interface WealthAccountRecord {
 
 export interface BalanceSheetInclusion {
   item_id: string;
+  /** Unique per line; several lines can belong to one saved account. */
+  canonical_key?: string;
+  account_id?: string | null;
   name: string;
   account_kind: WealthAccountKind;
   entity_scope: EntityScope;
@@ -407,6 +409,28 @@ export interface GoalPortfolioSummary {
   disclaimer: string;
 }
 
+export interface ReservePolicyRecord {
+  reserve_id: string;
+  name: string;
+  currency: string;
+  target_amount: number;
+  revision: number;
+}
+
+export interface CashflowBundle {
+  entries: CashflowEntryRecord[];
+  reserves: ReservePolicyRecord[];
+}
+
+export interface TimelineEvent {
+  event_id: string;
+  date: string;
+  kind: string;
+  label: string;
+  amount: number;
+  currency: string;
+}
+
 export interface WealthPlanRecord {
   plan_id: string;
   name: string;
@@ -414,6 +438,13 @@ export interface WealthPlanRecord {
   is_active: boolean;
   reporting_currency: string;
   assumptions: PlanningAssumptions;
+  events: TimelineEvent[];
+  goal_priority_overrides: Record<string, number>;
+  goal_contribution_overrides: Record<string, number>;
+  monthly_income_by_currency: Record<string, number>;
+  monthly_essential_expense_by_currency: Record<string, number>;
+  monthly_discretionary_expense_by_currency: Record<string, number>;
+  monthly_business_distribution_by_currency: Record<string, number>;
   notes?: string | null;
   revision: number;
   updated_at: string;
@@ -444,6 +475,7 @@ export interface DeterministicProjectionResult {
   terminal_net_worth_nominal: number;
   terminal_net_worth_real: number;
   terminal_zero_return_net_worth: number;
+  warnings: string[];
   disclaimer: string;
 }
 
@@ -569,6 +601,7 @@ export interface GoalAllocationProposalResult {
     holdings_basis?: string;
     input_pin_hash?: string;
   } | null;
+  warnings: string[];
   disclaimer: string;
 }
 
@@ -629,11 +662,13 @@ export interface ImportPreviewRecord {
     unchanged: number;
     proposed_removals: number;
     skipped_rows: number;
+    duplicate_rows_detected: number;
     account_deltas: ImportAccountDelta[];
     conflicts: Array<{ key: string; reason: string }>;
-    issues: Array<{ row_number: number; severity: string; message: string }>;
+    issues: Array<{ row_number: number; severity: string; code: string; message: string }>;
     warnings: string[];
   };
+  proposed_cashflows: CashflowEntryRecord[];
 }
 
 export interface ImportApplyResponse {

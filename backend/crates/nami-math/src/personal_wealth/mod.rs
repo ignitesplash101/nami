@@ -16,7 +16,7 @@
 //!   property, liability rate, income/payment impacts, and unmodeled exposure.
 //! - Deterministic explainable insights ($0 AI).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -34,13 +34,13 @@ use nami_core::personal_wealth::{
     round_currency, AmbiguousMatchNote, BalanceSheetExclusion, BalanceSheetInclusion,
     CashflowAnalysisResult, CashflowEntryRecord, CashflowKind, CashflowMonthlySummary,
     ControlCheckVariance, CurrencyLiquiditySummary, DeterministicProjectionResult, EntityScope,
-    EntityViewMode, FinancialGoalRecord, ForwardCashCalendarEntry, GoalFundingAssessment,
+    EntityViewMode, FinancialGoalRecord, ForwardCashCalendarEntry, GoalFundingAssessment, GoalKind,
     GoalMonteCarloOutcome, GoalPortfolioSummary, HouseholdBalanceSheet, HouseholdConfigRecord,
     HouseholdStressResult, HouseholdStressSpec, LiquidityRunwayResult, MeasureDefinition,
     MonteCarloConfig, MonteCarloPercentileBand, MonteCarloSimulationResult, MonthlyProjectionPoint,
-    NetWorthChangeWaterfall, NetWorthHistoryPoint, PlanComparisonResult, PlanGoalDiffRow,
-    PlanningAssumptions, QuoteBasis, RecurrenceCadence, RecurringCommitmentRecord,
-    ReservePolicyRecord, ReviewStatus, SnapshotScope, StressComponentReconciliation,
+    MortgageTerms, NetWorthChangeWaterfall, NetWorthHistoryPoint, PlanComparisonResult,
+    PlanGoalDiffRow, PlanningAssumptions, QuoteBasis, RecurrenceCadence, RecurringCommitmentRecord,
+    ReservePolicyRecord, ReviewStatus, SnapshotItem, SnapshotScope, StressComponentReconciliation,
     StressPositionImpact, TimelineEvent, TimelineEventKind, WealthAccountKind, WealthAccountRecord,
     WealthHistoryResponse, WealthInsight, WealthInsightSeverity, WealthInsightsResponse,
     WealthLiquidityTier, WealthPlanRecord, WealthRunManifest, WealthSnapshotRecord,
@@ -145,6 +145,13 @@ pub fn months_between(start: NaiveDate, end: NaiveDate) -> u32 {
     adjusted.max(0) as u32
 }
 
+/// Number of the first monthly step on or after `date`, or `None` when `date` is not in the
+/// future: anything dated up to `as_of_date` is already in the balances.
+pub(crate) fn monthly_step_for(as_of_date: NaiveDate, date: NaiveDate) -> Option<u32> {
+    let whole = months_between(as_of_date, date);
+    (date > as_of_date).then(|| whole + u32::from(add_months(as_of_date, whole) < date))
+}
+
 /// Deterministic short SHA/Blake2 digest helper for manifests and deduplication.
 pub fn short_digest(input: &str) -> String {
     let mut hasher = Blake2s256::new();
@@ -196,6 +203,7 @@ mod balance_sheet;
 mod cashflow;
 mod goals;
 mod history;
+mod loans;
 mod projection;
 mod stress_insights;
 
@@ -207,6 +215,7 @@ pub use cashflow::*;
 pub use goals::*;
 #[allow(unused_imports)]
 pub use history::*;
+use loans::*;
 #[allow(unused_imports)]
 pub use projection::*;
 #[allow(unused_imports)]

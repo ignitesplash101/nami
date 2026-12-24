@@ -1052,3 +1052,81 @@ async fn heavy_collections_use_smaller_page_size_and_accept_large_firestore_list
         )]
     );
 }
+
+/// One stored household document whose `updateTime` is `t{revision}`. `rivals` other writers
+/// each get in just before one of our commits.
+#[tokio::test]
+async fn personal_wealth_writes_never_overwrite_a_change_they_have_not_read() {
+    let revision = Arc::new(AtomicUsize::new(1));
+    let rivals = Arc::new(AtomicUsize::new(0));
+    let (stored, waiting) = (revision.clone(), rivals.clone());
+    let server = MockServer::start(move |req| {
+        let current = stored.load(Ordering::SeqCst);
+        if req.path.ends_with(":commit") {
+            if waiting.load(Ordering::SeqCst) > 0 {
+                waiting.fetch_sub(1, Ordering::SeqCst);
+                stored.fetch_add(1, Ordering::SeqCst);
+            }
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            let read = &body["writes"][0]["currentDocument"]["updateTime"];
+            if *read != format!("t{}", stored.load(Ordering::SeqCst)) {
+                return MockResponse::text(400, r#"{"error": {"status": "FAILED_PRECONDITION"}}"#);
+            }
+            stored.fetch_add(1, Ordering::SeqCst);
+            return MockResponse::json(200, serde_json::json!({ "writeResults": [{}] }));
+        }
+        MockResponse::json(
+            200,
+            serde_json::json!({
+                "name": "projects/proj/databases/(default)/documents/pw_accounts/o__h__a",
+                "updateTime": format!("t{current}"),
+                "fields": {
+                    "owner_id": { "stringValue": "o" },
+                    "household_id": { "stringValue": "h" },
+                    "revision": { "integerValue": current.to_string() },
+                }
+            }),
+        )
+    })
+    .await;
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let auth = Arc::new(StaticTokenProvider::new("tok"));
+    let store = FirestoreRestStore::with_base_url("proj", auth, server.base_url())
+        .unwrap()
+        .with_field_cipher(Some(FieldCipher::from_encoded_key(key).unwrap()))
+        .with_tx_retry_delay_ms(0);
+    let accounts = nami_core::personal_wealth::PersonalWealthCollection::Accounts;
+    let payload = serde_json::json!({ "name": "Bank" });
+    let save = |expected| store.pw_upsert_doc(accounts, "a", "o", "h", expected, &payload);
+
+    // Two rivals get in first, so the write is repeated on top of theirs.
+    rivals.store(2, Ordering::SeqCst);
+    assert_eq!(save(None).await.unwrap(), 4);
+    // A writer that relies on revision 4 is told that a rival changed it meanwhile.
+    rivals.store(1, Ordering::SeqCst);
+    assert!(matches!(save(Some(4)).await, Err(NamiError::Conflict(_))));
+    rivals.store(1, Ordering::SeqCst);
+    let delete = store.pw_delete_doc(accounts, "a", "o", "h", Some(5)).await;
+    assert!(matches!(delete, Err(NamiError::Conflict(_))));
+    assert_eq!(revision.load(Ordering::SeqCst), 6);
+    assert!(store
+        .pw_delete_doc(accounts, "a", "o", "h", Some(6))
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn personal_wealth_lists_refuse_to_return_part_of_a_collection() {
+    let server = MockServer::start(|_| {
+        MockResponse::json(
+            200,
+            serde_json::json!({ "documents": [], "nextPageToken": "more" }),
+        )
+    })
+    .await;
+    let auth = Arc::new(StaticTokenProvider::new("tok"));
+    let store = FirestoreRestStore::with_base_url("proj", auth, server.base_url()).unwrap();
+    let accounts = nami_core::personal_wealth::PersonalWealthCollection::Accounts;
+    let listed = store.pw_list_docs(accounts, "o", "h", usize::MAX).await;
+    assert!(matches!(listed, Err(NamiError::StoreUnavailable(_))));
+}
