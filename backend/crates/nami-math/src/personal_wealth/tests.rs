@@ -1335,6 +1335,57 @@ fn goal_funding_uses_the_right_currency_account_and_target() {
 }
 
 #[test]
+fn a_goal_uses_only_the_accounts_and_currencies_it_allows() {
+    let accounts = [
+        account("cash", WealthAccountKind::BankCash, "USD", 1_000.0),
+        account("trip", WealthAccountKind::BankCash, "USD", 300.0),
+        account("fund", WealthAccountKind::Equity, "USD", 5_000.0),
+        account("yen", WealthAccountKind::BankCash, "JPY", 150_000.0),
+    ];
+    let sheet = sheet_of(&accounts, &[], &[], "USD");
+    let as_of = day("2026-12-22");
+    let assess = |extra: Value| {
+        let mut fields =
+            json!({"target_amount": 2_000.0, "currency": "USD", "deadline_date": "2027-12-22"});
+        for (key, value) in extra.as_object().unwrap() {
+            fields[key] = value.clone();
+        }
+        let goals = [goal("g", fields)];
+        evaluate_goals(&sheet, &goals, &still_world(), None, &fixture_fx_a(), as_of)
+    };
+    let funded = |extra: Value| assess(extra).assessments[0].allocated_today_native;
+    let anywhere = json!({"allow_fx_conversion": true});
+
+    let open = assess(json!({}));
+    assert_eq!(open.assessments[0].allocated_today_native, 1_300.0);
+    let left_out = open.warnings.iter().find(|w| w.contains("5000.00 USD"));
+    assert!(left_out.is_some(), "{:?}", open.warnings);
+
+    assert_eq!(funded(json!({"eligible_account_ids": ["trip"]})), 300.0);
+    let with_fund = assess(json!({"eligible_account_ids": ["trip", "fund"]}));
+    assert_eq!(with_fund.assessments[0].allocated_today_native, 2_000.0);
+    assert!(with_fund.warnings.is_empty(), "{:?}", with_fund.warnings);
+
+    // Yen pays for a dollar goal only when conversion is allowed.
+    let yen = |rule: &Value, restrictions: Value| {
+        json!({"eligible_account_ids": ["yen"], "contribution_rule": rule,
+               "funding_restrictions": restrictions})
+    };
+    assert_eq!(funded(yen(&json!({}), json!([]))), 0.0);
+    let converted = funded(yen(&anywhere, json!([])));
+    assert!(converted > 900.0 && converted <= 1_000.0, "{converted}");
+    assert_eq!(funded(yen(&anywhere, json!(["no_fx_conversion"]))), 0.0);
+
+    let unusable = assess(json!({"reserved_account_ids": ["yen"]}));
+    assert_eq!(unusable.assessments[0].allocated_today_native, 0.0);
+    assert!(
+        unusable.conflicts[0].contains("'yen'"),
+        "{:?}",
+        unusable.conflicts
+    );
+}
+
+#[test]
 fn each_loan_is_repaid_on_its_own_terms() {
     let cash = account("bank", WealthAccountKind::BankCash, "USD", 1e9);
     let idle = plan(json!({}));

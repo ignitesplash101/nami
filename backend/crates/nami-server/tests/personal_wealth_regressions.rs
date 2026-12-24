@@ -853,3 +853,70 @@ async fn an_allocation_proposal_does_not_invent_goal_progress() {
     }
     assert!(proposal["warnings"].to_string().contains("rule-of-thumb"));
 }
+
+#[tokio::test]
+async fn household_tools_refuse_fields_views_and_actions_they_do_not_know() {
+    let home = Household::new().await;
+    let token = mint_oauth_token_with_scope(&home.app, PASSCODE, "nami:admin").await;
+    let run = |tool: &'static str, args: Value| {
+        let (app, token) = (home.app.clone(), token.clone());
+        async move {
+            let call = json!({"tool": tool, "arguments": args});
+            let reply = mcp_call(&app, &token, "nami_execute", call).await;
+            let failed = reply["isError"] == json!(true);
+            (failed, reply["content"][0]["text"].to_string())
+        }
+    };
+    for (tool, args, named) in [
+        ("get_net_worth", json!({"as_of": DATE}), "as_of_date"),
+        (
+            "get_balance_sheet",
+            json!({"entity_view": "business"}),
+            "business_only",
+        ),
+        (
+            "manage_wealth_accounts",
+            json!({"action": "remove"}),
+            "archive",
+        ),
+        (
+            "import_wealth_snapshot",
+            json!({"action": "apply", "dry_run": true, "preview_id": "x", "confirm_apply": true}),
+            "Nothing was applied",
+        ),
+    ] {
+        let (failed, text) = run(tool, args).await;
+        assert!(failed && text.contains(named), "{tool}: {text}");
+    }
+    // A skipped row is named in the text, not only counted.
+    let rows = "date,description,amount,currency\n2026-12-02,Shop,abc,JPY";
+    let preview = json!({"data_shape": TRANSACTIONS, "source_kind": "csv", "raw_text": rows});
+    let reply = mcp_call(&home.app, &token, "import_wealth_snapshot", preview).await;
+    let text = reply["content"][0]["text"].to_string();
+    assert!(text.contains("Row 2: Not imported"), "{text}");
+    for (tool, args) in [
+        ("get_net_worth", json!({"entity_view": "combined"})),
+        (
+            "create_financial_goal",
+            json!({"name": "Trip", "target_amount": 1000.0, "notes": "2028", "currency": "JPY"}),
+        ),
+        (
+            "simulate_wealth_paths",
+            json!({"num_paths": 100, "horizon_months": 12, "as_of_date": DATE}),
+        ),
+    ] {
+        let (failed, text) = run(tool, args).await;
+        assert!(!failed, "{tool}: {text}");
+    }
+}
+
+#[test]
+fn a_tool_that_can_restore_a_backup_is_not_marked_read_only() {
+    let tools = nami_server::mcp_personal_wealth::personal_wealth_tool_definitions(true);
+    let export = tools
+        .iter()
+        .find(|t| t["name"] == "export_wealth_report")
+        .unwrap();
+    assert_eq!(export["annotations"]["readOnlyHint"], false);
+    assert_eq!(export["annotations"]["destructiveHint"], true);
+}

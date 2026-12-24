@@ -2092,6 +2092,15 @@ const SELECTOR_ARGUMENTS: &[&str] = &[
 fn unlisted_arguments(tool: &str) -> &'static [&'static str] {
     match tool {
         "run_predictive_stress_baseline" | "replay_predictive_stress" => &["batch_size"],
+        "simulate_wealth_paths" | "manage_wealth_plans" => &["as_of_date", "id"],
+        "manage_wealth_accounts" | "manage_financial_goals" => &["id"],
+        "manage_cashflows" => &["entry_id", "commitment_id", "reserve_id", "rule_id"],
+        "create_financial_goal" => &[
+            "recurring_cadence",
+            "inflation_rate_override",
+            "notes",
+            "expected_revision",
+        ],
         "create_portfolio" | "update_portfolio" => &[
             "portfolio_role",
             "account",
@@ -2139,9 +2148,12 @@ pub(crate) fn check_known_arguments(tool: &str, args: &Map<String, Value>) -> Re
             keys.extend(unlisted_arguments(name).iter().map(|k| k.to_string()));
             out.insert(name.to_string(), keys);
         }
-        for def in crate::mcp_predictive_stress::predictive_stress_tool_definitions(true) {
+        for def in crate::mcp_predictive_stress::predictive_stress_tool_definitions(true)
+            .iter()
+            .chain(&crate::mcp_personal_wealth::personal_wealth_tool_definitions(true))
+        {
             if let Some(name) = def["name"].as_str() {
-                let mut keys = names(&def);
+                let mut keys = names(def);
                 keys.extend(unlisted_arguments(name).iter().map(|k| k.to_string()));
                 out.insert(name.to_string(), keys);
             }
@@ -2183,6 +2195,7 @@ fn check_action(tool: &str, args: &Map<String, Value>) -> Result<(), String> {
         tool_definitions()
             .iter()
             .chain(&crate::mcp_predictive_stress::predictive_stress_tool_definitions(true))
+            .chain(&crate::mcp_personal_wealth::personal_wealth_tool_definitions(true))
             .filter_map(|def| {
                 let schema = &def["inputSchema"];
                 let actions = schema["properties"]["action"]["enum"]
@@ -2832,6 +2845,9 @@ pub(crate) async fn dispatch_single_tool(
         }
         if let Err(scope_err) = crate::mcp_wealth::check_tool_scope(caller, name, args) {
             return Ok(tool_err(scope_err));
+        }
+        if let Err(msg) = check_known_arguments(name, args) {
+            return Ok(tool_err(msg));
         }
         let resp = Box::pin(crate::mcp_personal_wealth::dispatch_personal_wealth_tool(
             state,

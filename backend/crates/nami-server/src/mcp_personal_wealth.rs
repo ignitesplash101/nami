@@ -15,7 +15,7 @@ use chrono::NaiveDate;
 use serde_json::{json, Map, Value};
 
 use nami_core::personal_wealth::{
-    EntityViewMode, GoalAllocationRequest, HouseholdStressSpec, MonteCarloConfig,
+    EntityViewMode, GoalAllocationRequest, HouseholdStressSpec, ImportRowIssue, MonteCarloConfig,
 };
 use nami_core::security::{
     SCOPE_ANALYTICS_RUN, SCOPE_OPTIMIZE_RUN, SCOPE_PORTFOLIO_ADMIN, SCOPE_PORTFOLIO_READ,
@@ -389,12 +389,12 @@ pub fn personal_wealth_tool_definitions(enabled: bool) -> Vec<Value> {
                     "deadline_date": { "type": "string" },
                     "priority": { "type": "integer", "default": 10 },
                     "inflation_indexed": { "type": "boolean", "default": false },
-                    "eligible_account_ids": { "type": "array", "items": { "type": "string" } },
+                    "eligible_account_ids": { "type": "array", "items": { "type": "string" }, "description": "Only these accounts may fund the goal, investments included. Empty: any cash." },
                     "reserved_account_ids": { "type": "array", "items": { "type": "string" } },
                     "reserved_amount_override": { "type": "number" },
                     "contribution_rule": { "type": "object" },
                     "allow_restricted_assets_after": { "type": "string" },
-                    "funding_restrictions": { "type": "array", "items": { "type": "string" } },
+                    "funding_restrictions": { "type": "array", "items": { "type": "string" }, "description": "no_fx_conversion is applied; anything else is kept as a note." },
                     "home_purchase_plan": { "type": "object" }
                 }
             },
@@ -569,7 +569,7 @@ pub fn personal_wealth_tool_definitions(enabled: bool) -> Vec<Value> {
                     "bundle": { "type": "object", "description": "Required when action='restore'." }
                 }
             },
-            "annotations": tool_annotations("Export or Restore Household Wealth Report", true, false, true),
+            "annotations": tool_annotations("Export or Restore Household Wealth Report", false, true, false),
         }),
     ]
 }
@@ -764,10 +764,13 @@ fn parse_query_options(args: &Map<String, Value>) -> Result<WealthQueryOptions, 
         ),
         _ => None,
     };
-    let entity_view = match args.get("entity_view").and_then(Value::as_str) {
-        Some("business_only") => EntityViewMode::BusinessOnly,
-        Some("combined") => EntityViewMode::Combined,
-        _ => EntityViewMode::HouseholdOnly,
+    let entity_view = match args.get("entity_view") {
+        None | Some(Value::Null) => EntityViewMode::HouseholdOnly,
+        Some(view) => serde_json::from_value(view.clone()).map_err(|_| {
+            format!(
+                "Invalid entity_view {view}. Use one of: household_only, business_only, combined."
+            )
+        })?,
     };
     let plan_id = args
         .get("plan_id")
@@ -784,6 +787,19 @@ fn parse_query_options(args: &Map<String, Value>) -> Result<WealthQueryOptions, 
         plan_id,
         horizon_months,
     })
+}
+
+/// The first rows an import could not use, so a skipped row is never just a number.
+fn describe_issues(issues: &[ImportRowIssue]) -> String {
+    let mut text: String = issues
+        .iter()
+        .take(3)
+        .map(|issue| format!(" Row {}: {}", issue.row_number, issue.message))
+        .collect();
+    if issues.len() > 3 {
+        text.push_str(&format!(" {} more in issues.", issues.len() - 3));
+    }
+    text
 }
 
 /// Record to save from a tool call: the nested object plus the record id and expected revision
@@ -1077,6 +1093,11 @@ pub async fn dispatch_personal_wealth_tool(
 
         "import_wealth_snapshot" => match action.as_str() {
             "apply" => {
+                if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                    return tool_err(
+                        "Nothing was applied: action 'apply' saves the import, but dry_run is true. Leave dry_run out to apply it.",
+                    );
+                }
                 let input = ImportApplyInput {
                     household_id: req_hh.map(ToString::to_string),
                     preview_id: args
@@ -1135,13 +1156,14 @@ pub async fn dispatch_personal_wealth_tool(
                 match personal_wealth_service::preview_import(state, &scope, &input, ctx).await {
                     Ok(prev) => tool_ok(
                         format!(
-                            "Preview '{}' ready ({} additions, {} updates, {} unchanged, {} skipped, {} warnings). Call action='apply' with confirm_apply=true to commit.",
+                            "Preview '{}' ready ({} additions, {} updates, {} unchanged, {} skipped, {} warnings).{} Call action='apply' with confirm_apply=true to commit.",
                             prev.preview_id,
                             prev.diff.additions,
                             prev.diff.updates,
                             prev.diff.unchanged,
                             prev.diff.skipped_rows,
-                            prev.diff.warnings.len()
+                            prev.diff.warnings.len(),
+                            describe_issues(&prev.diff.issues)
                         ),
                         serde_json::to_value(prev).unwrap_or(Value::Null),
                     ),

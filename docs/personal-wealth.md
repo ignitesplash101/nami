@@ -229,6 +229,14 @@ All records persist in 8 encrypted collections (`pw_households`, `pw_accounts`,
   and a rate exists; otherwise it is not counted and a funding constraint says so.
   Reserved accounts count up to the inflation-adjusted target, and reserved
   investments do not use up the cash of other goals.
+- **Which money may fund a goal.** By default funding today counts cash in the
+  goal's currency, and the summary warns when investments are left out.
+  `eligible_account_ids` limits a goal to the listed accounts and may sell the
+  investments in them. `reserved_account_ids` sets accounts aside before any other
+  goal is served; one without a spendable balance in the goal's currency is reported
+  as a conflict. `no_fx_conversion` in `funding_restrictions` overrides
+  `allow_fx_conversion`; other restrictions are kept as notes only. Projections and
+  simulations sell any spendable asset when needed.
 - **Deterministic projection & zero-return baseline:** Runs monthly in fixed
   disclosed step order (events -> income -> expenses/debt -> returns/fees/tax ->
   goal payments -> real inflation deflation), alongside a parallel `0%` return
