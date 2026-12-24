@@ -509,10 +509,22 @@ pub async fn evaluate_positions_mtm(
         }
     }
 
+    let mut lot_totals: HashMap<(String, String), (f64, usize)> = HashMap::new();
+    for ctx in items {
+        let key = (
+            ctx.portfolio_id.clone(),
+            ctx.position.ticker.trim().to_ascii_uppercase(),
+        );
+        let entry = lot_totals.entry(key).or_insert((0.0, 0));
+        entry.0 += ctx.position.quantity.abs();
+        entry.1 += 1;
+    }
+
     // 3. Value every position deterministically.
     let mut valued_positions: Vec<ValuedPosition> = Vec::with_capacity(items.len());
     let mut member_portfolio_set: HashSet<String> = HashSet::new();
     let mut gross_assets = 0.0_f64;
+    let mut gross_absolute = 0.0_f64;
     let mut total_liabilities = 0.0_f64;
     let mut cash_balance = 0.0_f64;
     let mut invested_balance = 0.0_f64;
@@ -842,8 +854,16 @@ pub async fn evaluate_positions_mtm(
         }
 
         let tx_key = (ctx.portfolio_id.clone(), ticker_up.clone());
-        let pos_income = income_by_key.get(&tx_key).copied().unwrap_or(0.0);
-        let pos_realized = realized_by_key.get(&tx_key).copied().unwrap_or(0.0);
+        // Transactions are keyed by ticker, so several lots share one total.
+        let lot_share = lot_totals.get(&tx_key).map_or(1.0, |&(quantity, lots)| {
+            if quantity > 0.0 {
+                pos.quantity.abs() / quantity
+            } else {
+                1.0 / lots as f64
+            }
+        });
+        let pos_income = income_by_key.get(&tx_key).copied().unwrap_or(0.0) * lot_share;
+        let pos_realized = realized_by_key.get(&tx_key).copied().unwrap_or(0.0) * lot_share;
         income_total += pos_income;
         realized_total += pos_realized;
 
@@ -869,6 +889,7 @@ pub async fn evaluate_positions_mtm(
                 liquidity.total_liabilities += mv.abs();
             } else {
                 gross_assets += mv;
+                gross_absolute += mv.abs();
                 if pos.asset_class.is_cash_like() {
                     cash_balance += mv;
                     if is_ring_fenced_wrapper(pos, liq_tier) {
@@ -1095,10 +1116,10 @@ pub async fn evaluate_positions_mtm(
         .max(0.0);
 
     // Populate weights & coverage ratios
-    let gross_denom = gross_assets.max(1e-12);
+    let gross_denom = gross_absolute.max(1e-12);
     let nav_denom = if nav.abs() > 1e-12 { nav } else { gross_denom };
 
-    if gross_assets > 0.0 {
+    if gross_absolute > 0.0 {
         coverage.directly_priced_weight = directly_priced_val / gross_denom;
         coverage.manually_valued_weight = manually_valued_val / gross_denom;
         coverage.cash_par_weight = cash_par_val / gross_denom;
@@ -1106,7 +1127,7 @@ pub async fn evaluate_positions_mtm(
         coverage.proxy_modeled_weight = proxy_modeled_val / gross_denom;
         coverage.unmodeled_weight = unmodeled_val / gross_denom;
     }
-    coverage.coverage_denominator_reporting = gross_assets;
+    coverage.coverage_denominator_reporting = gross_absolute;
     coverage.coverage_denominator_basis =
         "gross_valued_assets_excluding_unknown_value_and_liabilities".to_string();
     coverage.ring_fenced_cash_reporting = ring_fenced_cash_reporting;
@@ -1125,7 +1146,8 @@ pub async fn evaluate_positions_mtm(
     let risk_total: f64 = proxy_risk_value_by_ticker.values().sum();
     if risk_total.abs() > 1e-12 {
         for (ticker, val) in proxy_risk_value_by_ticker {
-            let w = val / risk_total;
+            // Divide by the magnitude: a net-short book must keep its shorts negative.
+            let w = val / risk_total.abs();
             if w.abs() > 1e-9 {
                 risk_weights.insert(ticker, w);
             }
@@ -1412,7 +1434,7 @@ pub async fn evaluate_positions_mtm(
         net_financial_assets,
         total_liabilities,
         gross_exposure: if nav.abs() > 1e-12 {
-            gross_assets / nav.abs()
+            gross_absolute / nav.abs()
         } else {
             0.0
         },
@@ -1455,6 +1477,7 @@ pub async fn evaluate_positions_mtm(
         warnings,
         positions: valued_positions,
         risk_weights,
+        modeled_value_reporting: (risk_total.abs() > 1e-12).then_some(risk_total),
         run_manifest: Some(run_manifest),
         valuation_unresolved: opts.valuation_unresolved,
         aggregation_conflicts: opts.aggregation_conflicts.clone(),

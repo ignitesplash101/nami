@@ -14,23 +14,19 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
-use chrono::{Duration as ChronoDuration, NaiveDate};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use nami_core::config::McpToolMode;
-use nami_core::matrix::TimeSeriesMatrix;
 use nami_core::monte_carlo::MONTE_CARLO_SAMPLER_VERSION;
-use nami_core::traits::MarketDataProvider;
 use nami_server::build_router;
 use nami_server::state::AppState;
 
 use common::{
     build_analysis_test_state, mcp_rpc, mint_admin_cookie, mint_oauth_token_with_scope,
-    CountingNoCallGemini, TEST_HOST,
+    CountingNoCallGemini, SyntheticMarket, TEST_HOST,
 };
 
 const PASSCODE: &str = "search-execute-mc-test-passcode";
@@ -272,10 +268,7 @@ async fn analysis_tool_errors_are_sentences_not_debug_output() {
     for (tool, arguments) in [
         ("ask_analysis", json!({"prompt":"stress my book"})),
         ("get_analysis", json!({"analysis_id":"an_missing"})),
-        (
-            "rerun_analysis",
-            json!({"run_id":"run_missing","analysis_id":"an_missing"}),
-        ),
+        ("rerun_analysis", json!({"run_id":"run_missing"})),
     ] {
         let reply = mcp_rpc(
             &app,
@@ -291,6 +284,249 @@ async fn analysis_tool_errors_are_sentences_not_debug_output() {
             "{tool}: {text}"
         );
     }
+}
+
+async fn execute(app: &axum::Router, token: &str, tool: &str, arguments: Value) -> Value {
+    mcp_rpc(
+        app,
+        token,
+        "tools/call",
+        json!({"name":"nami_execute","arguments":{"tool":tool,"arguments":arguments,
+            "output":{"mode":"full"}}}),
+    )
+    .await
+}
+
+fn error_text(reply: &Value) -> &str {
+    assert_eq!(reply["isError"], true, "{reply}");
+    reply["content"][0]["text"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn library_search_finds_positions_and_groups_that_fetch_can_open() {
+    let (state, _) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let made = execute(
+        &app,
+        &token,
+        "create_portfolio",
+        json!({"name":"Metals","positions":[{"ticker":"GLD","quantity":7.0}]}),
+    )
+    .await;
+    let book = &made["structuredContent"]["portfolio"];
+    let id = book["id"].as_str().unwrap();
+    let position_id = book["positions"][0]["position_id"].as_str().unwrap();
+    assert!(!position_id.is_empty());
+    let tokyo = execute(
+        &app,
+        &token,
+        "manage_positions",
+        json!({"action":"add","portfolio_id":id,"position":{"ticker":"7203.T","quantity":100}}),
+    )
+    .await;
+    let added = &tokyo["structuredContent"]["portfolio"]["positions"][1];
+    assert_eq!(added["currency"], "JPY", "{tokyo}");
+    assert_ne!(added["asset_class"], "us_equity");
+    let grouped = execute(
+        &app,
+        &token,
+        "manage_portfolio_groups",
+        json!({"action":"create","group":{"name":"Family vault","member_portfolio_ids":[id]}}),
+    )
+    .await;
+    assert_ne!(grouped["isError"], true, "{grouped}");
+
+    for (query, prefix) in [("metals gld", "portfolio:"), ("family vault", "group:")] {
+        let found = execute(&app, &token, "search", json!({"query":query})).await;
+        let found = &found["structuredContent"];
+        let hit = &found["results"][0];
+        assert_eq!(found["total_matches"], 1, "{found}");
+        assert!(hit["id"].as_str().unwrap().starts_with(prefix), "{hit}");
+        assert!(found["warning"].is_null());
+        let doc = execute(&app, &token, "fetch", json!({"id":hit["id"]})).await;
+        assert_eq!(doc["structuredContent"]["id"], hit["id"], "{doc}");
+    }
+}
+
+#[tokio::test]
+async fn position_updates_keep_unsent_fields_and_reject_malformed_writes() {
+    let (state, _) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let made = execute(
+        &app,
+        &token,
+        "create_portfolio",
+        json!({"name":"Gold book","positions":[{"position_id":"g1","ticker":"GLD","quantity":7.0,
+            "avg_acquisition_price":180.0,"account":"Main"}]}),
+    )
+    .await;
+    let made = &made["structuredContent"];
+    let key = made["portfolio_key"].as_str().unwrap();
+    let id = made["portfolio"]["id"].as_str().unwrap();
+    assert_eq!(made["portfolio"]["positions"][0]["ticker"], "GLD");
+
+    for action in ["update", "bulk_update"] {
+        let change = json!({"position_id":"g1","tags":[action]});
+        let mut args = json!({"action":action,"portfolio_id":id});
+        if action == "update" {
+            args["position"] = change;
+        } else {
+            args["positions"] = json!([change]);
+        }
+        let reply = execute(&app, &token, "manage_positions", args).await;
+        let position = &reply["structuredContent"]["portfolio"]["positions"][0];
+        assert_eq!(position["ticker"], "GLD", "{action}: {reply}");
+        assert_eq!(position["quantity"], 7.0);
+        assert_eq!(position["avg_acquisition_price"], 180.0);
+        assert_eq!(position["account"], "Main");
+        assert_eq!(position["tags"], json!([action]));
+    }
+
+    for (tool, args, expected) in [
+        (
+            "create_portfolio",
+            json!({"name":"Typo","positions":[{"position_id":"p1","ticker":"NVDA","quantity":10,"typo":1}]}),
+            "Invalid 'positions'",
+        ),
+        (
+            "update_portfolio",
+            json!({"portfolio_id":id,"positions":[{"position_id":"g1","quantity":"10"}]}),
+            "Invalid 'positions'",
+        ),
+        (
+            "manage_positions",
+            json!({"action":"update_quantity","portfolio_id":id,"position_id":"g1","quantity":"20"}),
+            "'quantity' must be a number",
+        ),
+        (
+            "manage_positions",
+            json!({"action":"update_valuation","portfolio_id":id,"position_id":"g1"}),
+            "needs a number",
+        ),
+        (
+            "manage_positions",
+            json!({"action":"add","portfolio_id":id,"position":{"quantity":3}}),
+            "needs a 'ticker'",
+        ),
+        (
+            "manage_positions",
+            json!({"action":"update","portfolio_id":id,"position":{"position_id":"zz","quantity":3}}),
+            "use action 'add'",
+        ),
+    ] {
+        let reply = execute(&app, &token, tool, args).await;
+        assert!(error_text(&reply).contains(expected), "{reply}");
+    }
+    let after = execute(&app, &token, "get_portfolio", json!({"portfolio_id":id})).await;
+    assert_eq!(
+        after["structuredContent"]["portfolio"]["positions"][0]["quantity"], 7.0,
+        "{after}"
+    );
+
+    // The form create_portfolio returns works as a portfolio_id everywhere.
+    for tool in ["get_mtm_valuation", "run_monte_carlo", "run_stress_pack"] {
+        let mut args = json!({"portfolio_id":key});
+        if tool == "run_monte_carlo" {
+            args["num_paths"] = json!(200);
+        }
+        let reply = execute(&app, &token, tool, args).await;
+        assert_ne!(reply["isError"], true, "{tool}: {reply}");
+    }
+}
+
+#[tokio::test]
+async fn named_portfolio_is_never_swapped_for_a_default_one() {
+    let (state, _) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let named = |reply: &Value| {
+        reply["structuredContent"]["stress_pack"]["portfolio_name"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .to_string()
+    };
+    for book in [
+        json!({"portfolio_key":"us_tech_growth"}),
+        json!({"portfolio_holdings":{"NVDA":1.0}}),
+    ] {
+        let plain = execute(&app, &token, "run_stress_pack", book.clone()).await;
+        let mut args = book;
+        args["include_proxies"] = json!(false);
+        let flagged = execute(&app, &token, "run_stress_pack", args).await;
+        assert_eq!(named(&plain), named(&flagged));
+        assert_eq!(
+            plain["structuredContent"]["stress_pack"]["summary"]["worst_pnl"],
+            flagged["structuredContent"]["stress_pack"]["summary"]["worst_pnl"]
+        );
+    }
+    for args in [
+        json!({"portfolio":"us_tech_growth"}),
+        json!({"selector":{"portfolio_key":"us_tech_growth"}}),
+    ] {
+        let reply = execute(&app, &token, "run_stress_pack", args.clone()).await;
+        let text = error_text(&reply);
+        assert!(
+            text.contains("Unknown argument") && text.contains("portfolio_key"),
+            "{text}"
+        );
+        let preview = mcp_rpc(
+            &app,
+            &token,
+            "tools/call",
+            json!({"name":"nami_execute","arguments":{"tool":"run_stress_pack","arguments":args,"dry_run":true}}),
+        )
+        .await;
+        assert!(error_text(&preview).contains("Unknown argument"));
+    }
+}
+
+#[tokio::test]
+async fn saving_an_optimized_book_needs_portfolio_write() {
+    let (state, _) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "optimize:run").await;
+    for (tool, args) in [
+        (
+            "optimize_portfolio",
+            json!({"portfolio_key":"us_tech_growth","save_as_portfolio_name":"X"}),
+        ),
+        ("manage_optimizations", json!({"action":"save_target"})),
+    ] {
+        let reply = execute(&app, &token, tool, args).await;
+        assert!(error_text(&reply).contains("portfolio:write"), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn analysis_answers_reach_the_model_and_bad_dates_fail() {
+    let (state, _) = make_test_state(McpToolMode::Compact, false, true, None);
+    let app = build_router(state);
+    let token = mint_oauth_token_with_scope(&app, PASSCODE, "nami:admin").await;
+    let ask = json!({"prompt":"Run AI Capex Unwind","portfolio_holdings":{"NVDA":0.5,"MSFT":0.5}});
+    let reply = execute(&app, &token, "ask_analysis", ask.clone()).await;
+    let data = &reply["structuredContent"];
+    assert!(
+        !data["answer_markdown"].as_str().unwrap().is_empty(),
+        "{data}"
+    );
+    let table = &data["chart_tables"][0];
+    assert!(table["rows"].to_string().contains("NVDA"), "{table}");
+
+    let run_id = data["run_id"].as_str().unwrap();
+    let chart = execute(&app, &token, "visualize_analysis", json!({"run_id":run_id})).await;
+    assert!(
+        chart["structuredContent"]["chart_tables"][0]["rows"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty()),
+        "{chart}"
+    );
+
+    let mut dated = ask;
+    dated["as_of_date"] = json!("2025/06/30");
+    let reply = execute(&app, &token, "ask_analysis", dated).await;
+    assert!(error_text(&reply).contains("YYYY-MM-DD"), "{reply}");
 }
 
 #[tokio::test]
@@ -604,116 +840,6 @@ async fn warm_discovery_respects_feature_flags() {
 
 /// Deterministic zero-network market data provider yielding realistic weekly & daily prices
 /// for every factor and equity ticker with non-collinear variance.
-struct SyntheticMarket;
-
-fn deterministic_series(ticker: &str, dates: &[NaiveDate]) -> Vec<f64> {
-    let seed: u64 = ticker.bytes().fold(1469598103934665603u64, |acc, b| {
-        acc.wrapping_mul(1099511628211) ^ (b as u64)
-    });
-    let beta_mkt = match ticker {
-        "SPY" | "VTI" => 1.0,
-        "NVDA" | "QQQ" | "XLK" | "SMH" => 1.45,
-        "MSFT" => 1.15,
-        "TLT" | "SHY" => -0.25,
-        "GLD" => 0.10,
-        "^VIX" | "VIX" => -2.2,
-        "^TNX" | "TNX" => 0.35,
-        _ => 0.65 + ((seed % 70) as f64) / 100.0,
-    };
-    let phase = ((seed % 360) as f64).to_radians();
-    let freq = 0.13 + ((seed % 19) as f64) * 0.017;
-    let base_price = if ticker.contains("TNX") {
-        4.2
-    } else if ticker.contains("VIX") {
-        17.5
-    } else if ticker.contains("USDJPY") {
-        152.0
-    } else {
-        100.0 + (seed % 150) as f64
-    };
-    let mut price = base_price;
-    let mut out = Vec::with_capacity(dates.len());
-    for (i, _) in dates.iter().enumerate() {
-        let t = i as f64;
-        let mkt_r = 0.0018 + 0.018 * (0.29 * t).sin() + 0.011 * (0.67 * t + 0.4).cos();
-        let idio_r = 0.009 * (freq * t + phase).sin() + 0.006 * (freq * 1.7 * t - phase).cos();
-        if ticker.contains("TNX") {
-            price = (price + (0.04 * mkt_r + 0.05 * idio_r) * 10.0).clamp(1.0, 9.0);
-        } else {
-            let r = (beta_mkt * mkt_r + idio_r).clamp(-0.18, 0.22);
-            price = (price * (1.0 + r)).max(1.0);
-        }
-        out.push(price);
-    }
-    out
-}
-
-#[async_trait]
-impl MarketDataProvider for SyntheticMarket {
-    async fn fetch_weekly_prices(
-        &self,
-        tickers: &[String],
-        start: Option<NaiveDate>,
-        end: Option<NaiveDate>,
-        lookback_weeks: Option<usize>,
-    ) -> nami_core::errors::Result<TimeSeriesMatrix> {
-        let n_weeks = lookback_weeks.unwrap_or(156).max(80);
-        let end_d = end.unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 12, 14).unwrap());
-        let start_d = start.unwrap_or_else(|| end_d - ChronoDuration::weeks(n_weeks as i64));
-        let mut dates = Vec::with_capacity(n_weeks + 2);
-        let mut cur = start_d;
-        while cur < end_d {
-            dates.push(cur);
-            cur += ChronoDuration::weeks(1);
-        }
-        let cols: Vec<Vec<f64>> = tickers
-            .iter()
-            .map(|t| deterministic_series(t, &dates))
-            .collect();
-        let mut rows = Vec::with_capacity(dates.len());
-        for r in 0..dates.len() {
-            rows.push(cols.iter().map(|c| c[r]).collect());
-        }
-        Ok(TimeSeriesMatrix {
-            dates,
-            columns: tickers.to_vec(),
-            rows,
-        })
-    }
-
-    async fn fetch_daily_prices(
-        &self,
-        tickers: &[String],
-        start: Option<NaiveDate>,
-        end: Option<NaiveDate>,
-        lookback_days: Option<usize>,
-        _auto_adjust: bool,
-    ) -> nami_core::errors::Result<TimeSeriesMatrix> {
-        let n_days = lookback_days.unwrap_or(30).max(10);
-        let end_d = end.unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 12, 12).unwrap());
-        let start_d = start.unwrap_or_else(|| end_d - ChronoDuration::days(n_days as i64));
-        let mut dates = Vec::new();
-        let mut cur = start_d;
-        while cur < end_d {
-            dates.push(cur);
-            cur += ChronoDuration::days(1);
-        }
-        let cols: Vec<Vec<f64>> = tickers
-            .iter()
-            .map(|t| deterministic_series(t, &dates))
-            .collect();
-        let mut rows = Vec::with_capacity(dates.len());
-        for r in 0..dates.len() {
-            rows.push(cols.iter().map(|c| c[r]).collect());
-        }
-        Ok(TimeSeriesMatrix {
-            dates,
-            columns: tickers.to_vec(),
-            rows,
-        })
-    }
-}
-
 fn make_test_state(
     mode: McpToolMode,
     predictive: bool,

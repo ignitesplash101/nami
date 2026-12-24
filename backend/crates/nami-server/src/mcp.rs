@@ -9,7 +9,7 @@
 //! trajectory), metered LLM stress scenarios & adjustments, saved scenario history,
 //! generic `search`/`fetch` connectors, MCP resources, and workflow prompts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
@@ -45,6 +45,7 @@ use nami_core::schemas::{
 };
 use nami_core::traits::NoopProgress;
 use nami_core::universe::factor_metadata;
+use nami_core::wealth::PositionRecord;
 use nami_core::NAMI_ENGINE_VERSION;
 use nami_data::mark_book;
 use nami_llm::{
@@ -1619,7 +1620,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "create_portfolio",
-            "description": "Create and persist a new admin portfolio supporting either percentage weights (long-only or long/short) or share quantities (mark-to-market in USD).",
+            "description": "Create and persist a new admin portfolio supporting either percentage weights (long-only or long/short) or share quantities (marked to market in the reporting currency).",
             "inputSchema": {
                 "type": "object",
                 "required": ["name"],
@@ -1629,7 +1630,7 @@ fn tool_definitions() -> Vec<Value> {
                     "holdings_mode": {
                         "type": "string",
                         "enum": ["weights", "shares"],
-                        "description": "Whether this portfolio stores target weights ('weights') or share counts ('shares', marked to market in USD). Auto-inferred as 'shares' if position_quantities is given."
+                        "description": "Whether this portfolio stores target weights ('weights') or share counts ('shares', marked to market). Auto-inferred as 'shares' if position_quantities is given."
                     },
                     "holdings": {
                         "type": "object",
@@ -1641,9 +1642,14 @@ fn tool_definitions() -> Vec<Value> {
                         "additionalProperties": { "type": "number" },
                         "description": "Ticker-to-share-count map for 'shares' (MTM) portfolios."
                     },
+                    "positions": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Detailed lots instead of a ticker map: ticker, quantity, and optional currency, account, avg_acquisition_price, manual_market_value, tags. IDs are assigned when omitted."
+                    },
                     "benchmark": { "type": "string", "description": "Optional benchmark ticker (e.g. 'SPY', 'ACWI', 'QQQ')." },
                     "default_nav": { "type": "number", "description": "Optional default NAV in USD for weight-mode portfolios." },
-                    "reporting_currency": { "type": "string", "description": "Optional reporting currency (currently 'USD')." },
+                    "reporting_currency": { "type": "string", "description": "Optional reporting currency: USD, JPY, SGD, HKD, EUR, GBP, CAD, AUD or CHF." },
                     "tags": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -1673,6 +1679,11 @@ fn tool_definitions() -> Vec<Value> {
                     "position_quantities": {
                         "type": ["object", "null"],
                         "additionalProperties": { "type": "number" }
+                    },
+                    "positions": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Replaces every stored position. To change one, use manage_positions."
                     },
                     "benchmark": { "type": ["string", "null"] },
                     "default_nav": { "type": ["number", "null"] },
@@ -1893,7 +1904,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search",
-            "description": "Search across saved admin portfolios, curated sample portfolios, saved scenarios, sample scenarios, and historical stress events. Returns canonical IDs compatible with `fetch`.",
+            "description": "Search across saved admin portfolios and groups, curated sample portfolios, saved scenarios, sample scenarios, and historical stress events. Returns canonical IDs compatible with `fetch`.",
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
@@ -1905,7 +1916,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "fetch",
-            "description": "Fetch the full contents of a single nami document by its canonical ID returned from `search` (e.g. 'portfolio:<id>', 'sample_portfolio:<key>', 'saved_scenario:<id>', 'sample_scenario:<key>', 'event:<id>').",
+            "description": "Fetch the full contents of a single nami document by its canonical ID returned from `search` (e.g. 'portfolio:<id>', 'group:<id>', 'sample_portfolio:<key>', 'saved_scenario:<id>', 'sample_scenario:<key>', 'event:<id>').",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
@@ -2030,6 +2041,131 @@ pub(crate) fn api_error_text(err: ApiError) -> String {
         return detail.to_string();
     }
     format!("Request failed with status {}", err.status.as_u16())
+}
+
+/// Parse an optional structured argument; a malformed value is an error, not an omission.
+fn opt_typed<T: serde::de::DeserializeOwned>(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<T>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| format!("Invalid '{key}': {e}")),
+    }
+}
+
+fn opt_positions(args: &Map<String, Value>) -> Result<Option<Vec<PositionRecord>>, String> {
+    let Some(rows) = opt_typed::<Vec<Map<String, Value>>>(args, "positions")? else {
+        return Ok(None);
+    };
+    rows.into_iter()
+        .enumerate()
+        .map(|(at, row)| {
+            crate::mcp_wealth::parse_position(row)
+                .map_err(|e| format!("Invalid 'positions' (entry {at}): {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+const SELECTOR_ARGUMENTS: &[&str] = &[
+    "selector",
+    "portfolio_id",
+    "group_id",
+    "portfolio_ids",
+    "dynamic_group_id",
+    "tag_filter",
+    "position_ids",
+    "snapshot_id",
+    "portfolio_key",
+    "portfolio_holdings",
+    "portfolio_name",
+    "reporting_currency",
+    "as_of_date",
+    "include_proxies",
+    "privacy_mode",
+];
+
+/// Arguments the handlers read but the schemas leave out to stay small.
+fn unlisted_arguments(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "create_portfolio" | "update_portfolio" => &[
+            "portfolio_role",
+            "account",
+            "brokerage",
+            "tax_wrapper",
+            "archived",
+        ],
+        "get_portfolio"
+        | "profile_portfolio"
+        | "run_stress_pack"
+        | "replay_historical_events"
+        | "complete_factor_shocks"
+        | "compute_horizon_path"
+        | "optimize_portfolio"
+        | "run_stress_scenario"
+        | "run_horizon_scenario" => &["saved_portfolio_id", "benchmark", "as_of_date"],
+        "analyze_by_tags"
+        | "get_mtm_valuation"
+        | "get_performance_analytics"
+        | "get_risk_analytics"
+        | "run_reverse_stress_test"
+        | "simulate_what_if"
+        | "generate_portfolio_report" => SELECTOR_ARGUMENTS,
+        _ => &[],
+    }
+}
+
+/// Reject misspelled arguments. Portfolio tools fall back to a default book when none
+/// is named, so an ignored key would return plausible numbers for the wrong portfolio.
+pub(crate) fn check_known_arguments(tool: &str, args: &Map<String, Value>) -> Result<(), String> {
+    static ACCEPTED: OnceLock<HashMap<String, BTreeSet<String>>> = OnceLock::new();
+    let accepted = ACCEPTED.get_or_init(|| {
+        let names = |def: &Value| -> BTreeSet<String> {
+            def["inputSchema"]["properties"]
+                .as_object()
+                .map(|p| p.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for def in tool_definitions() {
+            let Some(name) = def["name"].as_str() else {
+                continue;
+            };
+            let mut keys = names(&def);
+            keys.extend(unlisted_arguments(name).iter().map(|k| k.to_string()));
+            out.insert(name.to_string(), keys);
+        }
+        // The chart widget reuses one argument set across the analysis tools.
+        let analysis = crate::mcp_analysis::interactive_analysis_tool_definitions();
+        let shared: BTreeSet<String> = analysis.iter().flat_map(names).collect();
+        for def in &analysis {
+            if let Some(name) = def["name"].as_str() {
+                out.insert(name.to_string(), shared.clone());
+            }
+        }
+        out
+    });
+    let Some(keys) = accepted.get(tool) else {
+        return Ok(());
+    };
+    let unknown: Vec<&str> = args
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !keys.contains(*k))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let list = keys.iter().map(String::as_str).collect::<Vec<_>>();
+    Err(format!(
+        "Unknown argument{} for {tool}: {}. Accepted: {}.",
+        if unknown.len() == 1 { "" } else { "s" },
+        unknown.join(", "),
+        list.join(", ")
+    ))
 }
 
 fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -2291,12 +2427,22 @@ async fn resolve_mcp_portfolio_full(
     state: &AppState,
     args: &Map<String, Value>,
 ) -> Result<McpResolvedPortfolio, String> {
-    let raw_id = opt_str(args, "portfolio_id")
+    let excludes_proxies = opt_bool(args, "include_proxies") == Some(false);
+    let has_inline_book =
+        args.contains_key("portfolio_holdings") || args.contains_key("position_quantities");
+    let mut raw_id = opt_str(args, "portfolio_id")
         .or_else(|| opt_str(args, "saved_portfolio_id"))
         .map(|s| s.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX).unwrap_or(s))
         .or_else(|| {
             opt_str(args, "portfolio_key").and_then(|k| k.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX))
-        });
+        })
+        .map(str::to_string);
+    if raw_id.is_none() && excludes_proxies && !has_inline_book {
+        if let Some(name) = opt_str(args, "portfolio_name") {
+            raw_id = find_saved_portfolio_id_by_name(state, name).await?;
+        }
+    }
+    let raw_id = raw_id.as_deref();
 
     let inline_holdings = opt_f64_map(args, "portfolio_holdings")?;
     let inline_quantities = opt_f64_map(args, "position_quantities")?;
@@ -2315,8 +2461,15 @@ async fn resolve_mcp_portfolio_full(
         || has_tag_filter
         || has_position_ids
         || opt_str(args, "snapshot_id").is_some()
-        || opt_bool(args, "include_proxies") == Some(false);
+        // Only saved books carry risk proxies; sample and inline books have none to exclude.
+        || (excludes_proxies && raw_id.is_some());
     if has_group_selector {
+        if inline_quantities.is_some() {
+            return Err(
+                "'position_quantities' cannot be combined with a group, tag, position or snapshot selector."
+                    .to_string(),
+            );
+        }
         let parsed_tag_filter = match args.get("tag_filter") {
             None | Some(Value::Null) => None,
             Some(v) => Some(
@@ -2332,12 +2485,15 @@ async fn resolve_mcp_portfolio_full(
             tag_filter: parsed_tag_filter,
             position_ids: opt_string_vec(args, "position_ids")?.unwrap_or_default(),
             snapshot_id: opt_str(args, "snapshot_id").map(str::to_string),
+            portfolio_key: opt_str(args, "portfolio_key")
+                .filter(|k| !k.starts_with(SAVED_PORTFOLIO_KEY_PREFIX))
+                .map(str::to_string),
+            portfolio_holdings: inline_holdings,
             portfolio_name: opt_str(args, "portfolio_name").map(str::to_string),
             reporting_currency: opt_str(args, "reporting_currency").map(str::to_string),
             as_of_date: opt_date(args, "as_of_date")?,
-            include_proxies: opt_bool(args, "include_proxies").unwrap_or(true),
+            include_proxies: !excludes_proxies,
             privacy_mode: opt_bool(args, "privacy_mode").unwrap_or(false),
-            ..Default::default()
         };
         let (resolved, val) = crate::wealth_service::evaluate_selector_mtm(
             state,
@@ -2360,7 +2516,7 @@ async fn resolve_mcp_portfolio_full(
             portfolio,
             portfolio_key: key,
             quantities: None,
-            default_nav: Some(val.nav),
+            default_nav: Some(val.modeled_capital()),
             currency: Some(val.reporting_currency),
             benchmark,
         });
@@ -2652,6 +2808,10 @@ pub(crate) async fn dispatch_single_tool(
 
     if let Err(scope_err) = crate::mcp_wealth::check_tool_scope(caller, name, args) {
         return Ok(tool_err(scope_err));
+    }
+
+    if let Err(msg) = check_known_arguments(name, args) {
+        return Ok(tool_err(msg));
     }
 
     if crate::mcp_analysis::is_interactive_analysis_tool(name) {
@@ -3065,10 +3225,7 @@ async fn tool_create_portfolio(
         holdings_mode,
         holdings,
         position_quantities,
-        positions: args
-            .get("positions")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default(),
+        positions: opt_positions(args)?.unwrap_or_default(),
         benchmark,
         default_nav,
         reporting_currency,
@@ -3079,10 +3236,7 @@ async fn tool_create_portfolio(
         brokerage: opt_str(args, "brokerage").map(str::to_string),
         tax_wrapper: opt_str(args, "tax_wrapper").map(str::to_string),
         sort_order: 0,
-        portfolio_role: args
-            .get("portfolio_role")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default(),
+        portfolio_role: opt_typed(args, "portfolio_role")?.unwrap_or_default(),
     };
 
     let created = create_validated_portfolio(state, req, Some(ctx))
@@ -3145,9 +3299,7 @@ async fn tool_update_portfolio(
         holdings_mode,
         holdings: opt_f64_map(args, "holdings")?,
         position_quantities: opt_nullable_f64_map(args, "position_quantities")?,
-        positions: args
-            .get("positions")
-            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        positions: opt_positions(args)?,
         benchmark: opt_nullable_string(args, "benchmark")?,
         default_nav: opt_nullable_f64(args, "default_nav")?,
         reporting_currency: opt_nullable_string(args, "reporting_currency")?,
@@ -3158,9 +3310,7 @@ async fn tool_update_portfolio(
         brokerage: opt_nullable_string(args, "brokerage")?,
         tax_wrapper: opt_nullable_string(args, "tax_wrapper")?,
         sort_order: None,
-        portfolio_role: args
-            .get("portfolio_role")
-            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        portfolio_role: opt_typed(args, "portfolio_role")?,
     };
 
     let updated = update_validated_portfolio(state, &portfolio_id, req, Some(ctx))
@@ -3299,12 +3449,7 @@ async fn tool_save_portfolio_snapshot(
 
     let explicit_holdings = opt_f64_map(args, "holdings")?.unwrap_or_default();
     let explicit_qtys = opt_f64_map(args, "position_quantities")?;
-    let explicit_positions: Vec<nami_core::wealth::PositionRecord> = match args.get("positions") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(v) => {
-            serde_json::from_value(v.clone()).map_err(|e| format!("Invalid 'positions': {e}"))?
-        }
-    };
+    let explicit_positions = opt_positions(args)?.unwrap_or_default();
     let explicit_cash_flows: Vec<nami_core::schemas::SnapshotCashFlow> =
         match args.get("cash_flows") {
             None | Some(Value::Null) => Vec::new(),
@@ -5209,18 +5354,27 @@ async fn tool_search(
         .collect();
 
     let mut results: Vec<Value> = Vec::new();
+    let mut unavailable: Vec<&str> = Vec::new();
 
     // 1. Saved admin portfolios
-    if let Ok(saved) = state.store.list_portfolios().await {
+    let saved = state.store.list_portfolios().await;
+    if saved.is_err() {
+        unavailable.push("saved portfolios");
+    }
+    if let Ok(saved) = saved {
         for p in saved {
-            let tickers: Vec<&str> = if p.holdings_mode == PortfolioHoldingsMode::Shares {
-                p.position_quantities
-                    .as_ref()
-                    .map(|m| m.keys().map(String::as_str).collect())
-                    .unwrap_or_default()
-            } else {
-                p.holdings.keys().map(String::as_str).collect()
-            };
+            let positions = nami_core::wealth::effective_positions_for_portfolio(&p);
+            let mut tickers: Vec<&str> = positions
+                .iter()
+                .map(|pos| {
+                    if pos.ticker.trim().is_empty() {
+                        pos.instrument_name.as_str()
+                    } else {
+                        pos.ticker.as_str()
+                    }
+                })
+                .collect();
+            tickers.dedup();
             let hay = format!(
                 "{} {} {} {} {}",
                 p.name,
@@ -5246,8 +5400,27 @@ async fn tool_search(
         }
     }
 
+    let groups = state.store.list_groups().await;
+    if groups.is_err() {
+        unavailable.push("portfolio groups");
+    }
+    for g in groups.unwrap_or_default() {
+        if matches_query(&format!("{} {} group", g.name, g.description), &tokens) {
+            results.push(json!({
+                "id": format!("group:{}", g.id),
+                "title": format!("Portfolio Group: {}", g.name),
+                "text": g.description,
+                "url": format!("{origin}/#group={}", g.id),
+            }));
+        }
+    }
+
     // 2. Saved scenarios
-    if let Ok(scenarios) = state.store.list_scenarios(None, 50).await {
+    let scenarios = state.store.list_scenarios(None, 50).await;
+    if scenarios.is_err() {
+        unavailable.push("saved scenarios");
+    }
+    if let Ok(scenarios) = scenarios {
         for s in scenarios {
             let hay = format!("{} {} {}", s.name, s.portfolio_name, s.tags.join(" "));
             if matches_query(&hay, &tokens) {
@@ -5322,8 +5495,15 @@ async fn tool_search(
         }
     }
 
+    let total_matches = results.len();
     results.truncate(20);
-    let payload = json!({ "results": results });
+    let mut payload = json!({ "results": results, "total_matches": total_matches });
+    if !unavailable.is_empty() {
+        payload["warning"] = json!(format!(
+            "Storage could not be read, so these are missing from the results: {}.",
+            unavailable.join(", ")
+        ));
+    }
     let text = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     Ok(ToolOutcome {
         text,
@@ -5370,6 +5550,31 @@ async fn tool_fetch(
                     "holdings_mode": rec.holdings_mode,
                     "is_default": rec.is_default,
                 },
+            })
+        }
+        "group" => {
+            let group = state
+                .store
+                .get_group(key)
+                .await
+                .map_err(|e| api_error_text(map_store_error(e)))?
+                .ok_or_else(|| format!("Portfolio group '{key}' not found."))?;
+            let snapshots = state
+                .store
+                .list_group_snapshots(key)
+                .await
+                .map_err(|e| api_error_text(map_store_error(e)))?;
+            let body = serde_json::to_string_pretty(&json!({
+                "group": group,
+                "snapshots": snapshots,
+            }))
+            .map_err(|e| e.to_string())?;
+            json!({
+                "id": raw_id,
+                "title": format!("Portfolio Group: {}", group.name),
+                "text": body,
+                "url": format!("{origin}/#group={key}"),
+                "metadata": { "kind": "group" },
             })
         }
         "sample_portfolio" => {

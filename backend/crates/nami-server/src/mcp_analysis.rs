@@ -777,11 +777,35 @@ fn format_chart_markdown_table(spec: &AnalysisChartSpec, open_url: &str) -> Stri
     md
 }
 
-fn selector_from_args(args: &Value) -> Option<UnifiedPortfolioSelector> {
+/// A misread date must fail: dropping it would price a historical question at today's close.
+fn parse_as_of_date(args: &Value) -> Result<Option<NaiveDate>, String> {
+    match args.get("as_of_date") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .map(Some)
+            .ok_or_else(|| format!("Invalid 'as_of_date' {v}: use YYYY-MM-DD.")),
+    }
+}
+
+/// The chart's data as plain rows, for hosts that cannot open the chart.
+fn chart_table(spec: &AnalysisChartSpec) -> Value {
+    json!({
+        "chart_id": spec.chart_id,
+        "chart_type": spec.chart_type,
+        "title": spec.title,
+        "columns": spec.table_columns,
+        "rows": spec.table_rows.iter().take(25).collect::<Vec<_>>(),
+        "total_rows": spec.table_rows.len(),
+    })
+}
+
+fn selector_from_args(args: &Value) -> Result<Option<UnifiedPortfolioSelector>, String> {
     let pid = args
         .get("portfolio_id")
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .map(|s| s.strip_prefix("saved:").unwrap_or(s).to_string());
     let gid = args
         .get("group_id")
         .and_then(Value::as_str)
@@ -791,13 +815,10 @@ fn selector_from_args(args: &Value) -> Option<UnifiedPortfolioSelector> {
         .and_then(Value::as_str)
         .map(str::to_string);
     if pid.is_none() && gid.is_none() && dgid.is_none() {
-        return None;
+        return Ok(None);
     }
-    let as_of = args
-        .get("as_of_date")
-        .and_then(Value::as_str)
-        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
-    Some(UnifiedPortfolioSelector {
+    let as_of = parse_as_of_date(args)?;
+    Ok(Some(UnifiedPortfolioSelector {
         portfolio_id: pid,
         group_id: gid,
         dynamic_group_id: dgid,
@@ -808,7 +829,7 @@ fn selector_from_args(args: &Value) -> Option<UnifiedPortfolioSelector> {
         as_of_date: as_of,
         include_proxies: true,
         ..Default::default()
-    })
+    }))
 }
 
 /// Execute any of the 6 cohesive interactive analysis MCP tools.
@@ -868,10 +889,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     );
                 }
             };
-            let as_of_date = args
-                .get("as_of_date")
-                .and_then(Value::as_str)
-                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+            let as_of_date = parse_as_of_date(args)?;
             let selection_context = parse_optional_selection_context(args)?;
             let threshold_mutation = parse_optional_threshold_mutation(args)?;
             let sizing_request = parse_optional_sizing_request(args)?;
@@ -947,7 +965,7 @@ pub async fn dispatch_interactive_analysis_tool(
                         .get("confirm_multi_market_test")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
-                    selector: selector_from_args(args),
+                    selector: selector_from_args(args)?,
                     portfolio_holdings,
                     portfolio_name: args
                         .get("portfolio_name")
@@ -1021,6 +1039,11 @@ pub async fn dispatch_interactive_analysis_tool(
                         .map(|s| s.to_ascii_uppercase())
                 })
                 .unwrap_or_else(|| "USD".to_string());
+            let chart_tables: Vec<Value> = if resp.charts.is_empty() {
+                resp.chart.iter().map(chart_table).collect()
+            } else {
+                resp.charts.iter().map(chart_table).collect()
+            };
             let structured = json!({
                 "analysis_id": resp.analysis_id,
                 "run_id": resp.run_id,
@@ -1029,6 +1052,8 @@ pub async fn dispatch_interactive_analysis_tool(
                 "comparison_id": resp.comparison_id,
                 "chart_ids": resp.charts.iter().map(|c| &c.chart_id).collect::<Vec<_>>(),
                 "chart_types": resp.charts.iter().map(|c| &c.chart_type).collect::<Vec<_>>(),
+                "answer_markdown": resp.answer_markdown,
+                "chart_tables": chart_tables,
                 "scope_label": resp.scope_label,
                 "reporting_currency": reporting_currency,
                 "input_pin_hash": resp.input_pin_hash,
@@ -1237,7 +1262,7 @@ pub async fn dispatch_interactive_analysis_tool(
                     state,
                     DEFAULT_ANALYSIS_OWNER,
                     CreateAnalysisRunInput {
-                        selector: selector_from_args(args),
+                        selector: selector_from_args(args)?,
                         scenario_key: args
                             .get("scenario_key")
                             .and_then(Value::as_str)
@@ -1301,6 +1326,7 @@ pub async fn dispatch_interactive_analysis_tool(
                 "chart_id": spec.chart_id,
                 "spec_version": spec.spec_version,
                 "chart_type": spec.chart_type,
+                "chart_tables": [chart_table(&spec)],
                 "title": spec.title,
                 "subtitle": spec.subtitle,
                 "reporting_currency": spec.reporting_currency,
@@ -1720,6 +1746,7 @@ pub async fn dispatch_interactive_analysis_tool(
                             "analysis_id": child.analysis_id,
                             "run_id": child.run_id,
                             "chart_id": chart.chart_id,
+                            "chart_tables": [chart_table(&chart)],
                             "heatmap_cells_count": chart.heatmap.as_ref().map(|h| h.cells.len()).unwrap_or(0),
                             "worst_cell_explanation": chart.heatmap.as_ref().map(|h| h.worst_cell_explanation.clone()),
                             "deep_link_url": open_url,

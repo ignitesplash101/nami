@@ -13,8 +13,10 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use chrono::{Duration as ChronoDuration, NaiveDate};
 use indexmap::IndexMap;
 use nami_core::config::Config;
+use nami_core::matrix::TimeSeriesMatrix;
 use nami_core::traits::{
     GeminiTransport, GenerateContentRequest, GenerateContentResponse, MarketDataProvider,
     UsageTokens,
@@ -378,4 +380,115 @@ pub async fn mcp_call(app: &axum::Router, token: &str, tool: &str, args: Value) 
         json!({ "name": tool, "arguments": args }),
     )
     .await
+}
+
+/// Smooth, seeded prices for any ticker, so money assertions need no fixtures.
+pub struct SyntheticMarket;
+
+fn deterministic_series(ticker: &str, dates: &[NaiveDate]) -> Vec<f64> {
+    let seed: u64 = ticker.bytes().fold(1469598103934665603u64, |acc, b| {
+        acc.wrapping_mul(1099511628211) ^ (b as u64)
+    });
+    let beta_mkt = match ticker {
+        "SPY" | "VTI" => 1.0,
+        "NVDA" | "QQQ" | "XLK" | "SMH" => 1.45,
+        "MSFT" => 1.15,
+        "TLT" | "SHY" => -0.25,
+        "GLD" => 0.10,
+        "^VIX" | "VIX" => -2.2,
+        "^TNX" | "TNX" => 0.35,
+        _ => 0.65 + ((seed % 70) as f64) / 100.0,
+    };
+    let phase = ((seed % 360) as f64).to_radians();
+    let freq = 0.13 + ((seed % 19) as f64) * 0.017;
+    let base_price = if ticker.contains("TNX") {
+        4.2
+    } else if ticker.contains("VIX") {
+        17.5
+    } else if ticker.contains("USDJPY") {
+        152.0
+    } else {
+        100.0 + (seed % 150) as f64
+    };
+    let mut price = base_price;
+    let mut out = Vec::with_capacity(dates.len());
+    for (i, _) in dates.iter().enumerate() {
+        let t = i as f64;
+        let mkt_r = 0.0018 + 0.018 * (0.29 * t).sin() + 0.011 * (0.67 * t + 0.4).cos();
+        let idio_r = 0.009 * (freq * t + phase).sin() + 0.006 * (freq * 1.7 * t - phase).cos();
+        if ticker.contains("TNX") {
+            price = (price + (0.04 * mkt_r + 0.05 * idio_r) * 10.0).clamp(1.0, 9.0);
+        } else {
+            let r = (beta_mkt * mkt_r + idio_r).clamp(-0.18, 0.22);
+            price = (price * (1.0 + r)).max(1.0);
+        }
+        out.push(price);
+    }
+    out
+}
+
+#[async_trait]
+impl MarketDataProvider for SyntheticMarket {
+    async fn fetch_weekly_prices(
+        &self,
+        tickers: &[String],
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+        lookback_weeks: Option<usize>,
+    ) -> nami_core::errors::Result<TimeSeriesMatrix> {
+        let n_weeks = lookback_weeks.unwrap_or(156).max(80);
+        let end_d = end.unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 12, 14).unwrap());
+        let start_d = start.unwrap_or_else(|| end_d - ChronoDuration::weeks(n_weeks as i64));
+        let mut dates = Vec::with_capacity(n_weeks + 2);
+        let mut cur = start_d;
+        while cur < end_d {
+            dates.push(cur);
+            cur += ChronoDuration::weeks(1);
+        }
+        let cols: Vec<Vec<f64>> = tickers
+            .iter()
+            .map(|t| deterministic_series(t, &dates))
+            .collect();
+        let mut rows = Vec::with_capacity(dates.len());
+        for r in 0..dates.len() {
+            rows.push(cols.iter().map(|c| c[r]).collect());
+        }
+        Ok(TimeSeriesMatrix {
+            dates,
+            columns: tickers.to_vec(),
+            rows,
+        })
+    }
+
+    async fn fetch_daily_prices(
+        &self,
+        tickers: &[String],
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+        lookback_days: Option<usize>,
+        _auto_adjust: bool,
+    ) -> nami_core::errors::Result<TimeSeriesMatrix> {
+        let n_days = lookback_days.unwrap_or(30).max(10);
+        let end_d = end.unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 12, 12).unwrap());
+        let start_d = start.unwrap_or_else(|| end_d - ChronoDuration::days(n_days as i64));
+        let mut dates = Vec::new();
+        let mut cur = start_d;
+        while cur < end_d {
+            dates.push(cur);
+            cur += ChronoDuration::days(1);
+        }
+        let cols: Vec<Vec<f64>> = tickers
+            .iter()
+            .map(|t| deterministic_series(t, &dates))
+            .collect();
+        let mut rows = Vec::with_capacity(dates.len());
+        for r in 0..dates.len() {
+            rows.push(cols.iter().map(|c| c[r]).collect());
+        }
+        Ok(TimeSeriesMatrix {
+            dates,
+            columns: tickers.to_vec(),
+            rows,
+        })
+    }
 }

@@ -221,6 +221,7 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
     // instrument identities even when multiple positions map to the same analytical risk proxy
     // (splitting the proxy's Euler CCTR proportionally to each instrument's mapped proxy capital).
     let nav_reporting = input.valuation.map(|v| v.nav);
+    let modeled_reporting = input.valuation.map(|v| v.modeled_capital());
     let mut risk_vs_capital: Vec<RiskVsCapitalPoint> = Vec::with_capacity(n);
 
     if let Some(val) = input.valuation {
@@ -439,7 +440,7 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
                 marginal_risk: mctrs[i],
                 component_risk: cctrs[i],
                 risk_to_capital_ratio: ratio,
-                mtm_reporting: nav_reporting.map(|nav| nav * w[i]),
+                mtm_reporting: modeled_reporting.map(|nav| nav * w[i]),
                 sector: None,
                 owner: None,
                 account: None,
@@ -570,7 +571,7 @@ pub fn compute_risk_analytics(input: &RiskAnalyticsInput<'_>) -> Result<RiskAnal
         total_vol,
         h_weeks,
         input.factor_returns_weekly,
-        nav_reporting,
+        modeled_reporting,
     );
 
     // Overlapping exposure across multiple portfolios / accounts.

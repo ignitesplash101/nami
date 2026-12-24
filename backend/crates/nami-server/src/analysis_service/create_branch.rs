@@ -100,12 +100,21 @@ pub async fn create_analysis_run(
         let pos_vec = resolved.items.iter().map(|i| i.position.clone()).collect();
         let complete = val.data_complete && !val.valuation_unresolved;
         let excl_cnt = val.excluded_snapshot_balance_count;
+        let mut valuation_warnings = val.warnings.clone();
+        if (val.modeled_capital() - val.nav).abs() > 1.0 {
+            valuation_warnings.push(format!(
+                "Amounts cover the modeled holdings ({:.0} {ccy}); total NAV is {:.0} {ccy} including unmodeled assets and liabilities.",
+                val.modeled_capital(),
+                val.nav,
+                ccy = val.reporting_currency
+            ));
+        }
         (
             resolved.scope_label,
             eff_sel,
             pos_vec,
             risk_pf,
-            Some(val.nav),
+            Some(val.modeled_capital()),
             val.reporting_currency.clone(),
             fx_tbl,
             Some(fx_snap),
@@ -113,7 +122,7 @@ pub async fn create_analysis_run(
             fx_date,
             val.run_manifest.clone(),
             Some(val.coverage.clone()),
-            val.warnings.clone(),
+            valuation_warnings,
             Some(val),
             Some(complete),
             excl_cnt,

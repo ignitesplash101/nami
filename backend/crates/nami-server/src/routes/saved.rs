@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::extract::{Extension, Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,6 +21,7 @@ use nami_core::schemas::{
     SavePortfolioRequest, SaveScenarioRequest, SavedPortfolioRecord, SavedScenarioListItem,
     SavedScenarioRecord, SharedSnapshotRecord, UpdatePortfolioRequest,
 };
+use nami_core::wealth::{PositionInputMode, PositionRecord};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::Deserialize;
@@ -230,7 +233,7 @@ pub async fn create_validated_portfolio(
         holdings_mode: body.holdings_mode,
         holdings,
         position_quantities,
-        positions: body.positions,
+        positions: with_position_ids(body.positions),
         benchmark,
         default_nav,
         reporting_currency,
@@ -259,6 +262,96 @@ pub async fn create_validated_portfolio(
         .audit("portfolio.create", "portfolio", Some(pid), ctx)
         .await;
     Ok(rec)
+}
+
+/// Consolidation drops positions that share an ID, so a blank one must never be stored.
+fn with_position_ids(mut positions: Vec<PositionRecord>) -> Vec<PositionRecord> {
+    for position in positions
+        .iter_mut()
+        .filter(|p| p.position_id.trim().is_empty())
+    {
+        position.position_id = format!("pos_{}", uuid::Uuid::new_v4().simple());
+    }
+    positions
+}
+
+/// Apply an edited ticker map to stored positions, which every engine reads first.
+/// Lots keep their account, cost and tags; positions the map never listed are left alone.
+fn positions_with_amounts(
+    existing: &SavedPortfolioRecord,
+    mode: PortfolioHoldingsMode,
+    holdings: &IndexMap<String, f64>,
+    quantities: &Option<IndexMap<String, f64>>,
+) -> Result<Vec<PositionRecord>, ApiError> {
+    let weights = mode == PortfolioHoldingsMode::Weights;
+    let stored_as_weights = existing
+        .positions
+        .iter()
+        .all(|p| p.input_mode == PositionInputMode::Weight);
+    if weights != stored_as_weights {
+        return Err(ApiError::unprocessable(format!(
+            "This portfolio stores {} detailed positions in {}. Save the {} version as a new portfolio, or send 'positions'.",
+            existing.positions.len(),
+            if weights { "shares" } else { "weights" },
+            mode.as_str()
+        )));
+    }
+    let empty = IndexMap::new();
+    let (sent, listed) = if weights {
+        (holdings, Some(&existing.holdings))
+    } else {
+        (
+            quantities.as_ref().unwrap_or(&empty),
+            existing.position_quantities.as_ref(),
+        )
+    };
+    let key_of = |p: &PositionRecord| {
+        let name = if p.ticker.trim().is_empty() {
+            &p.instrument_name
+        } else {
+            &p.ticker
+        };
+        name.trim().to_uppercase()
+    };
+    let sent: IndexMap<String, f64> = sent.iter().map(|(k, &v)| (k.to_uppercase(), v)).collect();
+    let listed: HashSet<String> = listed
+        .map(|m| m.keys().map(|k| k.to_uppercase()).collect())
+        .unwrap_or_default();
+
+    let mut positions = existing.positions.clone();
+    positions.retain(|p| {
+        let key = key_of(p);
+        sent.contains_key(&key) || !listed.contains(&key)
+    });
+    for (key, &amount) in &sent {
+        let lots: Vec<usize> = (0..positions.len())
+            .filter(|&at| &key_of(&positions[at]) == key)
+            .collect();
+        let held: f64 = lots.iter().map(|&at| positions[at].quantity).sum();
+        match lots.first() {
+            None => positions.push(PositionRecord::from_legacy_entry(
+                &existing.id,
+                key,
+                amount,
+                mode,
+                existing.owner_label.as_deref(),
+                existing.account.as_deref().or(Some(existing.name.as_str())),
+                Utc::now(),
+            )),
+            Some(_) if (held - amount).abs() <= 1e-12 => {}
+            Some(_) if held.abs() > 1e-12 => {
+                for at in lots {
+                    positions[at].quantity *= amount / held;
+                    positions[at].updated_at = Utc::now();
+                }
+            }
+            Some(&at) => {
+                positions[at].quantity = amount;
+                positions[at].updated_at = Utc::now();
+            }
+        }
+    }
+    Ok(positions)
 }
 
 /// Validate and apply a partial or full update to an existing admin portfolio (shared by HTTP and MCP).
@@ -321,6 +414,8 @@ pub async fn update_validated_portfolio(
         None => existing.tags.clone(),
     };
     let holdings_mode = body.holdings_mode.unwrap_or(existing.holdings_mode);
+    let amounts_sent = body.holdings.as_ref().is_some_and(|h| !h.is_empty())
+        || matches!(&body.position_quantities, Some(Some(q)) if !q.is_empty());
     let raw_holdings = body.holdings.unwrap_or_else(|| existing.holdings.clone());
     let raw_quantities = match body.position_quantities {
         Some(opt) => opt,
@@ -332,7 +427,13 @@ pub async fn update_validated_portfolio(
         raw_quantities.as_ref(),
     )?;
     let is_default = body.is_default.unwrap_or(existing.is_default);
-    let positions = body.positions.unwrap_or(existing.positions);
+    let positions = match body.positions {
+        Some(p) => with_position_ids(p),
+        None if amounts_sent && !existing.positions.is_empty() => {
+            positions_with_amounts(&existing, holdings_mode, &holdings, &position_quantities)?
+        }
+        None => existing.positions.clone(),
+    };
     let archived = body.archived.unwrap_or(existing.archived);
     let account = match body.account {
         Some(opt) => opt,

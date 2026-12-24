@@ -50,18 +50,18 @@ pub fn extract_saved_portfolio_id<'a>(
     portfolio_key: Option<&'a str>,
 ) -> Option<&'a str> {
     if let Some(id) = saved_portfolio_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(id);
+        return Some(strip_saved_prefix(id).unwrap_or(id));
     }
-    let key = portfolio_key.map(str::trim)?;
-    if key.len() >= SAVED_PORTFOLIO_KEY_PREFIX.len()
-        && key[..SAVED_PORTFOLIO_KEY_PREFIX.len()].eq_ignore_ascii_case(SAVED_PORTFOLIO_KEY_PREFIX)
-    {
-        let id = key[SAVED_PORTFOLIO_KEY_PREFIX.len()..].trim();
-        if !id.is_empty() {
-            return Some(id);
-        }
-    }
-    None
+    strip_saved_prefix(portfolio_key?.trim())
+}
+
+/// The ID in `"saved:<id>"`, if there is one. `get` keeps a key whose sixth byte falls
+/// inside a multi-byte character from panicking.
+fn strip_saved_prefix(key: &str) -> Option<&str> {
+    let at = SAVED_PORTFOLIO_KEY_PREFIX.len();
+    key.get(..at)
+        .filter(|head| head.eq_ignore_ascii_case(SAVED_PORTFOLIO_KEY_PREFIX))?;
+    Some(key[at..].trim()).filter(|id| !id.is_empty())
 }
 
 /// Load and validate a saved admin portfolio by ID (falls back to latest dated snapshot if
@@ -167,6 +167,25 @@ pub async fn resolve_saved_portfolio_as_weights(
     saved_portfolio_id: &str,
     as_of: Option<NaiveDate>,
 ) -> std::result::Result<(Portfolio, String), ApiError> {
+    let book = resolve_saved_book_marked(state, saved_portfolio_id, as_of, None).await?;
+    Ok((book.portfolio, book.portfolio_key))
+}
+
+/// A saved book in weight space plus the money those weights are a share of.
+pub struct MarkedSavedBook {
+    pub portfolio: Portfolio,
+    pub portfolio_key: String,
+    /// `None` only for a weights book saved without a notional.
+    pub nav: Option<f64>,
+    pub currency: String,
+}
+
+pub async fn resolve_saved_book_marked(
+    state: &AppState,
+    saved_portfolio_id: &str,
+    as_of: Option<NaiveDate>,
+    reporting_currency: Option<&str>,
+) -> std::result::Result<MarkedSavedBook, ApiError> {
     let clean_id = saved_portfolio_id.trim();
     if let Some(rec) = state
         .store
@@ -178,7 +197,9 @@ pub async fn resolve_saved_portfolio_as_weights(
             let portfolio_key = format!("{SAVED_PORTFOLIO_KEY_PREFIX}{}", rec.id);
             let sel = nami_core::wealth::UnifiedPortfolioSelector {
                 portfolio_id: Some(rec.id.clone()),
-                reporting_currency: rec.reporting_currency.clone(),
+                reporting_currency: reporting_currency
+                    .map(str::to_string)
+                    .or_else(|| rec.reporting_currency.clone()),
                 as_of_date: as_of,
                 include_proxies: true,
                 ..Default::default()
@@ -191,13 +212,20 @@ pub async fn resolve_saved_portfolio_as_weights(
             .await?;
             let portfolio =
                 crate::wealth_service::risk_portfolio_from_valuation(&val, sel_meta.benchmark)?;
-            return Ok((portfolio, portfolio_key));
+            return Ok(MarkedSavedBook {
+                portfolio,
+                portfolio_key,
+                nav: Some(val.modeled_capital()),
+                currency: val.reporting_currency,
+            });
         }
     }
     let resolved = resolve_saved_portfolio(state, saved_portfolio_id).await?;
     if let Some(ref qtys) = resolved.position_quantities {
         let mark_date = as_of.unwrap_or_else(latest_market_date);
-        let ccy = resolved.reporting_currency.as_deref().unwrap_or("USD");
+        let ccy = reporting_currency
+            .or(resolved.reporting_currency.as_deref())
+            .unwrap_or("USD");
         let marked = mark_book(qtys, mark_date, ccy, state.deps.market.as_ref())
             .await
             .map_err(map_free_engine_error)?;
@@ -208,9 +236,22 @@ pub async fn resolve_saved_portfolio_as_weights(
             resolved.record.benchmark,
         )
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        Ok((portfolio, resolved.portfolio_key))
+        Ok(MarkedSavedBook {
+            portfolio,
+            portfolio_key: resolved.portfolio_key,
+            nav: Some(marked.nav),
+            currency: marked.reporting_currency,
+        })
     } else {
-        Ok((resolved.portfolio, resolved.portfolio_key))
+        Ok(MarkedSavedBook {
+            portfolio: resolved.portfolio,
+            portfolio_key: resolved.portfolio_key,
+            nav: resolved.default_nav,
+            currency: reporting_currency
+                .map(str::to_string)
+                .or(resolved.reporting_currency)
+                .unwrap_or_else(|| "USD".to_string()),
+        })
     }
 }
 

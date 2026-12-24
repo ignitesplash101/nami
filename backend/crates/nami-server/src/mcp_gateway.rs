@@ -2167,6 +2167,9 @@ pub async fn handle_gateway_execute(
         }
         let empty_obj = Map::new();
         let raw_map = step.raw_args.as_object().unwrap_or(&empty_obj);
+        if let Err(msg) = crate::mcp::check_known_arguments(&step.tool, raw_map) {
+            return tool_err(format!("Step '{}': {msg}", step.id));
+        }
         let paid = is_paid_ai_operation(&step.tool, raw_map);
         if is_pipeline && paid && !allow_paid_steps {
             return tool_err(format!(

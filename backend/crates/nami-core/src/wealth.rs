@@ -1565,6 +1565,9 @@ pub struct PortfolioValuationResponse {
     pub positions: Vec<ValuedPosition>,
     /// Analytical risk-proxy weight vector (excluding unmodeled assets when unmapped).
     pub risk_weights: IndexMap<String, f64>,
+    /// Signed value behind `risk_weights`: modeled assets only, before liabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modeled_value_reporting: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_manifest: Option<RunManifest>,
     /// `true` when ambiguous legacy overlaps prevent certifying a single resolved NAV without user review.
@@ -1585,6 +1588,14 @@ pub struct PortfolioValuationResponse {
     pub display_rounding_residual: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_rounding_note: Option<String>,
+}
+
+impl PortfolioValuationResponse {
+    /// Money base for any percentage computed on `risk_weights`. NAV is wrong for that:
+    /// it includes unmodeled assets and nets off liabilities.
+    pub fn modeled_capital(&self) -> f64 {
+        self.modeled_value_reporting.unwrap_or(self.nav)
+    }
 }
 
 /// Structured conflict raised when legacy accounts/snapshots overlap without explicit lineage.

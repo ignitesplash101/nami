@@ -134,6 +134,22 @@ pub fn check_tool_scope(
         }
         return Ok(());
     }
+    // Saving an optimized book creates a portfolio, whichever tool does it.
+    let creates_portfolio = tool_name == "optimize_portfolio"
+        && args
+            .get("save_as_portfolio_name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || tool_name == "manage_optimizations"
+            && args
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("save_target"));
+    if creates_portfolio && !caller.has_scope(SCOPE_PORTFOLIO_WRITE) {
+        return Err(format!(
+            "Insufficient OAuth scope: saving a portfolio through '{tool_name}' requires '{SCOPE_PORTFOLIO_WRITE}'."
+        ));
+    }
     let needed = required_scope_for_tool(tool_name, args);
     if caller.has_scope(needed) {
         Ok(())
@@ -182,8 +198,8 @@ pub fn wealth_tool_definitions() -> Vec<Value> {
                     },
                     "portfolio_id": { "type": "string" },
                     "position_id": { "type": "string" },
-                    "position": { "type": "object", "description": "PositionRecord payload for add/update." },
-                    "positions": { "type": "array", "items": { "type": "object" }, "description": "Batch of PositionRecords for bulk_update." },
+                    "position": { "type": "object", "description": "Position fields. update changes only the fields sent and needs position_id; add needs ticker, instrument_name or instrument_id." },
+                    "positions": { "type": "array", "items": { "type": "object" }, "description": "Positions for bulk_update. Rows with a known position_id change only the fields sent; others are added." },
                     "quantity": { "type": "number", "description": "New quantity for update_quantity." },
                     "manual_price": { "type": "number", "description": "Manual unit price for update_valuation." },
                     "manual_market_value": { "type": "number", "description": "Manual total market value for update_valuation." },
@@ -430,10 +446,27 @@ fn api_err_str(err: ApiError) -> String {
     format!("Request failed ({})", err.status.as_u16())
 }
 
+/// Tools return IDs as `saved:<id>`, so accept that form back.
+fn strip_saved_prefixes(selector: &mut Map<String, Value>) {
+    let strip = |v: &mut Value| {
+        if let Some(id) = v.as_str().and_then(|s| s.trim().strip_prefix("saved:")) {
+            *v = json!(id);
+        }
+    };
+    if let Some(v) = selector.get_mut("portfolio_id") {
+        strip(v);
+    }
+    if let Some(Value::Array(ids)) = selector.get_mut("portfolio_ids") {
+        ids.iter_mut().for_each(strip);
+    }
+}
+
 fn parse_selector_from_args(args: &Map<String, Value>) -> Result<UnifiedPortfolioSelector, String> {
     if let Some(sel_val) = args.get("selector") {
-        if sel_val.is_object() {
-            return serde_json::from_value(sel_val.clone())
+        if let Some(sel) = sel_val.as_object() {
+            let mut sel = sel.clone();
+            strip_saved_prefixes(&mut sel);
+            return serde_json::from_value(Value::Object(sel))
                 .map_err(|e| format!("Invalid selector: {e}"));
         }
     }
@@ -459,6 +492,7 @@ fn parse_selector_from_args(args: &Map<String, Value>) -> Result<UnifiedPortfoli
             obj.insert(key.to_string(), v.clone());
         }
     }
+    strip_saved_prefixes(&mut obj);
     serde_json::from_value(Value::Object(obj))
         .map_err(|e| format!("Invalid portfolio selector: {e}"))
 }
@@ -542,8 +576,7 @@ async fn tool_manage_positions(
                 .get("position")
                 .cloned()
                 .ok_or_else(|| "Missing 'position' object.".to_string())?;
-            let pos: PositionRecord =
-                serde_json::from_value(pos_val).map_err(|e| format!("Invalid position: {e}"))?;
+            let pos = merged_position(state, portfolio_id, action, pos_val).await?;
             let rec =
                 wealth_service::upsert_portfolio_position(state, portfolio_id, pos, Some(ctx))
                     .await
@@ -563,8 +596,18 @@ async fn tool_manage_positions(
                 .get("positions")
                 .cloned()
                 .ok_or_else(|| "Missing 'positions' array.".to_string())?;
-            let list: Vec<PositionRecord> =
-                serde_json::from_value(arr).map_err(|e| format!("Invalid positions array: {e}"))?;
+            let Value::Array(items) = arr else {
+                return Err("'positions' must be an array.".to_string());
+            };
+            // Merge every row before the first write so one bad row changes nothing.
+            let mut list = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                list.push(
+                    merged_position(state, portfolio_id, action, item)
+                        .await
+                        .map_err(|e| format!("positions[{i}]: {e}"))?,
+                );
+            }
             let mut last = None;
             for p in list {
                 last = Some(
@@ -614,14 +657,22 @@ async fn tool_manage_positions(
                 .into_iter()
                 .find(|p| p.position_id == pos_id)
                 .ok_or_else(|| format!("Position '{pos_id}' not found."))?;
-            if let Some(q) = args.get("quantity").and_then(Value::as_f64) {
+            let quantity = finite_number(args, "quantity")?;
+            let manual_price = finite_number(args, "manual_price")?;
+            let manual_market_value = finite_number(args, "manual_market_value")?;
+            if quantity.is_none() && manual_price.is_none() && manual_market_value.is_none() {
+                return Err(format!(
+                    "{action} needs a number in 'quantity', 'manual_price' or 'manual_market_value'."
+                ));
+            }
+            if let Some(q) = quantity {
                 target.quantity = q;
             }
-            if let Some(mp) = args.get("manual_price").and_then(Value::as_f64) {
+            if let Some(mp) = manual_price {
                 target.manual_price = Some(mp);
                 target.valuation_method = nami_core::wealth::ValuationMethod::ManualPrice;
             }
-            if let Some(mv) = args.get("manual_market_value").and_then(Value::as_f64) {
+            if let Some(mv) = manual_market_value {
                 target.manual_market_value = Some(mv);
                 target.valuation_method = nami_core::wealth::ValuationMethod::ManualTotal;
             }
@@ -636,6 +687,107 @@ async fn tool_manage_positions(
         }
         other => Err(format!("Unsupported manage_positions action '{other}'.")),
     }
+}
+
+fn finite_number(args: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a number.")),
+    }
+}
+
+/// Overlay the sent fields on the stored position. The storage layer replaces the
+/// whole record, so an "update" that names only `tags` would otherwise erase the rest.
+async fn merged_position(
+    state: &AppState,
+    portfolio_id: &str,
+    action: &str,
+    sent: Value,
+) -> Result<PositionRecord, String> {
+    let Value::Object(sent) = sent else {
+        return Err("Each position must be an object.".to_string());
+    };
+    let position_id = sent
+        .get("position_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let stored = if position_id.is_empty() {
+        None
+    } else {
+        let portfolio = state
+            .store
+            .get_portfolio(portfolio_id)
+            .await
+            .map_err(|e| api_err_str(map_store_error(e)))?
+            .ok_or_else(|| format!("Portfolio '{portfolio_id}' not found."))?;
+        nami_core::wealth::effective_positions_for_portfolio(&portfolio)
+            .into_iter()
+            .find(|p| p.position_id == position_id)
+    };
+    if action == "update" && stored.is_none() {
+        return Err(if position_id.is_empty() {
+            "update needs 'position.position_id'; use action 'add' for a new position.".to_string()
+        } else {
+            format!("Position '{position_id}' not found; use action 'add' for a new position.")
+        });
+    }
+    let merged = match stored {
+        Some(record) => {
+            let Ok(Value::Object(mut base)) = serde_json::to_value(record) else {
+                return Err("Stored position could not be read.".to_string());
+            };
+            base.extend(sent);
+            base
+        }
+        None => sent,
+    };
+    parse_position(merged)
+}
+
+/// Read a position, taking what the caller left out from its ticker. Without this a
+/// Tokyo listing sent with no currency would have its yen price counted as dollars.
+pub(crate) fn parse_position(mut sent: Map<String, Value>) -> Result<PositionRecord, String> {
+    sent.entry("position_id").or_insert_with(|| json!(""));
+    let ticker = sent.get("ticker").and_then(Value::as_str).unwrap_or("");
+    if !ticker.trim().is_empty() {
+        let typical = PositionRecord::from_legacy_entry(
+            "",
+            ticker,
+            0.0,
+            PortfolioHoldingsMode::Shares,
+            None,
+            None,
+            Utc::now(),
+        );
+        sent.entry("currency")
+            .or_insert_with(|| json!(typical.currency));
+        if !sent.contains_key("asset_class") {
+            sent.insert("asset_class".to_string(), json!(typical.asset_class));
+            sent.entry("input_mode")
+                .or_insert_with(|| json!(typical.input_mode));
+        }
+    }
+    let position: PositionRecord = serde_json::from_value(Value::Object(sent))
+        .map_err(|e| format!("Invalid position: {e}"))?;
+    let named = [&position.ticker, &position.instrument_name]
+        .iter()
+        .any(|s| !s.trim().is_empty())
+        || position
+            .instrument_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if !named {
+        return Err(
+            "A position needs a 'ticker', 'instrument_name' or 'instrument_id'.".to_string(),
+        );
+    }
+    Ok(position)
 }
 
 async fn tool_manage_groups(

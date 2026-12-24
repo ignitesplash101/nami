@@ -192,18 +192,26 @@ pub async fn fetch_fx_to_usd(
     Ok(out)
 }
 
-/// Combine share quantities, raw marks, and USD-per-unit FX rates into a USD-marked book.
+/// Combine share quantities, raw marks, and USD-per-unit FX rates into a marked book.
+/// Money is stated in `reporting_currency`, whose rate must be in `fx`; weights do not depend on it.
 pub fn mark_positions(
     quantities: &IndexMap<String, f64>,
     marks: &IndexMap<String, (f64, NaiveDate)>,
     fx: &IndexMap<String, (f64, NaiveDate)>,
     reporting_currency: &str,
 ) -> Result<MarkResult> {
-    if reporting_currency != "USD" {
-        return Err(NamiError::Validation(format!(
-            "v1 supports USD reporting only; got '{reporting_currency}'."
-        )));
-    }
+    let usd_per_reporting = if reporting_currency == "USD" {
+        1.0
+    } else {
+        fx.get(reporting_currency)
+            .map(|&(rate, _)| rate)
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .ok_or_else(|| {
+                NamiError::MarkingUnavailable(format!(
+                    "Missing FX rate for reporting currency {reporting_currency}."
+                ))
+            })?
+    };
 
     let mut position_values = IndexMap::with_capacity(quantities.len());
     let mut mark_prices = IndexMap::with_capacity(quantities.len());
@@ -226,12 +234,19 @@ pub fn mark_positions(
             )));
         };
 
-        let mv = qty * raw_close * scale * usd_per_unit;
+        let mv = qty * raw_close * scale * usd_per_unit / usd_per_reporting;
         position_values.insert(ticker.clone(), mv);
         mark_prices.insert(ticker.clone(), raw_close);
         price_date_by_ticker.insert(ticker.clone(), price_date.format("%Y-%m-%d").to_string());
         fx_rates.insert(major.to_string(), usd_per_unit);
         fx_date_by_currency.insert(major.to_string(), fx_date.format("%Y-%m-%d").to_string());
+    }
+
+    if let Some(&(rate, date)) = fx.get(reporting_currency) {
+        fx_rates.insert(reporting_currency.to_string(), rate);
+        fx_date_by_currency
+            .entry(reporting_currency.to_string())
+            .or_insert_with(|| date.format("%Y-%m-%d").to_string());
     }
 
     let nav: f64 = position_values.values().sum();
@@ -275,6 +290,7 @@ pub async fn mark_book(
     let majors: Vec<String> = market_tickers
         .iter()
         .map(|t| major_currency(currency_for_ticker(t)).to_string())
+        .chain((reporting_currency != "USD").then(|| reporting_currency.to_string()))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();

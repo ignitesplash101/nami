@@ -281,7 +281,7 @@ async fn resolve_mtm_and_portfolio(
         }
         return Ok(ResolvedMtmPortfolio {
             quantities: None,
-            nav: Some(val.nav),
+            nav: Some(val.modeled_capital()),
             currency: Some(val.reporting_currency),
             benchmark: p.benchmark.clone(),
             portfolio: p,
@@ -333,7 +333,7 @@ async fn resolve_mtm_and_portfolio(
                 }
                 return Ok(ResolvedMtmPortfolio {
                     quantities: None,
-                    nav: Some(val.nav),
+                    nav: Some(val.modeled_capital()),
                     currency: Some(val.reporting_currency),
                     benchmark: p.benchmark.clone(),
                     portfolio: p,
@@ -1278,7 +1278,7 @@ async fn resolve_horizon_run_inputs(
             std::collections::HashMap::new(),
         )
         .await?;
-        mtm_nav = Some(val.nav);
+        mtm_nav = Some(val.modeled_capital());
         mtm_currency = Some(val.reporting_currency.clone());
         let p = crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark)?;
         (p, format!("group:{gid}"))
@@ -1300,8 +1300,9 @@ async fn resolve_horizon_run_inputs(
             if let Ok(p) =
                 crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark)
             {
-                if val.nav.is_finite() && val.nav.abs() > 0.0 {
-                    mtm_nav = Some(val.nav);
+                let capital = val.modeled_capital();
+                if capital.is_finite() && capital.abs() > 0.0 {
+                    mtm_nav = Some(capital);
                     mtm_currency = Some(val.reporting_currency.clone());
                 }
                 (p, format!("saved:{id}"))
