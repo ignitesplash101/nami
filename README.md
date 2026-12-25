@@ -176,6 +176,7 @@ cd frontend && npm run test:budget              # bundle-budget script tests
 cd frontend && npm run build                    # TypeScript + Vite production build
 cd frontend && npm run bundle:check             # gzip release budgets (89.77 / 100 KiB initial JS, 21.87 / 25 KiB CSS)
 cd frontend && npm run e2e                      # responsive, visitor-isolation & a11y browser checks
+python3 -m unittest discover -s scripts         # deploy gate: CI runs every check the deployment skips
 ```
 
 ## Deploying to Cloud Run

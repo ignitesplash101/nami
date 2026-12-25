@@ -5,19 +5,41 @@ substitutions:
   _CURATOR_JOB: nami-curate-factors
   _PUBLIC_ORIGIN: https://nami-wy4mdlp7hq-an.a.run.app
   _RUNTIME_SA: nami-sa@${PROJECT_ID}.iam.gserviceaccount.com
+  _CI_REPO: ignitesplash101/nami
 
 steps:
   # Deploy gate: a push to main must not ship unless both Rust backend and React
-  # frontend test suites are green. GitHub Actions CI runs the same checks in
-  # parallel but cannot block this trigger, so the gate lives here.
+  # frontend test suites are green. CI runs the same checks on the same commit,
+  # so ask for its result first. If CI passed, the two test steps skip. If it
+  # finished without passing, this step stops the deployment. If there is no
+  # answer, the test steps run everything here.
+  - id: ci-result
+    name: python:3.12-slim
+    waitFor: ['-']
+    entrypoint: python3
+    args:
+      - scripts/ci_result.py
+      - --repo=${_CI_REPO}
+      - --commit=${COMMIT_SHA}
+      - --trigger=${TRIGGER_NAME}
+      - --passed-file=/gate/passed
+    # Not in the workspace: the image is being built from that at the same time.
+    volumes:
+      - name: gate
+        path: /gate
+
   - id: backend-tests
     name: rust:1.100.1-slim-bookworm
-    waitFor: ['-']
+    waitFor: ['ci-result']
+    volumes:
+      - name: gate
+        path: /gate
     entrypoint: sh
     args:
       - -c
       - |
         set -e
+        if [ -e /gate/passed ]; then echo "CI already ran these checks."; exit 0; fi
         cd backend
         rustup component add clippy rustfmt
         cargo fmt --all -- --check
@@ -40,13 +62,17 @@ steps:
 
   - id: frontend-tests
     name: node:22-slim
-    waitFor: ['-']
+    waitFor: ['ci-result']
+    volumes:
+      - name: gate
+        path: /gate
     entrypoint: sh
     dir: frontend
     args:
       - -c
       - |
         set -e
+        if [ -e /gate/passed ]; then echo "CI already ran these checks."; exit 0; fi
         npm ci --no-audit --no-fund
         npm audit --omit=dev --audit-level=high
         npm run check:widget
@@ -60,8 +86,8 @@ steps:
 
   - id: build
     name: gcr.io/cloud-builders/docker
-    # Starts with the tests to use idle CPU. Nothing is published until they
-    # pass: see waitFor on the push step.
+    # Starts before the result of the tests is known, to save time. Nothing is
+    # published until they pass: see waitFor on the push step.
     waitFor: ['-']
     # Builds the frontend and backend stages in parallel. Without this, the
     # engine depends on the Docker version of the build host.
@@ -76,8 +102,8 @@ steps:
 
   - id: push
     name: gcr.io/cloud-builders/docker
-    # The deploy gate: do not remove a test step from this list.
-    waitFor: ['build', 'backend-tests', 'frontend-tests']
+    # The deploy gate: do not remove a step from this list.
+    waitFor: ['build', 'ci-result', 'backend-tests', 'frontend-tests']
     args:
       - push
       - --all-tags

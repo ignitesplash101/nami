@@ -27,6 +27,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The deployment skips its own tests when these checks passed.
+      - name: Deploy gate tests
+        run: python3 -m unittest discover -s scripts
+
       - name: Install the pinned Rust toolchain
         working-directory: backend
         run: |
