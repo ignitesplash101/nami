@@ -63,8 +63,17 @@ ppv-lite86.opt-level = 1
 rand_chacha.opt-level = 1
 statrs.opt-level = 1
 
-# Request handling and data loading, not maths. Level 3 made the production
-# build 20-50% longer for no measurable gain in response time.
+# Only the maths needs full optimization. Elsewhere, level 3 and link-time
+# optimization make this compile about a quarter longer and save at most a few
+# milliseconds per request. nami-math is one unit, so it loses nothing by
+# skipping link-time optimization.
+[profile.release]
+lto = "off"
+
 [profile.release.package]
-nami-server.opt-level = 1
+nami-math.codegen-units = 1
+nami-analysis.opt-level = 1
+nami-curator.opt-level = 1
 nami-data.opt-level = 1
+nami-llm.opt-level = 1
+nami-server.opt-level = 1
