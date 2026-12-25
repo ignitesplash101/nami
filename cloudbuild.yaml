@@ -21,7 +21,11 @@ steps:
         cd backend
         rustup component add clippy rustfmt
         cargo fmt --all -- --check
-        cargo clippy --workspace --all-targets --locked -- -D warnings
+        # The build is also the clippy gate: any lint or compiler warning fails
+        # it, in every target. The tests then reuse it, where a separate
+        # `cargo clippy` would check every crate a second time.
+        export RUSTC_WORKSPACE_WRAPPER=clippy-driver RUSTFLAGS=-Dwarnings
+        cargo build --workspace --all-targets --locked
         cargo test --workspace --locked
     env:
       # Dummy values so config loading does not fail in CI.
@@ -50,7 +54,8 @@ steps:
         npm run typecheck
         npm test
         npm run test:budget
-        npm run build
+        # Not `npm run build`: that repeats the type check above.
+        npx vite build
         npm run bundle:check
 
   - id: build

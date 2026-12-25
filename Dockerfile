@@ -4,7 +4,9 @@ WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend/ ./
-RUN npm run build
+# Skips the type check in `npm run build`. The frontend-tests step in
+# cloudbuild.yaml runs it, and nothing is published unless that passes.
+RUN npx vite build
 
 FROM rust:1.100.1-slim-bookworm AS backend-build
 
