@@ -8,26 +8,19 @@ permissions:
   contents: read
 
 jobs:
-  tests:
-    name: tests
-    runs-on: ubuntu-latest
-    steps:
-      - name: Pass
-        run: 'true'
-
   image:
     name: production image
-    if: github.event_name == 'push'
-    continue-on-error: true
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        command: ['exit 1', 'sleep 90']
     steps:
-      - name: Build
-        timeout-minutes: 1
-        run: ${{ matrix.command }}
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Publish
-        run: echo "::notice title=image::never reached"
+      - name: Build
+        timeout-minutes: 10
+        run: docker build -t trial .
+
+      - name: Checksums
+        run: |
+          docker run --rm --entrypoint sh trial -c 'sha256sum /usr/local/bin/nami-*; cd /app && find . -type f | LC_ALL=C sort | xargs -d "\n" sha256sum | sha256sum'
+          grep -m1 'model name' /proc/cpuinfo
