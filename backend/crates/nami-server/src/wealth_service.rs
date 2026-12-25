@@ -5,9 +5,10 @@
 //! financial math, valuation, aggregation, tag filtering, optimization, or reconciliation
 //! logic. Both call these canonical functions over the same persistence store and engines.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{NaiveDate, Utc};
+use futures_util::future::try_join_all;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2361,6 +2362,150 @@ pub async fn list_merged_instruments(
     Ok(catalog)
 }
 
+/// Adds the cash flows saved with a portfolio's snapshots, except those it also has as transactions.
+fn add_snapshot_cash_flows(
+    transactions: &mut Vec<TransactionRecord>,
+    portfolio_id: &str,
+    snapshots: &[PortfolioSnapshotRecord],
+) {
+    for s in snapshots {
+        for (idx, cf) in s.cash_flows.iter().enumerate() {
+            if !cf.amount.is_finite() || cf.amount < 0.0 {
+                continue;
+            }
+            let tx_kind = match cf.kind.trim().to_ascii_lowercase().as_str() {
+                "deposit" => nami_core::wealth::TransactionKind::Deposit,
+                "withdrawal" => nami_core::wealth::TransactionKind::Withdrawal,
+                "dividend" => nami_core::wealth::TransactionKind::Dividend,
+                "interest" => nami_core::wealth::TransactionKind::Interest,
+                "fee" => nami_core::wealth::TransactionKind::Fee,
+                "tax" => nami_core::wealth::TransactionKind::Tax,
+                _ => nami_core::wealth::TransactionKind::Transfer,
+            };
+            let cf_id = cf
+                .idempotency_key
+                .clone()
+                .unwrap_or_else(|| format!("snapcf:{}:{idx}", s.id));
+            // Both sides of a transfer between two portfolios may carry the same key.
+            let already_counted = transactions.iter().any(|t| {
+                t.portfolio_id == portfolio_id
+                    && (t.id == cf_id
+                        || (cf.idempotency_key.is_some()
+                            && t.idempotency_key == cf.idempotency_key))
+            });
+            if !already_counted {
+                transactions.push(TransactionRecord {
+                    id: cf_id,
+                    portfolio_id: portfolio_id.to_string(),
+                    position_id: cf.position_id.clone(),
+                    instrument_id: None,
+                    ticker: cf
+                        .ticker
+                        .clone()
+                        .unwrap_or_else(|| format!("CASH-{}", cf.currency.to_ascii_uppercase())),
+                    kind: tx_kind,
+                    trade_date: cf.date,
+                    quantity: 0.0,
+                    price: None,
+                    gross_amount: cf.amount,
+                    fee: cf.fee.unwrap_or(0.0),
+                    tax: cf.tax.unwrap_or(0.0),
+                    currency: cf.currency.clone(),
+                    fx_rate_to_usd: cf.fx_rate_to_usd,
+                    account: None,
+                    notes: cf.notes.clone().unwrap_or_default(),
+                    source: Some("portfolio_snapshot".to_string()),
+                    idempotency_key: cf.idempotency_key.clone(),
+                    created_at: s.created_at,
+                });
+            }
+        }
+    }
+}
+
+/// Adds the money paid into and out of a group's portfolios while it held them: the cash flows saved
+/// with their snapshots, and the transactions of portfolios that have left the group since.
+/// `members_on` names the portfolios behind each value of the group. Returns a note for each kind of
+/// cash flow that could not be counted.
+async fn add_group_cash_flows(
+    state: &AppState,
+    group_id: &str,
+    current: &[PositionContext],
+    members_on: &BTreeMap<NaiveDate, Vec<String>>,
+    other_transactions: Vec<TransactionRecord>,
+    transactions: &mut Vec<TransactionRecord>,
+) -> std::result::Result<Vec<String>, ApiError> {
+    let ids: BTreeSet<&str> = members_on.values().flatten().map(String::as_str).collect();
+    let (portfolios, groups, snapshots) = tokio::try_join!(
+        state.store.list_portfolios(),
+        state.store.list_groups(),
+        try_join_all(ids.iter().map(|id| state.store.list_snapshots(id))),
+    )
+    .map_err(map_store_error)?;
+
+    let mut held: HashMap<&str, usize> = HashMap::new();
+    for item in current {
+        *held.entry(item.portfolio_id.as_str()).or_default() += 1;
+    }
+    let picks_by_rule = groups.iter().find(|g| g.id == group_id).is_none_or(|g| {
+        g.kind == PortfolioGroupKind::Dynamic
+            || !collect_nested_dynamic_groups(g, &groups).is_empty()
+    });
+    // A deposit into a portfolio that is only partly in the group may have gone into the other part.
+    let held_in_full = |id: &str| match held.get(id) {
+        Some(count) => portfolios
+            .iter()
+            .any(|p| p.id == id && effective_positions_for_portfolio(p).len() == *count),
+        None => !picks_by_rule,
+    };
+    // A cash flow explains the change from one value of the group to the next, so its portfolio must
+    // be behind one of the two.
+    let in_group = |id: &str, day: NaiveDate| {
+        let before = members_on.range(..day).next_back();
+        let after = members_on.range(day..).next();
+        before
+            .into_iter()
+            .chain(after)
+            .any(|(_, members)| members.iter().any(|m| m == id))
+    };
+
+    transactions.extend(
+        other_transactions
+            .into_iter()
+            .filter(|t| in_group(&t.portfolio_id, t.trade_date) && held_in_full(&t.portfolio_id)),
+    );
+    let mut left_out = 0;
+    for (id, saved) in ids.iter().zip(snapshots) {
+        let mut saved = PortfolioSnapshotRecord::in_effect(saved);
+        for snapshot in &mut saved {
+            snapshot.cash_flows.retain(|flow| in_group(id, flow.date));
+        }
+        let counted = transactions.len();
+        add_snapshot_cash_flows(transactions, id, &saved);
+        if !held_in_full(id) {
+            left_out += transactions.len() - counted;
+            transactions.truncate(counted);
+        }
+    }
+
+    let mut notes = Vec::new();
+    if left_out > 0 {
+        notes.push(format!(
+            "Excluded {left_out} cash flow(s) saved with snapshots of portfolios whose holdings are not all in this group, because the money may have gone into the other holdings."
+        ));
+    }
+    let deleted = ids
+        .iter()
+        .filter(|id| !portfolios.iter().any(|p| p.id == **id))
+        .count();
+    if deleted > 0 {
+        notes.push(format!(
+            "{deleted} portfolio(s) that were in this group no longer exist, so the deposits and withdrawals saved with their snapshots are not counted."
+        ));
+    }
+    Ok(notes)
+}
+
 pub async fn compute_selector_performance(
     state: &AppState,
     selector: &UnifiedPortfolioSelector,
@@ -2376,15 +2521,16 @@ pub async fn compute_selector_performance(
         .iter()
         .map(String::as_str)
         .collect();
-    let mut scoped_txs: Vec<TransactionRecord> = all_txs
+    let (mut scoped_txs, other_txs): (Vec<TransactionRecord>, Vec<TransactionRecord>) = all_txs
         .into_iter()
-        .filter(|t| member_set.contains(t.portfolio_id.as_str()))
-        .collect();
+        .partition(|t| member_set.contains(t.portfolio_id.as_str()));
+    let as_of = resolved.as_of_date.unwrap_or_else(latest_market_date);
 
     let mut nav_obs: Vec<(NaiveDate, f64)> = Vec::new();
     let mut snapshot_provenances: Vec<String> = Vec::new();
     let mut skipped_incomplete_snaps = 0_usize;
     let mut skipped_currencies: Vec<String> = Vec::new();
+    let mut cash_flow_notes = Vec::new();
     // Snapshots list newest first, so the first usable one for a date supersedes the rest.
     let mut observed_dates: HashSet<NaiveDate> = HashSet::new();
     if let Some(ref gid) = selector.group_id {
@@ -2393,6 +2539,7 @@ pub async fn compute_selector_performance(
             .list_group_snapshots(gid)
             .await
             .map_err(map_store_error)?;
+        let mut members_on: BTreeMap<NaiveDate, Vec<String>> = BTreeMap::new();
         for s in gsnaps {
             let rate = if s
                 .reporting_currency
@@ -2409,18 +2556,31 @@ pub async fn compute_selector_performance(
                     if observed_dates.insert(s.as_of_date) {
                         nav_obs.push((s.as_of_date, s.nav * fx));
                         snapshot_provenances.push("recorded_point_in_time".to_string());
+                        members_on.insert(s.as_of_date, s.member_portfolio_ids);
                     }
                 }
                 None => skipped_currencies.push(s.reporting_currency.clone()),
             }
         }
+        members_on.insert(as_of, resolved.member_portfolio_ids.clone());
+        cash_flow_notes = add_group_cash_flows(
+            state,
+            gid,
+            &resolved.items,
+            &members_on,
+            other_txs,
+            &mut scoped_txs,
+        )
+        .await?;
     } else if let Some(ref pid) = selector.portfolio_id {
         let psnaps = state
             .store
             .list_snapshots(pid)
             .await
             .map_err(map_store_error)?;
-        for s in PortfolioSnapshotRecord::in_effect(psnaps) {
+        let psnaps = PortfolioSnapshotRecord::in_effect(psnaps);
+        add_snapshot_cash_flows(&mut scoped_txs, pid, &psnaps);
+        for s in psnaps {
             if s.pricing_complete == Some(false) {
                 skipped_incomplete_snaps += 1;
             } else if let Some(s_nav) = s.nav.filter(|v| v.is_finite() && *v > 0.0) {
@@ -2452,54 +2612,6 @@ pub async fn compute_selector_performance(
                     }
                 }
             }
-            for (idx, cf) in s.cash_flows.iter().enumerate() {
-                if !cf.amount.is_finite() || cf.amount < 0.0 {
-                    continue;
-                }
-                let tx_kind = match cf.kind.trim().to_ascii_lowercase().as_str() {
-                    "deposit" => nami_core::wealth::TransactionKind::Deposit,
-                    "withdrawal" => nami_core::wealth::TransactionKind::Withdrawal,
-                    "dividend" => nami_core::wealth::TransactionKind::Dividend,
-                    "interest" => nami_core::wealth::TransactionKind::Interest,
-                    "fee" => nami_core::wealth::TransactionKind::Fee,
-                    "tax" => nami_core::wealth::TransactionKind::Tax,
-                    _ => nami_core::wealth::TransactionKind::Transfer,
-                };
-                let cf_id = cf
-                    .idempotency_key
-                    .clone()
-                    .unwrap_or_else(|| format!("snapcf:{}:{idx}", s.id));
-                let dup_idem = cf.idempotency_key.as_deref().is_some_and(|ik| {
-                    scoped_txs
-                        .iter()
-                        .any(|t| t.idempotency_key.as_deref() == Some(ik))
-                });
-                if !dup_idem && !scoped_txs.iter().any(|t| t.id == cf_id) {
-                    scoped_txs.push(TransactionRecord {
-                        id: cf_id,
-                        portfolio_id: pid.clone(),
-                        position_id: cf.position_id.clone(),
-                        instrument_id: None,
-                        ticker: cf.ticker.clone().unwrap_or_else(|| {
-                            format!("CASH-{}", cf.currency.to_ascii_uppercase())
-                        }),
-                        kind: tx_kind,
-                        trade_date: cf.date,
-                        quantity: 0.0,
-                        price: None,
-                        gross_amount: cf.amount,
-                        fee: cf.fee.unwrap_or(0.0),
-                        tax: cf.tax.unwrap_or(0.0),
-                        currency: cf.currency.clone(),
-                        fx_rate_to_usd: cf.fx_rate_to_usd,
-                        account: None,
-                        notes: cf.notes.clone().unwrap_or_default(),
-                        source: Some("portfolio_snapshot".to_string()),
-                        idempotency_key: cf.idempotency_key.clone(),
-                        created_at: s.created_at,
-                    });
-                }
-            }
         }
     }
 
@@ -2520,7 +2632,6 @@ pub async fn compute_selector_performance(
         usd_per_unit.insert(rep_ccy, 1.0 / usd_to_rep);
     }
 
-    let as_of = resolved.as_of_date.unwrap_or_else(latest_market_date);
     let mut resp = compute_performance_analytics(&PerformanceInput {
         scope_label: &val.scope_label,
         reporting_currency: &val.reporting_currency,
@@ -2574,6 +2685,7 @@ pub async fn compute_selector_performance(
             "Excluded the value of {skipped_incomplete_snaps} snapshot(s) with missing prices from TWR/XIRR/drawdown calculation. Their cash flows still count."
         ));
     }
+    prereqs.extend(cash_flow_notes);
     resp.prerequisites = prereqs;
     Ok(resp)
 }

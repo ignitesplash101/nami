@@ -17,7 +17,7 @@ use common::{
 };
 use nami_core::calendar::latest_market_date;
 use nami_core::matrix::TimeSeriesMatrix;
-use nami_core::traits::{MarketDataProvider, SplitEvent};
+use nami_core::traits::{MarketDataProvider, PersistenceStore, SplitEvent};
 use nami_data::{
     fetch_factor_returns, snapshot_object_path, InMemoryCuratedFactorStore, WarmCache,
     ARTIFACT_FACTOR_RETURNS_WEEKLY,
@@ -32,6 +32,7 @@ const PASSCODE: &str = "money-accuracy-passcode";
 struct Client {
     app: axum::Router,
     cookie: String,
+    store: Arc<dyn PersistenceStore>,
 }
 
 impl Client {
@@ -59,9 +60,10 @@ impl Client {
             state.llm_limiter.spec(),
             true,
         ));
+        let store = state.store.clone();
         let app = build_router(state);
         let cookie = mint_admin_cookie(&app, PASSCODE).await;
-        Self { app, cookie }
+        Self { app, cookie, store }
     }
 
     async fn send(&self, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -949,11 +951,15 @@ fn snapshot_of(date: &str, cash_flows: Value) -> Value {
         "position_quantities": {"AAPL": 10.0}, "cash_flows": cash_flows})
 }
 
-/// Every figure that a deposit changes, the net deposits first.
 async fn returns(c: &Client, book: &str) -> Value {
-    let p = c
-        .post("/api/performance", json!({"portfolio_id": book}))
-        .await;
+    figures(
+        &c.post("/api/performance", json!({"portfolio_id": book}))
+            .await,
+    )
+}
+
+/// Every figure that a deposit changes, the net deposits first.
+fn figures(p: &Value) -> Value {
     [
         "net_external_cashflows",
         "ytd_return",
@@ -1060,6 +1066,346 @@ async fn a_deposit_counts_even_when_its_snapshot_lacks_a_price() {
     let saved = c.post(&snapshots, snapshot).await;
     assert_eq!(saved["pricing_complete"], json!(false), "{saved}");
     close(num(&returns(&c, &book).await[0]), 100.0);
+}
+
+async fn group_of(c: &Client, fields: Value) -> String {
+    let mut body = json!({"name": "Household"});
+    body.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    let group = c.post("/api/groups", body).await;
+    group["id"].as_str().unwrap().to_string()
+}
+
+/// Values a group on a past date: its members' own snapshots of that date added up.
+async fn value_group(c: &Client, group: &str, date: &str, members: &[&str]) {
+    let mut nav = 0.0;
+    for id in members {
+        let saved = c.get(&format!("/api/portfolios/{id}/snapshots")).await;
+        let own = saved
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["as_of_date"] == date);
+        nav += num(&own.unwrap()["nav"]);
+    }
+    let record = json!({"id": "", "group_id": group, "as_of_date": date, "nav": nav,
+        "reporting_currency": "USD", "gross_assets": nav, "total_liabilities": 0.0,
+        "member_portfolio_ids": members, "created_at": "2026-12-01T00:00:00Z"});
+    c.store
+        .save_group_snapshot(group, &serde_json::from_value(record).unwrap())
+        .await
+        .unwrap();
+}
+
+/// Records a transaction of November 2 in the list instead of with a snapshot.
+async fn record(c: &Client, book: &str, fields: Value) {
+    let mut transaction = json!({"id": "", "portfolio_id": book, "trade_date": "2026-11-02",
+        "currency": "USD", "created_at": "2026-11-02T00:00:00Z"});
+    transaction
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    c.post("/api/transactions", transaction).await;
+}
+
+async fn group_performance(c: &Client, group: &str) -> Value {
+    c.post("/api/performance", json!({"group_id": group})).await
+}
+
+/// The net deposits and every return, without the list of values.
+fn same_returns(a: &Value, b: &Value) {
+    let (a, b) = (figures(a), figures(b));
+    for i in 0..4 {
+        close(num(&a[i]), num(&b[i]));
+    }
+}
+
+#[tokio::test]
+async fn a_group_reports_the_same_returns_as_its_only_member() {
+    let c = Client::new().await;
+    let (book, snapshots) = book_with_history(&c, "Member").await;
+    let mut corrected = deposit(150.0);
+    corrected["idempotency_key"] = json!("salary");
+    for (flow, replaces) in [(deposit(100.0), false), (corrected, true)] {
+        let mut snapshot = snapshot_of("2026-11-02", json!([flow]));
+        snapshot["replaces_same_date"] = json!(replaces);
+        c.post(&snapshots, snapshot).await;
+    }
+    let listed = json!({"kind": "deposit", "gross_amount": 150.0, "idempotency_key": "salary"});
+    record(&c, &book, listed).await;
+    let alone = returns(&c, &book).await;
+    close(num(&alone[0]), 150.0);
+
+    let direct = group_of(&c, json!({"member_portfolio_ids": [book]})).await;
+    let nested = group_of(&c, json!({"member_group_ids": [direct]})).await;
+    let by_rule = group_of(
+        &c,
+        json!({"kind": "dynamic", "dynamic_rule": {"op": "portfolio_in", "values": [book]}}),
+    )
+    .await;
+    for group in [direct, nested, by_rule] {
+        for date in ["2026-10-01", "2026-11-02"] {
+            value_group(&c, &group, date, &[&book]).await;
+        }
+        assert_eq!(figures(&group_performance(&c, &group).await), alone);
+    }
+}
+
+#[tokio::test]
+async fn money_moved_between_members_changes_nothing_for_their_group() {
+    let c = Client::new().await;
+    let (from, from_snapshots) = book_with_history(&c, "From").await;
+    let (to, to_snapshots) = book_with_history(&c, "To").await;
+    let group = group_of(&c, json!({"member_portfolio_ids": [from, to]})).await;
+    value_group(&c, &group, "2026-10-01", &[&from, &to]).await;
+    let before = group_performance(&c, &group).await;
+
+    // Both sides may carry the key of the one transfer they describe.
+    let mut moved = deposit(500.0);
+    moved["idempotency_key"] = json!("one-transfer");
+    c.post(&to_snapshots, snapshot_of("2026-11-02", json!([moved])))
+        .await;
+    moved["kind"] = json!("withdrawal");
+    c.post(&from_snapshots, snapshot_of("2026-11-02", json!([moved])))
+        .await;
+    same_returns(&group_performance(&c, &group).await, &before);
+}
+
+#[tokio::test]
+async fn a_member_emptied_by_a_transfer_still_counts_its_withdrawal() {
+    for listed in [false, true] {
+        let c = Client::new().await;
+        let shares = |account: &str, quantity: f64| {
+            json!({"position_id": account, "ticker": "AAPL", "quantity": quantity,
+                "account": account})
+        };
+        let mut books = Vec::new();
+        for name in ["old", "new"] {
+            let id = c
+                .save(name, json!({"positions": [shares(name, 10.0)]}))
+                .await;
+            let snapshots = format!("/api/portfolios/{id}/snapshots");
+            c.post(&snapshots, snapshot_of("2026-10-01", json!([])))
+                .await;
+            books.push((id, snapshots));
+        }
+        let [(old, old_snapshots), (new, new_snapshots)] = &books[..] else {
+            unreachable!()
+        };
+        let group = group_of(&c, json!({"member_portfolio_ids": [old, new]})).await;
+        value_group(&c, &group, "2026-10-01", &[old, new]).await;
+        let before = group_performance(&c, &group).await;
+
+        let mut withdrawal = deposit(1_500.0);
+        withdrawal["kind"] = json!("withdrawal");
+        if listed {
+            let fields = json!({"kind": "withdrawal", "gross_amount": 1_500.0});
+            record(&c, old, fields).await;
+        } else {
+            c.post(
+                old_snapshots,
+                snapshot_of("2026-11-02", json!([withdrawal])),
+            )
+            .await;
+        }
+        c.post(
+            new_snapshots,
+            snapshot_of("2026-11-02", json!([deposit(1_500.0)])),
+        )
+        .await;
+        c.post(
+            &format!("/api/portfolios/saved/{new}/positions"),
+            shares("new", 20.0),
+        )
+        .await;
+        let position = format!("/api/portfolios/saved/{old}/positions/old");
+        let (status, reply) = c.send(Method::DELETE, &position, Value::Null).await;
+        assert!(status.is_success(), "{reply}");
+        same_returns(&group_performance(&c, &group).await, &before);
+
+        c.post(&format!("/api/portfolios/saved/{old}/archive"), json!({}))
+            .await;
+        same_returns(&group_performance(&c, &group).await, &before);
+    }
+}
+
+#[tokio::test]
+async fn a_group_with_part_of_a_portfolio_leaves_its_deposits_out_and_says_so() {
+    let c = Client::new().await;
+    let id = c
+        .save(
+            "Two stocks",
+            json!({"position_quantities": {"AAPL": 10.0, "MSFT": 10.0}}),
+        )
+        .await;
+    let snapshots = format!("/api/portfolios/{id}/snapshots");
+    c.post(&snapshots, snapshot_of("2026-10-01", json!([])))
+        .await;
+    let rule = json!({"op": "ticker_in", "values": ["AAPL"]});
+    let group = group_of(&c, json!({"kind": "dynamic", "dynamic_rule": rule})).await;
+    value_group(&c, &group, "2026-10-01", &[&id]).await;
+    let before = group_performance(&c, &group).await;
+
+    // Nothing says that the money went into the one stock the group holds.
+    c.post(
+        &snapshots,
+        snapshot_of("2026-11-02", json!([deposit(500.0)])),
+    )
+    .await;
+    let after = group_performance(&c, &group).await;
+    assert_eq!(figures(&after), figures(&before));
+    let notes = after["prerequisites"].to_string();
+    assert!(notes.contains("not all in this group"), "{notes}");
+    assert!(!before["prerequisites"]
+        .to_string()
+        .contains("not all in this group"));
+}
+
+#[tokio::test]
+async fn a_deposit_counts_for_a_group_only_while_the_portfolio_is_in_it() {
+    let c = Client::new().await;
+    let (first, first_snapshots) = book_with_history(&c, "First").await;
+    let (joined, joined_snapshots) = book_with_history(&c, "Joined in November").await;
+    let group = group_of(&c, json!({"member_portfolio_ids": [first, joined]})).await;
+    for date in ["2026-11-16", "2026-12-01"] {
+        for snapshots in [&first_snapshots, &joined_snapshots] {
+            c.post(snapshots, snapshot_of(date, json!([]))).await;
+        }
+    }
+    value_group(&c, &group, "2026-10-01", &[&first]).await;
+    value_group(&c, &group, "2026-11-16", &[&first]).await;
+    value_group(&c, &group, "2026-12-01", &[&first, &joined]).await;
+
+    for (date, amount, counted) in [("2026-11-02", 100.0, 0.0), ("2026-11-24", 40.0, 40.0)] {
+        let mut flow = deposit(amount);
+        flow["date"] = json!(date);
+        c.post(&joined_snapshots, snapshot_of(date, json!([flow])))
+            .await;
+        let net = &figures(&group_performance(&c, &group).await)[0];
+        close(num(net), counted);
+    }
+}
+
+#[tokio::test]
+async fn a_portfolio_taken_out_of_a_group_still_explains_its_earlier_deposit() {
+    let c = Client::new().await;
+    let (stays, stays_snapshots) = book_with_history(&c, "Stays").await;
+    let (leaves, leaves_snapshots) = book_with_history(&c, "Leaves").await;
+    let listed = |ids: Value| json!({"name": "Listed", "member_portfolio_ids": ids});
+    let by_rule = |ids: Value| {
+        json!({"name": "By rule", "kind": "dynamic",
+            "dynamic_rule": {"op": "portfolio_in", "values": ids}})
+    };
+    let direct = group_of(&c, listed(json!([stays, leaves]))).await;
+    let picked = group_of(&c, by_rule(json!([stays, leaves]))).await;
+    let nested = group_of(&c, json!({"member_group_ids": [picked]})).await;
+    for (snapshots, flows) in [
+        (&stays_snapshots, json!([])),
+        (&leaves_snapshots, json!([deposit(100.0)])),
+    ] {
+        c.post(snapshots, snapshot_of("2026-11-02", flows)).await;
+    }
+    for group in [&direct, &picked, &nested] {
+        for date in ["2026-10-01", "2026-11-02"] {
+            value_group(&c, group, date, &[&stays, &leaves]).await;
+        }
+        close(num(&figures(&group_performance(&c, group).await)[0]), 100.0);
+    }
+
+    for (group, members) in [
+        (&direct, listed(json!([stays]))),
+        (&picked, by_rule(json!([stays]))),
+    ] {
+        let uri = format!("/api/groups/{group}");
+        let (status, reply) = c.send(Method::PUT, &uri, members).await;
+        assert!(status.is_success(), "{reply}");
+    }
+    // A rule may have picked only some of its holdings, and nothing recorded says which.
+    for (group, counted) in [(&direct, 100.0), (&picked, 0.0), (&nested, 0.0)] {
+        let after = group_performance(&c, group).await;
+        close(num(&figures(&after)[0]), counted);
+        let notes = after["prerequisites"].to_string();
+        let left_out = notes.contains("not all in this group");
+        assert_eq!(left_out, counted == 0.0, "{notes}");
+    }
+}
+
+#[tokio::test]
+async fn returns_say_when_the_cash_flows_of_a_deleted_member_are_lost() {
+    let c = Client::new().await;
+    let (stays, _) = book_with_history(&c, "Stays").await;
+    let (closed, closed_snapshots) = book_with_history(&c, "Closed").await;
+    let group = group_of(&c, json!({"member_portfolio_ids": [stays, closed]})).await;
+    value_group(&c, &group, "2026-10-01", &[&stays, &closed]).await;
+    let mut withdrawal = deposit(500.0);
+    withdrawal["kind"] = json!("withdrawal");
+    let emptied = snapshot_of("2026-11-02", json!([withdrawal]));
+    c.post(&closed_snapshots, emptied).await;
+    let notes = |performance: &Value| performance["prerequisites"].to_string();
+    let before = group_performance(&c, &group).await;
+    close(num(&figures(&before)[0]), -500.0);
+    assert!(!notes(&before).contains("no longer exist"));
+
+    let uri = format!("/api/portfolios/{closed}");
+    let (status, reply) = c.send(Method::DELETE, &uri, Value::Null).await;
+    assert!(status.is_success(), "{reply}");
+    let after = group_performance(&c, &group).await;
+    let expected = "1 portfolio(s) that were in this group no longer exist";
+    assert!(notes(&after).contains(expected), "{}", notes(&after));
+}
+
+#[tokio::test]
+async fn a_new_account_funded_by_a_deposit_is_not_a_gain_for_its_group() {
+    let c = Client::new().await;
+    let (first, first_snapshots) = book_with_history(&c, "First").await;
+    let worth = num(&c.get(&first_snapshots).await[0]["nav"]);
+    let group = group_of(&c, json!({"member_portfolio_ids": [first]})).await;
+    value_group(&c, &group, "2026-10-01", &[&first]).await;
+    let before = figures(&group_performance(&c, &group).await);
+
+    let shares = json!({"position_id": "new", "ticker": "AAPL", "quantity": 10.0});
+    let opened = c.save("Opened", json!({"positions": [shares]})).await;
+    let snapshots = format!("/api/portfolios/{opened}/snapshots");
+    let funded = snapshot_of("2026-11-02", json!([deposit(worth)]));
+    c.post(&snapshots, funded).await;
+    let members = json!({"name": "Household", "member_portfolio_ids": [first, opened]});
+    let uri = format!("/api/groups/{group}");
+    let (status, reply) = c.send(Method::PUT, &uri, members).await;
+    assert!(status.is_success(), "{reply}");
+
+    let after = figures(&group_performance(&c, &group).await);
+    close(num(&after[0]), worth);
+    for i in 1..4 {
+        close(num(&after[i]), num(&before[i]));
+    }
+}
+
+#[tokio::test]
+async fn a_deposit_in_one_member_does_not_hide_purchases_in_another() {
+    let c = Client::new().await;
+    let (saver, snapshots) = book_with_history(&c, "Saver").await;
+    c.post(
+        &snapshots,
+        snapshot_of("2026-11-02", json!([deposit(150.0)])),
+    )
+    .await;
+    // This one tracks no cash and no deposits, so the money for a purchase came from outside.
+    let (buyer, _) = book_with_history(&c, "Buyer").await;
+    let purchase = json!({"kind": "buy", "ticker": "AAPL", "quantity": 2.0, "gross_amount": 300.0});
+    record(&c, &buyer, purchase).await;
+
+    let mut paid_in = 0.0;
+    for (book, amount) in [(&saver, 150.0), (&buyer, 300.0)] {
+        let net = num(&returns(&c, book).await[0]);
+        close(net, amount);
+        paid_in += net;
+    }
+    let group = group_of(&c, json!({"member_portfolio_ids": [saver, buyer]})).await;
+    close(
+        num(&figures(&group_performance(&c, &group).await)[0]),
+        paid_in,
+    );
 }
 
 #[tokio::test]

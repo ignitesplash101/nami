@@ -4,7 +4,7 @@
 //! absent: sets `data_basis` explicitly (`actual_transactions`, `snapshot_reconstructed`, or
 //! `insufficient_history`) and returns `None` for metrics that require unavailable history.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::Datelike;
 use chrono::NaiveDate;
@@ -239,16 +239,21 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
 
     // Without cash in the book, the money for a purchase comes from outside it and the money
     // from a sale or dividend leaves it. Treating those as internal would report every
-    // purchase as an investment gain.
-    let trades_are_flows = input
+    // purchase as an investment gain. A portfolio with deposits or withdrawals of its own
+    // already records that money.
+    let holds_no_cash = input
         .current_valuation
-        .is_some_and(|v| !v.positions.iter().any(|p| p.asset_class.is_cash_like()))
-        && !txs.iter().any(|t| {
+        .is_some_and(|v| !v.positions.iter().any(|p| p.asset_class.is_cash_like()));
+    let portfolios_with_flows: HashSet<&str> = txs
+        .iter()
+        .filter(|t| {
             matches!(
                 t.kind,
                 TransactionKind::Deposit | TransactionKind::Withdrawal
             )
-        });
+        })
+        .map(|t| t.portfolio_id.as_str())
+        .collect();
     let mut counted_trade_flows = false;
 
     for tx in &txs {
@@ -270,7 +275,7 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
         let ticker_key = tx.ticker.trim().to_ascii_uppercase();
         let lot_key = (tx.portfolio_id.clone(), ticker_key.clone());
 
-        if trades_are_flows {
+        if holds_no_cash && !portfolios_with_flows.contains(tx.portfolio_id.as_str()) {
             let paid_in = match tx.kind {
                 TransactionKind::Buy => traded + fee + tax,
                 TransactionKind::Sell => fee + tax - traded,
@@ -786,7 +791,7 @@ pub fn compute_performance_analytics(input: &PerformanceInput<'_>) -> Performanc
     }
     if counted_trade_flows {
         prerequisites.push(
-            "This selection tracks no cash, so purchases count as money paid in, and sales, dividends and interest as money taken out. Add a cash balance or record deposits and withdrawals to change that."
+            "This selection tracks no cash, so in portfolios without recorded deposits or withdrawals, purchases count as money paid in, and sales, dividends and interest as money taken out. Add a cash balance or record deposits and withdrawals to change that."
                 .to_string(),
         );
     }
