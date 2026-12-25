@@ -232,6 +232,7 @@ async fn a_share_book_keeps_its_counts_until_weights_are_sent() {
     for change in [
         json!({"holdings_mode": "weights"}),
         json!({"holdings_mode": "weights", "position_quantities": {"AAPL": 12.0}}),
+        json!({"holdings_mode": "weights", "positions": []}),
     ] {
         let (status, reply) = c.send(Method::PATCH, &uri, change).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
@@ -265,6 +266,43 @@ async fn weight_positions_can_replace_a_share_book() {
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["positions"][0]["ticker"], "SPY", "{reply}");
+    assert_eq!(reply["holdings_mode"], "weights", "{reply}");
+    assert_eq!(reply["holdings"], json!({"SPY": 1.0}), "{reply}");
+    assert_eq!(reply["position_quantities"], Value::Null, "{reply}");
+}
+
+/// The MCP stress and profile tools and the lists read the ticker maps, not the positions.
+#[tokio::test]
+async fn positions_sent_in_an_update_replace_the_listed_amounts() {
+    let c = Client::new().await;
+    let web = c.save("Web", json!([shares("a", "AAPL", 10.0)])).await;
+    let tool = c.save("Tool", json!([shares("a", "AAPL", 10.0)])).await;
+    let positions = json!([shares("b", "MSFT", 3.0)]);
+    let (status, reply) = c
+        .send(
+            Method::PATCH,
+            &format!("/api/portfolios/{web}"),
+            json!({"positions": positions}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    c.tool(
+        "update_portfolio",
+        json!({"portfolio_id": tool, "positions": positions}),
+    )
+    .await
+    .unwrap();
+    for name in ["Web", "Tool"] {
+        let book = c.book(name).await.unwrap();
+        assert_eq!(book["positions"][0]["ticker"], "MSFT", "{book}");
+        assert_eq!(book["position_quantities"], json!({"MSFT": 3.0}), "{book}");
+        let pack = c
+            .tool("run_stress_pack", json!({"portfolio_name": name}))
+            .await
+            .unwrap()
+            .to_string();
+        assert!(pack.contains("MSFT") && !pack.contains("AAPL"), "{pack}");
+    }
 }
 
 #[tokio::test]
@@ -280,16 +318,14 @@ async fn requests_without_amounts_still_work() {
         assert_eq!(saved["holdings"], json!({}), "{saved}");
     }
     let id = c.save("Shares", json!([shares("a", "AAPL", 10.0)])).await;
-    let (status, reply) = c
-        .send(
-            Method::PATCH,
-            &format!("/api/portfolios/{id}"),
-            json!({"is_default": true}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["holdings_mode"], "shares", "{reply}");
-    close(&reply["position_quantities"]["AAPL"], 10.0);
+    for change in [json!({"is_default": true}), json!({"positions": []})] {
+        let (status, reply) = c
+            .send(Method::PATCH, &format!("/api/portfolios/{id}"), change)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["holdings_mode"], "shares", "{reply}");
+        close(&reply["position_quantities"]["AAPL"], 10.0);
+    }
 }
 
 #[tokio::test]
