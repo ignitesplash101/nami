@@ -451,6 +451,7 @@ pub async fn update_validated_portfolio(
         body.position_quantities.as_ref().and_then(Option::as_ref),
         existing.holdings_mode,
     )?;
+    let positions_sent = body.positions.as_ref().is_some_and(|p| !p.is_empty());
     let loses_quantities = holdings_mode == PortfolioHoldingsMode::Weights
         && existing.holdings_mode == PortfolioHoldingsMode::Shares
         && existing
@@ -460,7 +461,7 @@ pub async fn update_validated_portfolio(
     if loses_quantities
         && body.holdings.is_none()
         && body.position_quantities.is_none()
-        && body.positions.is_none()
+        && !positions_sent
     {
         return Err(ApiError::bad_request(
             "This portfolio stores share counts. Send 'holdings' with the weights to switch it to weights.",
@@ -502,7 +503,7 @@ pub async fn update_validated_portfolio(
     let sort_order = body.sort_order.unwrap_or(existing.sort_order);
     let portfolio_role = body.portfolio_role.unwrap_or(existing.portfolio_role);
 
-    let updated = SavedPortfolioRecord {
+    let mut updated = SavedPortfolioRecord {
         id: existing.id.clone(),
         name,
         description,
@@ -526,6 +527,10 @@ pub async fn update_validated_portfolio(
         sort_order,
         portfolio_role,
     };
+    // As on create: the MCP stress and profile tools and the lists read the ticker maps.
+    if positions_sent && !amounts_sent {
+        crate::wealth_service::sync_legacy_maps_from_positions(&mut updated);
+    }
 
     state
         .store
