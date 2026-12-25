@@ -8,6 +8,12 @@ update this doc in the same commit.
 
 ## Gotchas
 
+- **(2026-12-25 incident) Same-date snapshots were ordered by random document ID (`nami-data::firestore`, `nami-server::wealth_service`).**
+  - **What happened:** Saving a corrected snapshot for an already-snapshotted date adds a second record; it never replaces the first. Both stores sorted `list_snapshots` / `list_group_snapshots` by `as_of_date` alone, so ties fell back to document ID and the corrected NAV won or lost performance history by chance. Two snapshots of one date also counted as a two-point history in `history_provenance`.
+  - **Contract:** Snapshot lists are ordered by `(as_of_date, created_at)` descending. Sort in Rust after the query, because a second Firestore `orderBy` field needs a composite index. Consumers keep the FIRST usable entry per date; collecting the list into a date-keyed map keeps the last, which is the oldest. An entry with `pricing_complete=false` is skipped and does not hide an older complete one.
+  - **Not covered:** `cash_flows` are still merged from every same-date snapshot, so a correction that repeats a flow must reuse its `idempotency_key` or the flow counts twice.
+  - **Guards:** `*_same_date_snapshots_list_newest_created_first` in `nami-data/src/firestore/tests.rs`; `same_date_*` in `nami-server/tests/phase74_reliability.rs`.
+
 - **(2026-12-19 incident) Firestore `documents.list` 8 MiB response-body cap `503` on dense `predictive_stress_runs` (`nami-data::firestore`).**
   - **What happened:** `GET /api/predictive-stress/runs/history?limit=20` returned `503` in production because Firestore REST JSON inflates typed field wrappers (`doubleValue`, `mapValue`, `arrayValue`), making page 1 of `predictive_stress_runs?pageSize=300` `17.57 MiB` across 17 runs — exceeding the general 8 MiB `MAX_HTTP_BODY_BYTES` ceiling in `read_bytes_limited`.
   - **Fix & guards:** Added `HEAVY_DOC_LIST_PAGE_SIZE = 15` for heavy-document collections (`predictive_stress_runs`, `predictive_stress_run_backups`, `analysis_runs`) and `MAX_FIRESTORE_LIST_BODY_BYTES = 32 MiB` for Firestore `list_all_documents` and `:runQuery` responses (keeping single-doc GETs at 8 MiB and small collections at `pageSize=300`). Regression-pinned by `heavy_collections_use_smaller_page_size_and_accept_large_firestore_list_pages` in `nami-data/src/firestore/tests.rs`.

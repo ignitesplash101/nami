@@ -176,6 +176,8 @@ pub trait PersistenceStore: Send + Sync {
         portfolio_id: &str,
         snapshot_id: &str,
     ) -> Result<Option<PortfolioSnapshotRecord>>;
+    /// Ordered by `(as_of_date, created_at)` descending, so the first entry for a date supersedes
+    /// any others saved for it.
     async fn list_snapshots(&self, portfolio_id: &str) -> Result<Vec<PortfolioSnapshotRecord>>;
     async fn delete_snapshot(&self, portfolio_id: &str, snapshot_id: &str) -> Result<()>;
 
@@ -250,6 +252,7 @@ pub trait PersistenceStore: Send + Sync {
             "Group snapshots not supported by this store".to_string(),
         ))
     }
+    /// Same ordering contract as [`PersistenceStore::list_snapshots`].
     async fn list_group_snapshots(&self, _group_id: &str) -> Result<Vec<GroupSnapshotRecord>> {
         Ok(Vec::new())
     }
