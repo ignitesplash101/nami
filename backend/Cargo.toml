@@ -62,3 +62,9 @@ matrixmultiply.opt-level = 1
 ppv-lite86.opt-level = 1
 rand_chacha.opt-level = 1
 statrs.opt-level = 1
+
+# Request handling and data loading, not maths. Level 3 made the production
+# build 20-50% longer for no measurable gain in response time.
+[profile.release.package]
+nami-server.opt-level = 1
+nami-data.opt-level = 1
