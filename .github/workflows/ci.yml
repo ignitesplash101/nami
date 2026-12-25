@@ -3,183 +3,31 @@ name: CI
 on:
   push:
     branches: [claude/ci-trial]
-  pull_request:
-    branches: [main]
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  backend:
-    name: backend (rust)
+  tests:
+    name: tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      # Dummy values so config loading does not fail in CI.
-      # CI never makes real GCP calls; tests inject in-memory doubles.
-      GOOGLE_CLOUD_PROJECT: ci-dummy-project
-      VERTEX_AI_LOCATION: global
-      GCS_BUCKET: ci-dummy-bucket
-      # One build is both the lint gate and the test build, as in cloudbuild.yaml.
-      RUSTC_WORKSPACE_WRAPPER: clippy-driver
-      RUSTFLAGS: -Dwarnings
-      # Panics still show file and line without debug info.
-      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v4
+      - name: Pass
+        run: 'true'
 
-      # The deployment skips its own tests when these checks passed.
-      - name: Deploy gate tests
-        run: python3 -m unittest discover -s scripts
-
-      - name: Install the pinned Rust toolchain
-        working-directory: backend
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add clippy rustfmt
-
-      - name: Rust build cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: backend
-
-      - name: Rustfmt check
-        working-directory: backend
-        run: cargo fmt --all -- --check
-
-      - name: Clippy lint and build
-        working-directory: backend
-        run: cargo build --workspace --all-targets --locked
-
-      - name: Cargo test
-        working-directory: backend
-        run: cargo test --workspace --locked
-
-  frontend:
-    name: frontend (node 22)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      # npm's own audit takes 40 seconds and never fails. The next step is the audit gate.
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
-
-      - name: Production dependency audit
-        run: npm audit --omit=dev --audit-level=high
-
-      - name: MCP widget build parity
-        run: npm run check:widget
-
-      - name: ESLint
-        # Rules-of-Hooks is the gate that matters here: a hook below an early
-        # return is a runtime crash that typecheck and unit tests cannot see.
-        run: npm run lint
-
-      - name: TypeScript type check
-        run: npm run typecheck
-
-      - name: Vitest
-        run: npm test
-
-      - name: Bundle budget unit tests
-        run: npm run test:budget
-
-      - name: Production build
-        run: npm run build
-
-      - name: Enforce bundle budgets
-        run: npm run bundle:check
-
-  browser:
-    name: browser tests ${{ matrix.part }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        # These tests run one at a time, so each part gets its own machine.
-        part: [1, 2, 3]
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
-
-      - name: Install browser runtime
-        run: npx playwright install --with-deps chromium firefox webkit
-
-      - name: Deterministic browser suite
-        run: npm run e2e -- --shard=${{ matrix.part }}/${{ strategy.job-total }}
-
-  # The deployment uses this image, because its own machine needs several times
-  # as long to build one. It builds its own if this is missing, so a problem
-  # here does not fail CI.
   image:
     name: production image
     if: github.event_name == 'push'
     continue-on-error: true
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    env:
-      IMAGE: localhost:5000/${{ github.repository }}:${{ github.sha }}
-      DEPENDENCIES: localhost:5000/${{ github.repository }}:dependencies
+    strategy:
+      fail-fast: false
+      matrix:
+        command: ['exit 1', 'sleep 90']
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Play the previous run (trial only)
-        run: |
-          docker run -d -p 5000:5000 registry:2 && sleep 3
-          docker build --target backend-dependencies --build-arg BUILDKIT_INLINE_CACHE=1 -t "$DEPENDENCIES" .
-          docker push "$DEPENDENCIES"
-          docker rmi "$DEPENDENCIES" && docker builder prune -af > /dev/null && docker image prune -af > /dev/null
-
-      # The time limit is on the step: a job that runs out of time is cancelled,
-      # and a cancelled CI run stops the deployment.
       - name: Build
-        timeout-minutes: 10
-        # The first command gets the compiled dependencies of the last run, or
-        # compiles them if they changed. The second one continues from there.
-        run: |
-          docker build --target backend-dependencies --cache-from "$DEPENDENCIES" \
-            --build-arg BUILDKIT_INLINE_CACHE=1 -t "$DEPENDENCIES" .
-          docker build -t "$IMAGE" .
+        timeout-minutes: 1
+        run: ${{ matrix.command }}
 
-      # Signs in only now, so that nothing in the build can publish.
       - name: Publish
-        timeout-minutes: 3
-        run: |
-          docker push "$IMAGE"
-          # ci_result.py reads this note, so that the deployment uses exactly this image.
-          echo "::notice title=image::$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
-
-      - name: Keep the compiled dependencies for the next run
-        continue-on-error: true
-        timeout-minutes: 3
-        run: docker push "$DEPENDENCIES"
+        run: echo "::notice title=image::never reached"
