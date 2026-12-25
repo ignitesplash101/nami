@@ -2,7 +2,7 @@ FROM node:22-slim AS frontend-build
 
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 # Skips the type check in `npm run build`. The frontend-tests step in
 # cloudbuild.yaml runs it, and nothing is published unless that passes.

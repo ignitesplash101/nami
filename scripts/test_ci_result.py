@@ -24,7 +24,7 @@ COMMIT = "a" * 40
 # The CI step that covers each command that the deployment can skip.
 DEPLOYMENT_COMMANDS = {
     "Rustfmt check": "cargo fmt --all -- --check",
-    "Clippy lint": "cargo build --workspace --all-targets --locked",
+    "Clippy lint and build": "cargo build --workspace --all-targets --locked",
     "Cargo test": "cargo test --workspace --locked",
     "Production dependency audit": "npm audit --omit=dev --audit-level=high",
     "MCP widget build parity": "npm run check:widget",
@@ -35,9 +35,8 @@ DEPLOYMENT_COMMANDS = {
     "Production build": "npx vite build",
     "Enforce bundle budgets": "npm run bundle:check",
 }
-# The deployment has a cheaper form of two commands, and leaves these tests to CI.
+# The deployment has a cheaper form of one command, and leaves these tests to CI.
 CI_COMMANDS = DEPLOYMENT_COMMANDS | {
-    "Clippy lint": "cargo clippy --workspace --all-targets --locked -- -D warnings",
     "Production build": "npm run build",
     "Deploy gate tests": "python3 -m unittest discover -s scripts",
 }
@@ -191,6 +190,16 @@ class DeployGateTest(unittest.TestCase):
         self.assertEqual({name: ci_steps.get(name) for name in CI_COMMANDS}, CI_COMMANDS)
         # A step that is allowed to fail would still count as passed.
         self.assertNotIn("continue-on-error", CI)
+
+    def test_the_build_is_also_the_lint_gate(self):
+        for settings in (self.steps["backend-tests"].replace("=", ": "), CI):
+            self.assertRegex(settings, r"RUSTC_WORKSPACE_WRAPPER: clippy-driver\b")
+            self.assertRegex(settings, r"RUSTFLAGS: -Dwarnings\b")
+
+    def test_the_browser_jobs_together_run_the_whole_suite(self):
+        parts = re.search(r"\n        part: \[(.+)\]\n", CI)[1].split(", ")
+        self.assertEqual(parts, [str(number) for number in range(1, len(parts) + 1)])
+        self.assertIn("run: npm run e2e -- --shard=${{ matrix.part }}/${{ strategy.job-total }}\n", CI)
 
     def test_nothing_is_published_before_every_gate(self):
         waits = {step: set(re.findall(r"[\w-]+", re.search(r"\n    waitFor: \[(.*)\]", block)[1]))

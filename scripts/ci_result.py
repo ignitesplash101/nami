@@ -23,7 +23,7 @@ PAUSE_SECONDS = 60
 # checks that they run everything that the deployment skips.
 CHECKS = (
     "Rustfmt check",
-    "Clippy lint",
+    "Clippy lint and build",
     "Cargo test",
     "Production dependency audit",
     "MCP widget build parity",
