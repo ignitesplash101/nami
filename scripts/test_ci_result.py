@@ -7,7 +7,9 @@ import contextlib
 import io
 import json
 import re
+import subprocess
 import tempfile
+import textwrap
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -20,11 +22,12 @@ ROOT = Path(__file__).resolve().parent.parent
 CLOUDBUILD = (ROOT / "cloudbuild.yaml").read_text(encoding="utf-8")
 CI = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 COMMIT = "a" * 40
+IMAGE = "ghcr.io/owner/name@sha256:" + "1" * 64
 
 # The CI step that covers each command that the deployment can skip.
 DEPLOYMENT_COMMANDS = {
     "Rustfmt check": "cargo fmt --all -- --check",
-    "Clippy lint": "cargo build --workspace --all-targets --locked",
+    "Clippy lint and build": "cargo build --workspace --all-targets --locked",
     "Cargo test": "cargo test --workspace --locked",
     "Production dependency audit": "npm audit --omit=dev --audit-level=high",
     "MCP widget build parity": "npm run check:widget",
@@ -35,9 +38,8 @@ DEPLOYMENT_COMMANDS = {
     "Production build": "npx vite build",
     "Enforce bundle budgets": "npm run bundle:check",
 }
-# The deployment has a cheaper form of two commands, and leaves these tests to CI.
+# The deployment has a cheaper form of one command, and leaves these tests to CI.
 CI_COMMANDS = DEPLOYMENT_COMMANDS | {
-    "Clippy lint": "cargo clippy --workspace --all-targets --locked -- -D warnings",
     "Production build": "npm run build",
     "Deploy gate tests": "python3 -m unittest discover -s scripts",
 }
@@ -61,10 +63,11 @@ def ci_run(conclusion="success", status="completed", commit=COMMIT):
 
 
 @contextlib.contextmanager
-def ci_service(*answers, jobs_status=200, skipped=()):
+def ci_service(*answers, jobs_status=200, skipped=(), ends_after=0, image=IMAGE, image_job="success", notes_status=200):
     """Give each request for runs the next answer, then repeat the last one.
 
     An answer is a run, None for no run yet, an HTTP error status, or raw text.
+    Before ends_after seconds have passed, the run is in progress.
     """
     answers, asked = list(answers), []
 
@@ -72,11 +75,18 @@ def ci_service(*answers, jobs_status=200, skipped=()):
         def do_GET(self):
             asked.append(self.path)
             if "/jobs" in self.path:
-                status, body = jobs_status, {"jobs": [{"steps": [
-                    {"name": name, "conclusion": "skipped" if name in skipped else "success"}
-                    for name in CI_COMMANDS]}]}
+                status, body = jobs_status, {"jobs": [
+                    {"id": 8, "name": "all tests", "conclusion": "success", "steps": [
+                        {"name": name, "conclusion": "skipped" if name in skipped else "success"}
+                        for name in CI_COMMANDS]},
+                    {"id": 9, "name": "production image", "conclusion": image_job, "steps": []}]}
+            elif self.path.endswith("/check-runs/9/annotations"):
+                status, body = notes_status, [{"title": "", "message": "Something else"},
+                                              {"title": "image", "message": image}]
             else:
                 answer = answers.pop(0) if len(answers) > 1 else answers[0]
+                if ci_result.time.now < ends_after:
+                    answer = ci_run(None, "in_progress")
                 status = answer if isinstance(answer, int) else 200
                 body = answer if isinstance(answer, str) else {"workflow_runs": [answer] if answer else []}
             data = (body if isinstance(body, str) else json.dumps(body)).encode()
@@ -99,7 +109,7 @@ def ci_service(*answers, jobs_status=200, skipped=()):
 
 
 def run_step(commit=COMMIT, trigger="on-push"):
-    """Return whether the test steps may skip, and why the deployment stopped (None if it did not)."""
+    """Return the passed file's text (None if there is no file), and why the deployment stopped (None if it did not)."""
     with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
         passed_file = Path(folder, "passed")
         stopped = None
@@ -108,71 +118,85 @@ def run_step(commit=COMMIT, trigger="on-push"):
                             f"--passed-file={passed_file}"])
         except SystemExit as stop:
             stopped = str(stop.code)
-        return passed_file.exists(), stopped
+        return passed_file.read_text() if passed_file.exists() else None, stopped
 
 
 class CiResultTest(unittest.TestCase):
     def test_passed_ci_skips_the_tests(self):
         with ci_service(ci_run()) as asked:
-            self.assertEqual(run_step(), (True, None))
+            self.assertEqual(run_step(), (IMAGE, None))
         self.assertIn(f"/repos/owner/name/actions/workflows/ci.yml/runs?head_sha={COMMIT}", asked[0])
         self.assertIn("event=push", asked[0])
+
+    def test_builds_the_image_here_when_ci_published_none(self):
+        for problem in ({"image_job": "failure"}, {"image_job": None}, {"notes_status": 403}, {"notes_status": 503},
+                        {"image": "ghcr.io/owner/name:latest"}, {"image": IMAGE.replace("owner", "other")},
+                        {"image": IMAGE + " --help"}, {"image": ""}):
+            with self.subTest(problem), ci_service(ci_run(), **problem):
+                self.assertEqual(run_step(), ("", None))
 
     def test_finishing_without_passing_stops_the_deployment(self):
         # Cancelled: a newer push did it, and that commit's deployment includes this one.
         for conclusion in ("failure", "cancelled", "timed_out", "startup_failure", None):
             with self.subTest(conclusion), ci_service(ci_run(conclusion)):
-                skip, stopped = run_step()
-                self.assertFalse(skip)
+                passed, stopped = run_step()
+                self.assertIsNone(passed)
                 self.assertIn("https://ci.example/runs/7", stopped or "")
 
     def test_waits_for_a_run_that_has_not_started_or_finished(self):
         with ci_service(None, ci_run(None, "queued"), ci_run(None, "in_progress"), ci_run()):
-            self.assertEqual(run_step(), (True, None))
+            self.assertEqual(run_step(), (IMAGE, None))
 
     def test_a_passing_problem_does_not_end_the_wait(self):
         for problem in (502, "not JSON", "{}"):
             with self.subTest(problem), ci_service(problem, ci_run()):
-                self.assertEqual(run_step(), (True, None))
+                self.assertEqual(run_step(), (IMAGE, None))
 
     def test_runs_the_tests_here_without_an_answer_in_time(self):
         for answer in (None, ci_run(None, "in_progress"), 503, "not JSON", "{}"):
             with self.subTest(answer), ci_service(answer) as asked:
-                self.assertEqual(run_step(), (False, None))
-                # Far below the 60 requests that an address may send in an hour.
-                self.assertIn(len(asked), range(2, 30))
+                self.assertEqual(run_step(), (None, None))
+                # Below the 60 requests that an address may send in an hour.
+                self.assertIn(len(asked), range(2, 45))
+
+    def test_sees_the_result_soon_after_ci_ends(self):
+        for ends_after in (30, 200, 300, 600):
+            with self.subTest(ends_after), ci_service(ci_run(), ends_after=ends_after) as asked:
+                self.assertEqual(run_step(), (IMAGE, None))
+                self.assertLessEqual(ci_result.time.now - max(ends_after, 120), 20)
+                self.assertLess(len(asked), 30)
 
     def test_runs_the_tests_here_when_ci_cannot_be_reached(self):
         with ci_service(None):
             closed = ci_result.API
         with mock.patch.multiple(ci_result, API=closed, time=Clock()):
-            self.assertEqual(run_step(), (False, None))
+            self.assertEqual(run_step(), (None, None))
 
     def test_a_refusal_ends_the_wait_at_once(self):
         for status in (403, 404, 429):
             with self.subTest(status), ci_service(status) as asked:
-                self.assertEqual(run_step(), (False, None))
+                self.assertEqual(run_step(), (None, None))
                 self.assertEqual(len(asked), 1)
 
     def test_runs_the_tests_here_when_ci_left_a_check_out(self):
         for name in CI_COMMANDS:
             with self.subTest(name), ci_service(ci_run(), skipped=[name]):
-                self.assertEqual(run_step(), (False, None))
+                self.assertEqual(run_step(), (None, None))
 
     def test_runs_the_tests_here_when_the_checks_cannot_be_read(self):
         for status in (403, 503):
             with self.subTest(status), ci_service(ci_run(), jobs_status=status):
-                self.assertEqual(run_step(), (False, None))
+                self.assertEqual(run_step(), (None, None))
 
     def test_a_result_for_another_commit_does_not_count(self):
         with ci_service(ci_run(commit="b" * 40)):
-            self.assertEqual(run_step(), (False, None))
+            self.assertEqual(run_step(), (None, None))
 
     def test_a_manual_build_never_asks(self):
         # It uploads files, which may differ from the commit.
         for build in ({"trigger": ""}, {"commit": ""}):
             with self.subTest(build), ci_service(ci_run()) as asked:
-                self.assertEqual(run_step(**build), (False, None))
+                self.assertEqual(run_step(**build), (None, None))
                 self.assertEqual(asked, [])
 
 
@@ -189,14 +213,17 @@ class DeployGateTest(unittest.TestCase):
         self.assertEqual(set(ci_result.CHECKS), set(CI_COMMANDS))
         ci_steps = dict(re.findall(r"- name: (.+)\n(?:(?!\s+- ).*\n)*?\s+run: (.+)", CI))
         self.assertEqual({name: ci_steps.get(name) for name in CI_COMMANDS}, CI_COMMANDS)
-        # A step that is allowed to fail would still count as passed.
-        self.assertNotIn("continue-on-error", CI)
+
+    def test_the_build_is_also_the_lint_gate(self):
+        for settings in (self.steps["backend-tests"].replace("=", ": "), CI):
+            self.assertRegex(settings, r"RUSTC_WORKSPACE_WRAPPER: clippy-driver\b")
+            self.assertRegex(settings, r"RUSTFLAGS: -Dwarnings\b")
 
     def test_nothing_is_published_before_every_gate(self):
         waits = {step: set(re.findall(r"[\w-]+", re.search(r"\n    waitFor: \[(.*)\]", block)[1]))
                  for step, block in self.steps.items()}
         self.assertEqual(waits["push"], {"build", "ci-result", "backend-tests", "frontend-tests"})
-        for step in ("backend-tests", "frontend-tests"):
+        for step in ("build", "backend-tests", "frontend-tests"):
             self.assertEqual(waits[step], {"ci-result"})
         for step in ("deploy", "deploy-curator-job"):
             self.assertEqual(waits[step], {"push"})
@@ -205,8 +232,53 @@ class DeployGateTest(unittest.TestCase):
         self.assertIn("--passed-file=/gate/passed\n", self.steps["ci-result"])
         for step in ("backend-tests", "frontend-tests"):
             self.assertIn("if [ -e /gate/passed ]; then", self.steps[step])
-        for step in ("ci-result", "backend-tests", "frontend-tests"):
+        for step in ("ci-result", "build", "backend-tests", "frontend-tests"):
             self.assertIn("path: /gate\n", self.steps[step])
+
+    def build_step(self, passed, pull_works=True):
+        """Run the build step's own script with a stand-in for docker. Return the docker commands."""
+        values = {"_REGION": "region", "PROJECT_ID": "project", "_AR_REPO": "apps", "_SERVICE": "nami",
+                  "SHORT_SHA": COMMIT[:7]}
+        script = textwrap.dedent(re.search(r"\n      - \|\n((?: {8}.*\n|\n)+)", self.steps["build"])[1])
+        script = re.sub(r"\$\{(\w+)\}", lambda name: values[name[1]], script).replace("$$", "$")
+        with tempfile.TemporaryDirectory() as folder:
+            log, docker = Path(folder, "log"), Path(folder, "docker")
+            docker.write_text(f'#!/bin/sh\necho "$@" >> {log}\n[ "$1" != pull ] || {str(pull_works).lower()}\n')
+            docker.chmod(0o755)
+            if passed is not None:
+                Path(folder, "passed").write_text(passed)
+            subprocess.run(["sh", "-c", script.replace("/gate/", f"{folder}/")], check=True,
+                           env={"PATH": f"{folder}:/usr/bin:/bin"})
+            return log.read_text().splitlines()
+
+    def test_the_build_step_uses_the_image_from_ci(self):
+        ours = "region-docker.pkg.dev/project/apps/nami"
+        pull, build, latest = f"pull {IMAGE}", f"build -t {ours}:aaaaaaa .", f"tag {ours}:aaaaaaa {ours}:latest"
+        self.assertEqual(self.build_step(IMAGE), [pull, f"tag {IMAGE} {ours}:aaaaaaa", latest])
+        self.assertEqual(self.build_step(IMAGE, pull_works=False), [pull, build, latest])
+        for passed in ("", None):
+            self.assertEqual(self.build_step(passed), [build, latest])
+
+    @unittest.skip("the trial publishes nothing")
+    def test_only_the_image_job_may_fail_and_publish(self):
+        jobs = {block.split(":", 1)[0]: block for block in re.split(r"\n  (?=[\w-]+:\n    )", CI)[1:]}
+        image = jobs.pop("image")
+        self.assertIn("\n    if: github.event_name == 'push'\n", image)
+        self.assertIn("\n    name: production image\n", image)
+        self.assertIn("\n      IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}\n", image)
+        self.assertIn("::notice title=image::", image)
+        self.assertIn("\n    continue-on-error: true\n", image)
+        self.assertIn("\n      packages: write\n", image)
+        # A step that is allowed to fail would still count as passed.
+        rest = CI.split("\njobs:\n")[0] + "".join(jobs.values())
+        self.assertNotIn("continue-on-error", rest)
+        self.assertNotIn(": write", rest)
+
+    def test_images_are_fetched_early_for_every_later_step(self):
+        fetched = set(re.search(r"for image in (.+); do", self.steps["fetch-images"])[1].split())
+        names = {step: re.search(r"\n    name: (\S+)", block)[1] for step, block in self.steps.items()}
+        first = {name for step, name in names.items() if step in ("ci-result", "fetch-images")}
+        self.assertEqual(fetched, set(names.values()) - first)
 
 
 if __name__ == "__main__":

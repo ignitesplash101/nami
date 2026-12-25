@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [claude/ci-trial]
   pull_request:
     branches: [main]
 
@@ -24,6 +24,11 @@ jobs:
       GOOGLE_CLOUD_PROJECT: ci-dummy-project
       VERTEX_AI_LOCATION: global
       GCS_BUCKET: ci-dummy-bucket
+      # One build is both the lint gate and the test build, as in cloudbuild.yaml.
+      RUSTC_WORKSPACE_WRAPPER: clippy-driver
+      RUSTFLAGS: -Dwarnings
+      # Panics still show file and line without debug info.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -46,9 +51,9 @@ jobs:
         working-directory: backend
         run: cargo fmt --all -- --check
 
-      - name: Clippy lint
+      - name: Clippy lint and build
         working-directory: backend
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo build --workspace --all-targets --locked
 
       - name: Cargo test
         working-directory: backend
@@ -99,8 +104,65 @@ jobs:
       - name: Enforce bundle budgets
         run: npm run bundle:check
 
+  browser:
+    name: browser tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
       - name: Install browser runtime
         run: npx playwright install --with-deps chromium firefox webkit
 
       - name: Deterministic browser suite
         run: npm run e2e
+
+  # The deployment uses this image, because its own machine needs several times
+  # as long to build one. It builds its own if this is missing, so a problem
+  # here does not fail CI.
+  image:
+    name: production image
+    if: github.event_name == 'push'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      IMAGE: localhost:5000/${{ github.repository }}:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The time limit is on the step: a job that runs out of time is cancelled,
+      # and a cancelled CI run stops the deployment.
+      - name: Build
+        timeout-minutes: 10
+        run: docker build -t "$IMAGE" .
+
+      # Signs in only now, so that nothing in the build can publish.
+      - name: Publish
+        timeout-minutes: 3
+        id: publish
+        run: |
+          docker run -d -p 5000:5000 registry:2
+          sleep 3
+          docker push "$IMAGE"
+          echo "image=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")" >> "$GITHUB_OUTPUT"
+          # ci_result.py reads this note, so that the deployment uses exactly this image.
+          echo "::notice title=image::$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+
+      - name: ${{ steps.publish.outputs.image }}
+        run: 'true'

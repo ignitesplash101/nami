@@ -10,9 +10,9 @@ substitutions:
 steps:
   # Deploy gate: a push to main must not ship unless both Rust backend and React
   # frontend test suites are green. CI runs the same checks on the same commit,
-  # so ask for its result first. If CI passed, the two test steps skip. If it
-  # finished without passing, this step stops the deployment. If there is no
-  # answer, the test steps run everything here.
+  # so ask for its result first. If CI passed, the two test steps skip and the
+  # build step uses the image from CI. If CI finished without passing, this step
+  # stops the deployment. If there is no answer, everything runs here.
   - id: ci-result
     name: python:3.12-slim
     waitFor: ['-']
@@ -23,10 +23,24 @@ steps:
       - --commit=${COMMIT_SHA}
       - --trigger=${TRIGGER_NAME}
       - --passed-file=/gate/passed
-    # Not in the workspace: the image is being built from that at the same time.
+    # Not in the workspace, which is what the image is built from.
     volumes:
       - name: gate
         path: /gate
+
+  # This machine has nothing else to do until CI ends, so it already gets the
+  # images of the later steps. If that fails, each step gets its own as usual.
+  - id: fetch-images
+    name: gcr.io/cloud-builders/docker
+    waitFor: ['-']
+    entrypoint: sh
+    args:
+      - -c
+      - |
+        for image in rust:1.100.1-slim-bookworm node:22-slim gcr.io/google.com/cloudsdktool/cloud-sdk:slim; do
+          docker pull --quiet "$$image" &
+        done
+        wait
 
   - id: backend-tests
     name: rust:1.100.1-slim-bookworm
@@ -86,19 +100,27 @@ steps:
 
   - id: build
     name: gcr.io/cloud-builders/docker
-    # Starts before the result of the tests is known, to save time. Nothing is
-    # published until they pass: see waitFor on the push step.
-    waitFor: ['-']
+    waitFor: ['ci-result']
+    volumes:
+      - name: gate
+        path: /gate
     # Builds the frontend and backend stages in parallel. Without this, the
     # engine depends on the Docker version of the build host.
     env: ['DOCKER_BUILDKIT=1']
+    entrypoint: sh
     args:
-      - build
-      - -t
-      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE}:${SHORT_SHA}
-      - -t
-      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE}:latest
-      - .
+      - -c
+      - |
+        set -e
+        image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE}
+        # The file names the image that CI built, on a machine that is several
+        # times faster than this one. Without a name, build it here.
+        if [ -s /gate/passed ] && docker pull "$$(cat /gate/passed)"; then
+          docker tag "$$(cat /gate/passed)" "$$image:${SHORT_SHA}"
+        else
+          docker build -t "$$image:${SHORT_SHA}" .
+        fi
+        docker tag "$$image:${SHORT_SHA}" "$$image:latest"
 
   - id: push
     name: gcr.io/cloud-builders/docker
