@@ -982,7 +982,7 @@ pub struct SavePortfolioRequest {
     #[serde(default)]
     pub owner_label: Option<String>,
     #[serde(default)]
-    pub holdings_mode: PortfolioHoldingsMode,
+    pub holdings_mode: Option<PortfolioHoldingsMode>,
     #[serde(default)]
     pub holdings: IndexMap<String, f64>,
     #[serde(default)]

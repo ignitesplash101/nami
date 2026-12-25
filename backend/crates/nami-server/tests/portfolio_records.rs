@@ -96,6 +96,13 @@ impl Client {
     async fn value(&self, selector: Value) -> Value {
         self.post("/api/valuation/mtm", selector).await
     }
+
+    /// The stored book with this name, if one was saved.
+    async fn book(&self, name: &str) -> Option<Value> {
+        let (_, listed) = self.send(Method::GET, "/api/portfolios", Value::Null).await;
+        let books = listed.as_array().unwrap_or_else(|| panic!("{listed}"));
+        books.iter().find(|b| b["name"] == json!(name)).cloned()
+    }
 }
 
 fn close(a: &Value, b: f64) {
@@ -105,6 +112,10 @@ fn close(a: &Value, b: f64) {
 
 fn shares(id: &str, ticker: &str, quantity: f64) -> Value {
     json!({"position_id": id, "ticker": ticker, "quantity": quantity})
+}
+
+fn weight(id: &str, ticker: &str, weight: f64) -> Value {
+    json!({"position_id": id, "ticker": ticker, "quantity": weight, "input_mode": "weight"})
 }
 
 #[tokio::test]
@@ -125,6 +136,160 @@ async fn a_book_sent_as_positions_lists_its_holdings() {
         .unwrap_or_else(|| panic!("{listed}"));
     close(&book["position_quantities"]["AAPL"], 10.0);
     close(&book["position_quantities"]["MSFT"], 4.0);
+}
+
+#[tokio::test]
+async fn share_counts_sent_without_a_mode_are_saved_as_shares() {
+    let c = Client::new().await;
+    let counts = json!({"AAPL": 10.0, "MSFT": 4.0});
+    c.post(
+        "/api/portfolios",
+        json!({"name": "Web", "position_quantities": counts}),
+    )
+    .await;
+    c.tool(
+        "create_portfolio",
+        json!({"name": "Tool", "position_quantities": counts}),
+    )
+    .await
+    .unwrap();
+    for name in ["Web", "Tool"] {
+        let book = c.book(name).await.unwrap();
+        assert_eq!(book["holdings_mode"], "shares", "{book}");
+        assert_eq!(book["position_quantities"], counts, "{book}");
+    }
+}
+
+#[tokio::test]
+async fn share_counts_sent_to_a_weights_book_make_it_a_share_book() {
+    let c = Client::new().await;
+    let counts = json!({"AAPL": 10.0});
+    let mut ids = Vec::new();
+    for name in ["Web", "Tool"] {
+        let body = json!({"name": name, "holdings": {"SPY": 1.0}});
+        let saved = c.post("/api/portfolios", body).await;
+        ids.push(saved["id"].as_str().unwrap().to_string());
+    }
+    let (status, reply) = c
+        .send(
+            Method::PATCH,
+            &format!("/api/portfolios/{}", ids[0]),
+            json!({"position_quantities": counts}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    c.tool(
+        "update_portfolio",
+        json!({"portfolio_id": ids[1], "position_quantities": counts}),
+    )
+    .await
+    .unwrap();
+    for name in ["Web", "Tool"] {
+        let book = c.book(name).await.unwrap();
+        assert_eq!(book["holdings_mode"], "shares", "{book}");
+        assert_eq!(book["position_quantities"], counts, "{book}");
+    }
+}
+
+#[tokio::test]
+async fn share_counts_a_book_cannot_store_are_refused() {
+    let c = Client::new().await;
+    let sent = json!({
+        "name": "Refused",
+        "holdings_mode": "weights",
+        "position_quantities": {"AAPL": 10.0}
+    });
+    let (status, reply) = c.send(Method::POST, "/api/portfolios", sent.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(reply.to_string().contains("position_quantities"), "{reply}");
+    let error = c.tool("create_portfolio", sent).await.unwrap_err();
+    assert!(error.contains("position_quantities"), "{error}");
+    assert_eq!(c.book("Refused").await, None);
+
+    let body = json!({"name": "Positions", "positions": [weight("a", "SPY", 1.0)]});
+    let saved = c.post("/api/portfolios", body).await;
+    let (status, reply) = c
+        .send(
+            Method::PATCH,
+            &format!("/api/portfolios/{}", saved["id"].as_str().unwrap()),
+            json!({"position_quantities": {"AAPL": 10.0}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+}
+
+#[tokio::test]
+async fn a_share_book_keeps_its_counts_until_weights_are_sent() {
+    let c = Client::new().await;
+    let counts = json!({"AAPL": 10.0});
+    let saved = c
+        .post(
+            "/api/portfolios",
+            json!({"name": "Shares", "holdings_mode": "shares", "position_quantities": counts}),
+        )
+        .await;
+    let uri = format!("/api/portfolios/{}", saved["id"].as_str().unwrap());
+    for change in [
+        json!({"holdings_mode": "weights"}),
+        json!({"holdings_mode": "weights", "position_quantities": {"AAPL": 12.0}}),
+    ] {
+        let (status, reply) = c.send(Method::PATCH, &uri, change).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    }
+    let book = c.book("Shares").await.unwrap();
+    assert_eq!(book["holdings_mode"], "shares", "{book}");
+    assert_eq!(book["position_quantities"], counts, "{book}");
+
+    let (status, reply) = c
+        .send(
+            Method::PATCH,
+            &uri,
+            json!({"holdings_mode": "weights", "holdings": {"SPY": 1.0}, "position_quantities": null}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["holdings_mode"], "weights", "{reply}");
+    assert_eq!(reply["holdings"], json!({"SPY": 1.0}), "{reply}");
+}
+
+#[tokio::test]
+async fn weight_positions_can_replace_a_share_book() {
+    let c = Client::new().await;
+    let id = c.save("Shares", json!([shares("a", "AAPL", 10.0)])).await;
+    let (status, reply) = c
+        .send(
+            Method::PATCH,
+            &format!("/api/portfolios/{id}"),
+            json!({"holdings_mode": "weights", "positions": [weight("a", "SPY", 1.0)]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["positions"][0]["ticker"], "SPY", "{reply}");
+}
+
+#[tokio::test]
+async fn requests_without_amounts_still_work() {
+    let c = Client::new().await;
+    for blank in [
+        json!({"name": "Blank"}),
+        json!({"name": "Blank", "holdings_mode": "weights", "holdings": {}, "position_quantities": null}),
+        json!({"name": "Blank", "holdings_mode": "weights", "position_quantities": {}}),
+    ] {
+        let saved = c.post("/api/portfolios", blank).await;
+        assert_eq!(saved["holdings_mode"], "weights", "{saved}");
+        assert_eq!(saved["holdings"], json!({}), "{saved}");
+    }
+    let id = c.save("Shares", json!([shares("a", "AAPL", 10.0)])).await;
+    let (status, reply) = c
+        .send(
+            Method::PATCH,
+            &format!("/api/portfolios/{id}"),
+            json!({"is_default": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["holdings_mode"], "shares", "{reply}");
+    close(&reply["position_quantities"]["AAPL"], 10.0);
 }
 
 #[tokio::test]

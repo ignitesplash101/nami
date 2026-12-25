@@ -1671,7 +1671,11 @@ fn tool_definitions() -> Vec<Value> {
                     "portfolio_id": { "type": "string", "description": "Saved portfolio ID to update." },
                     "name": { "type": "string" },
                     "description": { "type": "string" },
-                    "holdings_mode": { "type": "string", "enum": ["weights", "shares"] },
+                    "holdings_mode": {
+                        "type": "string",
+                        "enum": ["weights", "shares"],
+                        "description": "Auto-inferred as 'shares' if position_quantities is given. Switching to 'weights' needs holdings."
+                    },
                     "holdings": {
                         "type": "object",
                         "additionalProperties": { "type": "number" }
@@ -3260,16 +3264,9 @@ async fn tool_create_portfolio(
     let owner_label = opt_str(args, "owner_label").map(str::to_string);
     let holdings = opt_f64_map(args, "holdings")?.unwrap_or_default();
     let position_quantities = opt_f64_map(args, "position_quantities")?;
-    let holdings_mode = match opt_str(args, "holdings_mode") {
-        Some(raw) => parse_holdings_mode(raw)?,
-        None => {
-            if position_quantities.as_ref().is_some_and(|m| !m.is_empty()) {
-                PortfolioHoldingsMode::Shares
-            } else {
-                PortfolioHoldingsMode::Weights
-            }
-        }
-    };
+    let holdings_mode = opt_str(args, "holdings_mode")
+        .map(parse_holdings_mode)
+        .transpose()?;
     let benchmark = opt_str(args, "benchmark").map(str::to_string);
     let default_nav = opt_f64(args, "default_nav")?;
     let reporting_currency = opt_str(args, "reporting_currency").map(str::to_string);
@@ -4574,7 +4571,7 @@ async fn tool_optimize_portfolio(
                     resp.as_of
                 ),
                 owner_label: None,
-                holdings_mode: PortfolioHoldingsMode::Weights,
+                holdings_mode: Some(PortfolioHoldingsMode::Weights),
                 holdings: resp.optimized.holdings.clone(),
                 position_quantities: None,
                 positions: Vec::new(),
