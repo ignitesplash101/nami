@@ -221,14 +221,19 @@ enum NamedBook {
     Saved,
 }
 
-fn named_book(args: &Map<String, Value>) -> NamedBook {
-    let sent = |key: &str| match args.get(key) {
+/// Whether an argument carries a value; an empty text, list or object counts as left out.
+pub(crate) fn was_sent(args: &Map<String, Value>, key: &str) -> bool {
+    match args.get(key) {
         None | Some(Value::Null) => false,
         Some(Value::String(s)) => !s.trim().is_empty(),
         Some(Value::Array(items)) => !items.is_empty(),
         Some(Value::Object(fields)) => !fields.is_empty(),
         Some(_) => true,
-    };
+    }
+}
+
+fn named_book(args: &Map<String, Value>) -> NamedBook {
+    let sent = |key: &str| was_sent(args, key);
     let nested = ["selector", "selectors"]
         .into_iter()
         .flat_map(|key| match args.get(key) {

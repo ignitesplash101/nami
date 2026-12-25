@@ -5681,7 +5681,11 @@ pub async fn propose_goal_allocation(
             || sel.dynamic_group_id.is_some()
             || !sel.portfolio_ids.is_empty()
             || sel.tag_filter.is_some()
-            || !sel.position_ids.is_empty();
+            || !sel.position_ids.is_empty()
+            || match sel.portfolio_key.as_deref() {
+                Some(key) => key.starts_with("saved:") || key.starts_with("group:"),
+                None => sel.portfolio_name.is_some() && sel.portfolio_holdings.is_none(),
+            };
         let opt_req = PortfolioOptimizeRequest {
             saved_portfolio_id: sel.portfolio_id.clone(),
             group_id: sel.group_id.clone(),

@@ -36,6 +36,7 @@ use crate::analysis_service::{
     BranchCellOutcome, CreateAnalysisRunInput, MultiMarketSizeTestInput, ResolveComparisonInput,
     DEFAULT_ANALYSIS_OWNER,
 };
+use crate::mcp_wealth::was_sent;
 use crate::state::AppState;
 
 pub const MCP_APP_CHART_URI: &str = "ui://nami/analysis-chart.html";
@@ -846,7 +847,15 @@ fn selector_from_args(args: &Value) -> Result<Option<UnifiedPortfolioSelector>, 
         .get("dynamic_group_id")
         .and_then(Value::as_str)
         .map(str::to_string);
-    if pid.is_none() && gid.is_none() && dgid.is_none() {
+    // Next to a sample or inline book a name is only a label.
+    let sent = |key| args.as_object().is_some_and(|sent| was_sent(sent, key));
+    let name = args
+        .get("portfolio_name")
+        .and_then(Value::as_str)
+        .filter(|_| pid.is_none() && gid.is_none() && dgid.is_none() && sent("portfolio_name"))
+        .filter(|_| !sent("portfolio_key") && !sent("portfolio_holdings"))
+        .map(str::to_string);
+    if pid.is_none() && gid.is_none() && dgid.is_none() && name.is_none() {
         return Ok(None);
     }
     let as_of = parse_as_of_date(args)?;
@@ -854,6 +863,7 @@ fn selector_from_args(args: &Value) -> Result<Option<UnifiedPortfolioSelector>, 
         portfolio_id: pid,
         group_id: gid,
         dynamic_group_id: dgid,
+        portfolio_name: name,
         reporting_currency: args
             .get("reporting_currency")
             .and_then(Value::as_str)

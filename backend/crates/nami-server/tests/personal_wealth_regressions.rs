@@ -855,6 +855,31 @@ async fn an_allocation_proposal_does_not_invent_goal_progress() {
 }
 
 #[tokio::test]
+async fn an_allocation_proposal_does_not_depend_on_how_the_portfolio_is_chosen() {
+    let hh = Household::new().await;
+    hh.account("bank", "bank_cash", 90_000_000.0, json!({}))
+        .await;
+    let book = json!({"name": "Mine", "holdings_mode": "shares", "reporting_currency": "USD",
+        "position_quantities": {"SPY": 30.0, "MSFT": 30.0, "SHY": 30.0}});
+    let (status, saved) = hh.send(Method::POST, "portfolios", book).await;
+    assert!(status.is_success(), "{status} {saved}");
+    let id = saved["id"].as_str().unwrap();
+    let mut proposals = Vec::new();
+    for selector in [
+        json!({"portfolio_id": id}),
+        json!({"portfolio_name": "mine"}),
+        json!({"portfolio_key": format!("saved:{id}")}),
+    ] {
+        let body = json!({"reporting_currency": "JPY", "selector": selector, "save_run": false});
+        let result = hh.post("optimize-allocation", body).await["result"].take();
+        assert_eq!(result["upstream_optimizer_used"], true, "{result}");
+        proposals.push(result["proposed_candidates"].clone());
+    }
+    assert_eq!(proposals[1], proposals[0]);
+    assert_eq!(proposals[2], proposals[0]);
+}
+
+#[tokio::test]
 async fn household_tools_refuse_fields_views_and_actions_they_do_not_know() {
     let home = Household::new().await;
     let token = mint_oauth_token_with_scope(&home.app, PASSCODE, "nami:admin").await;

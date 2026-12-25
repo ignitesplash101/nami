@@ -272,6 +272,7 @@ fn selector_identifies_book(sel: &UnifiedPortfolioSelector) -> bool {
         || !sel.position_ids.is_empty()
         || sel.snapshot_id.is_some()
         || sel.portfolio_key.is_some()
+        || sel.portfolio_name.is_some()
         || sel.portfolio_holdings.is_some()
 }
 

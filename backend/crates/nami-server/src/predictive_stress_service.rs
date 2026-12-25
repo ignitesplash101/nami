@@ -1007,12 +1007,12 @@ async fn execute_simulation_run_inner(
             primary_val_manifest = val.run_manifest.clone();
         }
 
-        let book_id = sel
+        let chosen = &resolved.selector;
+        let book_id = chosen
             .group_id
             .clone()
-            .or(sel.dynamic_group_id.clone())
-            .or(sel.portfolio_id.clone())
-            .or(sel.portfolio_key.clone())
+            .or(chosen.portfolio_id.clone())
+            .or(chosen.portfolio_key.clone())
             .unwrap_or_else(|| format!("book_{}", bi + 1));
 
         let mut sim_positions = Vec::with_capacity(val.positions.len());

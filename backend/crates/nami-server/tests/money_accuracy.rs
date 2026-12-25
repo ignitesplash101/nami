@@ -1408,6 +1408,389 @@ async fn a_deposit_in_one_member_does_not_hide_purchases_in_another() {
     );
 }
 
+/// Two saved portfolios of ten and ninety shares, both also valued on October 1, and a group of
+/// the first one. Only the first one had a deposit.
+async fn books_and_group(c: &Client) -> (String, String) {
+    let (mine, snapshots) = book_with_history(c, "Mine").await;
+    c.post(
+        &snapshots,
+        snapshot_of("2026-11-02", json!([deposit(100.0)])),
+    )
+    .await;
+    let other = json!({"position_quantities": {"AAPL": 90.0, "MSFT": 90.0}});
+    c.save("Other", other).await;
+    let group = group_of(c, json!({"member_portfolio_ids": [mine]})).await;
+    value_group(c, &group, "2026-10-01", &[&mine]).await;
+    (mine, group)
+}
+
+/// The ID of a portfolio and of a group, each with the other ways to choose the same one.
+fn choices(book: &str, group: &str) -> [(Value, Vec<Value>); 2] {
+    [
+        (
+            json!({"portfolio_id": book}),
+            vec![
+                json!({"portfolio_name": " mine "}),
+                json!({"portfolio_key": format!("saved:{book}")}),
+                json!({"portfolio_id": format!(" {book} ")}),
+            ],
+        ),
+        (
+            json!({"group_id": group}),
+            vec![
+                json!({"portfolio_name": "household"}),
+                json!({"portfolio_key": format!("group:{group}")}),
+                json!({"dynamic_group_id": group}),
+            ],
+        ),
+    ]
+}
+
+fn with(mut choice: Value, more: &Value) -> Value {
+    choice
+        .as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    choice
+}
+
+async fn connector(c: &Client) -> String {
+    let scopes = "portfolio:read portfolio:write market:read analytics:run optimize:run";
+    mint_oauth_token_with_scope(&c.app, PASSCODE, scopes).await
+}
+
+#[tokio::test]
+async fn returns_do_not_depend_on_how_the_portfolio_is_chosen() {
+    let c = Client::new().await;
+    let (mine, group) = books_and_group(&c).await;
+    let token = connector(&c).await;
+    for (by_id, others) in choices(&mine, &group) {
+        let expected = figures(&c.post("/api/performance", by_id).await);
+        close(num(&expected[0]), 100.0);
+        assert!(expected[2].is_number(), "{expected}");
+        for choice in others {
+            let web = c.post("/api/performance", choice.clone()).await;
+            assert_eq!(figures(&web), expected, "{choice}");
+            let tool = "get_performance_analytics";
+            let reply = mcp_call(&c.app, &token, tool, choice.clone()).await;
+            assert_eq!(figures(&reply["structuredContent"]), expected, "{choice}");
+        }
+    }
+    let make_default = json!({"is_default": true});
+    let uri = format!("/api/portfolios/{mine}");
+    c.send(Method::PATCH, &uri, make_default).await;
+    let default = figures(&c.post("/api/performance", json!({})).await);
+    assert_eq!(default, returns(&c, &mine).await);
+}
+
+#[tokio::test]
+async fn a_filter_applies_to_the_portfolio_named_with_it() {
+    let c = Client::new().await;
+    let (mine, group) = books_and_group(&c).await;
+    let token = connector(&c).await;
+    let filter = json!({"tag_filter": {"op": "ticker_in", "values": ["AAPL"]}});
+    for (by_id, others) in choices(&mine, &group) {
+        let part = c.post("/api/valuation/mtm", with(by_id, &filter)).await["nav"].clone();
+        for choice in others {
+            let named = with(choice, &filter);
+            let valued = c.post("/api/valuation/mtm", named.clone()).await;
+            assert_eq!(valued["nav"], part, "{named}");
+        }
+    }
+
+    let held = c
+        .post("/api/valuation/mtm", json!({"portfolio_id": mine}))
+        .await;
+    let position = json!({"portfolio_name": "Mine",
+        "position_ids": [held["positions"][0]["position_id"]]});
+    let valued = c.post("/api/valuation/mtm", position).await;
+    assert_eq!(valued["nav"], held["nav"]);
+
+    // Amounts of every portfolio under the name of one are worse than no answer.
+    let unknown = with(json!({"portfolio_name": "Mien"}), &filter);
+    let (status, reply) = c
+        .send(Method::POST, "/api/valuation/mtm", unknown.clone())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    let reply = mcp_call(&c.app, &token, "run_stress_pack", unknown).await;
+    assert_eq!(reply["isError"], json!(true), "{reply}");
+}
+
+#[tokio::test]
+async fn part_of_a_portfolio_is_not_compared_with_the_value_of_all_of_it() {
+    let c = Client::new().await;
+    let shares = json!({"AAPL": 10.0, "MSFT": 10.0});
+    let book = c.save("Mine", json!({"position_quantities": shares})).await;
+    let mut snapshot = snapshot_of("2026-10-01", json!([]));
+    snapshot["position_quantities"] = shares;
+    c.post(&format!("/api/portfolios/{book}/snapshots"), snapshot)
+        .await;
+    let group = group_of(&c, json!({"member_portfolio_ids": [book]})).await;
+    value_group(&c, &group, "2026-10-01", &[&book]).await;
+    let held = c
+        .post("/api/valuation/mtm", json!({"portfolio_id": book}))
+        .await;
+    let first = held["positions"][0]["position_id"].clone();
+    for part in [
+        json!({"tag_filter": {"op": "ticker_in", "values": ["AAPL"]}}),
+        json!({"position_ids": [first]}),
+    ] {
+        for (by_id, others) in choices(&book, &group) {
+            for choice in others.into_iter().chain([by_id]) {
+                let chosen = with(choice, &part);
+                let of_part = c.post("/api/performance", chosen.clone()).await;
+                assert_eq!(of_part["twr_total"], Value::Null, "{chosen}");
+                assert_eq!(of_part["history_provenance"], "insufficient_history");
+                let notes = of_part["prerequisites"].to_string();
+                assert!(notes.contains("the whole portfolio"), "{chosen}: {notes}");
+            }
+        }
+    }
+}
+
+/// The parts of a result that differ from run to run without meaning anything.
+fn without_run_details(mut result: Value) -> Value {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                fields.retain(|k, _| {
+                    let own = ["portfolio_key", "id", "job_id", "runtime_ms", "compute_ms"];
+                    !own.contains(&k.as_str()) && !k.ends_with("_at") && !k.ends_with("timestamp")
+                });
+                fields.values_mut().for_each(strip);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    strip(&mut result);
+    result
+}
+
+#[tokio::test]
+async fn the_optimizer_and_the_forecast_know_a_portfolio_chosen_by_name() {
+    let c = Client::new().await;
+    let (mine, group) = books_and_group(&c).await;
+    let token = connector(&c).await;
+    let weights = json!({"name": "Weights", "holdings": {"AAPL": 0.5, "MSFT": 0.5},
+        "default_nav": 50000.0});
+    let weights = c.post("/api/portfolios", weights).await["id"].clone();
+    let by_weights = (
+        json!({"portfolio_id": weights}),
+        vec![
+            json!({"portfolio_name": "weights"}),
+            json!({"portfolio_key": format!("saved:{}", weights.as_str().unwrap())}),
+        ],
+    );
+    let goal = json!({"goal": "min_volatility", "max_weight": 1.0});
+    let optimize = |choice: &Value| {
+        let mut body = with(choice.clone(), &goal);
+        body["share_rounding_mode"] = json!("integer");
+        if let Some(id) = body.as_object_mut().unwrap().remove("portfolio_id") {
+            body["saved_portfolio_id"] = id;
+        }
+        c.post("/api/portfolios/optimize", body)
+    };
+    let forecast = |choice: &Value| {
+        let body = json!({"selector": choice, "num_paths": 2000});
+        c.post("/api/predictive-stress/baseline", body)
+    };
+    for (by_id, others) in choices(&mine, &group).into_iter().chain([by_weights]) {
+        let plan = without_run_details(optimize(&by_id).await);
+        assert!(plan["executable_plan"].is_object(), "{plan}");
+        let loss = without_run_details(forecast(&by_id).await);
+        for choice in others {
+            let named = without_run_details(optimize(&choice).await);
+            assert_eq!(named, plan, "{choice}");
+            assert_eq!(
+                without_run_details(forecast(&choice).await),
+                loss,
+                "{choice}"
+            );
+        }
+    }
+
+    // On its own a name reaches the same calculation in the connector, share plan included.
+    for (id, name) in [(json!(mine), "mine"), (weights, "Weights")] {
+        let [by_id, by_name] = [json!({"portfolio_id": id}), json!({"portfolio_name": name})];
+        let run =
+            |choice: Value| mcp_call(&c.app, &token, "optimize_portfolio", with(choice, &goal));
+        let plan = without_run_details(run(by_id).await["structuredContent"].clone());
+        assert!(plan["executable_plan"].is_object(), "{plan}");
+        let named = without_run_details(run(by_name).await["structuredContent"].clone());
+        assert_eq!(named, plan, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_saved_analysis_follows_the_portfolio_it_was_made_for() {
+    let c = Client::new().await;
+    let (mine, group) = books_and_group(&c).await;
+    let refresh = |run: &Value| {
+        let body = json!({"run_id": run["run_id"], "mode": "refresh"});
+        c.post("/api/analysis/rerun", body)
+    };
+    for (_, others) in choices(&mine, &group) {
+        for choice in others {
+            let body = json!({"selector": choice, "scenario_key": "ai_capex_unwind"});
+            let run = c.post("/api/analysis/runs", body).await;
+            let before = num(&run["nav_reporting"]);
+
+            // Runs saved before the ID was kept only carry the name.
+            let id = run["run_id"].as_str().unwrap();
+            let owner = run["owner_id"].as_str().unwrap();
+            let mut old = c.store.get_analysis_run(owner, id).await.unwrap().unwrap();
+            old.run_id = format!("{id}_old");
+            old.selector = serde_json::from_value(choice.clone()).unwrap();
+            c.store.save_analysis_run(&old).await.unwrap();
+
+            let uri = format!("/api/portfolios/{mine}");
+            let double = json!({"position_quantities": {"AAPL": 20.0}});
+            c.send(Method::PATCH, &uri, double).await;
+            let old = refresh(&json!({"run_id": old.run_id})).await;
+            close(num(&old["run"]["nav_reporting"]), 2.0 * before);
+
+            for (name, path) in [("Renamed", &uri), ("New", &format!("/api/groups/{group}"))] {
+                c.send(Method::PATCH, path, json!({"name": name})).await;
+            }
+            let refreshed = refresh(&run).await;
+            close(num(&refreshed["run"]["nav_reporting"]), 2.0 * before);
+            assert_eq!(refreshed["run"]["warnings"], json!([]), "{choice}");
+
+            let undo = json!({"name": "Mine", "position_quantities": {"AAPL": 10.0}});
+            c.send(Method::PATCH, &uri, undo).await;
+            let path = format!("/api/groups/{group}");
+            c.send(Method::PATCH, &path, json!({"name": "Household"}))
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_connector_finds_a_named_portfolio_or_says_that_it_cannot() {
+    let c = Client::new().await;
+    let (mine, _) = books_and_group(&c).await;
+    let token = connector(&c).await;
+    let call = |tool: &'static str, args: Value| {
+        let (app, token) = (&c.app, &token);
+        async move { mcp_call(app, token, tool, args).await }
+    };
+    let simulate = |book: Value| {
+        let settings = json!({"num_paths": 1000, "seed": 1, "horizon_weeks": 4});
+        call("run_monte_carlo", with(book, &settings))
+    };
+    // Part of a name is enough when only one portfolio has it.
+    for (name, same) in [
+        ("mine", json!({"portfolio_id": mine})),
+        ("min", json!({"portfolio_id": mine})),
+        ("us_tech_growth", json!({"portfolio_key": "us_tech_growth"})),
+    ] {
+        let named = simulate(json!({"portfolio_name": name})).await;
+        assert_eq!(named["isError"], json!(false), "{named}");
+        let expected = simulate(same).await;
+        assert_eq!(
+            named["structuredContent"]["distribution"],
+            expected["structuredContent"]["distribution"],
+            "{name}"
+        );
+    }
+    for unknown in ["Mien", "Household"] {
+        let reply = simulate(json!({"portfolio_name": unknown})).await;
+        assert_eq!(reply["isError"], json!(true), "{unknown}: {reply}");
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(unknown), "{text}");
+    }
+
+    let saved = c.get(&format!("/api/portfolios/{mine}/snapshots")).await;
+    let past = json!({"portfolio_name": "min", "snapshot_id": saved[0]["id"]});
+    let profile = call("profile_portfolio", past).await;
+    let key = &profile["structuredContent"]["portfolio_key"];
+    assert_eq!(key, &json!(format!("saved:{mine}")), "{profile}");
+
+    let ask = json!({"portfolio_name": "Mine", "prompt": "What if SPY drops 20%?"});
+    let answer = call("ask_analysis", ask).await;
+    assert_eq!(answer["isError"], json!(false), "{answer}");
+    let label = &answer["structuredContent"]["scope_label"];
+    assert_eq!(label, "Mine", "{answer}");
+}
+
+#[tokio::test]
+async fn a_name_that_fits_two_portfolios_is_refused_with_their_ids() {
+    let c = Client::new().await;
+    let shares = json!({"position_quantities": {"AAPL": 10.0}});
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(c.save("Mine", shares.clone()).await);
+    }
+    let household = c.save("Household", shares).await;
+    let group = group_of(&c, json!({"member_portfolio_ids": [household]})).await;
+    let token = connector(&c).await;
+    for (name, matches) in [("mine", ids.clone()), ("Household", vec![household, group])] {
+        let choice = json!({"portfolio_name": name});
+        let valued = c.send(Method::POST, "/api/valuation/mtm", choice.clone());
+        let (status, reply) = valued.await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        for id in matches {
+            assert!(reply.to_string().contains(&id), "{reply}");
+        }
+    }
+    let mine = json!({"portfolio_name": "Mine"});
+    let reply = mcp_call(&c.app, &token, "run_stress_pack", mine.clone()).await;
+    assert_eq!(reply["isError"], json!(true), "{reply}");
+
+    // An archived namesake is out of the way.
+    let uri = format!("/api/portfolios/saved/{}/archive", ids[0]);
+    c.send(Method::POST, &uri, json!({})).await;
+    let valued = c.post("/api/valuation/mtm", mine.clone()).await;
+    assert_eq!(valued["member_portfolio_ids"], json!([ids[1]]), "{valued}");
+    let reply = mcp_call(&c.app, &token, "run_stress_pack", mine).await;
+    assert_eq!(reply["isError"], json!(false), "{reply}");
+}
+
+#[tokio::test]
+async fn empty_choices_count_as_not_sent() {
+    let c = Client::new().await;
+    let (mine, _) = books_and_group(&c).await;
+    let token = connector(&c).await;
+    let blank = json!({"portfolio_name": "Mine", "portfolio_key": "", "portfolio_ids": []});
+    let profile = mcp_call(&c.app, &token, "profile_portfolio", blank).await;
+    let key = &profile["structuredContent"]["portfolio_key"];
+    assert_eq!(key, &json!(format!("saved:{mine}")), "{profile}");
+
+    // An empty name must not turn into the default portfolio.
+    let uri = format!("/api/portfolios/{mine}");
+    c.send(Method::PATCH, &uri, json!({"is_default": true}))
+        .await;
+    let ask = json!({"portfolio_name": " ", "prompt": "What if SPY drops 20%?"});
+    let answer = mcp_call(&c.app, &token, "ask_analysis", ask).await;
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+}
+
+#[tokio::test]
+async fn a_name_next_to_a_sample_does_not_open_a_saved_portfolio() {
+    let c = Client::new().await;
+    books_and_group(&c).await;
+    let token = mint_oauth_token_with_scope(&c.app, PASSCODE, "analytics:run optimize:run").await;
+    let sample = json!({"portfolio_key": "us_tech_growth"});
+    for (tool, settings) in [
+        ("profile_portfolio", json!({})),
+        ("run_stress_pack", json!({})),
+        (
+            "run_monte_carlo",
+            json!({"num_paths": 1000, "horizon_weeks": 4}),
+        ),
+        ("optimize_portfolio", json!({"include_frontier": false})),
+    ] {
+        let run = |choice: Value| async {
+            let reply = mcp_call(&c.app, &token, tool, with(choice, &settings)).await;
+            assert_eq!(reply["isError"], json!(false), "{tool}: {reply}");
+            without_run_details(reply["structuredContent"].clone())
+        };
+        let labelled = run(with(sample.clone(), &json!({"portfolio_name": "Mine"}))).await;
+        assert_eq!(labelled, run(sample.clone()).await, "{tool}");
+    }
+}
+
 #[tokio::test]
 async fn the_connector_asks_whether_a_snapshot_is_a_correction() {
     let c = Client::new().await;

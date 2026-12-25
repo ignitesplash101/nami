@@ -133,7 +133,7 @@ pub(super) async fn create_analysis_run_with_lineage(
         }
         (
             resolved.scope_label,
-            eff_sel,
+            resolved.selector,
             pos_vec,
             risk_pf,
             Some(val.modeled_capital()),

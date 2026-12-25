@@ -2443,44 +2443,37 @@ struct McpResolvedPortfolio {
     benchmark: Option<String>,
 }
 
-async fn find_saved_portfolio_id_by_name(
+/// The saved portfolio that `args` choose by ID, key or name. A name next to another choice is only
+/// a label: `named_book` lets a sample or inline book through without access to the saved ones.
+async fn saved_portfolio_id(
     state: &AppState,
-    name: &str,
+    args: &Map<String, Value>,
 ) -> Result<Option<String>, String> {
-    let target = name.trim().to_ascii_lowercase();
-    if target.is_empty() {
-        return Ok(None);
+    let by_id = opt_str(args, "portfolio_id")
+        .or_else(|| opt_str(args, "saved_portfolio_id"))
+        .map(|s| s.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX).unwrap_or(s))
+        .or_else(|| {
+            opt_str(args, "portfolio_key").and_then(|k| k.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX))
+        });
+    if by_id.is_some() {
+        return Ok(by_id.map(str::to_string));
     }
-    let saved = state
-        .store
-        .list_portfolios()
-        .await
-        .map_err(|e| api_error_text(map_store_error(e)))?;
-
-    if let Some(exact) = saved
-        .iter()
-        .find(|p| p.name.trim().to_ascii_lowercase() == target)
-    {
-        return Ok(Some(exact.id.clone()));
+    let chosen_otherwise = [
+        "group_id",
+        "dynamic_group_id",
+        "portfolio_ids",
+        "portfolio_key",
+        "portfolio_holdings",
+        "position_quantities",
+    ]
+    .iter()
+    .any(|key| crate::mcp_wealth::was_sent(args, key));
+    match opt_str(args, "portfolio_name").filter(|_| !chosen_otherwise) {
+        Some(name) => crate::wealth_service::find_saved_portfolio_id_by_name(state, name)
+            .await
+            .map_err(api_error_text),
+        None => Ok(None),
     }
-    let partial: Vec<&SavedPortfolioRecord> = saved
-        .iter()
-        .filter(|p| p.name.trim().to_ascii_lowercase().contains(&target))
-        .collect();
-    if partial.len() == 1 {
-        return Ok(Some(partial[0].id.clone()));
-    }
-    if partial.len() > 1 {
-        let names: Vec<String> = partial
-            .iter()
-            .map(|p| format!("'{}' (id={})", p.name, p.id))
-            .collect();
-        return Err(format!(
-            "Ambiguous portfolio_name '{name}'. Matching saved portfolios: {}. Pass portfolio_id instead.",
-            names.join(", ")
-        ));
-    }
-    Ok(None)
 }
 
 async fn resolve_mcp_portfolio_full(
@@ -2488,20 +2481,7 @@ async fn resolve_mcp_portfolio_full(
     args: &Map<String, Value>,
 ) -> Result<McpResolvedPortfolio, String> {
     let excludes_proxies = opt_bool(args, "include_proxies") == Some(false);
-    let has_inline_book =
-        args.contains_key("portfolio_holdings") || args.contains_key("position_quantities");
-    let mut raw_id = opt_str(args, "portfolio_id")
-        .or_else(|| opt_str(args, "saved_portfolio_id"))
-        .map(|s| s.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX).unwrap_or(s))
-        .or_else(|| {
-            opt_str(args, "portfolio_key").and_then(|k| k.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX))
-        })
-        .map(str::to_string);
-    if raw_id.is_none() && excludes_proxies && !has_inline_book {
-        if let Some(name) = opt_str(args, "portfolio_name") {
-            raw_id = find_saved_portfolio_id_by_name(state, name).await?;
-        }
-    }
+    let raw_id = saved_portfolio_id(state, args).await?;
     let raw_id = raw_id.as_deref();
 
     let inline_holdings = opt_f64_map(args, "portfolio_holdings")?;
@@ -2566,11 +2546,11 @@ async fn resolve_mcp_portfolio_full(
         let portfolio =
             crate::wealth_service::risk_portfolio_from_valuation(&val, benchmark.clone())
                 .map_err(api_error_text)?;
-        let key = sel
+        let chosen = resolved.selector;
+        let key = chosen
             .group_id
-            .or(sel.dynamic_group_id)
             .map(|g| format!("group:{g}"))
-            .or_else(|| sel.portfolio_id.map(|p| format!("saved:{p}")))
+            .or_else(|| chosen.portfolio_id.map(|p| format!("saved:{p}")))
             .unwrap_or_else(|| "group:dynamic".to_string());
         return Ok(McpResolvedPortfolio {
             portfolio,
@@ -2652,21 +2632,8 @@ async fn resolve_mcp_portfolio_full(
         });
     }
 
-    if let Some(name) = opt_str(args, "portfolio_name") {
-        if let Some(saved_id) = find_saved_portfolio_id_by_name(state, name).await? {
-            let saved = resolve_saved_portfolio(state, &saved_id)
-                .await
-                .map_err(api_error_text)?;
-            let benchmark = explicit_benchmark.or_else(|| saved.portfolio.benchmark.clone());
-            return Ok(McpResolvedPortfolio {
-                portfolio: saved.portfolio,
-                portfolio_key: saved.portfolio_key,
-                quantities: saved.position_quantities,
-                default_nav: saved.default_nav,
-                currency: saved.reporting_currency,
-                benchmark,
-            });
-        }
+    let sample_key = opt_str(args, "portfolio_key");
+    if let Some(name) = opt_str(args, "portfolio_name").filter(|_| sample_key.is_none()) {
         let samples = sample_portfolios().map_err(|e| e.to_string())?;
         let lower = name.to_ascii_lowercase();
         if let Some((key, sample)) = samples
@@ -2688,7 +2655,7 @@ async fn resolve_mcp_portfolio_full(
         ));
     }
 
-    if let Some(key) = opt_str(args, "portfolio_key") {
+    if let Some(key) = sample_key {
         let samples = sample_portfolios().map_err(|e| e.to_string())?;
         let Some(sample) = samples.get(key) else {
             return Err(format!(
@@ -3152,22 +3119,7 @@ async fn tool_get_portfolio(
     state: &AppState,
     args: &Map<String, Value>,
 ) -> Result<ToolOutcome, String> {
-    let raw_id = opt_str(args, "portfolio_id")
-        .or_else(|| opt_str(args, "saved_portfolio_id"))
-        .map(|s| s.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX).unwrap_or(s))
-        .or_else(|| {
-            opt_str(args, "portfolio_key").and_then(|k| k.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX))
-        });
-
-    let matched_saved_id = if let Some(id) = raw_id {
-        Some(id.to_string())
-    } else if let Some(name) = opt_str(args, "portfolio_name") {
-        find_saved_portfolio_id_by_name(state, name).await?
-    } else {
-        None
-    };
-
-    if let Some(id) = matched_saved_id {
+    if let Some(id) = saved_portfolio_id(state, args).await? {
         let rec = state
             .store
             .get_portfolio(&id)
@@ -4425,12 +4377,7 @@ async fn tool_optimize_portfolio(
         return Err("Parameter 'position_ids' cannot be an empty array.".to_string());
     }
     let position_ids = position_ids_opt.unwrap_or_default();
-    let raw_saved_id = opt_str(args, "portfolio_id")
-        .or_else(|| opt_str(args, "saved_portfolio_id"))
-        .map(|s| s.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX).unwrap_or(s))
-        .or_else(|| {
-            opt_str(args, "portfolio_key").and_then(|k| k.strip_prefix(SAVED_PORTFOLIO_KEY_PREFIX))
-        });
+    let raw_saved_id = saved_portfolio_id(state, args).await?;
     let raw_group_id = opt_str(args, "group_id")
         .or_else(|| opt_str(args, "portfolio_key").and_then(|k| k.strip_prefix("group:")));
     let raw_dyn_group_id = opt_str(args, "dynamic_group_id");
@@ -4486,7 +4433,7 @@ async fn tool_optimize_portfolio(
             .map(str::to_string);
         let wreq = nami_core::schemas::PortfolioOptimizeRequest {
             portfolio_key: pkey,
-            saved_portfolio_id: raw_saved_id.map(str::to_string),
+            saved_portfolio_id: raw_saved_id,
             group_id: raw_group_id.map(str::to_string),
             dynamic_group_id: raw_dyn_group_id.map(str::to_string),
             portfolio_ids,

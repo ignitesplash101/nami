@@ -58,6 +58,9 @@ use crate::state::AppState;
 /// Resolved positions + metadata from any `UnifiedPortfolioSelector`.
 #[derive(Debug, Clone)]
 pub struct ResolvedSelection {
+    /// The request with its saved portfolio or group named by ID, however it was chosen: by name,
+    /// by key or as the default. Look records up with this one, never with the request.
+    pub selector: UnifiedPortfolioSelector,
     pub scope_label: String,
     pub scope_kind: String,
     pub reporting_currency: String,
@@ -517,6 +520,55 @@ fn apply_tag_rules(
     tags
 }
 
+fn ambiguous_name(
+    name: &str,
+    portfolios: &[&SavedPortfolioRecord],
+    groups: &[&PortfolioGroupRecord],
+) -> ApiError {
+    let matches: Vec<String> = portfolios
+        .iter()
+        .map(|p| format!("'{}' (portfolio_id={})", p.name, p.id))
+        .chain(
+            groups
+                .iter()
+                .map(|g| format!("'{}' (group_id={})", g.name, g.id)),
+        )
+        .collect();
+    ApiError::unprocessable(format!(
+        "Ambiguous portfolio_name '{name}'. It fits {}. Pass the ID instead.",
+        matches.join(", ")
+    ))
+}
+
+/// The ID of the saved portfolio with this name, or with this part of a name if only one has it.
+pub(crate) async fn find_saved_portfolio_id_by_name(
+    state: &AppState,
+    name: &str,
+) -> std::result::Result<Option<String>, ApiError> {
+    let target = name.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let saved = state
+        .store
+        .list_portfolios()
+        .await
+        .map_err(map_store_error)?;
+    let named = |p: &SavedPortfolioRecord| p.name.trim().to_ascii_lowercase();
+    let fitting = |fits: &dyn Fn(&SavedPortfolioRecord) -> bool| {
+        let matches: Vec<&SavedPortfolioRecord> = saved.iter().filter(|p| fits(p)).collect();
+        Some(matches).filter(|m| !m.is_empty())
+    };
+    let matches = fitting(&|p| !p.archived && named(p) == target)
+        .or_else(|| fitting(&|p| named(p) == target))
+        .or_else(|| fitting(&|p| named(p).contains(&target)));
+    match matches.as_deref() {
+        None => Ok(None),
+        Some([only]) => Ok(Some(only.id.clone())),
+        Some(several) => Err(ambiguous_name(name, several, &[])),
+    }
+}
+
 /// Resolve any `UnifiedPortfolioSelector` server-side into deduplicated `PositionContext` items.
 pub async fn resolve_selector(
     state: &AppState,
@@ -738,6 +790,7 @@ pub async fn resolve_selector(
             })
             .collect();
         return Ok(ResolvedSelection {
+            selector: selector.clone(),
             scope_label,
             scope_kind,
             reporting_currency: selector
@@ -800,6 +853,7 @@ pub async fn resolve_selector(
             })
             .collect();
         return Ok(ResolvedSelection {
+            selector: selector.clone(),
             scope_label: sample.name.clone(),
             scope_kind: "sample".to_string(),
             reporting_currency: selector
@@ -823,11 +877,38 @@ pub async fn resolve_selector(
             missing_member_count: 0,
             split_notes: Vec::new(),
         });
+    } else if let Some(name_query) = selector
+        .portfolio_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Comes before the filters: they pick holdings within the portfolio that was named.
+        let fits = |name: &str| name.trim().eq_ignore_ascii_case(name_query);
+        let portfolios: Vec<&SavedPortfolioRecord> = all_portfolios
+            .iter()
+            .filter(|p| !p.archived && fits(&p.name))
+            .collect();
+        let groups: Vec<&PortfolioGroupRecord> = all_groups
+            .iter()
+            .filter(|g| !g.archived && fits(&g.name))
+            .collect();
+        let mut sub = selector.clone();
+        sub.portfolio_name = None;
+        match (portfolios.as_slice(), groups.as_slice()) {
+            ([p], []) => sub.portfolio_id = Some(p.id.clone()),
+            ([], [g]) => sub.group_id = Some(g.id.clone()),
+            ([], []) => {
+                return Err(ApiError::not_found(format!(
+                    "No active saved portfolio or group matches name '{name_query}'."
+                )))
+            }
+            _ => return Err(ambiguous_name(name_query, &portfolios, &groups)),
+        }
+        return Box::pin(resolve_selector(state, &sub)).await;
     } else if selector.tag_filter.is_some() || !selector.position_ids.is_empty() {
         scope_kind = "tag_filter".to_string();
-        if selector.portfolio_name.is_none() {
-            scope_label = "Filtered Holdings".to_string();
-        }
+        scope_label = "Filtered Holdings".to_string();
         for pf in &all_portfolios {
             if !pf.archived
                 && !is_target_proposal_portfolio(pf)
@@ -837,34 +918,6 @@ pub async fn resolve_selector(
                 candidate_portfolios.push(pf);
             }
         }
-    } else if let Some(name_query) = selector
-        .portfolio_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        // Resolve explicit `portfolio_name` cleanly (group or portfolio) rather than falling back to default!
-        if let Some(g) = all_groups
-            .iter()
-            .find(|g| !g.archived && g.name.trim().eq_ignore_ascii_case(name_query))
-        {
-            let mut sub = selector.clone();
-            sub.group_id = Some(g.id.clone());
-            sub.portfolio_name = None;
-            return Box::pin(resolve_selector(state, &sub)).await;
-        }
-        if let Some(p) = all_portfolios
-            .iter()
-            .find(|p| !p.archived && p.name.trim().eq_ignore_ascii_case(name_query))
-        {
-            let mut sub = selector.clone();
-            sub.portfolio_id = Some(p.id.clone());
-            sub.portfolio_name = None;
-            return Box::pin(resolve_selector(state, &sub)).await;
-        }
-        return Err(ApiError::not_found(format!(
-            "No active saved portfolio or group matches name '{name_query}'."
-        )));
     } else {
         // Default: active non-archived portfolios (or default group if configured).
         if let Some(def_g) = all_groups.iter().find(|g| g.is_default && !g.archived) {
@@ -1380,6 +1433,12 @@ pub async fn resolve_selector(
         .unwrap_or_else(|| default_ccy.to_ascii_uppercase());
 
     Ok(ResolvedSelection {
+        selector: UnifiedPortfolioSelector {
+            portfolio_id: portfolio_id.map(str::to_string),
+            group_id: group_id.map(str::to_string),
+            dynamic_group_id: None,
+            ..selector.clone()
+        },
         scope_label,
         scope_kind,
         reporting_currency,
@@ -2511,6 +2570,8 @@ pub async fn compute_selector_performance(
     selector: &UnifiedPortfolioSelector,
 ) -> std::result::Result<PerformanceAnalyticsResponse, ApiError> {
     let (resolved, val) = evaluate_selector_mtm(state, selector, HashMap::new()).await?;
+    let chosen = &resolved.selector;
+    let is_part = chosen.tag_filter.is_some() || !chosen.position_ids.is_empty();
     let all_txs = state
         .store
         .list_transactions(None)
@@ -2533,7 +2594,12 @@ pub async fn compute_selector_performance(
     let mut cash_flow_notes = Vec::new();
     // Snapshots list newest first, so the first usable one for a date supersedes the rest.
     let mut observed_dates: HashSet<NaiveDate> = HashSet::new();
-    if let Some(ref gid) = selector.group_id {
+    if is_part {
+        cash_flow_notes.push(
+            "Saved values are those of the whole portfolio or group, so there are no returns for only part of its holdings."
+                .to_string(),
+        );
+    } else if let Some(ref gid) = chosen.group_id {
         let gsnaps = state
             .store
             .list_group_snapshots(gid)
@@ -2572,7 +2638,7 @@ pub async fn compute_selector_performance(
             &mut scoped_txs,
         )
         .await?;
-    } else if let Some(ref pid) = selector.portfolio_id {
+    } else if let Some(ref pid) = chosen.portfolio_id {
         let psnaps = state
             .store
             .list_snapshots(pid)
@@ -3452,7 +3518,7 @@ pub async fn run_wealth_optimization(
         || req.portfolio_nav.is_some_and(|v| v.is_finite() && v > 0.0)
         || resolved
             .hypothetical_nav_reporting
-            .is_some_and(|_| req.saved_portfolio_id.is_some());
+            .is_some_and(|_| resolved.selector.portfolio_id.is_some());
 
     let exec_input = ExecutablePlanInput {
         reporting_currency: val.reporting_currency.clone(),
@@ -3472,13 +3538,15 @@ pub async fn run_wealth_optimization(
 
     let engine_req = OptimizePortfolioEngineRequest {
         portfolio: risk_book,
-        portfolio_key: req
+        portfolio_key: resolved
+            .selector
             .group_id
             .as_ref()
-            .or(req.dynamic_group_id.as_ref())
             .map(|g| format!("group:{g}"))
             .or_else(|| {
-                req.saved_portfolio_id
+                resolved
+                    .selector
+                    .portfolio_id
                     .as_ref()
                     .map(|p| format!("saved:{p}"))
             })
@@ -3552,13 +3620,8 @@ pub async fn run_wealth_optimization(
     }
 
     // Stamp authoritative scope identity on every wealth optimizer response (Phase 82).
-    resp.group_id = req.group_id.clone().or(req.dynamic_group_id.clone());
-    resp.portfolio_id = req.saved_portfolio_id.clone().or_else(|| {
-        req.portfolio_key
-            .as_deref()
-            .and_then(|k| k.strip_prefix("saved:"))
-            .map(ToString::to_string)
-    });
+    resp.group_id = resolved.selector.group_id;
+    resp.portfolio_id = resolved.selector.portfolio_id;
     resp.portfolio_key = req.portfolio_key.clone();
     resp.scope_kind = Some(if resp.group_id.is_some() {
         "group".to_string()

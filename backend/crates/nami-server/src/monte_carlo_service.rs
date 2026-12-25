@@ -25,12 +25,14 @@ use nami_core::wealth::{TagFilterExpr, UnifiedPortfolioSelector};
 use nami_data::mark_book;
 use nami_llm::compute_book_monte_carlo;
 
-use crate::errors::{map_free_engine_error, map_store_error, ApiError};
+use crate::errors::{map_free_engine_error, ApiError};
 use crate::routes::{
     extract_saved_portfolio_id, resolve_saved_book_marked, resolve_saved_portfolio_as_weights,
 };
 use crate::state::AppState;
-use crate::wealth_service::{evaluate_selector_mtm, risk_portfolio_from_valuation};
+use crate::wealth_service::{
+    evaluate_selector_mtm, find_saved_portfolio_id_by_name, risk_portfolio_from_valuation,
+};
 
 /// Unified HTTP & MCP request schema for general-purpose portfolio Monte Carlo simulation.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -297,15 +299,38 @@ async fn resolve_base_portfolio(
         return Ok((portfolio, nav, ccy));
     }
 
-    // 2. Saved portfolio ID or `saved:<id>`
-    let explicit_saved = extract_saved_portfolio_id(
+    // 2. Saved portfolio by ID, by `saved:<id>` or by name. A name next to a sample or inline book is
+    // only a label.
+    let sample_key = req
+        .portfolio_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_inline_book = req
+        .position_quantities
+        .as_ref()
+        .is_some_and(|q| !q.is_empty())
+        || req
+            .portfolio_holdings
+            .as_ref()
+            .is_some_and(|h| !h.is_empty());
+    let name = req
+        .portfolio_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && sample_key.is_none() && !has_inline_book);
+    let mut saved = extract_saved_portfolio_id(
         req.portfolio_id
             .as_deref()
             .or(req.saved_portfolio_id.as_deref()),
         req.portfolio_key.as_deref(),
-    );
-    if let Some(saved_id) = explicit_saved {
-        let book = resolve_saved_book_marked(state, saved_id, as_of, req_ccy.as_deref()).await?;
+    )
+    .map(str::to_string);
+    if let (None, Some(name)) = (&saved, name) {
+        saved = find_saved_portfolio_id_by_name(state, name).await?;
+    }
+    if let Some(saved_id) = saved {
+        let book = resolve_saved_book_marked(state, &saved_id, as_of, req_ccy.as_deref()).await?;
         let mut portfolio = book.portfolio;
         if let Some(b) = explicit_bench {
             portfolio.benchmark = Some(b);
@@ -362,42 +387,23 @@ async fn resolve_base_portfolio(
         }
     }
 
-    // 5. Saved portfolio by name (admin path only if caller already passed auth)
-    if let Some(name) = req
-        .portfolio_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let saved = state
-            .store
-            .list_portfolios()
-            .await
-            .map_err(map_store_error)?;
-        let lower = name.to_ascii_lowercase();
-        if let Some(found) = saved
-            .iter()
-            .find(|p| p.name.trim().to_ascii_lowercase() == lower)
-        {
-            let book =
-                resolve_saved_book_marked(state, &found.id, as_of, req_ccy.as_deref()).await?;
-            let mut portfolio = book.portfolio;
-            if let Some(b) = explicit_bench {
-                portfolio.benchmark = Some(b);
-            }
-            let nav = req.portfolio_nav.or(book.nav).unwrap_or(100_000.0);
-            return Ok((portfolio, nav, book.currency));
-        }
-    }
-
-    // 6. Sample portfolio key (or default `msci_world`)
+    // 5. Sample portfolio by key or name (or default `msci_world`)
     let samples = sample_portfolios().map_err(|e| ApiError::internal(e.to_string()))?;
-    let key = req
-        .portfolio_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("msci_world");
+    let key = match (sample_key, name) {
+        (Some(key), _) => key,
+        (None, Some(name)) => samples
+            .iter()
+            .find(|(key, sample)| {
+                key.eq_ignore_ascii_case(name) || sample.name.eq_ignore_ascii_case(name)
+            })
+            .map(|(key, _)| key.as_str())
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "No saved or sample portfolio matched '{name}'. Choose a group by group_id."
+                ))
+            })?,
+        (None, None) => "msci_world",
+    };
     let mut sample = samples
         .get(key)
         .cloned()
