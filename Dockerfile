@@ -2,18 +2,19 @@ FROM node:22-slim AS frontend-build
 
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 # Skips the type check in `npm run build`. The frontend-tests step in
 # cloudbuild.yaml runs it, and nothing is published unless that passes.
 RUN npx vite build
 
-FROM rust:1.100.1-slim-bookworm AS backend-build
+FROM rust:1.100.1-slim-bookworm AS backend-dependencies
 
 WORKDIR /build/backend
 
 # Cache external Rust dependency compilation in a dedicated Docker layer so
 # edits under backend/crates/*/src/ reuse prebuilt crates from Cargo.lock.
+# CI keeps this stage in the registry between runs.
 COPY backend/Cargo.toml backend/Cargo.lock backend/rust-toolchain.toml ./
 COPY backend/crates/nami-core/Cargo.toml crates/nami-core/Cargo.toml
 COPY backend/crates/nami-math/Cargo.toml crates/nami-math/Cargo.toml
@@ -38,6 +39,8 @@ RUN mkdir -p \
     && printf 'fn main() {}\n' > crates/nami-server/src/main.rs \
     && cargo build --release --locked --bin nami-server --bin nami-curate-factors \
     && rm -rf crates/*/src
+
+FROM backend-dependencies AS backend-build
 
 COPY backend/ ./
 RUN touch crates/*/src/lib.rs crates/nami-curator/src/main.rs crates/nami-server/src/main.rs \

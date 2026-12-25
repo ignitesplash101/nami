@@ -274,6 +274,11 @@ class DeployGateTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", rest)
         self.assertNotIn(": write", rest)
 
+    def test_the_browser_jobs_together_run_the_whole_suite(self):
+        parts = re.search(r"\n        part: \[(.+)\]\n", CI)[1].split(", ")
+        self.assertEqual(parts, [str(number) for number in range(1, len(parts) + 1)])
+        self.assertIn("run: npm run e2e -- --shard=${{ matrix.part }}/${{ strategy.job-total }}\n", CI)
+
     def test_images_are_fetched_early_for_every_later_step(self):
         fetched = set(re.search(r"for image in (.+); do", self.steps["fetch-images"])[1].split())
         names = {step: re.search(r"\n    name: (\S+)", block)[1] for step, block in self.steps.items()}

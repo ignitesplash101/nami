@@ -75,8 +75,9 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      # npm's own audit takes 40 seconds and never fails. The next step is the audit gate.
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --no-audit --no-fund
 
       - name: Production dependency audit
         run: npm audit --omit=dev --audit-level=high
@@ -105,9 +106,14 @@ jobs:
         run: npm run bundle:check
 
   browser:
-    name: browser tests
+    name: browser tests ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # These tests run one at a time, so each part gets its own machine.
+        part: [1, 2]
     defaults:
       run:
         working-directory: frontend
@@ -121,13 +127,13 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --no-audit --no-fund
 
       - name: Install browser runtime
         run: npx playwright install --with-deps chromium firefox webkit
 
       - name: Deterministic browser suite
-        run: npm run e2e
+        run: npm run e2e -- --shard=${{ matrix.part }}/${{ strategy.job-total }}
 
   # The deployment uses this image, because its own machine needs several times
   # as long to build one. It builds its own if this is missing, so a problem
@@ -141,28 +147,40 @@ jobs:
       contents: read
     env:
       IMAGE: localhost:5000/${{ github.repository }}:${{ github.sha }}
+      DEPENDENCIES: localhost:5000/${{ github.repository }}:dependencies
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
+      - name: Play the previous run (trial only)
+        run: |
+          docker run -d -p 5000:5000 registry:2 && sleep 3
+          docker build --target backend-dependencies --build-arg BUILDKIT_INLINE_CACHE=1 -t "$DEPENDENCIES" .
+          time docker push "$DEPENDENCIES"
+          docker rmi "$DEPENDENCIES" && docker builder prune -af > /dev/null && docker image prune -af > /dev/null
+          docker images
+
       # The time limit is on the step: a job that runs out of time is cancelled,
       # and a cancelled CI run stops the deployment.
       - name: Build
         timeout-minutes: 10
-        run: docker build -t "$IMAGE" .
+        # The first command gets the compiled dependencies of the last run, or
+        # compiles them if they changed. The second one continues from there.
+        run: |
+          docker build --target backend-dependencies --cache-from "$DEPENDENCIES" \
+            --build-arg BUILDKIT_INLINE_CACHE=1 -t "$DEPENDENCIES" .
+          docker build -t "$IMAGE" .
 
       # Signs in only now, so that nothing in the build can publish.
       - name: Publish
         timeout-minutes: 3
-        id: publish
         run: |
-          docker run -d -p 5000:5000 registry:2
-          sleep 3
           docker push "$IMAGE"
-          echo "image=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")" >> "$GITHUB_OUTPUT"
           # ci_result.py reads this note, so that the deployment uses exactly this image.
           echo "::notice title=image::$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
 
-      - name: ${{ steps.publish.outputs.image }}
-        run: 'true'
+      - name: Keep the compiled dependencies for the next run
+        continue-on-error: true
+        timeout-minutes: 3
+        run: docker push "$DEPENDENCIES"
