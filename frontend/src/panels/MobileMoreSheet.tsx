@@ -2,6 +2,7 @@
  * Mounted only when the user taps "More" on phone/tablet viewports. */
 import { useEffect, useRef } from "react";
 import { Sparkles, X } from "lucide-react";
+import { useFocusTrap } from "../useFocusTrap";
 
 export interface MobileMoreItem {
   key: string;
@@ -29,6 +30,8 @@ export function MobileMoreSheet({
   onClose: () => void;
 }) {
   const firstBtnRef = useRef<HTMLButtonElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(sheetRef, true);
 
   useEffect(() => {
     const frame = requestAnimationFrame(() => firstBtnRef.current?.focus());
@@ -45,6 +48,7 @@ export function MobileMoreSheet({
   return (
     <div className="mm-bg" role="presentation" onClick={onClose}>
       <div
+        ref={sheetRef}
         className="mm-sheet"
         role="dialog"
         aria-modal="true"

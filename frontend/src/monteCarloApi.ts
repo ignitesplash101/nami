@@ -1,5 +1,5 @@
 /** Typed HTTP client for nami's $0-AI 4-model Monte Carlo simulation engine
- * (`POST /api/portfolios/monte-carlo`, `nami-mc-v1`), shared identically with MCP `run_monte_carlo`.
+ * (`POST /api/portfolios/monte-carlo`, `nami-mc-v2`), shared identically with MCP `run_monte_carlo`.
  * Strictly lazy-imported by MonteCarloStudio so initial JS bundle pays 0 bytes. */
 import { fetchValidatedRecord } from "./httpClient";
 import type { TagFilterExpr } from "./types";

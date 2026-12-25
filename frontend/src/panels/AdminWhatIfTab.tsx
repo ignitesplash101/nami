@@ -18,6 +18,27 @@ import {
 } from "../wealthApi";
 import { ADMIN_CURRENCIES, fmtMoney, fmtPct, fmtSignedMoney } from "../wealthFormat";
 
+function describeAction(a: WhatIfAction, ccy: string, ja: boolean): string {
+  switch (a.type) {
+    case "buy_shares":
+      return ja ? `${a.ticker} を ${a.shares} 株買付` : `Buy ${a.shares} ${a.ticker}`;
+    case "sell_shares":
+      return ja ? `${a.ticker} を ${a.shares} 株売却` : `Sell ${a.shares} ${a.ticker}`;
+    case "set_weight":
+      return ja ? `${a.ticker} の比率 ${fmtPct(a.weight, 1)}` : `Weight ${a.ticker}=${fmtPct(a.weight, 1)}`;
+    case "cashflow":
+      return `${ja ? "入出金" : "Cash"} ${fmtSignedMoney(a.amount_reporting, a.currency || ccy)}`;
+    case "fx_override":
+      return `${ja ? "為替" : "FX"} ${a.currency}=${a.rate_to_reporting}`;
+    case "price_shock":
+      return `${a.ticker} ${fmtPct(a.pct_change, 1, true)}`;
+    case "rebalance_to_target":
+      return `${ja ? "目標配分" : "Rebalance to"} ${Object.entries(a.target_weights)
+        .map(([t, w]) => `${t} ${fmtPct(w, 0)}`)
+        .join(", ")}`;
+  }
+}
+
 export function AdminWhatIfTab({
   selector,
   currency,
@@ -122,19 +143,22 @@ export function AdminWhatIfTab({
 
   const positionDiffs = useMemo(() => {
     if (!sim) return [];
+    // Cash and hand-valued holdings have no ticker, so they are listed by name.
+    const keyOf = (p: { ticker: string; instrument_name?: string | null }) =>
+      p.ticker.toUpperCase() || p.instrument_name || "—";
     const byTicker = new Map<
       string,
       { ticker: string; beforeMtm: number; afterMtm: number; beforeWt: number; afterWt: number }
     >();
     for (const p of sim.before.positions) {
-      const k = p.ticker.toUpperCase();
+      const k = keyOf(p);
       const cur = byTicker.get(k) ?? { ticker: k, beforeMtm: 0, afterMtm: 0, beforeWt: 0, afterWt: 0 };
       cur.beforeMtm += p.reporting_market_value ?? 0;
       cur.beforeWt += p.weight_nav ?? 0;
       byTicker.set(k, cur);
     }
     for (const p of sim.after.positions) {
-      const k = p.ticker.toUpperCase();
+      const k = keyOf(p);
       const cur = byTicker.get(k) ?? { ticker: k, beforeMtm: 0, afterMtm: 0, beforeWt: 0, afterWt: 0 };
       cur.afterMtm += p.reporting_market_value ?? 0;
       cur.afterWt += p.weight_nav ?? 0;
@@ -149,6 +173,11 @@ export function AdminWhatIfTab({
     <div className="wm-whatif-tab">
       <div className="result-card" style={{ marginBottom: 14 }}>
         <h4>{lang === "ja" ? "What-If シミュレーター（実保有は変更されません）" : "What-If Simulator (Non-Destructive)"}</h4>
+        <p className="muted" style={{ marginTop: 0 }}>
+          {lang === "ja"
+            ? "売買の代金は現金残高で受け払いします。NAVが変わるのは、入出金・価格変動・為替変更だけです。"
+            : "Trades are paid from and into cash, so only cash flows, price moves and FX changes move the total."}
+        </p>
         <div className="wm-form-grid">
           <label>
             <span>{lang === "ja" ? "操作種別" : "Action"}</span>
@@ -225,17 +254,7 @@ export function AdminWhatIfTab({
         <div className="wm-inline-row" style={{ marginBottom: 10 }}>
           {actions.map((a, idx) => (
             <span key={idx} className="wm-tag-pill">
-              {a.type === "buy_shares"
-                ? `Buy ${a.shares} ${a.ticker}`
-                : a.type === "sell_shares"
-                  ? `Sell ${a.shares} ${a.ticker}`
-                  : a.type === "set_weight"
-                    ? `Weight ${a.ticker}=${fmtPct(a.weight, 1)}`
-                    : a.type === "cashflow"
-                      ? `Cash ${fmtSignedMoney(a.amount_reporting, a.currency || ccy)}`
-                      : a.type === "fx_override"
-                        ? `FX ${a.currency}=${a.rate_to_reporting}`
-                        : `${a.ticker} ${fmtPct(a.pct_change, 1, true)}`}
+              {describeAction(a, ccy, lang === "ja")}
               <button
                 type="button"
                 className="ghost-button"
@@ -298,6 +317,14 @@ export function AdminWhatIfTab({
               {fmtPct(sim.worst_stress_before, 1, true)} → {fmtPct(sim.worst_stress_after, 1, true)}
             </span>
           </div>
+        </div>
+      ) : null}
+
+      {sim?.notes?.length ? (
+        <div role="note">
+          {sim.notes.map((note) => (
+            <p key={note} className="muted" style={{ margin: "0 0 14px" }}>{note}</p>
+          ))}
         </div>
       ) : null}
 
@@ -364,8 +391,12 @@ export function AdminWhatIfTab({
                   style={{ padding: "2px 4px" }}
                   aria-label={`Delete ${sc.name}`}
                   onClick={async () => {
-                    await deleteWhatIfScenario(sc.id);
-                    setSaved((prev) => prev.filter((x) => x.id !== sc.id));
+                    try {
+                      await deleteWhatIfScenario(sc.id);
+                      setSaved((prev) => prev.filter((x) => x.id !== sc.id));
+                    } catch (exc) {
+                      setError(exc instanceof Error ? exc.message : "Failed to delete scenario.");
+                    }
                   }}
                 >
                   <Trash2 size={12} />

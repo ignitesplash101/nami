@@ -37,11 +37,7 @@ pub fn required_scope_for_tool(tool_name: &str, args: &Map<String, Value>) -> &'
             crate::mcp_personal_wealth::required_scopes_for_personal_wealth_tool(tool_name, args);
         return scopes.last().copied().unwrap_or(SCOPE_PORTFOLIO_READ);
     }
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let action = requested_action(args, "");
     match tool_name {
         "list_portfolios" | "get_portfolio" | "search" | "fetch" => SCOPE_PORTFOLIO_READ,
         "create_portfolio" | "update_portfolio" | "save_portfolio_snapshot" => {
@@ -79,6 +75,7 @@ pub fn required_scope_for_tool(tool_name: &str, args: &Map<String, Value>) -> &'
         },
         "manage_tags" | "manage_instruments" | "manage_transactions" => match action.as_str() {
             "list" | "search" | "get" | "list_rules" | "list_proxies" => SCOPE_PORTFOLIO_READ,
+            "delete" | "delete_rule" | "delete_custom" => SCOPE_PORTFOLIO_ADMIN,
             _ => SCOPE_PORTFOLIO_WRITE,
         },
         "manage_optimizations" => match action.as_str() {
@@ -105,6 +102,7 @@ pub fn check_tool_scope(
         return crate::mcp_personal_wealth::check_personal_wealth_scope(caller, tool_name, args);
     }
     if let Some(needed) = crate::mcp_analysis::required_scope(tool_name) {
+        check_saved_book_scope(caller, tool_name, args)?;
         if !caller.has_scope(needed) {
             return Err(format!(
                 "Insufficient OAuth scope: tool '{tool_name}' requires '{needed}'."
@@ -134,6 +132,32 @@ pub fn check_tool_scope(
         }
         return Ok(());
     }
+    // Saving an optimized book creates a portfolio, whichever tool does it.
+    let creates_portfolio = tool_name == "optimize_portfolio"
+        && args
+            .get("save_as_portfolio_name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || tool_name == "manage_optimizations" && requested_action(args, "") == "save_target";
+    if creates_portfolio && !caller.has_scope(SCOPE_PORTFOLIO_WRITE) {
+        return Err(format!(
+            "Insufficient OAuth scope: saving a portfolio through '{tool_name}' requires '{SCOPE_PORTFOLIO_WRITE}'."
+        ));
+    }
+    if matches!(tool_name, "simulate_what_if" | "manage_optimizations") {
+        let action = requested_action(args, "");
+        let stored = match action.as_str() {
+            "save" => Some(SCOPE_PORTFOLIO_WRITE),
+            "delete" => Some(SCOPE_PORTFOLIO_ADMIN),
+            _ => None,
+        };
+        if let Some(needed) = stored.filter(|needed| !caller.has_scope(needed)) {
+            return Err(format!(
+                "Insufficient OAuth scope: '{action}' on '{tool_name}' requires '{needed}'."
+            ));
+        }
+    }
+    check_saved_book_scope(caller, tool_name, args)?;
     let needed = required_scope_for_tool(tool_name, args);
     if caller.has_scope(needed) {
         Ok(())
@@ -143,6 +167,123 @@ pub fn check_tool_scope(
             caller.scope
         ))
     }
+}
+
+/// Saved books are private whichever tool reads them, so a token limited to analytics or
+/// market data cannot reach one by naming it or by leaving the portfolio out.
+fn check_saved_book_scope(
+    caller: &McpCaller,
+    tool_name: &str,
+    args: &Map<String, Value>,
+) -> Result<(), String> {
+    if caller.has_scope(SCOPE_PORTFOLIO_READ) {
+        return Ok(());
+    }
+    let only_saved = matches!(
+        tool_name,
+        "analyze_by_tags"
+            | "get_mtm_valuation"
+            | "get_performance_analytics"
+            | "get_risk_analytics"
+            | "run_reverse_stress_test"
+            | "simulate_what_if"
+            | "generate_portfolio_report"
+    );
+    // These fall back to the admin's default book when the caller names none.
+    let has_default = matches!(
+        tool_name,
+        "profile_portfolio"
+            | "run_stress_pack"
+            | "replay_historical_events"
+            | "complete_factor_shocks"
+            | "compute_horizon_path"
+            | "run_monte_carlo"
+            | "optimize_portfolio"
+            | "run_stress_scenario"
+            | "run_horizon_scenario"
+    );
+    match named_book(args) {
+        NamedBook::Public if !only_saved => Ok(()),
+        NamedBook::None if !only_saved && !has_default => Ok(()),
+        NamedBook::None if has_default => Err(format!(
+            "Insufficient OAuth scope: '{tool_name}' without a portfolio uses the saved default book, which requires '{SCOPE_PORTFOLIO_READ}'. Send a sample portfolio_key or portfolio_holdings instead."
+        )),
+        _ => Err(format!(
+            "Insufficient OAuth scope: reading a saved book through '{tool_name}' requires '{SCOPE_PORTFOLIO_READ}'."
+        )),
+    }
+}
+
+#[derive(PartialEq)]
+enum NamedBook {
+    None,
+    Public,
+    Saved,
+}
+
+fn named_book(args: &Map<String, Value>) -> NamedBook {
+    let sent = |key: &str| match args.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+        Some(_) => true,
+    };
+    let nested = ["selector", "selectors"]
+        .into_iter()
+        .flat_map(|key| match args.get(key) {
+            Some(Value::Object(one)) => vec![one],
+            Some(Value::Array(many)) => many.iter().filter_map(Value::as_object).collect(),
+            _ => Vec::new(),
+        });
+    let saved_key = args
+        .get("portfolio_key")
+        .and_then(Value::as_str)
+        .is_some_and(|key| {
+            let key = key.trim().to_ascii_lowercase();
+            key.starts_with("saved:") || key.starts_with("group:")
+        });
+    let saved_id = [
+        "portfolio_id",
+        "group_id",
+        "portfolio_ids",
+        "dynamic_group_id",
+        "tag_filter",
+        "position_ids",
+        "snapshot_id",
+    ]
+    .into_iter()
+    .any(sent);
+    if saved_key || saved_id || nested.map(named_book).any(|b| b == NamedBook::Saved) {
+        return NamedBook::Saved;
+    }
+    if [
+        "portfolio_holdings",
+        "position_quantities",
+        "positions",
+        "portfolio_key",
+    ]
+    .into_iter()
+    .any(sent)
+    {
+        return NamedBook::Public;
+    }
+    // On its own a name is looked up among saved books first.
+    if sent("portfolio_name") {
+        return NamedBook::Saved;
+    }
+    NamedBook::None
+}
+
+/// The action in the form the tools match on; `check_known_arguments` has already refused
+/// one that is missing or not listed.
+fn requested_action(args: &Map<String, Value>, default: &str) -> String {
+    args.get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .unwrap_or(default)
+        .to_ascii_lowercase()
 }
 
 use crate::mcp_common::tool_annotations;
@@ -182,8 +323,8 @@ pub fn wealth_tool_definitions() -> Vec<Value> {
                     },
                     "portfolio_id": { "type": "string" },
                     "position_id": { "type": "string" },
-                    "position": { "type": "object", "description": "PositionRecord payload for add/update." },
-                    "positions": { "type": "array", "items": { "type": "object" }, "description": "Batch of PositionRecords for bulk_update." },
+                    "position": { "type": "object", "description": "Position fields. update changes only the fields sent and needs position_id; add needs ticker, instrument_name or instrument_id." },
+                    "positions": { "type": "array", "items": { "type": "object" }, "description": "Positions for bulk_update. Rows with a known position_id change only the fields sent; others are added." },
                     "quantity": { "type": "number", "description": "New quantity for update_quantity." },
                     "manual_price": { "type": "number", "description": "Manual unit price for update_valuation." },
                     "manual_market_value": { "type": "number", "description": "Manual total market value for update_valuation." },
@@ -223,7 +364,7 @@ pub fn wealth_tool_definitions() -> Vec<Value> {
                         "enum": ["list", "create", "update", "delete", "merge", "bulk_assign", "list_rules", "save_rule", "delete_rule"]
                     },
                     "tag_id": { "type": "string" },
-                    "tag": { "type": "object", "description": "TagDefinition payload." },
+                    "tag": { "type": "object", "description": "create needs name; optional category, color, parent_tag, description. update needs id (or tag_id) and changes only the fields sent." },
                     "source_tag": { "type": "string" },
                     "target_tag": { "type": "string" },
                     "portfolio_id": { "type": "string" },
@@ -231,7 +372,7 @@ pub fn wealth_tool_definitions() -> Vec<Value> {
                     "add_tags": { "type": "array", "items": { "type": "string" } },
                     "remove_tags": { "type": "array", "items": { "type": "string" } },
                     "rule_id": { "type": "string" },
-                    "rule": { "type": "object", "description": "TagRuleRecord payload." }
+                    "rule": { "type": "object", "description": "name, condition (a tag filter expression) and assign_tags; optional enabled. Send id (or rule_id) to replace a rule." }
                 }
             },
             "annotations": tool_annotations("Manage Tags & Classification Rules", false, false, false, false),
@@ -278,7 +419,7 @@ pub fn wealth_tool_definitions() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["list", "search", "get", "upsert_custom", "delete_custom"] },
                     "query": { "type": "string" },
                     "instrument_id": { "type": "string" },
-                    "instrument": { "type": "object", "description": "InstrumentRecord payload for upsert_custom." }
+                    "instrument": { "type": "object", "description": "For upsert_custom: instrument_id and name; optional ticker, aliases, isin, exchange, asset_class and risk proxy fields." }
                 }
             },
             "annotations": tool_annotations("Manage Instruments & Risk Proxies", false, false, false, false),
@@ -293,8 +434,8 @@ pub fn wealth_tool_definitions() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["list", "record", "import", "delete"] },
                     "portfolio_id": { "type": "string" },
                     "transaction_id": { "type": "string" },
-                    "transaction": { "type": "object" },
-                    "transactions": { "type": "array", "items": { "type": "object" } }
+                    "transaction": { "type": "object", "description": "kind and trade_date (YYYY-MM-DD), plus: ticker, quantity and price (or gross_amount) for buy/sell; gross_amount for deposit, withdrawal, dividend, interest, fee, tax; the ratio in quantity for split. Optional: currency (default USD), fx_rate_to_usd, fee, tax, account, notes, idempotency_key, portfolio_id." },
+                    "transactions": { "type": "array", "items": { "type": "object" }, "description": "Rows for import, each shaped like transaction. Nothing is saved if any row is invalid." }
                 }
             },
             "annotations": tool_annotations("Manage Transactions Ledger", false, false, false, false),
@@ -371,7 +512,7 @@ pub fn wealth_tool_definitions() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["simulate", "list", "get", "save", "delete"], "default": "simulate" },
                     "what_if_id": { "type": "string" },
                     "selector": { "type": "object", "properties": sel },
-                    "actions": { "type": "array", "items": { "type": "object" }, "description": "List of WhatIfAction items." },
+                    "actions": { "type": "array", "items": { "type": "object" }, "description": "Changes to simulate, each with a type: buy_shares or sell_shares (ticker, shares, optional price_local), set_weight (ticker, weight as a share of NAV), cashflow (amount_reporting, optional currency), fx_override (currency, rate_to_reporting), price_shock (ticker, pct_change as a fraction) or rebalance_to_target (target_weights as shares of traded holdings plus cash; unlisted holdings are sold). Trades are paid from and into cash, so only cashflows, price and FX changes move NAV." },
                     "name": { "type": "string" },
                     "notes": { "type": "string" },
                     "tags": { "type": "array", "items": { "type": "string" } }
@@ -430,10 +571,27 @@ fn api_err_str(err: ApiError) -> String {
     format!("Request failed ({})", err.status.as_u16())
 }
 
+/// Tools return IDs as `saved:<id>`, so accept that form back.
+fn strip_saved_prefixes(selector: &mut Map<String, Value>) {
+    let strip = |v: &mut Value| {
+        if let Some(id) = v.as_str().and_then(|s| s.trim().strip_prefix("saved:")) {
+            *v = json!(id);
+        }
+    };
+    if let Some(v) = selector.get_mut("portfolio_id") {
+        strip(v);
+    }
+    if let Some(Value::Array(ids)) = selector.get_mut("portfolio_ids") {
+        ids.iter_mut().for_each(strip);
+    }
+}
+
 fn parse_selector_from_args(args: &Map<String, Value>) -> Result<UnifiedPortfolioSelector, String> {
     if let Some(sel_val) = args.get("selector") {
-        if sel_val.is_object() {
-            return serde_json::from_value(sel_val.clone())
+        if let Some(sel) = sel_val.as_object() {
+            let mut sel = sel.clone();
+            strip_saved_prefixes(&mut sel);
+            return serde_json::from_value(Value::Object(sel))
                 .map_err(|e| format!("Invalid selector: {e}"));
         }
     }
@@ -459,6 +617,7 @@ fn parse_selector_from_args(args: &Map<String, Value>) -> Result<UnifiedPortfoli
             obj.insert(key.to_string(), v.clone());
         }
     }
+    strip_saved_prefixes(&mut obj);
     serde_json::from_value(Value::Object(obj))
         .map_err(|e| format!("Invalid portfolio selector: {e}"))
 }
@@ -496,10 +655,8 @@ async fn tool_manage_positions(
     ctx: &RequestContext,
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing 'action'.".to_string())?;
+    let action = requested_action(args, "");
+    let action = action.as_str();
     let portfolio_id = args
         .get("portfolio_id")
         .and_then(Value::as_str)
@@ -515,7 +672,10 @@ async fn tool_manage_positions(
                 .await
                 .map_err(api_err_str)?;
             Ok((
-                format!("Duplicated portfolio into **{}** (`{}`).", rec.name, rec.id),
+                format!(
+                    "Duplicated portfolio into **{}** (`{}`). The copy counts as its own book in combined totals; archive it to leave it out.",
+                    rec.name, rec.id
+                ),
                 json!({ "portfolio": rec }),
             ))
         }
@@ -538,12 +698,14 @@ async fn tool_manage_positions(
             ))
         }
         "add" | "update" => {
-            let pos_val = args
+            let mut pos_val = args
                 .get("position")
                 .cloned()
                 .ok_or_else(|| "Missing 'position' object.".to_string())?;
-            let pos: PositionRecord =
-                serde_json::from_value(pos_val).map_err(|e| format!("Invalid position: {e}"))?;
+            if let (Some(id), Some(sent)) = (args.get("position_id"), pos_val.as_object_mut()) {
+                sent.entry("position_id").or_insert_with(|| id.clone());
+            }
+            let pos = merged_position(state, portfolio_id, action, pos_val).await?;
             let rec =
                 wealth_service::upsert_portfolio_position(state, portfolio_id, pos, Some(ctx))
                     .await
@@ -563,8 +725,18 @@ async fn tool_manage_positions(
                 .get("positions")
                 .cloned()
                 .ok_or_else(|| "Missing 'positions' array.".to_string())?;
-            let list: Vec<PositionRecord> =
-                serde_json::from_value(arr).map_err(|e| format!("Invalid positions array: {e}"))?;
+            let Value::Array(items) = arr else {
+                return Err("'positions' must be an array.".to_string());
+            };
+            // Merge every row before the first write so one bad row changes nothing.
+            let mut list = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                list.push(
+                    merged_position(state, portfolio_id, action, item)
+                        .await
+                        .map_err(|e| format!("positions[{i}]: {e}"))?,
+                );
+            }
             let mut last = None;
             for p in list {
                 last = Some(
@@ -614,14 +786,22 @@ async fn tool_manage_positions(
                 .into_iter()
                 .find(|p| p.position_id == pos_id)
                 .ok_or_else(|| format!("Position '{pos_id}' not found."))?;
-            if let Some(q) = args.get("quantity").and_then(Value::as_f64) {
+            let quantity = finite_number(args, "quantity")?;
+            let manual_price = finite_number(args, "manual_price")?;
+            let manual_market_value = finite_number(args, "manual_market_value")?;
+            if quantity.is_none() && manual_price.is_none() && manual_market_value.is_none() {
+                return Err(format!(
+                    "{action} needs a number in 'quantity', 'manual_price' or 'manual_market_value'."
+                ));
+            }
+            if let Some(q) = quantity {
                 target.quantity = q;
             }
-            if let Some(mp) = args.get("manual_price").and_then(Value::as_f64) {
+            if let Some(mp) = manual_price {
                 target.manual_price = Some(mp);
                 target.valuation_method = nami_core::wealth::ValuationMethod::ManualPrice;
             }
-            if let Some(mv) = args.get("manual_market_value").and_then(Value::as_f64) {
+            if let Some(mv) = manual_market_value {
                 target.manual_market_value = Some(mv);
                 target.valuation_method = nami_core::wealth::ValuationMethod::ManualTotal;
             }
@@ -638,15 +818,155 @@ async fn tool_manage_positions(
     }
 }
 
+/// Read a transaction, filling the record fields only the server can know.
+fn parse_transaction(
+    mut sent: Value,
+    args: &Map<String, Value>,
+) -> Result<TransactionRecord, String> {
+    if let Some(fields) = sent.as_object_mut() {
+        fields.entry("id").or_insert_with(|| json!(""));
+        fields
+            .entry("created_at")
+            .or_insert_with(|| json!(Utc::now()));
+        if let Some(portfolio_id) = args.get("portfolio_id") {
+            fields
+                .entry("portfolio_id")
+                .or_insert_with(|| portfolio_id.clone());
+        }
+    }
+    let record: TransactionRecord =
+        serde_json::from_value(sent).map_err(|e| format!("Invalid transaction: {e}"))?;
+    wealth_service::check_transaction(&record)?;
+    Ok(record)
+}
+
+/// Saving replaces the whole tag, so keep the stored value of every field not sent.
+async fn overlay_stored_tag(state: &AppState, sent: &mut Map<String, Value>) -> Result<(), String> {
+    let id = sent.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let stored = state
+        .store
+        .list_tags()
+        .await
+        .map_err(|e| api_err_str(map_store_error(e)))?
+        .into_iter()
+        .find(|tag| tag.id == id)
+        .ok_or_else(|| format!("Tag '{id}' not found; use action 'create' for a new tag."))?;
+    if let Ok(Value::Object(fields)) = serde_json::to_value(stored) {
+        for (key, value) in fields {
+            sent.entry(key).or_insert(value);
+        }
+    }
+    Ok(())
+}
+
+fn finite_number(args: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a number.")),
+    }
+}
+
+/// Overlay the sent fields on the stored position. The storage layer replaces the
+/// whole record, so an "update" that names only `tags` would otherwise erase the rest.
+async fn merged_position(
+    state: &AppState,
+    portfolio_id: &str,
+    action: &str,
+    sent: Value,
+) -> Result<PositionRecord, String> {
+    let Value::Object(sent) = sent else {
+        return Err("Each position must be an object.".to_string());
+    };
+    let position_id = sent
+        .get("position_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let stored = if position_id.is_empty() {
+        None
+    } else {
+        let portfolio = state
+            .store
+            .get_portfolio(portfolio_id)
+            .await
+            .map_err(|e| api_err_str(map_store_error(e)))?
+            .ok_or_else(|| format!("Portfolio '{portfolio_id}' not found."))?;
+        nami_core::wealth::effective_positions_for_portfolio(&portfolio)
+            .into_iter()
+            .find(|p| p.position_id == position_id)
+    };
+    if action == "update" && stored.is_none() {
+        return Err(if position_id.is_empty() {
+            "update needs 'position.position_id'; use action 'add' for a new position.".to_string()
+        } else {
+            format!("Position '{position_id}' not found; use action 'add' for a new position.")
+        });
+    }
+    let merged = match stored {
+        Some(record) => {
+            let Ok(Value::Object(mut base)) = serde_json::to_value(record) else {
+                return Err("Stored position could not be read.".to_string());
+            };
+            base.extend(sent);
+            base
+        }
+        None => sent,
+    };
+    parse_position(merged)
+}
+
+/// Read a position, taking what the caller left out from its ticker. Without this a
+/// Tokyo listing sent with no currency would have its yen price counted as dollars.
+pub(crate) fn parse_position(mut sent: Map<String, Value>) -> Result<PositionRecord, String> {
+    sent.entry("position_id").or_insert_with(|| json!(""));
+    let ticker = sent.get("ticker").and_then(Value::as_str).unwrap_or("");
+    if !ticker.trim().is_empty() {
+        let typical = PositionRecord::from_legacy_entry(
+            "",
+            ticker,
+            0.0,
+            PortfolioHoldingsMode::Shares,
+            None,
+            None,
+            Utc::now(),
+        );
+        sent.entry("currency")
+            .or_insert_with(|| json!(typical.currency));
+        if !sent.contains_key("asset_class") {
+            sent.insert("asset_class".to_string(), json!(typical.asset_class));
+            sent.entry("input_mode")
+                .or_insert_with(|| json!(typical.input_mode));
+        }
+    }
+    let position: PositionRecord = serde_json::from_value(Value::Object(sent))
+        .map_err(|e| format!("Invalid position: {e}"))?;
+    let named = [&position.ticker, &position.instrument_name]
+        .iter()
+        .any(|s| !s.trim().is_empty())
+        || position
+            .instrument_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if !named {
+        return Err(
+            "A position needs a 'ticker', 'instrument_name' or 'instrument_id'.".to_string(),
+        );
+    }
+    Ok(position)
+}
+
 async fn tool_manage_groups(
     state: &AppState,
     ctx: &RequestContext,
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing 'action'.".to_string())?;
+    let action = requested_action(args, "");
+    let action = action.as_str();
     match action {
         "list" => {
             let groups = state
@@ -888,10 +1208,8 @@ async fn tool_manage_tags(
     ctx: &RequestContext,
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing 'action'.".to_string())?;
+    let action = requested_action(args, "");
+    let action = action.as_str();
     match action {
         "list" => {
             let tags = state
@@ -908,12 +1226,22 @@ async fn tool_manage_tags(
             ))
         }
         "create" | "update" => {
-            let val = args
+            let mut val = args
                 .get("tag")
                 .cloned()
                 .ok_or_else(|| "Missing 'tag' object.".to_string())?;
+            if let Some(sent) = val.as_object_mut() {
+                let id = args.get("tag_id").cloned().unwrap_or_else(|| json!(""));
+                sent.entry("id").or_insert(id);
+                if action == "update" {
+                    overlay_stored_tag(state, sent).await?;
+                }
+            }
             let mut rec: TagDefinition =
                 serde_json::from_value(val).map_err(|e| format!("Invalid tag: {e}"))?;
+            if rec.name.trim().is_empty() {
+                return Err("A tag needs a 'name'.".to_string());
+            }
             rec.updated_at = Utc::now();
             let id = state
                 .store
@@ -1002,10 +1330,14 @@ async fn tool_manage_tags(
             ))
         }
         "save_rule" => {
-            let val = args
+            let mut val = args
                 .get("rule")
                 .cloned()
                 .ok_or_else(|| "Missing 'rule' object.".to_string())?;
+            if let Some(sent) = val.as_object_mut() {
+                let id = args.get("rule_id").cloned().unwrap_or_else(|| json!(""));
+                sent.entry("id").or_insert(id);
+            }
             let mut rec: TagRuleRecord =
                 serde_json::from_value(val).map_err(|e| format!("Invalid tag rule: {e}"))?;
             rec.updated_at = Utc::now();
@@ -1201,10 +1533,8 @@ async fn tool_manage_instruments(
     ctx: &RequestContext,
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing 'action'.".to_string())?;
+    let action = requested_action(args, "");
+    let action = action.as_str();
     match action {
         "list" | "search" => {
             let mut list = wealth_service::list_merged_instruments(state)
@@ -1298,10 +1628,8 @@ async fn tool_manage_transactions(
     ctx: &RequestContext,
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing 'action'.".to_string())?;
+    let action = requested_action(args, "");
+    let action = action.as_str();
     match action {
         "list" => {
             let pid = args.get("portfolio_id").and_then(Value::as_str);
@@ -1320,8 +1648,7 @@ async fn tool_manage_transactions(
                 .get("transaction")
                 .cloned()
                 .ok_or_else(|| "Missing 'transaction' object.".to_string())?;
-            let mut rec: TransactionRecord =
-                serde_json::from_value(val).map_err(|e| format!("Invalid transaction: {e}"))?;
+            let mut rec = parse_transaction(val, args)?;
             // Honor idempotency_key identically to HTTP route `/api/transactions`
             if let Some(ref key) = rec.idempotency_key {
                 let existing = state
@@ -1365,8 +1692,17 @@ async fn tool_manage_transactions(
                 .get("transactions")
                 .cloned()
                 .ok_or_else(|| "Missing 'transactions' array.".to_string())?;
-            let txs: Vec<TransactionRecord> =
-                serde_json::from_value(val).map_err(|e| format!("Invalid transactions: {e}"))?;
+            let Value::Array(rows) = val else {
+                return Err("'transactions' must be an array.".to_string());
+            };
+            // Check every row before the first write so one bad row changes nothing.
+            let txs = rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    parse_transaction(row, args).map_err(|e| format!("transactions[{i}]: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let existing = state
                 .store
                 .list_transactions(None)
@@ -1549,10 +1885,8 @@ async fn tool_run_reverse_stress(
     state: &AppState,
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("reverse");
+    let action = requested_action(args, "reverse");
+    let action = action.as_str();
     if action == "matrix" {
         let arr = args
             .get("selectors")
@@ -1620,10 +1954,8 @@ async fn tool_manage_optimizations(
     ctx: &RequestContext,
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing 'action'.".to_string())?;
+    let action = requested_action(args, "");
+    let action = action.as_str();
     match action {
         "list" => {
             let mut list = state
@@ -1857,10 +2189,8 @@ async fn tool_simulate_what_if(
     ctx: &RequestContext,
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("simulate");
+    let action = requested_action(args, "simulate");
+    let action = action.as_str();
     match action {
         "simulate" => {
             let sel = parse_selector_from_args(args)?;
@@ -1875,7 +2205,7 @@ async fn tool_simulate_what_if(
                 .await
                 .map_err(api_err_str)?;
             let md = format!(
-                "### What-If Simulation — {} ({})\n- **NAV:** {:.2} -> {:.2} ({:+.2} {})\n- **Cash:** {:.2} -> {:.2} ({:+.2})\n- **Vol:** {} -> {}\n- **Worst Stress:** {} -> {}\n\nActual holdings were not modified. _{DISCLAIMER_SHORT}_",
+                "### What-If Simulation — {} ({})\n- **NAV:** {:.2} -> {:.2} ({:+.2} {})\n- **Cash:** {:.2} -> {:.2} ({:+.2})\n- **Vol:** {} -> {}\n- **Worst Stress:** {} -> {}{}\n\nActual holdings were not modified. _{DISCLAIMER_SHORT}_",
                 resp.scope_label,
                 resp.reporting_currency,
                 resp.before.nav,
@@ -1897,6 +2227,10 @@ async fn tool_simulate_what_if(
                 resp.worst_stress_after
                     .map(|v| format!("{:+.2}%", v * 100.0))
                     .unwrap_or_else(|| "n/a".to_string()),
+                resp.notes
+                    .iter()
+                    .map(|n| format!("\n- **Note:** {n}"))
+                    .collect::<String>(),
             );
             Ok((md, serde_json::to_value(&resp).map_err(|e| e.to_string())?))
         }
@@ -1997,10 +2331,8 @@ async fn tool_reconcile_portfolio(
     ctx: &RequestContext,
     args: &Map<String, Value>,
 ) -> Result<(String, Value), String> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("reconcile");
+    let action = requested_action(args, "reconcile");
+    let action = action.as_str();
     match action {
         "migration_preview" => {
             let report = wealth_service::preview_household_migration(state)
@@ -2071,15 +2403,19 @@ async fn tool_reconcile_portfolio(
     } else {
         "APPLIED"
     };
-    let md = format!(
-        "### Portfolio Reconciliation — {} [{mode_label}]\n- Added: {} · Changed: {} · Removed: {} · Unchanged: {} · Duplicates skipped: {}\n",
+    let mut md = format!(
+        "### Portfolio Reconciliation — {} [{mode_label}]\n- Added: {} · Changed: {} · Removed: {} · Unchanged: {} · Duplicates skipped: {} · Ambiguous skipped: {}\n",
         report.portfolio_name,
         report.added_count,
         report.changed_count,
         report.removed_count,
         report.unchanged_count,
-        report.duplicate_skipped_count
+        report.duplicate_skipped_count,
+        report.ambiguous_skipped_count
     );
+    for warning in &report.warnings {
+        md.push_str(&format!("- ⚠️ {warning}\n"));
+    }
     Ok((
         md,
         serde_json::to_value(&report).map_err(|e| e.to_string())?,

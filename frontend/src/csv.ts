@@ -54,10 +54,11 @@ export function downloadCsv(filename: string, headers: string[], rows: CsvCell[]
   // UTF-8 BOM (U+FEFF) so Excel detects the encoding (narratives/reasoning can
   // carry non-ASCII). Built via fromCharCode so no invisible char sits in source.
   const bom = String.fromCharCode(0xfeff);
-  const blob = new Blob([bom + toCsv(headers, rows)], {
-    type: "text/csv;charset=utf-8"
-  });
-  const url = URL.createObjectURL(blob);
+  downloadText(filename, bom + toCsv(headers, rows), "text/csv;charset=utf-8");
+}
+
+export function downloadText(filename: string, content: string, mimeType: string): void {
+  const url = URL.createObjectURL(new Blob([content], { type: mimeType }));
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = filename;

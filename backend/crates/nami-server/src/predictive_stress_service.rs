@@ -41,7 +41,7 @@ use nami_core::wealth::{
     PricingStatus, RiskCoverageStatus, RiskProxyMode, UnifiedPortfolioSelector,
 };
 use nami_core::MIN_REGRESSION_WEEKS;
-use nami_data::{convert_weekly_returns_to_usd, fx_pair_for_currency};
+use nami_data::{convert_weekly_returns_to_usd, fetch_fx_to_usd, fx_pair_for_currency, mark_book};
 use nami_llm::predictive_stress::{
     estimate_refresh_cost, refresh_predictive_scenario_set, RefreshScenarioSetOutcome,
     RefreshScenarioSetRequest,
@@ -696,6 +696,40 @@ struct SimulationRunArgs {
     allow_stale_replay: bool,
 }
 
+/// The book's FX rates plus those a cash edit in a currency the book does not hold needs.
+async fn fx_rates_for_cash_edits(
+    book_rates: &IndexMap<String, f64>,
+    edits: &[HypotheticalPositionEdit],
+    reporting_currency: &str,
+    as_of: NaiveDate,
+    market: &dyn nami_core::traits::MarketDataProvider,
+) -> std::result::Result<IndexMap<String, f64>, ApiError> {
+    let mut rates = book_rates.clone();
+    let reporting = reporting_currency.trim().to_ascii_uppercase();
+    for edit in edits {
+        if !edit.action.trim().eq_ignore_ascii_case("add_cash") || edit.notional_reporting.is_some()
+        {
+            continue;
+        }
+        let Some(ccy) = edit
+            .currency
+            .as_deref()
+            .map(|c| c.trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty() && *c != reporting && !rates.contains_key(c))
+        else {
+            continue;
+        };
+        let usd_per_unit = fetch_fx_to_usd(&[ccy.clone(), reporting.clone()], as_of, market)
+            .await
+            .map_err(|e| {
+                ApiError::unprocessable(format!("Cannot evaluate add_cash in {ccy}: {e}"))
+            })?;
+        let rate = usd_per_unit[&ccy].0 / usd_per_unit[&reporting].0;
+        rates.insert(ccy, rate);
+    }
+    Ok(rates)
+}
+
 fn apply_hypothetical_edits_in_memory(
     base_positions: &[SimulationPositionInput],
     base_nav: f64,
@@ -717,13 +751,24 @@ fn apply_hypothetical_edits_in_memory(
             .map(|c| c.trim().to_ascii_uppercase())
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| rep_up.clone());
-        let fx_to_rep = fx_rates_to_reporting.get(&edit_ccy).copied().unwrap_or(1.0);
 
         let delta_mv = match action.as_str() {
-            "add_cash" => edit
-                .notional_reporting
-                .or_else(|| edit.quantity_delta.map(|q| q * fx_to_rep))
-                .unwrap_or(0.0),
+            "add_cash" => match (edit.notional_reporting, edit.quantity_delta) {
+                (Some(notional), _) => notional,
+                (None, Some(amount)) => {
+                    let fx_to_rep = if edit_ccy == rep_up {
+                        1.0
+                    } else {
+                        *fx_rates_to_reporting.get(&edit_ccy).ok_or_else(|| {
+                            ApiError::unprocessable(format!(
+                                "Cannot evaluate add_cash in {edit_ccy}: no FX rate to {rep_up} on the simulation date (provide notional_reporting instead)."
+                            ))
+                        })?
+                    };
+                    amount * fx_to_rep
+                }
+                (None, None) => 0.0,
+            },
             "add_notional" => edit.notional_reporting.unwrap_or(0.0),
             "set_weight" => {
                 let w_delta = edit.weight_delta.unwrap_or(0.0);
@@ -735,7 +780,13 @@ fn apply_hypothetical_edits_in_memory(
                         "Cannot evaluate add_shares for '{ticker}': no market mark available on the simulation date (provide notional_reporting or a priced ticker instead of inventing a placeholder price)."
                     ))
                 })?;
-                edit.quantity_delta.unwrap_or(0.0).abs() * px_rep
+                let shares = edit.quantity_delta.unwrap_or(0.0);
+                if shares < 0.0 {
+                    return Err(ApiError::unprocessable(format!(
+                        "add_shares for '{ticker}' needs a positive quantity_delta (got {shares}); use remove_shares to sell."
+                    )));
+                }
+                shares * px_rep
             }
             "remove_shares" => {
                 let px_rep = *price_by_ticker_reporting.get(&ticker).ok_or_else(|| {
@@ -778,12 +829,14 @@ fn apply_hypothetical_edits_in_memory(
             let inst = resolve_instrument(None, &ticker, &ticker, None, catalog);
             let mut pw = IndexMap::new();
             let mut hedged_to = None;
+            let mut unhedged_proxies = Vec::new();
             if !is_cash && !ticker.is_empty() {
                 if let Some(i) = inst {
                     if !i.risk_proxy.proxy_weights.is_empty() {
                         pw = i.risk_proxy.proxy_weights.clone();
                         if i.risk_proxy.currency_hedged {
                             hedged_to = i.risk_proxy.hedge_currency.clone();
+                            unhedged_proxies = i.risk_proxy.unhedged_proxies.clone();
                         }
                     } else {
                         pw.insert(i.ticker.to_ascii_uppercase(), 1.0);
@@ -808,6 +861,7 @@ fn apply_hypothetical_edits_in_memory(
                 is_excluded: false,
                 proxy_weights: pw,
                 currency_hedged_to: hedged_to,
+                unhedged_proxies,
                 tags: edit.tags.clone(),
             });
         }
@@ -970,9 +1024,6 @@ async fn execute_simulation_run_inner(
                 }
             }
             let ccy_up = vp.original_currency.trim().to_ascii_uppercase();
-            if !ccy_up.is_empty() && ccy_up != "USD" && ccy_up != "JPY" {
-                all_fx_currencies.insert(ccy_up.clone());
-            }
 
             if matches!(
                 vp.pricing_status,
@@ -1010,6 +1061,7 @@ async fn execute_simulation_run_inner(
                     is_excluded: false,
                     proxy_weights: IndexMap::new(),
                     currency_hedged_to: None,
+                    unhedged_proxies: Vec::new(),
                     tags: vp.tags.clone(),
                 });
                 continue;
@@ -1025,6 +1077,7 @@ async fn execute_simulation_run_inner(
             );
             let mut proxy_weights = IndexMap::new();
             let mut hedged_to: Option<String> = None;
+            let mut unhedged_proxies = Vec::new();
             let mut is_excluded =
                 vp.risk_coverage_status == RiskCoverageStatus::Unmodeled || vp.is_liability;
 
@@ -1040,6 +1093,7 @@ async fn execute_simulation_run_inner(
                                 .hedge_currency
                                 .clone()
                                 .or_else(|| i.hedged_currency.clone());
+                            unhedged_proxies = i.risk_proxy.unhedged_proxies.clone();
                         }
                     } else if i.risk_proxy.mode == RiskProxyMode::Unmodeled {
                         is_excluded = true;
@@ -1088,9 +1142,17 @@ async fn execute_simulation_run_inner(
                 is_excluded,
                 proxy_weights,
                 currency_hedged_to: hedged_to,
+                unhedged_proxies,
                 tags: vp.tags.clone(),
             });
         }
+
+        all_fx_currencies.extend(
+            sim_positions
+                .iter()
+                .filter_map(SimulationPositionInput::fx_exposure_currency)
+                .filter(|c| !c.is_empty() && c != "USD" && c != "JPY"),
+        );
 
         // Prepare non-destructive What-If variant if hypothetical edits were requested.
         let mut what_if_variants = Vec::new();
@@ -1110,50 +1172,37 @@ async fn execute_simulation_run_inner(
                     !t.is_empty() && t != CASH_TICKER && !price_by_ticker_rep.contains_key(t)
                 })
                 .collect();
-            if !missing_edit_tks.is_empty() {
-                let px_start = mkt.as_of_date - Duration::days(14);
-                let px_end = mkt.as_of_date + Duration::days(1);
-                if let Ok(mat) = state
-                    .deps
-                    .market
-                    .fetch_daily_prices(
-                        &missing_edit_tks,
-                        Some(px_start),
-                        Some(px_end),
-                        None,
-                        false,
-                    )
-                    .await
-                {
-                    let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied().unwrap_or(1.0);
-                    for tk in &missing_edit_tks {
-                        if let Some(vals) = mat.col_values(tk) {
-                            if let Some(px) = vals
-                                .iter()
-                                .zip(mat.dates.iter())
-                                .rev()
-                                .find(|(v, d)| **d <= mkt.as_of_date && v.is_finite() && **v > 0.0)
-                                .map(|(v, _)| *v)
-                            {
-                                let q_ccy = nami_data::fx::currency_for_ticker(tk);
-                                let maj_ccy = nami_data::fx::major_currency(q_ccy);
-                                let fx = val
-                                    .fx_rates_to_reporting
-                                    .get(maj_ccy)
-                                    .copied()
-                                    .unwrap_or(if maj_ccy == "USD" { usd_to_rep } else { 1.0 });
-                                price_by_ticker_rep.insert(tk.clone(), px * fx);
-                            }
-                        }
-                    }
-                }
+            for tk in missing_edit_tks {
+                // One share marked in the reporting currency carries the quote unit and FX.
+                let one_share = IndexMap::from([(tk.clone(), 1.0)]);
+                let marked = mark_book(
+                    &one_share,
+                    mkt.as_of_date,
+                    &reporting_ccy,
+                    state.deps.market.as_ref(),
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::unprocessable(format!(
+                        "Cannot evaluate the share edit for '{tk}': no market mark available on the simulation date ({e})"
+                    ))
+                })?;
+                price_by_ticker_rep.insert(tk.clone(), marked.position_values[&tk]);
             }
+            let fx_rates_to_reporting = fx_rates_for_cash_edits(
+                &val.fx_rates_to_reporting,
+                &args.hypothetical_edits,
+                &reporting_ccy,
+                mkt.as_of_date,
+                state.deps.market.as_ref(),
+            )
+            .await?;
             let (after_positions, after_nav) = apply_hypothetical_edits_in_memory(
                 &sim_positions,
                 val.nav,
                 &args.hypothetical_edits,
                 &reporting_ccy,
-                &val.fx_rates_to_reporting,
+                &fx_rates_to_reporting,
                 &price_by_ticker_rep,
                 &catalog,
             )?;
@@ -1165,9 +1214,10 @@ async fn execute_simulation_run_inner(
                         }
                     }
                 }
-                if !p.currency.is_empty() && p.currency != "USD" && p.currency != "JPY" {
-                    all_fx_currencies.insert(p.currency.clone());
-                }
+                all_fx_currencies.extend(
+                    p.fx_exposure_currency()
+                        .filter(|c| c != "USD" && c != "JPY"),
+                );
             }
             what_if_variants.push(WhatIfBookVariant {
                 label: args
@@ -1481,6 +1531,32 @@ async fn execute_simulation_run_inner(
         });
     }
 
+    // With nothing to simulate every loss would read as zero risk.
+    let live = |positions: &[SimulationPositionInput]| {
+        positions
+            .iter()
+            .any(|p| !p.is_excluded && p.market_value_reporting.abs() > 1e-12)
+    };
+    if !sim_books
+        .iter()
+        .any(|b| live(&b.positions) || b.what_if_variants.iter().any(|v| live(&v.after_positions)))
+    {
+        let excluded: Vec<&str> = sim_books
+            .iter()
+            .flat_map(|b| &b.data_quality.excluded_positions)
+            .map(|p| p.ticker.as_str())
+            .collect();
+        return Err(ApiError::unprocessable(if excluded.is_empty() {
+            "The selection holds no positions with a value, so there is nothing to simulate."
+                .to_string()
+        } else {
+            format!(
+                "None of the selected positions can be simulated (no risk model or too little price history): {}.",
+                excluded.join(", ")
+            )
+        }));
+    }
+
     // Filter selected scenarios from saved set (if any).
     let scenarios = if let Some(ref ss) = args.scenario_set {
         if args.selected_scenario_ids.is_empty() {
@@ -1737,6 +1813,7 @@ async fn fetch_fx_log_returns_units_per_usd(
     let prices = market
         .fetch_weekly_prices(&symbols, None, end, Some(lookback_weeks))
         .await
+        .inspect_err(|err| tracing::warn!("Weekly exchange-rate history unavailable: {err}"))
         .ok()?;
     if prices.n_rows() < 2 {
         return None;

@@ -18,7 +18,14 @@ use nami_core::analysis::{
     AnalysisActionKind, AnalysisChartType, ClarificationOption, ClarificationPrompt,
     ComparisonThresholdRule, ParsedAnalysisAction, PositionSizingRequest, ThresholdRuleMutation,
 };
-use nami_core::universe::{FactorReturnUnit, FACTORS};
+
+use nami_core::universe::{factor_by_name, FactorReturnUnit};
+
+use crate::format::format_money;
+use crate::nl_shocks::{
+    clarify_incomplete_shock, factor_mentions, parse_shock_edits, ShockProblem,
+};
+use crate::sizing::names_retirement_account;
 
 /// Normalize Japanese full-width ASCII symbols, digits, minus signs, and whitespace into
 /// canonical ASCII while keeping CJK characters untouched.
@@ -67,11 +74,6 @@ pub fn extract_proceeds_cash_currency(text: &str) -> Option<String> {
     let lower = norm.to_ascii_lowercase();
     for (ccy, patterns_en, patterns_ja) in [
         (
-            "USD",
-            &["usd cash", "us dollar cash", "u.s. dollar cash", "as usd"][..],
-            &["米ドル現金", "ドル現金", "usd現金"][..],
-        ),
-        (
             "JPY",
             &["jpy cash", "yen cash", "as jpy"][..],
             &["円現金", "日本円現金", "jpy現金"][..],
@@ -110,6 +112,12 @@ pub fn extract_proceeds_cash_currency(text: &str) -> Option<String> {
             "CHF",
             &["chf cash", "as chf"][..],
             &["スイスフラン現金", "chf現金"][..],
+        ),
+        // Last: "ドル現金" is also the tail of the Singapore, Hong Kong, Canadian and Australian names.
+        (
+            "USD",
+            &["usd cash", "us dollar cash", "u.s. dollar cash", "as usd"][..],
+            &["米ドル現金", "ドル現金", "usd現金"][..],
         ),
     ] {
         if patterns_en.iter().any(|p| lower.contains(p))
@@ -176,6 +184,16 @@ fn contains_standalone_ccy(haystack: &str, needle: &str) -> bool {
         }
     }
     false
+}
+
+/// "ドルで" as a display request. After a number it is an amount ("500ドルで"), not a currency choice.
+fn names_display_dollar(norm: &str) -> bool {
+    norm.match_indices("ドルで").any(|(pos, _)| {
+        !norm[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '百' | '千' | '万' | '億'))
+    })
 }
 
 /// Role-aware extraction of an EXPLICIT requested display/reporting currency.
@@ -298,14 +316,12 @@ pub fn extract_currency(text: &str) -> Option<String> {
 
     // If user explicitly asked to keep the current display currency AND did not separately name
     // a new explicit display currency (e.g. "in yen" / "show in SGD"), honor the keep request.
+    let says = |phrases: &[&str]| phrases.iter().any(|p| contains_word(&lower, p));
     let explicit_display_ccy = {
         if norm_clean.contains("シンガポールドルで")
             || norm_clean.contains("シンガポールドル建て")
             || norm_clean.contains("シンガポールドル表示")
-            || lower.contains("in singapore dollar")
-            || lower.contains("in sgd")
-            || lower.contains("show in sgd")
-            || lower.contains("display in sgd")
+            || says(&["in singapore dollar", "in singapore dollars", "in sgd"])
             || lower.contains("sgd表示")
         {
             Some("SGD".to_string())
@@ -314,55 +330,48 @@ pub fn extract_currency(text: &str) -> Option<String> {
             || norm_clean.contains("円で表示")
             || norm_clean.contains("円で見せて")
             || norm_clean.contains("円表示")
-            || lower.contains("in yen")
-            || lower.contains("to yen")
-            || lower.contains("into yen")
-            || lower.contains("in jpy")
-            || lower.contains("show in jpy")
-            || lower.contains("display in jpy")
+            || says(&["in yen", "to yen", "into yen", "in japanese yen", "in jpy"])
         {
             Some("JPY".to_string())
         } else if norm_clean.contains("香港ドルで")
             || norm_clean.contains("香港ドル建て")
-            || lower.contains("in hkd")
-            || lower.contains("show in hkd")
+            || says(&["in hkd", "in hong kong dollars"])
         {
             Some("HKD".to_string())
         } else if norm_clean.contains("カナダドルで")
             || norm_clean.contains("カナダドル建て")
-            || lower.contains("in cad")
-            || lower.contains("show in cad")
+            || says(&["in cad", "in canadian dollars"])
         {
             Some("CAD".to_string())
         } else if norm_clean.contains("豪ドルで")
             || norm_clean.contains("豪ドル建て")
-            || lower.contains("in aud")
-            || lower.contains("show in aud")
+            || says(&["in aud", "in australian dollars"])
         {
             Some("AUD".to_string())
         } else if norm_clean.contains("米ドルで")
             || norm_clean.contains("ドル建て")
-            || lower.contains("in usd")
-            || lower.contains("show in usd")
-            || lower.contains("display in usd")
+            || names_display_dollar(&norm_clean)
+            || says(&["in usd", "in us dollars", "in u.s. dollars"])
         {
             Some("USD".to_string())
         } else if norm_clean.contains("ユーロで")
             || norm_clean.contains("ユーロ建て")
-            || lower.contains("in eur")
-            || lower.contains("show in eur")
+            || says(&["in eur", "in euro", "in euros"])
         {
             Some("EUR".to_string())
         } else if norm_clean.contains("ポンドで")
             || norm_clean.contains("ポンド建て")
-            || lower.contains("in gbp")
-            || lower.contains("show in gbp")
+            || says(&[
+                "in gbp",
+                "in pounds",
+                "in british pounds",
+                "in pounds sterling",
+            ])
         {
             Some("GBP".to_string())
         } else if norm_clean.contains("スイスフランで")
             || norm_clean.contains("スイスフラン建て")
-            || lower.contains("in chf")
-            || lower.contains("show in chf")
+            || says(&["in chf", "in swiss francs"])
         {
             Some("CHF".to_string())
         } else {
@@ -751,6 +760,30 @@ fn extract_mentioned_factors(norm: &str, lower: &str) -> Vec<String> {
     out
 }
 
+fn mentions_largest_loss(norm: &str, lower: &str) -> bool {
+    lower.contains("largest loss")
+        || lower.contains("biggest loss")
+        || lower.contains("deepest loss")
+        || lower.contains("worst case")
+        || norm.contains("損失が一番大きい")
+        || norm.contains("一番損失が大きい")
+        || norm.contains("損失が最も大きい")
+        || norm.contains("最も損失が大きい")
+        || norm.contains("損失が最大")
+        || norm.contains("最悪のケース")
+}
+
+/// "Which one lost the most?" names neither cases nor holdings. It does not make the prompt a case
+/// ranking, but inside an open comparison the ranking must run in the direction that was asked.
+fn asks_which_one_lost_most(norm: &str, lower: &str) -> bool {
+    let which_one = lower.starts_with("which has")
+        || lower.starts_with("which one")
+        || norm.contains("どれ")
+        || norm.contains("どちら")
+        || norm.contains("どっち");
+    which_one && mentions_largest_loss(norm, lower)
+}
+
 fn detects_case_ranking_prompt(norm: &str, lower: &str) -> Option<(String, Option<usize>)> {
     let asks_smallest_loss = lower.contains("smallest loss")
         || lower.contains("lowest loss")
@@ -758,28 +791,27 @@ fn detects_case_ranking_prompt(norm: &str, lower: &str) -> Option<(String, Optio
         || lower.contains("best case")
         || lower.contains("best of the")
         || lower.contains("which of the")
-            && (lower.contains("smallest")
-                || lower.contains("best")
-                || lower.contains("lowest")
-                || lower.contains("runner-up")
-                || lower.contains("second best"))
+            && (lower.contains("smallest") || lower.contains("best") || lower.contains("lowest"))
         || norm.contains("損失が一番小さい")
         || norm.contains("損失が最も小さい")
         || norm.contains("一番損失が小さい")
         || norm.contains("最も損失が小さい")
-        || norm.contains("2番目との差")
-        || norm.contains("2番目の差")
         || norm.contains("一番良いケース")
         || norm.contains("最も良いケース");
-    let asks_largest_loss_case = (lower.contains("largest loss")
-        || lower.contains("worst case")
-        || norm.contains("損失が一番大きい")
-        || norm.contains("最悪のケース"))
+    let names_a_holding =
+        norm.contains("銘柄") || norm.contains("保有") || norm.contains("ファクター");
+    let asks_largest_loss_case = mentions_largest_loss(norm, lower)
         && (lower.contains("which of")
+            || lower.contains("which case")
             || lower.contains("cases")
             || lower.contains("runner-up")
-            || norm.contains("ケース"));
-    if !asks_smallest_loss && !asks_largest_loss_case {
+            || norm.contains("ケース") && !names_a_holding);
+    // The gap to the runner-up says nothing about which end of the ranking was asked for.
+    let asks_runner_up = lower.contains("which of the")
+        && (lower.contains("runner-up") || lower.contains("second best"))
+        || norm.contains("2番目との差")
+        || norm.contains("2番目の差");
+    if !asks_smallest_loss && !asks_largest_loss_case && !asks_runner_up {
         return None;
     }
     let metric = if asks_largest_loss_case && !asks_smallest_loss {
@@ -869,119 +901,159 @@ fn detects_why_interaction_prompt(norm: &str, lower: &str) -> bool {
     en || ja
 }
 
-/// Parse a numeric amount (supporting commas like `1,250.50`) and optional attached currency or unit
-/// from a short clause segment (e.g. `"S$650 in each sell-off"`, `"650シンガポールドル"`, `"300 USD"`).
+/// Magnitude word right after a number ("1.2k", "3 million", "30万") as `(factor, chars used)`.
+fn amount_scale(rest: &[char]) -> Option<(f64, usize)> {
+    let skipped = rest.iter().take_while(|c| **c == ' ').count();
+    let tail: String = rest[skipped..].iter().take(9).collect();
+    let tail = tail.to_ascii_lowercase();
+    for (word, factor) in [
+        ("百万", 1e6),
+        ("千万", 1e7),
+        ("千", 1e3),
+        ("万", 1e4),
+        ("億", 1e8),
+        ("thousand", 1e3),
+        ("million", 1e6),
+        ("billion", 1e9),
+        ("mn", 1e6),
+        ("bn", 1e9),
+        ("k", 1e3),
+        ("m", 1e6),
+    ] {
+        let len = word.chars().count();
+        let is_whole_word = !word.is_ascii()
+            || !tail
+                .chars()
+                .nth(len)
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if tail.starts_with(word) && is_whole_word {
+            return Some((factor, skipped + len));
+        }
+    }
+    None
+}
+
+/// Unsigned amounts as `(start, end, value)` char spans, reading "1億2,000万" as one amount.
+fn threshold_amount_spans(chars: &[char]) -> Vec<(usize, usize, f64)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut total = 0.0_f64;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            let mut buf = String::new();
+            while i < chars.len() {
+                let next_is_digit = chars.get(i + 1).is_some_and(char::is_ascii_digit);
+                match chars[i] {
+                    c if c.is_ascii_digit() => buf.push(c),
+                    ',' if next_is_digit => {}
+                    '.' if !buf.contains('.') => buf.push('.'),
+                    _ => break,
+                }
+                i += 1;
+            }
+            let value = buf.parse::<f64>().unwrap_or(f64::NAN);
+            match amount_scale(&chars[i..]) {
+                Some((factor, used)) => {
+                    total += value * factor;
+                    i += used;
+                }
+                None => {
+                    total += value;
+                    break;
+                }
+            }
+        }
+        if total.is_finite() {
+            spans.push((start, i, total));
+        }
+    }
+    spans
+}
+
+/// Parse a numeric amount (supporting commas like `1,250.50` and magnitudes like `1.2k` / `30万`)
+/// and optional attached currency or unit from a short clause segment
+/// (e.g. `"S$650 in each sell-off"`, `"650シンガポールドル"`, `"300 USD"`).
 fn extract_threshold_amount_and_unit(segment: &str) -> Option<(f64, Option<String>, &'static str)> {
     let norm = normalize_prompt_text(segment);
     let chars: Vec<char> = norm.chars().collect();
-    let mut num_span: Option<(usize, usize, f64)> = None;
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_ascii_digit() {
-            let start = i;
-            let mut has_dot = false;
-            let mut buf = String::new();
-            while i < chars.len() {
-                let ch = chars[i];
-                if ch.is_ascii_digit() {
-                    buf.push(ch);
-                    i += 1;
-                } else if ch == ',' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
-                    i += 1;
-                } else if ch == '.' && !has_dot {
-                    has_dot = true;
-                    buf.push(ch);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if let Ok(v) = buf.parse::<f64>() {
-                if v.is_finite() && v >= 0.0 {
-                    num_span = Some((start, i, v));
-                    break;
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    let (start, end, val) = num_span?;
+    let span = threshold_amount_spans(&chars).into_iter().next()?;
+    Some(threshold_amount_with_unit(&chars, span))
+}
+
+/// Same, for text that ENDS at the comparison word ("…を30万円" + "以上"): the last amount counts.
+fn extract_trailing_threshold_amount(segment: &str) -> Option<(f64, Option<String>, &'static str)> {
+    let norm = normalize_prompt_text(segment);
+    let chars: Vec<char> = norm.chars().collect();
+    let span = threshold_amount_spans(&chars).into_iter().last()?;
+    Some(threshold_amount_with_unit(&chars, span))
+}
+
+fn threshold_amount_with_unit(
+    chars: &[char],
+    (start, end, val): (usize, usize, f64),
+) -> (f64, Option<String>, &'static str) {
     let before: String = chars[start.saturating_sub(8)..start].iter().collect();
-    let after: String = chars[end..(end + 16).min(chars.len())].iter().collect();
+    let after: String = chars[end..(end + 24).min(chars.len())].iter().collect();
     let before_u = before.trim_end().to_ascii_uppercase();
     let after_u = after.trim_start().to_ascii_uppercase();
-    let after_trim = after.trim_start();
 
-    if after_trim.starts_with('%')
-        || after_u.starts_with("PP")
-        || after_u.starts_with("PCT")
-        || after_u.starts_with("PERCENT")
-        || after_trim.starts_with("ポイント")
+    if after_u.starts_with("BP") || after_u.starts_with("BASIS POINT") {
+        return (val / 100.0, None, "pct_points");
+    }
+    if ["%", "PP", "PCT", "PERCENT", "ポイント", "パーセント"]
+        .iter()
+        .any(|u| after_u.starts_with(u))
     {
-        return Some((val, None, "pct_points"));
+        return (val, None, "pct_points");
     }
 
-    let ccy = if before_u.ends_with("S$")
-        || before_u.ends_with("SGD")
-        || after_u.starts_with("SGD")
-        || after_trim.starts_with("シンガポールドル")
-    {
-        Some("SGD".to_string())
-    } else if before_u.ends_with("HK$")
-        || before_u.ends_with("HKD")
-        || after_u.starts_with("HKD")
-        || after_trim.starts_with("香港ドル")
-    {
-        Some("HKD".to_string())
-    } else if before_u.ends_with("A$")
-        || before_u.ends_with("AUD")
-        || after_u.starts_with("AUD")
-        || after_trim.starts_with("豪ドル")
-    {
-        Some("AUD".to_string())
-    } else if before_u.ends_with("C$")
-        || before_u.ends_with("CAD")
-        || after_u.starts_with("CAD")
-        || after_trim.starts_with("カナダドル")
-    {
-        Some("CAD".to_string())
-    } else if before_u.ends_with("CHF")
-        || after_u.starts_with("CHF")
-        || after_trim.starts_with("スイスフラン")
-    {
-        Some("CHF".to_string())
-    } else if before_u.ends_with("¥")
-        || before_u.ends_with("￥")
-        || before_u.ends_with("JPY")
-        || after_u.starts_with("JPY")
-        || after_trim.starts_with("円")
-        || after_trim.starts_with("日本円")
-    {
-        Some("JPY".to_string())
-    } else if before_u.ends_with("€")
-        || before_u.ends_with("EUR")
-        || after_u.starts_with("EUR")
-        || after_trim.starts_with("ユーロ")
-    {
-        Some("EUR".to_string())
-    } else if before_u.ends_with("£")
-        || before_u.ends_with("GBP")
-        || after_u.starts_with("GBP")
-        || after_trim.starts_with("ポンド")
-    {
-        Some("GBP".to_string())
-    } else if before_u.ends_with("US$")
-        || before_u.ends_with("USD")
-        || before_u.ends_with('$')
-        || after_u.starts_with("USD")
-        || after_trim.starts_with("米ドル")
-    {
-        Some("USD".to_string())
-    } else {
-        None
-    };
-    Some((val, ccy, "reporting_money"))
+    // Order matters: every dollar prefix ends with a shorter one ("US$" with "S$", "CA$" with
+    // "A$", all of them with "$"), and "ドル" must not claim "シンガポールドル".
+    let ccy = [
+        (
+            "USD",
+            &["US$", "USD"][..],
+            &["USD", "US DOLLAR", "米ドル"][..],
+        ),
+        (
+            "CAD",
+            &["CA$", "CAD"],
+            &["CAD", "CANADIAN DOLLAR", "カナダドル"],
+        ),
+        (
+            "AUD",
+            &["AU$", "A$", "AUD"],
+            &["AUD", "AUSTRALIAN DOLLAR", "豪ドル"],
+        ),
+        (
+            "HKD",
+            &["HK$", "HKD"],
+            &["HKD", "HONG KONG DOLLAR", "香港ドル"],
+        ),
+        ("CAD", &["C$"], &[]),
+        (
+            "SGD",
+            &["S$", "SGD"],
+            &["SGD", "SINGAPORE DOLLAR", "シンガポールドル"],
+        ),
+        ("CHF", &["CHF"], &["CHF", "SWISS FRANC", "スイスフラン"]),
+        ("JPY", &["¥", "￥", "JPY"], &["JPY", "YEN", "円", "日本円"]),
+        ("EUR", &["€", "EUR"], &["EUR", "ユーロ"]),
+        ("GBP", &["£", "GBP"], &["GBP", "POUND", "ポンド"]),
+        ("USD", &["$"], &["DOLLAR", "ドル"]),
+    ]
+    .iter()
+    .find(|(_, prefixes, suffixes)| {
+        prefixes.iter().any(|p| before_u.ends_with(p))
+            || suffixes.iter().any(|s| after_u.starts_with(s))
+    })
+    .map(|(code, _, _)| code.to_string());
+    (val, ccy, "reporting_money")
 }
 
 /// Parse user-supplied sell-off protection minimums and rebound upside-cost caps in EN and JA.
@@ -1029,7 +1101,7 @@ pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThreshold
         ] {
             if let Some(pos) = norm.find(anchor) {
                 let window = safe_slice(norm, pos.saturating_sub(42), pos);
-                if let Some(parsed) = extract_threshold_amount_and_unit(window) {
+                if let Some(parsed) = extract_trailing_threshold_amount(window) {
                     selloff_match = Some(parsed);
                     break;
                 }
@@ -1144,7 +1216,7 @@ pub fn parse_threshold_rules(norm: &str, lower: &str) -> Vec<ComparisonThreshold
                     || window.contains("失う")
                 {
                     let tight = safe_slice(norm, pos.saturating_sub(38), pos);
-                    if let Some(parsed) = extract_threshold_amount_and_unit(tight) {
+                    if let Some(parsed) = extract_trailing_threshold_amount(tight) {
                         upside_match = Some(parsed);
                         break;
                     }
@@ -1329,14 +1401,19 @@ pub fn parse_threshold_mutation(
             || lower.contains(" to ")
             || lower.contains(" at "));
     if mentions_generic_limit_edit {
-        if let Some((amt, ccy_opt, _)) = extract_threshold_amount_and_unit(norm) {
-            let ccy_str = ccy_opt.as_deref().unwrap_or("SGD");
-            let val_s = if ccy_str == "SGD" {
-                format!("S${amt:.0}")
-            } else if ccy_str == "JPY" {
-                format!("¥{amt:.0}")
-            } else {
-                format!("{ccy_str} {amt:.0}")
+        if let Some((amt, ccy_opt, unit)) = extract_threshold_amount_and_unit(norm) {
+            // Echo exactly what was typed: the follow-up prompts re-parse this text, so a lost
+            // unit or a guessed currency would change the limit.
+            let val_s = match (unit, ccy_opt.as_deref()) {
+                ("pct_points", _) => format!("{amt}%"),
+                (_, Some(ccy)) => {
+                    let money = format_money(amt, ccy);
+                    money
+                        .strip_suffix(".00")
+                        .map(str::to_string)
+                        .unwrap_or(money)
+                }
+                (_, None) => format!("{amt}"),
             };
             let clar = if lang == "ja" {
                 ClarificationPrompt {
@@ -1550,87 +1627,158 @@ fn parse_compare_sizes(norm: &str, lower: &str) -> Vec<f64> {
     out
 }
 
-fn parse_locked_accounts(norm: &str, lower: &str) -> Vec<String> {
-    let mut locked = Vec::new();
-    let mentions_lock = lower.contains("lock")
-        || lower.contains("do not touch")
-        || lower.contains("don't touch")
-        || lower.contains("keep ")
-        || norm.contains("ロック")
-        || norm.contains("固定")
-        || norm.contains("動かさない");
-    if !mentions_lock {
-        return locked;
+/// Accounts the user asks to leave alone. Every clause decides for the accounts it names, so
+/// "lock Account A and trim from Account B" locks only Account A.
+fn parse_locked_accounts(lower: &str) -> Vec<String> {
+    let any = |text: &str, phrases: &[&str]| phrases.iter().any(|p| text.contains(p));
+    let any_word = |text: &str, words: &[&str]| words.iter().any(|w| contains_word(text, w));
+    let japanese = any(lower, &["ロック", "固定", "動かさない"]);
+    let asks_to_lock = |clause: &str| -> Option<bool> {
+        if any(
+            clause,
+            &["unlock", "don't lock", "do not lock", "not locked"],
+        ) {
+            Some(false)
+        } else if any_word(clause, &["lock", "locks", "locked", "locking", "exclude"])
+            || any(
+                clause,
+                &[
+                    "do not touch",
+                    "don't touch",
+                    "do not trim",
+                    "don't trim",
+                    "do not sell",
+                    "don't sell",
+                    "keep ",
+                    "ロック",
+                    "固定",
+                    "動かさない",
+                ],
+            )
+        {
+            Some(true)
+        } else if any_word(
+            clause,
+            &["trim", "sell", "cut", "reduce", "use", "take", "add", "buy"],
+        ) || any(clause, &["削減", "売", "使", "減ら"])
+        {
+            Some(false)
+        } else {
+            None
+        }
+    };
+
+    let mut locked_text = String::new();
+    for sentence in lower.split(['.', '?', '!', ';', '\n', '。', '？', '！']) {
+        let mut clauses = vec![sentence];
+        for separator in [
+            ",", "、", "(", ")", " and ", " but ", " then ", " while ", " with ",
+        ] {
+            clauses = clauses.iter().flat_map(|c| c.split(separator)).collect();
+        }
+        let mut states: Vec<Option<bool>> = clauses.iter().map(|c| asks_to_lock(c)).collect();
+        // A clause without a verb shares its neighbour's: the one before it in English, the one
+        // after it in Japanese, where the verb comes last.
+        for backwards in [japanese, !japanese] {
+            let order: Vec<usize> = if backwards {
+                (0..states.len()).rev().collect()
+            } else {
+                (0..states.len()).collect()
+            };
+            let mut neighbour = None;
+            for i in order {
+                states[i] = states[i].or(neighbour);
+                neighbour = states[i];
+            }
+        }
+        for (clause, state) in clauses.iter().zip(states) {
+            if state == Some(true) {
+                locked_text.push_str(clause);
+                locked_text.push('\n');
+            }
+        }
     }
-    if lower.contains("retirement")
-        || lower.contains("401k")
-        || lower.contains("ira")
-        || lower.contains("pension")
-        || lower.contains("ideco")
-        || norm.contains("退職")
-        || norm.contains("年金")
-        || norm.contains("確定拠出")
-    {
+
+    let mut locked = Vec::new();
+    if names_retirement_account(&locked_text) {
         locked.push("retirement".to_string());
     }
-    if lower.contains("nisa") || norm.contains("nisa") || norm.contains("ＮＩＳＡ") {
+    if locked_text.contains("nisa") {
         locked.push("nisa".to_string());
     }
-    for acct in ["account a", "account b", "account c"] {
-        if lower.contains(acct) && (lower.contains("lock") || lower.contains("exclude")) {
-            let label = acct
-                .split_whitespace()
-                .map(|w| {
-                    let mut cs = w.chars();
-                    match cs.next() {
-                        Some(c) => format!("{}{}", c.to_ascii_uppercase(), cs.as_str()),
-                        None => String::new(),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !locked.iter().any(|x| x.eq_ignore_ascii_case(&label)) {
-                locked.push(label);
-            }
+    for (name, label) in [
+        ("account a", "Account A"),
+        ("account b", "Account B"),
+        ("account c", "Account C"),
+    ] {
+        if contains_word(&locked_text, name) {
+            locked.push(label.to_string());
         }
     }
     locked
 }
 
-fn parse_sizing_preview_value(norm: &str, lower: &str, size_unit: &str) -> Option<f64> {
+/// Leading number of `text` with the sizing unit written next to it. The number must follow
+/// directly, apart from a ticker, a currency or a word such as "a" or "trimming".
+fn parse_stated_size(text: &str) -> Option<(f64, Option<&'static str>)> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let follows_directly = text[..start].split_whitespace().all(|word| {
+        let is_upper = |c: char| c.is_ascii_uppercase() || c == '.' || c == '-';
+        word.chars().all(is_upper)
+            || word.ends_with(['$', '¥', '￥', '€', '£'])
+            || [
+                "a", "an", "the", "of", "exactly", "trim", "trimming", "cut", "cutting", "sell",
+                "selling", "add", "adding", "buy", "buying",
+            ]
+            .iter()
+            .any(|filler| word.eq_ignore_ascii_case(filler))
+    });
+    if !follows_directly {
+        return None;
+    }
+    let number_len = text[start..]
+        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+        .unwrap_or(text.len() - start);
+    let after = text[start + number_len..].trim_start().to_ascii_lowercase();
+    // "a 10-share lot" states the lot size.
+    if ["-share", "share lot", "株単元", "株ロット"]
+        .iter()
+        .any(|lot| after.starts_with(lot))
+    {
+        return None;
+    }
+    let (value, currency, _) = extract_threshold_amount_and_unit(text)?;
+    let word = after
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    let unit = match word {
+        "pp" | "percentage" => Some("weight_pp"),
+        "percent" | "pct" => Some("pct_of_holding"),
+        "share" | "shares" | "sh" | "whole" => Some("shares"),
+        "lot" | "lots" => Some("lots"),
+        _ if after.starts_with("%ポイント") || after.starts_with("ポイント") => {
+            Some("weight_pp")
+        }
+        _ if after.starts_with('%') => Some("pct_of_holding"),
+        _ if after.starts_with('株') => Some("shares"),
+        _ if after.starts_with("単元") => Some("lots"),
+        _ => currency.map(|_| "cash"),
+    };
+    Some((value, unit))
+}
+
+/// The one size the user asks to look at, with its unit when they wrote one.
+fn parse_sizing_preview_value(norm: &str, lower: &str) -> Option<(f64, Option<&'static str>)> {
     // 1. Explicit English anchors: "Preview 9.80%", "Preview 2.9 pp", "Preview S$2,900", "Preview 29 shares", "Preview 3 lots"
     for anchor in ["preview ", "at ", "try "] {
-        if let Some(pos) = lower.find(anchor) {
-            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 32);
-            let tail_l = tail.to_ascii_lowercase();
-            // Skip "preview only" / "preview mode" (not a numeric size!)
-            if tail_l.starts_with("only") || tail_l.starts_with("mode") {
+        for (pos, _) in lower.match_indices(anchor) {
+            if lower[..pos].ends_with(|c: char| c.is_alphanumeric()) {
                 continue;
             }
-            let has_unit_hint = tail.contains('%')
-                || tail_l.contains("pp")
-                || tail_l.contains("share")
-                || tail_l.contains("lot")
-                || tail.contains('$')
-                || tail.contains('¥')
-                || tail.contains('€')
-                || tail.contains('£')
-                || tail_l.contains("sgd")
-                || tail_l.contains("usd")
-                || tail_l.contains("jpy")
-                || size_unit == "shares"
-                || size_unit == "lots"
-                || size_unit == "cash";
-            if has_unit_hint {
-                if let Some((v, _, _)) = extract_threshold_amount_and_unit(tail) {
-                    let valid = match size_unit {
-                        "pct_of_holding" | "weight_pp" => (0.0..=100.0).contains(&v),
-                        _ => v.is_finite() && v >= 0.0,
-                    };
-                    if valid {
-                        return Some(v);
-                    }
-                }
+            let tail = safe_slice(norm, pos + anchor.len(), pos + anchor.len() + 32);
+            if let Some(size) = parse_stated_size(tail) {
+                return Some(size);
             }
         }
     }
@@ -1642,20 +1790,18 @@ fn parse_sizing_preview_value(norm: &str, lower: &str, size_unit: &str) -> Optio
             pos + "プレビュー".len(),
             pos + "プレビュー".len() + 24,
         );
-        for slice in [before, after] {
-            if slice.contains('%')
-                || slice.contains("％")
-                || slice.contains("株")
-                || slice.contains("単元")
-                || slice.contains('$')
-                || slice.contains('¥')
-                || slice.to_ascii_lowercase().contains("pp")
-            {
-                if let Some((v, _, _)) = extract_threshold_amount_and_unit(slice) {
-                    if v.is_finite() && v >= 0.0 {
-                        return Some(v);
-                    }
-                }
+        let nearest_before = before
+            .rfind(|c: char| c.is_ascii_digit())
+            .map(|last| {
+                let is_number = |c: char| c.is_ascii_digit() || c == '.' || c == ',';
+                let number = before[..last].trim_end_matches(is_number);
+                let sign = |c: char| c.is_ascii_alphabetic() || "$¥￥€£".contains(c);
+                &before[number.trim_end_matches(sign).len()..]
+            })
+            .unwrap_or("");
+        for slice in [nearest_before, after] {
+            if let Some((v, Some(unit))) = parse_stated_size(slice) {
+                return Some((v, Some(unit)));
             }
         }
     }
@@ -1666,7 +1812,7 @@ fn parse_sizing_preview_value(norm: &str, lower: &str, size_unit: &str) -> Optio
             if tail.to_ascii_lowercase().contains("fail") {
                 if let Some(v) = extract_first_number(tail) {
                     if v.is_finite() && v >= 0.0 {
-                        return Some(v);
+                        return Some((v, None));
                     }
                 }
             }
@@ -1958,6 +2104,8 @@ pub fn parse_sizing_request(
         return None;
     }
 
+    let stated_preview = parse_sizing_preview_value(norm, lower);
+
     let size_unit = if lower.contains("percentage points of portfolio")
         || lower.contains("percentage points of weight")
         || lower.contains("percentage points of nav")
@@ -1998,7 +2146,9 @@ pub fn parse_sizing_request(
     {
         "cash"
     } else {
-        "pct_of_holding"
+        stated_preview
+            .and_then(|(_, unit)| unit)
+            .unwrap_or("pct_of_holding")
     };
 
     let (increment, invalid_increment_error) = match parse_sizing_increment(norm, lower, size_unit)
@@ -2076,8 +2226,18 @@ pub fn parse_sizing_request(
         || lower.contains("weight only research")
         || norm.contains("ウェイト専用リサーチ");
 
-    let locked_accounts = parse_locked_accounts(norm, lower);
-    let preview_size = parse_sizing_preview_value(norm, lower, size_unit);
+    let locked_accounts = parse_locked_accounts(lower);
+    // A number in another unit ("at S$650" while sizing in shares) is not the size to preview.
+    let preview_size = stated_preview
+        .filter(|(v, unit)| match unit {
+            Some("pct_of_holding") if size_unit == "weight_pp" => *v <= 100.0,
+            Some(unit) => {
+                *unit == size_unit
+                    && (!matches!(size_unit, "pct_of_holding" | "weight_pp") || *v <= 100.0)
+            }
+            None => matches!(size_unit, "shares" | "lots" | "cash"),
+        })
+        .map(|(v, _)| v);
 
     let ticker = tickers
         .iter()
@@ -2412,6 +2572,16 @@ fn is_read_only_explain_prompt(norm: &str, lower: &str) -> bool {
         return false;
     }
 
+    // "How much would I lose if SPY drops 20%?" states a new shock, exactly like "What if SPY
+    // drops 20%?"; answering it from the current case would ignore the number.
+    if !explicit_read_only_negation && lower.starts_with("how much w") && contains_word(lower, "if")
+    {
+        let edits = parse_shock_edits(norm);
+        if edits.problem.is_some() || !edits.overrides.is_empty() || !edits.deltas.is_empty() {
+            return false;
+        }
+    }
+
     // Explicit heatmap creation ("show a heatmap ... from -10% to +10% ... Explain the worst cell")
     // is NOT read-only when it specifies a grid creation verb + range!
     let creates_new_grid = (lower.contains("show a heatmap")
@@ -2461,6 +2631,20 @@ fn is_read_only_explain_prompt(norm: &str, lower: &str) -> bool {
 
 /// Detect quote-only review/cost questions so price checks NEVER authorize paid AI spend.
 fn is_quote_only_prompt(norm: &str, lower: &str) -> bool {
+    let any_word = |words: &[&str]| words.iter().any(|w| contains_word(lower, w));
+    // "How much would I lose if…" is a market question; only the price of the paid review is a quote.
+    let asks_ai_price = (lower.contains("how much would") || lower.contains("how much will"))
+        && (any_word(&[
+            "gemini",
+            "review",
+            "ai call",
+            "model call",
+            "second opinion",
+        ]) || any_word(&["cost", "costs", "charge", "spend"])
+            && !lower.contains('%')
+            && !any_word(&[
+                "upside", "rebound", "rally", "hedge", "trim", "drop", "falls",
+            ]));
     lower.contains("show the quote first")
         || lower.contains("show quote first")
         || lower.contains("quote first")
@@ -2471,8 +2655,7 @@ fn is_quote_only_prompt(norm: &str, lower: &str) -> bool {
         || lower.contains("cost estimate")
         || lower.contains("estimate the cost")
         || lower.contains("estimate cost")
-        || lower.contains("how much would")
-        || lower.contains("how much will")
+        || asks_ai_price
         || lower.contains("how much does gemini")
         || (lower.contains("before rerunning")
             && (lower.contains("quote") || lower.contains("propose")))
@@ -2652,318 +2835,89 @@ fn extract_requested_chart_types(norm: &str, lower: &str) -> Vec<AnalysisChartTy
     charts
 }
 
-type ParsedShockEdits = (
-    IndexMap<String, f64>,
-    IndexMap<String, f64>,
-    Vec<String>,
-    bool,
-    Option<String>,
-);
+const PRESET_SCENARIOS: [(&str, &str); 5] = [
+    ("ai_capex_unwind", "AI Capex Unwind"),
+    ("yen_carry_unwind", "Yen Carry Unwind"),
+    ("rates_inflation_shock", "US Rates & Inflation Shock"),
+    ("global_recession", "Global Recession & Credit Stress"),
+    ("oil_energy_shock", "Oil & Energy Supply Shock"),
+];
 
-/// Parse USD/JPY, TNX, SPY, XLK, etc. shock edits into exact native units from `FACTORS`.
-/// Returns `(overrides, deltas, locks, keep_fixed, rejection_reason)`.
-fn parse_shock_edits(text: &str) -> ParsedShockEdits {
-    let norm = normalize_prompt_text(text);
-    let mut overrides = IndexMap::new();
-    let mut deltas = IndexMap::new();
-    let mut locks = Vec::new();
-    let mut rejection: Option<String> = None;
-    let lower = norm.to_ascii_lowercase();
-
-    let keep_fixed = lower.contains("keep all other shocks fixed")
-        || lower.contains("keep other shocks fixed")
-        || lower.contains("holding other shocks fixed")
-        || lower.contains("all other shocks fixed")
-        || norm.contains("他のショックは固定")
-        || norm.contains("他は固定")
-        || norm.contains("その他のショックは維持");
-
-    let wants_lock_explicit = lower.contains("lock those")
-        || lower.contains("lock both")
-        || lower.contains("keep my")
-        || norm.contains("ロック")
-        || norm.contains("固定して");
-    let _ = wants_lock_explicit;
-
-    // 1. USD/JPY level / % spot move -> native LogReturn (`ln(1 + pct)`)
-    let mentions_usdjpy = lower.contains("usd/jpy")
-        || lower.contains("usdjpy")
-        || norm.contains("ドル円")
-        || norm.contains("円高")
-        || norm.contains("円安")
-        || lower.contains("stronger yen")
-        || lower.contains("weaker yen");
-    if mentions_usdjpy
-        && !lower.contains("heatmap")
-        && !norm.contains("ヒートマップ")
-        && !lower.contains("translation")
-        && !norm.contains("為替換算")
+/// True when the prompt asks for a hypothetical event or named scenario, as opposed to a
+/// question about the current run ("explain this scenario", "run a stress test").
+fn names_unknown_stress(norm: &str, lower: &str, names_holding: bool) -> bool {
+    if ["what if ", "what happens if ", "suppose "]
+        .iter()
+        .any(|p| lower.contains(p))
+        || [
+            "たらどう",
+            "たらいくら",
+            "したら損失",
+            "起きたら",
+            "起こったら",
+        ]
+        .iter()
+        .any(|p| norm.contains(p))
     {
-        let mut usdjpy_positions: Vec<usize> = Vec::new();
-        for pat in ["usd/jpy", "usdjpy", "stronger yen", "weaker yen"] {
-            let mut search_start = 0;
-            while let Some(rel) = lower[search_start..].find(pat) {
-                usdjpy_positions.push(search_start + rel);
-                search_start += rel + pat.len();
-            }
-        }
-        for pat in ["ドル円", "円高", "円安"] {
-            let mut search_start = 0;
-            while let Some(rel) = norm[search_start..].find(pat) {
-                usdjpy_positions.push(search_start + rel);
-                search_start += rel + pat.len();
-            }
-        }
-        usdjpy_positions.sort_unstable();
-        // Coalesce adjacent mentions of the same USD/JPY clause (e.g. "ドル円を8%円高")
-        let mut coalesced: Vec<usize> = Vec::new();
-        for pos in usdjpy_positions {
-            if coalesced
-                .last()
-                .is_some_and(|&prev| pos.saturating_sub(prev) <= 24)
-            {
-                continue;
-            }
-            coalesced.push(pos);
-        }
-
-        // Check for contradictory duplicate USDJPY instructions (e.g. "+5% and -8%")
-        let mut parsed_vals: Vec<f64> = Vec::new();
-        for &anchor_pos in &coalesced {
-            let before = safe_slice(&norm, anchor_pos.saturating_sub(24), anchor_pos);
-            let after_raw = safe_slice(&norm, anchor_pos, anchor_pos.saturating_add(72));
-            // Bound clause at sentence/clause delimiters so adjacent factors (e.g. "、米10年債") never bleed in
-            let after = after_raw
-                .split(['、', '。', ';', '\n'])
-                .next()
-                .unwrap_or(after_raw);
-            let after_l = after.to_ascii_lowercase();
-            let before_l = before.to_ascii_lowercase();
-
-            // Support Japanese "8%円高" (number before 円高) as well as "USD/JPY 8% below" (number after)
-            let num_opt = if after.starts_with("円高") || after.starts_with("円安") {
-                extract_all_numbers(before)
-                    .into_iter()
-                    .last()
-                    .or_else(|| extract_first_number(after))
-            } else {
-                extract_first_number(after)
-            };
-            if let Some(raw_num) = num_opt {
-                // Reject impossible spot drop >= 100% (e.g. "120% below spot")
-                let combined_l = format!("{before_l} {after_l}");
-                let combined_orig = format!("{before} {after}");
-                let is_below = after_l.contains("below")
-                    || after_l.contains("down")
-                    || after_l.contains("drop")
-                    || after_l.contains("fall")
-                    || combined_l.contains("stronger yen")
-                    || combined_orig.contains("円高")
-                    || raw_num < 0.0;
-                let pct_abs = raw_num.abs() / 100.0;
-                if is_below && pct_abs >= 0.80 {
-                    rejection = Some(format!(
-                        "Rejected impossible USD/JPY move ({raw_num:+.1}%): spot cannot fall by >= 80%."
-                    ));
-                } else if pct_abs > 1e-6 && pct_abs < 0.80 {
-                    let spot_mult = if is_below {
-                        1.0 - pct_abs
-                    } else {
-                        1.0 + pct_abs
-                    };
-                    if spot_mult > 0.2 {
-                        let log_ret = spot_mult.ln();
-                        if let Some(&prev) = parsed_vals.first() {
-                            if (prev - log_ret).abs() > 1e-4 {
-                                rejection = Some(
-                                    "Contradictory USD/JPY shock edits detected in one instruction; specify a single target move."
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        parsed_vals.push(log_ret);
-                        overrides.insert("USDJPY".to_string(), log_ret);
-                        if !locks.iter().any(|l| l == "USDJPY") {
-                            locks.push("USDJPY".to_string());
-                        }
-                    }
-                }
-            }
-        }
+        return true;
     }
-
-    // 2. US 10-year yield (TNX) -> native YieldChange (`bp / 10_000.0`)
-    let mentions_tnx = lower.contains("10-year yield")
-        || lower.contains("10y yield")
-        || lower.contains("10-year treasury")
-        || contains_word(&lower, "tnx")
-        || norm.contains("10年債利回り")
-        || norm.contains("米10年");
-    if mentions_tnx && !lower.contains("heatmap") && !norm.contains("ヒートマップ") {
-        let anchor_pos = lower
-            .find("10-year yield")
-            .or_else(|| lower.find("10y yield"))
-            .or_else(|| lower.find("10-year treasury"))
-            .or_else(|| lower.find("tnx"))
-            .or_else(|| norm.find("10年債利回り"))
-            .or_else(|| norm.find("米10年"))
-            .unwrap_or(0);
-        let start = anchor_pos.saturating_sub(32);
-        let slice = safe_slice(&norm, start, anchor_pos.saturating_add(84));
-        let slice_lower = slice.to_ascii_lowercase();
-        let after_start = {
-            let skip = if norm[anchor_pos..].starts_with("米10年") {
-                "米10年".len()
-            } else if norm[anchor_pos..].starts_with("10年債利回り") {
-                "10年債利回り".len()
-            } else if lower[anchor_pos..].starts_with("10-year") {
-                7
-            } else {
-                3
-            };
-            let mut p = (anchor_pos + skip).min(norm.len());
-            while p < norm.len() && !norm.is_char_boundary(p) {
-                p += 1;
-            }
-            p
-        };
-        let after_anchor = safe_slice(&norm, after_start, anchor_pos.saturating_add(84));
-        let before_anchor = safe_slice(&norm, start, anchor_pos);
-        // Support both "TNX +50 bp" (after) and "add 50 bp to TNX" (before)
-        let num_opt = extract_first_number(after_anchor)
-            .or_else(|| extract_all_numbers(before_anchor).into_iter().last());
-        if let Some(raw_num) = num_opt {
-            let is_bp = slice_lower.contains("bp")
-                || slice_lower.contains("basis point")
-                || slice.contains("ベーシス");
-            let mag = if is_bp {
-                raw_num.abs() / 10_000.0
-            } else {
-                raw_num.abs() / 100.0
-            };
-            if mag > 0.10 {
-                rejection = Some(format!(
-                    "Rejected implausible TNX yield shock ({:.0} bp): exceeds ±1,000 bp sanity limit.",
-                    mag * 10_000.0
-                ));
-            } else if mag > 1e-7 && mag <= 0.10 {
-                let is_down = slice_lower.contains("lower")
-                    || slice_lower.contains("cut")
-                    || slice_lower.contains("fall")
-                    || slice_lower.contains("drop")
-                    || slice_lower.contains("reduce")
-                    || slice.contains("低下")
-                    || slice.contains("引下")
-                    || slice.contains("引き下げ")
-                    || raw_num < 0.0;
-                let signed = if is_down { -mag } else { mag };
-                let is_incremental = slice_lower.contains("another")
-                    || slice_lower.contains("further")
-                    || slice_lower.contains("more")
-                    || slice_lower.contains("raise")
-                    || slice_lower.contains("add ")
-                    || slice_lower.contains("increase")
-                    || slice.contains("さらに")
-                    || slice.contains("上乗せ")
-                    || slice.contains("引き上げ");
-                if is_incremental && !slice_lower.contains("set tnx to") {
-                    deltas.insert("TNX".to_string(), signed);
-                } else {
-                    overrides.insert("TNX".to_string(), signed);
-                }
-                if !locks.iter().any(|l| l == "TNX") {
-                    locks.push("TNX".to_string());
-                }
-            }
-        }
+    // "What would a zombie apocalypse do?" asks about an event; "What would a trim do?"
+    // asks about a trade.
+    let asks_effect_of_event = ["would a ", "would an "].iter().any(|p| lower.contains(p))
+        && ["do", "affect", "impact", "hit", "hurt", "mean"]
+            .iter()
+            .any(|w| contains_word(lower, w))
+        && ![
+            "trim", "sale", "sell", "buy", "purchase", "hedge", "trade", "smaller", "larger",
+        ]
+        .iter()
+        .any(|w| contains_word(lower, w));
+    if asks_effect_of_event && !names_holding {
+        return true;
     }
+    let runs = ["run", "simulate", "stress", "model", "replay"]
+        .iter()
+        .any(|w| contains_word(lower, w));
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    const EVENTS: [&str; 7] = [
+        "scenario", "crisis", "crash", "pandemic", "bubble", "war", "meltdown",
+    ];
+    const GENERIC: [&str; 24] = [
+        "a", "active", "another", "any", "base", "current", "default", "each", "edited", "every",
+        "existing", "my", "new", "original", "previous", "same", "selected", "stress", "that",
+        "the", "this", "trimmed", "worst", "your",
+    ];
+    let named = words
+        .windows(2)
+        .any(|w| EVENTS.contains(&w[1]) && !GENERIC.contains(&w[0]));
+    let named_ja = ["危機", "暴落", "パンデミック", "戦争", "バブル崩壊"]
+        .iter()
+        .any(|w| norm.contains(w))
+        && (norm.contains("実行") || norm.contains("シナリオ") || norm.contains("ストレス"));
+    (runs && named) || named_ja
+}
 
-    // 3. Generic explicit factor overrides like "set SPY to -15%", "change XLK to -12%"
-    if !lower.contains("heatmap") && !norm.contains("ヒートマップ") {
-        let upper = norm.to_ascii_uppercase();
-        let has_edit_verb = contains_word(&lower, "set")
-            || lower.contains("change ")
-            || lower.contains("shock ")
-            || lower.contains("override")
-            || norm.contains("に設定")
-            || norm.contains("に変更");
-        if has_edit_verb {
-            for f in FACTORS {
-                if f.name == "USDJPY" || f.name == "TNX" {
-                    continue;
-                }
-                if contains_word(&upper, f.name) {
-                    let mut matches: Vec<f64> = Vec::new();
-                    let mut search_start = 0;
-                    while let Some(rel) = upper[search_start..].find(f.name) {
-                        let pos = search_start + rel;
-                        search_start = pos + f.name.len();
-                        let left_ok =
-                            pos == 0 || !upper.as_bytes()[pos - 1].is_ascii_alphanumeric();
-                        let right_ok = pos + f.name.len() == upper.len()
-                            || !upper.as_bytes()[pos + f.name.len()].is_ascii_alphanumeric();
-                        if !left_ok || !right_ok {
-                            continue;
-                        }
-                        let after = safe_slice(&norm, pos + f.name.len(), pos + f.name.len() + 32);
-                        let after_l = after.to_ascii_lowercase();
-                        if after.contains('%') || after_l.contains("bp") {
-                            if let Some(raw_num) = extract_first_number(after) {
-                                let val = match f.unit {
-                                    FactorReturnUnit::YieldChange => raw_num / 10_000.0,
-                                    FactorReturnUnit::LogReturn => {
-                                        let mult = 1.0 + raw_num / 100.0;
-                                        if mult <= 0.1 {
-                                            rejection = Some(format!(
-                                                "Rejected impossible {} shock ({raw_num:+.1}%).",
-                                                f.name
-                                            ));
-                                            continue;
-                                        }
-                                        mult.ln()
-                                    }
-                                    FactorReturnUnit::SimpleReturn => {
-                                        if raw_num <= -100.0 || raw_num > 300.0 {
-                                            rejection = Some(format!(
-                                                "Rejected impossible {} return shock ({raw_num:+.1}%).",
-                                                f.name
-                                            ));
-                                            continue;
-                                        }
-                                        raw_num / 100.0
-                                    }
-                                };
-                                if val.is_finite() {
-                                    if let Some(&prev) = matches.first() {
-                                        if (prev - val).abs() > 1e-4 {
-                                            rejection = Some(format!(
-                                                "Contradictory {} shock values detected in one instruction.",
-                                                f.name
-                                            ));
-                                        }
-                                    }
-                                    matches.push(val);
-                                    if val.abs() <= 0.80 {
-                                        overrides.insert(f.name.to_string(), val);
-                                        if !locks.iter().any(|l| l == f.name) {
-                                            locks.push(f.name.to_string());
-                                        }
-                                    } else {
-                                        rejection = Some(format!(
-                                            "Rejected extreme {} shock ({raw_num:+.1}%) outside ±80% bound.",
-                                            f.name
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+fn clarify_unknown_stress(lang: &str) -> ClarificationPrompt {
+    ClarificationPrompt {
+        question: if lang == "ja" {
+            "該当する内蔵シナリオまたはファクター変動が見つかりません。下のシナリオを選ぶか、「SPYを20%下落に設定」のように変動幅を指定してください。その他のストレスは「ストレス」画面で文章から実行できます。"
+        } else {
+            "That does not match a built-in scenario or factor move. Pick a scenario below, or state a move such as \"SPY drops 20%\". Other stresses can be run from a description on the Stress screen."
         }
+        .to_string(),
+        options: PRESET_SCENARIOS
+            .iter()
+            .map(|(key, label)| ClarificationOption {
+                id: (*key).to_string(),
+                label: (*label).to_string(),
+                description: format!("Run canonical scenario `{key}`."),
+                follow_up_prompt: format!("Run scenario {key}"),
+            })
+            .collect(),
     }
-
-    (overrides, deltas, locks, keep_fixed, rejection)
 }
 
 type HeatmapAxesSpec = (String, (f64, f64, f64), String, (f64, f64, f64));
@@ -2992,109 +2946,152 @@ fn is_two_factor_grid_request(norm: &str, lower: &str) -> bool {
     has_two_ranges && has_step
 }
 
-fn parse_heatmap_axes(text: &str) -> HeatmapAxesSpec {
+/// Default sweep for a heatmap axis, in the axis unit: percent, or basis points for yields.
+pub fn default_heatmap_range(factor: &str) -> (f64, f64, f64) {
+    if factor.eq_ignore_ascii_case("SPY") {
+        (-20.0, 0.0, 5.0)
+    } else if factor_by_name(factor).is_some_and(|f| f.unit == FactorReturnUnit::YieldChange) {
+        (-50.0, 50.0, 25.0)
+    } else {
+        (-10.0, 10.0, 5.0)
+    }
+}
+
+/// Whether the wording names two axes, so an unrecognized one must be asked about, not replaced.
+fn names_two_heatmap_axes(norm: &str, lower: &str) -> bool {
+    if lower.matches("from ").count() >= 2
+        || norm.matches("から").count() >= 2
+        || norm.contains('×')
+        || ["against", "versus", "vs"]
+            .iter()
+            .any(|w| contains_word(lower, w))
+    {
+        return true;
+    }
+    if let Some(pos) = norm.find("ヒートマップ") {
+        return norm[..pos].contains('と');
+    }
+    let Some(pos) = lower.find("heatmap of ") else {
+        return false;
+    };
+    let named = lower[pos..]
+        .split([',', '.', '?', ';'])
+        .next()
+        .unwrap_or("");
+    named.split_once(" and ").is_some_and(|(_, second)| {
+        !["explain", "show", "tell", "highlight", "mark", "describe"]
+            .iter()
+            .any(|verb| second.trim_start().starts_with(verb))
+    })
+}
+
+fn clarify_heatmap_axes(known: Option<&str>, lang: &str) -> ClarificationPrompt {
+    let ja = lang == "ja";
+    let first = known.unwrap_or("USDJPY");
+    let question = match (known, ja) {
+        (Some(k), true) => format!(
+            "ヒートマップの軸のうち、対応するファクターとして認識できたのは {k} だけです。もう一方の軸を選ぶか、SPY・ドル円・米10年債利回り・原油・VIX などのファクター名で指定してください（まだ何も計算していません）。"
+        ),
+        (None, true) => "ヒートマップの2つの軸を、対応するファクターとして認識できませんでした。SPY・ドル円・米10年債利回り・原油・VIX などのファクター名で指定してください（まだ何も計算していません）。".to_string(),
+        (Some(k), false) => format!(
+            "Only {k} was recognized as a supported factor for this heatmap. Pick the other axis, or name a factor such as SPY, USD/JPY, the US 10-year yield, oil or VIX. Nothing has been calculated yet."
+        ),
+        (None, false) => "Neither heatmap axis was recognized as a supported factor. Name two factors such as SPY, USD/JPY, the US 10-year yield, oil or VIX. Nothing has been calculated yet.".to_string(),
+    };
+    let options = ["SPY", "TNX", "OIL"]
+        .into_iter()
+        .filter(|second| *second != first)
+        .map(|second| ClarificationOption {
+            id: format!("heatmap_{first}_{second}").to_ascii_lowercase(),
+            label: format!("{first} × {second}"),
+            description: String::new(),
+            follow_up_prompt: if ja {
+                format!("{first} と {second} のヒートマップを表示して")
+            } else {
+                format!("Show a heatmap of {first} against {second}")
+            },
+        })
+        .collect();
+    ClarificationPrompt { question, options }
+}
+
+/// Axes and ranges for a two-factor grid. `Err` carries the only factor recognized when the
+/// wording names a second one this registry does not have.
+fn parse_heatmap_axes(text: &str) -> Result<HeatmapAxesSpec, Option<&'static str>> {
     let norm = normalize_prompt_text(text);
     let lower = norm.to_ascii_lowercase();
-    let upper = norm.to_ascii_uppercase();
 
-    // Detect step size (e.g. "5 percentage point steps", "every 5 percentage points", "5%刻み")
-    let mut default_step = 5.0_f64;
-    if let Some(pos) = lower
-        .find("percentage point")
-        .or_else(|| lower.find("pp step"))
-        .or_else(|| lower.find("% step"))
-        .or_else(|| norm.find("刻み"))
+    // Detect step size (e.g. "5 percentage point steps", "every 25 bp", "5%刻み")
+    let mut step: Option<f64> = None;
+    if let Some(pos) = [
+        "percentage point",
+        "pp step",
+        "% step",
+        "bp step",
+        "basis point step",
+    ]
+    .iter()
+    .find_map(|unit| lower.find(unit))
+    .or_else(|| norm.find("刻み"))
     {
         let before = safe_slice(&norm, pos.saturating_sub(14), pos);
-        if let Some(n) = extract_all_numbers(before).into_iter().last() {
-            if n > 0.0 && n <= 20.0 {
-                default_step = n;
-            }
-        }
+        step = extract_all_numbers(before).into_iter().last();
     } else if let Some(pos) = lower.find("every ") {
-        let after = safe_slice(&norm, pos + 6, pos + 20);
-        if let Some(n) = extract_first_number(after) {
-            if n > 0.0 && n <= 20.0 {
-                default_step = n;
-            }
-        }
+        step = extract_first_number(safe_slice(&norm, pos + 6, pos + 20));
     }
+    let step = step.filter(|n| *n > 0.0 && *n <= 100.0);
 
     // Identify two factors mentioned in order
-    let mut candidates: Vec<(usize, String)> = Vec::new();
-    if let Some(p) = lower
-        .find("usd/jpy")
-        .or_else(|| lower.find("usdjpy"))
-        .or_else(|| norm.find("ドル円"))
-    {
-        candidates.push((p, "USDJPY".to_string()));
-    }
-    for f in FACTORS {
-        if f.name == "USDJPY" {
-            continue;
-        }
-        if contains_word(&upper, f.name) {
-            if let Some(p) = upper.find(f.name) {
-                candidates.push((p, f.name.to_string()));
-            }
+    let mut candidates: Vec<(usize, usize, &'static str)> = Vec::new();
+    for m in factor_mentions(&norm, &lower) {
+        if !candidates.iter().any(|c| c.2 == m.2) {
+            candidates.push(m);
         }
     }
-    candidates.sort_by_key(|(pos, _)| *pos);
-    candidates.dedup_by(|a, b| a.1 == b.1);
+    if candidates.len() < 2 && names_two_heatmap_axes(&norm, &lower) {
+        return Err(candidates.first().map(|c| c.2));
+    }
 
-    let first_factor = candidates
-        .first()
-        .map(|(_, k)| k.clone())
-        .unwrap_or_else(|| "USDJPY".to_string());
+    let first_factor = candidates.first().map_or("USDJPY", |c| c.2).to_string();
     let second_factor = candidates
         .get(1)
-        .map(|(_, k)| k.clone())
-        .unwrap_or_else(|| {
+        .map_or(
             if first_factor == "SPY" {
-                "USDJPY".to_string()
+                "USDJPY"
             } else {
-                "SPY".to_string()
-            }
-        });
-
-    let mut first_range = if first_factor == "SPY" {
-        (-20.0, 0.0, default_step)
-    } else {
-        (-10.0, 10.0, default_step)
+                "SPY"
+            },
+            |c| c.2,
+        )
+        .to_string();
+    let with_step = |factor: &str| {
+        let (lo, hi, default_step) = default_heatmap_range(factor);
+        (lo, hi, step.unwrap_or(default_step))
     };
-    let mut second_range = if second_factor == "SPY" {
-        (-20.0, 0.0, default_step)
-    } else {
-        (-10.0, 10.0, default_step)
-    };
-
-    if let Some((pos_1, _)) = candidates.first() {
-        let end_1 = candidates.get(1).map(|(p, _)| *p).unwrap_or(norm.len());
-        let nums_1 = extract_all_numbers(safe_slice(&norm, *pos_1, end_1));
-        if nums_1.len() >= 2 {
-            let lo = nums_1[0].min(nums_1[1]);
-            let hi = nums_1[0].max(nums_1[1]);
-            if (hi - lo).abs() > 1e-6 {
-                first_range = (lo, hi, default_step);
-            }
+    let mut first_range = with_step(&first_factor);
+    let mut second_range = with_step(&second_factor);
+    let stated_range = |start: usize, end: usize, fallback: (f64, f64, f64)| {
+        let nums = extract_all_numbers(safe_slice(&norm, start, end));
+        if nums.len() < 2 || (nums[0] - nums[1]).abs() <= 1e-6 {
+            return fallback;
         }
+        (nums[0].min(nums[1]), nums[0].max(nums[1]), fallback.2)
+    };
+
+    // Numbers count from the END of each name: "10-year yield" and "S&P 500" carry digits.
+    if let Some((_, end_1, _)) = candidates.first() {
+        let end = candidates.get(1).map(|c| c.0).unwrap_or(norm.len());
+        first_range = stated_range(*end_1, end, first_range);
     }
-    if let Some((pos_2, _)) = candidates.get(1) {
+    if let Some((_, end_2, _)) = candidates.get(1) {
         // Stop before "every N" / "both in N" so step number isn't mistaken for an endpoint
-        let tail_end = lower[*pos_2..]
+        let tail_end = lower[*end_2..]
             .find("every ")
-            .or_else(|| lower[*pos_2..].find("both in "))
-            .or_else(|| norm[*pos_2..].find("刻み"))
-            .map(|rel| *pos_2 + rel)
+            .or_else(|| lower[*end_2..].find("both in "))
+            .or_else(|| norm[*end_2..].find("刻み"))
+            .map(|rel| *end_2 + rel)
             .unwrap_or(norm.len());
-        let nums_2 = extract_all_numbers(safe_slice(&norm, *pos_2, tail_end));
-        if nums_2.len() >= 2 {
-            let lo = nums_2[0].min(nums_2[1]);
-            let hi = nums_2[0].max(nums_2[1]);
-            if (hi - lo).abs() > 1e-6 {
-                second_range = (lo, hi, default_step);
-            }
-        }
+        second_range = stated_range(*end_2, tail_end, second_range);
     }
 
     // In English plotting ("plot Y against X" / "show SPY ... against USD/JPY ..."),
@@ -3104,11 +3101,11 @@ fn parse_heatmap_axes(text: &str) -> HeatmapAxesSpec {
         between.contains("against") || between.contains("versus") || between.contains(" vs ")
     };
 
-    if is_y_against_x {
+    Ok(if is_y_against_x {
         (second_factor, second_range, first_factor, first_range)
     } else {
         (first_factor, first_range, second_factor, second_range)
-    }
+    })
 }
 
 /// Detect explicit follow-through on a clarified position trim/reduction
@@ -3437,7 +3434,12 @@ pub fn parse_analysis_prompt(
         keep_display_currency,
         selected_factors,
         comparison_mode: None,
-        sort_metric: case_ranking_match.as_ref().map(|(m, _)| m.clone()),
+        sort_metric: case_ranking_match
+            .as_ref()
+            .map(|(m, _)| m.clone())
+            .or_else(|| {
+                asks_which_one_lost_most(&norm, &lower).then(|| "largest_loss".to_string())
+            }),
         asks_why_interaction,
         use_existing_runs_only,
         requested_case_count,
@@ -3779,7 +3781,15 @@ pub fn parse_analysis_prompt(
 
     // 4. Two-factor sensitivity heatmap / range grid
     if is_two_factor_grid_request(&norm, &lower) {
-        let (xf, xr, yf, yr) = parse_heatmap_axes(&norm);
+        let (xf, xr, yf, yr) = match parse_heatmap_axes(&norm) {
+            Ok(axes) => axes,
+            Err(known) => {
+                base.kind = AnalysisActionKind::ClarifyAmbiguity;
+                base.clarification = Some(clarify_heatmap_axes(known, &lang));
+                base.summary = "Ask which factor belongs on the unrecognized heatmap axis instead of substituting one.".to_string();
+                return base;
+            }
+        };
         base.kind = AnalysisActionKind::GenerateSensitivityHeatmap;
         base.target_chart_type = Some(AnalysisChartType::SensitivityHeatmap);
         base.target_chart_types = vec![AnalysisChartType::SensitivityHeatmap];
@@ -3958,19 +3968,30 @@ pub fn parse_analysis_prompt(
     }
 
     // 8. Explicit factor shock edits (e.g. USD/JPY -8% below spot, TNX +50 bp)
-    let (overrides, deltas, locks, keep_fixed, rejection) = parse_shock_edits(&norm);
-    if let Some(reason) = rejection {
-        base.kind = AnalysisActionKind::Unsupported;
-        base.parse_rejection_reason = Some(reason.clone());
-        base.summary = reason;
-        return base;
+    let edits = parse_shock_edits(&norm);
+    match edits.problem {
+        Some(ShockProblem::Rejected(ref reason)) => {
+            base.kind = AnalysisActionKind::Unsupported;
+            base.parse_rejection_reason = Some(reason.clone());
+            base.summary = reason.clone();
+            return base;
+        }
+        Some(ShockProblem::Incomplete { factor, size }) => {
+            base.kind = AnalysisActionKind::ClarifyAmbiguity;
+            base.clarification = Some(clarify_incomplete_shock(&edits, factor, size, &lang));
+            base.summary =
+                "A factor move is missing its direction or size; requesting clarification."
+                    .to_string();
+            return base;
+        }
+        None => {}
     }
-    if !overrides.is_empty() || !deltas.is_empty() {
+    if !edits.overrides.is_empty() || !edits.deltas.is_empty() {
         base.kind = AnalysisActionKind::EditShocks;
-        base.factor_overrides = overrides;
-        base.factor_deltas = deltas;
-        base.locked_factors = locks;
-        base.keep_other_shocks_fixed = keep_fixed;
+        base.factor_overrides = edits.overrides;
+        base.factor_deltas = edits.deltas;
+        base.locked_factors = edits.locks;
+        base.keep_other_shocks_fixed = edits.keep_fixed;
         base.summary = "Branch parent run with exact native-unit factor overrides/deltas and compare on matched scale.".to_string();
         return base;
     }
@@ -4080,6 +4101,16 @@ pub fn parse_analysis_prompt(
         return base;
     }
 
+    // 12b. A stress nami does not have: ask, rather than answer about a different one.
+    if scenario_match == ScenarioMatch::None
+        && names_unknown_stress(&norm, &lower, !tickers.is_empty())
+    {
+        base.kind = AnalysisActionKind::ClarifyAmbiguity;
+        base.clarification = Some(clarify_unknown_stress(&lang));
+        base.summary = "No built-in scenario or factor move matches this request; requesting explicit user choice.".to_string();
+        return base;
+    }
+
     // 13. Selection / specific holding / worst-cell explanation
     if selected_id.is_some() || resolved_cell.is_some() || !tickers.is_empty() {
         base.kind = AnalysisActionKind::ExplainSelection;
@@ -4096,6 +4127,80 @@ pub fn parse_analysis_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sizing(prompt: &str) -> PositionSizingRequest {
+        let norm = normalize_prompt_text(prompt);
+        parse_sizing_request(&norm, &norm.to_lowercase(), &[], true)
+            .unwrap_or_else(|| panic!("not a sizing question: {prompt}"))
+    }
+
+    #[test]
+    fn a_limit_or_a_step_is_not_mistaken_for_the_size_to_preview() {
+        for (prompt, unit, preview) in [
+            (
+                "How many shares must I trim to protect at least S$650 after fees?",
+                "shares",
+                None,
+            ),
+            (
+                "What trim size in increments of 0.05% meets both limits?",
+                "pct_of_holding",
+                None,
+            ),
+            (
+                "Preview the smallest change that costs at most S$300",
+                "pct_of_holding",
+                None,
+            ),
+            ("Preview 29 shares", "shares", Some(29.0)),
+            ("Preview PLTR trim of 29 shares", "shares", Some(29.0)),
+            ("Preview 9.80%", "pct_of_holding", Some(9.8)),
+            ("Preview 2.9 pp", "weight_pp", Some(2.9)),
+            ("Preview S$2,900", "cash", Some(2900.0)),
+            (
+                "How many shares meet both limits? Try 28.",
+                "shares",
+                Some(28.0),
+            ),
+            (
+                "What trim size meets both limits at 9.8%?",
+                "pct_of_holding",
+                Some(9.8),
+            ),
+            ("最小サイズは？29株をプレビュー", "shares", Some(29.0)),
+        ] {
+            let req = sizing(prompt);
+            assert_eq!(
+                (req.size_unit.as_str(), req.preview_size),
+                (unit, preview),
+                "{prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_accounts_named_with_the_lock_are_locked() {
+        for (rest, locked) in [
+            ("Lock Account A and trim from Account B.", vec!["Account A"]),
+            ("Trim from Account B, lock Account A.", vec!["Account A"]),
+            (
+                "Lock Account A and Account B.",
+                vec!["Account A", "Account B"],
+            ),
+            (
+                "Don't trim from Account B, keep Account A locked.",
+                vec!["Account A", "Account B"],
+            ),
+            ("Keep my retirement account locked.", vec!["retirement"]),
+            ("Lock my IRA.", vec!["retirement"]),
+            ("Lock this aspirational Akira portfolio.", vec![]),
+            ("退職口座はロックして、NISAから削減。", vec!["retirement"]),
+            ("退職口座、NISAはロック。", vec!["retirement", "nisa"]),
+        ] {
+            let req = sizing(&format!("How many shares meet both limits? {rest}"));
+            assert_eq!(req.locked_accounts, locked, "{rest}");
+        }
+    }
 
     #[test]
     fn parses_exact_native_units_for_usdjpy_and_tnx_edits() {
@@ -4293,5 +4398,243 @@ mod tests {
             None,
         );
         assert_ne!(act.kind, AnalysisActionKind::EditShocks);
+    }
+
+    fn parse(prompt: &str) -> ParsedAnalysisAction {
+        parse_analysis_prompt(prompt, &["NVDA".to_string()], None, None)
+    }
+
+    #[test]
+    fn limit_amounts_keep_their_currency_and_magnitude() {
+        for (prompt, value, currency, unit) in [
+            (
+                "save at least US$650",
+                650.0,
+                Some("USD"),
+                "reporting_money",
+            ),
+            ("save at least S$650", 650.0, Some("SGD"), "reporting_money"),
+            (
+                "save at least CA$650",
+                650.0,
+                Some("CAD"),
+                "reporting_money",
+            ),
+            (
+                "save at least 650 Singapore dollars",
+                650.0,
+                Some("SGD"),
+                "reporting_money",
+            ),
+            (
+                "save at least S$1.2k",
+                1_200.0,
+                Some("SGD"),
+                "reporting_money",
+            ),
+            (
+                "save at least $3 million",
+                3e6,
+                Some("USD"),
+                "reporting_money",
+            ),
+            ("save at least 650 markets", 650.0, None, "reporting_money"),
+            ("save at least 2%", 2.0, None, "pct_points"),
+            ("save at least 50 bp", 0.5, None, "pct_points"),
+            (
+                "損失を30万円以上抑えたい",
+                300_000.0,
+                Some("JPY"),
+                "reporting_money",
+            ),
+            (
+                "損失を1億2,000万円以上抑えたい",
+                1.2e8,
+                Some("JPY"),
+                "reporting_money",
+            ),
+            (
+                "2つのケースで損失を500ドル以上抑えたい",
+                500.0,
+                Some("USD"),
+                "reporting_money",
+            ),
+        ] {
+            let norm = normalize_prompt_text(prompt);
+            let rules = parse_threshold_rules(&norm, &norm.to_ascii_lowercase());
+            assert_eq!(rules.len(), 1, "{prompt}");
+            assert!(
+                (rules[0].threshold_value - value).abs() < 1e-6,
+                "{prompt}: {:?}",
+                rules[0]
+            );
+            assert_eq!(rules[0].currency.as_deref(), currency, "{prompt}");
+            assert_eq!(rules[0].unit, unit, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_limit_question_repeats_the_typed_amount() {
+        for (prompt, shown) in [
+            ("Change the limit to 2%", "2%"),
+            ("Change the limit to S$360", "S$360"),
+            ("Change the limit to $360.50", "$360.50"),
+            ("Change the limit to 360", "360"),
+            ("Change the limit to ¥300,000", "¥300,000"),
+        ] {
+            let parsed = parse(prompt);
+            let clar = parsed.clarification.expect(prompt);
+            assert!(
+                clar.question.contains(&format!("updated to {shown}?")),
+                "{}",
+                clar.question
+            );
+            for opt in clar.options {
+                let follow_up = parse(&opt.follow_up_prompt).threshold_rules;
+                let typed = extract_threshold_amount_and_unit(prompt).unwrap();
+                assert_eq!(follow_up.len(), 1, "{}", opt.follow_up_prompt);
+                assert_eq!(
+                    (
+                        follow_up[0].threshold_value,
+                        follow_up[0].currency.clone(),
+                        follow_up[0].unit.as_str()
+                    ),
+                    typed,
+                    "{}",
+                    opt.follow_up_prompt
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_price_of_the_paid_review_is_a_quote_question() {
+        for (prompt, is_quote) in [
+            ("How much would I lose if SPY drops 20%?", false),
+            ("How much will NVDA fall in this case?", false),
+            ("How much would the trim cost me in the rebound?", false),
+            ("How much would a Gemini review cost?", true),
+            ("How much will it cost?", true),
+            ("Show the quote first", true),
+        ] {
+            let kind = parse(prompt).kind;
+            assert_eq!(
+                kind == AnalysisActionKind::QuoteReviewCost,
+                is_quote,
+                "{prompt}: {kind:?}"
+            );
+        }
+        let what_if = parse("How much would I lose if SPY drops 20%?");
+        assert_eq!(what_if.kind, AnalysisActionKind::EditShocks);
+        assert_eq!(what_if.factor_overrides.get("SPY"), Some(&-0.2));
+    }
+
+    #[test]
+    fn currency_names_are_matched_whole_and_longest_first() {
+        for (prompt, currency) in [
+            ("What if stocks in Europe fall 10%?", None),
+            ("Show it in euros", Some("EUR")),
+            ("Show it in US dollars", Some("USD")),
+            ("Show it in pounds", Some("GBP")),
+            ("Show it in Hong Kong dollars", Some("HKD")),
+            ("ドルで表示して", Some("USD")),
+            ("香港ドルで表示して", Some("HKD")),
+            ("損失を500ドルで抑えたい", None),
+        ] {
+            assert_eq!(extract_currency(prompt).as_deref(), currency, "{prompt}");
+        }
+        for (prompt, currency) in [
+            ("売却代金はシンガポールドル現金で保有", "SGD"),
+            ("売却代金は香港ドル現金で保有", "HKD"),
+            ("売却代金はカナダドル現金で保有", "CAD"),
+            ("売却代金は豪ドル現金で保有", "AUD"),
+            ("売却代金はドル現金で保有", "USD"),
+        ] {
+            assert_eq!(
+                extract_proceeds_cash_currency(prompt).as_deref(),
+                Some(currency),
+                "{prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn case_ranking_direction_follows_the_question_in_both_languages() {
+        for (prompt, metric) in [
+            (
+                "Which of the three cases has the largest loss, and the gap to the runner-up?",
+                Some("largest_loss"),
+            ),
+            (
+                "Which of the three cases has the smallest loss?",
+                Some("smallest_loss"),
+            ),
+            ("Which case has the biggest loss?", Some("largest_loss")),
+            ("Which holding has the largest loss?", None),
+            ("3つのケースで最も損失が大きいのは？", Some("largest_loss")),
+            (
+                "損失が最も大きいケースと2番目との差は？",
+                Some("largest_loss"),
+            ),
+            ("最も損失が小さいケースは？", Some("smallest_loss")),
+            ("元のケースで損失が最も大きい銘柄は？", None),
+        ] {
+            let norm = normalize_prompt_text(prompt);
+            let got = detects_case_ranking_prompt(&norm, &norm.to_ascii_lowercase()).map(|r| r.0);
+            assert_eq!(got.as_deref(), metric, "{prompt}");
+        }
+        for prompt in [
+            "Which one has the largest loss?",
+            "最も損失が大きいのはどれ？",
+        ] {
+            let action = parse(prompt);
+            assert_eq!(action.sort_metric.as_deref(), Some("largest_loss"));
+            assert_ne!(action.kind, AnalysisActionKind::CompareRuns, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn heatmap_axes_accept_everyday_names_and_never_substitute() {
+        for (prompt, x, y) in [
+            (
+                "Show a heatmap of the US 10-year yield from -50 bp to +50 bp against SPY from -30% to 0%, every 10",
+                ("SPY", (-30.0, 0.0, 10.0)),
+                ("TNX", (-50.0, 50.0, 10.0)),
+            ),
+            (
+                "米10年債利回りとドル円のヒートマップを表示して",
+                ("TNX", (-50.0, 50.0, 25.0)),
+                ("USDJPY", (-10.0, 10.0, 5.0)),
+            ),
+            (
+                "Show a heatmap of crude oil and SPY",
+                ("OIL", (-10.0, 10.0, 5.0)),
+                ("SPY", (-20.0, 0.0, 5.0)),
+            ),
+        ] {
+            let p = parse(prompt);
+            assert_eq!(p.kind, AnalysisActionKind::GenerateSensitivityHeatmap, "{prompt}");
+            assert_eq!(p.heatmap_x_factor.as_deref(), Some(x.0), "{prompt}");
+            assert_eq!(p.heatmap_x_range_pct, Some(x.1), "{prompt}");
+            assert_eq!(p.heatmap_y_factor.as_deref(), Some(y.0), "{prompt}");
+            assert_eq!(p.heatmap_y_range_pct, Some(y.1), "{prompt}");
+        }
+        for prompt in [
+            "Show a heatmap of copper against SPY",
+            "銅とSPYのヒートマップを表示して",
+        ] {
+            let p = parse(prompt);
+            assert_eq!(p.kind, AnalysisActionKind::ClarifyAmbiguity, "{prompt}");
+            let clar = p.clarification.expect(prompt);
+            assert!(clar.question.contains("SPY"), "{}", clar.question);
+            for opt in clar.options {
+                assert_eq!(
+                    parse(&opt.follow_up_prompt).kind,
+                    AnalysisActionKind::GenerateSensitivityHeatmap,
+                    "{}",
+                    opt.follow_up_prompt
+                );
+            }
+        }
     }
 }

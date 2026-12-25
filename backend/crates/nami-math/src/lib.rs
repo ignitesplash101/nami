@@ -76,8 +76,8 @@ pub use shocks::{
     portfolio_pnl_completed, portfolio_pnl_direct_relative, CompletedScenarioPnL,
 };
 pub use stress_pack::{
-    complete_and_score_shocks, empirical_shocks_for_tags, score_stress_pack,
-    score_stress_pack_in_basis, StressScenarioSpec,
+    complete_and_score_shocks, empirical_shocks_for_tags, scenario_fallback_shocks,
+    score_stress_pack, score_stress_pack_in_basis, FallbackShocks, StressScenarioSpec,
 };
 pub use validation::{
     validate_factor_overrides, validate_shock_proposal, MAX_ABS_PERIPHERY_SHOCK,

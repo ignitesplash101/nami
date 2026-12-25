@@ -2552,3 +2552,4 @@ async fn serve_phase79_real_server_for_browser_qa() {
 mod phase80_regressions;
 mod phase81_edge_cases;
 mod phase82_reconciliation;
+mod sizing_accounting;

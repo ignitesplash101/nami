@@ -261,6 +261,8 @@ pub(super) struct FirestoreDocument {
     pub(super) name: String,
     #[serde(default)]
     pub(super) fields: Map<String, Value>,
+    #[serde(default, rename = "updateTime")]
+    pub(super) update_time: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

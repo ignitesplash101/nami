@@ -90,12 +90,17 @@ export function CompareArea({
     return combinedHistory.find((item) => item.id !== entryA?.id) ?? combinedHistory[0];
   }, [combinedHistory, selectedB, entryA]);
 
+  // A difference between two attributions only means something when both use the same method.
+  const methods = [entryA, entryB].map((e) => (e ? selectMainAttribution(e.envelope.result).method : null));
+  const mixedMethods = Boolean(entryA && entryB) && methods[0] !== methods[1];
+
   const factorDiffs = useMemo(() => {
     if (!entryA || !entryB) return [];
     const resA = entryA.envelope.result;
     const resB = entryB.envelope.result;
-    const attrA = selectedFactorAttribution(resA, selectMainAttribution(resA).method);
-    const attrB = selectedFactorAttribution(resB, selectMainAttribution(resB).method);
+    const method = mixedMethods ? "naive" : selectMainAttribution(resA).method;
+    const attrA = selectedFactorAttribution(resA, method);
+    const attrB = selectedFactorAttribution(resB, method);
     const shockA = Object.fromEntries(resA.factor_shocks.map((fs) => [fs.factor, fs.shock]));
     const shockB = Object.fromEntries(resB.factor_shocks.map((fs) => [fs.factor, fs.shock]));
     const keys = Array.from(
@@ -113,7 +118,7 @@ export function CompareArea({
       })
       .filter((row) => Math.abs(row.cA) > 1e-6 || Math.abs(row.cB) > 1e-6 || row.sA != null || row.sB != null)
       .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
-  }, [entryA, entryB, factorMeta, lang, ja]);
+  }, [entryA, entryB, mixedMethods, factorMeta, lang, ja]);
 
   const holdingDiffs = useMemo(() => {
     if (!entryA || !entryB) return [];
@@ -165,8 +170,8 @@ export function CompareArea({
   const pnlA = resA.portfolio_pnl.total_pnl;
   const pnlB = resB.portfolio_pnl.total_pnl;
   const deltaPnl = pnlB - pnlA;
-  const ccyA = resA.reporting_currency ?? "USD";
-  const ccyB = resB.reporting_currency ?? "USD";
+  const ccyA = resA.reporting_currency ?? displayCurrency ?? "USD";
+  const ccyB = resB.reporting_currency ?? displayCurrency ?? "USD";
   const sameBook =
     resA.portfolio_key === resB.portfolio_key &&
     resA.portfolio_name === resB.portfolio_name;
@@ -386,6 +391,13 @@ export function CompareArea({
       <div className="compare-tables">
         <div className="result-card">
           <h3>{t("Factor attribution comparison")}</h3>
+          {mixedMethods ? (
+            <p className="muted">
+              {lang === "ja"
+                ? "一方のケースに相関を考慮した要因分解がないため、両方とも直接寄与（感応度 × ショック）で比較しています。"
+                : "One of these runs has no correlation-aware attribution, so both are compared by direct contribution (sensitivity × shock)."}
+            </p>
+          ) : null}
           <TableScroll>
             <table>
               <thead>

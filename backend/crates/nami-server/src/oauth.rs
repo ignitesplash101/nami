@@ -46,6 +46,8 @@ pub const REFRESH_TOKEN_TTL_SECS: i64 = 2_592_000; // 30 days absolute session c
 pub const AUTH_CODE_TTL_SECS: i64 = 300; // 5 minutes
 const CSRF_TTL_SECS: i64 = 600; // 10 minutes
 const CSRF_COOKIE_NAME: &str = "nami_oauth_csrf";
+/// How long someone has to finish approving a newly registered client.
+const ABANDONED_CLIENT_MINUTES: i64 = 10;
 const MAX_OAUTH_BODY_BYTES: usize = 16 * 1024;
 
 const ACCESS_TOKEN_PREFIX: &str = "nami_oat_";
@@ -76,7 +78,6 @@ struct OAuthTokenClaims {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CsrfClaims {
-    nonce: String,
     client_id: String,
     redirect_uri: String,
     code_challenge: String,
@@ -442,16 +443,9 @@ pub async fn authorize_mcp_request(
     let Some(claims) = verify_with_rotation(ACCESS_TOKEN_PREFIX, PURPOSE_ACCESS, &token) else {
         if let Some(c) = ctx {
             c.tag_access_mode("visitor");
-            let throttle_key = if c.ip_hash.is_empty() {
-                "unknown"
-            } else {
-                c.ip_hash.as_str()
-            };
-            let _ = state
-                .store
-                .record_failed_unlock(throttle_key, state.config.unlock_window_seconds)
-                .await;
-            if state.check_unlock_limit(c).is_err() {
+            // Not the unlock counters: a client retrying a stale token would lock the
+            // owner out of the website.
+            if state.check_mcp_auth_limit(c).is_err() {
                 return Err(oauth_error_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     "rate_limited",
@@ -781,7 +775,7 @@ async fn register_client(
 
     const MAX_OAUTH_CLIENTS: usize = 64;
     if let Ok(existing_count) = state.store.count_oauth_clients().await {
-        if existing_count >= MAX_OAUTH_CLIENTS {
+        if existing_count >= MAX_OAUTH_CLIENTS && !drop_abandoned_client(&state).await {
             return oauth_error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "invalid_client_metadata",
@@ -798,6 +792,7 @@ async fn register_client(
         token_endpoint_auth_method: auth_method.clone(),
         client_secret_hash: secret_hash,
         created_at: now,
+        pending: true,
     };
 
     if let Err(err) = state.store.save_oauth_client(&record).await {
@@ -949,6 +944,78 @@ fn append_query_params(base: &str, params: &[(&str, &str)]) -> String {
     out
 }
 
+/// Registration is open, so clients nobody approved must not hold a slot forever.
+/// Approved clients, and those saved before `pending` existed, are never dropped.
+async fn drop_abandoned_client(state: &AppState) -> bool {
+    let cutoff = Utc::now() - Duration::minutes(ABANDONED_CLIENT_MINUTES);
+    let Ok(clients) = state.store.list_oauth_clients().await else {
+        return false;
+    };
+    let oldest = clients
+        .into_iter()
+        .filter(|c| c.pending && c.created_at < cutoff)
+        .min_by_key(|c| c.created_at);
+    match oldest {
+        Some(c) => state
+            .store
+            .delete_oauth_client(&c.client_id)
+            .await
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// What the requested scopes allow, in the words shown before the admin approves.
+fn consent_grants(scope: &str) -> String {
+    use nami_core::security::{
+        scope_grants, OAUTH_SCOPE_ADMIN, SCOPE_ANALYTICS_RUN, SCOPE_MARKET_READ, SCOPE_OPS_ADMIN,
+        SCOPE_OPTIMIZE_RUN, SCOPE_PORTFOLIO_ADMIN, SCOPE_PORTFOLIO_READ, SCOPE_PORTFOLIO_WRITE,
+        SCOPE_REPORTS_READ, SCOPE_SCENARIO_RUN,
+    };
+    let allows = |needed: &str| scope_grants(scope, needed);
+    let portfolios = if allows(SCOPE_PORTFOLIO_ADMIN) {
+        Some("Read, change and delete your saved portfolios, positions, groups, tags and snapshots")
+    } else if allows(SCOPE_PORTFOLIO_WRITE) {
+        Some("Read and change your saved portfolios, positions, groups, tags and snapshots")
+    } else if allows(SCOPE_PORTFOLIO_READ) {
+        Some("Read your saved portfolios, positions, groups, tags and snapshots")
+    } else {
+        None
+    };
+    let mut lines: Vec<&str> = portfolios.into_iter().collect();
+    for (needed, text) in [
+        (
+            SCOPE_ANALYTICS_RUN,
+            "Run risk analytics, factor profiles, stress packs and historical replays (no AI cost)",
+        ),
+        (
+            SCOPE_OPTIMIZE_RUN,
+            "Run the portfolio optimizer (no AI cost)",
+        ),
+        (
+            SCOPE_SCENARIO_RUN,
+            "Run AI stress scenarios, which use your paid AI budget",
+        ),
+        (SCOPE_MARKET_READ, "Read market prices and factor data"),
+        (SCOPE_REPORTS_READ, "Create and export reports"),
+        (SCOPE_OPS_ADMIN, "Read operational status and usage"),
+    ] {
+        if allows(needed) {
+            lines.push(text);
+        }
+    }
+    if scope
+        .split_whitespace()
+        .any(|granted| granted == OAUTH_SCOPE_ADMIN)
+    {
+        lines.push("Use every other admin feature this server offers");
+    }
+    lines
+        .iter()
+        .map(|line| format!("      <li>{}</li>\n", escape_html(line)))
+        .collect()
+}
+
 fn render_consent_page(
     client_name: &str,
     redirect_uri: &str,
@@ -963,6 +1030,7 @@ fn render_consent_page(
         .and_then(|u| u.host().map(str::to_string))
         .unwrap_or_else(|| redirect_uri.to_string());
 
+    let grants_html = consent_grants(&params.scope);
     let error_html = match error_message {
         Some(msg) => format!(
             "<div class=\"err\" role=\"alert\">{}</div>",
@@ -1012,16 +1080,13 @@ button {{ flex: 1; min-height: 42px; padding: 0 14px; border-radius: 8px; font-w
 <main class="card">
   <div class="brand"><span class="seal" aria-hidden="true">波</span><strong>nami MCP Authorization</strong></div>
   <h1>Authorize {client_name_esc}</h1>
-  <p>Enter your <strong>nami admin passcode</strong> to grant this client access to your saved portfolios and stress-testing tools via MCP.</p>
+  <p>Enter your <strong>nami admin passcode</strong> to grant this client the access listed below through MCP.</p>
   <div class="meta">
     <div><strong>Client:</strong> {client_name_esc}</div>
     <div><strong>Redirect host:</strong> <code>{redirect_host_esc}</code></div>
     <div><strong>Scope:</strong> <code>{scope_esc}</code></div>
     <ul>
-      <li>Read and manage your admin saved portfolios, multi-asset positions, groups, tags &amp; snapshots</li>
-      <li>Run zero-LLM MTM valuation, risk analytics, factor profiles, stress packs, historical replays &amp; executable-share optimization</li>
-      <li>Run metered hypothetical stress scenarios, multi-horizon paths &amp; gated experimental VaR/ES simulations</li>
-    </ul>
+{grants_html}    </ul>
   </div>
   {error_html}
   <form method="post" action="/oauth/authorize" autocomplete="off">
@@ -1194,13 +1259,13 @@ async fn authorize_get(
             "Too many authorization page requests; retry shortly.",
         );
     }
-    let Some(passcode) = state.passcode() else {
+    if state.passcode().is_none() {
         return oauth_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
             "Admin passcode is not configured on this server.",
         );
-    };
+    }
     let (client, resource, scope) =
         match validate_authorize_request(&state, &headers, &params).await {
             Ok(v) => v,
@@ -1209,9 +1274,8 @@ async fn authorize_get(
     params.resource = resource.clone();
     params.scope = scope.clone();
 
-    let nonce = random_token(18);
+    let nonce = random_token(32);
     let csrf_claims = CsrfClaims {
-        nonce: nonce.clone(),
         client_id: params.client_id.clone(),
         redirect_uri: params.redirect_uri.clone(),
         code_challenge: params.code_challenge.clone(),
@@ -1220,7 +1284,7 @@ async fn authorize_get(
         resource,
         exp: (Utc::now() + Duration::seconds(CSRF_TTL_SECS)).timestamp(),
     };
-    let Ok(csrf_token) = sign_token(&csrf_claims, "csrf_", &passcode, PURPOSE_CSRF) else {
+    let Ok(csrf_token) = sign_token(&csrf_claims, "csrf_", &nonce, PURPOSE_CSRF) else {
         return oauth_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
@@ -1351,22 +1415,21 @@ async fn authorize_post(
     // Verify CSRF cookie + signed CSRF token bound to this authorize request.
     let cookie_nonce = security::extract_cookie(&headers, CSRF_COOKIE_NAME);
     let csrf_valid = cookie_nonce.as_deref().is_some_and(|nonce| {
-        verify_signed_token::<CsrfClaims>(&csrf_token, "csrf_", &expected_passcode, PURPOSE_CSRF)
-            .is_some_and(|c| {
+        verify_signed_token::<CsrfClaims>(&csrf_token, "csrf_", nonce, PURPOSE_CSRF).is_some_and(
+            |c| {
                 Utc::now().timestamp() <= c.exp
-                    && security::constant_time_secret_eq(&c.nonce, nonce)
                     && c.client_id == params.client_id
                     && c.redirect_uri == params.redirect_uri
                     && c.code_challenge == params.code_challenge
                     && c.state == params.state
                     && c.scope == scope
                     && c.resource == resource
-            })
+            },
+        )
     });
     if !csrf_valid {
-        let fresh_nonce = random_token(18);
+        let fresh_nonce = random_token(32);
         let fresh_claims = CsrfClaims {
-            nonce: fresh_nonce.clone(),
             client_id: params.client_id.clone(),
             redirect_uri: params.redirect_uri.clone(),
             code_challenge: params.code_challenge.clone(),
@@ -1375,8 +1438,8 @@ async fn authorize_post(
             resource,
             exp: (Utc::now() + Duration::seconds(CSRF_TTL_SECS)).timestamp(),
         };
-        let fresh_tok = sign_token(&fresh_claims, "csrf_", &expected_passcode, PURPOSE_CSRF)
-            .unwrap_or_default();
+        let fresh_tok =
+            sign_token(&fresh_claims, "csrf_", &fresh_nonce, PURPOSE_CSRF).unwrap_or_default();
         let mfa_req_csrf = state
             .config
             .admin_totp_secret
@@ -1528,7 +1591,15 @@ async fn authorize_post(
         expires_at: now + Duration::seconds(AUTH_CODE_TTL_SECS),
     };
 
-    if let Err(err) = state.store.save_oauth_code(&code_record).await {
+    let mut saved = state.store.save_oauth_code(&code_record).await;
+    if saved.is_ok() && client.pending {
+        let approved = OAuthClientRecord {
+            pending: false,
+            ..client.clone()
+        };
+        saved = state.store.save_oauth_client(&approved).await;
+    }
+    if let Err(err) = saved {
         let mapped = map_store_error(err);
         let html = render_consent_page(
             &client.client_name,
@@ -2075,27 +2146,46 @@ async fn revoke_endpoint(
         }
     }
 
+    let not_revoked = |status: StatusCode, code: &str, detail: &str| {
+        let mut resp = oauth_error_response(status, code, detail);
+        apply_open_cors(resp.headers_mut());
+        resp
+    };
     if !raw_token.is_empty() {
         if let Some(passcode) = state.passcode() {
-            let claims_opt = verify_signed_token::<OAuthTokenClaims>(
-                &raw_token,
-                ACCESS_TOKEN_PREFIX,
-                &passcode,
-                PURPOSE_ACCESS,
-            )
-            .or_else(|| {
-                verify_signed_token::<OAuthTokenClaims>(
-                    &raw_token,
-                    REFRESH_TOKEN_PREFIX,
-                    &passcode,
-                    PURPOSE_REFRESH,
-                )
-            });
+            let mut passcodes = vec![passcode];
+            if state.passcode_override.is_none() {
+                passcodes.extend(state.config.passcode_previous.clone());
+            }
+            let claims_opt = passcodes
+                .iter()
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .find_map(|p| {
+                    [
+                        (ACCESS_TOKEN_PREFIX, PURPOSE_ACCESS),
+                        (REFRESH_TOKEN_PREFIX, PURPOSE_REFRESH),
+                    ]
+                    .into_iter()
+                    .find_map(|(prefix, purpose)| {
+                        verify_signed_token::<OAuthTokenClaims>(&raw_token, prefix, p, purpose)
+                    })
+                });
 
             if let Some(claims) = claims_opt {
                 if client_id.is_empty() || client_id == claims.client_id {
-                    if let Ok(Some(client)) = state.store.get_oauth_client(&claims.client_id).await
-                    {
+                    let found = match state.store.get_oauth_client(&claims.client_id).await {
+                        Ok(found) => found,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "OAuth client lookup failed during revocation");
+                            return not_revoked(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "server_error",
+                                "Could not revoke access right now; retry shortly.",
+                            );
+                        }
+                    };
+                    if let Some(client) = found {
                         let secret_ok = if matches!(
                             client.token_endpoint_auth_method.as_str(),
                             "client_secret_post" | "client_secret_basic"
@@ -2110,20 +2200,29 @@ async fn revoke_endpoint(
                         } else {
                             true
                         };
-                        if secret_ok {
-                            if let Ok(true) =
-                                state.store.delete_oauth_client(&claims.client_id).await
-                            {
-                                state
-                                    .audit(
-                                        "oauth.revoke",
-                                        "oauth_client",
-                                        Some(claims.client_id),
-                                        Some(&ctx),
-                                    )
-                                    .await;
-                            }
+                        if !secret_ok {
+                            return not_revoked(
+                                StatusCode::UNAUTHORIZED,
+                                "invalid_client",
+                                "Client authentication failed.",
+                            );
                         }
+                        if let Err(err) = state.store.delete_oauth_client(&claims.client_id).await {
+                            tracing::warn!(error = %err, "OAuth client revocation failed");
+                            return not_revoked(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "server_error",
+                                "Could not revoke access right now; retry shortly.",
+                            );
+                        }
+                        state
+                            .audit(
+                                "oauth.revoke",
+                                "oauth_client",
+                                Some(claims.client_id),
+                                Some(&ctx),
+                            )
+                            .await;
                     }
                 }
             }

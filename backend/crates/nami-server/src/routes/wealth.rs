@@ -786,6 +786,7 @@ async fn create_transaction(
 ) -> Result<Json<TransactionRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Recording transactions")?;
+    wealth_service::check_transaction(&tx).map_err(ApiError::unprocessable)?;
     // Idempotency dedup check
     if let Some(ref key) = tx.idempotency_key {
         let existing = state
@@ -827,12 +828,16 @@ async fn import_transactions(
 ) -> Result<Json<Value>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Importing transactions")?;
+    for (i, tx) in body.transactions.iter().enumerate() {
+        wealth_service::check_transaction(tx)
+            .map_err(|e| ApiError::unprocessable(format!("Row {}: {e}", i + 1)))?;
+    }
     let existing = state
         .store
         .list_transactions(None)
         .await
         .map_err(map_store_error)?;
-    let existing_keys: std::collections::HashSet<String> = existing
+    let mut seen_keys: std::collections::HashSet<String> = existing
         .into_iter()
         .filter_map(|t| t.idempotency_key)
         .collect();
@@ -840,7 +845,7 @@ async fn import_transactions(
     let mut skipped = 0_usize;
     for mut tx in body.transactions {
         if let Some(ref k) = tx.idempotency_key {
-            if existing_keys.contains(k) {
+            if !seen_keys.insert(k.clone()) {
                 skipped += 1;
                 continue;
             }

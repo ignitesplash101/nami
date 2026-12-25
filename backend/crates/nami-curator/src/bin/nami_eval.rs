@@ -44,7 +44,7 @@ async fn main() -> ExitCode {
                 } else {
                     print!("{}", format_engine_replay_markdown(&report));
                 }
-                ExitCode::SUCCESS
+                exit_code(report.evaluated_pairs)
             }
             Err(err) => {
                 eprintln!("error: engine-replay failed: {err}");
@@ -64,7 +64,7 @@ async fn main() -> ExitCode {
                 } else {
                     print!("{}", format_completion_study_markdown(&report));
                 }
-                ExitCode::SUCCESS
+                exit_code(report.evaluated_events)
             }
             Err(err) => {
                 eprintln!("error: completion-study failed: {err}");
@@ -72,5 +72,14 @@ async fn main() -> ExitCode {
             }
         },
         EvalCommand::Help => ExitCode::SUCCESS,
+    }
+}
+
+fn exit_code(evaluated: usize) -> ExitCode {
+    if evaluated > 0 {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("error: nothing could be evaluated; see the skipped reasons");
+        ExitCode::FAILURE
     }
 }

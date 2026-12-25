@@ -32,6 +32,7 @@ export interface AdminLibraryAreaProps {
   savedReloadKey: number;
   savedPortfolios: SavedPortfolioRecord[];
   portfolioGroups: PortfolioGroupRecord[];
+  booksLoadFailed: boolean;
   adminCurrency: AdminReportingCurrency;
   activeMtmValuation: PortfolioValuationResponse | null;
   activePortfolioDisplayName: string;
@@ -74,6 +75,7 @@ export function AdminLibraryArea({
   savedReloadKey,
   savedPortfolios,
   portfolioGroups,
+  booksLoadFailed,
   adminCurrency,
   activeMtmValuation,
   activePortfolioDisplayName,
@@ -113,6 +115,7 @@ export function AdminLibraryArea({
               key={`wealth-mgr-${adminDataEpoch}-${savedPortfoliosEpoch}-${groupsEpoch}`}
               savedPortfolios={savedPortfolios}
               groups={portfolioGroups}
+              loadFailed={booksLoadFailed}
               reportingCurrency={adminCurrency}
               valuation={activeMtmValuation}
               activeScopeLabel={activePortfolioDisplayName}

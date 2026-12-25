@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { WealthArea } from "./WealthArea";
+import type { WealthAreaProps } from "./WealthArea";
 
 const MOCK_OVERVIEW = {
   manifest: {
@@ -288,7 +290,7 @@ function installMockFetch(overrides?: (url: string, init?: RequestInit) => Respo
       );
     }
     if (url.includes("/api/personal-wealth/cashflows")) {
-      return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+      return new Response(JSON.stringify({ entries: [], commitments: [], rules: [], reserves: [] }), { status: 200 });
     }
     if (url.includes("/api/personal-wealth/imports/preview")) {
       return new Response(
@@ -307,6 +309,7 @@ function installMockFetch(overrides?: (url: string, init?: RequestInit) => Respo
             unchanged: 0,
             proposed_removals: 0,
             skipped_rows: 0,
+            duplicate_rows_detected: 0,
             account_deltas: [
               {
                 account_key: "ext_1",
@@ -322,6 +325,7 @@ function installMockFetch(overrides?: (url: string, init?: RequestInit) => Respo
             issues: [],
             warnings: [],
           },
+          proposed_cashflows: [],
         }),
         { status: 200 }
       );
@@ -481,5 +485,351 @@ describe("WealthArea", () => {
     await waitFor(() => {
       expect(onForbidden).toHaveBeenCalledTimes(1);
     });
+  });
+
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+
+  /** Render one tab with the given responses and record every request that changes something. */
+  async function openTab(
+    tab: string,
+    responses: Record<string, unknown> = {},
+    props: Partial<WealthAreaProps> = {}
+  ) {
+    const sent: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
+    installMockFetch((url, init) => {
+      const method = init?.method ?? "GET";
+      if (method !== "GET") {
+        sent.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : {} });
+      }
+      const path = url.split("?")[0].replace("/api/personal-wealth/", "");
+      const key = `${method} ${path}`;
+      return key in responses ? json(responses[key]) : null;
+    });
+    render(
+      <WealthArea
+        lang="en"
+        defaultCurrency="JPY"
+        defaultAsOfDate="2026-06-01"
+        savedPortfolios={[]}
+        predictiveStressEnabled={false}
+        onNavigateArea={vi.fn()}
+        onForbidden={vi.fn()}
+        {...props}
+      />
+    );
+    await screen.findByText("What changed in net worth?");
+    fireEvent.click(screen.getByRole("tab", { name: tab }));
+    return sent;
+  }
+
+  const click = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
+  const statementBox = () => screen.getByLabelText("Paste CSV, TSV, or JSON statement");
+  const optionValues = (label: string) =>
+    Array.from(screen.getAllByLabelText<HTMLSelectElement>(label)[0].options).map((o) => o.value);
+
+  it("offers only values the server accepts", async () => {
+    const rust = readFileSync("../backend/crates/nami-core/src/personal_wealth.rs", "utf8");
+    const types = readFileSync("src/personalWealth/types.ts", "utf8");
+    const accepted = (name: string) => {
+      const body = rust.match(new RegExp(`pub enum ${name} \\{([^}]*)\\}`))?.[1] ?? "";
+      return [...body.matchAll(/^\s+([A-Z]\w*),/gm)].map((m) =>
+        m[1].replace(/(?!^)([A-Z])/g, "_$1").toLowerCase()
+      );
+    };
+    for (const name of [
+      "WealthAccountKind",
+      "WealthLiquidityTier",
+      "QuoteBasis",
+      "GoalKind",
+      "CashflowKind",
+      "ImportSourceKind",
+      "ImportDataShape",
+    ]) {
+      const union = types.match(new RegExp(`export type ${name} =([^;]*);`))?.[1] ?? "";
+      const declared = [...union.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+      expect(declared.sort(), name).toEqual(accepted(name).sort());
+    }
+
+    await openTab("Balance Sheet");
+    expect(accepted("WealthAccountKind")).toEqual(expect.arrayContaining(optionValues("Kind")));
+    expect(accepted("ImportSourceKind")).toEqual(expect.arrayContaining(optionValues("Source")));
+    expect(accepted("ImportDataShape").sort()).toEqual(optionValues("Data shape").sort());
+    fireEvent.click(screen.getByRole("tab", { name: "Cash Flow" }));
+    expect(accepted("CashflowKind")).toEqual(expect.arrayContaining(optionValues("Kind")));
+    fireEvent.click(screen.getByRole("tab", { name: "Goals" }));
+    expect(accepted("GoalKind").sort()).toEqual(optionValues("Kind").sort());
+  });
+
+  const REVIEW = {
+    preview_id: "prev_1",
+    source_kind: "csv",
+    data_shape: "dated_transactions",
+    source_label: "Test",
+    normalized_input_digest: "abcdef0123456789abcdef0123456789",
+    expected_household_revision: 1,
+    expires_at: "2026-06-01T01:00:00Z",
+    status: "pending",
+    diff: {
+      additions: 1,
+      updates: 0,
+      unchanged: 1,
+      proposed_removals: 1,
+      skipped_rows: 1,
+      duplicate_rows_detected: 1,
+      account_deltas: [
+        { account_key: "old", account_name: "Closed Bank", currency: "JPY", before_value: 5000, after_value: 0, delta_value: -5000, action: "remove" },
+      ],
+      conflicts: [{ key: "ext_1", field: "currency", existing_value: "JPY", proposed_value: "USD", reason: "The currency differs." }],
+      issues: [
+        { row_number: 4, severity: "error", code: "unreadable_amount", message: "Not imported: 'abc' is not an amount." },
+        { row_number: 5, severity: "warning", code: "probable_duplicate", message: "Skipped: already saved." },
+      ],
+      warnings: ["Partial period import."],
+    },
+    proposed_cashflows: [
+      { entry_id: "e1", date: "2026-05-03", amount: 1234, currency: "JPY", kind: "expense", category: "Food", description: "Bakery", entity_scope: "household", essential: true, is_summary_row: false, review_status: "needs_review", revision: 1, archived: false },
+    ],
+  };
+
+  it("shows everything a preview found and sends the chosen import options", async () => {
+    const sent = await openTab("Balance Sheet", { "POST imports/preview": REVIEW });
+    fireEvent.change(statementBox(), { target: { value: "date,amount\n2026-05-03,-1234" } });
+    fireEvent.click(screen.getByLabelText("Propose removing saved accounts that are not in this file"));
+    fireEvent.click(screen.getByLabelText("Also import transactions that look already saved"));
+    click("Preview import");
+
+    const refused = await screen.findByRole("alert");
+    expect(refused).toHaveTextContent("Rows that will not be imported (1)");
+    expect(refused).toHaveTextContent("Row 4: Not imported: 'abc' is not an amount.");
+    for (const text of [
+      "Row 5: Skipped: already saved.",
+      "ext_1: The currency differs.",
+      "Partial period import.",
+      "Bakery",
+      "expense · Needs review",
+      "¥1,234",
+      "Closed Bank",
+    ]) {
+      expect(screen.getByText(text)).toBeInTheDocument();
+    }
+    expect(sent[0].body).toMatchObject({ allow_removals_proposal: true, include_probable_duplicates: true });
+
+    fireEvent.click(screen.getByLabelText("Allow removals (separate confirmation) (1)"));
+    click("Confirm & apply preview");
+    await screen.findByText("Applied 1 account.");
+    expect(sent[1].body).toMatchObject({ allow_removals: true, confirm_removals: true });
+  });
+
+  it("never applies a preview after its input changed", async () => {
+    const sent = await openTab("Balance Sheet", { "POST imports/preview": REVIEW });
+    const edits: Array<[string, () => void]> = [
+      ["text", () => fireEvent.change(statementBox(), { target: { value: "other" } })],
+      ["source", () => fireEvent.change(screen.getByLabelText("Source"), { target: { value: "tsv" } })],
+      ["shape", () => fireEvent.change(screen.getByLabelText("Data shape"), { target: { value: "latest_named_holdings" } })],
+      ["label", () => fireEvent.change(screen.getByDisplayValue("Statement import"), { target: { value: "June" } })],
+      ["removals", () => fireEvent.click(screen.getByLabelText(/^Propose removing/))],
+      ["duplicates", () => fireEvent.click(screen.getByLabelText(/^Also import/))],
+      ["date", () => fireEvent.change(screen.getByLabelText("As-of date"), { target: { value: "2026-05-31" } })],
+    ];
+    fireEvent.change(statementBox(), { target: { value: "date,amount\n2026-05-03,-1234" } });
+    for (const [name, edit] of edits) {
+      click("Preview import");
+      await screen.findByRole("button", { name: "Confirm & apply preview" });
+      edit();
+      expect(screen.queryByRole("button", { name: "Confirm & apply preview" }), name).toBeNull();
+      expect(screen.getByText(/Preview it again before applying/), name).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByRole("button", { name: "Preview import" })).toBeEnabled());
+    }
+    expect(sent.map((r) => r.url.split("/").pop())).toEqual(edits.map(() => "preview"));
+  });
+
+  const PLAN = {
+    plan_id: "plan_1",
+    name: "Base Plan",
+    version: 3,
+    is_active: true,
+    reporting_currency: "USD",
+    assumptions: { annual_inflation_rate: 0.031, default_horizon_months: 240 },
+    events: [{ event_id: "ev1", date: "2027-04-01", kind: "salary_change", label: "Raise", amount: 50000, currency: "JPY" }],
+    goal_priority_overrides: { g_sgd: 2 },
+    goal_contribution_overrides: { g_sgd: 700 },
+    monthly_income_by_currency: { JPY: 400000 },
+    monthly_essential_expense_by_currency: { JPY: 150000 },
+    monthly_discretionary_expense_by_currency: { JPY: 50000 },
+    monthly_business_distribution_by_currency: { USD: 100 },
+    notes: "Keep the flat",
+    revision: 7,
+    updated_at: "2026-06-01T00:00:00Z",
+  };
+
+  it("saves the plan in use under the new name instead of an empty one", async () => {
+    const sent = await openTab("Goals", {
+      "GET plans": [PLAN],
+      "POST plans": { ...PLAN, plan_id: "plan_2", name: "Alternative Plan" },
+    });
+    click("Save current plan");
+    await screen.findByText("Saved a copy of Base Plan → Alternative Plan");
+    const { plan_id, version, is_active, revision, updated_at, ...content } = PLAN;
+    expect([plan_id, version, is_active, revision, updated_at]).toHaveLength(5);
+    expect(sent[0].body).toEqual({ ...content, name: "Alternative Plan" });
+  });
+
+  it("says that a first plan starts without monthly amounts", async () => {
+    await openTab("Goals", { "GET plans": [], "POST plans": PLAN });
+    click("Save current plan");
+    expect(await screen.findByText(/It has no monthly income, spending, or events yet/)).toBeInTheDocument();
+  });
+
+  it("lists, changes, and deletes protected reserves", async () => {
+    const reserve = { reserve_id: "res_1", name: "Emergency Reserve", currency: "JPY", target_amount: 200000, revision: 4 };
+    const sent = await openTab("Balance Sheet", {
+      "GET cashflows": { entries: [], commitments: [], rules: [], reserves: [reserve] },
+      "POST reserves": reserve,
+      "DELETE cashflows/res_1": { deleted: true, id: "res_1" },
+    });
+    const table = screen.getByRole("table", { name: "Protected reserves" });
+    expect(within(table).getByText("¥200,000")).toBeInTheDocument();
+
+    click("Edit Emergency Reserve");
+    fireEvent.change(screen.getByDisplayValue("200000"), { target: { value: "300000" } });
+    click("Save changes");
+    await screen.findByText("Protected reserves OK");
+    expect(sent[0].body).toEqual({
+      reserve_id: "res_1",
+      expected_revision: 4,
+      name: "Emergency Reserve",
+      currency: "JPY",
+      target_amount: 300000,
+    });
+
+    click("Delete Emergency Reserve");
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toMatchObject({
+      method: "DELETE",
+      url: "/api/personal-wealth/cashflows/res_1?confirm=true&expected_revision=4",
+    });
+  });
+
+  it("asks before deleting an account or a goal", async () => {
+    const account = { account_id: "a_jpy", name: "JPY Checking", revision: 2 };
+    const sent = await openTab("Balance Sheet", {
+      "GET accounts": [account],
+      "GET goals": [{ goal_id: "g_sgd", name: "SGD Relocation Deposit", revision: 5 }],
+      "DELETE accounts/a_jpy": { deleted: true },
+      "DELETE goals/g_sgd": { deleted: true },
+    });
+    for (const [tab, name, url] of [
+      ["Balance Sheet", "JPY Checking", "accounts/a_jpy?confirm=true&expected_revision=2"],
+      ["Goals", "SGD Relocation Deposit", "goals/g_sgd?confirm=true&expected_revision=5"],
+    ]) {
+      const before = sent.length;
+      fireEvent.click(screen.getByRole("tab", { name: tab }));
+      click(`Delete ${name}`);
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(sent).toHaveLength(before);
+
+      click(`Delete ${name}`);
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+      await waitFor(() => expect(sent).toHaveLength(before + 1));
+      expect(sent[before].url).toBe(`/api/personal-wealth/${url}`);
+    }
+  });
+
+  it("offers account actions once when an account has several holdings", async () => {
+    const line = MOCK_OVERVIEW.balance_sheet.inclusions[0];
+    const inclusions = ["Fund A", "Fund B"].map((name, i) => ({
+      ...line,
+      name,
+      item_id: "snap_item",
+      canonical_key: `acct:broker#${i}`,
+      account_id: "a_broker",
+    }));
+    await openTab("Balance Sheet", {
+      "GET overview": { ...MOCK_OVERVIEW, balance_sheet: { ...MOCK_OVERVIEW.balance_sheet, inclusions } },
+      "GET accounts": [{ account_id: "a_broker", name: "Broker", revision: 1 }],
+    });
+    expect(screen.getByText("Fund B")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Delete Broker" })).toHaveLength(1);
+  });
+
+  it("downloads complete exports and a full backup", async () => {
+    const report = "x".repeat(9000) + "END";
+    const saved: Array<{ name: string; blob: Blob }> = [];
+    let latest: Blob | null = null;
+    vi.stubGlobal("URL", Object.assign(URL, {
+      createObjectURL: (blob: Blob) => {
+        latest = blob;
+        return "blob:x";
+      },
+      revokeObjectURL: vi.fn(),
+    }));
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      saved.push({ name: this.download, blob: latest as unknown as Blob });
+    });
+    const fetchSpy = installMockFetch((url) =>
+      url.includes("/export") ? new Response(report, { status: 200 }) : null
+    );
+    render(
+      <WealthArea
+        lang="en"
+        defaultCurrency="JPY"
+        defaultAsOfDate="2026-06-01"
+        savedPortfolios={[]}
+        predictiveStressEnabled={false}
+        onNavigateArea={vi.fn()}
+        onForbidden={vi.fn()}
+      />
+    );
+    await screen.findByText("What changed in net worth?");
+    for (const [button, format, file] of [
+      ["Export MD", "markdown", "nami_household_report.md"],
+      ["Export CSV", "csv", "nami_household_report.csv"],
+      ["Full backup", "backup", "nami_household_backup.json"],
+    ]) {
+      click(button);
+      await screen.findByText(`Export (${format})`);
+      expect(screen.getByText(/Only the beginning is shown here/)).toBeInTheDocument();
+      click("Download file");
+      const last = saved[saved.length - 1];
+      expect(last.name).toBe(file);
+      expect(last.blob.size).toBe(report.length + (format === "csv" ? 3 : 0));
+      expect(fetchSpy.mock.calls.some(([url]) => String(url).includes(`format=${format}`))).toBe(true);
+    }
+  });
+
+  it("names what is missing from the total and lets a dead portfolio link be removed", async () => {
+    const sent = await openTab("Balance Sheet", {
+      "GET household": { household_id: "default", linked_portfolio_ids: ["gone_1"], linked_group_ids: [], revision: 9 },
+      "PUT household": {},
+      "GET overview": {
+        ...MOCK_OVERVIEW,
+        balance_sheet: {
+          ...MOCK_OVERVIEW.balance_sheet,
+          data_complete: false,
+          subtotal_label: "Known subtotal",
+          warnings: ["Linked portfolio 'gone_1' could not be read."],
+        },
+      },
+    });
+    expect(screen.getByText("Linked portfolio 'gone_1' could not be read.")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Not found: gone_1"));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0].body).toEqual({ linked_portfolio_ids: [], expected_revision: 9 });
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    expect(screen.getByText("Known subtotal")).toBeInTheDocument();
+  });
+
+  it("translates every label into Japanese", () => {
+    const copy = readFileSync("src/personalWealth/copy.ts", "utf8");
+    for (const file of ["WealthArea.tsx", "ImportPreviewReview.tsx"]) {
+      const source = readFileSync(`src/personalWealth/${file}`, "utf8");
+      const labels = [...source.matchAll(/\btr\(\s*"([^"]+)"\s*\)/g)].map((m) => m[1]);
+      expect(labels.length).toBeGreaterThan(5);
+      for (const label of labels) {
+        expect(copy.includes(`"${label}":`) || copy.includes(`\n  ${label}:`), label).toBe(true);
+      }
+    }
   });
 });

@@ -168,6 +168,63 @@ describe("Phase 74 Frontend Reliability, 9-Currency Sync & Heatmap Contrast", ()
     expect(deepGain.textColor).toBe("#ffffff");
   });
 
+  it("says that no cell stands for a parent whose axis factor is unset, in both languages", () => {
+    for (const lang of ["en", "ja"] as const) {
+      const spec = { ...makeHeatmapSpec(), language: lang };
+      spec.heatmap = {
+        ...spec.heatmap!,
+        cells: spec.heatmap!.cells.map((c) => ({ ...c, is_nearest_parent: false, is_exact_parent: false })),
+        nearest_grid_cell: null,
+        reference_cell: null,
+        parent_x_shock_native: null,
+        parent_x_label: lang === "ja" ? "未設定" : "unset"
+      };
+      window.history.replaceState({}, "", lang === "ja" ? "/?lang=ja" : "/?lang=en");
+      const { container, unmount } = render(
+        <LanguageProvider>
+          <AnalysisChartCard spec={spec} analysisId="an_1" />
+        </LanguageProvider>
+      );
+      const text = container.textContent ?? "";
+      expect(text).toContain(lang === "ja" ? "対応するセルはありません" : "no cell stands for it");
+      expect(text).not.toContain("◎");
+      unmount();
+    }
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("plots a hedge's negative weight and risk share below zero instead of on the axis", () => {
+    const spec = {
+      ...makeHeatmapSpec(),
+      chart_type: "risk_vs_capital_scatter",
+      heatmap: null,
+      scatter_points: [
+        ["NVDA", 0.8, 1.2],
+        ["CASH-USD", 0.5, 0],
+        ["SPY", -0.3, -0.2]
+      ].map(([ticker, w, r]) => ({
+        id: ticker,
+        ticker,
+        capital_weight: w,
+        risk_share: r,
+        risk_to_capital_ratio: 1
+      }))
+    } as unknown as AnalysisChartSpec;
+    const { container } = render(
+      <LanguageProvider>
+        <AnalysisChartCard spec={spec} analysisId="an_1" />
+      </LanguageProvider>
+    );
+    const at = (tk: string) => {
+      const dot = container.querySelector(`g[aria-label^="${tk}:"] circle`)!;
+      return [Number(dot.getAttribute("cx")), Number(dot.getAttribute("cy"))];
+    };
+    const [hedgeX, hedgeY] = at("SPY");
+    const [cashX, zeroRiskY] = at("CASH-USD");
+    expect(hedgeX).toBeLessThan(cashX);
+    expect(hedgeY).toBeGreaterThan(zeroRiskY);
+  });
+
   it("separates Explain (read-only) and Branch from cell with typed SelectionContext, plus true baseline vs nearest cell", () => {
     const onExplain = vi.fn();
     const onBranch = vi.fn();

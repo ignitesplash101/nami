@@ -25,8 +25,15 @@ pub async fn generate_sensitivity_heatmap_run(
         )));
     };
 
-    let x_pcts = build_axis_steps(x_range_pct.0, x_range_pct.1, x_range_pct.2);
-    let y_pcts = build_axis_steps(y_range_pct.0, y_range_pct.1, y_range_pct.2);
+    if xf == yf {
+        return Err(ApiError::unprocessable(if lang == "ja" {
+            format!("ヒートマップの2つの軸には異なるファクターを指定してください（どちらも {xf} です）。")
+        } else {
+            format!("A heatmap needs two different factors; both axes are {xf}.")
+        }));
+    }
+    let (x_pcts, x_widened) = build_axis_steps(x_range_pct.0, x_range_pct.1, x_range_pct.2);
+    let (y_pcts, y_widened) = build_axis_steps(y_range_pct.0, y_range_pct.1, y_range_pct.2);
     let x_native: Vec<f64> = x_pcts
         .iter()
         .map(|&p| pct_to_native_shock(&xf, p))
@@ -35,8 +42,24 @@ pub async fn generate_sensitivity_heatmap_run(
         .iter()
         .map(|&p| pct_to_native_shock(&yf, p))
         .collect();
-    let x_labels: Vec<String> = x_pcts.iter().map(|&p| format!("{p:+.0}%")).collect();
-    let y_labels: Vec<String> = y_pcts.iter().map(|&p| format!("{p:+.0}%")).collect();
+    let x_labels: Vec<String> = x_pcts.iter().map(|&p| format_axis_step(&xf, p)).collect();
+    let y_labels: Vec<String> = y_pcts.iter().map(|&p| format_axis_step(&yf, p)).collect();
+    let mut run_warnings = parent.warnings.clone();
+    for (factor, widened, labels) in [(&xf, x_widened, &x_labels), (&yf, y_widened, &y_labels)] {
+        if widened {
+            run_warnings.push(if lang == "ja" {
+                format!(
+                    "{factor} の刻みは、指定範囲全体を1軸最大{MAX_AXIS_POINTS}点に収めるため変更しました（{}）。",
+                    labels.join(", ")
+                )
+            } else {
+                format!(
+                    "The {factor} step was changed so the whole requested range fits in at most {MAX_AXIS_POINTS} points per axis ({}).",
+                    labels.join(", ")
+                )
+            });
+        }
+    }
 
     let pf = Portfolio::new(
         &parent.run_id,
@@ -52,23 +75,70 @@ pub async fn generate_sensitivity_heatmap_run(
         .or(parent.effective_factor_date.as_deref())
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
 
-    let (factor_date, grid_pnls) = evaluate_two_factor_grid_for_portfolio(
-        &state.deps,
-        &pf,
-        &parent.factor_shocks,
-        None,
-        &xf,
-        &x_native,
-        &yf,
-        &y_native,
-        4.0,
-        pinned_date,
-    )
-    .await
-    .map_err(map_free_engine_error)?;
+    let completion = parent.completion_enabled.unwrap_or(false);
+    let (factor_date, grid_pnls) = if completion {
+        // The shared grid evaluator never completes unspecified factors, so a completed parent
+        // is repriced cell by cell; otherwise the grid could not contain its own parent.
+        let mut factor_date = String::new();
+        let mut cells = Vec::with_capacity(x_native.len() * y_native.len());
+        for (ri, &yv) in y_native.iter().enumerate() {
+            for (ci, &xv) in x_native.iter().enumerate() {
+                let mut shocks = parent.factor_shocks.clone();
+                shocks.insert(xf.clone(), xv);
+                shocks.insert(yf.clone(), yv);
+                let outcome = Box::pin(evaluate_shocks_for_portfolio(
+                    &state.deps,
+                    &pf,
+                    &shocks,
+                    None,
+                    true,
+                    4.0,
+                    pinned_date,
+                ))
+                .await
+                .map_err(map_free_engine_error)?;
+                factor_date = outcome.factor_date;
+                cells.push((ri, ci, outcome.pnl));
+            }
+        }
+        (factor_date, cells)
+    } else {
+        evaluate_two_factor_grid_for_portfolio(
+            &state.deps,
+            &pf,
+            &parent.factor_shocks,
+            None,
+            &xf,
+            &x_native,
+            &yf,
+            &y_native,
+            4.0,
+            pinned_date,
+        )
+        .await
+        .map_err(map_free_engine_error)?
+    };
 
-    let ref_x = parent.factor_shocks.get(&xf).copied().unwrap_or(0.0);
-    let ref_y = parent.factor_shocks.get(&yf).copied().unwrap_or(0.0);
+    let parent_x = parent.factor_shocks.get(&xf).copied();
+    let parent_y = parent.factor_shocks.get(&yf).copied();
+    // An unset factor still moves with the market (or with completion), so it only sits at the
+    // axis value 0 when nothing in the parent case can carry it.
+    let unset_is_zero = |factor: &str| {
+        !completion
+            && (!is_relativized_equity_factor(factor)
+                || parent.factor_shocks.get("SPY").copied().unwrap_or(0.0) == 0.0)
+    };
+    let parent_has_axis_position =
+        (parent_x.is_some() || unset_is_zero(&xf)) && (parent_y.is_some() || unset_is_zero(&yf));
+    let ref_x = parent_x.unwrap_or(0.0);
+    let ref_y = parent_y.unwrap_or(0.0);
+    let parent_axis_label = |factor: &str, value: Option<f64>| match value {
+        Some(v) => format_factor_val(factor, v),
+        None if lang == "ja" => "未設定".to_string(),
+        None => "unset".to_string(),
+    };
+    let parent_x_label = parent_axis_label(&xf, parent_x);
+    let parent_y_label = parent_axis_label(&yf, parent_y);
     let ref_col = x_native
         .iter()
         .enumerate()
@@ -79,7 +149,7 @@ pub async fn generate_sensitivity_heatmap_run(
         .enumerate()
         .min_by(|a, b| (a.1 - ref_y).abs().total_cmp(&(b.1 - ref_y).abs()))
         .map(|(i, _)| i);
-    let nearest_cell = ref_row.zip(ref_col);
+    let nearest_cell = ref_row.zip(ref_col).filter(|_| parent_has_axis_position);
     let parent_exact_on_grid = nearest_cell.is_some_and(|(rr, cc)| {
         (x_native[cc] - ref_x).abs() <= 1e-4 && (y_native[rr] - ref_y).abs() <= 1e-4
     });
@@ -148,39 +218,31 @@ pub async fn generate_sensitivity_heatmap_run(
         .pnl_reporting
         .map(|v| format!(" ({})", format_signed_money(v, &parent.reporting_currency)))
         .unwrap_or_default();
+    let grid_position_note = match (parent_exact_on_grid, nearest_cell.is_some(), lang == "ja") {
+        (true, _, true) => "グリッド上で厳密一致",
+        (true, _, false) => "exact grid match",
+        (false, true, true) => "グリッド上では最近傍の点のみ表示",
+        (false, true, false) => "nearest grid point marked separately",
+        (false, false, true) => {
+            "未設定のファクターは他のショックに連動するため、同じ条件のセルはグリッド上にありません"
+        }
+        (false, false, false) => {
+            "an unset factor moves with the other shocks, so no grid cell equals this case"
+        }
+    };
     let baseline_note = if let Some(bp) = parent_baseline_pnl_pct {
         let bp_money = parent_baseline_pnl_reporting
             .map(|v| format!(" ({})", format_signed_money(v, &parent.reporting_currency)))
             .unwrap_or_default();
         if lang == "ja" {
             format!(
-                " 親ベースライン（{} = {}, {} = {}）の実績損益は {:+.2}%{} です（グリッド上は{}）。",
-                xf,
-                format_factor_val(&xf, ref_x),
-                yf,
-                format_factor_val(&yf, ref_y),
+                " 親ベースライン（{xf} = {parent_x_label}, {yf} = {parent_y_label}）のモデル損益は {:+.2}%{bp_money} です（{grid_position_note}）。",
                 bp * 100.0,
-                bp_money,
-                if parent_exact_on_grid {
-                    "厳密一致"
-                } else {
-                    "最近傍グリッド点のみ表示"
-                }
             )
         } else {
             format!(
-                " True parent baseline ({} = {}, {} = {}) is {:+.2}%{} ({}).",
-                xf,
-                format_factor_val(&xf, ref_x),
-                yf,
-                format_factor_val(&yf, ref_y),
+                " True parent baseline ({xf} = {parent_x_label}, {yf} = {parent_y_label}) is {:+.2}%{bp_money} ({grid_position_note}).",
                 bp * 100.0,
-                bp_money,
-                if parent_exact_on_grid {
-                    "exact grid match"
-                } else {
-                    "nearest grid point marked separately"
-                }
             )
         }
     } else {
@@ -238,10 +300,10 @@ pub async fn generate_sensitivity_heatmap_run(
         parent_exact_on_grid,
         parent_baseline_pnl_pct,
         parent_baseline_pnl_reporting,
-        parent_x_shock_native: Some(ref_x),
-        parent_y_shock_native: Some(ref_y),
-        parent_x_label: Some(format_factor_val(&xf, ref_x)),
-        parent_y_label: Some(format_factor_val(&yf, ref_y)),
+        parent_x_shock_native: parent_x,
+        parent_y_shock_native: parent_y,
+        parent_x_label: Some(parent_x_label),
+        parent_y_label: Some(parent_y_label),
         worst_cell: (worst.row_idx, worst.col_idx),
         best_cell: (best.row_idx, best.col_idx),
         worst_cell_explanation: worst_explanation.clone(),
@@ -312,7 +374,7 @@ pub async fn generate_sensitivity_heatmap_run(
         effective_fx_date: parent.effective_fx_date.clone(),
         effective_factor_date: Some(factor_date.clone()),
         effective_factor_observation_end: Some(factor_date),
-        completion_enabled: Some(false),
+        completion_enabled: Some(completion),
         horizon_label: parent.horizon_label.clone(),
         benchmark_ticker: parent.benchmark_ticker.clone(),
         factor_shocks: parent.factor_shocks.clone(),
@@ -344,7 +406,7 @@ pub async fn generate_sensitivity_heatmap_run(
         ),
         run_manifest: parent.run_manifest.clone(),
         coverage: parent.coverage.clone(),
-        warnings: parent.warnings.clone(),
+        warnings: run_warnings,
         payload: json!({
             "heatmap_cells_count": cells.len(),
             "worst_cell": worst,
@@ -435,7 +497,7 @@ pub async fn branch_from_heatmap_cell(
         &IndexMap::new(),
         &IndexMap::new(),
         &heatmap_run.locked_factors,
-        false,
+        heatmap_run.completion_enabled.unwrap_or(false),
         Some((row_idx, col_idx)),
         scoped_unlock_factors,
         heatmap_run.effective_pricing_date.as_deref(),
@@ -543,7 +605,7 @@ pub async fn branch_from_heatmap_cell(
         &overrides,
         &IndexMap::new(),
         &[],
-        false,
+        heatmap_run.completion_enabled.unwrap_or(false),
         label,
         AnalysisOperationKind::Branch,
         lang,
@@ -711,8 +773,29 @@ pub async fn complete_matrix_cell_run(
         });
     }
 
+    let completion = shock_parent.completion_enabled.unwrap_or(false);
+    let nav_in_shock_ccy = match portfolio_source.nav_reporting {
+        None => None,
+        Some(_) => Some(
+            run_nav_in_ccy(portfolio_source, &shock_parent.reporting_currency).ok_or_else(|| {
+                ApiError::unprocessable(if lang == "ja" {
+                    format!(
+                        "ポートフォリオ側のケースの評価額（{}）を {} に換算する為替レートが保存されていないため、このケースは作成していません。",
+                        portfolio_source.reporting_currency, shock_parent.reporting_currency
+                    )
+                } else {
+                    format!(
+                        "The portfolio case is valued in {} and stores no FX rate to {}, so this case was not created.",
+                        portfolio_source.reporting_currency, shock_parent.reporting_currency
+                    )
+                })
+            })?,
+        ),
+    };
+
     // Deduplicate against any already-existing run in the same thread matching BOTH
-    // `portfolio_source`'s holdings and `shock_parent`'s shocks on the same date basis!
+    // `portfolio_source`'s holdings and `shock_parent`'s shocks on the same date, currency,
+    // NAV and completion basis!
     if let Ok(Some(th)) = state
         .store
         .get_analysis_thread(owner_id, &shock_parent.analysis_id)
@@ -720,7 +803,16 @@ pub async fn complete_matrix_cell_run(
     {
         let existing_runs = load_thread_runs(state, owner_id, &th.run_ids).await;
         for r in existing_runs {
-            if holdings_economically_equal(&r.holdings_weights, &portfolio_source.holdings_weights)
+            let same_nav = match (r.nav_reporting, nav_in_shock_ccy) {
+                (Some(a), Some(b)) => (a - b).abs() <= 1e-9 * b.abs().max(1.0),
+                (None, None) => true,
+                _ => false,
+            };
+            if matches!(r.analysis_kind, AnalysisKind::Stress | AnalysisKind::WhatIf)
+                && same_nav
+                && r.reporting_currency == shock_parent.reporting_currency
+                && r.completion_enabled.unwrap_or(false) == completion
+                && canonical_portfolio_sig(&r) == canonical_portfolio_sig(portfolio_source)
                 && shocks_economically_equal(&r.factor_shocks, &shock_parent.factor_shocks)
                 && r.effective_pricing_date == shock_parent.effective_pricing_date
                 && r.effective_factor_date == shock_parent.effective_factor_date
@@ -757,7 +849,7 @@ pub async fn complete_matrix_cell_run(
         &pf,
         &shock_parent.factor_shocks,
         None,
-        false,
+        completion,
         4.0,
         pinned_date,
     ))
@@ -804,8 +896,26 @@ pub async fn complete_matrix_cell_run(
         "anrun",
         &format!("{}:cell:{}", shock_parent.run_id, portfolio_source.run_id),
     );
-    let mut next_payload = shock_parent.payload.clone();
+    // Everything but the scenario describes the holdings, so it comes from the portfolio side;
+    // dated or priced analytics only carry over when both cases share the same basis.
+    let mut next_payload = portfolio_source.payload.clone();
+    let same_basis = portfolio_source.effective_pricing_date == shock_parent.effective_pricing_date
+        && portfolio_source.effective_factor_date == shock_parent.effective_factor_date
+        && portfolio_source.reporting_currency == shock_parent.reporting_currency;
+    if !same_basis {
+        clear_inherited_holdings_analytics(&mut next_payload);
+    }
     if let Some(obj) = next_payload.as_object_mut() {
+        for key in ["scenario_key", "scenario_label"] {
+            match shock_parent.payload.get(key) {
+                Some(v) => obj.insert(key.to_string(), v.clone()),
+                None => obj.remove(key),
+            };
+        }
+        obj.insert(
+            "shrinkage_delta".to_string(),
+            json!(outcome.shrinkage_delta),
+        );
         obj.insert("portfolio_pnl".to_string(), json!(outcome.pnl));
         obj.insert(
             "ticker_betas_rel".to_string(),
@@ -832,16 +942,14 @@ pub async fn complete_matrix_cell_run(
         resolved_positions: portfolio_source.resolved_positions.clone(),
         holdings_weights: portfolio_source.holdings_weights.clone(),
         holdings_basis: portfolio_source.holdings_basis.clone(),
-        nav_reporting: portfolio_source
-            .nav_reporting
-            .or(shock_parent.nav_reporting),
+        nav_reporting: nav_in_shock_ccy,
         reporting_currency: shock_parent.reporting_currency.clone(),
         fx_rates_to_reporting: shock_parent.fx_rates_to_reporting.clone(),
         fx_snapshot: shock_parent.fx_snapshot.clone(),
         request_id: request_id.map(str::to_string),
         request_fingerprint: request_id.map(|_| req_fp.clone()),
-        data_complete: shock_parent.data_complete,
-        excluded_balance_count: shock_parent.excluded_balance_count,
+        data_complete: portfolio_source.data_complete,
+        excluded_balance_count: portfolio_source.excluded_balance_count,
         requested_as_of_date: shock_parent.requested_as_of_date.clone(),
         effective_pricing_date: shock_parent.effective_pricing_date.clone(),
         effective_fx_date: shock_parent.effective_fx_date.clone(),

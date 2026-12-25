@@ -151,6 +151,9 @@ pub struct RiskProxyConfig {
     pub currency_hedged: bool,
     #[serde(default)]
     pub hedge_currency: Option<String>,
+    /// Proxies in `proxy_weights` the hedge does not cover; empty when all of them are hedged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unhedged_proxies: Vec<String>,
     #[serde(default)]
     pub benchmark: Option<String>,
     #[serde(default)]
@@ -174,6 +177,7 @@ impl Default for RiskProxyConfig {
             proxy_weights: IndexMap::new(),
             currency_hedged: false,
             hedge_currency: None,
+            unhedged_proxies: Vec::new(),
             benchmark: None,
             custom_factor_betas: IndexMap::new(),
             confidence: default_proxy_confidence(),
@@ -1270,6 +1274,10 @@ pub struct ValuedPosition {
     pub cost_basis_reporting: Option<f64>,
     pub current_price_local: Option<f64>,
     pub prev_price_local: Option<f64>,
+    /// Minor unit a typed `manual_price` is read in (`"GBp"`: pence) when that is not
+    /// `original_currency`. `current_price_local` is always in `original_currency`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_price_unit: Option<String>,
     pub price_source: String,
     pub valuation_date: Option<String>,
     pub fx_rate_to_reporting: Option<f64>,
@@ -1565,6 +1573,9 @@ pub struct PortfolioValuationResponse {
     pub positions: Vec<ValuedPosition>,
     /// Analytical risk-proxy weight vector (excluding unmodeled assets when unmapped).
     pub risk_weights: IndexMap<String, f64>,
+    /// Signed value behind `risk_weights`: modeled assets only, before liabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modeled_value_reporting: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_manifest: Option<RunManifest>,
     /// `true` when ambiguous legacy overlaps prevent certifying a single resolved NAV without user review.
@@ -1585,6 +1596,14 @@ pub struct PortfolioValuationResponse {
     pub display_rounding_residual: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_rounding_note: Option<String>,
+}
+
+impl PortfolioValuationResponse {
+    /// Money base for any percentage computed on `risk_weights`. NAV is wrong for that:
+    /// it includes unmodeled assets and nets off liabilities.
+    pub fn modeled_capital(&self) -> f64 {
+        self.modeled_value_reporting.unwrap_or(self.nav)
+    }
 }
 
 /// Structured conflict raised when legacy accounts/snapshots overlap without explicit lineage.
@@ -2356,7 +2375,7 @@ pub struct ImportedPositionCandidate {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReconciliationDiffEntry {
-    pub change_kind: String, // "added" | "removed" | "quantity_changed" | "valuation_changed" | "duplicate_skipped" | "unchanged"
+    pub change_kind: String, // "added" | "removed" | "quantity_changed" | "valuation_changed" | "cost_changed" | "duplicate_skipped" | "ambiguous_skipped"
     pub match_key: String,
     pub existing_position_id: Option<String>,
     pub ticker: String,
@@ -2382,6 +2401,8 @@ pub struct ReconciliationReport {
     pub changed_count: usize,
     pub unchanged_count: usize,
     pub duplicate_skipped_count: usize,
+    #[serde(default)]
+    pub ambiguous_skipped_count: usize,
     pub warnings: Vec<String>,
     pub diffs: Vec<ReconciliationDiffEntry>,
     pub proposed_positions: Vec<PositionRecord>,

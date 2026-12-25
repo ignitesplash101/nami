@@ -52,7 +52,7 @@ export function TransmissionChart({
   }
 
   return (
-    <div className="tx-chart" role="group" aria-label="How the scenario reaches this portfolio">
+    <div className="tx-chart" role="group" aria-label={t("How the scenario reaches this portfolio")}>
       <div className="tx-head" aria-hidden="true">
         <span className="tx-head-name">{t("Driver")}</span>
         <span className="tx-head-shock">{t("Scenario move")}</span>

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { ApiError } from "./api";
@@ -15,7 +15,13 @@ const apiMocks = vi.hoisted(() => ({
   getSavedScenario: vi.fn(),
   getTickerMetadata: vi.fn(),
   listSavedScenarios: vi.fn(),
-  listSavedPortfolios: vi.fn()
+  listSavedPortfolios: vi.fn(),
+  listPortfolioGroups: vi.fn()
+}));
+
+vi.mock("./wealthApi", async () => ({
+  ...(await vi.importActual<typeof import("./wealthApi")>("./wealthApi")),
+  listPortfolioGroups: () => apiMocks.listPortfolioGroups()
 }));
 
 vi.mock("./api", async () => {
@@ -113,6 +119,7 @@ describe("App bootstrap recovery", () => {
       }
     ]);
     apiMocks.listSavedPortfolios.mockResolvedValue([]);
+    apiMocks.listPortfolioGroups.mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -159,6 +166,28 @@ describe("App bootstrap recovery", () => {
     await flushAsyncWork();
     expect(apiMocks.getAccess).toHaveBeenCalledTimes(4);
 
+    view.unmount();
+  });
+
+  it("says when saved portfolios could not be loaded, and loads them on Retry", async () => {
+    apiMocks.getAccess.mockResolvedValue(adminAccess);
+    apiMocks.listSavedPortfolios.mockRejectedValueOnce(
+      new ApiError({ status: 503, detail: "Storage is busy.", kind: "unavailable" })
+    );
+    const view = render(<App />);
+    await flushAsyncWork();
+    act(() => screen.getByRole("tab", { name: "Portfolios" }).click());
+
+    expect(await screen.findByText(/could not be loaded, so this list may be/i)).toBeInTheDocument();
+    expect(screen.queryByText(/No saved portfolios or groups match/i)).toBeNull();
+
+    const calls = apiMocks.listSavedPortfolios.mock.calls.length;
+    const banner = view.container.querySelector<HTMLElement>(".error-banner")!;
+    act(() => within(banner).getByRole("button", { name: "Retry" }).click());
+    expect(await screen.findByText(/No saved portfolios or groups match/i)).toBeInTheDocument();
+    expect(apiMocks.listSavedPortfolios.mock.calls.length).toBeGreaterThan(calls);
+    expect(screen.queryByText(/could not be loaded/i)).toBeNull();
+    expect(view.container.querySelector(".error-banner")).toBeNull();
     view.unmount();
   });
 

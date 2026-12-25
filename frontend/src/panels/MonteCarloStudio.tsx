@@ -1,4 +1,4 @@
-/** Streamlined, lazy-loaded 4-model Monte Carlo Simulation Studio (`nami-mc-v1`).
+/** Streamlined, lazy-loaded 4-model Monte Carlo Simulation Studio (`nami-mc-v2`).
  * Works identically for visitors (curated sample books, up to 10,000 paths) and
  * admins (saved portfolios, groups, custom weights, or sample books, up to 50,000 paths),
  * sharing exact calculations with `POST /api/portfolios/monte-carlo` and MCP `run_monte_carlo`. */
@@ -8,6 +8,7 @@ import { ApiError } from "../api";
 import { formatCurrency, formatPercent, signedPercent } from "../charts";
 import { csvFilename, downloadCsv } from "../csv";
 import { useLanguage } from "../i18n";
+import { NumberField } from "../numberField";
 import {
   runMonteCarloSimulation,
   type MonteCarloFanPoint,
@@ -869,25 +870,23 @@ export function MonteCarloStudio({
           </label>
           <label>
             <span>{lang === "ja" ? "ボラティリティ倍率" : "Volatility scale (×)"}</span>
-            <input
-              type="number"
+            <NumberField
               step={0.1}
               min={0.25}
               max={4}
               value={volMultiplier}
-              onChange={(e) => setVolMultiplier(Number(e.target.value) || 1)}
+              onCommit={(n) => setVolMultiplier(n ?? 1)}
             />
           </label>
           {model === "student_t_factor" ? (
             <label>
               <span>{lang === "ja" ? "Student-t 自由度 (ν)" : "Student-t dof (ν)"}</span>
-              <input
-                type="number"
+              <NumberField
                 step={1}
                 min={3}
                 max={100}
                 value={dof}
-                onChange={(e) => setDof(Number(e.target.value) || 5)}
+                onCommit={(n) => setDof(n ?? 5)}
               />
             </label>
           ) : null}
@@ -901,12 +900,13 @@ export function MonteCarloStudio({
           </label>
           <label>
             <span>{lang === "ja" ? "乱数シード" : "Seed"}</span>
-            <input
-              type="number"
+            <NumberField
+              integer
               min={0}
+              max={Number.MAX_SAFE_INTEGER}
               step={1}
               value={seed}
-              onChange={(e) => setSeed(Number(e.target.value) || 42)}
+              onCommit={(n) => setSeed(n ?? 42)}
             />
           </label>
         </div>

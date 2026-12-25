@@ -715,7 +715,7 @@ pub async fn complete_horizon_path(
             std::collections::HashMap::new(),
         )
         .await?;
-        mtm_nav_override = Some(val.nav);
+        mtm_nav_override = Some(val.modeled_capital());
         mtm_ccy_override = Some(val.reporting_currency.clone());
         let p = crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark)?;
         (p, format!("group:{gid}"))
@@ -737,8 +737,9 @@ pub async fn complete_horizon_path(
             if let Ok(p) =
                 crate::wealth_service::risk_portfolio_from_valuation(&val, resolved.benchmark)
             {
-                if val.nav.is_finite() && val.nav.abs() > 0.0 {
-                    mtm_nav_override = Some(val.nav);
+                let capital = val.modeled_capital();
+                if capital.is_finite() && capital.abs() > 0.0 {
+                    mtm_nav_override = Some(capital);
                     mtm_ccy_override = Some(val.reporting_currency.clone());
                 }
                 (p, format!("saved:{id}"))
@@ -1167,7 +1168,7 @@ pub async fn optimize_portfolio_stream(
     Ok(sse_response_from_rx_abort_on_drop(rx, handle))
 }
 
-/// `POST /api/portfolios/monte-carlo` — zero-LLM seeded portfolio Monte Carlo simulation (`nami-mc-v1`).
+/// `POST /api/portfolios/monte-carlo` — zero-LLM seeded portfolio Monte Carlo simulation (`nami-mc-v2`).
 /// Visitors are strictly restricted to the 4 curated sample books (`num_paths <= 10,000`);
 /// admins may simulate saved portfolios, groups, dynamic tag slices, custom weights, or CRN comparisons.
 pub async fn monte_carlo_route(

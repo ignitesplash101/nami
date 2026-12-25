@@ -2,7 +2,8 @@ import type {
   DisplayCurrency,
   DisplayFxRatesResponse,
   DisplayUnits,
-  SupportedLanguage
+  SupportedLanguage,
+  ValuedPosition
 } from "./types";
 
 export const PRIMARY_DISPLAY_CURRENCIES: readonly DisplayCurrency[] = [
@@ -52,6 +53,15 @@ export const CURRENCY_META: Record<
 
 export function isDisplayCurrency(value: unknown): value is DisplayCurrency {
   return typeof value === "string" && (DISPLAY_CURRENCIES as readonly string[]).includes(value);
+}
+
+/** The manual price as it was typed; `current_price_local` holds it in the major currency. */
+export function typedManualPrice(
+  pos: Pick<ValuedPosition, "current_price_local" | "manual_price_unit">
+): string {
+  if (pos.current_price_local == null) return "";
+  if (pos.manual_price_unit !== "GBp") return String(pos.current_price_local);
+  return String(Number((pos.current_price_local * 100).toPrecision(12)));
 }
 
 export function currencySymbol(currency: string): string {

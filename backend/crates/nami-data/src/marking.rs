@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::NaiveDate;
 use indexmap::IndexMap;
@@ -8,13 +8,16 @@ use nami_core::portfolio::CASH_TICKER;
 use nami_core::schemas::MarkResult;
 use nami_core::traits::MarketDataProvider;
 
+use crate::fx::resolve_quote_units;
 pub use crate::fx::{currency_for_ticker, fx_pair_for_currency, major_currency, minor_unit_scale};
 
 pub const MARK_LOOKBACK_DAYS: i64 = 10;
 pub const FX_LOOKBACK_DAYS: i64 = 10;
 pub const MAX_STALENESS_DAYS: i64 = 7;
 
-/// Fetch last valid RAW daily close (`auto_adjust=false`) on or before `as_of` per ticker.
+/// Fetch last valid daily close (`auto_adjust=false`) on or before `as_of` per ticker. The
+/// close leaves dividends in but is restated for every later split, so it prices today's
+/// share count, not the count held on a pre-split `as_of`.
 /// Fails closed with `NamiError::MarkingUnavailable` on any missing or stale (`> 7d`) mark.
 pub async fn fetch_marks(
     tickers: &[String],
@@ -192,18 +195,27 @@ pub async fn fetch_fx_to_usd(
     Ok(out)
 }
 
-/// Combine share quantities, raw marks, and USD-per-unit FX rates into a USD-marked book.
+/// Combine share quantities, marks, quote units, and USD-per-unit FX rates into a marked book.
+/// Money is stated in `reporting_currency`, whose rate must be in `fx`; weights do not depend on it.
 pub fn mark_positions(
     quantities: &IndexMap<String, f64>,
     marks: &IndexMap<String, (f64, NaiveDate)>,
+    quote_units: &HashMap<String, String>,
     fx: &IndexMap<String, (f64, NaiveDate)>,
     reporting_currency: &str,
 ) -> Result<MarkResult> {
-    if reporting_currency != "USD" {
-        return Err(NamiError::Validation(format!(
-            "v1 supports USD reporting only; got '{reporting_currency}'."
-        )));
-    }
+    let usd_per_reporting = if reporting_currency == "USD" {
+        1.0
+    } else {
+        fx.get(reporting_currency)
+            .map(|&(rate, _)| rate)
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .ok_or_else(|| {
+                NamiError::MarkingUnavailable(format!(
+                    "Missing FX rate for reporting currency {reporting_currency}."
+                ))
+            })?
+    };
 
     let mut position_values = IndexMap::with_capacity(quantities.len());
     let mut mark_prices = IndexMap::with_capacity(quantities.len());
@@ -218,20 +230,33 @@ pub fn mark_positions(
                 "Missing mark for {ticker}."
             )));
         };
-        let unit = currency_for_ticker(ticker);
-        let (major, scale) = minor_unit_scale(unit);
+        let (major, scale) = if ticker == CASH_TICKER {
+            ("USD", 1.0)
+        } else {
+            let unit = quote_units.get(ticker).ok_or_else(|| {
+                NamiError::MarkingUnavailable(format!("Missing quote currency for {ticker}."))
+            })?;
+            minor_unit_scale(unit)
+        };
         let Some(&(usd_per_unit, fx_date)) = fx.get(major) else {
             return Err(NamiError::MarkingUnavailable(format!(
                 "Missing FX rate for {major} (ticker {ticker})."
             )));
         };
 
-        let mv = qty * raw_close * scale * usd_per_unit;
+        let mv = qty * raw_close * scale * usd_per_unit / usd_per_reporting;
         position_values.insert(ticker.clone(), mv);
         mark_prices.insert(ticker.clone(), raw_close);
         price_date_by_ticker.insert(ticker.clone(), price_date.format("%Y-%m-%d").to_string());
         fx_rates.insert(major.to_string(), usd_per_unit);
         fx_date_by_currency.insert(major.to_string(), fx_date.format("%Y-%m-%d").to_string());
+    }
+
+    if let Some(&(rate, date)) = fx.get(reporting_currency) {
+        fx_rates.insert(reporting_currency.to_string(), rate);
+        fx_date_by_currency
+            .entry(reporting_currency.to_string())
+            .or_insert_with(|| date.format("%Y-%m-%d").to_string());
     }
 
     let nav: f64 = position_values.values().sum();
@@ -258,8 +283,8 @@ pub fn mark_positions(
     })
 }
 
-/// End-to-end MTM valuation: fetches raw daily marks and as-of FX rates concurrently when
-/// non-USD holdings are present, handles `CASH` natively at `1.0` on `as_of`, and fails closed.
+/// End-to-end MTM valuation: fetches daily marks, the currency each is quoted in, and the as-of
+/// FX rates those currencies need. Handles `CASH` natively at `1.0` on `as_of`; fails closed.
 pub async fn mark_book(
     quantities: &IndexMap<String, f64>,
     as_of: NaiveDate,
@@ -272,31 +297,24 @@ pub async fn mark_book(
         .cloned()
         .collect();
 
-    let majors: Vec<String> = market_tickers
-        .iter()
-        .map(|t| major_currency(currency_for_ticker(t)).to_string())
+    // Marks come first: the price response already names the quote currency, so the lookup
+    // that follows normally costs nothing and FX is fetched only for currencies really used.
+    let mut marks = fetch_marks(&market_tickers, as_of, market).await?;
+    let quote_units = resolve_quote_units(&market_tickers, market).await?;
+    let majors: Vec<String> = quote_units
+        .values()
+        .map(|unit| major_currency(unit).to_string())
+        .chain((reporting_currency != "USD").then(|| reporting_currency.to_string()))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-
-    let has_non_usd = majors.iter().any(|m| m != "USD");
-    let (mut marks, fx) = if has_non_usd {
-        let (marks_res, fx_res) = tokio::join!(
-            fetch_marks(&market_tickers, as_of, market),
-            fetch_fx_to_usd(&majors, as_of, market)
-        );
-        (marks_res?, fx_res?)
-    } else {
-        let marks = fetch_marks(&market_tickers, as_of, market).await?;
-        let fx = fetch_fx_to_usd(&majors, as_of, market).await?;
-        (marks, fx)
-    };
+    let fx = fetch_fx_to_usd(&majors, as_of, market).await?;
 
     if quantities.contains_key(CASH_TICKER) {
         marks.insert(CASH_TICKER.to_string(), (1.0, as_of));
     }
 
-    mark_positions(quantities, &marks, &fx, reporting_currency)
+    mark_positions(quantities, &marks, &quote_units, &fx, reporting_currency)
 }
 
 #[cfg(test)]
@@ -370,7 +388,11 @@ mod tests {
         fx.insert("JPY".to_string(), (0.0064, as_of));
         fx.insert("GBP".to_string(), (1.25, as_of));
 
-        let res = mark_positions(&qty, &marks, &fx, "USD").unwrap();
+        let units = HashMap::from(
+            [("AAPL", "USD"), ("7203.T", "JPY"), ("BP.L", "GBp")]
+                .map(|(t, u)| (t.to_string(), u.to_string())),
+        );
+        let res = mark_positions(&qty, &marks, &units, &fx, "USD").unwrap();
         let expected_nav = 2000.0 + 1920.0 + 62.5 + 500.0;
         assert!((res.nav - expected_nav).abs() < 1e-9);
         assert!((res.position_values["BP.L"] - 62.5).abs() < 1e-9);
@@ -523,5 +545,44 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, NamiError::MarkingUnavailable(_)));
         assert!(err.to_string().contains("Stale FX"));
+    }
+
+    #[tokio::test]
+    async fn mark_book_prices_london_lines_in_the_currency_the_provider_quotes() {
+        let london = || {
+            crate::test_market::FactsMarket::default()
+                .with_closes("BP.L", &[("2026-12-21", 557.6)])
+                .with_closes("VUSA.L", &[("2026-12-21", 100.0)])
+                .with_closes("CSPX.L", &[("2026-12-21", 774.0)])
+                .with_closes("GBPUSD=X", &[("2026-12-21", 1.35)])
+        };
+        let named = london()
+            .quoted_in("BP.L", "GBp")
+            .quoted_in("VUSA.L", "GBP")
+            .quoted_in("CSPX.L", "USD");
+        let qty: IndexMap<String, f64> = ["BP.L", "VUSA.L", "CSPX.L"]
+            .map(|t| (t.to_string(), 10.0))
+            .into_iter()
+            .collect();
+
+        let marked = mark_book(&qty, d(2026, 12, 21), "USD", &named)
+            .await
+            .unwrap();
+        for (ticker, usd) in [("BP.L", 75.276), ("VUSA.L", 1350.0), ("CSPX.L", 7740.0)] {
+            let got = marked.position_values[ticker];
+            assert!((got - usd).abs() < 1e-9, "{ticker}: {got}");
+        }
+
+        // The suffix still decides when the provider names no currency.
+        let bp = IndexMap::from([("BP.L".to_string(), 10.0)]);
+        let unnamed = mark_book(&bp, d(2026, 12, 21), "USD", &london())
+            .await
+            .unwrap();
+        assert!((unnamed.nav - 75.276).abs() < 1e-9);
+
+        let err = mark_book(&bp, d(2026, 12, 21), "USD", &named.unreachable("BP.L"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NamiError::MarkingUnavailable(_)), "{err}");
     }
 }

@@ -159,6 +159,19 @@ pub fn is_trading_day(d: NaiveDate) -> bool {
     !is_nyse_holiday(d)
 }
 
+/// True when the weekly bar containing `bar_date` had finished trading by the close of
+/// `as_of`. Bars are labeled with the week's Monday but hold returns through its last
+/// session, so comparing the label alone lets a mid-week date see the rest of the week.
+pub fn weekly_bar_is_complete(bar_date: NaiveDate, as_of: NaiveDate) -> bool {
+    let monday = bar_date - Days::new(u64::from(bar_date.weekday().num_days_from_monday()));
+    let last_session = (0..5)
+        .rev()
+        .map(|offset| monday + Days::new(offset))
+        .find(|d| is_trading_day(*d))
+        .unwrap_or(monday);
+    last_session <= as_of
+}
+
 /// Resolve a user-requested as-of date to the last NYSE trading day on or before it.
 /// Current-day or future requests pass through unchanged relative to `today`.
 pub fn resolve_effective_market_date(requested: NaiveDate, today: NaiveDate) -> NaiveDate {
@@ -233,5 +246,17 @@ mod tests {
             latest_market_date_at(after),
             NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()
         );
+    }
+
+    #[test]
+    fn weekly_bars_wait_for_the_last_session_of_their_week() {
+        let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        assert!(!weekly_bar_is_complete(day(9, 14), day(9, 16)));
+        assert!(!weekly_bar_is_complete(day(9, 14), day(9, 17)));
+        assert!(weekly_bar_is_complete(day(9, 14), day(9, 18)));
+        assert!(weekly_bar_is_complete(day(9, 7), day(9, 14)));
+        // Good Friday: the week ends on Thursday.
+        assert!(weekly_bar_is_complete(day(3, 30), day(4, 2)));
+        assert!(!weekly_bar_is_complete(day(3, 30), day(4, 1)));
     }
 }

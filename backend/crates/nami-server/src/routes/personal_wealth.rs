@@ -33,9 +33,7 @@ use crate::context::RequestContext;
 use crate::errors::{ApiError, AppJson, AppQuery};
 use crate::personal_wealth_service::{
     self, CreateSnapshotInput, ImportApplyInput, ImportApplyResponse, ImportPreviewInput,
-    ProjectWealthInput, RecordCashflowInput, UpdateHouseholdInput, UpsertAccountInput,
-    UpsertCashflowRuleInput, UpsertCommitmentInput, UpsertGoalInput, UpsertPlanInput,
-    UpsertReserveInput, WealthQueryOptions, DEFAULT_PW_OWNER_ID,
+    ProjectWealthInput, UpdateHouseholdInput, WealthQueryOptions, DEFAULT_PW_OWNER_ID,
 };
 use crate::routes::extract_context;
 use crate::state::AppState;
@@ -244,6 +242,18 @@ impl WealthQueryParams {
     }
 }
 
+/// Household named in a create-or-update request, whose fields the service reads itself so it can
+/// tell an omitted field from a cleared one.
+fn payload_household(payload: &Value) -> Option<&str> {
+    payload.get("household_id").and_then(Value::as_str)
+}
+
+fn set_payload_id(payload: &mut Value, field: &str, id: String) {
+    if let Some(fields) = payload.as_object_mut() {
+        fields.insert(field.to_string(), Value::String(id));
+    }
+}
+
 async fn overview_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -410,14 +420,14 @@ async fn upsert_account_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
-    AppJson(input): AppJson<UpsertAccountInput>,
+    AppJson(input): AppJson<Value>,
 ) -> Result<Json<WealthAccountRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Create wealth account")?;
     let scope = personal_wealth_service::resolve_principal_scope(
         &state,
         DEFAULT_PW_OWNER_ID,
-        input.household_id.as_deref(),
+        payload_household(&input),
         false,
     )
     .await?;
@@ -431,18 +441,18 @@ async fn update_account_handler(
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
     Path(id): Path<String>,
-    AppJson(mut input): AppJson<UpsertAccountInput>,
+    AppJson(mut input): AppJson<Value>,
 ) -> Result<Json<WealthAccountRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Update wealth account")?;
     let scope = personal_wealth_service::resolve_principal_scope(
         &state,
         DEFAULT_PW_OWNER_ID,
-        input.household_id.as_deref(),
+        payload_household(&input),
         false,
     )
     .await?;
-    input.account_id = Some(id);
+    set_payload_id(&mut input, "account_id", id);
     Ok(Json(
         personal_wealth_service::upsert_account(&state, &scope, &input, Some(&ctx)).await?,
     ))
@@ -727,14 +737,14 @@ async fn upsert_cashflow_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
-    AppJson(input): AppJson<RecordCashflowInput>,
+    AppJson(input): AppJson<Value>,
 ) -> Result<Json<CashflowEntryRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Record cashflow")?;
     let scope = personal_wealth_service::resolve_principal_scope(
         &state,
         DEFAULT_PW_OWNER_ID,
-        input.household_id.as_deref(),
+        payload_household(&input),
         false,
     )
     .await?;
@@ -775,14 +785,14 @@ async fn upsert_commitment_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
-    AppJson(input): AppJson<UpsertCommitmentInput>,
+    AppJson(input): AppJson<Value>,
 ) -> Result<Json<RecurringCommitmentRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Save recurring commitment")?;
     let scope = personal_wealth_service::resolve_principal_scope(
         &state,
         DEFAULT_PW_OWNER_ID,
-        input.household_id.as_deref(),
+        payload_household(&input),
         false,
     )
     .await?;
@@ -795,14 +805,14 @@ async fn upsert_reserve_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
-    AppJson(input): AppJson<UpsertReserveInput>,
+    AppJson(input): AppJson<Value>,
 ) -> Result<Json<ReservePolicyRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Save reserve policy")?;
     let scope = personal_wealth_service::resolve_principal_scope(
         &state,
         DEFAULT_PW_OWNER_ID,
-        input.household_id.as_deref(),
+        payload_household(&input),
         false,
     )
     .await?;
@@ -815,14 +825,14 @@ async fn upsert_rule_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
-    AppJson(input): AppJson<UpsertCashflowRuleInput>,
+    AppJson(input): AppJson<Value>,
 ) -> Result<Json<CashflowRuleRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Save classification rule")?;
     let scope = personal_wealth_service::resolve_principal_scope(
         &state,
         DEFAULT_PW_OWNER_ID,
-        input.household_id.as_deref(),
+        payload_household(&input),
         false,
     )
     .await?;
@@ -915,14 +925,14 @@ async fn upsert_goal_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
-    AppJson(input): AppJson<UpsertGoalInput>,
+    AppJson(input): AppJson<Value>,
 ) -> Result<Json<FinancialGoalRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Create financial goal")?;
     let scope = personal_wealth_service::resolve_principal_scope(
         &state,
         DEFAULT_PW_OWNER_ID,
-        input.household_id.as_deref(),
+        payload_household(&input),
         false,
     )
     .await?;
@@ -936,18 +946,18 @@ async fn update_goal_handler(
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
     Path(id): Path<String>,
-    AppJson(mut input): AppJson<UpsertGoalInput>,
+    AppJson(mut input): AppJson<Value>,
 ) -> Result<Json<FinancialGoalRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Update financial goal")?;
     let scope = personal_wealth_service::resolve_principal_scope(
         &state,
         DEFAULT_PW_OWNER_ID,
-        input.household_id.as_deref(),
+        payload_household(&input),
         false,
     )
     .await?;
-    input.goal_id = Some(id);
+    set_payload_id(&mut input, "goal_id", id);
     Ok(Json(
         personal_wealth_service::upsert_goal(&state, &scope, &input, Some(&ctx)).await?,
     ))
@@ -1047,14 +1057,14 @@ async fn upsert_plan_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
-    AppJson(input): AppJson<UpsertPlanInput>,
+    AppJson(input): AppJson<Value>,
 ) -> Result<Json<WealthPlanRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Create wealth plan")?;
     let scope = personal_wealth_service::resolve_principal_scope(
         &state,
         DEFAULT_PW_OWNER_ID,
-        input.household_id.as_deref(),
+        payload_household(&input),
         false,
     )
     .await?;
@@ -1068,18 +1078,18 @@ async fn update_plan_handler(
     headers: HeaderMap,
     ext: Option<Extension<RequestContext>>,
     Path(id): Path<String>,
-    AppJson(mut input): AppJson<UpsertPlanInput>,
+    AppJson(mut input): AppJson<Value>,
 ) -> Result<Json<WealthPlanRecord>, ApiError> {
     let ctx = extract_context(ext);
     state.require_admin(&headers, Some(&ctx), "Update wealth plan")?;
     let scope = personal_wealth_service::resolve_principal_scope(
         &state,
         DEFAULT_PW_OWNER_ID,
-        input.household_id.as_deref(),
+        payload_household(&input),
         false,
     )
     .await?;
-    input.plan_id = Some(id);
+    set_payload_id(&mut input, "plan_id", id);
     Ok(Json(
         personal_wealth_service::upsert_plan(&state, &scope, &input, Some(&ctx)).await?,
     ))

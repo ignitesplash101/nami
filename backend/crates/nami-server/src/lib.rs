@@ -18,6 +18,7 @@ pub mod metrics;
 pub mod middleware;
 pub mod monte_carlo_service;
 pub mod oauth;
+pub(crate) mod personal_wealth_import;
 pub mod personal_wealth_service;
 pub mod predictive_stress_service;
 pub mod ratelimit;

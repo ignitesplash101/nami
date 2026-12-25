@@ -46,13 +46,7 @@ pub async fn run_scenario(
     // 3. Hot LRU -> GCS cache lookup unless skip_cache.
     if !req.skip_cache {
         let ttl_hours = 24 * deps.config.llm_cache_ttl_days;
-        if let Some(cached_val) = cached_json_or_miss(deps, &key, ttl_hours).await {
-            let cached_result: ScenarioResult =
-                serde_json::from_value(cached_val).map_err(|e| {
-                    NamiError::Internal(format!(
-                        "Cached scenario payload could not be decoded: {e}"
-                    ))
-                })?;
+        if let Some(cached_result) = cached_scenario_or_miss(deps, &key, ttl_hours).await {
             progress.stage("cache_hit", "done");
             progress.cache_hit(true);
             let qty_for_mtm = non_empty_map(req.position_quantities.as_ref())
@@ -240,6 +234,7 @@ pub async fn run_scenario(
         }));
 
     // 10. Analog selection (pinned or LLM) + registry & cardinality validation.
+    let betas_handle = betas_handle.stop_if_failed("Beta preparation").await?;
     progress.stage("analogs", "start");
     let (selected_events, selected_ids) = if let Some(ref pinned) = req.pinned_event_ids {
         let ids = pinned.clone();
@@ -339,6 +334,7 @@ pub async fn run_scenario(
         market_context: market_context.as_ref(),
         language: req.language.as_str(),
     };
+    let betas_handle = betas_handle.stop_if_failed("Beta preparation").await?;
     let (shock_out, citations) = gemini
         .propose_shocks_with_retry(
             &propose_req,

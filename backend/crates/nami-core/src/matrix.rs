@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::NaiveDate;
 use indexmap::IndexMap;
@@ -255,6 +255,7 @@ impl TimeSeriesMatrix {
                         .collect()
                 })
                 .collect(),
+            quote_currencies: BTreeMap::new(),
         }
     }
 
@@ -287,6 +288,9 @@ pub struct CachedTimeSeries {
     pub dates: Vec<String>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<f64>>>,
+    /// Quote unit the provider reported per column; absent on entries cached before it was kept.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quote_currencies: BTreeMap<String, Option<String>>,
 }
 
 /// Historical event returns matrix (`event_ids` x `factors`), NaN when ETF predated window.

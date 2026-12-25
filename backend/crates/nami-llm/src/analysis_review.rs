@@ -30,7 +30,9 @@ use nami_core::config::Config;
 use nami_core::errors::{NamiError, Result};
 use nami_core::traits::{GeminiTransport, GenerateContentRequest, PersistenceStore};
 use nami_core::universe::{FactorReturnUnit, FACTORS};
+use nami_math::validation::LOG_RETURN_ABS_CAP;
 
+use crate::gemini_client::{content_refusal, is_max_tokens_finish};
 use crate::metering::{cost_usd, today_key, MeteredGeminiTransport, RunTelemetry};
 
 pub const REVIEW_MAX_OUTPUT_TOKENS: u64 = 2_400;
@@ -114,6 +116,8 @@ pub struct AnalysisReviewCache {
     /// Per-`(owner_id, analysis_id)` async locks serializing concurrent thread updates
     /// so parallel branches or comparison saves can never drop `run_ids` or views.
     thread_locks: Mutex<ThreadLockMap>,
+    /// Per-review-key locks: a second identical request waits for the first one's paid answer.
+    review_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Phase 79: Immutable server-resolved sizing previews keyed by `(owner_id, preview_id)`.
     sizing_previews: Mutex<BoundedLru<(String, String), SizingPreviewRecord>>,
     /// Phase 79: Per-tab active preview handle keyed by `(owner_id, comparison_id, tab_key)`.
@@ -134,6 +138,7 @@ impl AnalysisReviewCache {
             hot_runs: Mutex::new(BoundedLru::new(MAX_HOT_RUN_CACHE_ENTRIES)),
             request_ids: Mutex::new(BoundedLru::new(MAX_REQUEST_ID_CACHE_ENTRIES)),
             thread_locks: Mutex::new(HashMap::new()),
+            review_locks: Mutex::new(HashMap::new()),
             sizing_previews: Mutex::new(BoundedLru::new(MAX_SIZING_PREVIEW_CACHE_ENTRIES)),
             tab_previews: Mutex::new(BoundedLru::new(MAX_TAB_PREVIEW_CACHE_ENTRIES)),
         }
@@ -150,6 +155,12 @@ impl AnalysisReviewCache {
     pub fn insert(&self, key: String, rec: AnalysisReviewRecord) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(key, rec);
+    }
+
+    fn review_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.review_locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(guard.entry(key.to_string()).or_default())
     }
 
     pub fn get_run(&self, owner_id: &str, run_id: &str) -> Option<AnalysisRunRecord> {
@@ -500,7 +511,12 @@ pub fn run_deterministic_diagnostics(run: &AnalysisRunRecord) -> Vec<Determinist
                 code: "missing_volatility_anchor".to_string(),
                 severity: "info".to_string(),
                 title: "Equity drawdown has no explicit VIX shock".to_string(),
-                detail: "VIX is left to conditional completion; verify whether an explicit volatility regime anchor is appropriate for this stress.".to_string(),
+                detail: if run.completion_enabled == Some(false) {
+                    "VIX is treated as unchanged in this run because conditional completion is off; verify whether an explicit volatility regime anchor is appropriate for this stress."
+                } else {
+                    "VIX is left to conditional completion; verify whether an explicit volatility regime anchor is appropriate for this stress."
+                }
+                .to_string(),
                 factors: vec!["VIX".to_string(), "SPY".to_string(), "XLK".to_string()],
             });
         }
@@ -557,6 +573,18 @@ pub fn run_deterministic_diagnostics(run: &AnalysisRunRecord) -> Vec<Determinist
     diags
 }
 
+/// An ISO date, or a shock written with its sign (`-0.0834`, `+0.0050`): neither is an amount.
+fn is_date_or_signed_shock(tok: &str) -> bool {
+    let t = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '.' | '?' | '!'));
+    if t.len() == 10 && t.parse::<chrono::NaiveDate>().is_ok() {
+        return true;
+    }
+    t.starts_with(['+', '-'])
+        && t.contains('.')
+        && t.parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && v.abs() < 1.0)
+}
+
 /// Sanitize an optional user review focus note so NO currency figures, holding tickers,
 /// account names, or prompt-injection markers are forwarded to external models.
 fn sanitize_focus_note_for_holdings(raw: &str, holding_keys: &HashSet<String>) -> String {
@@ -586,7 +614,7 @@ fn sanitize_focus_note_for_holdings(raw: &str, holding_keys: &HashSet<String>) -
             && !FACTORS
                 .iter()
                 .any(|f| f.name.eq_ignore_ascii_case(&trimmed_sym));
-        if has_money_prefix || is_big_number {
+        if has_money_prefix || (is_big_number && !is_date_or_signed_shock(tok)) {
             tokens.push("[REDACTED_AMOUNT]");
         } else if is_redacted_holding {
             tokens.push("[REDACTED_HOLDING]");
@@ -883,13 +911,15 @@ struct RawGeminiReviewPayload {
     proposed_factor_changes: Vec<RawFactorChange>,
 }
 
-fn validate_factor_shock_range(unit: FactorReturnUnit, val: f64) -> bool {
+fn validate_factor_shock_range(factor: &str, unit: FactorReturnUnit, val: f64) -> bool {
     if !val.is_finite() {
         return false;
     }
     match unit {
         FactorReturnUnit::SimpleReturn => (-0.60..=0.60).contains(&val),
         FactorReturnUnit::YieldChange => (-0.05..=0.05).contains(&val),
+        // Volatility routinely doubles in a stress, so it gets the engine's own bound.
+        FactorReturnUnit::LogReturn if factor == "VIX" => val.abs() <= LOG_RETURN_ABS_CAP,
         FactorReturnUnit::LogReturn => (-0.70..=0.70).contains(&val),
     }
 }
@@ -947,6 +977,8 @@ pub async fn execute_gemini_assumption_review(
     ctx.locked_factors = all_locks.clone();
 
     let dedup_key = review_dedup_key(req.run, &all_locks, req.allow_search, &ctx.sanitized_focus);
+    let review_lock = req.review_cache.review_lock(&dedup_key);
+    let _in_flight = review_lock.lock().await;
     if let Some(mut cached) = req.review_cache.get(&dedup_key) {
         cached.cache_hit = true;
         cached.deduplicated = true;
@@ -992,10 +1024,18 @@ pub async fn execute_gemini_assumption_review(
 
     // Single bounded attempt — ZERO retry amplification!
     let resp = metered.generate_content_single_attempt(&gen_req).await?;
+    if let Some(refusal) = content_refusal(&resp) {
+        return Err(refusal);
+    }
     let actual_cost = telemetry.est_cost_usd();
 
     let raw_text = resp.text.as_deref().unwrap_or("").trim();
     let raw: RawGeminiReviewPayload = serde_json::from_str(raw_text).map_err(|e| {
+        if is_max_tokens_finish(&resp) {
+            return NamiError::Unavailable(format!(
+                "The assumption review was cut off at its {REVIEW_MAX_OUTPUT_TOKENS}-token limit, so there is no result to show. The call was still billed (${actual_cost:.4}); a narrower focus note makes a complete answer more likely."
+            ));
+        }
         NamiError::Unavailable(format!(
             "Gemini assumption review returned invalid structured JSON: {e}"
         ))
@@ -1024,7 +1064,14 @@ pub async fn execute_gemini_assumption_review(
             ));
             continue;
         };
-        if !validate_factor_shock_range(meta.unit, ch.proposed_shock) {
+        if validated_overrides.contains_key(&fk) {
+            rejected.push(format!(
+                "Rejected a second proposed value {:+.6} for '{fk}'; the first one is kept.",
+                ch.proposed_shock
+            ));
+            continue;
+        }
+        if !validate_factor_shock_range(meta.name, meta.unit, ch.proposed_shock) {
             rejected.push(format!(
                 "Rejected out-of-range shock {:+.6} on '{fk}' ({:?}).",
                 ch.proposed_shock, meta.unit
@@ -1123,7 +1170,8 @@ pub async fn execute_gemini_assumption_review(
         provider: "gemini".to_string(),
         model_id: Some(req.config.vertex_model_id.clone()),
         as_of_date: ctx.as_of_date,
-        search_used: req.allow_search,
+        search_used: req.allow_search
+            && !(resp.web_search_queries.is_empty() && resp.grounding_chunks.is_empty()),
         deterministic_diagnostics: diags,
         observed_facts: raw.observed_facts,
         calculated_values: raw.calculated_values,
@@ -1324,5 +1372,72 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(rev2.deduplicated);
         assert_eq!(rev2.actual_cost_usd, 0.0);
+    }
+
+    #[tokio::test]
+    async fn two_identical_reviews_at_once_make_one_paid_call() {
+        struct SlowTransport(AtomicUsize);
+        #[async_trait]
+        impl GeminiTransport for SlowTransport {
+            async fn generate_content(
+                &self,
+                _req: &GenerateContentRequest,
+            ) -> Result<GenerateContentResponse> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                Ok(GenerateContentResponse {
+                    text: Some(
+                        json!({"has_defensible_alternative": true, "proposed_factor_changes": [
+                            {"factor": "VIX", "proposed_shock": 0.9, "rationale": "a"},
+                            {"factor": "SPY", "proposed_shock": -0.12, "rationale": "a"},
+                            {"factor": "SPY", "proposed_shock": -0.20, "rationale": "b"}]})
+                        .to_string(),
+                    ),
+                    ..Default::default()
+                })
+            }
+            async fn verify_ready(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let run = sample_run_with_locks();
+        let transport = Arc::new(SlowTransport(AtomicUsize::new(0)));
+        let store = Arc::new(InMemoryFirestoreStore::new());
+        let cache = AnalysisReviewCache::new();
+        let config = Config::default();
+        let review = || {
+            execute_gemini_assumption_review(ExecuteReviewRequest {
+                run: &run,
+                focus_note: None,
+                extra_locked_factors: &[],
+                allow_search: true,
+                max_approved_cost_usd: None,
+                review_cache: &cache,
+                store: store.clone(),
+                transport: transport.clone(),
+                config: &config,
+            })
+        };
+        let (first, second) = tokio::join!(review(), review());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+        assert!(!first.deduplicated && second.deduplicated);
+
+        assert!(!first.search_used, "nothing was searched");
+        let patch = first.suggested_patch.unwrap();
+        assert_eq!(patch.factor_overrides.get("VIX"), Some(&0.9));
+        assert_eq!(patch.factor_overrides.get("SPY"), Some(&-0.12));
+        assert_eq!(patch.changes.len(), 2);
+        assert_eq!(patch.rejected_suggestions.len(), 1);
+    }
+
+    #[test]
+    fn focus_notes_keep_dates_and_shocks_but_hide_amounts() {
+        let clean = |raw: &str| sanitize_focus_note_for_holdings(raw, &HashSet::new());
+        let kept = "compare with 2020-03-16, SPY -0.0834 and TNX (+0.0050)";
+        assert_eq!(clean(kept), kept);
+        for amount in ["385806", "-385,806.90", "0.12345", "+12345.67", "20200316"] {
+            assert_eq!(clean(amount), "[REDACTED_AMOUNT]", "{amount}");
+        }
     }
 }

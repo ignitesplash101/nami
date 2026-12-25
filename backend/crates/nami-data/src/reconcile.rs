@@ -5,9 +5,9 @@
 //! structured reconciliation proposals. Prevents cross-source double counting and
 //! separates quantity/valuation updates from market price refreshes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use nami_core::instruments::{builtin_instruments, resolve_instrument};
 use nami_core::wealth::{
     infer_legacy_classification, AssetClass, ImportedPositionCandidate, InstrumentRecord,
@@ -25,6 +25,7 @@ pub fn parse_delimited_import(
     let mut warnings = Vec::new();
     let mut candidates = Vec::new();
     let mut lines = raw
+        .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'));
@@ -56,7 +57,7 @@ pub fn parse_delimited_import(
     let header: Vec<String> = if looks_like_header {
         first_cells
             .into_iter()
-            .map(|c| c.trim().to_ascii_lowercase())
+            .map(|c| c.trim().to_ascii_lowercase().replace(' ', "_"))
             .collect()
     } else {
         // Headerless shorthand: `TICKER, QUANTITY[, CURRENCY[, AVG_COST]]`
@@ -118,9 +119,9 @@ fn split_csv_line(line: &str, delim: char) -> Vec<String> {
 fn parse_number(raw: &str) -> Option<f64> {
     let cleaned: String = raw
         .trim()
-        .replace([',', '¥', '$', '€', '£', ' ', '株', '口'], "")
+        .replace("HK$", "")
         .replace("S$", "")
-        .replace("HK$", "");
+        .replace([',', '¥', '$', '€', '£', ' ', '株', '口'], "");
     if cleaned.is_empty() || cleaned == "-" || cleaned == "—" {
         return None;
     }
@@ -165,17 +166,19 @@ fn parse_positional_row(
     })
 }
 
+/// First non-empty cell whose column matches `names`: a column named exactly so wins over one
+/// that merely contains the word ("symbol" before "currency_code").
 fn find_col<'a>(header: &[String], cells: &'a [String], names: &[&str]) -> Option<&'a str> {
-    for (i, h) in header.iter().enumerate() {
-        if names.iter().any(|n| h.contains(n)) {
-            if let Some(val) = cells.get(i).map(String::as_str) {
-                if !val.trim().is_empty() {
-                    return Some(val.trim());
-                }
-            }
-        }
-    }
-    None
+    let pick = |matches: &dyn Fn(&str, &str) -> bool| {
+        names.iter().find_map(|name| {
+            header
+                .iter()
+                .zip(cells)
+                .find(|(h, cell)| matches(h, name) && !cell.trim().is_empty())
+                .map(|(_, cell)| cell.trim())
+        })
+    };
+    pick(&|h, name| h == name).or_else(|| pick(&|h, name| h.contains(name)))
 }
 
 fn default_brokerage_name(provider: SyncProviderKind) -> Option<String> {
@@ -227,14 +230,36 @@ fn parse_header_row(
         &[
             "avg_cost",
             "average_cost",
+            "cost_basis_per_share",
+            "avg_price",
+            "average_price",
+            "purchase_price",
             "acquisition",
             "平均取得価額",
             "取得単価",
         ],
     )
     .and_then(parse_number);
-    let market_px =
-        find_col(header, cells, &["price", "nav", "現在値", "基準価額"]).and_then(parse_number);
+    // "avg_price" is a cost, not today's price.
+    let price_header: Vec<String> = header
+        .iter()
+        .map(|h| {
+            let is_cost = ["avg", "average", "cost", "purchase", "acquisition"]
+                .iter()
+                .any(|w| h.contains(w));
+            if is_cost {
+                String::new()
+            } else {
+                h.clone()
+            }
+        })
+        .collect();
+    let market_px = find_col(
+        &price_header,
+        cells,
+        &["price", "nav", "現在値", "基準価額"],
+    )
+    .and_then(parse_number);
     let currency = find_col(header, cells, &["currency", "ccy", "通貨"])
         .map(|s| s.to_ascii_uppercase())
         .unwrap_or_else(|| default_currency.to_ascii_uppercase());
@@ -304,6 +329,144 @@ fn match_key_for_position(
     )
 }
 
+fn non_blank(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// The labels that tell two lots of one instrument apart: account, tax wrapper and owner.
+type LotLabels<'a> = [Option<&'a str>; 3];
+
+fn position_labels(pos: &PositionRecord) -> LotLabels<'_> {
+    [
+        non_blank(pos.account.as_deref()),
+        non_blank(pos.tax_wrapper.as_deref()),
+        non_blank(pos.owner_label.as_deref()),
+    ]
+}
+
+fn candidate_labels(cand: &ImportedPositionCandidate) -> LotLabels<'_> {
+    [
+        non_blank(cand.account.as_deref()),
+        non_blank(cand.tax_wrapper.as_deref()),
+        non_blank(cand.owner_label.as_deref()),
+    ]
+}
+
+fn same_label(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn same_instrument(cand: &ImportedPositionCandidate, ticker: &str, pos: &PositionRecord) -> bool {
+    match (
+        non_blank(cand.isin.as_deref()),
+        non_blank(pos.isin.as_deref()),
+    ) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ if !ticker.is_empty() => pos.ticker.trim().eq_ignore_ascii_case(ticker),
+        _ => pos
+            .instrument_name
+            .trim()
+            .eq_ignore_ascii_case(cand.instrument_name.trim()),
+    }
+}
+
+fn position_key(pos: &PositionRecord) -> String {
+    match_key_for_position(
+        pos.isin.as_deref(),
+        &pos.ticker,
+        &pos.instrument_name,
+        pos.account.as_deref(),
+        pos.tax_wrapper.as_deref(),
+        pos.owner_label.as_deref(),
+    )
+}
+
+enum LotMatch {
+    Lot(usize),
+    Ambiguous(Vec<usize>),
+    New,
+}
+
+/// Find the held lot an import row describes. Labels the row leaves out never count against a
+/// match, and a lot without labels can be claimed once by a row that names them.
+fn match_lot(
+    cand: &ImportedPositionCandidate,
+    ticker: &str,
+    lots: &[PositionRecord],
+    claimed: &[bool],
+    default_account: Option<&str>,
+) -> LotMatch {
+    let wanted = candidate_labels(cand);
+    let held: Vec<usize> = (0..lots.len())
+        .filter(|&i| same_instrument(cand, ticker, &lots[i]))
+        .collect();
+    let agreeing: Vec<usize> = held
+        .iter()
+        .copied()
+        .filter(|&i| {
+            wanted
+                .iter()
+                .zip(position_labels(&lots[i]))
+                .all(|(w, h)| w.is_none() || same_label(*w, h))
+        })
+        .collect();
+    let options = if agreeing.is_empty() {
+        held.into_iter()
+            .filter(|&i| {
+                !claimed[i]
+                    && wanted
+                        .iter()
+                        .zip(position_labels(&lots[i]))
+                        .all(|(w, h)| w.is_none() || h.is_none() || same_label(*w, h))
+            })
+            .collect()
+    } else {
+        agreeing
+    };
+    match options.as_slice() {
+        [] => LotMatch::New,
+        [only] => LotMatch::Lot(*only),
+        many => {
+            let in_default: Vec<usize> = many
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    default_account.is_some()
+                        && same_label(non_blank(lots[i].account.as_deref()), default_account)
+                })
+                .collect();
+            match in_default.as_slice() {
+                [only] => LotMatch::Lot(*only),
+                _ => LotMatch::Ambiguous(options),
+            }
+        }
+    }
+}
+
+fn differs(old: Option<f64>, new: Option<f64>, tolerance: f64) -> bool {
+    match (old, new) {
+        (Some(a), Some(b)) => (a - b).abs() > tolerance,
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// How an import is matched and applied.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReconcileOptions<'a> {
+    pub provider: SyncProviderKind,
+    pub remove_missing: bool,
+    pub dry_run: bool,
+    /// Account the portfolio stands for: labels new holdings and settles ties between lots.
+    pub default_account: Option<&'a str>,
+    /// Currency for hand-valued rows that name none. Listed instruments use their own.
+    pub default_currency: Option<&'a str>,
+}
+
 /// Produce a deterministic dry-run reconciliation report comparing `incoming` candidates
 /// against `existing` positions, detecting cross-source duplicates and preserving
 /// unaffected metadata/prices.
@@ -322,23 +485,23 @@ pub fn reconcile_positions(
         existing,
         incoming,
         &[],
-        provider,
-        remove_missing,
-        dry_run,
+        ReconcileOptions {
+            provider,
+            remove_missing,
+            dry_run,
+            ..Default::default()
+        },
     )
 }
 
 /// Reconciliation variant accepting custom user-defined instruments alongside built-ins.
-#[allow(clippy::too_many_arguments)]
 pub fn reconcile_positions_with_catalog(
     portfolio_id: &str,
     portfolio_name: &str,
     existing: &[PositionRecord],
     incoming: &[ImportedPositionCandidate],
     custom_instruments: &[InstrumentRecord],
-    provider: SyncProviderKind,
-    remove_missing: bool,
-    dry_run: bool,
+    options: ReconcileOptions<'_>,
 ) -> ReconciliationReport {
     let mut catalog = builtin_instruments();
     for ci in custom_instruments {
@@ -352,45 +515,57 @@ pub fn reconcile_positions_with_catalog(
         }
     }
     let now = Utc::now();
+    let default_account = non_blank(options.default_account);
     let mut warnings = Vec::new();
     let mut diffs = Vec::new();
-    let mut proposed_by_key: HashMap<String, PositionRecord> = HashMap::new();
-    let mut existing_by_key: HashMap<String, &PositionRecord> = HashMap::new();
+    let mut lots: Vec<PositionRecord> = existing.to_vec();
+    let mut claimed = vec![false; lots.len()];
+    let mut keep = vec![false; lots.len()];
+    let mut added: Vec<PositionRecord> = Vec::new();
 
-    for pos in existing {
-        let key = match_key_for_position(
-            pos.isin.as_deref(),
-            &pos.ticker,
-            &pos.instrument_name,
-            pos.account.as_deref(),
-            pos.tax_wrapper.as_deref(),
-            pos.owner_label.as_deref(),
-        );
-        existing_by_key.insert(key.clone(), pos);
-        proposed_by_key.insert(key, pos.clone());
-    }
-
-    let mut seen_incoming_keys: HashSet<String> = HashSet::new();
     let mut added_count = 0_usize;
     let mut removed_count = 0_usize;
     let mut changed_count = 0_usize;
     let mut unchanged_count = 0_usize;
     let mut duplicate_skipped_count = 0_usize;
+    let mut ambiguous_skipped_count = 0_usize;
 
-    for (idx, cand) in incoming.iter().enumerate() {
-        let inst = resolve_instrument(
-            None,
-            &cand.ticker,
-            &cand.instrument_name,
-            cand.isin.as_deref(),
-            &catalog,
-        );
-        let ticker_up = if cand.ticker.trim().is_empty() {
-            inst.map(|i| i.ticker.clone()).unwrap_or_default()
-        } else {
-            cand.ticker.trim().to_ascii_uppercase()
-        };
-        let exact_key = match_key_for_position(
+    let tickers: Vec<String> = incoming
+        .iter()
+        .map(|cand| {
+            if cand.ticker.trim().is_empty() {
+                resolve_instrument(
+                    None,
+                    &cand.ticker,
+                    &cand.instrument_name,
+                    cand.isin.as_deref(),
+                    &catalog,
+                )
+                .map(|i| i.ticker.clone())
+                .unwrap_or_default()
+            } else {
+                cand.ticker.trim().to_ascii_uppercase()
+            }
+        })
+        .collect();
+    // Rows whose labels equal a lot's take it first, so a vaguer row cannot claim it.
+    let exact = |i: usize| {
+        existing.iter().any(|pos| {
+            same_instrument(&incoming[i], &tickers[i], pos)
+                && candidate_labels(&incoming[i])
+                    .into_iter()
+                    .zip(position_labels(pos))
+                    .all(|(a, b)| same_label(a, b))
+        })
+    };
+    let (mut order, rest): (Vec<usize>, Vec<usize>) = (0..incoming.len()).partition(|&i| exact(i));
+    order.extend(rest);
+
+    let mut seen_rows: HashSet<String> = HashSet::new();
+    for idx in order {
+        let cand = &incoming[idx];
+        let ticker_up = tickers[idx].clone();
+        let row_key = match_key_for_position(
             cand.isin.as_deref(),
             &ticker_up,
             &cand.instrument_name,
@@ -398,316 +573,180 @@ pub fn reconcile_positions_with_catalog(
             cand.tax_wrapper.as_deref(),
             cand.owner_label.as_deref(),
         );
-        // Brokerage CSVs often omit `owner_label` (or `tax_wrapper`/`account`). When an exact key
-        // misses and optional lot discriminators were omitted, resolve unambiguously if exactly
-        // one existing position matches the instrument and all supplied discriminators; warn if
-        // multiple distinct lots match ambiguously.
-        let key = if existing_by_key.contains_key(&exact_key) {
-            exact_key
-        } else if cand.owner_label.is_none() || cand.tax_wrapper.is_none() || cand.account.is_none()
-        {
-            let matches: Vec<String> = existing_by_key
-                .iter()
-                .filter(|(_, pos)| {
-                    let same_inst = match (
-                        cand.isin
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty()),
-                        pos.isin.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                    ) {
-                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                        _ if !ticker_up.is_empty() => {
-                            pos.ticker.trim().eq_ignore_ascii_case(&ticker_up)
-                        }
-                        _ => pos
-                            .instrument_name
-                            .trim()
-                            .eq_ignore_ascii_case(cand.instrument_name.trim()),
-                    };
-                    if !same_inst {
-                        return false;
-                    }
-                    let ok_opt = |c: Option<&str>, e: Option<&str>| match c
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        None => true,
-                        Some(cv) => e
-                            .map(str::trim)
-                            .is_some_and(|ev| ev.eq_ignore_ascii_case(cv)),
-                    };
-                    ok_opt(cand.account.as_deref(), pos.account.as_deref())
-                        && ok_opt(cand.tax_wrapper.as_deref(), pos.tax_wrapper.as_deref())
-                        && ok_opt(cand.owner_label.as_deref(), pos.owner_label.as_deref())
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
-            if matches.len() == 1 {
-                matches.into_iter().next().unwrap_or(exact_key)
-            } else {
-                if matches.len() > 1 {
-                    warnings.push(format!(
-                        "Ambiguous lot match for '{}' ({} existing lots differ by account/tax_wrapper/owner_label); supply explicit discriminator columns to update a specific lot.",
-                        ticker_up,
-                        matches.len()
-                    ));
-                }
-                exact_key
-            }
-        } else {
-            exact_key
+        let skipped = |kind: &str, key: String, note: String| ReconciliationDiffEntry {
+            change_kind: kind.to_string(),
+            match_key: key,
+            existing_position_id: None,
+            ticker: ticker_up.clone(),
+            instrument_name: cand.instrument_name.clone(),
+            old_quantity: None,
+            new_quantity: Some(cand.quantity),
+            quantity_delta: None,
+            old_manual_value: None,
+            new_manual_value: cand.market_value,
+            currency: cand.currency.clone(),
+            note,
         };
 
-        // Cross-source duplicate guard (e.g. Money Forward + brokerage reporting the same holding)
-        if !seen_incoming_keys.insert(key.clone()) {
+        // Labels are matched before the row counts as new, so the same holding reported by two
+        // sources is taken once.
+        let repeated = !seen_rows.insert(row_key.clone());
+        let found = match_lot(cand, &ticker_up, &lots, &claimed, default_account);
+        if repeated || matches!(found, LotMatch::Lot(i) if claimed[i]) {
             duplicate_skipped_count += 1;
-            diffs.push(ReconciliationDiffEntry {
-                change_kind: "duplicate_skipped".to_string(),
-                match_key: key,
-                existing_position_id: None,
-                ticker: ticker_up,
-                instrument_name: cand.instrument_name.clone(),
-                old_quantity: None,
-                new_quantity: Some(cand.quantity),
-                quantity_delta: None,
-                old_manual_value: None,
-                new_manual_value: cand.market_value,
-                currency: cand.currency.clone(),
-                note:
-                    "Duplicate entry detected in import batch; skipped to prevent double counting."
-                        .to_string(),
-            });
+            diffs.push(skipped(
+                "duplicate_skipped",
+                row_key,
+                "Duplicate entry detected in import batch; skipped to prevent double counting."
+                    .to_string(),
+            ));
             continue;
         }
 
-        if let Some(prev) = existing_by_key.get(&key) {
-            let qty_changed = (prev.quantity - cand.quantity).abs() > 1e-8;
-            let val_changed = match (prev.manual_market_value, cand.market_value) {
-                (Some(a), Some(b)) => (a - b).abs() > 1e-4,
-                (None, Some(_)) => cand.input_mode == Some(PositionInputMode::ManualValuation),
-                _ => false,
-            };
-            let price_changed = match (prev.manual_price, cand.market_price) {
-                (Some(a), Some(b)) => {
-                    matches!(
-                        prev.valuation_method,
-                        ValuationMethod::ManualPrice | ValuationMethod::ImportedNav
-                    ) && (a - b).abs() > 1e-6
+        let lot = match found {
+            LotMatch::Lot(i) => i,
+            LotMatch::Ambiguous(options) => {
+                for &i in &options {
+                    keep[i] = true;
                 }
-                (None, Some(_)) => matches!(
-                    prev.valuation_method,
-                    ValuationMethod::ManualPrice | ValuationMethod::ImportedNav
-                ),
-                _ => false,
-            };
-            if !cand.currency.trim().is_empty()
-                && !cand.currency.trim().eq_ignore_ascii_case(&prev.currency)
-            {
+                ambiguous_skipped_count += 1;
                 warnings.push(format!(
-                    "FX/currency mismatch for {} ({}): existing currency is {}, import supplied {}. Existing currency was preserved.",
-                    prev.ticker,
-                    key,
-                    prev.currency,
-                    cand.currency.trim().to_ascii_uppercase()
+                    "Skipped '{ticker_up}': {} lots you hold could match it. Add account, tax_wrapper or owner_label columns to say which one to update.",
+                    options.len()
                 ));
+                diffs.push(skipped(
+                    "ambiguous_skipped",
+                    row_key,
+                    "Matches several held lots, so none was changed.".to_string(),
+                ));
+                continue;
             }
-
-            let mut updated = (*prev).clone();
-            if qty_changed {
-                updated.quantity = cand.quantity;
-            }
-            if let Some(avg) = cand.avg_acquisition_price {
-                updated.avg_acquisition_price = Some(avg);
-            }
-            if cand.input_mode == Some(PositionInputMode::ManualValuation) {
-                updated.manual_market_value = cand.market_value;
-                updated.valuation_method = ValuationMethod::ManualTotal;
-            } else if let Some(px) = cand.market_price {
-                if matches!(
-                    updated.valuation_method,
-                    ValuationMethod::ManualPrice | ValuationMethod::ImportedNav
-                ) {
-                    updated.manual_price = Some(px);
-                }
-            }
-            updated.updated_at = now;
-            proposed_by_key.insert(key.clone(), updated);
-
-            if qty_changed || val_changed || price_changed {
-                changed_count += 1;
+            LotMatch::New => {
+                let pos = new_position(portfolio_id, idx, cand, &ticker_up, &catalog, options, now);
+                added_count += 1;
                 diffs.push(ReconciliationDiffEntry {
-                    change_kind: if qty_changed {
-                        "quantity_changed".to_string()
-                    } else {
-                        "valuation_changed".to_string()
-                    },
-                    match_key: key,
-                    existing_position_id: Some(prev.position_id.clone()),
-                    ticker: prev.ticker.clone(),
-                    instrument_name: prev.instrument_name.clone(),
-                    old_quantity: Some(prev.quantity),
+                    change_kind: "added".to_string(),
+                    match_key: position_key(&pos),
+                    existing_position_id: None,
+                    ticker: ticker_up.clone(),
+                    instrument_name: cand.instrument_name.clone(),
+                    old_quantity: None,
                     new_quantity: Some(cand.quantity),
-                    quantity_delta: Some(cand.quantity - prev.quantity),
-                    old_manual_value: prev.manual_market_value.or(prev.manual_price),
-                    new_manual_value: cand.market_value.or(cand.market_price),
-                    currency: prev.currency.clone(),
-                    note: "Updated from reconciliation source while preserving existing tags and proxies."
-                        .to_string(),
+                    quantity_delta: Some(cand.quantity),
+                    old_manual_value: None,
+                    new_manual_value: cand.market_value,
+                    currency: pos.currency.clone(),
+                    note: "New position detected in import source.".to_string(),
                 });
-            } else {
-                unchanged_count += 1;
+                added.push(pos);
+                continue;
             }
-        } else {
-            let (inferred_ac, inferred_ccy, inferred_mode, inferred_method) =
-                infer_legacy_classification(&ticker_up, true);
-            let asset_class = cand
-                .asset_class
-                .or_else(|| inst.map(|i| i.asset_class))
-                .unwrap_or(inferred_ac);
-            let input_mode =
-                cand.input_mode
-                    .unwrap_or(if asset_class == AssetClass::JpMutualFund {
-                        PositionInputMode::FundUnits
-                    } else {
-                        inferred_mode
-                    });
-            let valuation_method = if input_mode == PositionInputMode::ManualValuation {
-                ValuationMethod::ManualTotal
-            } else if cand.market_price.is_some()
-                && matches!(
-                    asset_class,
-                    AssetClass::JpMutualFund | AssetClass::IntlMutualFund | AssetClass::DcPension
-                )
-            {
-                ValuationMethod::ImportedNav
-            } else {
-                inferred_method
-            };
-            let resolved_currency = if cand.currency.trim().is_empty() {
-                inst.map(|i| i.currency.clone()).unwrap_or_else(|| {
-                    let c = crate::fx::currency_for_ticker(&ticker_up);
-                    if !c.is_empty() && c != "USD" {
-                        c.to_string()
-                    } else {
-                        inferred_ccy.to_string()
-                    }
-                })
-            } else {
-                cand.currency.trim().to_ascii_uppercase()
-            };
-            let new_pos = PositionRecord {
-                position_id: format!("pos_{portfolio_id}_imp_{}_{}", now.timestamp(), idx),
-                instrument_id: inst.map(|i| i.instrument_id.clone()),
-                instrument_name: if cand.instrument_name.is_empty() {
-                    inst.map(|i| i.name.clone())
-                        .unwrap_or_else(|| ticker_up.clone())
-                } else {
-                    cand.instrument_name.clone()
-                },
-                ticker: ticker_up.clone(),
-                isin: cand.isin.clone(),
-                exchange: None,
-                asset_class,
-                input_mode,
-                quantity: cand.quantity,
-                unit_multiplier: inst
-                    .map(|i| i.unit_multiplier)
-                    .unwrap_or(cand.unit_multiplier),
-                quotation_convention: inst.map(|i| i.quotation_convention.clone()),
-                currency: resolved_currency.clone(),
-                avg_acquisition_price: cand.avg_acquisition_price,
-                original_investment_amount: None,
-                acquisition_date: None,
-                manual_price: if valuation_method == ValuationMethod::ImportedNav {
-                    cand.market_price
-                } else {
-                    None
-                },
-                manual_market_value: if valuation_method == ValuationMethod::ManualTotal {
-                    cand.market_value
-                } else {
-                    None
-                },
-                manual_valuation_date: if matches!(
-                    valuation_method,
-                    ValuationMethod::ManualTotal | ValuationMethod::ImportedNav
-                ) {
-                    Some(now.date_naive())
-                } else {
-                    None
-                },
-                account: cand.account.clone(),
-                brokerage: cand.brokerage.clone(),
-                owner_label: cand.owner_label.clone(),
-                tax_wrapper: cand.tax_wrapper.clone(),
-                liquidity_tier: inst.map(|i| i.default_liquidity),
-                tags: cand.tags.clone(),
-                notes: String::new(),
-                data_source: Some(format!("{provider:?}").to_ascii_lowercase()),
-                valuation_method,
-                risk_proxy: None,
-                tax_lots: Vec::new(),
-                is_liability: asset_class == AssetClass::Liability,
-                source_portfolio_id: None,
-                source_portfolio_ids: Vec::new(),
-                source_position_ids: Vec::new(),
-                lineage_key: None,
-                updated_at: now,
-            };
-            proposed_by_key.insert(key.clone(), new_pos);
-            added_count += 1;
+        };
+
+        claimed[lot] = true;
+        let prev = &lots[lot];
+        let key = position_key(prev);
+        let updated = apply_row(prev, cand, now, &mut warnings);
+        let qty_changed = differs(Some(prev.quantity), Some(updated.quantity), 1e-8)
+            || prev.input_mode != updated.input_mode;
+        let val_changed = differs(prev.manual_market_value, updated.manual_market_value, 1e-4)
+            || differs(prev.manual_price, updated.manual_price, 1e-6);
+        let cost_changed = differs(
+            prev.avg_acquisition_price,
+            updated.avg_acquisition_price,
+            1e-6,
+        );
+        if qty_changed || val_changed || cost_changed {
+            changed_count += 1;
             diffs.push(ReconciliationDiffEntry {
-                change_kind: "added".to_string(),
+                change_kind: if qty_changed {
+                    "quantity_changed"
+                } else if val_changed {
+                    "valuation_changed"
+                } else {
+                    "cost_changed"
+                }
+                .to_string(),
                 match_key: key,
-                existing_position_id: None,
-                ticker: ticker_up,
-                instrument_name: cand.instrument_name.clone(),
-                old_quantity: None,
-                new_quantity: Some(cand.quantity),
-                quantity_delta: Some(cand.quantity),
-                old_manual_value: None,
-                new_manual_value: cand.market_value,
-                currency: resolved_currency,
-                note: "New position detected in import source.".to_string(),
+                existing_position_id: Some(prev.position_id.clone()),
+                ticker: prev.ticker.clone(),
+                instrument_name: prev.instrument_name.clone(),
+                old_quantity: Some(prev.quantity),
+                new_quantity: Some(updated.quantity),
+                quantity_delta: Some(updated.quantity - prev.quantity),
+                old_manual_value: prev.manual_market_value.or(prev.manual_price),
+                new_manual_value: updated.manual_market_value.or(updated.manual_price),
+                currency: prev.currency.clone(),
+                note: if qty_changed || val_changed {
+                    "Updated from reconciliation source while preserving existing tags and proxies."
+                        .to_string()
+                } else {
+                    format!(
+                        "Average cost {} → {}.",
+                        prev.avg_acquisition_price
+                            .map_or("not set".to_string(), |v| v.to_string()),
+                        updated
+                            .avg_acquisition_price
+                            .map_or("not set".to_string(), |v| v.to_string()),
+                    )
+                },
+            });
+        } else {
+            unchanged_count += 1;
+        }
+        lots[lot] = updated;
+    }
+
+    let missing: Vec<usize> = (0..lots.len())
+        .filter(|&i| !claimed[i] && !keep[i])
+        .collect();
+    let mut proposed_positions: Vec<PositionRecord> = Vec::with_capacity(lots.len() + added.len());
+    if options.remove_missing {
+        for &i in &missing {
+            let prev = &lots[i];
+            removed_count += 1;
+            diffs.push(ReconciliationDiffEntry {
+                change_kind: "removed".to_string(),
+                match_key: position_key(prev),
+                existing_position_id: Some(prev.position_id.clone()),
+                ticker: prev.ticker.clone(),
+                instrument_name: prev.instrument_name.clone(),
+                old_quantity: Some(prev.quantity),
+                new_quantity: Some(0.0),
+                quantity_delta: Some(-prev.quantity),
+                old_manual_value: prev.manual_market_value,
+                new_manual_value: None,
+                currency: prev.currency.clone(),
+                note: "Position absent from import source; marked closed.".to_string(),
             });
         }
-    }
-
-    if remove_missing {
-        for (key, prev) in &existing_by_key {
-            if !seen_incoming_keys.contains(key) {
-                proposed_by_key.remove(key);
-                removed_count += 1;
-                diffs.push(ReconciliationDiffEntry {
-                    change_kind: "removed".to_string(),
-                    match_key: key.clone(),
-                    existing_position_id: Some(prev.position_id.clone()),
-                    ticker: prev.ticker.clone(),
-                    instrument_name: prev.instrument_name.clone(),
-                    old_quantity: Some(prev.quantity),
-                    new_quantity: Some(0.0),
-                    quantity_delta: Some(-prev.quantity),
-                    old_manual_value: prev.manual_market_value,
-                    new_manual_value: None,
-                    currency: prev.currency.clone(),
-                    note: "Position absent from import source; marked closed.".to_string(),
-                });
-            }
-        }
+        proposed_positions.extend(
+            lots.into_iter()
+                .enumerate()
+                .filter(|(i, _)| !missing.contains(i))
+                .map(|(_, pos)| pos),
+        );
     } else {
-        let missing_count = existing_by_key
-            .keys()
-            .filter(|k| !seen_incoming_keys.contains(*k))
-            .count();
-        if missing_count > 0 {
+        if !missing.is_empty() {
             warnings.push(format!(
-                "{missing_count} existing position(s) were not in this import batch and were preserved (set mark_missing_removed=true to close them)."
+                "{} existing position(s) were not in this import batch and were preserved (set mark_missing_removed=true to close them).",
+                missing.len()
             ));
         }
+        proposed_positions.extend(lots);
+    }
+    proposed_positions.extend(added);
+
+    let weights = proposed_positions
+        .iter()
+        .filter(|p| p.input_mode == PositionInputMode::Weight)
+        .count();
+    if weights > 0 && weights < proposed_positions.len() {
+        warnings.push(format!(
+            "{weights} holding(s) are still target weights without a quantity, so they have no value next to the imported ones. Import or enter their quantities too."
+        ));
     }
 
-    let mut proposed_positions: Vec<PositionRecord> = proposed_by_key.into_values().collect();
     proposed_positions.sort_by(|a, b| {
         a.ticker
             .cmp(&b.ticker)
@@ -717,16 +756,202 @@ pub fn reconcile_positions_with_catalog(
     ReconciliationReport {
         portfolio_id: portfolio_id.to_string(),
         portfolio_name: portfolio_name.to_string(),
-        provider,
-        dry_run,
+        provider: options.provider,
+        dry_run: options.dry_run,
         added_count,
         removed_count,
         changed_count,
         unchanged_count,
         duplicate_skipped_count,
+        ambiguous_skipped_count,
         warnings,
         diffs,
         proposed_positions,
+    }
+}
+
+/// `prev` with everything the import row states about it, keeping tags, proxies and currency.
+fn apply_row(
+    prev: &PositionRecord,
+    cand: &ImportedPositionCandidate,
+    now: DateTime<Utc>,
+    warnings: &mut Vec<String>,
+) -> PositionRecord {
+    let mut updated = prev.clone();
+    updated.updated_at = now;
+    for (slot, label) in [
+        (&mut updated.account, &cand.account),
+        (&mut updated.tax_wrapper, &cand.tax_wrapper),
+        (&mut updated.owner_label, &cand.owner_label),
+    ] {
+        if non_blank(slot.as_deref()).is_none() && non_blank(label.as_deref()).is_some() {
+            *slot = label.clone();
+        }
+    }
+
+    let value_only = cand.input_mode == Some(PositionInputMode::ManualValuation);
+    let hand_priced = matches!(
+        prev.valuation_method,
+        ValuationMethod::ManualPrice | ValuationMethod::ImportedNav
+    );
+    let hand_valued = prev.valuation_method == ValuationMethod::ManualTotal;
+    if value_only && !hand_valued {
+        warnings.push(format!(
+            "The row for {} gives a value but no quantity, so the {} you hold were left as they are.",
+            prev.ticker, prev.quantity
+        ));
+        return updated;
+    }
+
+    if !value_only {
+        updated.quantity = cand.quantity;
+        if prev.input_mode == PositionInputMode::Weight
+            && cand.input_mode != Some(PositionInputMode::Weight)
+        {
+            let (_, _, mode, method) = infer_legacy_classification(&prev.ticker, true);
+            updated.input_mode = cand.input_mode.unwrap_or(mode);
+            updated.valuation_method = method;
+        }
+    }
+
+    let currency = cand.currency.trim();
+    if !currency.is_empty() && !currency.eq_ignore_ascii_case(&prev.currency) {
+        if cand.avg_acquisition_price.is_some()
+            || cand.market_price.is_some()
+            || cand.market_value.is_some()
+        {
+            warnings.push(format!(
+                "FX/currency mismatch for {}: it is held in {}, the import is in {}. Its imported cost, price and value were not used.",
+                prev.ticker,
+                prev.currency,
+                currency.to_ascii_uppercase()
+            ));
+        }
+        return updated;
+    }
+    if cand.avg_acquisition_price.is_some() {
+        updated.avg_acquisition_price = cand.avg_acquisition_price;
+    }
+    if hand_valued && cand.market_value.is_some() {
+        updated.manual_market_value = cand.market_value;
+        updated.manual_valuation_date = Some(now.date_naive());
+    }
+    if hand_priced && cand.market_price.is_some() {
+        updated.manual_price = cand.market_price;
+        updated.manual_valuation_date = Some(now.date_naive());
+    }
+    updated
+}
+
+fn new_position(
+    portfolio_id: &str,
+    row: usize,
+    cand: &ImportedPositionCandidate,
+    ticker: &str,
+    catalog: &[InstrumentRecord],
+    options: ReconcileOptions<'_>,
+    now: DateTime<Utc>,
+) -> PositionRecord {
+    let inst = resolve_instrument(
+        None,
+        &cand.ticker,
+        &cand.instrument_name,
+        cand.isin.as_deref(),
+        catalog,
+    );
+    let (inferred_ac, inferred_ccy, inferred_mode, inferred_method) =
+        infer_legacy_classification(ticker, true);
+    let asset_class = cand
+        .asset_class
+        .or_else(|| inst.map(|i| i.asset_class))
+        .unwrap_or(inferred_ac);
+    let input_mode = cand
+        .input_mode
+        .unwrap_or(if asset_class == AssetClass::JpMutualFund {
+            PositionInputMode::FundUnits
+        } else {
+            inferred_mode
+        });
+    let valuation_method = if input_mode == PositionInputMode::ManualValuation {
+        ValuationMethod::ManualTotal
+    } else if cand.market_price.is_some()
+        && matches!(
+            asset_class,
+            AssetClass::JpMutualFund | AssetClass::IntlMutualFund | AssetClass::DcPension
+        )
+    {
+        ValuationMethod::ImportedNav
+    } else {
+        inferred_method
+    };
+    let currency = if !cand.currency.trim().is_empty() {
+        cand.currency.trim().to_ascii_uppercase()
+    } else if let Some(i) = inst {
+        i.currency.clone()
+    } else if let (ValuationMethod::ManualTotal, Some(currency)) =
+        (valuation_method, non_blank(options.default_currency))
+    {
+        currency.to_ascii_uppercase()
+    } else {
+        match crate::fx::currency_for_ticker(ticker) {
+            "USD" => inferred_ccy.to_string(),
+            listed => listed.to_string(),
+        }
+    };
+    let dated = matches!(
+        valuation_method,
+        ValuationMethod::ManualTotal | ValuationMethod::ImportedNav
+    );
+    PositionRecord {
+        position_id: format!("pos_{portfolio_id}_imp_{}_{row}", now.timestamp_micros()),
+        instrument_id: inst.map(|i| i.instrument_id.clone()),
+        instrument_name: if cand.instrument_name.is_empty() {
+            inst.map(|i| i.name.clone())
+                .unwrap_or_else(|| ticker.to_string())
+        } else {
+            cand.instrument_name.clone()
+        },
+        ticker: ticker.to_string(),
+        isin: cand.isin.clone(),
+        exchange: None,
+        asset_class,
+        input_mode,
+        quantity: cand.quantity,
+        unit_multiplier: inst
+            .map(|i| i.unit_multiplier)
+            .unwrap_or(cand.unit_multiplier),
+        quotation_convention: inst.map(|i| i.quotation_convention.clone()),
+        currency,
+        avg_acquisition_price: cand.avg_acquisition_price,
+        original_investment_amount: None,
+        acquisition_date: None,
+        manual_price: cand
+            .market_price
+            .filter(|_| valuation_method == ValuationMethod::ImportedNav),
+        manual_market_value: cand
+            .market_value
+            .filter(|_| valuation_method == ValuationMethod::ManualTotal),
+        manual_valuation_date: dated.then(|| now.date_naive()),
+        account: cand
+            .account
+            .clone()
+            .or_else(|| options.default_account.map(str::to_string)),
+        brokerage: cand.brokerage.clone(),
+        owner_label: cand.owner_label.clone(),
+        tax_wrapper: cand.tax_wrapper.clone(),
+        liquidity_tier: inst.map(|i| i.default_liquidity),
+        tags: cand.tags.clone(),
+        notes: String::new(),
+        data_source: Some(format!("{:?}", options.provider).to_ascii_lowercase()),
+        valuation_method,
+        risk_proxy: None,
+        tax_lots: Vec::new(),
+        is_liability: asset_class == AssetClass::Liability,
+        source_portfolio_id: None,
+        source_portfolio_ids: Vec::new(),
+        source_position_ids: Vec::new(),
+        lineage_key: None,
+        updated_at: now,
     }
 }
 
@@ -817,5 +1042,149 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("mark_missing_removed=true")));
+    }
+
+    fn holding(id: &str, ticker: &str, quantity: f64, account: Option<&str>) -> PositionRecord {
+        let row = format!("{ticker},{quantity},USD");
+        let (cands, _) = parse_delimited_import(&row, SyncProviderKind::Csv, "USD", account);
+        let mut pos = reconcile_positions(
+            "pf",
+            "Main",
+            &[],
+            &cands,
+            SyncProviderKind::Csv,
+            false,
+            true,
+        )
+        .proposed_positions
+        .remove(0);
+        pos.position_id = id.into();
+        pos
+    }
+
+    /// Import the way the app does: rows carry no made-up account or currency.
+    fn import(existing: &[PositionRecord], csv: &str) -> ReconciliationReport {
+        let (cands, _) = parse_delimited_import(csv, SyncProviderKind::Csv, "", None);
+        reconcile_positions_with_catalog(
+            "pf",
+            "Main",
+            existing,
+            &cands,
+            &[],
+            ReconcileOptions {
+                dry_run: true,
+                default_account: Some("Main"),
+                default_currency: Some("JPY"),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn quantities(report: &ReconciliationReport, ticker: &str) -> Vec<f64> {
+        report
+            .proposed_positions
+            .iter()
+            .filter(|p| p.ticker == ticker)
+            .map(|p| p.quantity)
+            .collect()
+    }
+
+    #[test]
+    fn a_row_updates_the_holding_it_describes_instead_of_adding_to_it() {
+        for account in [None, Some("Broker A")] {
+            let report = import(&[holding("a", "AAPL", 10.0, account)], "AAPL,12");
+            assert_eq!(quantities(&report, "AAPL"), [12.0], "{account:?}");
+            assert_eq!((report.added_count, report.changed_count), (0, 1));
+            assert_eq!(report.proposed_positions[0].account.as_deref(), account);
+        }
+        // Two labelled rows: the first takes the unlabelled holding, the second is another lot.
+        let report = import(
+            &[holding("a", "AAPL", 10.0, None)],
+            "ticker,quantity,account\nAAPL,12,Broker A\nAAPL,5,Broker B",
+        );
+        assert_eq!((report.added_count, report.changed_count), (1, 1));
+        let labels: Vec<_> = report
+            .proposed_positions
+            .iter()
+            .map(|p| (p.quantity, p.account.as_deref()))
+            .collect();
+        assert!(labels.contains(&(12.0, Some("Broker A"))), "{labels:?}");
+        assert!(labels.contains(&(5.0, Some("Broker B"))), "{labels:?}");
+    }
+
+    #[test]
+    fn lots_the_import_cannot_tell_apart_are_all_kept() {
+        let twins = [
+            holding("a", "AAPL", 10.0, None),
+            holding("b", "AAPL", 7.0, None),
+        ];
+        assert_eq!(quantities(&import(&twins, "MSFT,1"), "AAPL"), [10.0, 7.0]);
+
+        let report = import(&twins, "AAPL,12");
+        assert_eq!(quantities(&report, "AAPL"), [10.0, 7.0]);
+        assert_eq!(report.ambiguous_skipped_count, 1);
+        assert!(report.warnings[0].contains("2 lots you hold"));
+
+        // The portfolio's own account settles the tie.
+        let lots = [
+            holding("a", "AAPL", 10.0, Some("Main")),
+            holding("b", "AAPL", 7.0, Some("Other")),
+        ];
+        assert_eq!(quantities(&import(&lots, "AAPL,12"), "AAPL"), [12.0, 7.0]);
+    }
+
+    #[test]
+    fn listed_holdings_keep_their_own_currency() {
+        let report = import(&[], "AAPL,12\n7203.T,100\n0700.HK,5");
+        let currency = |t: &str| {
+            let pos = report.proposed_positions.iter().find(|p| p.ticker == t);
+            pos.unwrap().currency.clone()
+        };
+        assert_eq!(currency("AAPL"), "USD");
+        assert_eq!(currency("7203.T"), "JPY");
+        assert_eq!(currency("0700.HK"), "HKD");
+
+        // A cost in another currency would be read as dollars.
+        let held = [holding("a", "AAPL", 10.0, None)];
+        let report = import(
+            &held,
+            "ticker,quantity,currency,avg_cost\nAAPL,12,JPY,15000",
+        );
+        assert_eq!(quantities(&report, "AAPL"), [12.0]);
+        assert_eq!(report.proposed_positions[0].avg_acquisition_price, None);
+        assert!(report.warnings[0].contains("held in USD, the import is in JPY"));
+    }
+
+    #[test]
+    fn a_value_without_a_quantity_never_replaces_a_share_count() {
+        let held = [holding("a", "AAPL", 10.0, None)];
+        let report = import(&held, "symbol,market value\nAAPL,2500");
+        assert_eq!(quantities(&report, "AAPL"), [10.0]);
+        assert_eq!(
+            report.proposed_positions[0].valuation_method,
+            ValuationMethod::DirectMarket
+        );
+        assert!(report.warnings[0].contains("no quantity"));
+    }
+
+    #[test]
+    fn a_cost_correction_is_reported_as_a_change() {
+        let held = [holding("a", "AAPL", 10.0, None)];
+        let report = import(
+            &held,
+            "Symbol,Quantity,Avg Price,Currency Code\nAAPL,10,150,USD",
+        );
+        assert_eq!((report.changed_count, report.unchanged_count), (1, 0));
+        assert_eq!(report.diffs[0].change_kind, "cost_changed");
+        assert_eq!(
+            report.proposed_positions[0].avg_acquisition_price,
+            Some(150.0)
+        );
+    }
+
+    #[test]
+    fn prefixed_dollar_amounts_are_numbers() {
+        assert_eq!(parse_number("S$1,200.5"), Some(1200.5));
+        assert_eq!(parse_number("HK$80"), Some(80.0));
     }
 }

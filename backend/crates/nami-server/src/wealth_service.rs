@@ -5,7 +5,7 @@
 //! financial math, valuation, aggregation, tag filtering, optimization, or reconciliation
 //! logic. Both call these canonical functions over the same persistence store and engines.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{NaiveDate, Utc};
 use indexmap::IndexMap;
@@ -31,12 +31,14 @@ use nami_core::wealth::{
     PerformanceAnalyticsResponse, PortfolioGroupKind, PortfolioGroupRecord, PortfolioRole,
     PortfolioValuationResponse, PositionInputMode, PositionRecord, ProxyTradeMapping,
     ReconciliationReport, ReverseStressRequest, ReverseStressResponse, RiskAnalyticsResponse,
-    ShareRoundingMode, SyncProviderKind, TagCategory, TagFilterExpr, TagOverlapMode, TagRuleRecord,
-    TransactionRecord, UnifiedPortfolioSelector, ValuationMethod, WhatIfAction,
+    RiskProxyConfig, RiskProxyMode, ShareRoundingMode, SyncProviderKind, TagCategory,
+    TagFilterExpr, TagOverlapMode, TagRuleRecord, TransactionRecord, UnifiedPortfolioSelector,
+    ValuationMethod, WhatIfAction,
 };
 use nami_data::{
     cross_fx_rate, evaluate_positions_mtm, parse_delimited_import,
-    reconcile_positions_with_catalog, MtmOptions, PositionContext, SUPPORTED_CURRENCIES,
+    reconcile_positions_with_catalog, MtmOptions, PositionContext, ReconcileOptions,
+    SUPPORTED_CURRENCIES,
 };
 use nami_llm::{
     compute_book_reverse_stress, compute_book_risk_analytics, compute_stress_pack_as_of,
@@ -71,6 +73,10 @@ pub struct ResolvedSelection {
     pub aggregation_conflicts: Vec<AggregationConflict>,
     pub excluded_snapshot_balance_count: usize,
     pub excluded_snapshot_note: Option<String>,
+    /// Group members that no longer exist, so the group total leaves them out.
+    pub missing_member_count: usize,
+    /// One line per snapshot holding restated for splits after the snapshot date.
+    pub split_notes: Vec<String>,
 }
 
 fn filter_requires_mtm(expr: &TagFilterExpr) -> bool {
@@ -599,6 +605,7 @@ pub async fn resolve_selector(
     let mut active_filter = selector.tag_filter.clone();
     let mut candidate_portfolios: Vec<&SavedPortfolioRecord> = Vec::new();
     let mut seen_pids: HashSet<String> = HashSet::new();
+    let mut missing_member_count = 0_usize;
     let mut nested_dynamic_children: Vec<(&PortfolioGroupRecord, HashSet<String>)> = Vec::new();
 
     // 1. Dynamic or Static Portfolio Group
@@ -620,6 +627,8 @@ pub async fn resolve_selector(
                             if !pf.archived {
                                 candidate_portfolios.push(pf);
                             }
+                        } else {
+                            missing_member_count += 1;
                         }
                     }
                 }
@@ -724,6 +733,7 @@ pub async fn resolve_selector(
                     now,
                 ),
                 lineage_note: None,
+                units_recorded_on: None,
             })
             .collect();
         return Ok(ResolvedSelection {
@@ -747,6 +757,8 @@ pub async fn resolve_selector(
             aggregation_conflicts: Vec::new(),
             excluded_snapshot_balance_count: 0,
             excluded_snapshot_note: None,
+            missing_member_count: 0,
+            split_notes: Vec::new(),
         });
     } else if let Some(pkey) = portfolio_key {
         if let Some(rest) = pkey.strip_prefix("saved:") {
@@ -783,6 +795,7 @@ pub async fn resolve_selector(
                     now,
                 ),
                 lineage_note: None,
+                units_recorded_on: None,
             })
             .collect();
         return Ok(ResolvedSelection {
@@ -806,6 +819,8 @@ pub async fn resolve_selector(
             aggregation_conflicts: Vec::new(),
             excluded_snapshot_balance_count: 0,
             excluded_snapshot_note: None,
+            missing_member_count: 0,
+            split_notes: Vec::new(),
         });
     } else if selector.tag_filter.is_some() || !selector.position_ids.is_empty() {
         scope_kind = "tag_filter".to_string();
@@ -1028,8 +1043,10 @@ pub async fn resolve_selector(
     let mut included_source_pids: HashSet<String> = HashSet::new();
     let mut holdings_snapshot_id: Option<String> = None;
     let mut holdings_as_of_date: Option<String> = None;
+    let mut split_notes: Vec<String> = Vec::new();
 
     for pf in &candidate_portfolios {
+        let mut snapshot_units_recorded_on: Option<NaiveDate> = None;
         // Optional snapshot override: fail closed with 404 if caller explicitly requested a snapshot_id not found!
         let positions: Vec<PositionRecord> = if let Some(ref snap_id) = selector.snapshot_id {
             let snap = state
@@ -1045,7 +1062,8 @@ pub async fn resolve_selector(
                 })?;
             holdings_snapshot_id = Some(snap.id.clone());
             holdings_as_of_date = Some(snap.as_of_date.format("%Y-%m-%d").to_string());
-            if !snap.positions.is_empty() {
+            snapshot_units_recorded_on = nami_data::units_recorded_on(&snap);
+            let mut recorded: Vec<PositionRecord> = if !snap.positions.is_empty() {
                 snap.positions
             } else if let Some(ref qtys) = snap.position_quantities {
                 qtys.iter()
@@ -1076,7 +1094,19 @@ pub async fn resolve_selector(
                         )
                     })
                     .collect()
+            };
+            if snapshot_units_recorded_on.is_none() {
+                split_notes.extend(
+                    nami_data::restate_for_splits(
+                        &mut recorded,
+                        snap.as_of_date,
+                        state.deps.market.as_ref(),
+                    )
+                    .await
+                    .map_err(map_free_engine_error)?,
+                );
             }
+            recorded
         } else {
             effective_positions_for_portfolio(pf)
         };
@@ -1123,6 +1153,11 @@ pub async fn resolve_selector(
                 portfolio_id: pf.id.clone(),
                 portfolio_name: pf.name.clone(),
                 portfolio_tags: pf.tags.clone(),
+                units_recorded_on: if selector.snapshot_id.is_some() {
+                    snapshot_units_recorded_on
+                } else {
+                    Some(pos.updated_at.date_naive())
+                },
                 position: pos,
                 lineage_note: None,
             });
@@ -1199,6 +1234,7 @@ pub async fn resolve_selector(
                 portfolio_id: snap.id.clone(),
                 portfolio_name: snap.name.clone(),
                 portfolio_tags: snap.tags.clone(),
+                units_recorded_on: Some(pos.updated_at.date_naive()),
                 position: pos,
                 lineage_note: Some(format!(
                     "Unique balance retained once from reference snapshot '{}' (source-linked holdings deduplicated by lineage).",
@@ -1260,6 +1296,7 @@ pub async fn resolve_selector(
                     portfolio_id: pf.id.clone(),
                     portfolio_name: pf.name.clone(),
                     portfolio_tags: pf.tags.clone(),
+                    units_recorded_on: Some(pos.updated_at.date_naive()),
                     position: pos,
                     lineage_note: None,
                 });
@@ -1366,6 +1403,8 @@ pub async fn resolve_selector(
         } else {
             Some(excluded_snapshot_notes.join(" "))
         },
+        missing_member_count,
+        split_notes,
     })
 }
 
@@ -1424,7 +1463,7 @@ pub async fn evaluate_selector_mtm_with_nav(
         .collect();
     let scoped_txs: Vec<TransactionRecord> = transactions
         .into_iter()
-        .filter(|t| member_set.is_empty() || member_set.contains(t.portfolio_id.as_str()))
+        .filter(|t| member_set.contains(t.portfolio_id.as_str()))
         .collect();
 
     let live_as_of = latest_market_date();
@@ -1474,16 +1513,8 @@ pub async fn evaluate_selector_mtm_with_nav(
     .await
     .map_err(map_free_engine_error)?;
 
-    val.excluded_snapshot_balance_count = resolved.excluded_snapshot_balance_count;
-    val.excluded_snapshot_note = resolved.excluded_snapshot_note.clone();
-    if resolved.excluded_snapshot_balance_count > 0 {
-        val.data_complete = false;
-        if let Some(ref note) = resolved.excluded_snapshot_note {
-            if !val.warnings.contains(note) {
-                val.warnings.push(note.clone());
-            }
-        }
-    }
+    disclose_left_out_balances(&resolved, &mut val);
+    val.warnings.extend(resolved.split_notes.iter().cloned());
 
     // If the tag filter contained MTM/weight predicates (MinMarketValue/MaxMarketValue/MinWeight/MaxWeight),
     // evaluate those predicates against the real MTM valuation and recompute cleanly on the filtered slice.
@@ -1513,7 +1544,7 @@ pub async fn evaluate_selector_mtm_with_nav(
                 wt,
             )
         });
-        let filtered_val = evaluate_positions_mtm(
+        let mut filtered_val = evaluate_positions_mtm(
             &resolved.items,
             &custom_instruments,
             &scoped_txs,
@@ -1522,10 +1553,35 @@ pub async fn evaluate_selector_mtm_with_nav(
         )
         .await
         .map_err(map_free_engine_error)?;
+        disclose_left_out_balances(&resolved, &mut filtered_val);
+        filtered_val
+            .warnings
+            .extend(resolved.split_notes.iter().cloned());
         return Ok((resolved, filtered_val));
     }
 
     Ok((resolved, val))
+}
+
+/// Mark a total as incomplete, and say why, when the selection had to leave something out.
+fn disclose_left_out_balances(resolved: &ResolvedSelection, val: &mut PortfolioValuationResponse) {
+    val.excluded_snapshot_balance_count = resolved.excluded_snapshot_balance_count;
+    val.excluded_snapshot_note = resolved.excluded_snapshot_note.clone();
+    if resolved.excluded_snapshot_balance_count > 0 {
+        val.data_complete = false;
+        if let Some(ref note) = resolved.excluded_snapshot_note {
+            if !val.warnings.contains(note) {
+                val.warnings.push(note.clone());
+            }
+        }
+    }
+    if resolved.missing_member_count > 0 {
+        val.data_complete = false;
+        val.warnings.push(format!(
+            "{} portfolio(s) in the group '{}' no longer exist and are not in this total. Update the group's members.",
+            resolved.missing_member_count, resolved.scope_label
+        ));
+    }
 }
 
 /// Build an analytical `Portfolio` from a `PortfolioValuationResponse`'s `risk_weights`.
@@ -1537,6 +1593,13 @@ pub fn risk_portfolio_from_valuation(
         return Err(ApiError::bad_request(
             "No risk-modeled holdings exist in this selection (add market tickers or risk proxies to run factor/stress/optimizer analytics).",
         ));
+    }
+    if val.modeled_value_reporting.is_some_and(|v| v < 0.0) {
+        return Err(ApiError::bad_request(format!(
+            "The modeled holdings in this selection are net short ({:.2} {}). Percentage risk and stress results need a positive net value; include the cash that backs the short positions.",
+            val.modeled_capital(),
+            val.reporting_currency
+        )));
     }
     let sum: f64 = val.risk_weights.values().sum();
     let normalized: IndexMap<String, f64> = if sum.abs() > 1e-6 {
@@ -1560,7 +1623,7 @@ pub fn risk_portfolio_from_valuation(
 // Position CRUD & Portfolio Lifecycle Helpers (Phases 2 & 3)
 // ============================================================================
 
-fn sync_legacy_maps_from_positions(record: &mut SavedPortfolioRecord) {
+pub(crate) fn sync_legacy_maps_from_positions(record: &mut SavedPortfolioRecord) {
     if record.positions.is_empty() {
         record.holdings.clear();
         record.position_quantities = None;
@@ -1692,6 +1755,58 @@ pub async fn remove_portfolio_position(
     Ok(rec)
 }
 
+pub(crate) fn new_position_id() -> String {
+    format!("pos_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Reject an entry the performance maths would silently read as zero money.
+pub(crate) fn check_transaction(tx: &TransactionRecord) -> std::result::Result<(), String> {
+    use nami_core::wealth::TransactionKind as Kind;
+    let numbers = [
+        ("quantity", Some(tx.quantity)),
+        ("price", tx.price),
+        ("gross_amount", Some(tx.gross_amount)),
+        ("fee", Some(tx.fee)),
+        ("tax", Some(tx.tax)),
+        ("fx_rate_to_usd", tx.fx_rate_to_usd),
+    ];
+    for (name, value) in numbers {
+        if value.is_some_and(|v| !v.is_finite()) {
+            return Err(format!("'{name}' must be a finite number."));
+        }
+    }
+    if tx.portfolio_id.trim().is_empty() {
+        return Err("'portfolio_id' is required.".to_string());
+    }
+    let no_amount = tx.gross_amount == 0.0;
+    match tx.kind {
+        Kind::Buy | Kind::Sell if tx.ticker.trim().is_empty() => {
+            Err("A buy or sell needs 'ticker'.".to_string())
+        }
+        Kind::Buy | Kind::Sell if tx.quantity == 0.0 => {
+            Err("A buy or sell needs 'quantity'.".to_string())
+        }
+        Kind::Buy | Kind::Sell if no_amount && tx.price.is_none() => Err(
+            "A buy or sell needs 'price' or 'gross_amount' (send price 0 for free shares)."
+                .to_string(),
+        ),
+        Kind::Split if tx.quantity <= 0.0 => {
+            Err("A split needs its ratio in 'quantity' (2 for a 2-for-1 split).".to_string())
+        }
+        Kind::Deposit
+        | Kind::Withdrawal
+        | Kind::Dividend
+        | Kind::Interest
+        | Kind::Fee
+        | Kind::Tax
+            if no_amount =>
+        {
+            Err("This kind of transaction needs 'gross_amount'.".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn duplicate_portfolio(
     state: &AppState,
     portfolio_id: &str,
@@ -1714,6 +1829,14 @@ pub async fn duplicate_portfolio(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("{} (Copy)", src.name));
     copy.is_default = false;
+    // Consolidation counts a shared position ID once, so a copy that kept them would
+    // replace the original's amounts in combined totals.
+    for position in &mut copy.positions {
+        position.position_id = new_position_id();
+        if copy.portfolio_role == PortfolioRole::SourceAccount {
+            position.lineage_key = None;
+        }
+    }
     copy.created_at = now;
     copy.updated_at = Some(now);
     let id = state
@@ -2255,12 +2378,13 @@ pub async fn compute_selector_performance(
         .collect();
     let mut scoped_txs: Vec<TransactionRecord> = all_txs
         .into_iter()
-        .filter(|t| member_set.is_empty() || member_set.contains(t.portfolio_id.as_str()))
+        .filter(|t| member_set.contains(t.portfolio_id.as_str()))
         .collect();
 
     let mut nav_obs: Vec<(NaiveDate, f64)> = Vec::new();
     let mut snapshot_provenances: Vec<String> = Vec::new();
     let mut skipped_incomplete_snaps = 0_usize;
+    let mut skipped_currencies: Vec<String> = Vec::new();
     // Snapshots list newest first, so the first usable one for a date supersedes the rest.
     let mut observed_dates: HashSet<NaiveDate> = HashSet::new();
     if let Some(ref gid) = selector.group_id {
@@ -2270,9 +2394,24 @@ pub async fn compute_selector_performance(
             .await
             .map_err(map_store_error)?;
         for s in gsnaps {
-            if observed_dates.insert(s.as_of_date) {
-                nav_obs.push((s.as_of_date, s.nav));
-                snapshot_provenances.push("recorded_point_in_time".to_string());
+            let rate = if s
+                .reporting_currency
+                .eq_ignore_ascii_case(&val.reporting_currency)
+            {
+                Some(1.0)
+            } else {
+                val.fx_rates_to_reporting
+                    .get(&s.reporting_currency.to_ascii_uppercase())
+                    .copied()
+            };
+            match rate {
+                Some(fx) => {
+                    if observed_dates.insert(s.as_of_date) {
+                        nav_obs.push((s.as_of_date, s.nav * fx));
+                        snapshot_provenances.push("recorded_point_in_time".to_string());
+                    }
+                }
+                None => skipped_currencies.push(s.reporting_currency.clone()),
             }
         }
     } else if let Some(ref pid) = selector.portfolio_id {
@@ -2368,15 +2507,19 @@ pub async fn compute_selector_performance(
 
     let mut usd_per_unit: HashMap<String, f64> = HashMap::new();
     let rep_ccy = val.reporting_currency.to_ascii_uppercase();
-    let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied().unwrap_or(1.0);
     usd_per_unit.insert("USD".to_string(), 1.0);
-    for (ccy, &rate_to_rep) in &val.fx_rates_to_reporting {
-        if usd_to_rep > 0.0 && rate_to_rep > 0.0 {
-            usd_per_unit.insert(ccy.to_ascii_uppercase(), rate_to_rep / usd_to_rep);
+    let usd_to_rep = if rep_ccy == "USD" {
+        Some(1.0)
+    } else {
+        val.fx_rates_to_reporting.get("USD").copied()
+    };
+    if let Some(usd_to_rep) = usd_to_rep.filter(|r| *r > 0.0) {
+        for (ccy, &rate_to_rep) in &val.fx_rates_to_reporting {
+            if rate_to_rep > 0.0 {
+                usd_per_unit.insert(ccy.to_ascii_uppercase(), rate_to_rep / usd_to_rep);
+            }
         }
-    }
-    if !usd_per_unit.contains_key(&rep_ccy) && usd_to_rep > 0.0 {
-        usd_per_unit.insert(rep_ccy.clone(), 1.0 / usd_to_rep);
+        usd_per_unit.insert(rep_ccy, 1.0 / usd_to_rep);
     }
 
     let as_of = resolved.as_of_date.unwrap_or_else(latest_market_date);
@@ -2405,7 +2548,7 @@ pub async fn compute_selector_performance(
     } else {
         "recorded_point_in_time".to_string()
     });
-    let mut prereqs = Vec::new();
+    let mut prereqs = std::mem::take(&mut resp.prerequisites);
     if nav_obs.len() < 2 {
         prereqs.push(
             "TWR & Drawdown require at least 2 complete dated portfolio snapshots with prices and FX (Nami never fabricates backcast history from today's units)."
@@ -2414,9 +2557,19 @@ pub async fn compute_selector_performance(
     }
     if resp.mwr_xirr.is_none() {
         prereqs.push(
-            "XIRR (money-weighted return) requires >= 2 dated NAV points and positive start/end NAV with recorded external cash flows."
+            "XIRR (money-weighted return) requires at least 30 days between the first and last dated NAV, positive start/end NAV, and recorded external cash flows."
                 .to_string(),
         );
+    }
+    if !skipped_currencies.is_empty() {
+        let count = skipped_currencies.len();
+        skipped_currencies.sort();
+        skipped_currencies.dedup();
+        prereqs.push(format!(
+            "Excluded {count} group snapshot(s) recorded in {} because no FX rate to {} is available.",
+            skipped_currencies.join(", "),
+            val.reporting_currency
+        ));
     }
     if skipped_incomplete_snaps > 0 {
         prereqs.push(format!(
@@ -2455,11 +2608,11 @@ pub async fn run_selector_reverse_stress(
     let liquid_assets = val.liquidity.immediate_cash
         + val.liquidity.cash_equivalents
         + val.liquidity.liquid_investments;
-    compute_book_reverse_stress(
+    let mut response = compute_book_reverse_stress(
         &state.deps,
         &risk_book,
         &val.reporting_currency,
-        Some(val.nav),
+        Some(val.modeled_capital()),
         Some(liquid_assets),
         req.target_loss_pct,
         req.target_loss_reporting,
@@ -2468,7 +2621,9 @@ pub async fn run_selector_reverse_stress(
         resolved.as_of_date,
     )
     .await
-    .map_err(map_free_engine_error)
+    .map_err(map_free_engine_error)?;
+    response.nav_reporting = Some(val.nav);
+    Ok(response)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2514,7 +2669,7 @@ pub async fn compute_stress_comparison_matrix(
                 if sc.total_pnl < worst_pct {
                     worst_pct = sc.total_pnl;
                 }
-                let pnl_rep = val.nav * sc.total_pnl;
+                let pnl_rep = val.modeled_capital() * sc.total_pnl;
                 StressMatrixCell {
                     scenario_key: sc.key,
                     scenario_name: sc.name,
@@ -2524,11 +2679,12 @@ pub async fn compute_stress_comparison_matrix(
                 }
             })
             .collect();
+        let remaining_liquid_worst = (liquid + val.modeled_capital() * worst_pct).max(0.0);
         rows.push(StressMatrixRow {
             scope_label: val.scope_label,
             reporting_currency: val.reporting_currency,
             starting_nav: val.nav,
-            remaining_liquid_worst: (liquid + val.nav * worst_pct).max(0.0),
+            remaining_liquid_worst,
             worst_pnl_pct: worst_pct,
             cells,
         });
@@ -2627,34 +2783,7 @@ pub async fn run_wealth_optimization(
     // included ProxyModeled positions). Size the executable share plan on that exact modeled
     // sleeve capital whenever unmodeled assets or liabilities exist so locked NISA/Retirement
     // funds reconcile to 0.00% drift and unmodeled/liability balances are never traded.
-    let include_proxies = selector.include_proxies;
-    let modeled_nav_sum: f64 = val
-        .positions
-        .iter()
-        .filter(|pos| {
-            !pos.is_liability
-                && pos.asset_class != nami_core::wealth::AssetClass::Liability
-                && match pos.risk_coverage_status {
-                    nami_core::wealth::RiskCoverageStatus::DirectModeled => true,
-                    nami_core::wealth::RiskCoverageStatus::ProxyModeled => include_proxies,
-                    nami_core::wealth::RiskCoverageStatus::Unmodeled => false,
-                }
-        })
-        .filter_map(|pos| {
-            let mv = pos.reporting_market_value?;
-            let pw: f64 = risk_proxy_entries_for_position(pos)
-                .into_iter()
-                .map(|(_, frac)| frac)
-                .sum();
-            let contrib = mv * pw;
-            contrib.is_finite().then_some(contrib)
-        })
-        .sum();
-    let modeled_nav_reporting = if modeled_nav_sum.is_finite() && modeled_nav_sum > 1e-6 {
-        modeled_nav_sum
-    } else {
-        val.nav
-    };
+    let modeled_nav_reporting = val.modeled_capital();
     let nav_reporting = req
         .portfolio_nav
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -2874,7 +3003,7 @@ pub async fn run_wealth_optimization(
                 || pos.asset_class == nami_core::wealth::AssetClass::Liability
                 || pos.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::Unmodeled
                 || (pos.risk_coverage_status == nami_core::wealth::RiskCoverageStatus::ProxyModeled
-                    && !include_proxies)
+                    && !selector.include_proxies)
             {
                 continue;
             }
@@ -3145,19 +3274,17 @@ pub async fn run_wealth_optimization(
         let as_of = resolved.as_of_date.unwrap_or_else(latest_market_date);
         let start = as_of - chrono::Duration::days(14);
         let end = as_of + chrono::Duration::days(1);
-        if let Ok(mat) = state
-            .deps
-            .market
+        let market = state.deps.market.as_ref();
+        let prices = market
             .fetch_daily_prices(&fetch_quote_tickers, Some(start), Some(end), None, false)
-            .await
-        {
+            .await;
+        let quote_units = nami_data::resolve_quote_units(&fetch_quote_tickers, market).await;
+        if let (Ok(mat), Ok(quote_units)) = (prices, quote_units) {
             let usd_to_rep = val.fx_rates_to_reporting.get("USD").copied();
             for tk in &fetch_quote_tickers {
                 if let Some(vals) = mat.col_values(tk) {
                     if let Some(px) = vals.into_iter().rev().find(|v| v.is_finite() && *v > 0.0) {
-                        // Resolve ticker -> quote currency -> major currency (e.g., GLD -> USD, 7203.T -> JPY)
-                        let quote_ccy = nami_data::fx::currency_for_ticker(tk);
-                        let (ccy, minor_scale) = nami_data::fx::minor_unit_scale(quote_ccy);
+                        let (ccy, minor_scale) = nami_data::fx::minor_unit_scale(&quote_units[tk]);
                         let fx_opt = if ccy.eq_ignore_ascii_case(&val.reporting_currency) {
                             Some(1.0)
                         } else {
@@ -3168,10 +3295,9 @@ pub async fn run_wealth_optimization(
                         };
                         let scaled_px = px * minor_scale;
                         if let Some(existing) = quotes.get_mut(tk) {
+                            existing.currency = ccy.to_string();
                             existing.mark_price_local = Some(scaled_px);
-                            if existing.fx_rate_to_reporting.is_none() {
-                                existing.fx_rate_to_reporting = fx_opt;
-                            }
+                            existing.fx_rate_to_reporting = fx_opt;
                         } else {
                             quotes.insert(
                                 tk.clone(),
@@ -3407,7 +3533,7 @@ pub async fn compute_saved_optimization_drift(
         &val.reporting_currency,
         &saved.target_weights,
         &val.risk_weights,
-        Some(val.nav),
+        Some(val.modeled_capital()),
         &prices_rep,
         rounding_mode,
     ))
@@ -3430,6 +3556,455 @@ pub struct WhatIfSimulationResponse {
     pub worst_stress_before: Option<f64>,
     pub worst_stress_after: Option<f64>,
     pub applied_actions: usize,
+    /// Things to know before reading the result, such as trades that need borrowed cash.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+fn check_what_if_action(action: &WhatIfAction) -> std::result::Result<(), ApiError> {
+    let positive = |name: &str, v: f64| {
+        if v.is_finite() && v > 0.0 {
+            Ok(())
+        } else {
+            Err(ApiError::unprocessable(format!(
+                "'{name}' must be a number above zero."
+            )))
+        }
+    };
+    let finite = |name: &str, v: f64| {
+        if v.is_finite() {
+            Ok(())
+        } else {
+            Err(ApiError::unprocessable(format!(
+                "'{name}' must be a number."
+            )))
+        }
+    };
+    match action {
+        WhatIfAction::BuyShares {
+            shares,
+            price_local,
+            ..
+        }
+        | WhatIfAction::SellShares {
+            shares,
+            price_local,
+            ..
+        } => {
+            positive("shares", *shares)?;
+            price_local.map_or(Ok(()), |px| positive("price_local", px))
+        }
+        WhatIfAction::SetWeight { weight, .. } => finite("weight", *weight),
+        WhatIfAction::Cashflow {
+            amount_reporting, ..
+        } => finite("amount_reporting", *amount_reporting),
+        WhatIfAction::FxOverride {
+            rate_to_reporting, ..
+        } => positive("rate_to_reporting", *rate_to_reporting),
+        WhatIfAction::PriceShock { pct_change, .. } => {
+            finite("pct_change", *pct_change)?;
+            if *pct_change < -1.0 {
+                return Err(ApiError::unprocessable(
+                    "'pct_change' is a fraction (-0.2 for a 20% fall) and cannot be below -1.",
+                ));
+            }
+            Ok(())
+        }
+        WhatIfAction::RebalanceToTarget { target_weights } => target_weights
+            .values()
+            .try_for_each(|w| finite("target_weights", *w)),
+    }
+}
+
+/// Holdings being edited by a What-If run, always in shares so that every action
+/// (buy, cash flow, price shock, target weight) means the same thing for every book.
+struct WhatIfBook<'a> {
+    state: &'a AppState,
+    instruments: Vec<InstrumentRecord>,
+    opts: MtmOptions,
+    items: Vec<PositionContext>,
+}
+
+fn simulated_position(ticker: &str, quantity: f64) -> PositionRecord {
+    PositionRecord::from_legacy_entry(
+        "what_if",
+        ticker,
+        quantity,
+        PortfolioHoldingsMode::Shares,
+        None,
+        Some("Simulated"),
+        Utc::now(),
+    )
+}
+
+impl WhatIfBook<'_> {
+    async fn value_items(
+        &self,
+        items: &[PositionContext],
+    ) -> std::result::Result<PortfolioValuationResponse, ApiError> {
+        evaluate_positions_mtm(
+            items,
+            &self.instruments,
+            &[],
+            self.state.deps.market.as_ref(),
+            &self.opts,
+        )
+        .await
+        .map_err(map_free_engine_error)
+    }
+
+    async fn value(&self) -> std::result::Result<PortfolioValuationResponse, ApiError> {
+        self.value_items(&self.items).await
+    }
+
+    fn context(position: PositionRecord) -> PositionContext {
+        PositionContext {
+            portfolio_id: "what_if".to_string(),
+            portfolio_name: "Simulated".to_string(),
+            portfolio_tags: vec!["what-if".to_string()],
+            position,
+            lineage_note: None,
+            units_recorded_on: None,
+        }
+    }
+
+    fn push(&mut self, position: PositionRecord) {
+        self.items.push(Self::context(position));
+    }
+
+    fn lots(&self, ticker: &str) -> Vec<usize> {
+        let wanted = ticker.trim();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.position.ticker.trim().eq_ignore_ascii_case(wanted))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    fn held_lots(&self, ticker: &str) -> std::result::Result<Vec<usize>, ApiError> {
+        let lots = self.lots(ticker);
+        if lots.is_empty() {
+            return Err(ApiError::unprocessable(format!(
+                "'{}' is not held in this selection.",
+                ticker.trim()
+            )));
+        }
+        Ok(lots)
+    }
+
+    /// One unit valued in the reporting currency, and its local price when it has one. An
+    /// error when no price or FX rate exists.
+    async fn price_unit(
+        &self,
+        mut position: PositionRecord,
+    ) -> std::result::Result<(f64, Option<f64>), ApiError> {
+        position.quantity = 1.0;
+        let name = position.ticker.clone();
+        self.value_items(&[Self::context(position)])
+            .await?
+            .positions
+            .first()
+            .and_then(|p| Some((p.reporting_market_value?, p.current_price_local)))
+            .filter(|(v, _)| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| {
+                ApiError::unprocessable(format!("No price or FX rate is available for '{name}'."))
+            })
+    }
+
+    async fn unit_value(&self, position: PositionRecord) -> std::result::Result<f64, ApiError> {
+        Ok(self.price_unit(position).await?.0)
+    }
+
+    fn cash_lot(&self, ccy: &str) -> Option<usize> {
+        self.items.iter().position(|c| {
+            c.position.asset_class == AssetClass::Cash
+                && !c.position.is_liability
+                && c.position.currency.eq_ignore_ascii_case(ccy)
+        })
+    }
+
+    async fn add_cash(
+        &mut self,
+        ccy: &str,
+        amount_reporting: f64,
+    ) -> std::result::Result<(), ApiError> {
+        let mut cash = simulated_position(&format!("CASH:{ccy}"), 0.0);
+        cash.currency = ccy.to_string();
+        cash.asset_class = AssetClass::Cash;
+        cash.input_mode = PositionInputMode::MonetaryBalance;
+        cash.valuation_method = ValuationMethod::CashPar;
+        let local = amount_reporting / self.unit_value(cash.clone()).await?;
+        match self.cash_lot(ccy) {
+            Some(at) => self.items[at].position.quantity += local,
+            None => {
+                cash.quantity = local;
+                self.push(cash);
+            }
+        }
+        Ok(())
+    }
+
+    /// Trades are paid from cash and pay into it: in the currency the holding trades in when
+    /// the book has such cash, else in the reporting currency.
+    async fn settle(
+        &mut self,
+        traded_in: &str,
+        amount_reporting: f64,
+    ) -> std::result::Result<(), ApiError> {
+        let ccy = match self.cash_lot(traded_in) {
+            Some(_) => traded_in.to_ascii_uppercase(),
+            None => self.opts.reporting_currency.clone(),
+        };
+        self.add_cash(&ccy, amount_reporting).await
+    }
+
+    async fn buy(
+        &mut self,
+        ticker: &str,
+        shares: f64,
+        price_local: Option<f64>,
+        currency: Option<&str>,
+    ) -> std::result::Result<(), ApiError> {
+        let held = self.lots(ticker).first().copied();
+        let mut unit = match held {
+            Some(at) => self.items[at].position.clone(),
+            None => {
+                let mut p = simulated_position(ticker, 1.0);
+                if let Some(ccy) = currency {
+                    p.currency = ccy.trim().to_ascii_uppercase();
+                }
+                p
+            }
+        };
+        let cost = match (self.price_unit(unit.clone()).await, price_local) {
+            (Ok((value, Some(market))), Some(paid)) if market > 0.0 => value * paid / market,
+            (Ok((value, _)), _) => value,
+            // Nothing to look up, so the stated price is also what the holding is worth.
+            (Err(_), Some(paid)) => {
+                unit.manual_price = Some(paid);
+                unit.valuation_method = ValuationMethod::ManualPrice;
+                self.unit_value(unit.clone()).await?
+            }
+            (Err(err), None) => return Err(err),
+        };
+        let traded_in = unit.currency.clone();
+        match held {
+            Some(at) => {
+                unit.quantity = self.items[at].position.quantity + shares;
+                self.items[at].position = unit;
+            }
+            None => {
+                unit.quantity = shares;
+                self.push(unit);
+            }
+        }
+        self.settle(&traded_in, -cost * shares).await
+    }
+
+    async fn sell(
+        &mut self,
+        ticker: &str,
+        shares: f64,
+        price_local: Option<f64>,
+    ) -> std::result::Result<(), ApiError> {
+        let lots = self.held_lots(ticker)?;
+        let owned: f64 = lots
+            .iter()
+            .map(|&at| self.items[at].position.quantity.max(0.0))
+            .sum();
+        if shares > owned * (1.0 + 1e-9) {
+            return Err(ApiError::unprocessable(format!(
+                "Cannot sell {shares} of '{}': this selection holds {owned}.",
+                ticker.trim()
+            )));
+        }
+        let valued = self.value().await?;
+        let mut left = shares;
+        let mut proceeds: Vec<(String, f64)> = Vec::new();
+        for &at in &lots {
+            let position = &mut self.items[at].position;
+            let take = left.min(position.quantity.max(0.0));
+            if take <= 0.0 {
+                continue;
+            }
+            let lot = valued
+                .positions
+                .iter()
+                .find(|p| p.position_id == position.position_id);
+            let Some(value) = lot.and_then(|p| p.reporting_market_value) else {
+                return Err(ApiError::unprocessable(format!(
+                    "No price or FX rate is available for '{}'.",
+                    position.ticker
+                )));
+            };
+            let part = take / position.quantity;
+            let price_ratio = match (price_local, lot.and_then(|p| p.current_price_local)) {
+                (Some(px), Some(market)) if market > 0.0 => px / market,
+                _ => 1.0,
+            };
+            proceeds.push((position.currency.clone(), value * part * price_ratio));
+            position.quantity -= take;
+            if let Some(total) = position.manual_market_value.as_mut() {
+                *total *= 1.0 - part;
+            }
+            left -= take;
+        }
+        for &at in lots.iter().rev() {
+            if self.items[at].position.quantity.abs() <= 1e-12 {
+                self.items.remove(at);
+            }
+        }
+        for (ccy, amount) in proceeds {
+            self.settle(&ccy, amount).await?;
+        }
+        Ok(())
+    }
+
+    async fn weights_to_shares(
+        &mut self,
+        before: &PortfolioValuationResponse,
+    ) -> std::result::Result<(), ApiError> {
+        let all_weights = !self.items.is_empty()
+            && self
+                .items
+                .iter()
+                .all(|c| c.position.input_mode == PositionInputMode::Weight);
+        if !all_weights {
+            return Ok(());
+        }
+        let mut units = Vec::with_capacity(self.items.len());
+        for ctx in &self.items {
+            let mut unit = simulated_position(&ctx.position.ticker, 1.0);
+            unit.position_id = ctx.position.position_id.clone();
+            units.push(Self::context(unit));
+        }
+        let priced = self.value_items(&units).await?;
+        for (ctx, unit) in self.items.iter_mut().zip(units) {
+            let find = |val: &PortfolioValuationResponse| {
+                val.positions
+                    .iter()
+                    .find(|p| p.position_id == ctx.position.position_id)
+                    .and_then(|p| p.reporting_market_value)
+            };
+            let (Some(value), Some(unit_value)) =
+                (find(before), find(&priced).filter(|v| *v > 0.0))
+            else {
+                return Err(ApiError::unprocessable(format!(
+                    "No price or FX rate is available for '{}'.",
+                    ctx.position.ticker
+                )));
+            };
+            let unit = unit.position;
+            ctx.position.quantity = value / unit_value;
+            ctx.position.input_mode = unit.input_mode;
+            ctx.position.currency = unit.currency;
+            ctx.position.asset_class = unit.asset_class;
+            ctx.position.valuation_method = unit.valuation_method;
+            ctx.position.unit_multiplier = unit.unit_multiplier;
+        }
+        Ok(())
+    }
+
+    /// Resize every lot of `ticker` so together they are worth `target`, opening the
+    /// position when it is not held. The difference is settled in cash.
+    async fn set_value(&mut self, ticker: &str, target: f64) -> std::result::Result<(), ApiError> {
+        let lots = self.lots(ticker);
+        let held: f64 = if lots.is_empty() {
+            0.0
+        } else {
+            let valued = self.value().await?;
+            lots.iter()
+                .filter_map(|&at| {
+                    let id = &self.items[at].position.position_id;
+                    valued
+                        .positions
+                        .iter()
+                        .find(|p| &p.position_id == id)
+                        .and_then(|p| p.reporting_market_value)
+                })
+                .sum()
+        };
+        if target == 0.0 && held.abs() <= 1e-9 {
+            return Ok(());
+        }
+        let traded_in = match lots.first() {
+            Some(&at) => self.items[at].position.currency.clone(),
+            None => simulated_position(ticker, 1.0).currency,
+        };
+        if held.abs() > 1e-9 {
+            let scale = target / held;
+            for at in lots {
+                let position = &mut self.items[at].position;
+                position.quantity *= scale;
+                if let Some(total) = position.manual_market_value.as_mut() {
+                    *total *= scale;
+                }
+            }
+            return self.settle(&traded_in, held - target).await;
+        }
+        let position = match lots.first() {
+            Some(&at) => self.items[at].position.clone(),
+            None => simulated_position(ticker, 1.0),
+        };
+        let quantity = target / self.unit_value(position.clone()).await?;
+        match lots.first() {
+            Some(&at) => self.items[at].position.quantity = quantity,
+            None => self.push(PositionRecord {
+                quantity,
+                ..position
+            }),
+        }
+        self.settle(&traded_in, -target).await
+    }
+
+    fn is_traded(position: &PositionRecord) -> bool {
+        !position.is_liability
+            && position.asset_class != AssetClass::Liability
+            && !position.asset_class.is_cash_like()
+            && !position.ticker.trim().is_empty()
+    }
+
+    /// Make the traded holdings match `weights`, measured against those holdings plus cash.
+    /// Anything not listed is sold, and what the weights leave over stays in cash.
+    async fn rebalance(
+        &mut self,
+        weights: &IndexMap<String, f64>,
+    ) -> std::result::Result<(), ApiError> {
+        let valued = self.value().await?;
+        let base: f64 = self
+            .items
+            .iter()
+            .filter(|c| Self::is_traded(&c.position) || c.position.asset_class == AssetClass::Cash)
+            .filter_map(|c| {
+                valued
+                    .positions
+                    .iter()
+                    .find(|p| p.position_id == c.position.position_id)
+                    .and_then(|p| p.reporting_market_value)
+            })
+            .sum();
+        let listed = |ticker: &str| {
+            weights
+                .keys()
+                .any(|k| k.trim().eq_ignore_ascii_case(ticker.trim()))
+        };
+        let dropped: BTreeSet<String> = self
+            .items
+            .iter()
+            .filter(|c| Self::is_traded(&c.position) && !listed(&c.position.ticker))
+            .map(|c| c.position.ticker.trim().to_ascii_uppercase())
+            .collect();
+        for ticker in dropped {
+            self.set_value(&ticker, 0.0).await?;
+        }
+        for (ticker, &weight) in weights {
+            if !ticker.trim().eq_ignore_ascii_case(CASH_TICKER) {
+                self.set_value(ticker, base * weight).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub async fn simulate_what_if_actions(
@@ -3437,11 +4012,34 @@ pub async fn simulate_what_if_actions(
     selector: &UnifiedPortfolioSelector,
     actions: &[WhatIfAction],
 ) -> std::result::Result<WhatIfSimulationResponse, ApiError> {
+    actions.iter().try_for_each(check_what_if_action)?;
     let (resolved, before) = evaluate_selector_mtm(state, selector, HashMap::new()).await?;
-    let mut sim_items = resolved.items.clone();
-    let mut manual_fx: HashMap<String, f64> = HashMap::new();
+    let instruments = state
+        .store
+        .list_instruments()
+        .await
+        .map_err(map_store_error)?;
+    let mut sim = WhatIfBook {
+        state,
+        instruments,
+        opts: MtmOptions {
+            reporting_currency: before.reporting_currency.clone(),
+            as_of_date: resolve_effective_market_date(
+                resolved.as_of_date.unwrap_or_else(latest_market_date),
+                latest_market_date(),
+            ),
+            scope_label: format!("{} (What-If)", before.scope_label),
+            scope_kind: "what_if".to_string(),
+            include_proxies: resolved.include_proxies,
+            hypothetical_nav_reporting: resolved.hypothetical_nav_reporting,
+            requested_as_of_date: resolved.as_of_date,
+            holdings_basis: Some("what_if_simulation".to_string()),
+            ..MtmOptions::default()
+        },
+        items: resolved.items.clone(),
+    };
+    sim.weights_to_shares(&before).await?;
 
-    // Base USD/reporting FX rate from `before`
     let usd_to_rep = before
         .fx_rates_to_reporting
         .get("USD")
@@ -3456,56 +4054,14 @@ pub async fn simulate_what_if_actions(
                 price_local,
                 currency,
             } => {
-                let up = ticker.trim().to_ascii_uppercase();
-                let qty = shares.abs();
-                if let Some(existing) = sim_items
-                    .iter_mut()
-                    .find(|c| c.position.ticker.eq_ignore_ascii_case(&up))
-                {
-                    existing.position.quantity += qty;
-                    if let Some(px) = price_local {
-                        existing.position.manual_price = Some(*px);
-                        existing.position.valuation_method = ValuationMethod::ManualPrice;
-                    }
-                } else {
-                    let ccy = currency
-                        .clone()
-                        .unwrap_or_else(|| nami_data::fx::major_currency(&up).to_string());
-                    let mut p = PositionRecord::from_legacy_entry(
-                        "what_if",
-                        &up,
-                        qty,
-                        PortfolioHoldingsMode::Shares,
-                        None,
-                        Some("Simulated"),
-                        Utc::now(),
-                    );
-                    p.currency = ccy;
-                    if let Some(px) = price_local {
-                        p.manual_price = Some(*px);
-                        p.valuation_method = ValuationMethod::ManualPrice;
-                    }
-                    sim_items.push(PositionContext {
-                        portfolio_id: "what_if".to_string(),
-                        portfolio_name: "Simulated".to_string(),
-                        portfolio_tags: vec!["what-if".to_string()],
-                        position: p,
-                        lineage_note: None,
-                    });
-                }
+                sim.buy(ticker, *shares, *price_local, currency.as_deref())
+                    .await?;
             }
-            WhatIfAction::SellShares { ticker, shares, .. } => {
-                let up = ticker.trim().to_ascii_uppercase();
-                let mut rem = shares.abs();
-                for ctx in &mut sim_items {
-                    if ctx.position.ticker.eq_ignore_ascii_case(&up) && rem > 0.0 {
-                        let take = rem.min(ctx.position.quantity.max(0.0));
-                        ctx.position.quantity = (ctx.position.quantity - take).max(0.0);
-                        rem -= take;
-                    }
-                }
-                sim_items.retain(|c| c.position.quantity.abs() > 1e-12);
-            }
+            WhatIfAction::SellShares {
+                ticker,
+                shares,
+                price_local,
+            } => sim.sell(ticker, *shares, *price_local).await?,
             WhatIfAction::Cashflow {
                 amount_reporting,
                 currency,
@@ -3513,44 +4069,9 @@ pub async fn simulate_what_if_actions(
                 let ccy = currency
                     .as_deref()
                     .unwrap_or(&before.reporting_currency)
+                    .trim()
                     .to_ascii_uppercase();
-                let rate = before
-                    .fx_rates_to_reporting
-                    .get(&ccy)
-                    .copied()
-                    .unwrap_or(1.0);
-                let local_amt = if rate > 0.0 {
-                    *amount_reporting / rate
-                } else {
-                    *amount_reporting
-                };
-                if let Some(cash_ctx) = sim_items.iter_mut().find(|c| {
-                    c.position.asset_class == AssetClass::Cash
-                        && c.position.currency.eq_ignore_ascii_case(&ccy)
-                }) {
-                    cash_ctx.position.quantity += local_amt;
-                } else {
-                    let mut p = PositionRecord::from_legacy_entry(
-                        "what_if",
-                        &format!("CASH:{ccy}"),
-                        local_amt,
-                        PortfolioHoldingsMode::Shares,
-                        None,
-                        Some("Simulated Cash"),
-                        Utc::now(),
-                    );
-                    p.currency = ccy;
-                    p.asset_class = AssetClass::Cash;
-                    p.input_mode = PositionInputMode::MonetaryBalance;
-                    p.valuation_method = ValuationMethod::CashPar;
-                    sim_items.push(PositionContext {
-                        portfolio_id: "what_if".to_string(),
-                        portfolio_name: "Simulated".to_string(),
-                        portfolio_tags: vec!["what-if".to_string()],
-                        position: p,
-                        lineage_note: None,
-                    });
-                }
+                sim.add_cash(&ccy, *amount_reporting).await?;
             }
             WhatIfAction::FxOverride {
                 currency,
@@ -3558,118 +4079,70 @@ pub async fn simulate_what_if_actions(
             } => {
                 if rate_to_reporting.is_finite() && *rate_to_reporting > 0.0 && usd_to_rep > 0.0 {
                     // Convert target `rate_to_reporting` into `usd_per_unit`
-                    manual_fx.insert(
+                    sim.opts.manual_fx_usd_per_unit.insert(
                         currency.trim().to_ascii_uppercase(),
                         *rate_to_reporting / usd_to_rep,
                     );
                 }
             }
             WhatIfAction::PriceShock { ticker, pct_change } => {
-                let up = ticker.trim().to_ascii_uppercase();
-                for ctx in &mut sim_items {
-                    if ctx.position.ticker.eq_ignore_ascii_case(&up) {
-                        if let Some(vp) = before
-                            .positions
-                            .iter()
-                            .find(|p| p.position_id == ctx.position.position_id)
+                let lots = sim.held_lots(ticker)?;
+                let valued = sim.value().await?;
+                for at in lots {
+                    let position = &mut sim.items[at].position;
+                    let Some(vp) = valued
+                        .positions
+                        .iter()
+                        .find(|p| p.position_id == position.position_id)
+                    else {
+                        continue;
+                    };
+                    if let Some(px) = vp.current_price_local {
+                        // A stated price is normally unmodeled, but this is still the same
+                        // holding, so it keeps its own risk.
+                        if position.risk_proxy.is_none()
+                            && position.valuation_method == ValuationMethod::DirectMarket
                         {
-                            if let Some(px) = vp.current_price_local {
-                                ctx.position.manual_price =
-                                    Some((px * (1.0 + pct_change)).max(0.0));
-                                ctx.position.valuation_method = ValuationMethod::ManualPrice;
-                            } else if let Some(mv) = vp.local_market_value {
-                                ctx.position.manual_market_value =
-                                    Some((mv * (1.0 + pct_change)).max(0.0));
-                                ctx.position.valuation_method = ValuationMethod::ManualTotal;
-                            }
+                            position.risk_proxy = Some(RiskProxyConfig {
+                                mode: RiskProxyMode::EtfProxy,
+                                proxy_weights: IndexMap::from([(
+                                    position.ticker.trim().to_ascii_uppercase(),
+                                    1.0,
+                                )]),
+                                ..RiskProxyConfig::default()
+                            });
                         }
+                        let unit_scale = vp
+                            .manual_price_unit
+                            .as_deref()
+                            .map_or(1.0, |unit| nami_data::fx::minor_unit_scale(unit).1);
+                        position.manual_price =
+                            Some((px * (1.0 + pct_change) / unit_scale).max(0.0));
+                        position.valuation_method = ValuationMethod::ManualPrice;
+                    } else if let Some(mv) = vp.local_market_value {
+                        position.manual_market_value = Some((mv * (1.0 + pct_change)).max(0.0));
+                        position.valuation_method = ValuationMethod::ManualTotal;
                     }
                 }
             }
             WhatIfAction::SetWeight { ticker, weight } => {
-                let up = ticker.trim().to_ascii_uppercase();
-                let target_mv_rep = before.nav * weight;
-                if let Some(ctx) = sim_items
-                    .iter_mut()
-                    .find(|c| c.position.ticker.eq_ignore_ascii_case(&up))
-                {
-                    if let Some(vp) = before
-                        .positions
-                        .iter()
-                        .find(|p| p.position_id == ctx.position.position_id)
-                    {
-                        if let (Some(px), Some(fx)) =
-                            (vp.current_price_local, vp.fx_rate_to_reporting)
-                        {
-                            if px > 0.0 && fx > 0.0 {
-                                let unit_m = if vp.unit_multiplier > 0.0 {
-                                    vp.unit_multiplier
-                                } else {
-                                    1.0
-                                };
-                                ctx.position.quantity = target_mv_rep / ((px * unit_m) * fx);
-                            }
-                        }
-                    }
-                }
+                let nav = sim.value().await?.nav;
+                sim.set_value(ticker, nav * weight).await?;
             }
             WhatIfAction::RebalanceToTarget { target_weights } => {
-                for (tk, &tw) in target_weights {
-                    let target_mv_rep = before.nav * tw;
-                    if let Some(ctx) = sim_items
-                        .iter_mut()
-                        .find(|c| c.position.ticker.eq_ignore_ascii_case(tk))
-                    {
-                        if let Some(vp) = before
-                            .positions
-                            .iter()
-                            .find(|p| p.position_id == ctx.position.position_id)
-                        {
-                            if let (Some(px), Some(fx)) =
-                                (vp.current_price_local, vp.fx_rate_to_reporting)
-                            {
-                                if px > 0.0 && fx > 0.0 {
-                                    let unit_m = if vp.unit_multiplier > 0.0 {
-                                        vp.unit_multiplier
-                                    } else {
-                                        1.0
-                                    };
-                                    ctx.position.quantity = target_mv_rep / ((px * unit_m) * fx);
-                                }
-                            }
-                        }
-                    }
-                }
+                sim.rebalance(target_weights).await?;
             }
         }
     }
-
-    let custom_instruments = state
-        .store
-        .list_instruments()
-        .await
-        .map_err(map_store_error)?;
-    let opts = MtmOptions {
-        reporting_currency: before.reporting_currency.clone(),
-        as_of_date: resolved.as_of_date.unwrap_or_else(latest_market_date),
-        scope_label: format!("{} (What-If)", before.scope_label),
-        scope_kind: "what_if".to_string(),
-        include_proxies: resolved.include_proxies,
-        hypothetical_nav_reporting: resolved.hypothetical_nav_reporting,
-        manual_fx_usd_per_unit: manual_fx,
-        requested_as_of_date: resolved.as_of_date,
-        holdings_basis: Some("what_if_simulation".to_string()),
-        ..MtmOptions::default()
-    };
-    let after = evaluate_positions_mtm(
-        &sim_items,
-        &custom_instruments,
-        &[],
-        state.deps.market.as_ref(),
-        &opts,
-    )
-    .await
-    .map_err(map_free_engine_error)?;
+    let after = sim.value().await?;
+    let mut notes = Vec::new();
+    if after.cash_balance < -0.005 && after.cash_balance < before.cash_balance {
+        notes.push(format!(
+            "These trades need {:.2} {} more cash than the selection holds. The result shows it as borrowed cash; add a cashflow to pay it in instead.",
+            before.cash_balance.min(0.0) - after.cash_balance,
+            before.reporting_currency
+        ));
+    }
 
     // Optional fast risk & stress before/after comparison when risk-modeled holdings exist.
     let (risk_before_vol, worst_stress_before) =
@@ -3739,6 +4212,7 @@ pub async fn simulate_what_if_actions(
         worst_stress_before,
         worst_stress_after,
         applied_actions: actions.len(),
+        notes,
     })
 }
 
@@ -3791,13 +4265,7 @@ pub async fn run_portfolio_reconciliation(
     let mut parse_warnings: Vec<String> = Vec::new();
     if let Some(ref raw) = input.raw_text {
         if !raw.trim().is_empty() {
-            let default_ccy = rec.reporting_currency.as_deref().unwrap_or("");
-            let (parsed, warns) = parse_delimited_import(
-                raw,
-                input.provider,
-                default_ccy,
-                rec.account.as_deref().or(Some(rec.name.as_str())),
-            );
+            let (parsed, warns) = parse_delimited_import(raw, input.provider, "", None);
             parse_warnings.extend(warns);
             candidates.extend(parsed);
         }
@@ -3820,9 +4288,13 @@ pub async fn run_portfolio_reconciliation(
         &existing_positions,
         &candidates,
         &custom_instruments,
-        input.provider,
-        input.mark_missing_removed,
-        input.dry_run,
+        ReconcileOptions {
+            provider: input.provider,
+            remove_missing: input.mark_missing_removed,
+            dry_run: input.dry_run,
+            default_account: rec.account.as_deref().or(Some(rec.name.as_str())),
+            default_currency: rec.reporting_currency.as_deref(),
+        },
     );
     if !parse_warnings.is_empty() {
         report.warnings.splice(0..0, parse_warnings);
@@ -4448,6 +4920,7 @@ async fn plan_household_migration(
             portfolio_tags: Vec::new(),
             position: pos.clone(),
             lineage_note: None,
+            units_recorded_on: None,
         })
         .collect();
     let unique_items: Vec<PositionContext> = extracted_unique_positions
@@ -4458,6 +4931,7 @@ async fn plan_household_migration(
             portfolio_tags: Vec::new(),
             position: pos.clone(),
             lineage_note: None,
+            units_recorded_on: None,
         })
         .collect();
     let mut naive_items = source_items.clone();
@@ -4469,6 +4943,7 @@ async fn plan_household_migration(
                 portfolio_tags: snap.tags.clone(),
                 position: pos,
                 lineage_note: None,
+                units_recorded_on: None,
             });
         }
     }

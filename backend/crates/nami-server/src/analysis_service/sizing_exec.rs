@@ -107,10 +107,15 @@ pub(crate) fn register_sizing_preview_from_comparison(
         .map(|o| o.predicted_effects_by_parent.clone())
         .unwrap_or_default();
 
-    let mut stored_req = sizing_req.clone();
+    // The solver's echo has every amount in `ps.currency`, like the size stored below, and keeps an
+    // increment only when the request had one.
+    let mut stored_req = ps
+        .active_request
+        .as_deref()
+        .cloned()
+        .unwrap_or_else(|| sizing_req.clone());
     stored_req.preview_size = Some(active_pt.size_value);
     stored_req.size_unit = active_pt.size_unit.clone();
-    stored_req.increment = Some(ps.increment);
     stored_req.direction = Some(ps.direction.clone());
     stored_req.preview_id = Some(preview_id.clone());
     stored_req.client_tab_id = client_tab_id.map(str::to_string);
@@ -270,7 +275,6 @@ pub(super) fn build_hypothetical_child_positions_and_payload(
         // 1. Apply per-account equity leg deltas strictly by (position_id/account, instrument_id)
         //    and scale `manual_market_value` proportionally so marks never go stale.
         if !rec.account_legs.is_empty() {
-            let mut matched_leg_indices: Vec<bool> = vec![false; rec.account_legs.len()];
             let pos_acct_matches_leg =
                 |pos: &PositionRecord, leg: &nami_core::analysis::SizingAccountLeg| -> bool {
                     if pos.position_id.eq_ignore_ascii_case(&leg.account_id) {
@@ -289,55 +293,76 @@ pub(super) fn build_hypothetical_child_positions_and_payload(
                     }
                 };
 
-            for pos in &mut updated_positions {
+            // Positions behind each leg: one, or several lots of one account.
+            let mut lots_by_leg: Vec<Vec<usize>> = vec![Vec::new(); rec.account_legs.len()];
+            for (pi, pos) in updated_positions.iter().enumerate() {
                 if !pos.ticker.eq_ignore_ascii_case(&rec.ticker) {
                     continue;
                 }
-                let candidates: Vec<usize> = rec
+                let same_wrapper = |leg: &nami_core::analysis::SizingAccountLeg| {
+                    pos.tax_wrapper.as_deref().map(str::to_ascii_lowercase)
+                        == leg.tax_wrapper.as_deref().map(str::to_ascii_lowercase)
+                };
+                let candidates: Vec<(usize, &nami_core::analysis::SizingAccountLeg)> = rec
                     .account_legs
                     .iter()
                     .enumerate()
-                    .filter(|(i, leg)| {
-                        !matched_leg_indices[*i]
-                            && pos_inst_compatible(pos, leg)
-                            && pos_acct_matches_leg(pos, leg)
+                    .filter(|(_, leg)| {
+                        pos_inst_compatible(pos, leg) && pos_acct_matches_leg(pos, leg)
                     })
-                    .map(|(i, _)| i)
                     .collect();
-
-                let chosen_idx = if candidates.len() == 1 {
-                    Some(candidates[0])
-                } else if candidates.len() > 1 {
-                    let refined: Vec<usize> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|&i| {
-                            let leg = &rec.account_legs[i];
-                            let wrapper_ok =
-                                match (pos.tax_wrapper.as_deref(), leg.tax_wrapper.as_deref()) {
-                                    (Some(pw), Some(lw)) => pw.eq_ignore_ascii_case(lw),
-                                    _ => true,
-                                };
-                            wrapper_ok && (pos.quantity - leg.starting_shares).abs() < 1e-6
-                        })
-                        .collect();
-                    if refined.len() == 1 {
-                        Some(refined[0])
-                    } else {
+                let only = |matches: &dyn Fn(&nami_core::analysis::SizingAccountLeg) -> bool| {
+                    let mut hits = candidates.iter().filter(|(_, leg)| matches(leg));
+                    hits.next().filter(|_| hits.next().is_none())
+                };
+                let chosen = only(&|_| true).or_else(|| only(&same_wrapper)).or_else(|| {
+                    only(&|leg| {
+                        (same_wrapper(leg)
+                            || pos.tax_wrapper.is_none()
+                            || leg.tax_wrapper.is_none())
+                            && (pos.quantity - leg.starting_shares).abs() < 1e-6
+                    })
+                });
+                match chosen {
+                    Some((li, _)) => lots_by_leg[*li].push(pi),
+                    None if candidates.is_empty() => {}
+                    None => {
                         return Err(ApiError::unprocessable(format!(
                             "Ambiguous account leg match for position '{}' ({}) in account {:?}; refusing to guess (0 runs created).",
                             pos.position_id, pos.ticker, pos.account
                         )));
                     }
-                } else {
-                    None
-                };
+                }
+            }
 
-                if let Some(li) = chosen_idx {
-                    matched_leg_indices[li] = true;
-                    let leg = &rec.account_legs[li];
+            for (leg, lots) in rec.account_legs.iter().zip(&lots_by_leg) {
+                let mut to_trade = leg.ending_shares.max(0.0) - leg.starting_shares;
+                if let [only_lot] = lots[..] {
+                    to_trade = leg.ending_shares.max(0.0) - updated_positions[only_lot].quantity;
+                } else if !lots.is_empty() {
+                    let held: f64 = lots.iter().map(|&pi| updated_positions[pi].quantity).sum();
+                    if (held - leg.starting_shares).abs() > 1e-6 {
+                        return Err(ApiError::unprocessable(format!(
+                            "Account '{}' holds {held} shares of '{}' in {} lots, not the {} in the preview (0 runs created).",
+                            leg.account_label,
+                            rec.ticker,
+                            lots.len(),
+                            leg.starting_shares
+                        )));
+                    }
+                }
+                for &pi in lots {
+                    let pos = &mut updated_positions[pi];
                     let old_qty = pos.quantity;
-                    let new_qty = leg.ending_shares.max(0.0);
+                    let sellable = if lots.len() == 1 {
+                        old_qty
+                    } else {
+                        let locked = parse_note_f64_service(&pos.notes, "locked_shares=");
+                        old_qty - locked.unwrap_or(0.0).clamp(0.0, old_qty.max(0.0))
+                    };
+                    let traded = to_trade.max(-sellable);
+                    to_trade -= traded;
+                    let new_qty = old_qty + traded;
                     pos.quantity = new_qty;
                     if let Some(mmv) = pos.manual_market_value {
                         if old_qty > 1e-12 {
@@ -353,21 +378,27 @@ pub(super) fn build_hypothetical_child_positions_and_payload(
                         }
                     }
                     pos.updated_at = Utc::now();
-                    if leg.used {
+                    if leg.used && (lots.len() == 1 || traded.abs() > 1e-12) {
                         affected_equity_pos_ids.insert(pos.position_id.clone());
                     }
+                }
+                if !lots.is_empty() && to_trade.abs() > 1e-6 {
+                    return Err(ApiError::unprocessable(format!(
+                        "The unlocked lots of '{}' in account '{}' cannot supply the previewed trade (0 runs created).",
+                        rec.ticker, leg.account_label
+                    )));
                 }
             }
 
             let any_tk_pos = updated_positions
                 .iter()
                 .any(|p| p.ticker.eq_ignore_ascii_case(&rec.ticker));
-            let any_leg_matched = matched_leg_indices.iter().any(|&m| m);
+            let any_leg_matched = lots_by_leg.iter().any(|lots| !lots.is_empty());
             let explicit_override_accounts =
                 !rec.sizing_request.account_constraints.is_empty() && !any_leg_matched;
             if any_tk_pos && !explicit_override_accounts {
-                for (i, leg) in rec.account_legs.iter().enumerate() {
-                    if !matched_leg_indices[i] {
+                for (leg, lots) in rec.account_legs.iter().zip(&lots_by_leg) {
+                    if lots.is_empty() {
                         return Err(ApiError::unprocessable(format!(
                             "Unmatched account leg '{}' ({}) could not be bound to a parent position by account+instrument identity (0 runs created).",
                             leg.account_label, rec.ticker

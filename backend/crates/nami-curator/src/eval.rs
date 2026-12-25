@@ -5,9 +5,10 @@
 //! harnesses so engine accuracy and shock-completion calibration are measured on the exact
 //! compiled production code with zero look-ahead bias.
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
-use chrono::Duration;
+use chrono::{Duration, NaiveDate};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -15,12 +16,16 @@ use nami_core::errors::{NamiError, Result};
 use nami_core::events::{load_events, HistoricalEvent};
 use nami_core::hashing::default_regression_spec;
 use nami_core::matrix::TimeSeriesMatrix;
-use nami_core::portfolio::{sample_portfolios, Portfolio};
+use nami_core::portfolio::{is_usd_cash_ticker, sample_portfolios, Portfolio};
 use nami_core::traits::MarketDataProvider;
-use nami_core::universe::{factor_names, factor_universe_version};
-use nami_core::NAMI_ENGINE_VERSION;
+use nami_core::universe::{
+    factor_names, factor_unit_for_column, factor_universe_version, FactorReturnUnit,
+};
+use nami_core::{DEFAULT_RIDGE_ALPHA, MIN_REGRESSION_WEEKS, NAMI_ENGINE_VERSION};
+use nami_data::fx::major_currency;
 use nami_data::{
     convert_weekly_returns_to_usd, fetch_event_returns, fetch_factor_returns_with_history,
+    fetch_fx_to_usd, resolve_quote_units,
 };
 use nami_math::completion::{
     classify_plausibility_student_t, complete_shocks_at_horizon, fit_equity_relative_basis,
@@ -30,8 +35,6 @@ use nami_math::regression::estimate_betas_stats_and_residuals_tiered;
 use nami_math::shocks::portfolio_pnl;
 
 pub const DEFAULT_EVAL_LOOKBACK_WEEKS: usize = 156;
-pub const DEFAULT_EVAL_RIDGE_ALPHA: f64 = 2.0;
-pub const DEFAULT_EVAL_MIN_OBS: usize = 20;
 pub const DEFAULT_EVAL_ANCHORS: &[&str] = &["SPY", "TNX", "VIX"];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +52,7 @@ impl Default for EngineReplayArgs {
             event_ids: Vec::new(),
             portfolio_keys: Vec::new(),
             lookback_weeks: DEFAULT_EVAL_LOOKBACK_WEEKS,
-            ridge_alpha: DEFAULT_EVAL_RIDGE_ALPHA,
+            ridge_alpha: DEFAULT_RIDGE_ALPHA,
             json: false,
         }
     }
@@ -87,7 +90,7 @@ pub enum EvalCommand {
 pub fn eval_usage_text() -> &'static str {
     "nami-eval — LLM-free ($0) empirical evaluation harness for nami-math (ridge-rel-v4)\n\n\
      USAGE:\n\
-       nami-eval engine-replay [--events ID1,ID2] [--portfolios KEY1,KEY2] [--lookback-weeks 156] [--ridge-alpha 2.0] [--json]\n\
+       nami-eval engine-replay [--events ID1,ID2] [--portfolios KEY1,KEY2] [--lookback-weeks 156] [--ridge-alpha 0.1] [--json]\n\
        nami-eval completion-study [--events ID1,ID2] [--anchors SPY,TNX,VIX] [--lookback-weeks 156] [--json]\n\
        nami-eval --help\n"
 }
@@ -144,9 +147,9 @@ pub fn parse_eval_cli_args(args: &[String]) -> Result<EvalCommand> {
                         cfg.lookback_weeks = val.parse::<usize>().map_err(|_| {
                             NamiError::Validation(format!("Invalid --lookback-weeks '{val}'"))
                         })?;
-                        if cfg.lookback_weeks < DEFAULT_EVAL_MIN_OBS {
+                        if cfg.lookback_weeks < MIN_REGRESSION_WEEKS {
                             return Err(NamiError::Validation(format!(
-                                "--lookback-weeks must be >= {DEFAULT_EVAL_MIN_OBS}"
+                                "--lookback-weeks must be >= {MIN_REGRESSION_WEEKS}"
                             )));
                         }
                         i += 2;
@@ -217,9 +220,9 @@ pub fn parse_eval_cli_args(args: &[String]) -> Result<EvalCommand> {
                         cfg.lookback_weeks = val.parse::<usize>().map_err(|_| {
                             NamiError::Validation(format!("Invalid --lookback-weeks '{val}'"))
                         })?;
-                        if cfg.lookback_weeks < DEFAULT_EVAL_MIN_OBS {
+                        if cfg.lookback_weeks < MIN_REGRESSION_WEEKS {
                             return Err(NamiError::Validation(format!(
-                                "--lookback-weeks must be >= {DEFAULT_EVAL_MIN_OBS}"
+                                "--lookback-weeks must be >= {MIN_REGRESSION_WEEKS}"
                             )));
                         }
                         i += 2;
@@ -264,10 +267,11 @@ pub struct EngineReplayReport {
     pub ridge_alpha: f64,
     pub evaluated_pairs: usize,
     pub skipped_pairs: usize,
-    pub mae: f64,
-    pub rmse: f64,
-    pub directional_accuracy: f64,
-    pub mean_r_squared: f64,
+    /// `None` when no pair could be evaluated.
+    pub mae: Option<f64>,
+    pub rmse: Option<f64>,
+    pub directional_accuracy: Option<f64>,
+    pub mean_r_squared: Option<f64>,
     pub rows: Vec<EngineReplayRow>,
     pub skipped_reasons: Vec<String>,
 }
@@ -302,12 +306,33 @@ pub struct CompletionStudyReport {
     pub anchors_requested: Vec<String>,
     pub evaluated_events: usize,
     pub skipped_events: usize,
-    pub overall_mae: f64,
-    pub overall_rmse: f64,
-    pub overall_directional_accuracy: f64,
+    /// Pooled over the factors measured as returns; the yield factor is only in `by_factor`,
+    /// because its error is in yield points. `None` when nothing could be evaluated.
+    pub overall_mae: Option<f64>,
+    pub overall_rmse: Option<f64>,
+    pub overall_directional_accuracy: Option<f64>,
     pub events: Vec<CompletionEventRow>,
     pub by_factor: Vec<CompletionFactorSummary>,
     pub skipped_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ErrorSummary {
+    mae: f64,
+    rmse: f64,
+    directional_accuracy: f64,
+}
+
+impl ErrorSummary {
+    /// Summary of `(error, sign matched)` pairs; `None` when there are none.
+    fn of(errors: &[(f64, bool)]) -> Option<Self> {
+        let n = errors.len() as f64;
+        (!errors.is_empty()).then(|| Self {
+            mae: errors.iter().map(|(e, _)| e.abs()).sum::<f64>() / n,
+            rmse: (errors.iter().map(|(e, _)| e * e).sum::<f64>() / n).sqrt(),
+            directional_accuracy: errors.iter().filter(|(_, ok)| *ok).count() as f64 / n,
+        })
+    }
 }
 
 fn select_events<'a>(
@@ -374,22 +399,45 @@ fn weekly_simple_returns_from_prices(prices: &TimeSeriesMatrix) -> TimeSeriesMat
     .dropna_all_cols()
 }
 
-fn cumulative_return_from_daily(prices: &TimeSeriesMatrix, col: usize) -> Option<f64> {
-    let mut first = None;
-    let mut last = None;
-    for row in &prices.rows {
-        let v = row[col];
-        if v.is_finite() && v > 0.0 {
-            if first.is_none() {
-                first = Some(v);
-            }
-            last = Some(v);
+/// Realized USD return of `portfolio` between each holding's first and last close in `prices`.
+/// The engine predicts in USD, so a local return is compounded with the FX move over the same
+/// dates. Fails when a close or an FX rate is missing.
+async fn realized_usd_return(
+    portfolio: &Portfolio,
+    prices: &TimeSeriesMatrix,
+    market: &dyn MarketDataProvider,
+) -> Result<f64> {
+    let quote_units = resolve_quote_units(&portfolio.tickers(), market).await?;
+    let mut usd_rates: HashMap<(String, NaiveDate), f64> = HashMap::new();
+    let mut realized = 0.0_f64;
+    for (ticker, weight) in &portfolio.holdings {
+        if is_usd_cash_ticker(ticker) {
+            continue;
         }
+        let mut closes = prices
+            .col_values(ticker)
+            .into_iter()
+            .flatten()
+            .zip(&prices.dates)
+            .filter(|(p, _)| p.is_finite() && *p > 0.0);
+        let first = closes.next();
+        let last = closes.last().or(first);
+        let (Some((p0, d0)), Some((p1, d1))) = (first, last) else {
+            return Err(NamiError::MarkingUnavailable(format!(
+                "no realized closes for {ticker}"
+            )));
+        };
+        let currency = major_currency(&quote_units[ticker]).to_string();
+        for date in [d0, d1] {
+            if let Entry::Vacant(rate) = usd_rates.entry((currency.clone(), *date)) {
+                let fx = fetch_fx_to_usd(std::slice::from_ref(&currency), *date, market).await?;
+                rate.insert(fx[&currency].0);
+            }
+        }
+        let fx_move = usd_rates[&(currency.clone(), *d1)] / usd_rates[&(currency.clone(), *d0)];
+        realized += weight * ((p1 / p0) * fx_move - 1.0);
     }
-    match (first, last) {
-        (Some(p0), Some(p1)) if p0 > 0.0 => Some((p1 / p0) - 1.0),
-        _ => None,
-    }
+    Ok(realized)
 }
 
 /// Evaluate out-of-sample `ridge-rel-v4` engine accuracy on historical crisis episodes.
@@ -416,7 +464,7 @@ pub async fn run_engine_replay(
             market,
             args.lookback_weeks,
             Some(pre_event_end),
-            DEFAULT_EVAL_MIN_OBS,
+            MIN_REGRESSION_WEEKS,
         )
         .await
         {
@@ -431,7 +479,7 @@ pub async fn run_engine_replay(
                 continue;
             }
         };
-        if factor_returns_abs.n_rows() < DEFAULT_EVAL_MIN_OBS || factor_returns_abs.n_cols() == 0 {
+        if factor_returns_abs.n_rows() < MIN_REGRESSION_WEEKS || factor_returns_abs.n_cols() == 0 {
             for (pk, _) in &portfolios {
                 skipped_reasons.push(format!(
                     "{}/{pk}: insufficient pre-event factor history ({} rows)",
@@ -504,7 +552,7 @@ pub async fn run_engine_replay(
                 &usd_rets,
                 &factor_returns_rel,
                 args.ridge_alpha,
-                DEFAULT_EVAL_MIN_OBS,
+                MIN_REGRESSION_WEEKS,
             ) {
                 Ok(v) => v,
                 Err(e) => {
@@ -541,32 +589,14 @@ pub async fn run_engine_replay(
                     continue;
                 }
             };
-            let mut realized = 0.0_f64;
-            let mut covered_weight = 0.0_f64;
-            let mut complete = true;
-            for (tk, &w) in &portfolio.holdings {
-                if nami_core::portfolio::is_usd_cash_ticker(tk) {
-                    covered_weight += w.abs();
+            let realized = match realized_usd_return(portfolio, &ev_prices, market).await {
+                Ok(v) => v,
+                Err(e) => {
+                    skipped_reasons
+                        .push(format!("{}/{pk}: realized return unavailable ({e})", ev.id));
                     continue;
                 }
-                let Some(ci) = ev_prices.col_index(tk) else {
-                    complete = false;
-                    break;
-                };
-                let Some(ret) = cumulative_return_from_daily(&ev_prices, ci) else {
-                    complete = false;
-                    break;
-                };
-                realized += w * ret;
-                covered_weight += w.abs();
-            }
-            if !complete || covered_weight <= 0.0 {
-                skipped_reasons.push(format!(
-                    "{}/{pk}: incomplete realized holding prices",
-                    ev.id
-                ));
-                continue;
-            }
+            };
 
             let mean_r2 = if stats.is_empty() {
                 0.0
@@ -591,17 +621,10 @@ pub async fn run_engine_replay(
         }
     }
 
-    let n = rows.len();
-    let (mae, rmse, dir_acc, mean_r2) = if n == 0 {
-        (0.0, 0.0, 0.0, 0.0)
-    } else {
-        let nf = n as f64;
-        let mae = rows.iter().map(|r| r.abs_error).sum::<f64>() / nf;
-        let rmse = (rows.iter().map(|r| r.error * r.error).sum::<f64>() / nf).sqrt();
-        let dir_acc = rows.iter().filter(|r| r.sign_match).count() as f64 / nf;
-        let mean_r2 = rows.iter().map(|r| r.mean_r_squared).sum::<f64>() / nf;
-        (mae, rmse, dir_acc, mean_r2)
-    };
+    let errors: Vec<(f64, bool)> = rows.iter().map(|r| (r.error, r.sign_match)).collect();
+    let summary = ErrorSummary::of(&errors);
+    let mean_r_squared = (!rows.is_empty())
+        .then(|| rows.iter().map(|r| r.mean_r_squared).sum::<f64>() / rows.len() as f64);
 
     Ok(EngineReplayReport {
         engine_version: NAMI_ENGINE_VERSION.to_string(),
@@ -609,12 +632,12 @@ pub async fn run_engine_replay(
         factor_universe_version: factor_universe_version().to_string(),
         lookback_weeks: args.lookback_weeks,
         ridge_alpha: args.ridge_alpha,
-        evaluated_pairs: n,
+        evaluated_pairs: rows.len(),
         skipped_pairs: skipped_reasons.len(),
-        mae,
-        rmse,
-        directional_accuracy: dir_acc,
-        mean_r_squared: mean_r2,
+        mae: summary.map(|s| s.mae),
+        rmse: summary.map(|s| s.rmse),
+        directional_accuracy: summary.map(|s| s.directional_accuracy),
+        mean_r_squared,
         rows,
         skipped_reasons,
     })
@@ -640,7 +663,7 @@ pub async fn run_completion_study(
             market,
             args.lookback_weeks,
             Some(pre_event_end),
-            DEFAULT_EVAL_MIN_OBS,
+            MIN_REGRESSION_WEEKS,
         )
         .await
         {
@@ -693,7 +716,13 @@ pub async fn run_completion_study(
                 continue;
             }
         };
-        let maha = mahalanobis_distance(&cov_1w, &anchors, horizon_weeks).unwrap_or(0.0);
+        let maha = match mahalanobis_distance(&cov_1w, &anchors, horizon_weeks) {
+            Ok(v) => v,
+            Err(e) => {
+                skipped_reasons.push(format!("{}: plausibility check failed ({e})", ev.id));
+                continue;
+            }
+        };
         let (_, band) = classify_plausibility_student_t(maha, anchors.len(), DEFAULT_STUDENT_T_NU);
 
         let mut ev_errs = Vec::new();
@@ -705,8 +734,10 @@ pub async fn run_completion_study(
                 if pred.is_finite() {
                     let err = pred - actual;
                     let sign_ok = (pred >= 0.0 && actual >= 0.0) || (pred < 0.0 && actual < 0.0);
-                    ev_errs.push((err, sign_ok));
-                    all_errs.push((err, sign_ok));
+                    if factor_unit_for_column(fname) != FactorReturnUnit::YieldChange {
+                        ev_errs.push((err, sign_ok));
+                        all_errs.push((err, sign_ok));
+                    }
                     per_factor_errs
                         .entry(fname.clone())
                         .or_default()
@@ -714,49 +745,35 @@ pub async fn run_completion_study(
                 }
             }
         }
-        if ev_errs.is_empty() {
+        let Some(summary) = ErrorSummary::of(&ev_errs) else {
             skipped_reasons.push(format!("{}: no non-anchor factors to evaluate", ev.id));
             continue;
-        }
-        let nf = ev_errs.len() as f64;
-        let mae = ev_errs.iter().map(|(e, _)| e.abs()).sum::<f64>() / nf;
-        let rmse = (ev_errs.iter().map(|(e, _)| e * e).sum::<f64>() / nf).sqrt();
-        let dir_acc = ev_errs.iter().filter(|(_, s)| *s).count() as f64 / nf;
+        };
         event_rows.push(CompletionEventRow {
             event_id: ev.id.clone(),
             horizon_weeks,
             anchors_used: anchors.keys().cloned().collect(),
             evaluated_factors: ev_errs.len(),
-            mae,
-            rmse,
-            directional_accuracy: dir_acc,
+            mae: summary.mae,
+            rmse: summary.rmse,
+            directional_accuracy: summary.directional_accuracy,
             mahalanobis_distance: maha,
             plausibility_band: format!("{band:?}").to_ascii_lowercase(),
         });
     }
 
-    let (overall_mae, overall_rmse, overall_dir) = if all_errs.is_empty() {
-        (0.0, 0.0, 0.0)
-    } else {
-        let nf = all_errs.len() as f64;
-        (
-            all_errs.iter().map(|(e, _)| e.abs()).sum::<f64>() / nf,
-            (all_errs.iter().map(|(e, _)| e * e).sum::<f64>() / nf).sqrt(),
-            all_errs.iter().filter(|(_, s)| *s).count() as f64 / nf,
-        )
-    };
-
+    let overall = ErrorSummary::of(&all_errs);
     let by_factor: Vec<CompletionFactorSummary> = per_factor_errs
         .into_iter()
-        .map(|(factor, errs)| {
-            let nf = errs.len() as f64;
-            CompletionFactorSummary {
+        .filter_map(|(factor, errs)| {
+            let summary = ErrorSummary::of(&errs)?;
+            Some(CompletionFactorSummary {
                 factor,
                 count: errs.len(),
-                mae: errs.iter().map(|(e, _)| e.abs()).sum::<f64>() / nf,
-                rmse: (errs.iter().map(|(e, _)| e * e).sum::<f64>() / nf).sqrt(),
-                directional_accuracy: errs.iter().filter(|(_, s)| *s).count() as f64 / nf,
-            }
+                mae: summary.mae,
+                rmse: summary.rmse,
+                directional_accuracy: summary.directional_accuracy,
+            })
         })
         .collect();
 
@@ -767,29 +784,43 @@ pub async fn run_completion_study(
         anchors_requested: args.anchor_factors.clone(),
         evaluated_events: event_rows.len(),
         skipped_events: skipped_reasons.len(),
-        overall_mae,
-        overall_rmse,
-        overall_directional_accuracy: overall_dir,
+        overall_mae: overall.map(|s| s.mae),
+        overall_rmse: overall.map(|s| s.rmse),
+        overall_directional_accuracy: overall.map(|s| s.directional_accuracy),
         events: event_rows,
         by_factor,
         skipped_reasons,
     })
 }
 
+fn or_na(value: Option<f64>, format: impl Fn(f64) -> String) -> String {
+    value.map_or_else(|| "n/a".to_string(), format)
+}
+
+fn push_skipped_markdown(out: &mut String, reasons: &[String]) {
+    if reasons.is_empty() {
+        return;
+    }
+    out.push_str("\n## Skipped\n\n");
+    for reason in reasons {
+        out.push_str(&format!("- {reason}\n"));
+    }
+}
+
 pub fn format_engine_replay_markdown(report: &EngineReplayReport) -> String {
     let mut out = format!(
         "# nami-eval Engine Replay ({} / {})\n\n\
-         Evaluated: **{}** pairs (skipped: {}) | MAE: **{:.2}%** | RMSE: **{:.2}%** | Directional Accuracy: **{:.1}%** | Mean R²: **{:.3}**\n\n\
+         Evaluated: **{}** pairs (skipped: {}) | MAE: **{}** | RMSE: **{}** | Directional Accuracy: **{}** | Mean R²: **{}**\n\n\
          | Event | Portfolio | Vintage Factors | Predicted | Realized | Error | Sign |\n\
          | --- | --- | ---: | ---: | ---: | ---: | --- |\n",
         report.engine_version,
         report.regression_spec,
         report.evaluated_pairs,
         report.skipped_pairs,
-        report.mae * 100.0,
-        report.rmse * 100.0,
-        report.directional_accuracy * 100.0,
-        report.mean_r_squared
+        or_na(report.mae, |v| format!("{:.2}%", v * 100.0)),
+        or_na(report.rmse, |v| format!("{:.2}%", v * 100.0)),
+        or_na(report.directional_accuracy, |v| format!("{:.1}%", v * 100.0)),
+        or_na(report.mean_r_squared, |v| format!("{v:.3}"))
     );
     for r in &report.rows {
         out.push_str(&format!(
@@ -803,22 +834,26 @@ pub fn format_engine_replay_markdown(report: &EngineReplayReport) -> String {
             if r.sign_match { "OK" } else { "MISS" }
         ));
     }
+    push_skipped_markdown(&mut out, &report.skipped_reasons);
     out
 }
 
 pub fn format_completion_study_markdown(report: &CompletionStudyReport) -> String {
     let mut out = format!(
         "# nami-eval Completion Study ({} / anchors: {})\n\n\
-         Evaluated: **{}** events (skipped: {}) | Overall MAE: **{:.4}** | RMSE: **{:.4}** | Directional Accuracy: **{:.1}%**\n\n\
+         Evaluated: **{}** events (skipped: {}) | Overall MAE: **{}** | RMSE: **{}** | Directional Accuracy: **{}**\n\n\
          | Event | Horizon (w) | Factors | MAE | RMSE | Dir Acc | Mahalanobis | Band |\n\
          | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n",
         report.engine_version,
         report.anchors_requested.join(", "),
         report.evaluated_events,
         report.skipped_events,
-        report.overall_mae,
-        report.overall_rmse,
-        report.overall_directional_accuracy * 100.0
+        or_na(report.overall_mae, |v| format!("{v:.4}")),
+        or_na(report.overall_rmse, |v| format!("{v:.4}")),
+        or_na(report.overall_directional_accuracy, |v| format!(
+            "{:.1}%",
+            v * 100.0
+        ))
     );
     for r in &report.events {
         out.push_str(&format!(
@@ -833,6 +868,7 @@ pub fn format_completion_study_markdown(report: &CompletionStudyReport) -> Strin
             r.plausibility_band
         ));
     }
+    push_skipped_markdown(&mut out, &report.skipped_reasons);
     out
 }
 
@@ -840,7 +876,6 @@ pub fn format_completion_study_markdown(report: &CompletionStudyReport) -> Strin
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use chrono::NaiveDate;
 
     struct SyntheticEvalMarket;
 
@@ -1009,7 +1044,7 @@ mod tests {
                 event_ids: vec!["covid-crash-2020".into()],
                 portfolio_keys: vec!["us_tech_growth".into()],
                 lookback_weeks: 104,
-                ridge_alpha: DEFAULT_EVAL_RIDGE_ALPHA,
+                ridge_alpha: DEFAULT_RIDGE_ALPHA,
                 json: false,
             },
             &market,
@@ -1036,7 +1071,121 @@ mod tests {
         .expect("completion study succeeds");
         assert_eq!(study.evaluated_events, 1);
         assert!(study.events[0].evaluated_factors >= 20);
-        assert!(study.overall_mae.is_finite());
+        assert!(study.overall_mae.is_some());
         assert!(format_completion_study_markdown(&study).contains("covid-crash-2020"));
+    }
+
+    fn replay_args(event: &str, portfolio: &str) -> EngineReplayArgs {
+        EngineReplayArgs {
+            event_ids: vec![event.into()],
+            portfolio_keys: vec![portfolio.into()],
+            ..EngineReplayArgs::default()
+        }
+    }
+
+    #[test]
+    fn replay_defaults_are_the_production_regression_settings() {
+        let config = nami_core::config::Config::default();
+        assert_eq!(EngineReplayArgs::default().ridge_alpha, config.ridge_alpha);
+        assert!(eval_usage_text().contains(&format!("--ridge-alpha {}", config.ridge_alpha)));
+        let too_short = (MIN_REGRESSION_WEEKS - 1).to_string();
+        let args = ["engine-replay", "--lookback-weeks", &too_short].map(String::from);
+        assert!(parse_eval_cli_args(&args).is_err());
+    }
+
+    #[tokio::test]
+    async fn realized_return_of_a_tokyo_portfolio_is_measured_in_dollars() {
+        let report = run_engine_replay(
+            &replay_args("covid-crash-2020", "japan_equity"),
+            &SyntheticEvalMarket,
+        )
+        .await
+        .unwrap();
+        let event = &load_events().unwrap()["covid-crash-2020"];
+        let base = NaiveDate::from_ymd_opt(2015, 1, 5).unwrap();
+        let price =
+            |ticker: &str, date: NaiveDate| synth_price_at(ticker, (date - base).num_days());
+        let growth = |ticker: &str| price(ticker, event.end_date) / price(ticker, event.start_date);
+        let expected: f64 = sample_portfolios().unwrap()["japan_equity"]
+            .holdings
+            .iter()
+            .map(|(ticker, weight)| weight * (growth(ticker) / growth("USDJPY=X") - 1.0))
+            .sum();
+        assert!(
+            (report.rows[0].realized_pnl - expected).abs() < 1e-12,
+            "{} != {expected}",
+            report.rows[0].realized_pnl
+        );
+    }
+
+    /// Answers every request with an error.
+    struct ClosedMarket;
+
+    #[async_trait]
+    impl MarketDataProvider for ClosedMarket {
+        async fn fetch_weekly_prices(
+            &self,
+            _tickers: &[String],
+            _start: Option<NaiveDate>,
+            _end: Option<NaiveDate>,
+            _lookback_weeks: Option<usize>,
+        ) -> Result<TimeSeriesMatrix> {
+            Err(NamiError::MarkingUnavailable("closed".into()))
+        }
+
+        async fn fetch_daily_prices(
+            &self,
+            _tickers: &[String],
+            _start: Option<NaiveDate>,
+            _end: Option<NaiveDate>,
+            _lookback_days: Option<usize>,
+            _auto_adjust: bool,
+        ) -> Result<TimeSeriesMatrix> {
+            Err(NamiError::MarkingUnavailable("closed".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_evaluated_nothing_reports_no_accuracy_and_says_why() {
+        let replay = run_engine_replay(
+            &replay_args("covid-crash-2020", "us_tech_growth"),
+            &ClosedMarket,
+        )
+        .await
+        .unwrap();
+        assert_eq!((replay.evaluated_pairs, replay.mae), (0, None));
+        let study = run_completion_study(
+            &CompletionStudyArgs {
+                event_ids: vec!["covid-crash-2020".into()],
+                ..CompletionStudyArgs::default()
+            },
+            &ClosedMarket,
+        )
+        .await
+        .unwrap();
+        assert_eq!((study.evaluated_events, study.overall_mae), (0, None));
+        for text in [
+            format_engine_replay_markdown(&replay),
+            format_completion_study_markdown(&study),
+        ] {
+            assert!(text.contains("MAE: **n/a**"), "{text}");
+            assert!(text.contains("closed"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_yield_factor_is_left_out_of_the_pooled_return_errors() {
+        let study = run_completion_study(
+            &CompletionStudyArgs {
+                event_ids: vec!["covid-crash-2020".into()],
+                anchor_factors: vec!["SPY".into()],
+                ..CompletionStudyArgs::default()
+            },
+            &SyntheticEvalMarket,
+        )
+        .await
+        .unwrap();
+        assert!(study.by_factor.iter().any(|f| f.factor == "TNX"));
+        assert_eq!(study.events[0].evaluated_factors, study.by_factor.len() - 1);
     }
 }

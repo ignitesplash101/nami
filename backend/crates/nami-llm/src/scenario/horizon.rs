@@ -485,6 +485,7 @@ pub async fn run_horizon_scenario(
         market_context: market_context.as_ref(),
         language: req.language.as_str(),
     };
+    let betas_handle = betas_handle.stop_if_failed("Horizon beta").await?;
     let (proposal, citations) = model
         .propose_horizon_shocks_with_retry(
             &propose_req,

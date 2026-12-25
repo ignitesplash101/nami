@@ -98,7 +98,7 @@ export function RiskDiagnostics({
     <details
       className={`risk-diagnostics${warnings ? " has-warning" : ""}`}
       role="note"
-      aria-label="Risk diagnostics"
+      aria-label={t("Risk diagnostics")}
       open={warnings > 0}
     >
       <summary>

@@ -1,5 +1,5 @@
 //! Canonical shared service layer for nami's general-purpose Monte Carlo simulation engine
-//! (`nami-mc-v1`), called identically by HTTP (`POST /api/portfolios/monte-carlo`) and
+//! (`nami-mc-v2`), called identically by HTTP (`POST /api/portfolios/monte-carlo`) and
 //! embedded MCP (`run_monte_carlo` / `nami_execute`).
 
 use std::fmt::Write as _;
@@ -26,7 +26,9 @@ use nami_data::mark_book;
 use nami_llm::compute_book_monte_carlo;
 
 use crate::errors::{map_free_engine_error, map_store_error, ApiError};
-use crate::routes::{extract_saved_portfolio_id, resolve_saved_portfolio_as_weights};
+use crate::routes::{
+    extract_saved_portfolio_id, resolve_saved_book_marked, resolve_saved_portfolio_as_weights,
+};
 use crate::state::AppState;
 use crate::wealth_service::{evaluate_selector_mtm, risk_portfolio_from_valuation};
 
@@ -265,10 +267,13 @@ async fn resolve_base_portfolio(
 
     if has_wealth_selector {
         let selector = UnifiedPortfolioSelector {
-            portfolio_id: req
-                .portfolio_id
-                .clone()
-                .or_else(|| req.saved_portfolio_id.clone()),
+            portfolio_id: extract_saved_portfolio_id(
+                req.portfolio_id
+                    .as_deref()
+                    .or(req.saved_portfolio_id.as_deref()),
+                None,
+            )
+            .map(str::to_string),
             group_id: req.group_id.clone(),
             dynamic_group_id: req.dynamic_group_id.clone(),
             portfolio_ids: req.portfolio_ids.clone().unwrap_or_default(),
@@ -287,7 +292,7 @@ async fn resolve_base_portfolio(
             evaluate_selector_mtm(state, &selector, std::collections::HashMap::new()).await?;
         let portfolio =
             risk_portfolio_from_valuation(&val, explicit_bench.or(resolved_sel.benchmark))?;
-        let nav = req.portfolio_nav.unwrap_or_else(|| val.nav.max(100_000.0));
+        let nav = req.portfolio_nav.unwrap_or_else(|| val.modeled_capital());
         let ccy = req_ccy.unwrap_or(val.reporting_currency);
         return Ok((portfolio, nav, ccy));
     }
@@ -300,27 +305,13 @@ async fn resolve_base_portfolio(
         req.portfolio_key.as_deref(),
     );
     if let Some(saved_id) = explicit_saved {
-        let rec = state
-            .store
-            .get_portfolio(saved_id)
-            .await
-            .map_err(map_store_error)?
-            .ok_or_else(|| {
-                ApiError::not_found(format!("Saved portfolio '{saved_id}' not found."))
-            })?;
-        let (mut portfolio, _) = resolve_saved_portfolio_as_weights(state, saved_id, as_of).await?;
+        let book = resolve_saved_book_marked(state, saved_id, as_of, req_ccy.as_deref()).await?;
+        let mut portfolio = book.portfolio;
         if let Some(b) = explicit_bench {
             portfolio.benchmark = Some(b);
         }
-        let nav = req
-            .portfolio_nav
-            .or(rec.default_nav)
-            .unwrap_or(100_000.0)
-            .max(1.0);
-        let ccy = req_ccy
-            .or(rec.reporting_currency)
-            .unwrap_or_else(|| "USD".to_string());
-        return Ok((portfolio, nav, ccy));
+        let nav = req.portfolio_nav.or(book.nav).unwrap_or(100_000.0);
+        return Ok((portfolio, nav, book.currency));
     }
 
     // 3. Inline share quantities (mark-to-market)
@@ -340,7 +331,7 @@ async fn resolve_base_portfolio(
                 explicit_bench,
             )
             .map_err(|e| ApiError::unprocessable(e.to_string()))?;
-            return Ok((portfolio, marked.nav.max(1.0), marked.reporting_currency));
+            return Ok((portfolio, marked.nav, marked.reporting_currency));
         }
     }
 
@@ -388,20 +379,14 @@ async fn resolve_base_portfolio(
             .iter()
             .find(|p| p.name.trim().to_ascii_lowercase() == lower)
         {
-            let (mut portfolio, _) =
-                resolve_saved_portfolio_as_weights(state, &found.id, as_of).await?;
+            let book =
+                resolve_saved_book_marked(state, &found.id, as_of, req_ccy.as_deref()).await?;
+            let mut portfolio = book.portfolio;
             if let Some(b) = explicit_bench {
                 portfolio.benchmark = Some(b);
             }
-            let nav = req
-                .portfolio_nav
-                .or(found.default_nav)
-                .unwrap_or(100_000.0)
-                .max(1.0);
-            let ccy = req_ccy
-                .or_else(|| found.reporting_currency.clone())
-                .unwrap_or_else(|| "USD".to_string());
-            return Ok((portfolio, nav, ccy));
+            let nav = req.portfolio_nav.or(book.nav).unwrap_or(100_000.0);
+            return Ok((portfolio, nav, book.currency));
         }
     }
 
@@ -453,7 +438,8 @@ async fn resolve_compare_portfolio(
     if let Some(ref cmp_id) = req.compare_portfolio_id {
         let trimmed = cmp_id.trim();
         if !trimmed.is_empty() {
-            let (p, _) = resolve_saved_portfolio_as_weights(state, trimmed, as_of).await?;
+            let id = extract_saved_portfolio_id(Some(trimmed), None).unwrap_or(trimmed);
+            let (p, _) = resolve_saved_portfolio_as_weights(state, id, as_of).await?;
             let label = req.compare_label.clone().unwrap_or_else(|| p.name.clone());
             return Ok(Some((p, label)));
         }

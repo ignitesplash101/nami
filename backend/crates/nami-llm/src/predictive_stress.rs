@@ -106,7 +106,7 @@ impl PredictiveRefreshSingleFlight {
 
     pub fn dedup_key(req: &RefreshScenarioSetRequest, model_id: &str) -> String {
         let payload = format!(
-            "{}|{}|{:.4}|{}|{}|{}|{}",
+            "{}|{}|{:.4}|{}|{}|{}|{}|{:?}",
             req.owner_id,
             req.market_snapshot.market_snapshot_id,
             req.horizon_weeks,
@@ -117,7 +117,8 @@ impl PredictiveRefreshSingleFlight {
                 .to_ascii_lowercase(),
             model_id,
             PREDICTIVE_STRESS_PROMPT_VERSION,
-            if req.enable_search { "1" } else { "0" }
+            if req.enable_search { "1" } else { "0" },
+            req.scenario_count_target
         );
         deterministic_snapshot_id("psdedup", &payload)
     }
@@ -886,6 +887,19 @@ pub fn build_deterministic_fallback_scenario_set(
         },
     ];
 
+    let mut validation_warnings = vec![
+        "Generated with zero-AI deterministic fallback (no Gemini call dispatched).".to_string(),
+    ];
+    if req
+        .theme_prompt
+        .as_deref()
+        .is_some_and(|theme| !theme.trim().is_empty())
+    {
+        validation_warnings.push(
+            "The theme was not used: the no-AI set is a fixed group of scenarios scaled to current volatility.".to_string(),
+        );
+    }
+
     PredictiveScenarioSetRecord {
         id: new_scenario_set_id(),
         owner_id: req.owner_id.clone(),
@@ -913,9 +927,7 @@ pub fn build_deterministic_fallback_scenario_set(
             deduplicated_concurrent: false,
             search_enabled: false,
         },
-        validation_warnings: vec![
-            "Generated with zero-AI deterministic fallback (no Gemini call dispatched).".to_string(),
-        ],
+        validation_warnings,
         is_stale: false,
         stale_reason: None,
     }
@@ -928,6 +940,7 @@ struct DualReservationGuard {
     owner_id: String,
     day_key: String,
     reserved_amt: f64,
+    daily_reserved: bool,
     armed: bool,
 }
 
@@ -945,33 +958,62 @@ impl DualReservationGuard {
             owner_id,
             day_key,
             reserved_amt,
+            daily_reserved: false,
             armed: reserved_amt > 0.0,
         }
     }
 
-    fn disarm(&mut self) {
+    /// Settle both ledgers on their own task, so a caller that disconnects now cannot leave a
+    /// reservation open or lose the spend.
+    fn settle(
+        &mut self,
+        actual: f64,
+        tokens_in: u64,
+        tokens_out: u64,
+        paid_calls: u64,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.armed {
+            return None;
+        }
         self.armed = false;
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let store = Arc::clone(&self.store);
+        let month_key = self.month_key.clone();
+        let owner_id = self.owner_id.clone();
+        let day_key = self.day_key.clone();
+        let reserved = self.reserved_amt;
+        let daily_reserved = self.daily_reserved;
+        Some(handle.spawn(async move {
+            if let Err(err) = store
+                .settle_predictive_stress_budget(
+                    &month_key, &owner_id, reserved, actual, tokens_in, tokens_out, paid_calls,
+                )
+                .await
+            {
+                tracing::error!(month = %month_key, reserved, actual, error = %err, "Failed to settle the monthly Predictive Stress budget");
+            }
+            if !daily_reserved {
+                return;
+            }
+            if let Err(err) = store
+                .settle_budget(&day_key, reserved, actual, tokens_in, tokens_out)
+                .await
+            {
+                tracing::error!(day = %day_key, reserved, actual, error = %err, "Failed to settle the daily LLM budget");
+            }
+        }))
+    }
+
+    async fn book(&mut self, actual: f64, tokens_in: u64, tokens_out: u64, paid_calls: u64) {
+        if let Some(booking) = self.settle(actual, tokens_in, tokens_out, paid_calls) {
+            let _ = booking.await;
+        }
     }
 }
 
 impl Drop for DualReservationGuard {
     fn drop(&mut self) {
-        if !self.armed || self.reserved_amt <= 0.0 {
-            return;
-        }
-        let store = Arc::clone(&self.store);
-        let month_key = std::mem::take(&mut self.month_key);
-        let owner_id = std::mem::take(&mut self.owner_id);
-        let day_key = std::mem::take(&mut self.day_key);
-        let amt = self.reserved_amt;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = store
-                    .settle_predictive_stress_budget(&month_key, &owner_id, amt, 0.0, 0, 0, 0)
-                    .await;
-                let _ = store.settle_budget(&day_key, amt, 0.0, 0, 0).await;
-            });
-        }
+        let _ = self.settle(0.0, 0, 0, 0);
     }
 }
 
@@ -1189,6 +1231,14 @@ async fn execute_budgeted_gemini_refresh(
             )));
         }
 
+        let mut reservation = DualReservationGuard::new(
+            Arc::clone(&store),
+            month_key.clone(),
+            req.owner_id.clone(),
+            day_key.clone(),
+            attempt_reserve,
+        );
+
         let count_daily_run = attempt == 1;
         let daily_res = store
             .reserve_budget(&day_key, attempt_reserve, daily_cap, count_daily_run)
@@ -1197,46 +1247,20 @@ async fn execute_budgeted_gemini_refresh(
             Ok(ok) => ok,
             Err(err) => {
                 // Roll back monthly reservation before failing closed.
-                let _ = store
-                    .settle_predictive_stress_budget(
-                        &month_key,
-                        &req.owner_id,
-                        attempt_reserve,
-                        0.0,
-                        0,
-                        0,
-                        0,
-                    )
-                    .await;
+                reservation.book(0.0, 0, 0, 0).await;
                 return Err(NamiError::StoreUnavailable(format!(
                     "Cannot verify shared daily LLM budget (fail-closed): {err}"
                 )));
             }
         };
         if !daily_ok {
-            let _ = store
-                .settle_predictive_stress_budget(
-                    &month_key,
-                    &req.owner_id,
-                    attempt_reserve,
-                    0.0,
-                    0,
-                    0,
-                    0,
-                )
-                .await;
+            reservation.book(0.0, 0, 0, 0).await;
             return Err(NamiError::BudgetExceeded(format!(
                 "Shared daily LLM budget cap (${daily_cap:.2}) reached."
             )));
         }
 
-        let mut cancel_guard = DualReservationGuard::new(
-            Arc::clone(&store),
-            month_key.clone(),
-            req.owner_id.clone(),
-            day_key.clone(),
-            attempt_reserve,
-        );
+        reservation.daily_reserved = true;
 
         let gen_req = GenerateContentRequest {
             system_instruction: system_prompt.clone(),
@@ -1252,24 +1276,10 @@ async fn execute_budgeted_gemini_refresh(
         let resp = match transport.generate_content_single_attempt(&gen_req).await {
             Ok(r) => r,
             Err(err) => {
-                cancel_guard.disarm();
                 // Conservative settle on transport failure: book the reserved estimate.
                 total_paid_calls += 1;
                 refresh_spent += attempt_reserve;
-                let _ = store
-                    .settle_predictive_stress_budget(
-                        &month_key,
-                        &req.owner_id,
-                        attempt_reserve,
-                        attempt_reserve,
-                        0,
-                        0,
-                        1,
-                    )
-                    .await;
-                let _ = store
-                    .settle_budget(&day_key, attempt_reserve, attempt_reserve, 0, 0)
-                    .await;
+                reservation.book(attempt_reserve, 0, 0, 1).await;
                 let retryable = matches!(err, NamiError::GeminiTransient(_));
                 last_error = Some(err);
                 if retryable && attempt < max_attempts {
@@ -1279,7 +1289,6 @@ async fn execute_budgeted_gemini_refresh(
             }
         };
 
-        cancel_guard.disarm();
         let t_in = resp.usage.tokens_in;
         let t_out = resp.usage.tokens_out;
         let t_think = resp.usage.thinking;
@@ -1297,21 +1306,11 @@ async fn execute_budgeted_gemini_refresh(
         total_thinking += t_think;
         refresh_spent += actual_cost;
 
-        let _ = store
-            .settle_predictive_stress_budget(
-                &month_key,
-                &req.owner_id,
-                attempt_reserve,
-                actual_cost,
-                t_in,
-                t_out,
-                1,
-            )
-            .await;
-        let _ = store
-            .settle_budget(&day_key, attempt_reserve, actual_cost, t_in, t_out)
-            .await;
+        reservation.book(actual_cost, t_in, t_out, 1).await;
 
+        if let Some(refusal) = crate::gemini_client::content_refusal(&resp) {
+            return Err(refusal);
+        }
         let raw_text = resp.text.unwrap_or_default();
         match parse_and_validate_scenario_set_json(&raw_text, req.horizon_weeks, market_as_of, 2) {
             Ok((proposal, warnings)) => {
@@ -1324,7 +1323,7 @@ async fn execute_budgeted_gemini_refresh(
                     (monthly_cap - (m_after.spent_usd + m_after.reserved_usd)).max(0.0);
                 let remaining_daily = (daily_cap - (d_after.spent + d_after.reserved)).max(0.0);
 
-                let record = PredictiveScenarioSetRecord {
+                let mut record = PredictiveScenarioSetRecord {
                     id: new_scenario_set_id(),
                     owner_id: req.owner_id.clone(),
                     created_at: Utc::now(),
@@ -1355,7 +1354,12 @@ async fn execute_budgeted_gemini_refresh(
                     is_stale: false,
                     stale_reason: None,
                 };
-                store.save_predictive_scenario_set(&record).await?;
+                if let Err(err) = store.save_predictive_scenario_set(&record).await {
+                    tracing::error!(error = %err, "Paid scenario set could not be saved");
+                    record.validation_warnings.push(
+                        "This paid scenario set could not be saved, so it can't be reopened later. Copy anything you need from it now.".to_string(),
+                    );
+                }
                 return Ok(record);
             }
             Err(validation_errs) => {
@@ -1681,5 +1685,59 @@ mod tests {
         .unwrap();
         assert_eq!(out2.record.scenarios.len(), 2);
         assert_eq!(single_calls2.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn leaving_between_the_two_reservations_releases_the_monthly_one() {
+        use nami_data::InMemoryFirestoreStore;
+        let store: Arc<dyn PersistenceStore> = Arc::new(InMemoryFirestoreStore::default());
+        let reserve = 0.05;
+        assert!(store
+            .reserve_predictive_stress_budget("2026-12", "admin", reserve, 5.0)
+            .await
+            .unwrap());
+        let before = store.usage_daily("2026-12-24").await.unwrap();
+        drop(DualReservationGuard::new(
+            Arc::clone(&store),
+            "2026-12".to_string(),
+            "admin".to_string(),
+            "2026-12-24".to_string(),
+            reserve,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let month = store
+            .get_predictive_stress_usage("2026-12", "admin")
+            .await
+            .unwrap();
+        assert!(month.reserved_usd.abs() < 1e-12);
+        assert_eq!(month.spent_usd, 0.0);
+        // Nothing was reserved for the day yet, so the shared ledger is left alone.
+        let after = store.usage_daily("2026-12-24").await.unwrap();
+        assert_eq!(after.calls, before.calls);
+    }
+
+    #[test]
+    fn the_no_ai_set_says_when_a_theme_was_not_used() {
+        let mut req = RefreshScenarioSetRequest {
+            owner_id: "admin".to_string(),
+            horizon_weeks: 1.0,
+            theme_prompt: Some("rates and semis".to_string()),
+            enable_search: false,
+            use_fallback_no_ai: true,
+            scenario_count_target: 2,
+            market_snapshot: sample_snapshot(),
+        };
+        let warns = |req: &RefreshScenarioSetRequest| {
+            build_deterministic_fallback_scenario_set(req)
+                .validation_warnings
+                .iter()
+                .any(|w| w.contains("theme was not used"))
+        };
+        assert!(warns(&req));
+        req.theme_prompt = None;
+        assert!(!warns(&req));
+        let two = PredictiveRefreshSingleFlight::dedup_key(&req, "m");
+        req.scenario_count_target = 4;
+        assert_ne!(two, PredictiveRefreshSingleFlight::dedup_key(&req, "m"));
     }
 }

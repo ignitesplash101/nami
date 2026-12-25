@@ -1,3 +1,4 @@
+import { useLanguage } from "./i18n";
 import {
   createContext,
   useCallback,
@@ -59,6 +60,7 @@ const MIN_RESUME_MS = 600;
 const NOOP_CONTEXT: ToastContextValue = { push: () => {} };
 
 export function ToastProvider({ children }: { children: ReactNode }) {
+  const { t } = useLanguage();
   const [toasts, setToasts] = useState<ToastRecord[]>([]);
   const nextId = useRef(1);
   const timers = useRef(new Map<number, ToastTimer>());
@@ -155,7 +157,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       <button
         type="button"
         className="toast-dismiss"
-        aria-label="Dismiss notification"
+        aria-label={t("Dismiss notification")}
         onClick={() => dismiss(toast.id)}
       >
         <X size={14} />

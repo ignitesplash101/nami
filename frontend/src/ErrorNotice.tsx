@@ -5,7 +5,7 @@ import { useLanguage } from "./i18n";
 import { useToasts } from "./toast";
 
 interface ErrorNoticeProps {
-  // string = legacy/local validation messages rendered verbatim.
+  // string = local message, translated when the dictionary has it.
   error: ApiError | string;
   variant?: "banner" | "inline";
   // CTA handlers — the matching button renders only when the presentation's
@@ -32,7 +32,7 @@ export function ErrorNotice({
   if (typeof error === "string") {
     return (
       <div className={className} id={id} role="alert">
-        {error}
+        {t(error)}
       </div>
     );
   }

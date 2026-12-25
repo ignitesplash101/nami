@@ -7,7 +7,10 @@ use nami_core::errors::{NamiError, Result};
 use nami_core::events::HistoricalEvent;
 use nami_core::matrix::{BetaMatrix, CovarianceMatrix, EventReturnsMatrix};
 use nami_core::portfolio::Portfolio;
-use nami_core::samples::RECOVERY_EVENT_IDS;
+use nami_core::samples::{
+    scenario_fallback_blend, scenario_fallback_events, scenario_fallback_tags, FallbackBlend,
+    RECOVERY_EVENT_IDS,
+};
 use nami_core::schemas::{
     ImpliedFactorImpact, ShockCompletionResponse, StressPackDriver, StressPackHoldingImpact,
     StressPackResponse, StressPackScenarioRow, StressPackSummary,
@@ -32,16 +35,88 @@ pub struct StressScenarioSpec {
     pub narrative_summary: Option<String>,
 }
 
-/// Derive median realized factor shocks across acute stress episodes.
-///
-/// Prefers explicit curated event IDs when present in `matrix`; otherwise falls back to
-/// events matching `tags` while excluding recovery/rally episodes (`RECOVERY_EVENT_IDS`).
-pub fn empirical_shocks_for_tags(
+/// Zero-LLM shock vector for a curated scenario that has no cached macro shocks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FallbackShocks {
+    pub source: &'static str,
+    pub shocks: IndexMap<String, f64>,
+    pub analog_ids: Vec<String>,
+}
+
+/// Build the zero-LLM shock vector for `scenario_key` from its past episodes.
+pub fn scenario_fallback_shocks(
+    matrix: &EventReturnsMatrix,
+    events: &IndexMap<String, HistoricalEvent>,
+    scenario_key: &str,
+    basis: &RelativeBasis,
+) -> FallbackShocks {
+    let tags = match scenario_fallback_tags(scenario_key) {
+        [] => &["volatility"],
+        tags => tags,
+    };
+    let preferred_ids = scenario_fallback_events(scenario_key);
+    let blend = scenario_fallback_blend(scenario_key);
+    let (shocks, analog_ids) = match blend {
+        FallbackBlend::FactorMedian => {
+            empirical_shocks_for_tags(matrix, events, tags, preferred_ids)
+        }
+        FallbackBlend::EpisodeAverage => {
+            let (analog_ids, rows) = select_episodes(matrix, events, tags, preferred_ids);
+            (average_episode_shocks(matrix, &rows, basis), analog_ids)
+        }
+    };
+    FallbackShocks {
+        source: blend.source(),
+        shocks,
+        analog_ids,
+    }
+}
+
+/// Average whole episodes. A factor without data in an episode counts there the way pricing
+/// counts it: equity factors follow the market, all others do not move.
+fn average_episode_shocks(
+    matrix: &EventReturnsMatrix,
+    episode_rows: &[usize],
+    basis: &RelativeBasis,
+) -> IndexMap<String, f64> {
+    let Some(market_idx) = matrix.factors.iter().position(|f| f == &basis.market) else {
+        return IndexMap::new();
+    };
+    let episodes: Vec<&Vec<f64>> = episode_rows
+        .iter()
+        .map(|&ri| &matrix.rows[ri])
+        .filter(|row| row[market_idx].is_finite())
+        .collect();
+    if episodes.is_empty() {
+        return IndexMap::new();
+    }
+    let n = episodes.len() as f64;
+    let market_move = episodes.iter().map(|row| row[market_idx]).sum::<f64>() / n;
+
+    let mut shocks = IndexMap::new();
+    for (fi, factor) in matrix.factors.iter().enumerate() {
+        let loading = basis.loadings.get(factor).copied().unwrap_or(0.0);
+        let own_moves: Vec<f64> = episodes
+            .iter()
+            .filter(|row| row[fi].is_finite())
+            .map(|row| row[fi] - loading * row[market_idx])
+            .collect();
+        if !own_moves.is_empty() {
+            let own_move = own_moves.iter().sum::<f64>() / n;
+            shocks.insert(factor.clone(), loading * market_move + own_move);
+        }
+    }
+    shocks
+}
+
+/// Pick a scenario's past episodes: the curated IDs present in `matrix`, otherwise events
+/// matching `tags` outside recoveries. Returns their IDs and `matrix` row indices.
+fn select_episodes(
     matrix: &EventReturnsMatrix,
     events: &IndexMap<String, HistoricalEvent>,
     tags: &[&str],
     preferred_event_ids: &[&str],
-) -> (IndexMap<String, f64>, Vec<String>) {
+) -> (Vec<String>, Vec<usize>) {
     let index_set: HashSet<&str> = matrix.event_ids.iter().map(String::as_str).collect();
     let mut matched_ids: Vec<String> = preferred_event_ids
         .iter()
@@ -72,6 +147,20 @@ pub fn empirical_shocks_for_tags(
             .filter_map(|id| matrix.event_ids.iter().position(|e| e == id))
             .collect()
     };
+    (matched_ids, row_indices)
+}
+
+/// Derive median realized factor shocks across acute stress episodes.
+///
+/// Prefers explicit curated event IDs when present in `matrix`; otherwise falls back to
+/// events matching `tags` while excluding recovery/rally episodes (`RECOVERY_EVENT_IDS`).
+pub fn empirical_shocks_for_tags(
+    matrix: &EventReturnsMatrix,
+    events: &IndexMap<String, HistoricalEvent>,
+    tags: &[&str],
+    preferred_event_ids: &[&str],
+) -> (IndexMap<String, f64>, Vec<String>) {
+    let (matched_ids, row_indices) = select_episodes(matrix, events, tags, preferred_event_ids);
 
     let total_rows = row_indices.len();
     let spy_idx = matrix.factors.iter().position(|f| f == "SPY");
@@ -445,9 +534,13 @@ pub fn score_stress_pack_in_basis(
         .iter()
         .filter(|r| r.source == "cached_macro_shocks")
         .count();
+    let n_historical_average = rows
+        .iter()
+        .filter(|r| r.source == FallbackBlend::EpisodeAverage.source())
+        .count();
     let n_historical_median = rows
         .iter()
-        .filter(|r| r.source == "historical_median")
+        .filter(|r| r.source == FallbackBlend::FactorMedian.source())
         .count();
 
     StressPackResponse {
@@ -471,6 +564,7 @@ pub fn score_stress_pack_in_basis(
             most_fragile_ticker,
             n_cached_macro,
             n_historical_median,
+            n_historical_average,
         },
         scenarios: rows,
         run_manifest: None,
@@ -501,6 +595,7 @@ pub fn score_stress_pack(
 mod tests {
     use super::*;
     use nami_core::events::load_events;
+    use nami_core::samples::SAMPLE_SCENARIOS;
 
     #[test]
     fn empirical_shocks_excludes_recovery_events_on_tag_fallback() {
@@ -517,6 +612,175 @@ mod tests {
         let (shocks, used) = empirical_shocks_for_tags(&matrix, events, &["pandemic"], &[]);
         assert_eq!(used, vec!["covid-crash-2020"]);
         assert!((shocks["SPY"] - (-0.34)).abs() < 1e-12);
+    }
+
+    const EPISODE_FACTORS: [&str; 13] = [
+        "SPY", "ACWI", "EFA", "XLK", "XLY", "XLP", "XLU", "MTUM", "QUAL", "VLUE", "VIX", "TNX",
+        "DXY",
+    ];
+
+    /// Realized moves over each episode's window. Funds that had not launched are `NAN`.
+    fn episode_row(event_id: &str) -> Vec<f64> {
+        const NAN: f64 = f64::NAN;
+        match event_id {
+            "ai-capex-shock-2025" => vec![
+                -0.0118, -0.0060, 0.0048, -0.0271, -0.0193, 0.0186, -0.0170, 0.0083, -0.0065,
+                -0.0146, 0.1078, -0.0014, 0.0056,
+            ],
+            "dotcom-crash-2000" => vec![
+                -0.0127, NAN, NAN, -0.2301, 0.1073, 0.2186, 0.0838, NAN, NAN, NAN, 0.1972, 0.0006,
+                0.0508,
+            ],
+            "inflation-ukraine-2022" => vec![
+                -0.2044, -0.2038, -0.1934, -0.2725, -0.3438, -0.0525, 0.0041, -0.2480, -0.2255,
+                -0.1740, 0.5478, 0.0134, 0.0884,
+            ],
+            other => panic!("add the realized moves for '{other}' to this fixture"),
+        }
+    }
+
+    fn ai_selloff_matrix() -> EventReturnsMatrix {
+        let ids = scenario_fallback_events("ai_capex_unwind");
+        EventReturnsMatrix {
+            event_ids: ids.iter().map(|id| id.to_string()).collect(),
+            factors: EPISODE_FACTORS.iter().map(|f| f.to_string()).collect(),
+            rows: ids.iter().map(|id| episode_row(id)).collect(),
+        }
+    }
+
+    fn equity_basis() -> RelativeBasis {
+        let loadings = [
+            ("ACWI", 0.93),
+            ("EFA", 0.76),
+            ("XLK", 1.56),
+            ("XLY", 1.05),
+            ("XLP", 0.22),
+            ("XLU", 0.26),
+            ("MTUM", 1.33),
+            ("QUAL", 0.91),
+            ("VLUE", 0.95),
+        ];
+        RelativeBasis {
+            market: "SPY".into(),
+            loadings: loadings.iter().map(|(f, b)| (f.to_string(), *b)).collect(),
+        }
+    }
+
+    /// Relative-basis betas shaped like a technology-growth, a broad and a defensive book.
+    const BOOK_BETAS: [(&str, [f64; 13]); 3] = [
+        (
+            "technology",
+            [
+                1.552, 0.005, -0.034, 0.088, 0.086, -0.031, -0.007, -0.080, -0.016, -0.168, 0.001,
+                0.164, -0.066,
+            ],
+        ),
+        (
+            "broad",
+            [
+                1.05, 0.10, 0.05, 0.05, 0.02, 0.03, 0.02, 0.03, 0.06, 0.02, 0.0, 0.02, -0.03,
+            ],
+        ),
+        (
+            "defensive",
+            [
+                0.45, 0.02, 0.01, -0.12, -0.02, 0.35, 0.15, -0.03, 0.12, 0.03, 0.0, -0.20, 0.02,
+            ],
+        ),
+    ];
+
+    fn spec(key: &str, shocks: IndexMap<String, f64>) -> StressScenarioSpec {
+        StressScenarioSpec {
+            key: key.into(),
+            name: key.into(),
+            text: String::new(),
+            source: "historical_median".into(),
+            shocks,
+            analog_ids: vec![],
+            narrative_summary: None,
+        }
+    }
+
+    #[test]
+    fn ai_selloff_loss_is_the_average_of_the_losses_in_its_own_episodes() {
+        let matrix = ai_selloff_matrix();
+        let basis = equity_basis();
+        let fallback =
+            scenario_fallback_shocks(&matrix, load_events().unwrap(), "ai_capex_unwind", &basis);
+
+        assert_eq!(fallback.source, "historical_average");
+        assert_eq!(fallback.analog_ids, matrix.event_ids);
+
+        let mut specs = vec![spec("scenario", fallback.shocks)];
+        for (id, row) in matrix.event_ids.iter().zip(&matrix.rows) {
+            let moves = matrix.factors.iter().cloned().zip(row.iter().copied());
+            specs.push(spec(id, moves.filter(|(_, v)| v.is_finite()).collect()));
+        }
+
+        for (book, betas) in BOOK_BETAS {
+            let mut holdings = IndexMap::new();
+            holdings.insert("BOOK".to_string(), 1.0);
+            let portfolio = Portfolio::new(book, "test", holdings, None).unwrap();
+            let betas = BetaMatrix {
+                tickers: vec!["BOOK".into()],
+                factors: matrix.factors.clone(),
+                rows: vec![betas.to_vec()],
+            };
+            let pack = score_stress_pack_in_basis(
+                &portfolio,
+                &betas,
+                Some(&basis),
+                &specs,
+                "2026-12-21",
+                None,
+                None,
+            );
+            let (scenario, episodes): (Vec<_>, Vec<_>) =
+                pack.scenarios.iter().partition(|r| r.key == "scenario");
+            let scenario = scenario[0].total_pnl;
+            let episodes: Vec<f64> = episodes.iter().map(|r| r.total_pnl).collect();
+            let average = episodes.iter().sum::<f64>() / episodes.len() as f64;
+            assert!(
+                (scenario - average).abs() < 1e-12,
+                "{book} book: scenario {scenario:.4} is not the average of {episodes:.4?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_ai_selloff_episode_has_technology_leading_and_defensives_holding_up() {
+        let matrix = ai_selloff_matrix();
+        let col = |factor: &str| matrix.factors.iter().position(|f| f == factor).unwrap();
+        for (id, row) in matrix.event_ids.iter().zip(&matrix.rows) {
+            let market = row[col("SPY")];
+            let defensives = (row[col("XLP")] + row[col("XLU")]) / 2.0;
+            assert!(market < 0.0, "{id}: the market did not fall");
+            assert!(row[col("XLK")] < market, "{id}: technology did not lead");
+            assert!(defensives > market, "{id}: defensives did not hold up");
+        }
+    }
+
+    #[test]
+    fn other_scenarios_keep_the_per_factor_median() {
+        let events = load_events().unwrap();
+        for sc in SAMPLE_SCENARIOS
+            .iter()
+            .filter(|s| s.key != "ai_capex_unwind")
+        {
+            let ids = scenario_fallback_events(sc.key);
+            let matrix = EventReturnsMatrix {
+                event_ids: ids.iter().map(|id| id.to_string()).collect(),
+                factors: vec!["SPY".into(), "XLK".into()],
+                rows: (0..ids.len())
+                    .map(|i| vec![-0.02 * (i * i + 1) as f64, -0.05 * (i + 1) as f64])
+                    .collect(),
+            };
+            let fallback = scenario_fallback_shocks(&matrix, events, sc.key, &equity_basis());
+            let (median, analog_ids) = empirical_shocks_for_tags(&matrix, events, &[], ids);
+            assert_eq!(fallback.source, "historical_median", "{}", sc.key);
+            assert_eq!(fallback.shocks, median, "{}", sc.key);
+            assert_eq!(fallback.analog_ids, analog_ids, "{}", sc.key);
+        }
     }
 
     #[test]

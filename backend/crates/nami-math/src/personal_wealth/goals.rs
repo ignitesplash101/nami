@@ -28,7 +28,6 @@ pub fn evaluate_goals(
     // Build available pool per currency (excluding protected reserves & card set-asides,
     // INCLUDING goal-earmarked cash since this engine performs the authoritative allocation once).
     let mut liquid_pool_by_ccy: BTreeMap<String, f64> = BTreeMap::new();
-    let mut account_remaining: HashMap<String, (String, f64)> = HashMap::new();
     for row in &balance_sheet.liquidity_by_currency {
         let allocatable = (row.immediate_cash_native + row.near_cash_native
             - row.protected_reserves_native
@@ -36,21 +35,20 @@ pub fn evaluate_goals(
             .max(0.0);
         liquid_pool_by_ccy.insert(row.currency.clone(), allocatable);
     }
-    for inc in &balance_sheet.inclusions {
-        if !inc.is_liability {
-            if let Some(nv) = inc.native_value {
-                if matches!(
-                    inc.liquidity_tier,
+    let mut reservable: Vec<(&BalanceSheetInclusion, f64)> = balance_sheet
+        .inclusions
+        .iter()
+        .filter(|i| {
+            !i.is_liability
+                && matches!(
+                    i.liquidity_tier,
                     WealthLiquidityTier::ImmediateCash
                         | WealthLiquidityTier::NearCash
                         | WealthLiquidityTier::Marketable
-                ) {
-                    account_remaining
-                        .insert(inc.item_id.clone(), (inc.currency.clone(), nv.max(0.0)));
-                }
-            }
-        }
-    }
+                )
+        })
+        .filter_map(|i| i.native_value.map(|v| (i, v.max(0.0))))
+        .collect();
 
     // Sort active goals by effective priority (with optional plan overrides)
     let mut active_goals: Vec<&FinancialGoalRecord> =
@@ -61,6 +59,19 @@ pub fn evaluate_goals(
             .unwrap_or(g.priority);
         (prio, g.deadline_date, g.goal_id.clone())
     });
+
+    let inflated_target = |g: &FinancialGoalRecord| {
+        let months = g.deadline_date.map_or(0, |d| months_between(as_of_date, d));
+        let growth = if g.inflation_indexed {
+            let rate = g
+                .inflation_rate_override
+                .unwrap_or(assumptions.annual_inflation_rate);
+            (1.0 + rate).powf(f64::from(months) / 12.0)
+        } else {
+            1.0
+        };
+        round_currency(g.target_amount * growth, &g.currency.to_ascii_uppercase())
+    };
 
     // Pass 1: Claim explicit reserved allocations FIRST so reserved accounts/amounts
     // are strictly bound to their target goal and NEVER double-allocated to another goal.
@@ -80,21 +91,36 @@ pub fn evaluate_goals(
                 ));
             }
         } else if !g.reserved_account_ids.is_empty() {
+            let target = inflated_target(g).max(0.0);
             for aid in &g.reserved_account_ids {
-                if let Some((acc_ccy, rem)) = account_remaining.get_mut(aid) {
-                    if *acc_ccy == ccy && *rem > 0.0 {
+                let mut offered = 0.0_f64;
+                let mut matched = false;
+                for (line, remaining) in reservable
+                    .iter_mut()
+                    .filter(|(line, _)| line.currency == ccy && belongs_to_account(line, aid))
+                {
+                    matched = true;
+                    offered += *remaining;
+                    let mut take = remaining.min((target - claimed).max(0.0));
+                    // Investments are sold for the goal; only cash comes out of the cash pool.
+                    if line.liquidity_tier != WealthLiquidityTier::Marketable {
                         let pool = liquid_pool_by_ccy.entry(ccy.clone()).or_insert(0.0);
-                        let take = (*rem).min(*pool).min(g.target_amount.max(0.0) - claimed);
-                        let take = take.max(0.0);
-                        *rem -= take;
-                        *pool = (*pool - take).max(0.0);
-                        claimed += take;
-                    } else if *acc_ccy == ccy && *rem <= 0.0 {
-                        conflicts.push(format!(
-                            "Reserved account '{aid}' for goal '{}' was already allocated to a higher-priority goal.",
-                            g.name
-                        ));
+                        take = take.min(*pool);
+                        *pool -= take;
                     }
+                    *remaining -= take;
+                    claimed += take;
+                }
+                if !matched {
+                    conflicts.push(format!(
+                        "Reserved account '{aid}' has no spendable {ccy} balance, so it adds nothing to goal '{}'.",
+                        g.name
+                    ));
+                } else if offered <= 0.0 {
+                    conflicts.push(format!(
+                        "Reserved account '{aid}' for goal '{}' was already allocated to a higher-priority goal.",
+                        g.name
+                    ));
                 }
             }
         }
@@ -107,8 +133,10 @@ pub fn evaluate_goals(
     let mut total_uncovered_rep = 0.0_f64;
     let spread_factor = 1.0 - (assumptions.fx_conversion_spread_bps.clamp(0.0, 500.0) / 10_000.0);
 
+    let mut investments_left_out = false;
     for g in &active_goals {
         let ccy = g.currency.to_ascii_uppercase();
+        let allow_fx = converts_currency(g);
         let prio = plan
             .and_then(|p| p.goal_priority_overrides.get(&g.goal_id).copied())
             .unwrap_or(g.priority);
@@ -116,17 +144,7 @@ pub fn evaluate_goals(
             .deadline_date
             .map(|d| months_between(as_of_date, d))
             .unwrap_or(0);
-        let infl_rate = g
-            .inflation_rate_override
-            .unwrap_or(assumptions.annual_inflation_rate);
-        let infl_target = if g.inflation_indexed && months > 0 {
-            round_currency(
-                g.target_amount * (1.0 + infl_rate).powf(f64::from(months) / 12.0),
-                &ccy,
-            )
-        } else {
-            round_currency(g.target_amount, &ccy)
-        };
+        let infl_target = inflated_target(g);
 
         let mut allocated = *allocated_by_goal.get(&g.goal_id).unwrap_or(&0.0);
         let mut fx_mismatch = false;
@@ -139,6 +157,48 @@ pub fn evaluate_goals(
         if still_needed > 1e-6
             && g.reserved_account_ids.is_empty()
             && g.reserved_amount_override.is_none()
+            && !g.eligible_account_ids.is_empty()
+        {
+            // Only the listed accounts may pay, the goal's own currency first.
+            let mut lines: Vec<_> = reservable
+                .iter_mut()
+                .filter(|(line, _)| {
+                    g.eligible_account_ids
+                        .iter()
+                        .any(|id| belongs_to_account(line, id))
+                })
+                .collect();
+            lines.sort_by_key(|(line, _)| line.currency != ccy);
+            for (line, remaining) in lines {
+                let foreign = line.currency != ccy;
+                if foreign && !allow_fx {
+                    continue;
+                }
+                let Some(rate) = fx_rate_between(&line.currency, &ccy, fx_per_usd) else {
+                    continue;
+                };
+                let rate = if foreign { rate * spread_factor } else { 1.0 };
+                let mut take = remaining.min((infl_target - allocated).max(0.0) / rate);
+                if line.liquidity_tier != WealthLiquidityTier::Marketable {
+                    let pool = liquid_pool_by_ccy
+                        .entry(line.currency.clone())
+                        .or_insert(0.0);
+                    take = take.min(*pool);
+                    *pool -= take;
+                }
+                *remaining -= take;
+                allocated += take * rate;
+                if foreign && take > 1e-6 {
+                    fx_mismatch = true;
+                    fx_mismatch_detail = Some(format!(
+                        "Uses FX conversion from {} into {ccy}.",
+                        line.currency
+                    ));
+                }
+            }
+        } else if still_needed > 1e-6
+            && g.reserved_account_ids.is_empty()
+            && g.reserved_amount_override.is_none()
         {
             // Native currency first
             let native_pool = liquid_pool_by_ccy.entry(ccy.clone()).or_insert(0.0);
@@ -148,7 +208,7 @@ pub fn evaluate_goals(
 
             // Optional cross-currency conversion ONLY if explicitly permitted
             let rem_need = (infl_target - allocated).max(0.0);
-            if rem_need > 1e-6 && g.contribution_rule.allow_fx_conversion {
+            if rem_need > 1e-6 && allow_fx {
                 let other_ccys: Vec<String> = liquid_pool_by_ccy
                     .keys()
                     .filter(|k| *k != &ccy)
@@ -178,6 +238,10 @@ pub fn evaluate_goals(
                 }
             }
         }
+
+        investments_left_out |= infl_target - allocated > 1e-6
+            && g.reserved_account_ids.is_empty()
+            && g.eligible_account_ids.is_empty();
 
         // Check restricted assets eligibility after deadline
         if let Some(access_after) = g.allow_restricted_assets_after {
@@ -211,9 +275,32 @@ pub fn evaluate_goals(
             (1.0 + r_annual).powf(1.0 / 12.0) - 1.0
         };
 
+        // A contribution is saved in its source currency; a plan override already is in the
+        // goal's own currency.
+        let rule = &g.contribution_rule;
+        let source_ccy = rule.source_currency.trim().to_ascii_uppercase();
+        let contribution_rate = if source_ccy == ccy {
+            Some(1.0)
+        } else if allow_fx {
+            fx_rate_between(&source_ccy, &ccy, fx_per_usd).map(|r| r * spread_factor)
+        } else {
+            None
+        };
         let planned_monthly = plan
             .and_then(|p| p.goal_contribution_overrides.get(&g.goal_id).copied())
-            .unwrap_or(g.contribution_rule.monthly_amount);
+            .unwrap_or_else(|| {
+                if contribution_rate.is_none()
+                    && rule.monthly_amount.abs() > 1e-9
+                    && gap_today_native > 1e-6
+                {
+                    funding_constraints.push(if allow_fx {
+                        format!("No FX rate {source_ccy} -> {ccy}: the monthly contribution is not counted.")
+                    } else {
+                        format!("The monthly contribution in {source_ccy} is not counted toward this {ccy} goal.")
+                    });
+                }
+                rule.monthly_amount * contribution_rate.unwrap_or(0.0)
+            });
 
         let (projected_at_deadline, required_monthly) = if months == 0 {
             (allocated, None)
@@ -246,7 +333,7 @@ pub fn evaluate_goals(
                 })
                 .unwrap_or(0.0);
 
-        if gap_today_native > 1e-6 && !g.contribution_rule.allow_fx_conversion {
+        if gap_today_native > 1e-6 && !allow_fx {
             let src_ccy = g.contribution_rule.source_currency.to_ascii_uppercase();
             if src_ccy != ccy {
                 fx_mismatch = true;
@@ -355,6 +442,19 @@ pub fn evaluate_goals(
         });
     }
 
+    let investments: f64 = reservable
+        .iter()
+        .filter(|(line, _)| line.liquidity_tier == WealthLiquidityTier::Marketable)
+        .filter_map(|(line, left)| {
+            fx_rate_between(&line.currency, &rep_ccy, fx_per_usd).map(|rate| left * rate)
+        })
+        .sum();
+    if investments_left_out && investments > 1e-6 {
+        warnings.push(format!(
+            "Funding today counts cash only. Investments worth {investments:.2} {rep_ccy} are left out unless a goal lists their account in eligible_account_ids; projections and simulations sell them when needed."
+        ));
+    }
+
     let mut remaining_unallocated = IndexMap::new();
     for (c, v) in liquid_pool_by_ccy {
         remaining_unallocated.insert(c.clone(), round_currency(v, &c));
@@ -372,6 +472,15 @@ pub fn evaluate_goals(
         warnings,
         disclaimer: PERSONAL_WEALTH_DISCLAIMER.to_string(),
     }
+}
+
+/// Whether money in another currency may pay for this goal.
+fn converts_currency(goal: &FinancialGoalRecord) -> bool {
+    goal.contribution_rule.allow_fx_conversion
+        && !goal
+            .funding_restrictions
+            .iter()
+            .any(|r| r.trim().eq_ignore_ascii_case("no_fx_conversion"))
 }
 
 /// Non-destructively compare two named plans on matched balance sheet, goals, and FX.

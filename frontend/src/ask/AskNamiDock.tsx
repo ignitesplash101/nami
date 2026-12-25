@@ -96,6 +96,20 @@ export interface AskNamiDockProps {
   onReturnToSource?: () => void;
 }
 
+/** True when the selector names the book that produced this result. */
+export function selectorMatchesResult(
+  selector: UnifiedPortfolioSelector | null,
+  res: ScenarioResult
+): boolean {
+  if (!selector) return false;
+  const key = selector.portfolio_id
+    ? `saved:${selector.portfolio_id}`
+    : selector.group_id
+      ? `group:${selector.group_id}`
+      : selector.portfolio_key;
+  return key != null && key === res.portfolio_key;
+}
+
 function scenarioHoldingsWeights(res: ScenarioResult): Record<string, number> {
   const fromRes = (res as unknown as { portfolio_holdings?: Record<string, number> | null }).portfolio_holdings;
   if (fromRes && typeof fromRes === "object") {
@@ -672,17 +686,21 @@ export function AskNamiDock({
       try {
         const targ = launchIntent.target!;
         const base = launchIntent.baseline ?? null;
-        const holdingsFor = (res: ScenarioResult) =>
-          activeHoldings && Object.keys(activeHoldings).length > 0
-            ? activeHoldings
-            : scenarioHoldingsWeights(res);
+        // A result can belong to another book than the one selected now, or to an earlier
+        // version of a typed-in book, so each one is priced on its own holdings.
+        const bookOf = (res: ScenarioResult) => {
+          const isActiveBook = selectorMatchesResult(activeSelector, res);
+          return {
+            selector: isActiveBook ? activeSelector : null,
+            portfolio_holdings: isActiveBook ? null : scenarioHoldingsWeights(res),
+            portfolio_name: res.portfolio_name || activeScopeLabel,
+            portfolio_nav: res.portfolio_nav ?? (isActiveBook ? activeNav ?? null : null)
+          };
+        };
         if (base) {
           const runA = await createAnalysisRunApi(
             {
-              selector: activeSelector,
-              portfolio_holdings: activeSelector ? null : holdingsFor(base),
-              portfolio_name: base.portfolio_name || activeScopeLabel,
-              portfolio_nav: base.portfolio_nav ?? activeNav ?? null,
+              ...bookOf(base),
               reporting_currency: base.reporting_currency ?? launchIntent.currency,
               as_of_date: base.market_date || null,
               scenario_text: base.scenario_text || "Scenario A",
@@ -696,10 +714,7 @@ export function AskNamiDock({
           const runB = await createAnalysisRunApi(
             {
               analysis_id: runA.analysis_id,
-              selector: activeSelector,
-              portfolio_holdings: activeSelector ? null : holdingsFor(targ),
-              portfolio_name: targ.portfolio_name || activeScopeLabel,
-              portfolio_nav: targ.portfolio_nav ?? activeNav ?? null,
+              ...bookOf(targ),
               reporting_currency: targ.reporting_currency ?? launchIntent.currency,
               as_of_date: targ.market_date || null,
               scenario_text: targ.scenario_text || "Scenario B",
@@ -732,10 +747,7 @@ export function AskNamiDock({
         } else {
           const runOne = await createAnalysisRunApi(
             {
-              selector: activeSelector,
-              portfolio_holdings: activeSelector ? null : holdingsFor(targ),
-              portfolio_name: targ.portfolio_name || activeScopeLabel,
-              portfolio_nav: targ.portfolio_nav ?? activeNav ?? null,
+              ...bookOf(targ),
               reporting_currency: targ.reporting_currency ?? launchIntent.currency,
               as_of_date: targ.market_date || null,
               scenario_text: targ.scenario_text || "Active Scenario",
@@ -760,7 +772,6 @@ export function AskNamiDock({
     launchIntent,
     beginRequest,
     activeSelector,
-    activeHoldings,
     activeScopeLabel,
     activeNav,
     lang,
@@ -777,6 +788,7 @@ export function AskNamiDock({
   function startFreshWorkspaceThread() {
     abortRef.current?.abort();
     reqSeqRef.current += 1;
+    setBusy(false);
     setActiveThread(null);
     setThreadRuns([]);
     setActiveRunId(null);

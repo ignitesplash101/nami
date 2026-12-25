@@ -75,7 +75,10 @@ pub fn run_household_stress(
         *rate = (*rate * rep_scale) / (1.0 + s).max(1e-6);
     }
 
+    let mut applied_ticker_shocks: HashSet<&str> = HashSet::new();
     let mut cash_fx_delta = 0.0_f64;
+    let mut asset_delta = 0.0_f64;
+    let mut liability_delta = 0.0_f64;
     let mut mkt_delta = 0.0_f64;
 
     for (idx, inc) in balance_sheet.inclusions.iter().enumerate() {
@@ -94,11 +97,24 @@ pub fn run_household_stress(
         let is_property = !inc.is_liability && inc.account_kind == WealthAccountKind::Property;
 
         let price_shock = if is_equity_covered {
-            spec.ticker_shocks_pct
-                .get(&inc.item_id)
-                .or_else(|| spec.ticker_shocks_pct.get(&inc.name))
-                .copied()
-                .unwrap_or(spec.equity_price_shock_pct)
+            let named = [
+                Some(inc.item_id.as_str()),
+                inc.account_id.as_deref(),
+                inc.ticker.as_deref(),
+                Some(inc.name.as_str()),
+            ];
+            named
+                .into_iter()
+                .flatten()
+                .find_map(|name| {
+                    spec.ticker_shocks_pct
+                        .iter()
+                        .find(|(key, _)| key.trim().eq_ignore_ascii_case(name.trim()))
+                })
+                .map_or(spec.equity_price_shock_pct, |(key, shock)| {
+                    applied_ticker_shocks.insert(key);
+                    *shock
+                })
         } else if is_property {
             spec.property_shock_pct
         } else {
@@ -128,7 +144,10 @@ pub fn run_household_stress(
         }
         total_fx_eff += sign * pure_fx;
 
-        if !inc.is_liability {
+        if inc.is_liability {
+            liability_delta += stressed_rep - base_rep;
+        } else {
+            asset_delta += stressed_rep - base_rep;
             if matches!(
                 inc.liquidity_tier,
                 WealthLiquidityTier::ImmediateCash | WealthLiquidityTier::NearCash
@@ -180,6 +199,19 @@ pub fn run_household_stress(
         });
     }
 
+    let unmatched: Vec<&str> = spec
+        .ticker_shocks_pct
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !applied_ticker_shocks.contains(key))
+        .collect();
+    if !unmatched.is_empty() {
+        warnings.push(format!(
+            "No priced holding matches the shock for {}; it was not applied.",
+            unmatched.join(", ")
+        ));
+    }
+
     let nw_immediate_change = round_currency(
         position_impacts
             .iter()
@@ -188,14 +220,29 @@ pub fn run_household_stress(
         &rep_ccy,
     );
     let stressed_nw = round_currency(balance_sheet.net_worth + nw_immediate_change, &rep_ccy);
-    let stressed_avail_cash = round_currency(
-        balance_sheet.available_cash_after_commitments_all_ccy_spot + cash_fx_delta,
-        &rep_ccy,
-    );
+    // Reserves, card payments and earmarks move with their own currency, as the cash does.
+    for row in &mut stressed_bs.liquidity_by_currency {
+        let scale = 1.0 + resolve_fx_shock_vs_reporting(&row.currency, &rep_ccy, spec);
+        if let Some(rate) = row.fx_to_reporting.as_mut() {
+            *rate *= scale;
+            row.free_cash_reporting = round_currency(row.free_cash_native * *rate, &rep_ccy);
+        }
+    }
+    let in_reporting = |amount: fn(&CurrencyLiquiditySummary) -> f64| -> f64 {
+        stressed_bs
+            .liquidity_by_currency
+            .iter()
+            .filter_map(|row| row.fx_to_reporting.map(|rate| amount(row) * rate))
+            .sum()
+    };
+    let stressed_avail_cash = round_currency(in_reporting(|row| row.free_cash_native), &rep_ccy);
+    let stressed_reserves =
+        round_currency(in_reporting(|row| row.protected_reserves_native), &rep_ccy);
 
+    stressed_bs.protected_reserves = stressed_reserves;
     stressed_bs.net_worth = stressed_nw;
-    stressed_bs.gross_assets =
-        round_currency(balance_sheet.gross_assets + nw_immediate_change, &rep_ccy);
+    stressed_bs.gross_assets = round_currency(balance_sheet.gross_assets + asset_delta, &rep_ccy);
+    stressed_bs.liabilities = round_currency(balance_sheet.liabilities + liability_delta, &rep_ccy);
     stressed_bs.cash_on_hand = round_currency(balance_sheet.cash_on_hand + cash_fx_delta, &rep_ccy);
     stressed_bs.marketable_proceeds_before_sale_costs = round_currency(
         balance_sheet.marketable_proceeds_before_sale_costs + mkt_delta,
@@ -203,18 +250,8 @@ pub fn run_household_stress(
     );
     stressed_bs.available_cash_after_commitments_all_ccy_spot = stressed_avail_cash;
 
-    // Forward cashflow / liquidity / goal stress over spec.horizon_months
-    let has_timeline_shock = spec.employment_income_shock_pct.abs() > 1e-9
-        || spec.housing_support_loss_monthly.abs() > 1e-9
-        || spec.business_distribution_shock_pct.abs() > 1e-9
-        || spec.mortgage_rate_shock_apr.abs() > 1e-9
-        || spec.accelerated_payment.is_some();
-
     let mut liability_rate_effect = 0.0_f64;
     let mut cumulative_income_payment_effect = 0.0_f64;
-    let mut first_breach_date = None;
-    let mut first_breach_amt = None;
-    let mut first_breach_ccy = None;
 
     let mut stressed_plan = plan.cloned().unwrap_or_else(|| WealthPlanRecord {
         plan_id: "stress_ephemeral".into(),
@@ -248,102 +285,118 @@ pub fn run_household_stress(
         updated_at: Utc::now(),
     });
 
-    if has_timeline_shock {
-        let horizon = spec.horizon_months.clamp(1, 120);
-        // Income & housing support shocks
-        let mut monthly_income_loss = 0.0_f64;
-        for (c, amt) in stressed_plan.monthly_income_by_currency.iter_mut() {
-            let delta = *amt * spec.employment_income_shock_pct;
-            *amt = (*amt + delta).max(0.0);
-            if let Some(r) = fx_rate_between(c, &rep_ccy, &stressed_fx) {
-                monthly_income_loss += delta * r;
-            }
-        }
-        if spec.housing_support_loss_monthly > 0.0 {
-            let hccy = spec
-                .housing_support_loss_currency
-                .as_deref()
-                .unwrap_or(&rep_ccy)
-                .to_ascii_uppercase();
-            if let Some(r) = fx_rate_between(&hccy, &rep_ccy, &stressed_fx) {
-                monthly_income_loss -= spec.housing_support_loss_monthly * r;
-            }
-            stressed_plan.events.push(TimelineEvent {
-                event_id: "stress_housing_support".into(),
-                date: add_months(as_of_date, 1),
-                kind: TimelineEventKind::HousingSupportLoss,
-                label: "Loss of employer housing support".into(),
-                amount: spec.housing_support_loss_monthly,
-                currency: hccy,
-                entity_scope: EntityScope::Household,
-                target_account_id: None,
-                target_goal_id: None,
-                new_apr: None,
-            });
-        }
-        for (c, amt) in stressed_plan
-            .monthly_business_distribution_by_currency
-            .iter_mut()
-        {
-            let delta = *amt * spec.business_distribution_shock_pct;
-            *amt = (*amt + delta).max(0.0);
-            if let Some(r) = fx_rate_between(c, &rep_ccy, &stressed_fx) {
-                monthly_income_loss += delta * r;
-            }
-        }
-        cumulative_income_payment_effect += monthly_income_loss * f64::from(horizon);
-
-        if spec.mortgage_rate_shock_apr.abs() > 1e-9 && balance_sheet.liabilities > 0.0 {
-            let extra_monthly = balance_sheet.liabilities * (spec.mortgage_rate_shock_apr / 12.0);
-            liability_rate_effect = -round_currency(extra_monthly * f64::from(horizon), &rep_ccy);
-            stressed_plan.events.push(TimelineEvent {
-                event_id: "stress_rate_reset".into(),
-                date: add_months(as_of_date, 1),
-                kind: TimelineEventKind::RateReset,
-                label: "Mortgage rate reset shock".into(),
-                amount: 0.0,
-                currency: rep_ccy.clone(),
-                entity_scope: EntityScope::Household,
-                target_account_id: None,
-                target_goal_id: None,
-                new_apr: Some((0.025 + spec.mortgage_rate_shock_apr).max(0.0)),
-            });
-        }
-
-        if let Some(ref accel) = spec.accelerated_payment {
-            let pccy = accel.currency.to_ascii_uppercase();
-            if let Some(r) = fx_rate_between(&pccy, &rep_ccy, &stressed_fx) {
-                cumulative_income_payment_effect -= accel.amount.abs() * r;
-            }
-            stressed_plan.events.push(TimelineEvent {
-                event_id: "stress_accel_payment".into(),
-                date: add_months(as_of_date, accel.month_offset.max(1)),
-                kind: TimelineEventKind::OneOffExpense,
-                label: accel.label.clone(),
-                amount: accel.amount.abs(),
-                currency: pccy,
-                entity_scope: EntityScope::Household,
-                target_account_id: None,
-                target_goal_id: accel.target_goal_id.clone(),
-                new_apr: None,
-            });
-        }
-
-        let traj = run_trajectory_kernel(
-            &stressed_bs,
+    let horizon = spec.horizon_months.clamp(1, 120);
+    // Falling short without any shock is not something the stress broke.
+    let unstressed_deficit = plan.and_then(|p| {
+        run_trajectory_kernel(
+            balance_sheet,
             goals,
-            &stressed_plan,
-            &stressed_plan.assumptions,
-            &stressed_fx,
+            p,
+            &p.assumptions,
+            fx_per_usd,
             as_of_date,
             horizon,
             None,
-            true,
-        );
-        first_breach_date = traj.first_deficit_date;
-        first_breach_amt = traj.first_deficit_amount;
-        first_breach_ccy = traj.first_deficit_currency;
+            false,
+        )
+        .first_deficit_date
+    });
+    if let Some(date) = unstressed_deficit {
+        warnings.push(format!(
+            "Even without this stress, the plan falls short of cash on {date}."
+        ));
     }
+    if !has_monthly_flows(&stressed_plan) {
+        warnings.push(
+            "No monthly income or spending is set in a plan, so the forward cash test covers only balances, debts, goals and dated payments."
+                .to_string(),
+        );
+    }
+    warnings.extend(assumed_loan_terms_note(balance_sheet));
+
+    // Income & housing support shocks
+    let mut monthly_income_loss = 0.0_f64;
+    for (c, amt) in stressed_plan.monthly_income_by_currency.iter_mut() {
+        let delta = *amt * spec.employment_income_shock_pct;
+        *amt = (*amt + delta).max(0.0);
+        if let Some(r) = fx_rate_between(c, &rep_ccy, &stressed_fx) {
+            monthly_income_loss += delta * r;
+        }
+    }
+    if spec.housing_support_loss_monthly > 0.0 {
+        let hccy = spec
+            .housing_support_loss_currency
+            .as_deref()
+            .unwrap_or(&rep_ccy)
+            .to_ascii_uppercase();
+        if let Some(r) = fx_rate_between(&hccy, &rep_ccy, &stressed_fx) {
+            monthly_income_loss -= spec.housing_support_loss_monthly * r;
+        }
+        stressed_plan.events.push(TimelineEvent {
+            event_id: "stress_housing_support".into(),
+            date: add_months(as_of_date, 1),
+            kind: TimelineEventKind::HousingSupportLoss,
+            label: "Loss of employer housing support".into(),
+            amount: spec.housing_support_loss_monthly,
+            currency: hccy,
+            entity_scope: EntityScope::Household,
+            target_account_id: None,
+            target_goal_id: None,
+            new_apr: None,
+        });
+    }
+    for (c, amt) in stressed_plan
+        .monthly_business_distribution_by_currency
+        .iter_mut()
+    {
+        let delta = *amt * spec.business_distribution_shock_pct;
+        *amt = (*amt + delta).max(0.0);
+        if let Some(r) = fx_rate_between(c, &rep_ccy, &stressed_fx) {
+            monthly_income_loss += delta * r;
+        }
+    }
+    cumulative_income_payment_effect += monthly_income_loss * f64::from(horizon);
+
+    if spec.mortgage_rate_shock_apr.abs() > 1e-9 && balance_sheet.liabilities > 0.0 {
+        let extra_monthly = balance_sheet.liabilities * (spec.mortgage_rate_shock_apr / 12.0);
+        liability_rate_effect = -round_currency(extra_monthly * f64::from(horizon), &rep_ccy);
+        shift_loan_rates(&mut stressed_bs, spec.mortgage_rate_shock_apr);
+    }
+
+    if let Some(ref accel) = spec.accelerated_payment {
+        let pccy = accel.currency.to_ascii_uppercase();
+        if let Some(r) = fx_rate_between(&pccy, &rep_ccy, &stressed_fx) {
+            cumulative_income_payment_effect -= accel.amount.abs() * r;
+        }
+        stressed_plan.events.push(TimelineEvent {
+            event_id: "stress_accel_payment".into(),
+            date: add_months(as_of_date, accel.month_offset.max(1)),
+            kind: TimelineEventKind::OneOffExpense,
+            label: accel.label.clone(),
+            amount: accel.amount.abs(),
+            currency: pccy,
+            entity_scope: EntityScope::Household,
+            target_account_id: None,
+            target_goal_id: accel.target_goal_id.clone(),
+            new_apr: None,
+        });
+    }
+
+    // Always run: a market fall alone can leave too little to sell.
+    let traj = run_trajectory_kernel(
+        &stressed_bs,
+        goals,
+        &stressed_plan,
+        &stressed_plan.assumptions,
+        &stressed_fx,
+        as_of_date,
+        horizon,
+        None,
+        true,
+    );
+    let first_breach_date = traj.first_deficit_date;
+    let first_breach_amt = traj.first_deficit_amount;
+    let first_breach_ccy = traj.first_deficit_currency;
 
     let stressed_goals = evaluate_goals(
         &stressed_bs,

@@ -26,7 +26,7 @@
 //!    per path. Two-pass deterministic tail attribution reconciles position, currency, and
 //!    factor+residual+FX breakdowns to `ES_99` without storing `N_paths x N_positions` in RAM.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use indexmap::IndexMap;
@@ -34,6 +34,7 @@ use nalgebra::{DMatrix, DVector, SymmetricEigen};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
+use nami_core::calendar::weekly_bar_is_complete;
 use nami_core::errors::{NamiError, Result};
 use nami_core::matrix::{BetaMatrix, TickerRegressionStats, TimeSeriesMatrix};
 use nami_core::portfolio::CASH_TICKER;
@@ -93,7 +94,31 @@ pub struct SimulationPositionInput {
     pub proxy_weights: IndexMap<String, f64>,
     /// Optional currency to which the position's proxy is explicitly FX-hedged.
     pub currency_hedged_to: Option<String>,
+    /// Proxies of a hedged position that the hedge does not cover (a balanced fund that hedges
+    /// only its bonds).
+    pub unhedged_proxies: Vec<String>,
     pub tags: Vec<String>,
+}
+
+impl SimulationPositionInput {
+    fn hedge_currency(&self) -> Option<String> {
+        self.currency_hedged_to
+            .as_deref()
+            .map(|c| c.trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty())
+    }
+
+    /// The currency whose move against the reporting currency changes this position's value,
+    /// beyond the USD leg every modeled asset has.
+    pub fn fx_exposure_currency(&self) -> Option<String> {
+        if self.is_excluded || self.market_value_reporting == 0.0 {
+            None
+        } else if self.is_cash_like {
+            Some(self.currency.trim().to_ascii_uppercase())
+        } else {
+            self.hedge_currency()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -217,9 +242,12 @@ struct CompiledPosition {
     is_excluded: bool,
     /// `(ticker_idx, weight)` for modeled assets.
     proxy_legs: Vec<(usize, f64)>,
+    /// The subset of `proxy_legs` left unhedged on a hedged position.
+    unhedged_legs: Vec<(usize, f64)>,
     /// Effective absolute-basis factor exposures for this position (`len = K`).
     eff_betas_abs: Vec<f64>,
-    currency_hedged_to_reporting: bool,
+    /// Currency whose investors the hedge protects; `None` when unhedged.
+    hedged_to: Option<String>,
     tags: Vec<String>,
 }
 
@@ -357,7 +385,7 @@ fn ewma_filter_series(values: &[f64], lambda: f64) -> (Vec<f64>, f64, bool) {
 }
 
 fn calibrate_fhs_model(input: &PredictiveSimulationInput<'_>) -> Result<CalibratedFhsModel> {
-    // Filter factor matrix strictly <= as_of_date and drop any incomplete rows.
+    // Keep weeks that finished trading by as_of_date and drop any incomplete rows.
     let mut aligned_dates = Vec::new();
     let mut aligned_rows = Vec::new();
     for (d, row) in input
@@ -366,7 +394,7 @@ fn calibrate_fhs_model(input: &PredictiveSimulationInput<'_>) -> Result<Calibrat
         .iter()
         .zip(input.factor_returns_weekly.rows.iter())
     {
-        if *d <= input.as_of_date && row.iter().all(|v| v.is_finite()) {
+        if weekly_bar_is_complete(*d, input.as_of_date) && row.iter().all(|v| v.is_finite()) {
             aligned_dates.push(*d);
             aligned_rows.push(row.clone());
         }
@@ -596,26 +624,23 @@ fn calibrate_fhs_model(input: &PredictiveSimulationInput<'_>) -> Result<Calibrat
     // 6. Calibrate aligned weekly FX log-returns for non-USD, non-JPY currencies.
     let dxy_idx = factors.iter().position(|f| f == "DXY");
     let usdjpy_idx = factors.iter().position(|f| f == "USDJPY");
-    let mut fx_currencies: Vec<String> = Vec::new();
-    let mut fx_seen: HashSet<String> = HashSet::new();
-    let mut maybe_add_ccy = |ccy: &str| {
-        let up = ccy.trim().to_ascii_uppercase();
-        if !up.is_empty() && up != "USD" && up != "JPY" && fx_seen.insert(up.clone()) {
-            fx_currencies.push(up);
-        }
-    };
-    maybe_add_ccy(&input.reporting_currency);
-    for book in &input.books {
-        for p in &book.positions {
-            maybe_add_ccy(&p.currency);
-        }
-        for v in &book.what_if_variants {
-            for p in &v.after_positions {
-                maybe_add_ccy(&p.currency);
-            }
-        }
+    let mut exposed_currencies: BTreeSet<String> = input
+        .books
+        .iter()
+        .flat_map(|b| {
+            b.positions
+                .iter()
+                .chain(b.what_if_variants.iter().flat_map(|v| &v.after_positions))
+        })
+        .filter_map(SimulationPositionInput::fx_exposure_currency)
+        .collect();
+    exposed_currencies.insert(input.reporting_currency.trim().to_ascii_uppercase());
+    exposed_currencies.remove("USD");
+    exposed_currencies.remove("");
+    if exposed_currencies.remove("JPY") && usdjpy_idx.is_none() {
+        return Err(missing_fx_history("JPY"));
     }
-    fx_currencies.sort();
+    let fx_currencies: Vec<String> = exposed_currencies.into_iter().collect();
     let fx_index: HashMap<String, usize> = fx_currencies
         .iter()
         .enumerate()
@@ -625,6 +650,7 @@ fn calibrate_fhs_model(input: &PredictiveSimulationInput<'_>) -> Result<Calibrat
     let mut fx_rescaled = vec![vec![0.0_f64; n_fx]; t_len];
     let mut fx_factor_betas = vec![(0.0_f64, 0.0_f64); n_fx];
     let mut fx_cond_residuals = vec![vec![0.0_f64; n_fx]; t_len];
+    let mut fx_modeled = vec![false; n_fx];
 
     if let Some(fx_mat) = input.fx_returns_weekly {
         let fx_date_idx: HashMap<NaiveDate, usize> = fx_mat
@@ -649,6 +675,7 @@ fn calibrate_fhs_model(input: &PredictiveSimulationInput<'_>) -> Result<Calibrat
                     }
                 }
                 if finite_vals.len() >= 8 {
+                    fx_modeled[fi] = true;
                     let (z, cur_vol, is_const) =
                         ewma_filter_series(&finite_vals, EWMA_LAMBDA_WEEKLY);
                     for (pos_i, &ri) in finite_idx.iter().enumerate() {
@@ -673,6 +700,11 @@ fn calibrate_fhs_model(input: &PredictiveSimulationInput<'_>) -> Result<Calibrat
                 }
             }
         }
+    }
+
+    // A currency left at zero would report no exchange-rate risk at all.
+    if let Some(fi) = fx_modeled.iter().position(|modeled| !modeled) {
+        return Err(missing_fx_history(&fx_currencies[fi]));
     }
 
     Ok(CalibratedFhsModel {
@@ -985,6 +1017,12 @@ fn regularized_inverse(sym_mat: &DMatrix<f64>, max_eig: f64) -> DMatrix<f64> {
     (&inv + inv.transpose()) * 0.5
 }
 
+fn missing_fx_history(ccy: &str) -> NamiError {
+    NamiError::InsufficientHistory(format!(
+        "Weekly exchange-rate history for {ccy} is unavailable, so the currency risk of this book can't be measured. Try again shortly."
+    ))
+}
+
 // ============================================================================
 // Book Compilation & Shared Batch Generation
 // ============================================================================
@@ -992,15 +1030,15 @@ fn regularized_inverse(sym_mat: &DMatrix<f64>, max_eig: f64) -> DMatrix<f64> {
 fn compile_book(
     positions: &[SimulationPositionInput],
     nav_reporting: f64,
-    reporting_currency: &str,
     model: &CalibratedFhsModel,
 ) -> CompiledBook {
     let k = model.factors.len();
-    let rep_up = reporting_currency.trim().to_ascii_uppercase();
     let compiled: Vec<CompiledPosition> = positions
         .iter()
         .map(|p| {
+            let hedged_to = p.hedge_currency();
             let mut proxy_legs = Vec::new();
+            let mut unhedged_legs = Vec::new();
             let mut eff_betas_abs = vec![0.0_f64; k];
             if !p.is_cash_like && !p.is_excluded {
                 for (ticker, &w) in &p.proxy_weights {
@@ -1009,16 +1047,15 @@ fn compile_book(
                     }
                     if let Some(&ti) = model.ticker_index.get(ticker) {
                         proxy_legs.push((ti, w));
+                        if hedged_to.is_some() && p.unhedged_proxies.contains(ticker) {
+                            unhedged_legs.push((ti, w));
+                        }
                         for fi in 0..k {
                             eff_betas_abs[fi] += w * model.betas_abs[ti][fi];
                         }
                     }
                 }
             }
-            let hedged_to_rep = p
-                .currency_hedged_to
-                .as_deref()
-                .is_some_and(|c| c.trim().eq_ignore_ascii_case(&rep_up));
             CompiledPosition {
                 position_id: p.position_id.clone(),
                 ticker: p.ticker.clone(),
@@ -1028,8 +1065,9 @@ fn compile_book(
                 is_cash_like: p.is_cash_like,
                 is_excluded: p.is_excluded,
                 proxy_legs,
+                unhedged_legs,
                 eff_betas_abs,
-                currency_hedged_to_reporting: hedged_to_rep,
+                hedged_to,
                 tags: p.tags.clone(),
             }
         })
@@ -1058,6 +1096,42 @@ fn fx_log_for_currency(
             .map(|&idx| fx_row[idx])
             .unwrap_or(0.0)
     }
+}
+
+/// `(return in USD, return in the reporting currency)` of a modeled position on one path.
+///
+/// A hedge fixes the asset's return for investors in the hedge currency, so only the move
+/// between that currency and the reporting currency is left. Legs outside the hedge keep the
+/// full USD-to-reporting move.
+#[inline]
+fn asset_returns(
+    pos: &CompiledPosition,
+    asset_usd_ret: &[f64],
+    g_rep: f64,
+    rep_mult: f64,
+    s_abs_row: &[f64],
+    fx_row: &[f64],
+    model: &CalibratedFhsModel,
+) -> (f64, f64) {
+    let r_usd = pos
+        .proxy_legs
+        .iter()
+        .map(|&(ti, w)| w * asset_usd_ret[ti])
+        .sum::<f64>()
+        .max(-1.0);
+    let Some(hedge_ccy) = pos.hedged_to.as_deref() else {
+        return (r_usd, (1.0 + r_usd) * rep_mult - 1.0);
+    };
+    let hedged_mult = (g_rep - fx_log_for_currency(hedge_ccy, s_abs_row, fx_row, model)).exp();
+    let unhedged_gross: f64 = pos
+        .unhedged_legs
+        .iter()
+        .map(|&(ti, w)| w * (1.0 + asset_usd_ret[ti]))
+        .sum();
+    (
+        r_usd,
+        (1.0 + r_usd) * hedged_mult - 1.0 + unhedged_gross * (rep_mult - hedged_mult),
+    )
 }
 
 fn init_stream_rngs(stream_seed: u64, tickers: &[String]) -> (StdRng, Vec<StdRng>) {
@@ -1211,16 +1285,9 @@ fn evaluate_book_loss_on_path(
         } else if pos.proxy_legs.is_empty() {
             0.0
         } else {
-            let mut r_usd = 0.0_f64;
-            for &(ti, w) in &pos.proxy_legs {
-                r_usd += w * asset_rets[ti];
-            }
-            r_usd = r_usd.max(-1.0);
-            if pos.currency_hedged_to_reporting {
-                r_usd
-            } else {
-                (1.0 + r_usd) * rep_mult - 1.0
-            }
+            let (_, ret_rep) =
+                asset_returns(pos, asset_rets, g_rep, rep_mult, s_row, fx_row, model);
+            ret_rep
         };
         total_loss -= pos.market_value_reporting * ret_rep;
     }
@@ -1281,7 +1348,6 @@ impl TailAccumulator {
     ) {
         let g_rep = batch.rep_fx_log[p];
         let rep_mult = batch.rep_fx_mult[p];
-        let rep_fx_delta = rep_mult - 1.0;
         let s_row = &batch.s_abs[p];
         let fx_row = &batch.fx_log[p];
         let asset_rets = &batch.asset_usd_ret[p];
@@ -1352,17 +1418,10 @@ impl TailAccumulator {
                     });
                 }
             } else if !pos.proxy_legs.is_empty() {
-                let mut r_usd = 0.0_f64;
-                for &(ti, w) in &pos.proxy_legs {
-                    r_usd += w * asset_rets[ti];
-                }
-                r_usd = r_usd.max(-1.0);
-                let fx_component = if pos.currency_hedged_to_reporting {
-                    0.0
-                } else {
-                    (1.0 + r_usd) * rep_fx_delta
-                };
-                ret_rep = r_usd + fx_component;
+                let r_usd;
+                (r_usd, ret_rep) =
+                    asset_returns(pos, asset_rets, g_rep, rep_mult, s_row, fx_row, model);
+                let fx_component = ret_rep - r_usd;
                 let loss_j = -v0 * ret_rep;
                 self.pos_losses[pi] += loss_j;
                 path_total_loss += loss_j;
@@ -2284,6 +2343,12 @@ fn compute_weighted_mixture_for_book(
                         reporting_currency_upper,
                         stream_seed,
                     );
+                    // Replaying needs the position in the component's own stream, not in the mix.
+                    if global_mixed_idx == summary.rep_path_idx {
+                        if let Some(rep) = acc.rep_path.as_mut() {
+                            rep.path_index = local_idx;
+                        }
+                    }
                 }
             }
             offset += count;
@@ -2403,7 +2468,7 @@ fn build_deduplicated_consolidated_input(
         }
     }
 
-    let first_dq = books[0].data_quality.clone();
+    let data_quality = combined_data_quality(books, &positions);
     Some(SimulationBookInput {
         book_id: "deduplicated_consolidated".to_string(),
         book_name: "Deduplicated Consolidated View".to_string(),
@@ -2412,10 +2477,68 @@ fn build_deduplicated_consolidated_input(
         is_consolidated: true,
         nav_reporting: nav_sum,
         holdings_snapshot_id: format!("consolidated_{}", books.len()),
-        data_quality: first_dq,
+        data_quality,
         positions,
         what_if_variants: Vec::new(),
     })
+}
+
+/// Exclusions, stale marks and warnings of every book, with exposure shares measured over the
+/// deduplicated positions.
+fn combined_data_quality(
+    books: &[SimulationBookInput],
+    positions: &[SimulationPositionInput],
+) -> DataQualitySummary {
+    fn union<T: Clone, K: std::hash::Hash + Eq>(
+        books: &[SimulationBookInput],
+        items: impl Fn(&DataQualitySummary) -> &Vec<T>,
+        key: impl Fn(&T) -> K,
+    ) -> Vec<T> {
+        let mut seen = HashSet::new();
+        books
+            .iter()
+            .flat_map(|b| items(&b.data_quality))
+            .filter(|item| seen.insert(key(item)))
+            .cloned()
+            .collect()
+    }
+    let gross = |only_excluded: bool| -> f64 {
+        positions
+            .iter()
+            .filter(|p| p.is_excluded || !only_excluded)
+            .map(|p| p.market_value_reporting.abs())
+            .sum()
+    };
+    let excluded = gross(true);
+    let excluded_pct = if gross(false) > 1e-12 {
+        excluded / gross(false)
+    } else {
+        0.0
+    };
+    DataQualitySummary {
+        stale_days: books
+            .iter()
+            .map(|b| b.data_quality.stale_days)
+            .max()
+            .unwrap_or(0),
+        is_stale: books.iter().any(|b| b.data_quality.is_stale),
+        modeled_exposure_pct: 1.0 - excluded_pct,
+        excluded_exposure_pct: excluded_pct,
+        excluded_exposure_reporting: excluded,
+        stale_tickers: union(books, |dq| &dq.stale_tickers, |t| t.ticker.clone()),
+        missing_history_tickers: union(
+            books,
+            |dq| &dq.missing_history_tickers,
+            |t| t.ticker.clone(),
+        ),
+        excluded_positions: union(
+            books,
+            |dq| &dq.excluded_positions,
+            |p| (p.position_id.clone(), p.ticker.clone(), p.currency.clone()),
+        ),
+        warnings: union(books, |dq| &dq.warnings, String::clone),
+        ..books[0].data_quality.clone()
+    }
 }
 
 // ============================================================================
@@ -2494,19 +2617,13 @@ pub fn run_predictive_stress_simulation(
 
     for book in &input.books {
         primary_indices.push(all_compiled.len());
-        all_compiled.push(compile_book(
-            &book.positions,
-            book.nav_reporting,
-            &reporting_upper,
-            &model,
-        ));
+        all_compiled.push(compile_book(&book.positions, book.nav_reporting, &model));
         let mut v_idx = Vec::with_capacity(book.what_if_variants.len());
         for v in &book.what_if_variants {
             v_idx.push(all_compiled.len());
             all_compiled.push(compile_book(
                 &v.after_positions,
                 v.after_nav_reporting,
-                &reporting_upper,
                 &model,
             ));
         }
@@ -2515,12 +2632,7 @@ pub fn run_predictive_stress_simulation(
 
     let consolidated_idx = dedup_consolidated_input.as_ref().map(|cb| {
         let idx = all_compiled.len();
-        all_compiled.push(compile_book(
-            &cb.positions,
-            cb.nav_reporting,
-            &reporting_upper,
-            &model,
-        ));
+        all_compiled.push(compile_book(&cb.positions, cb.nav_reporting, &model));
         idx
     });
 
@@ -2902,17 +3014,40 @@ pub fn compute_forecast_validation_summary(
         }
     }
 
-    let mut b95 = Vec::new();
-    let mut b99 = Vec::new();
-    for r in &deduped {
-        if let Some(realized) = r.realized_loss_pct {
-            b95.push(r.breach_95.unwrap_or(realized > r.baseline_var_95_pct));
-            b99.push(r.breach_99.unwrap_or(realized > r.baseline_var_99_pct));
+    let total = deduped.len();
+    let pending = deduped
+        .iter()
+        .filter(|r| r.realized_loss_pct.is_none())
+        .count();
+
+    // The coverage test assumes independent weeks. Books held over the same week share its
+    // market move, and forecasts made before the previous one ended share days, so the test
+    // uses one book and forecasts that do not overlap.
+    let mut independent: IndexMap<&str, Vec<&PredictiveForecastRecord>> = IndexMap::new();
+    for r in deduped {
+        if r.realized_loss_pct.is_none() {
+            continue;
+        }
+        let kept = independent.entry(r.book_id.as_str()).or_default();
+        if kept
+            .last()
+            .is_none_or(|prev| r.forecast_date >= prev.target_end_date)
+        {
+            kept.push(r);
         }
     }
+    let series = independent
+        .into_values()
+        .max_by_key(Vec::len)
+        .unwrap_or_default();
+    let mut b95 = Vec::with_capacity(series.len());
+    let mut b99 = Vec::with_capacity(series.len());
+    for r in &series {
+        let realized = r.realized_loss_pct.unwrap_or(0.0);
+        b95.push(r.breach_95.unwrap_or(realized > r.baseline_var_95_pct));
+        b99.push(r.breach_99.unwrap_or(realized > r.baseline_var_99_pct));
+    }
     let evaluated = b95.len();
-    let total = deduped.len();
-    let pending = total.saturating_sub(evaluated);
 
     if evaluated == 0 {
         return ForecastValidationSummary {
@@ -2937,6 +3072,7 @@ pub fn compute_forecast_validation_summary(
     let clust95 = compute_breach_clustering(&b95);
     let clust99 = compute_breach_clustering(&b99);
 
+    let book_name = &series[0].book_name;
     let enough = evaluated >= MIN_WALK_FORWARD_SAMPLES;
     let cov95_ok = ci95_lo <= 0.05 && 0.05 <= ci95_hi;
     let cov99_ok = ci99_lo <= 0.01 && 0.01 <= ci99_hi;
@@ -2944,17 +3080,17 @@ pub fn compute_forecast_validation_summary(
 
     let status_message = if !enough {
         format!(
-            "Insufficient out-of-sample history ({evaluated} / {MIN_WALK_FORWARD_SAMPLES} weekly realizations). Experimental only — walk-forward calibration gate not met."
+            "Insufficient out-of-sample history ({evaluated} / {MIN_WALK_FORWARD_SAMPLES} non-overlapping weekly realizations for '{book_name}'). Experimental only — walk-forward calibration gate not met."
         )
     } else if gate_passed {
         format!(
-            "Walk-forward baseline VaR coverage within 95% Wilson CI over {evaluated} realizations (95% breach {:.2}%, 99% breach {:.2}%). Conditional AI mixtures still require independent scenario-probability calibration.",
+            "Walk-forward baseline VaR coverage within 95% Wilson CI over {evaluated} non-overlapping realizations for '{book_name}' (95% breach {:.2}%, 99% breach {:.2}%). Conditional AI mixtures still require independent scenario-probability calibration.",
             r95 * 100.0,
             r99 * 100.0
         )
     } else {
         format!(
-            "Calibration warning over {evaluated} realizations: observed breach rates (95%: {:.2}%, 99%: {:.2}%) fall outside nominal 95% Wilson bounds.",
+            "Calibration warning over {evaluated} non-overlapping realizations for '{book_name}': observed breach rates (95%: {:.2}%, 99%: {:.2}%) fall outside nominal 95% Wilson bounds.",
             r95 * 100.0,
             r99 * 100.0
         )
@@ -3039,7 +3175,7 @@ mod tests {
         let resid = TimeSeriesMatrix::empty();
         let stats = IndexMap::new();
         let input = PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 0.2, // 1 day -> MUST reject!
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3100,7 +3236,7 @@ mod tests {
             tags: vec![],
         };
         let input = PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3128,6 +3264,7 @@ mod tests {
                     is_excluded: false,
                     proxy_weights: IndexMap::new(),
                     currency_hedged_to: None,
+                    unhedged_proxies: Vec::new(),
                     tags: vec!["cash".to_string()],
                 }],
                 what_if_variants: vec![],
@@ -3204,7 +3341,7 @@ mod tests {
         let exp_es_99 = expected_losses[99];
 
         let input = PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3232,6 +3369,7 @@ mod tests {
                     is_excluded: false,
                     proxy_weights: pw,
                     currency_hedged_to: None,
+                    unhedged_proxies: Vec::new(),
                     tags: vec!["core".to_string(), "us".to_string()],
                 }],
                 what_if_variants: vec![],
@@ -3319,6 +3457,7 @@ mod tests {
                 is_excluded: false,
                 proxy_weights: IndexMap::new(),
                 currency_hedged_to: None,
+                unhedged_proxies: Vec::new(),
                 tags: vec![],
             }],
             what_if_variants: vec![],
@@ -3326,7 +3465,7 @@ mod tests {
 
         // 1. JPY cash reported in USD: yen appreciation is a GAIN (negative loss = -(1/0.95 - 1))!
         let usd_out = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3353,7 +3492,7 @@ mod tests {
 
         // 2. JPY cash reported in JPY: exact 0.0 JPY P&L regardless of USDJPY shock!
         let jpy_out = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "JPY".to_string(),
             factor_returns_weekly: &fac,
@@ -3431,6 +3570,7 @@ mod tests {
                     is_excluded: false,
                     proxy_weights: pw("LONG_A"),
                     currency_hedged_to: None,
+                    unhedged_proxies: Vec::new(),
                     tags: vec!["growth".to_string()],
                 },
                 SimulationPositionInput {
@@ -3443,6 +3583,7 @@ mod tests {
                     is_excluded: false,
                     proxy_weights: pw("CORR_C"),
                     currency_hedged_to: None,
+                    unhedged_proxies: Vec::new(),
                     tags: vec!["growth".to_string()],
                 },
             ],
@@ -3470,6 +3611,7 @@ mod tests {
                         is_excluded: false,
                         proxy_weights: pw("LONG_A"),
                         currency_hedged_to: None,
+                        unhedged_proxies: Vec::new(),
                         tags: vec!["growth".to_string()],
                     },
                     SimulationPositionInput {
@@ -3482,6 +3624,7 @@ mod tests {
                         is_excluded: false,
                         proxy_weights: pw("HEDGE_B"),
                         currency_hedged_to: None,
+                        unhedged_proxies: Vec::new(),
                         tags: vec!["hedge".to_string()],
                     },
                 ],
@@ -3490,7 +3633,7 @@ mod tests {
 
         // Pass book_corr TWICE (duplicate book!) to verify overlap guard & zero double-summing.
         let make_input = || PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3540,6 +3683,11 @@ mod tests {
         assert!(cmp.delta_es_99_reporting < -1_000.0);
     }
 
+    fn week_start(i: i64) -> String {
+        let first = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        (first + Duration::weeks(i)).format("%Y-%m-%d").to_string()
+    }
+
     #[test]
     fn walk_forward_validation_reports_clustering_and_sample_gate() {
         let now = Utc::now();
@@ -3553,8 +3701,8 @@ mod tests {
                 scenario_set_id: None,
                 book_id: "b1".to_string(),
                 book_name: "Book 1".to_string(),
-                forecast_date: format!("2026-01-{:02}", i + 1),
-                target_end_date: format!("2026-01-{:02}", i + 8),
+                forecast_date: week_start(i),
+                target_end_date: week_start(i + 1),
                 horizon_weeks: 1.0,
                 reporting_currency: "USD".to_string(),
                 baseline_var_95_pct: 0.04,
@@ -3574,6 +3722,34 @@ mod tests {
         assert_eq!(summary.clustering_95.max_consecutive_breaches, 2);
         assert_eq!(summary.clustering_95.n11, 1);
         assert!(!summary.calibration_gate_passed); // < 52 samples!
+
+        // Six books over the same ten weeks saw the same ten market moves, not sixty.
+        let six_books: Vec<_> = (0..6)
+            .flat_map(|b| {
+                recs.iter().map(move |r| PredictiveForecastRecord {
+                    book_id: format!("b{b}"),
+                    ..r.clone()
+                })
+            })
+            .collect();
+        let summary = compute_forecast_validation_summary(&six_books);
+        assert_eq!(summary.total_forecasts, 60);
+        assert_eq!(summary.evaluated_sample_size, 10);
+        assert_eq!(summary.clustering_95.max_consecutive_breaches, 2);
+        assert!(!summary.calibration_gate_passed);
+
+        // Daily forecasts of a one-week loss overlap: 60 of them cover nine separate weeks.
+        let first = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let daily: Vec<_> = (0..60)
+            .map(|d| PredictiveForecastRecord {
+                forecast_date: (first + Duration::days(d)).to_string(),
+                target_end_date: (first + Duration::days(d + 7)).to_string(),
+                ..recs[0].clone()
+            })
+            .collect();
+        let summary = compute_forecast_validation_summary(&daily);
+        assert_eq!(summary.evaluated_sample_size, 9);
+        assert!(!summary.calibration_gate_passed);
     }
 
     #[test]
@@ -3632,6 +3808,7 @@ mod tests {
                 is_excluded: false,
                 proxy_weights: pw("AAA"),
                 currency_hedged_to: None,
+                unhedged_proxies: Vec::new(),
                 tags: vec![],
             }],
             what_if_variants: vec![],
@@ -3655,6 +3832,7 @@ mod tests {
                 is_excluded: false,
                 proxy_weights: pw("BBB"),
                 currency_hedged_to: None,
+                unhedged_proxies: Vec::new(),
                 tags: vec![],
             }],
             what_if_variants: vec![],
@@ -3670,6 +3848,7 @@ mod tests {
             is_excluded: false,
             proxy_weights: pw("CCC"),
             currency_hedged_to: None,
+            unhedged_proxies: Vec::new(),
             tags: vec![],
         });
         book_b_plus_c.nav_reporting = 100_000.0;
@@ -3693,7 +3872,7 @@ mod tests {
         };
 
         let run_ab = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3715,7 +3894,7 @@ mod tests {
 
         // 1. Reorder [Book B, Book A] -> Book A & Book B metrics must be bit-for-bit identical!
         let run_ba = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3753,7 +3932,7 @@ mod tests {
 
         // 2. Add a 3rd ticker CCC with parametric residual -> Book A draws stay bit-for-bit identical!
         let run_plus_c = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3787,7 +3966,7 @@ mod tests {
 
         // 3. Different batch_size (1_250 vs 400) -> bit-for-bit identical!
         let run_batch = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3852,6 +4031,7 @@ mod tests {
                     is_excluded: false,
                     proxy_weights: pw_us,
                     currency_hedged_to: None,
+                    unhedged_proxies: Vec::new(),
                     tags: vec!["us".to_string()],
                 },
                 SimulationPositionInput {
@@ -3864,6 +4044,7 @@ mod tests {
                     is_excluded: false,
                     proxy_weights: IndexMap::new(),
                     currency_hedged_to: None,
+                    unhedged_proxies: Vec::new(),
                     tags: vec!["fx".to_string()],
                 },
             ],
@@ -3899,7 +4080,7 @@ mod tests {
             tags: vec![],
         };
         let dup_err = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3961,7 +4142,7 @@ mod tests {
         weights.insert("yen_drop".to_string(), 0.25);
 
         let out = run_predictive_stress_simulation(&PredictiveSimulationInput {
-            as_of_date: *fac.dates.last().unwrap(),
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
             horizon_weeks: 1.0,
             reporting_currency: "USD".to_string(),
             factor_returns_weekly: &fac,
@@ -3982,6 +4163,8 @@ mod tests {
         .unwrap();
 
         let mix = out.books[0].weighted_mixture.as_ref().unwrap();
+        // The worst path comes from a 1,000-path scenario slice, and is numbered within it.
+        assert!(mix.representative_tail_path.path_index < 1_000);
         assert_eq!(mix.metric_kind, "scenario_weighted_stress_result");
         assert!(!mix.is_predictive_var);
         assert!(
@@ -4064,6 +4247,7 @@ mod tests {
                 is_excluded: false,
                 proxy_weights: pw,
                 currency_hedged_to: None,
+                unhedged_proxies: Vec::new(),
                 tags: vec![],
             }],
             what_if_variants: vec![],
@@ -4191,5 +4375,154 @@ mod tests {
         assert_eq!(summary.breach_count_95, 3);
         assert_eq!(summary.breach_count_99, 1);
         assert!(summary.calibration_gate_passed);
+    }
+
+    /// Mean loss of one $100,000 position when USDJPY rises by 0.10 (log) and assets stay flat.
+    fn loss_when_the_yen_falls(
+        position: SimulationPositionInput,
+        reporting_currency: &str,
+    ) -> Result<f64> {
+        let (fac, basis) = make_synthetic_factors(90);
+        let tickers: Vec<String> = position.proxy_weights.keys().cloned().collect();
+        let betas = BetaMatrix {
+            rows: vec![vec![0.0; 4]; tickers.len()],
+            tickers,
+            factors: fac.columns.clone(),
+        };
+        let out = run_predictive_stress_simulation(&PredictiveSimulationInput {
+            as_of_date: *fac.dates.last().unwrap() + chrono::Duration::days(4),
+            horizon_weeks: 1.0,
+            reporting_currency: reporting_currency.to_string(),
+            factor_returns_weekly: &fac,
+            basis: &basis,
+            betas_rel: &betas,
+            residuals_weekly: &TimeSeriesMatrix::empty(),
+            ticker_stats: &IndexMap::new(),
+            fx_returns_weekly: None,
+            books: vec![one_position_book("b1", position)],
+            scenarios: vec![PredictiveStressScenario {
+                scenario_id: "weak_yen".to_string(),
+                title: "Weak yen".to_string(),
+                horizon_weeks: 1.0,
+                market_hypothesis: "Weak yen".to_string(),
+                factor_shocks: vec![PredictiveFactorShockSpec {
+                    factor: "USDJPY".to_string(),
+                    unit: "log_return".to_string(),
+                    shock: 0.10,
+                    range_low: 0.05,
+                    range_high: 0.15,
+                    rationale: "Weak yen".to_string(),
+                }],
+                evidence_timestamps: vec!["2024-06-01".to_string()],
+                assumptions: vec!["A".to_string()],
+                tags: vec![],
+            }],
+            scenario_weights: None,
+            seed: 5,
+            num_paths: 1_000,
+            batch_size: 500,
+            threshold_losses_pct: vec![0.05],
+            threshold_loss_reporting: None,
+        })?;
+        let metric = &out.books[0].conditional_scenarios[0];
+        assert!(metric.tail_drivers.es99_reconciliation_gap_reporting.abs() < 1e-6);
+        Ok(metric.mean_loss_pct)
+    }
+
+    fn one_position_book(id: &str, position: SimulationPositionInput) -> SimulationBookInput {
+        SimulationBookInput {
+            book_id: id.to_string(),
+            book_name: id.to_string(),
+            scope_kind: "portfolio".to_string(),
+            member_portfolio_ids: vec![id.to_string()],
+            is_consolidated: false,
+            nav_reporting: 100_000.0,
+            holdings_snapshot_id: "h".to_string(),
+            data_quality: DataQualitySummary::default(),
+            positions: vec![position],
+            what_if_variants: vec![],
+        }
+    }
+
+    fn position(currency: &str, is_cash_like: bool) -> SimulationPositionInput {
+        let mut proxy_weights = IndexMap::new();
+        if !is_cash_like {
+            proxy_weights.insert("ACWI".to_string(), 0.30);
+            proxy_weights.insert("TLT".to_string(), 0.70);
+        }
+        SimulationPositionInput {
+            position_id: "p1".to_string(),
+            ticker: "P1".to_string(),
+            name: "P1".to_string(),
+            currency: currency.to_string(),
+            market_value_reporting: 100_000.0,
+            is_cash_like,
+            is_excluded: false,
+            proxy_weights,
+            currency_hedged_to: None,
+            unhedged_proxies: Vec::new(),
+            tags: vec![],
+        }
+    }
+
+    #[test]
+    fn a_hedge_covers_only_its_own_currency_and_its_own_legs() {
+        let yen_falls = 0.10_f64;
+        for (hedged_to, unhedged, reporting, expected) in [
+            (None, "", "USD", 0.0),
+            (None, "", "JPY", 1.0 - yen_falls.exp()),
+            (Some("JPY"), "", "JPY", 0.0),
+            (Some("JPY"), "", "USD", 1.0 - (-yen_falls).exp()),
+            (Some("JPY"), "ACWI", "JPY", 0.30 * (1.0 - yen_falls.exp())),
+            (
+                Some("JPY"),
+                "ACWI",
+                "USD",
+                0.70 * (1.0 - (-yen_falls).exp()),
+            ),
+        ] {
+            let mut p = position("USD", false);
+            p.currency_hedged_to = hedged_to.map(str::to_string);
+            p.unhedged_proxies = vec![unhedged.to_string()];
+            let loss = loss_when_the_yen_falls(p, reporting).unwrap();
+            assert!(
+                (loss - expected).abs() < 1e-9,
+                "hedged to {hedged_to:?} except {unhedged:?}, in {reporting}: {loss} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_exchange_rate_history_is_an_error_not_zero_risk() {
+        for (p, reporting, currency) in [
+            (position("EUR", true), "USD", "EUR"),
+            (position("USD", false), "EUR", "EUR"),
+        ] {
+            let err = loss_when_the_yen_falls(p, reporting).unwrap_err();
+            assert!(matches!(err, NamiError::InsufficientHistory(_)), "{err}");
+            assert!(err.to_string().contains(currency), "{err}");
+        }
+        // An excluded or empty position has no exchange-rate risk to measure.
+        let mut p = position("EUR", true);
+        p.is_excluded = true;
+        assert_eq!(loss_when_the_yen_falls(p, "USD").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn the_combined_book_reports_the_exclusions_of_every_book() {
+        let clean = one_position_book("a", position("USD", false));
+        let mut excluded = position("USD", false);
+        excluded.position_id = "p2".to_string();
+        excluded.is_excluded = true;
+        excluded.market_value_reporting = 300_000.0;
+        let mut partial = one_position_book("b", excluded);
+        partial.data_quality.is_stale = true;
+        partial.data_quality.warnings = vec!["75% excluded".to_string()];
+        let both = build_deduplicated_consolidated_input(&[clean, partial]).unwrap();
+        let dq = both.data_quality;
+        assert!(dq.is_stale);
+        assert_eq!(dq.warnings, vec!["75% excluded".to_string()]);
+        assert!((dq.excluded_exposure_pct - 0.75).abs() < 1e-12);
+        assert_eq!(dq.excluded_exposure_reporting, 300_000.0);
     }
 }

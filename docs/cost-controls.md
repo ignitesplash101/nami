@@ -38,9 +38,17 @@ hit every single day), plus a small overshoot equal to simultaneously in-flight
 runs. (Default fallback in `nami-core/src/config.rs` remains $25/day and 500
 runs/day for local/custom overrides.)
 
-The cache (object storage, 7-day TTL, [backend/crates/nami-data/src/cache.rs](../backend/crates/nami-data/src/cache.rs)) still absorbs identical requests at $0, and the daily **run cap** counts **paid runs only** — a cache hit makes zero model calls and is not charged against it. Concurrent identical requests are collapsed by per-key single-flight locks, so a burst on one scenario computes once rather than N times.
+The cache (object storage, 7-day TTL, [backend/crates/nami-data/src/cache.rs](../backend/crates/nami-data/src/cache.rs)) still absorbs identical requests at $0, and the daily **run cap** counts **paid runs only** — a cache hit makes zero model calls and is not charged against it. Concurrent identical requests are collapsed by per-key single-flight locks, so a burst on one scenario computes once rather than N times. Theme sensitivity and paid analysis reviews share one paid call per identical request in the same way.
 
-**Standing cost warning: the scheduled pre-warm.** [`.github/workflows/prewarm.yml`](../.github/workflows/prewarm.yml) runs [`scripts/prewarm_samples.py`](../scripts/prewarm_samples.py) at 21:30 UTC on weekdays with `--limit 16` whenever repository variable `NAMI_BASE_URL` is configured. At measured model token usage (~$0.15/run), 16 weekday warms add **~$2.40/trading day (~$50/month)** of genuinely additional spend even with zero visitors. Keep `NAMI_BASE_URL` unset (or reduce `--limit` / switch to manual `workflow_dispatch`) to keep baseline LLM spend at `$0` when idle.
+**How a paid call is recorded.** Each call reserves its estimated cost first, then settles to the
+tokens actually used, including the tokens of attempts that failed and were retried. When the
+provider reports no token count, the estimate is booked instead of zero. Settling runs in the
+background, so a closed browser tab doesn't leave it half done. A call that is cancelled while it
+is still running releases its reservation and books nothing, although the provider may still
+charge for part of it; it does count toward the daily run cap. A result that cannot be read back
+from the cache is treated as a miss and is paid for again.
+
+**Standing cost warning: the scheduled pre-warm.** [`.github/workflows/prewarm.yml`](../.github/workflows/prewarm.yml) runs [`scripts/prewarm_samples.py`](../scripts/prewarm_samples.py) at 21:30 UTC on weekdays with `--limit 16` whenever repository variable `NAMI_BASE_URL` is configured. At measured model token usage (~$0.15/run), 16 weekday warms add **~$2.40/trading day (~$50/month)** of genuinely additional spend even with zero visitors. Keep `NAMI_BASE_URL` unset (or reduce `--limit` / switch to manual `workflow_dispatch`) to keep baseline LLM spend at `$0` when idle; the scheduled job is then skipped rather than reported as a failure.
 
 **Admin cost ceiling**: admin calls use the same paid-run and estimated-cost breakers.
 The passcode expands access to arbitrary books, adjustments, and multi-call theme
@@ -96,6 +104,8 @@ gcloud run services update nami --region=asia-northeast1 \
     --update-secrets=PASSCODE=nami-passcode:latest
 ```
 
+Use a long random passcode (at least 20 characters): the app does not enforce a minimum.
+
 The platform rolls the revision and invalidates existing admin cookies automatically — `backend/crates/nami-server/src/auth.rs` signs with the current passcode, so old cookies fail signature verification.
 
 ---
@@ -104,6 +114,7 @@ The platform rolls the revision and invalidates existing admin cookies automatic
 
 - **Model unit-price changes**: The provider can change token prices. The in-app estimator's prices live in `backend/crates/nami-core/src/config.rs` (`PRICE_INPUT_PER_MTOK` / `PRICE_OUTPUT_PER_MTOK`, overridable via env, defaulting to `$1.50/$7.50` per 1M tokens with thinking tokens booked at the output rate). Re-check both defaults whenever the provider reprices the model.
 - **Cache infrastructure failure**: if the GCS bucket becomes unwritable, every request becomes a cache miss. The billing alert catches this within 24 hrs.
+- **Search fees**: web-search grounding is billed per query by the provider and is not part of the in-app estimate, which covers tokens only.
 - **Side-channel cost**: the market data feed / MOF JGB / FRED are free; document store reads/writes and object storage cache storage stay inside free-tier limits.
 
 ---

@@ -50,7 +50,7 @@ pub fn gateway_tool_definitions(interactive_analysis_enabled: bool) -> Vec<Value
                     "mode":{"type":"string","enum":["compact","summary","full"]},
                     "select":paths,"omit":paths,"max_items":cap,
                     "max_bytes":{"type":"integer","minimum":512,"maximum":200000},
-                    "include_text":{"type":"boolean"}
+                    "include_text":{"type":"boolean","description":"Add a readable summary after the JSON."}
                 }},
                 "dry_run":{"type":"boolean","description":"Check plan, scopes and AI use only."},
                 "allow_paid_steps":{"type":"boolean","description":"Required for paid AI in steps."},
@@ -87,6 +87,70 @@ pub fn gateway_tool_definitions(interactive_analysis_enabled: bool) -> Vec<Value
     ]
 }
 
+/// Check a gateway call against its advertised schema. A misspelled `dry_run` or `arguments`
+/// would otherwise run a real change, or run it on the default portfolio.
+fn check_gateway_call(tool: &str, args: &Map<String, Value>) -> Result<(), String> {
+    static SCHEMAS: OnceLock<HashMap<String, Value>> = OnceLock::new();
+    let schemas = SCHEMAS.get_or_init(|| {
+        gateway_tool_definitions(false)
+            .into_iter()
+            .filter_map(|def| {
+                Some((
+                    def["name"].as_str()?.to_string(),
+                    def["inputSchema"].clone(),
+                ))
+            })
+            .collect()
+    });
+    match schemas.get(tool) {
+        Some(schema) => check_fields(schema, args, tool),
+        None => Ok(()),
+    }
+}
+
+fn check_fields(schema: &Value, sent: &Map<String, Value>, path: &str) -> Result<(), String> {
+    // Free-form objects, such as an operation's own arguments, are checked by that operation.
+    let Some(known) = schema["properties"].as_object() else {
+        return Ok(());
+    };
+    for (key, value) in sent.iter().filter(|(_, value)| !value.is_null()) {
+        let Some(field) = known.get(key) else {
+            let accepted = known.keys().map(String::as_str).collect::<Vec<_>>();
+            return Err(format!(
+                "Unknown field '{key}' in {path}. Accepted: {}.",
+                accepted.join(", ")
+            ));
+        };
+        if field["type"] == "boolean" && !value.is_boolean() {
+            return Err(format!("'{key}' in {path} must be true or false."));
+        }
+        if let (Some(choices), Some(choice)) = (field["enum"].as_array(), value.as_str()) {
+            let choices: Vec<&str> = choices.iter().filter_map(Value::as_str).collect();
+            if !choices
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(choice.trim()))
+            {
+                return Err(format!(
+                    "'{key}' in {path} must be one of: {}.",
+                    choices.join(", ")
+                ));
+            }
+        }
+        match value {
+            Value::Object(fields) => check_fields(field, fields, key)?,
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(fields) = item.as_object() {
+                        check_fields(&field["items"], fields, &format!("{key}[{i}]"))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Catalog Metadata, Cost Classification, Synonym Expansion & Workflows
 // ---------------------------------------------------------------------------
@@ -103,6 +167,7 @@ struct CatalogEntry {
     required_params: Vec<String>,
     key_params: Vec<String>,
     tags: &'static [&'static str],
+    intents: &'static [&'static str],
     schema: Value,
     annotations: Value,
     example: Value,
@@ -430,6 +495,98 @@ fn classify_tool_meta(name: &str) -> (&'static str, &'static str, &'static [&'st
     }
 }
 
+/// Everyday words that point at one operation. Category tags are shared by several
+/// operations, so on their own they cannot tell "sell" from "covid" or "today".
+fn intent_words(name: &str) -> &'static [&'static str] {
+    match name {
+        "run_stress_scenario" => &[
+            "happens",
+            "yen",
+            "dollar",
+            "oil",
+            "war",
+            "recession",
+            "tariff",
+            "tariffs",
+            "strengthens",
+            "weakens",
+            "stagflation",
+            "election",
+            "geopolitical",
+            "scenario",
+        ],
+        "run_stress_pack" => &[
+            "worst",
+            "downside",
+            "bad",
+            "fragile",
+            "vulnerable",
+            "scorecard",
+        ],
+        "replay_historical_events" => &[
+            "2000",
+            "2008",
+            "2011",
+            "2018",
+            "2020",
+            "2022",
+            "covid",
+            "gfc",
+            "lehman",
+            "dotcom",
+            "crash",
+            "crisis",
+            "past",
+            "history",
+            "historical",
+        ],
+        "simulate_what_if" => &["sell", "buy", "trim", "swap", "whatif", "half", "double"],
+        "get_mtm_valuation" => &[
+            "today",
+            "make",
+            "lost",
+            "gain",
+            "gains",
+            "worth",
+            "yesterday",
+        ],
+        "get_risk_analytics" => &[
+            "diversified",
+            "diversification",
+            "concentrated",
+            "concentration",
+            "riskiest",
+            "riskier",
+            "contributors",
+            "correlated",
+        ],
+        "run_monte_carlo" => &[
+            "chance",
+            "probability",
+            "odds",
+            "likely",
+            "likelihood",
+            "losing",
+        ],
+        "optimize_portfolio" => &["reduce", "lower", "improve", "safer", "volatility"],
+        "manage_transactions" => &[
+            "trade",
+            "trades",
+            "transaction",
+            "record",
+            "bought",
+            "sold",
+            "deposit",
+            "deposited",
+            "withdrew",
+        ],
+        "get_performance_analytics" => &["dividend", "dividends", "income", "fees", "realized"],
+        "delete_portfolio" => &["delete", "remove", "erase"],
+        "visualize_analysis" => &["chart", "plot", "graph"],
+        _ => &[],
+    }
+}
+
 fn concise_example(name: &str) -> Value {
     match name {
         "run_monte_carlo" => json!({
@@ -460,20 +617,33 @@ fn concise_example(name: &str) -> Value {
     }
 }
 
+/// First sentence of a description, cut at a clause boundary when it runs long.
 fn trim_summary(desc: &str) -> String {
-    let first_sentence = desc
-        .split(". ")
-        .next()
-        .unwrap_or(desc)
-        .trim()
-        .trim_end_matches('.');
-    if first_sentence.chars().count() <= 165 {
-        format!("{first_sentence}.")
-    } else {
-        let mut s: String = first_sentence.chars().take(162).collect();
-        s.push_str("...");
-        s
+    const MAX_CHARS: usize = 165;
+    let end = desc
+        .match_indices(". ")
+        .map(|(i, _)| i)
+        .find(|&i| !["e.g", "i.e", "vs"].iter().any(|a| desc[..i].ends_with(a)))
+        .unwrap_or(desc.len());
+    let sentence = desc[..end].trim().trim_end_matches('.');
+    let Some((cut, _)) = sentence.char_indices().nth(MAX_CHARS) else {
+        return format!("{sentence}.");
+    };
+    let mut head = &sentence[..cut];
+    let mut at_boundary = false;
+    // Drop an aside that would be left open.
+    while head.matches('(').count() > head.matches(')').count() {
+        head = &head[..head.rfind('(').expect("counted above")];
+        at_boundary = true;
     }
+    if !at_boundary {
+        let clause = [", ", "; ", " — "]
+            .iter()
+            .filter_map(|sep| head.rfind(sep))
+            .max();
+        head = &head[..clause.or_else(|| head.rfind(' ')).unwrap_or(head.len())];
+    }
+    format!("{}.", head.trim_end().trim_end_matches([',', ';', ':']))
 }
 
 const DAILY_BRIEF: &str = "workflow:daily_risk_and_stress_brief";
@@ -567,7 +737,7 @@ fn workflow_recipes() -> Vec<WorkflowRecipe> {
                     { "id": "mtm", "tool": "get_mtm_valuation", "arguments": { "portfolio_id": "<portfolio_id>" },
                       "select": ["scope_label","reporting_currency","as_of_date","nav","daily_pnl","daily_return_pct","cash_balance","coverage","warnings"] },
                     { "id": "risk", "tool": "get_risk_analytics", "arguments": { "portfolio_id": "<portfolio_id>" },
-                      "select": ["annualized_vol","var_es","coverage","valuation_unresolved","warnings"] },
+                      "select": ["annualized_vol","var_es","coverage","valuation_unresolved","model_notes"] },
                     { "id": "pack", "tool": "run_stress_pack", "arguments": { "portfolio_id": "<portfolio_id>" },
                       "select": ["stress_pack.portfolio_name","stress_pack.as_of","stress_pack.summary","disclaimer"] }
                 ],
@@ -595,7 +765,7 @@ fn workflow_recipes() -> Vec<WorkflowRecipe> {
                         "id": "rev",
                         "tool": "run_reverse_stress_test",
                         "arguments": { "portfolio_key": "us_tech_growth", "target_loss_pct": -0.20 },
-                        "select": ["achieved_loss_pct", "mahalanobis_distance", "plausibility_tier", "top_factor_shocks"]
+                        "select": ["achieved_loss_pct", "mahalanobis_distance", "plausibility_label", "top_drivers", "factor_shocks", "explanation"]
                     }
                 ],
                 "output": { "mode": "compact" }
@@ -612,7 +782,7 @@ fn workflow_recipes() -> Vec<WorkflowRecipe> {
             tags: &["chart", "interactive", "waterfall", "heatmap", "compare", "explain", "ask"],
             pipeline: json!({
                 "tool": "ask_analysis",
-                "arguments": { "prompt": "Compare AI Capex Unwind before and after trimming top holding by 10%" },
+                "arguments": { "portfolio_id": "<portfolio_id>", "prompt": "Compare AI Capex Unwind before and after trimming top holding by 10%" },
                 "output": { "mode": "compact" }
             }),
         },
@@ -628,7 +798,7 @@ fn workflow_recipes() -> Vec<WorkflowRecipe> {
             pipeline: json!({
                 "steps": [
                     { "id": "status", "tool": "predictive_stress_read", "arguments": { "action": "status" } },
-                    { "id": "base", "tool": "run_predictive_stress_baseline", "arguments": { "selector": { "portfolio_key": "us_tech_growth" }, "tier": "preview", "seed": 42 }, "select": ["run_id", "books[0].baseline.metrics"] }
+                    { "id": "base", "tool": "run_predictive_stress_baseline", "arguments": { "selector": { "portfolio_key": "us_tech_growth" }, "tier": "preview", "seed": 42 }, "select": ["id", "books[0].book_name", "books[0].baseline.var_99_pct", "books[0].baseline.es_99_pct", "books[0].baseline.max_loss_pct", "books[0].baseline.calibration_notice"] }
                 ],
                 "output": { "mode": "compact" }
             }),
@@ -741,6 +911,20 @@ fn expand_query_tokens(query: &str) -> Vec<String> {
         ("ストレス", "stress"),
         ("保有銘柄", "get_portfolio"),
         ("ポートフォリオ一覧", "list_portfolios"),
+        ("円高", "run_stress_scenario"),
+        ("円安", "run_stress_scenario"),
+        ("景気後退", "run_stress_scenario"),
+        ("暴落", "replay_historical_events"),
+        ("危機", "replay_historical_events"),
+        ("分散", "get_risk_analytics"),
+        ("相関", "get_risk_analytics"),
+        ("売ったら", "simulate_what_if"),
+        ("買ったら", "simulate_what_if"),
+        ("取引", "manage_transactions"),
+        ("配当", "get_performance_analytics"),
+        ("グラフ", "visualize_analysis"),
+        ("チャート", "visualize_analysis"),
+        ("純資産", "get_net_worth"),
     ] {
         if query.contains(term) {
             push(alias.to_string());
@@ -760,9 +944,11 @@ fn expand_query_tokens(query: &str) -> Vec<String> {
             }
             "hedge" | "rebalance" | "allocation" => &["optimize", "frontier", "whatif"],
             "nav" | "mark" | "mtm" | "fx" => &["valuation", "mtm", "currency"],
-            "a" | "my" | "the" | "and" | "i" | "in" | "to" | "me" | "of" | "for" | "is" | "how" => {
-                continue
-            }
+            "a" | "an" | "my" | "the" | "and" | "or" | "i" | "in" | "on" | "at" | "to" | "me"
+            | "of" | "for" | "from" | "with" | "is" | "are" | "am" | "be" | "do" | "does"
+            | "did" | "have" | "has" | "would" | "could" | "should" | "can" | "will" | "how"
+            | "what" | "which" | "when" | "if" | "it" | "this" | "that" | "much" | "show"
+            | "give" | "tell" | "please" => continue,
             "chart" | "plot" | "graph" | "visual" | "visualize" => {
                 &["visualize", "analysis", "waterfall", "heatmap"]
             }
@@ -772,6 +958,9 @@ fn expand_query_tokens(query: &str) -> Vec<String> {
             "beta" | "factor" | "exposures" => &["profile", "risk", "factors"],
             _ => &[],
         };
+        if tok.len() > 4 && tok.ends_with('s') && !tok.ends_with("ss") {
+            push(tok[..tok.len() - 1].to_string());
+        }
         push(tok);
         for &s in syns {
             push(s.to_string());
@@ -862,6 +1051,7 @@ fn build_catalog_entries(underlying_defs: &[Value]) -> Vec<CatalogEntry> {
             required_params,
             key_params,
             tags,
+            intents: intent_words(name),
             schema,
             annotations,
             example: concise_example(name),
@@ -871,13 +1061,26 @@ fn build_catalog_entries(underlying_defs: &[Value]) -> Vec<CatalogEntry> {
 }
 
 fn score_entry(entry: &CatalogEntry, tokens: &[String]) -> usize {
+    // Deletion is only ever offered to someone who asked for it.
+    if entry.name.starts_with("delete_")
+        && !tokens
+            .iter()
+            .any(|t| *t == entry.name || entry.intents.contains(&t.as_str()))
+    {
+        return 0;
+    }
     tokens
         .iter()
         .map(|tok| {
             let mut score = if entry.name == *tok {
                 100
             } else if entry.name.split('_').any(|part| part == tok) {
-                10
+                // Nearly every request mentions a portfolio, so the word says little.
+                if tok.starts_with("portfolio") {
+                    3
+                } else {
+                    10
+                }
             } else if tok.len() >= 4 && entry.name.contains(tok) {
                 5
             } else {
@@ -888,6 +1091,9 @@ fn score_entry(entry: &CatalogEntry, tokens: &[String]) -> usize {
             }
             if entry.tags.contains(&tok.as_str()) {
                 score += 4;
+            }
+            if entry.intents.contains(&tok.as_str()) {
+                score += 12;
             }
             if entry.search_text.contains(tok) {
                 score += 2;
@@ -904,6 +1110,9 @@ pub fn handle_gateway_search(
     origin: &str,
     args: &Map<String, Value>,
 ) -> Value {
+    if let Err(msg) = check_gateway_call(GATEWAY_SEARCH_TOOL, args) {
+        return tool_err(msg);
+    }
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -990,7 +1199,6 @@ pub fn handle_gateway_search(
         result["origin"] = json!(origin);
     }
 
-    let mut labels = Vec::new();
     let total;
     if workflow {
         tokens.retain(|t| !matches!(t.as_str(), "workflow" | "workflows" | "pipeline" | "recipe"));
@@ -1027,7 +1235,6 @@ pub fn handle_gateway_search(
                 .skip(offset)
                 .take(limit)
                 .map(|(_, wf)| {
-                    labels.push(wf.id.to_string());
                     let mut card = json!({"id":wf.id,"title":wf.title,"cost":wf.cost});
                     if matches!(wf.id, DAILY_BRIEF | MC_CHECKUP) {
                         card["execute"] = json!({"tool":wf.id,"arguments":{"portfolio_id":"<id>"}});
@@ -1059,7 +1266,6 @@ pub fn handle_gateway_search(
         .collect();
         total = matches.len();
         result["resources"] = Value::Array(matches.into_iter().skip(offset).take(limit).map(|r| {
-            labels.push(r["uri"].as_str().unwrap_or("").to_string());
             json!({"uri":r["uri"], "name":r["name"], "summary":trim_summary(r["description"].as_str().unwrap_or(""))})
         }).collect());
     } else {
@@ -1092,11 +1298,6 @@ pub fn handle_gateway_search(
                 .map(|(_, e)| {
                     let allowed =
                         crate::mcp_wealth::check_tool_scope(caller, &e.name, &Map::new()).is_ok();
-                    labels.push(if allowed {
-                        e.name.clone()
-                    } else {
-                        format!("{} (needs {})", e.name, e.scope)
-                    });
                     let mut card = json!({
                         "name":e.name, "cost":e.cost, "read_only":e.read_only,
                         "scope":e.scope, "authorized":allowed, "required_params":e.required_params,
@@ -1123,12 +1324,20 @@ pub fn handle_gateway_search(
     if total > offset.saturating_add(limit) {
         result["next_offset"] = json!(offset + limit);
     }
-    let text = if labels.is_empty() {
-        "No matches. Try a shorter query or browse with query='all'.".to_string()
-    } else {
-        labels.join(", ")
-    };
-    tool_ok(text, result)
+    if total == 0 {
+        result["hint"] = json!("No matches. Try a shorter query or browse with query='all'.");
+    }
+    data_ok(result, None)
+}
+
+/// Hosts that render MCP Apps hand `structuredContent` to the widget and only `content` to the
+/// model, so the first text block is always the result itself.
+fn data_ok(data: Value, prose: Option<String>) -> Value {
+    let mut payload = tool_ok(data.to_string(), data);
+    if let (Some(prose), Some(blocks)) = (prose, payload["content"].as_array_mut()) {
+        blocks.push(json!({"type":"text","text":prose}));
+    }
+    payload
 }
 
 // ---------------------------------------------------------------------------
@@ -1282,6 +1491,9 @@ pub(crate) fn resolve_step_references(
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
+            if let Some(literal) = trimmed.strip_prefix("$$") {
+                return Ok(json!(format!("${literal}")));
+            }
             // Exact typed reference: "$step_id.foo[0].bar" or "${step_id.foo[0].bar}"
             if let Some(inner) = trimmed.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
                 if !inner.contains("${") && !inner.contains('}') {
@@ -1348,6 +1560,9 @@ fn validate_ref_syntax(
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
+            if trimmed.starts_with("$$") {
+                return Ok(());
+            }
             if let Some(inner) = trimmed.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
                 if !inner.contains("${") && !inner.contains('}') {
                     return check_ref_target(inner, prior_ids);
@@ -1390,6 +1605,38 @@ fn validate_ref_syntax(
         }
         _ => Ok(()),
     }
+}
+
+/// Report a stopped pipeline without hiding the steps that already ran: a caller
+/// who only sees the failure would repeat their writes or paid runs.
+fn halted_pipeline(
+    message: String,
+    failed_step: &str,
+    completed: &[Value],
+    results: Map<String, Value>,
+    max_bytes: Option<usize>,
+) -> Value {
+    if completed.is_empty() {
+        return tool_err(message);
+    }
+    let data = json!({
+        "failed_step": failed_step,
+        "completed_steps": completed,
+        "note": "Completed steps took effect. Do not repeat them when retrying.",
+        "results": results,
+    });
+    let data = match max_bytes {
+        Some(budget) => fit_budget(data, budget),
+        None => data,
+    };
+    json!({
+        "content": [
+            { "type": "text", "text": message },
+            { "type": "text", "text": data.to_string() }
+        ],
+        "structuredContent": data,
+        "isError": true
+    })
 }
 
 fn check_ref_target(expr: &str, prior_ids: &HashSet<String>) -> Result<(), String> {
@@ -1470,12 +1717,10 @@ fn parse_output_projection(obj: Option<&Map<String, Value>>) -> OutputProjection
         .get("max_bytes")
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(512, 200_000));
-    let include_text = m.get("include_text").and_then(Value::as_bool).unwrap_or(
-        mode == "full"
-            && !m.contains_key("select")
-            && !m.contains_key("omit")
-            && max_bytes.is_none(),
-    );
+    let include_text = m
+        .get("include_text")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     OutputProjection {
         mode,
@@ -1596,62 +1841,137 @@ fn serialized_size(value: &Value) -> usize {
     counter.0
 }
 
-/// Limit the actual encoded object, including escaped keys, separators and the
-/// truncation notice. Never replace a value with an ambiguous partial string.
+/// Fields that explain the rest of a result, so they are kept before anything else.
+const BUDGET_PRIORITY: [&str; 6] = [
+    "has_errors",
+    "disclaimer",
+    "warnings",
+    "scope_label",
+    "reporting_currency",
+    "as_of_date",
+];
+
+/// Largest valid part of `value` that encodes within `budget` bytes. Numbers and strings are kept
+/// whole or dropped: never replace a value with an ambiguous partial string.
+fn shrink(value: Value, budget: usize) -> Option<Value> {
+    if serialized_size(&value) <= budget {
+        return Some(value);
+    }
+    match value {
+        Value::Object(map) => {
+            let mut fields: Vec<_> = map
+                .into_iter()
+                .map(|(key, v)| {
+                    let overhead = serde_json::to_vec(&key).expect("key serializes").len() + 2;
+                    (key, overhead, serialized_size(&v), v)
+                })
+                .collect();
+            // Smallest first keeps the most fields; what is left is shared by the large ones.
+            fields
+                .sort_by_key(|(key, _, size, _)| (!BUDGET_PRIORITY.contains(&key.as_str()), *size));
+            let mut left = budget.checked_sub(2)?;
+            let mut out = Map::new();
+            let count = fields.len();
+            for (i, (key, overhead, size, v)) in fields.into_iter().enumerate() {
+                let share = if size + overhead <= left {
+                    left
+                } else {
+                    left / (count - i)
+                };
+                let Some(room) = share.checked_sub(overhead) else {
+                    continue;
+                };
+                if let Some(kept) = shrink(v, room) {
+                    left -= serialized_size(&kept) + overhead;
+                    out.insert(key, kept);
+                }
+            }
+            (!out.is_empty()).then_some(Value::Object(out))
+        }
+        Value::Array(items) => {
+            let total = items.len();
+            let marker = |shown: usize| json!({"_truncated":true, "shown":shown, "total":total});
+            let mut left = budget.checked_sub(3 + serialized_size(&marker(total)))?;
+            let mut out = Vec::new();
+            for item in items {
+                let Some(rest) = left.checked_sub(serialized_size(&item) + 1) else {
+                    break;
+                };
+                left = rest;
+                out.push(item);
+            }
+            let shown = out.len();
+            out.push(marker(shown));
+            (shown > 0).then_some(Value::Array(out))
+        }
+        _ => None,
+    }
+}
+
+/// Limit the actual encoded object, including escaped keys, separators and the truncation notice.
 fn fit_budget(value: Value, budget: usize) -> Value {
     let len = serialized_size(&value);
     if len <= budget {
         return value;
     }
     let mut trimmed = json!({"_budget_trimmed":true, "original_bytes":len, "max_bytes":budget});
-    let mut used = serialized_size(&trimmed);
-    if let Value::Object(mut obj) = value {
-        let mut keep = |key: String, v: Value| {
-            if matches!(
-                key.as_str(),
-                "_budget_trimmed" | "original_bytes" | "max_bytes"
-            ) {
-                return;
-            }
-            let piece =
-                serde_json::to_vec(&key).expect("key serializes").len() + serialized_size(&v) + 2;
-            if used + piece <= budget {
-                used += piece;
-                trimmed[&key] = v;
-            }
-        };
-        for key in [
-            "has_errors",
-            "disclaimer",
-            "warnings",
-            "scope_label",
-            "reporting_currency",
-            "as_of_date",
-            "results",
-        ] {
-            if let Some(v) = obj.remove(key) {
-                keep(key.to_string(), v);
-            }
-        }
-        for (key, v) in obj {
-            keep(key, v);
+    let room = budget.saturating_sub(serialized_size(&trimmed));
+    if let Some(Value::Object(kept)) = shrink(value, room) {
+        for (key, v) in kept {
+            trimmed
+                .as_object_mut()
+                .expect("object")
+                .entry(key)
+                .or_insert(v);
         }
     }
     trimmed
 }
 
+/// Field names at the deepest part of a path that does exist.
+fn fields_near(root: &Value, segs: &[PathSegment]) -> Vec<String> {
+    (0..segs.len())
+        .rev()
+        .filter_map(|n| {
+            if n == 0 {
+                Some(root.clone())
+            } else {
+                lookup_path(root, &segs[..n])
+            }
+        })
+        .find_map(|v| {
+            let v = match v {
+                Value::Array(items) => items.into_iter().next()?,
+                other => other,
+            };
+            v.as_object().map(|o| o.keys().take(40).cloned().collect())
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn apply_projection(raw: &Value, proj: &OutputProjection) -> Value {
+    let mut unmatched = Map::new();
+    let mut nulls: Vec<String> = Vec::new();
     let mut working = if proj.select.is_empty() {
         Cow::Borrowed(raw)
     } else {
         let mut selected = Map::new();
         for expr in &proj.select {
-            if let Ok(segs) = parse_path(expr) {
-                if let Some(found) = lookup_path(raw, &segs) {
+            let segs = parse_path(expr).unwrap_or_default();
+            match lookup_path(raw, &segs).filter(|_| !segs.is_empty()) {
+                Some(found) => {
                     selected.insert(expr.clone(), found);
+                }
+                None => {
+                    unmatched.insert(expr.clone(), json!(fields_near(raw, &segs)));
                 }
             }
         }
+        nulls = selected
+            .iter()
+            .filter(|(_, v)| v.is_null())
+            .map(|(k, _)| k.clone())
+            .collect();
         Cow::Owned(Value::Object(selected))
     };
     for expr in &proj.omit {
@@ -1662,11 +1982,20 @@ pub(crate) fn apply_projection(raw: &Value, proj: &OutputProjection) -> Value {
             remove_path(working.to_mut(), &segs);
         }
     }
-    let projected = match proj.mode.as_str() {
+    let mut projected = match proj.mode.as_str() {
         "full" => working.into_owned(),
         "summary" => compact_value(&working, proj.max_items, true),
         _ => compact_value(&working, proj.max_items, false),
     };
+    if let Some(out) = projected.as_object_mut() {
+        // Compaction drops nulls, but "no value" is the answer to a field asked for by name.
+        for key in nulls.into_iter().filter(|k| !proj.omit.contains(k)) {
+            out.insert(key, Value::Null);
+        }
+        if !unmatched.is_empty() {
+            out.insert("_unmatched_select".to_string(), Value::Object(unmatched));
+        }
+    }
     match proj.max_bytes {
         Some(budget) => fit_budget(projected, budget),
         None => projected,
@@ -1828,6 +2157,9 @@ pub async fn handle_gateway_execute(
     args: &Map<String, Value>,
     known_tool_names: &HashSet<String>,
 ) -> Value {
+    if let Err(msg) = check_gateway_call(GATEWAY_EXECUTE_TOOL, args) {
+        return tool_err(msg);
+    }
     // Only these two read-only templates can run by id. Require the saved
     // portfolio explicitly, independent of listing order or default changes.
     let expanded;
@@ -1897,11 +2229,17 @@ pub async fn handle_gateway_execute(
                 step.tool
             ));
         }
-        if let Err(ref_err) = validate_ref_syntax(&step.raw_args, &prior_ids, 0) {
-            return tool_err(format!("Step '{}' ({}): {ref_err}", step.id, step.tool));
+        // A single call has no earlier step, so "$NVDA" there is just text.
+        if is_pipeline {
+            if let Err(ref_err) = validate_ref_syntax(&step.raw_args, &prior_ids, 0) {
+                return tool_err(format!("Step '{}' ({}): {ref_err}", step.id, step.tool));
+            }
         }
         let empty_obj = Map::new();
         let raw_map = step.raw_args.as_object().unwrap_or(&empty_obj);
+        if let Err(msg) = crate::mcp::check_known_arguments(&step.tool, raw_map) {
+            return tool_err(format!("Step '{}': {msg}", step.id));
+        }
         let paid = is_paid_ai_operation(&step.tool, raw_map);
         if is_pipeline && paid && !allow_paid_steps {
             return tool_err(format!(
@@ -1946,18 +2284,14 @@ pub async fn handle_gateway_execute(
         let any_paid = plan_rows
             .iter()
             .any(|r| r["paid_ai"].as_bool().unwrap_or(false));
-        let text = format!(
-            "Dry run valid ({} step(s), authorized={all_auth}, contains_paid_ai={any_paid}). Zero operations executed.",
-            plan_rows.len()
-        );
-        return tool_ok(
-            text,
+        return data_ok(
             json!({
                 "dry_run": true,
                 "authorized": all_auth,
                 "contains_paid_ai": any_paid,
                 "steps": plan_rows,
             }),
+            None,
         );
     }
 
@@ -1970,6 +2304,8 @@ pub async fn handle_gateway_execute(
     let mut raw_total_bytes = 0usize;
 
     let count = steps.len();
+    let budget = global_proj.max_bytes;
+    let mut completed: Vec<Value> = Vec::new();
     for (idx, step) in steps.into_iter().enumerate() {
         let resolved_val = if !is_pipeline {
             step.raw_args
@@ -1979,7 +2315,8 @@ pub async fn handle_gateway_execute(
                 Err(err_msg) => {
                     any_error = true;
                     if !continue_on_error {
-                        return tool_err(format!("Step '{}' ({}): {err_msg}", step.id, step.tool));
+                        let msg = format!("Step '{}' ({}): {err_msg}", step.id, step.tool);
+                        return halted_pipeline(msg, &step.id, &completed, returned_steps, budget);
                     }
                     returned_steps.insert(
                         step.id.clone(),
@@ -1994,15 +2331,17 @@ pub async fn handle_gateway_execute(
             }
         };
         let Value::Object(resolved_map) = resolved_val else {
-            return tool_err("Resolved arguments must be an object.");
+            let msg = "Resolved arguments must be an object.".to_string();
+            return halted_pipeline(msg, &step.id, &completed, returned_steps, budget);
         };
 
         // Re-check paid guard AFTER $ref resolution (e.g. if mode/execution_mode came from a prior step)
         if is_pipeline && is_paid_ai_operation(&step.tool, &resolved_map) && !allow_paid_steps {
-            return tool_err(format!(
+            let msg = format!(
                 "Step '{}' resolved to paid AI operation '{}' inside a multi-step pipeline; set allow_paid_steps=true to proceed.",
                 step.id, step.tool
-            ));
+            );
+            return halted_pipeline(msg, &step.id, &completed, returned_steps, budget);
         }
 
         let mut inner_resp = match crate::mcp::dispatch_single_tool(
@@ -2034,10 +2373,8 @@ pub async fn handle_gateway_execute(
         if is_err {
             any_error = true;
             if !continue_on_error {
-                return tool_err(format!(
-                    "Step '{}' ({}) failed: {inner_text}",
-                    step.id, step.tool
-                ));
+                let msg = format!("Step '{}' ({}) failed: {inner_text}", step.id, step.tool);
+                return halted_pipeline(msg, &step.id, &completed, returned_steps, budget);
             }
             returned_steps.insert(
                 step.id.clone(),
@@ -2050,23 +2387,15 @@ pub async fn handle_gateway_execute(
             continue;
         }
 
-        let text = if global_proj.include_text {
+        completed.push(json!({ "id": step.id, "tool": step.tool }));
+
+        let prose = global_proj.include_text.then(|| {
             let mut cut: String = inner_text.chars().take(1600).collect();
             if cut.len() < inner_text.len() {
                 cut.push('…');
             }
             cut
-        } else if !is_pipeline && !args.contains_key("output") {
-            inner_text
-                .lines()
-                .next()
-                .unwrap_or("OK")
-                .chars()
-                .take(160)
-                .collect()
-        } else {
-            "OK".to_string()
-        };
+        });
 
         let raw_structured = if inner_resp.get("structuredContent").is_some() {
             inner_resp["structuredContent"].take()
@@ -2102,15 +2431,15 @@ pub async fn handle_gateway_execute(
             };
             let projected = apply_projection(&raw_structured, &eff_proj);
             if !is_pipeline {
-                let mut payload = tool_ok(text, projected);
+                let mut payload = data_ok(projected, prose);
                 if let (Some(meta), Some(obj)) = (last_meta, payload.as_object_mut()) {
                     obj.insert("_meta".to_string(), meta);
                 }
                 return payload;
             }
             returned_steps.insert(step.id.clone(), projected);
-            if global_proj.include_text {
-                let first_line = text.lines().next().unwrap_or("ok");
+            if let Some(prose) = prose {
+                let first_line = prose.lines().next().unwrap_or("ok");
                 step_summaries.push(format!("- {} ({}): {first_line}", step.id, step.tool));
             }
         }
@@ -2138,14 +2467,9 @@ pub async fn handle_gateway_execute(
         });
     }
 
-    let text = if global_proj.include_text && !step_summaries.is_empty() {
-        step_summaries.join("\n")
-    } else if any_error {
-        "Pipeline completed with errors.".to_string()
-    } else {
-        format!("OK ({count} steps)")
-    };
-    let mut payload = tool_ok(text, final_structured);
+    let prose =
+        (global_proj.include_text && !step_summaries.is_empty()).then(|| step_summaries.join("\n"));
+    let mut payload = data_ok(final_structured, prose);
     if let (Some(meta), Some(obj)) = (last_meta, payload.as_object_mut()) {
         obj.insert("_meta".to_string(), meta);
     }

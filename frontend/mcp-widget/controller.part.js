@@ -34,8 +34,14 @@
     if (currentSpec.chart_type === "sensitivity_heatmap" && currentSpec.heatmap) {
       const hm = currentSpec.heatmap;
       if (hm.parent_baseline_pnl_pct != null) {
+        const marked = (hm.cells || []).some((c) => c.is_exact_parent || c.is_nearest_parent);
+        const where = hm.parent_exact_on_grid
+          ? (isJa ? " — ● グリッド上の点と一致" : " — ● Exact grid point")
+          : marked
+            ? (isJa ? " — ◎ グリッド外（最近傍セルを別途表示）" : " — ◎ Off-grid (nearest grid point marked separately)")
+            : (isJa ? " — この軸のファクターが未設定のため、対応するセルはありません" : " — An axis factor is unset here, so no cell stands for this case");
         const bm = hm.parent_baseline_pnl_reporting != null ? " (" + fmtShort(hm.parent_baseline_pnl_reporting, currentSpec.reporting_currency) + ")" : "";
-        baseNote.textContent = "True Parent Baseline (" + hm.x_factor + " " + (hm.parent_x_label || "") + ", " + hm.y_factor + " " + (hm.parent_y_label || "") + "): " + (hm.parent_baseline_pnl_pct >= 0 ? "+" : "") + (hm.parent_baseline_pnl_pct * 100).toFixed(2) + "%" + bm + (hm.parent_exact_on_grid ? " — ● Exact grid point" : " — ◎ Off-grid (nearest grid point marked separately)");
+        baseNote.textContent = (isJa ? "親ベースライン (" : "True Parent Baseline (") + hm.x_factor + " " + (hm.parent_x_label || "") + ", " + hm.y_factor + " " + (hm.parent_y_label || "") + "): " + (hm.parent_baseline_pnl_pct >= 0 ? "+" : "") + (hm.parent_baseline_pnl_pct * 100).toFixed(2) + "%" + bm + where;
         baseNote.classList.remove("hidden");
       } else {
         baseNote.classList.add("hidden");

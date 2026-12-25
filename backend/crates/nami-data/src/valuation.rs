@@ -5,7 +5,7 @@
 //! multicurrency cash, manual valuations, and liabilities) in any reporting currency,
 //! separating accounting valuation from analytical risk proxy representation.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{Duration, NaiveDate, Utc};
 use indexmap::IndexMap;
@@ -13,8 +13,9 @@ use nami_core::errors::Result;
 use nami_core::instruments::{
     builtin_instruments, lookup_verified_classification, resolve_instrument,
 };
+use nami_core::matrix::TimeSeriesMatrix;
 use nami_core::portfolio::ticker_metadata;
-use nami_core::traits::MarketDataProvider;
+use nami_core::traits::{MarketDataProvider, SplitEvent};
 use nami_core::wealth::{
     detect_legacy_fx_cash_workaround, is_operational_metadata_tag, split_normalized_tags,
     AggregationConflict, AllocationBucket, AssetClass, CoverageSummary, InstrumentRecord,
@@ -25,8 +26,11 @@ use nami_core::wealth::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::fx::{cross_fx_rate, currency_for_ticker, fx_pair_for_currency, minor_unit_scale};
+use crate::fx::{
+    cross_fx_rate, currency_for_ticker, fx_pair_for_currency, minor_unit_scale, quote_unit,
+};
 use crate::marking::{FX_LOOKBACK_DAYS, MARK_LOOKBACK_DAYS, MAX_STALENESS_DAYS};
+use crate::splits::describe_split;
 
 #[derive(Debug, Clone)]
 pub struct PositionContext {
@@ -35,6 +39,9 @@ pub struct PositionContext {
     pub portfolio_tags: Vec<String>,
     pub position: PositionRecord,
     pub lineage_note: Option<String>,
+    /// Date the quantity was written down, when nothing says which share basis it uses: a split
+    /// after it raises a warning. `None` when the units are known to be today's shares.
+    pub units_recorded_on: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -131,6 +138,27 @@ fn is_ring_fenced_wrapper(pos: &PositionRecord, liq_tier: LiquidityTier) -> bool
     })
 }
 
+/// True when the position is a share count priced from the market feed, so its value depends on
+/// both the quote currency and the share basis of the close.
+pub(crate) fn needs_market_price(pos: &PositionRecord) -> bool {
+    let ticker = pos.ticker.trim();
+    matches!(pos.valuation_method, ValuationMethod::DirectMarket)
+        && !matches!(
+            pos.input_mode,
+            PositionInputMode::MonetaryBalance
+                | PositionInputMode::ManualValuation
+                | PositionInputMode::Weight
+        )
+        && !pos.asset_class.is_cash_like()
+        && !pos.is_liability
+        && pos.asset_class != AssetClass::Liability
+        && pos.manual_price.is_none()
+        && pos.manual_market_value.is_none()
+        && !ticker.is_empty()
+        && !ticker.eq_ignore_ascii_case("CASH")
+        && !ticker.to_ascii_uppercase().starts_with("CASH-")
+}
+
 #[derive(Debug, Clone)]
 struct PriceObs {
     latest: f64,
@@ -139,6 +167,10 @@ struct PriceObs {
     stale: bool,
 }
 
+/// Latest usable observation on or before `as_of`, its date, and the one the day's change is
+/// measured from. With no observation on `as_of` itself (the listing exchange was closed)
+/// nothing moved that day, so the latest value is its own base; using the one before would
+/// report the previous session's change again.
 fn latest_two_finite(
     dates: &[NaiveDate],
     values: &[f64],
@@ -152,6 +184,10 @@ fn latest_two_finite(
         }
         if latest.is_none() {
             latest = Some((v, d));
+            if d < as_of {
+                prev = Some(v);
+                break;
+            }
         } else {
             prev = Some(v);
             break;
@@ -160,18 +196,27 @@ fn latest_two_finite(
     latest.map(|(v, d)| (v, d, prev))
 }
 
-fn resolve_ticker_quote_currency(pos: &PositionRecord, inst: Option<&InstrumentRecord>) -> String {
+/// Currency the position is kept in. The unit of its market close is the provider's to say.
+fn position_currency_unit(pos: &PositionRecord, inst: Option<&InstrumentRecord>) -> String {
     if !pos.currency.trim().is_empty() {
-        // Respect GBp London pence when ticker ends with `.L` and position currency is GBP/GBp.
-        if pos.ticker.ends_with(".L") && pos.currency.eq_ignore_ascii_case("GBP") {
-            return "GBp".to_string();
-        }
         return pos.currency.trim().to_string();
     }
     if let Some(i) = inst {
         return i.currency.clone();
     }
     currency_for_ticker(&pos.ticker).to_string()
+}
+
+/// Minor unit a typed manual price is read in: the position's own if that is one, else the
+/// quote unit when it is a fraction of the position's currency (pence for a GBP holding).
+fn manual_price_unit(position_unit: &str, quote_unit: Option<&str>) -> Option<String> {
+    let is_minor = |unit: &str| minor_unit_scale(unit).1 != 1.0;
+    if is_minor(position_unit) {
+        return Some(position_unit.to_string());
+    }
+    quote_unit
+        .filter(|q| is_minor(q) && minor_unit_scale(q).0.eq_ignore_ascii_case(position_unit))
+        .map(str::to_string)
 }
 
 fn resolve_risk_proxy_summary(
@@ -311,8 +356,14 @@ pub async fn evaluate_positions_mtm(
 
     // 1. Collect unique market tickers requiring live price fetch & unique currencies needing FX.
     let mut market_tickers: BTreeSet<String> = BTreeSet::new();
+    let mut manual_quote_tickers: BTreeSet<String> = BTreeSet::new();
+    let mut recorded_units: BTreeMap<String, NaiveDate> = BTreeMap::new();
     let mut major_currencies: BTreeSet<String> = BTreeSet::new();
     major_currencies.insert(reporting_ccy.clone());
+    major_currencies.insert("USD".to_string());
+    for tx in transactions {
+        major_currencies.insert(minor_unit_scale(&tx.currency).0.trim().to_ascii_uppercase());
+    }
 
     for ctx in items {
         let pos = &ctx.position;
@@ -323,27 +374,22 @@ pub async fn evaluate_positions_mtm(
             pos.isin.as_deref(),
             &catalog,
         );
-        let q_ccy = resolve_ticker_quote_currency(pos, inst);
-        let (maj, _) = minor_unit_scale(&q_ccy);
-        major_currencies.insert(maj.to_ascii_uppercase());
+        let pos_unit = position_currency_unit(pos, inst);
+        major_currencies.insert(minor_unit_scale(&pos_unit).0.to_ascii_uppercase());
 
-        let is_liab = pos.is_liability || pos.asset_class == AssetClass::Liability;
-        let needs_market_price = matches!(pos.valuation_method, ValuationMethod::DirectMarket)
-            && !matches!(
-                pos.input_mode,
-                PositionInputMode::MonetaryBalance
-                    | PositionInputMode::ManualValuation
-                    | PositionInputMode::Weight
-            )
-            && !pos.asset_class.is_cash_like()
-            && !is_liab
-            && pos.manual_price.is_none()
-            && pos.manual_market_value.is_none()
-            && !pos.ticker.trim().is_empty()
-            && !pos.ticker.trim().eq_ignore_ascii_case("CASH")
-            && !pos.ticker.trim().to_ascii_uppercase().starts_with("CASH-");
-        if needs_market_price {
-            market_tickers.insert(market_lookup_ticker(pos, inst));
+        let lookup_tk = market_lookup_ticker(pos, inst);
+        if needs_market_price(pos) {
+            if let Some(recorded) = ctx.units_recorded_on {
+                recorded_units
+                    .entry(lookup_tk.clone())
+                    .and_modify(|d| *d = recorded.min(*d))
+                    .or_insert(recorded);
+            }
+            market_tickers.insert(lookup_tk);
+        } else if pos.manual_price.is_some()
+            && minor_unit_scale(currency_for_ticker(&lookup_tk)).1 != 1.0
+        {
+            manual_quote_tickers.insert(lookup_tk);
         }
     }
 
@@ -353,25 +399,29 @@ pub async fn evaluate_positions_mtm(
     let ticker_vec: Vec<String> = market_tickers.into_iter().collect();
 
     let mut fx_pairs_by_ccy: HashMap<String, (&'static str, bool)> = HashMap::new();
-    let mut fx_symbols: Vec<String> = Vec::new();
-    for ccy in &major_currencies {
-        if ccy == "USD" || opts.manual_fx_usd_per_unit.contains_key(ccy) {
-            continue;
-        }
-        match fx_pair_for_currency(ccy) {
-            Ok((sym, inv)) => {
-                fx_pairs_by_ccy.insert(ccy.clone(), (sym, inv));
-                if !fx_symbols.iter().any(|s| s == sym) {
-                    fx_symbols.push(sym.to_string());
+    let mut add_fx_pairs = |majors: &BTreeSet<String>, warnings: &mut Vec<String>| {
+        let mut symbols: Vec<String> = Vec::new();
+        for ccy in majors {
+            if ccy == "USD" || opts.manual_fx_usd_per_unit.contains_key(ccy) {
+                continue;
+            }
+            match fx_pair_for_currency(ccy) {
+                Ok((sym, inv)) => {
+                    fx_pairs_by_ccy.insert(ccy.clone(), (sym, inv));
+                    if !symbols.iter().any(|s| s == sym) {
+                        symbols.push(sym.to_string());
+                    }
+                }
+                Err(_) => {
+                    warnings.push(format!(
+                        "No automatic FX pair configured for {ccy}; provide a manual FX override."
+                    ));
                 }
             }
-            Err(_) => {
-                warnings.push(format!(
-                    "No automatic FX pair configured for {ccy}; provide a manual FX override."
-                ));
-            }
         }
-    }
+        symbols
+    };
+    let fx_symbols = add_fx_pairs(&major_currencies, &mut warnings);
 
     let fx_start = as_of - Duration::days(FX_LOOKBACK_DAYS + 4);
     let (price_res, fx_res) = tokio::join!(
@@ -402,6 +452,57 @@ pub async fn evaluate_positions_mtm(
             }
         }
     );
+
+    // The price response names each quote currency, so this normally costs nothing extra; FX for
+    // a currency no position declared is the exception and is fetched on its own.
+    let quote_tickers: Vec<String> = ticker_vec
+        .iter()
+        .cloned()
+        .chain(manual_quote_tickers)
+        .collect();
+    let reported_units = market.fetch_quote_currencies(&quote_tickers).await;
+    let quote_units: HashMap<String, String> = quote_tickers
+        .iter()
+        .filter_map(|t| Some((t.clone(), quote_unit(t, reported_units.get(t))?)))
+        .collect();
+    let undeclared_majors: BTreeSet<String> = quote_units
+        .values()
+        .map(|unit| minor_unit_scale(unit).0.to_ascii_uppercase())
+        .filter(|major| !major_currencies.contains(major))
+        .collect();
+    let extra_fx_symbols = add_fx_pairs(&undeclared_majors, &mut warnings);
+    let mut fx_results = vec![fx_res];
+    if !extra_fx_symbols.is_empty() {
+        fx_results.push(
+            market
+                .fetch_daily_prices(
+                    &extra_fx_symbols,
+                    Some(fx_start),
+                    Some(price_end),
+                    None,
+                    false,
+                )
+                .await
+                .map(Some),
+        );
+    }
+
+    let mut splits_by_ticker: HashMap<String, Vec<SplitEvent>> = HashMap::new();
+    if let Some(&earliest) = recorded_units.values().min() {
+        let watched: Vec<String> = recorded_units.into_keys().collect();
+        splits_by_ticker = market.fetch_splits(&watched, earliest).await;
+        let unchecked: Vec<&str> = watched
+            .iter()
+            .filter(|t| !splits_by_ticker.contains_key(*t))
+            .map(String::as_str)
+            .collect();
+        if !unchecked.is_empty() {
+            warnings.push(format!(
+                "Could not check for share splits since the quantities were recorded: {}.",
+                unchecked.join(", ")
+            ));
+        }
+    }
 
     let mut price_map: HashMap<String, PriceObs> = HashMap::new();
     match price_res {
@@ -447,36 +548,41 @@ pub async fn evaluate_positions_mtm(
         }
     }
 
-    match fx_res {
-        Ok(Some(mat)) => {
-            for (ccy, (sym, inv)) in &fx_pairs_by_ccy {
-                if let Some(vals) = mat.col_values(sym) {
-                    if let Some((latest, latest_date, prev)) =
-                        latest_two_finite(&mat.dates, &vals, as_of)
-                    {
-                        let rate = if *inv { 1.0 / latest } else { latest };
-                        fx_usd_per_unit.insert(ccy.clone(), rate);
-                        if let Some(p) = prev {
-                            let prev_rate = if *inv { 1.0 / p } else { p };
-                            prev_fx_usd_per_unit.insert(ccy.clone(), prev_rate);
-                        }
-                        fx_dates.insert(ccy.clone(), latest_date.format("%Y-%m-%d").to_string());
-                        if (as_of - latest_date).num_days() > MAX_STALENESS_DAYS {
-                            warnings.push(format!(
-                                "Stale FX observation for {ccy}: latest close is {latest_date}."
-                            ));
-                        }
-                    } else {
-                        warnings.push(format!("Missing FX rate for {ccy} as of {as_of}."));
-                    }
-                } else {
-                    warnings.push(format!("Missing FX series {sym} for {ccy}."));
-                }
-            }
+    let mut stale_fx: HashMap<String, NaiveDate> = HashMap::new();
+    let mut fx_matrices: Vec<TimeSeriesMatrix> = Vec::new();
+    for fx_res in fx_results {
+        match fx_res {
+            Ok(Some(mat)) => fx_matrices.push(mat),
+            Ok(None) => {}
+            Err(err) => warnings.push(format!("FX rate refresh degraded: {err}")),
         }
-        Ok(None) => {}
-        Err(err) => {
-            warnings.push(format!("FX rate refresh degraded: {err}"));
+    }
+    if !fx_matrices.is_empty() {
+        for (ccy, (sym, inv)) in &fx_pairs_by_ccy {
+            let Some((dates, vals)) = fx_matrices
+                .iter()
+                .find_map(|mat| Some((&mat.dates, mat.col_values(sym)?)))
+            else {
+                warnings.push(format!("Missing FX series {sym} for {ccy}."));
+                continue;
+            };
+            let Some((latest, latest_date, prev)) = latest_two_finite(dates, &vals, as_of) else {
+                warnings.push(format!("Missing FX rate for {ccy} as of {as_of}."));
+                continue;
+            };
+            let rate = if *inv { 1.0 / latest } else { latest };
+            fx_usd_per_unit.insert(ccy.clone(), rate);
+            if let Some(p) = prev {
+                let prev_rate = if *inv { 1.0 / p } else { p };
+                prev_fx_usd_per_unit.insert(ccy.clone(), prev_rate);
+            }
+            fx_dates.insert(ccy.clone(), latest_date.format("%Y-%m-%d").to_string());
+            if (as_of - latest_date).num_days() > MAX_STALENESS_DAYS {
+                stale_fx.insert(ccy.clone(), latest_date);
+                warnings.push(format!(
+                    "Stale FX observation for {ccy}: latest close is {latest_date}."
+                ));
+            }
         }
     }
 
@@ -509,10 +615,22 @@ pub async fn evaluate_positions_mtm(
         }
     }
 
+    let mut lot_totals: HashMap<(String, String), (f64, usize)> = HashMap::new();
+    for ctx in items {
+        let key = (
+            ctx.portfolio_id.clone(),
+            ctx.position.ticker.trim().to_ascii_uppercase(),
+        );
+        let entry = lot_totals.entry(key).or_insert((0.0, 0));
+        entry.0 += ctx.position.quantity.abs();
+        entry.1 += 1;
+    }
+
     // 3. Value every position deterministically.
     let mut valued_positions: Vec<ValuedPosition> = Vec::with_capacity(items.len());
     let mut member_portfolio_set: HashSet<String> = HashSet::new();
     let mut gross_assets = 0.0_f64;
+    let mut gross_absolute = 0.0_f64;
     let mut total_liabilities = 0.0_f64;
     let mut cash_balance = 0.0_f64;
     let mut invested_balance = 0.0_f64;
@@ -549,6 +667,7 @@ pub async fn evaluate_positions_mtm(
     let mut tradable_value_reporting = 0.0_f64;
     let mut price_date_by_ticker: IndexMap<String, String> = IndexMap::new();
     let mut affected_instruments: Vec<StaleOrMissingMarkNote> = Vec::new();
+    let mut split_notes: Vec<String> = Vec::new();
     let mut max_pricing_date: Option<NaiveDate> = None;
     let mut max_fx_date: Option<NaiveDate> = None;
 
@@ -574,10 +693,25 @@ pub async fn evaluate_positions_mtm(
             &catalog,
         );
         let ticker_up = pos.ticker.trim().to_ascii_uppercase();
-        let lookup_tk = market_lookup_ticker(pos, inst);
-        let quote_ccy = resolve_ticker_quote_currency(pos, inst);
-        let (major_ccy_raw, minor_scale) = minor_unit_scale(&quote_ccy);
-        let major_ccy = major_ccy_raw.to_ascii_uppercase();
+        let mut lookup_tk = market_lookup_ticker(pos, inst);
+        if !price_map.contains_key(&lookup_tk) && price_map.contains_key(&ticker_up) {
+            lookup_tk.clone_from(&ticker_up);
+        }
+        let pos_unit = position_currency_unit(pos, inst);
+        let major_ccy = minor_unit_scale(&pos_unit).0.to_ascii_uppercase();
+        let quote_unit = quote_units.get(&lookup_tk).map(String::as_str);
+        let manual_unit = manual_price_unit(&pos_unit, quote_unit);
+        let manual_scale = manual_unit
+            .as_deref()
+            .map_or(1.0, |unit| minor_unit_scale(unit).1);
+        // Factors turning one quoted unit (latest, previous close) into the position's currency.
+        let quote_to_position = quote_unit.and_then(|unit| {
+            let (quote_major, scale) = minor_unit_scale(unit);
+            Some((
+                scale * cross_fx_rate(quote_major, &major_ccy, &fx_usd_per_unit)?,
+                cross_fx_rate(quote_major, &major_ccy, &prev_fx_usd_per_unit).map(|r| scale * r),
+            ))
+        });
 
         let fx_rate = cross_fx_rate(&major_ccy, &reporting_ccy, &fx_usd_per_unit);
         let prev_fx_rate = cross_fx_rate(&major_ccy, &reporting_ccy, &prev_fx_usd_per_unit);
@@ -605,7 +739,9 @@ pub async fn evaluate_positions_mtm(
             )
         } else if let Some(manual_val) = pos.manual_market_value.filter(|v| v.is_finite()) {
             (
-                pos.manual_price.filter(|v| v.is_finite()),
+                pos.manual_price
+                    .filter(|v| v.is_finite())
+                    .map(|v| v * manual_scale),
                 None,
                 Some(manual_val),
                 PricingStatus::Manual,
@@ -617,9 +753,9 @@ pub async fn evaluate_positions_mtm(
                     .map(|d| d.format("%Y-%m-%d").to_string()),
             )
         } else if let Some(manual_px) = pos.manual_price.filter(|v| v.is_finite() && *v > 0.0) {
-            let mv = pos.quantity * manual_px * minor_scale * unit_mult;
+            let mv = pos.quantity * manual_px * manual_scale * unit_mult;
             (
-                Some(manual_px),
+                Some(manual_px * manual_scale),
                 None,
                 Some(mv),
                 PricingStatus::Manual,
@@ -641,11 +777,10 @@ pub async fn evaluate_positions_mtm(
                 "cash_par".to_string(),
                 Some(as_of.format("%Y-%m-%d").to_string()),
             )
-        } else if let Some(obs) = price_map
-            .get(&lookup_tk)
-            .or_else(|| price_map.get(&ticker_up))
+        } else if let Some((obs, (to_position, prev_to_position))) =
+            price_map.get(&lookup_tk).zip(quote_to_position)
         {
-            let mv = pos.quantity * obs.latest * minor_scale * unit_mult;
+            let mv = pos.quantity * obs.latest * to_position * unit_mult;
             max_pricing_date =
                 Some(max_pricing_date.map_or(obs.latest_date, |cur| cur.max(obs.latest_date)));
             price_date_by_ticker.insert(
@@ -676,12 +811,38 @@ pub async fn evaluate_positions_mtm(
                 });
             }
             (
-                Some(obs.latest * minor_scale),
-                obs.prev.map(|p| p * minor_scale),
+                Some(obs.latest * to_position),
+                obs.prev.zip(prev_to_position).map(|(p, scale)| p * scale),
                 Some(mv),
                 status,
                 "market_close".to_string(),
                 Some(obs.latest_date.format("%Y-%m-%d").to_string()),
+            )
+        } else if let Some(obs) = price_map.get(&lookup_tk) {
+            let detail = match quote_unit {
+                Some(unit) => format!(
+                    "{ticker_up} is quoted in {unit} and no FX rate converts it into {major_ccy}; value left unknown."
+                ),
+                None => format!(
+                    "The quote currency of {ticker_up} could not be confirmed; value left unknown."
+                ),
+            };
+            warnings.push(detail.clone());
+            affected_instruments.push(StaleOrMissingMarkNote {
+                ticker: ticker_up.clone(),
+                status: "missing_fx".to_string(),
+                last_price_date: Some(obs.latest_date.format("%Y-%m-%d").to_string()),
+                age_calendar_days: None,
+                currency: quote_unit.map(str::to_string),
+                detail,
+            });
+            (
+                None,
+                None,
+                None,
+                PricingStatus::Missing,
+                "missing".to_string(),
+                None,
             )
         } else {
             warnings.push(format!(
@@ -713,6 +874,26 @@ pub async fn evaluate_positions_mtm(
             )
         };
 
+        if let Some(recorded) = ctx.units_recorded_on.filter(|_| needs_market_price(pos)) {
+            let later: Vec<String> = splits_by_ticker
+                .get(&lookup_tk)
+                .into_iter()
+                .flatten()
+                .filter(|s| s.date > recorded)
+                .map(describe_split)
+                .collect();
+            if !later.is_empty() {
+                let note = format!(
+                    "{ticker_up}: {} took effect after these {} units were recorded on {recorded}. Prices are per post-split share and the quantity was left as recorded, so check it: a pre-split count is misvalued by the split ratio.",
+                    later.join(" and "),
+                    pos.quantity
+                );
+                if !split_notes.contains(&note) {
+                    split_notes.push(note);
+                }
+            }
+        }
+
         let is_liab = pos.is_liability || pos.asset_class == AssetClass::Liability;
         let reporting_mv = match (local_mv, fx_rate) {
             (Some(lmv), Some(fx)) => Some(if is_liab { -lmv.abs() * fx } else { lmv * fx }),
@@ -739,6 +920,25 @@ pub async fn evaluate_positions_mtm(
         };
         if reporting_mv.is_none() {
             coverage.unknown_value_count += 1;
+        } else if major_ccy != reporting_ccy {
+            if let Some((ccy, date)) = [&major_ccy, &reporting_ccy]
+                .into_iter()
+                .find_map(|ccy| Some((ccy, stale_fx.get(ccy)?)))
+            {
+                if pricing_status == PricingStatus::Priced {
+                    pricing_status = PricingStatus::Stale;
+                }
+                affected_instruments.push(StaleOrMissingMarkNote {
+                    ticker: ticker_up.clone(),
+                    status: "stale_fx".to_string(),
+                    last_price_date: val_date.clone(),
+                    age_calendar_days: Some((as_of - *date).num_days()),
+                    currency: Some(ccy.clone()),
+                    detail: format!(
+                        "Latest {ccy} FX close {date} is more than {MAX_STALENESS_DAYS} days older than target {as_of}."
+                    ),
+                });
+            }
         }
 
         // Daily P&L decomposition (3-term exact identity):
@@ -842,8 +1042,16 @@ pub async fn evaluate_positions_mtm(
         }
 
         let tx_key = (ctx.portfolio_id.clone(), ticker_up.clone());
-        let pos_income = income_by_key.get(&tx_key).copied().unwrap_or(0.0);
-        let pos_realized = realized_by_key.get(&tx_key).copied().unwrap_or(0.0);
+        // Transactions are keyed by ticker, so several lots share one total.
+        let lot_share = lot_totals.get(&tx_key).map_or(1.0, |&(quantity, lots)| {
+            if quantity > 0.0 {
+                pos.quantity.abs() / quantity
+            } else {
+                1.0 / lots as f64
+            }
+        });
+        let pos_income = income_by_key.get(&tx_key).copied().unwrap_or(0.0) * lot_share;
+        let pos_realized = realized_by_key.get(&tx_key).copied().unwrap_or(0.0) * lot_share;
         income_total += pos_income;
         realized_total += pos_realized;
 
@@ -869,6 +1077,7 @@ pub async fn evaluate_positions_mtm(
                 liquidity.total_liabilities += mv.abs();
             } else {
                 gross_assets += mv;
+                gross_absolute += mv.abs();
                 if pos.asset_class.is_cash_like() {
                     cash_balance += mv;
                     if is_ring_fenced_wrapper(pos, liq_tier) {
@@ -1045,6 +1254,7 @@ pub async fn evaluate_positions_mtm(
             cost_basis_reporting,
             current_price_local,
             prev_price_local,
+            manual_price_unit: manual_unit,
             price_source,
             valuation_date: val_date,
             fx_rate_to_reporting: fx_rate,
@@ -1095,10 +1305,10 @@ pub async fn evaluate_positions_mtm(
         .max(0.0);
 
     // Populate weights & coverage ratios
-    let gross_denom = gross_assets.max(1e-12);
+    let gross_denom = gross_absolute.max(1e-12);
     let nav_denom = if nav.abs() > 1e-12 { nav } else { gross_denom };
 
-    if gross_assets > 0.0 {
+    if gross_absolute > 0.0 {
         coverage.directly_priced_weight = directly_priced_val / gross_denom;
         coverage.manually_valued_weight = manually_valued_val / gross_denom;
         coverage.cash_par_weight = cash_par_val / gross_denom;
@@ -1106,7 +1316,7 @@ pub async fn evaluate_positions_mtm(
         coverage.proxy_modeled_weight = proxy_modeled_val / gross_denom;
         coverage.unmodeled_weight = unmodeled_val / gross_denom;
     }
-    coverage.coverage_denominator_reporting = gross_assets;
+    coverage.coverage_denominator_reporting = gross_absolute;
     coverage.coverage_denominator_basis =
         "gross_valued_assets_excluding_unknown_value_and_liabilities".to_string();
     coverage.ring_fenced_cash_reporting = ring_fenced_cash_reporting;
@@ -1125,7 +1335,8 @@ pub async fn evaluate_positions_mtm(
     let risk_total: f64 = proxy_risk_value_by_ticker.values().sum();
     if risk_total.abs() > 1e-12 {
         for (ticker, val) in proxy_risk_value_by_ticker {
-            let w = val / risk_total;
+            // Divide by the magnitude: a net-short book must keep its shorts negative.
+            let w = val / risk_total.abs();
             if w.abs() > 1e-9 {
                 risk_weights.insert(ticker, w);
             }
@@ -1305,7 +1516,8 @@ pub async fn evaluate_positions_mtm(
     }
     let input_pin_hash = hex::encode(hasher.finalize())[..16].to_string();
 
-    let mut assumptions: Vec<String> = Vec::new();
+    let mut assumptions: Vec<String> = split_notes.clone();
+    warnings.extend(split_notes);
     if holdings_basis == "current_units_revalued_historically" {
         assumptions.push(format!(
             "Current saved units revalued at historical {effective_pricing_date_str} daily closes and {effective_fx_date_str} FX (not historical holdings)."
@@ -1412,7 +1624,7 @@ pub async fn evaluate_positions_mtm(
         net_financial_assets,
         total_liabilities,
         gross_exposure: if nav.abs() > 1e-12 {
-            gross_assets / nav.abs()
+            gross_absolute / nav.abs()
         } else {
             0.0
         },
@@ -1455,6 +1667,7 @@ pub async fn evaluate_positions_mtm(
         warnings,
         positions: valued_positions,
         risk_weights,
+        modeled_value_reporting: (risk_total.abs() > 1e-12).then_some(risk_total),
         run_manifest: Some(run_manifest),
         valuation_unresolved: opts.valuation_unresolved,
         aggregation_conflicts: opts.aggregation_conflicts.clone(),
@@ -1512,7 +1725,6 @@ where
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use nami_core::matrix::TimeSeriesMatrix;
 
     struct StubMarket {
         matrix: TimeSeriesMatrix,
@@ -1583,6 +1795,7 @@ mod tests {
             portfolio_tags: vec![],
             position: pos,
             lineage_note: None,
+            units_recorded_on: None,
         };
 
         let items = vec![
@@ -1926,6 +2139,7 @@ mod tests {
             portfolio_tags: vec![],
             position: pos,
             lineage_note: None,
+            units_recorded_on: None,
         };
 
         // 1. JP Mutual Fund with default unit_multiplier=1.0 MUST inherit 0.0001 from catalog
@@ -2296,6 +2510,7 @@ mod tests {
                     updated_at: now,
                 },
                 lineage_note: None,
+                units_recorded_on: None,
             }
         };
 
@@ -2419,5 +2634,190 @@ mod tests {
             (tot - sum3).abs() < 1e-6,
             "portfolio 3-term identity: {tot} vs {sum3}"
         );
+    }
+
+    use crate::test_market::{day, FactsMarket};
+
+    fn holding(ticker: &str, quantity: f64, currency: &str) -> PositionContext {
+        let mut position = PositionRecord::from_legacy_entry(
+            "pf",
+            ticker,
+            quantity,
+            nami_core::schemas::PortfolioHoldingsMode::Shares,
+            None,
+            Some("Main"),
+            Utc::now(),
+        );
+        position.position_id = format!("{ticker}:{quantity}");
+        position.currency = currency.to_string();
+        PositionContext {
+            portfolio_id: "pf".to_string(),
+            portfolio_name: "Main".to_string(),
+            portfolio_tags: Vec::new(),
+            position,
+            lineage_note: None,
+            units_recorded_on: None,
+        }
+    }
+
+    async fn value_on(
+        items: &[PositionContext],
+        market: &FactsMarket,
+        as_of: &str,
+    ) -> PortfolioValuationResponse {
+        let opts = MtmOptions {
+            reporting_currency: "USD".to_string(),
+            as_of_date: day(as_of),
+            ..Default::default()
+        };
+        evaluate_positions_mtm(items, &[], &[], market, &opts)
+            .await
+            .unwrap()
+    }
+
+    fn london() -> FactsMarket {
+        FactsMarket::default()
+            .with_closes("BP.L", &[("2026-12-18", 550.0), ("2026-12-21", 560.0)])
+            .with_closes("VUSA.L", &[("2026-12-18", 99.0), ("2026-12-21", 100.0)])
+            .with_closes("CSPX.L", &[("2026-12-18", 770.0), ("2026-12-21", 774.0)])
+            .with_closes("7203.T", &[("2026-12-18", 3000.0), ("2026-12-21", 3100.0)])
+            .with_closes("GBPUSD=X", &[("2026-12-18", 1.30), ("2026-12-21", 1.35)])
+            .with_closes("USDJPY=X", &[("2026-12-18", 150.0), ("2026-12-21", 155.0)])
+            .quoted_in("BP.L", "GBp")
+            .quoted_in("VUSA.L", "GBP")
+            .quoted_in("CSPX.L", "USD")
+    }
+
+    #[tokio::test]
+    async fn market_value_uses_the_provider_quote_currency_whatever_the_position_says() {
+        // (ticker, position currency, price in that currency, USD value of 10 units, USD day P&L)
+        let cases = [
+            ("BP.L", "GBP", 5.6, 75.6, 75.6 - 71.5),
+            ("VUSA.L", "GBP", 100.0, 1350.0, 1350.0 - 1287.0),
+            ("CSPX.L", "USD", 774.0, 7740.0, 40.0),
+            ("CSPX.L", "GBP", 774.0 / 1.35, 7740.0, 40.0),
+            // A holding saved with the default currency is still priced in yen.
+            ("7203.T", "USD", 20.0, 200.0, 0.0),
+        ];
+        for (ticker, currency, price, usd, day_pnl) in cases {
+            let val = value_on(&[holding(ticker, 10.0, currency)], &london(), "2026-12-21").await;
+            let pos = &val.positions[0];
+            let near = |got: Option<f64>, want: f64| {
+                assert!(
+                    got.is_some_and(|g| (g - want).abs() < 1e-9),
+                    "{ticker} held in {currency}: {got:?} vs {want}"
+                );
+            };
+            near(pos.reporting_market_value, usd);
+            near(pos.current_price_local, price);
+            near(pos.daily_pnl_reporting, day_pnl);
+            assert_eq!(pos.original_currency, currency);
+            assert!(val.data_complete);
+        }
+
+        let unknown = value_on(
+            &[holding("CSPX.L", 10.0, "GBP")],
+            &london().unreachable("CSPX.L"),
+            "2026-12-21",
+        )
+        .await;
+        assert_eq!(unknown.positions[0].reporting_market_value, None);
+        assert!(!unknown.data_complete);
+    }
+
+    #[tokio::test]
+    async fn typed_price_of_a_pence_line_reports_its_local_price_in_pounds() {
+        for (ticker, typed, unit, pounds) in [
+            ("BP.L", 560.0, Some("GBp"), 5.6),
+            ("VUSA.L", 100.0, None, 100.0),
+            ("CSPX.L", 570.0, None, 570.0),
+        ] {
+            let mut item = holding(ticker, 10.0, "GBP");
+            item.position.manual_price = Some(typed);
+            let val = value_on(&[item], &london(), "2026-12-21").await;
+            let pos = &val.positions[0];
+            assert_eq!(pos.manual_price_unit.as_deref(), unit, "{ticker}");
+            assert!((pos.current_price_local.unwrap() - pounds).abs() < 1e-9);
+            let usd = pounds * 10.0 * 1.35;
+            assert!((pos.reporting_market_value.unwrap() - usd).abs() < 1e-9);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_holiday_does_not_repeat_the_previous_sessions_gain() {
+        // Tokyo was shut on Monday 2026-11-23 while New York traded.
+        let market = FactsMarket::default()
+            .with_closes(
+                "7203.T",
+                &[
+                    ("2026-11-19", 3000.0),
+                    ("2026-11-20", 3150.0),
+                    ("2026-11-24", 3150.0),
+                ],
+            )
+            .with_closes(
+                "USDJPY=X",
+                &[
+                    ("2026-11-19", 150.0),
+                    ("2026-11-20", 150.0),
+                    ("2026-11-23", 140.0),
+                    ("2026-11-24", 140.0),
+                ],
+            );
+        for (as_of, price_pnl, fx_pnl) in [
+            ("2026-11-20", 100.0, 0.0),
+            ("2026-11-23", 0.0, 315_000.0 / 140.0 - 2100.0),
+            ("2026-11-24", 0.0, 0.0),
+        ] {
+            let val = value_on(&[holding("7203.T", 100.0, "JPY")], &market, as_of).await;
+            let pos = &val.positions[0];
+            let price = pos.daily_local_pnl_reporting.unwrap();
+            let fx = pos.daily_fx_pnl_reporting.unwrap();
+            assert!((price - price_pnl).abs() < 1e-9, "{as_of}: price {price}");
+            assert!((fx - fx_pnl).abs() < 1e-9, "{as_of}: fx {fx}");
+        }
+    }
+
+    #[tokio::test]
+    async fn split_after_the_recorded_date_is_named_and_the_quantity_left_alone() {
+        let market = FactsMarket::default()
+            .with_closes("NVDA", &[("2024-07-01", 124.0)])
+            .with_split("NVDA", "2024-06-10", 10.0, 1.0);
+        for (recorded, warned) in [
+            (Some("2024-05-31"), true),
+            (Some("2024-06-10"), false),
+            (None, false),
+        ] {
+            let mut item = holding("NVDA", 100.0, "USD");
+            item.units_recorded_on = recorded.map(day);
+            let val = value_on(&[item], &market, "2024-07-01").await;
+            assert_eq!(val.nav, 12_400.0, "the number itself never changes");
+            let note = val.warnings.iter().find(|w| w.contains("NVDA"));
+            assert_eq!(note.is_some(), warned, "{recorded:?}: {:?}", val.warnings);
+            if let Some(note) = note {
+                assert!(
+                    note.contains("10-for-1") && note.contains("2024-06-10"),
+                    "{note}"
+                );
+                assert!(val.run_manifest.unwrap().assumptions.contains(note));
+            }
+        }
+
+        let mut item = holding("NVDA", 100.0, "USD");
+        item.units_recorded_on = Some(day("2024-05-31"));
+        let val = value_on(&[item], &market.unreachable("NVDA"), "2024-07-01").await;
+        assert!(val.warnings.iter().any(|w| w.contains("Could not check")));
+    }
+
+    #[tokio::test]
+    async fn position_valued_through_an_old_fx_rate_counts_as_stale() {
+        let market = FactsMarket::default()
+            .with_closes("7203.T", &[("2026-12-21", 3000.0)])
+            .with_closes("USDJPY=X", &[("2026-12-10", 150.0)]);
+        let val = value_on(&[holding("7203.T", 100.0, "JPY")], &market, "2026-12-21").await;
+        assert_eq!(val.positions[0].pricing_status, PricingStatus::Stale);
+        assert_eq!(val.coverage.stale_price_count, 1);
+        let affected = val.run_manifest.unwrap().affected_instruments;
+        assert_eq!(affected[0].status, "stale_fx");
     }
 }

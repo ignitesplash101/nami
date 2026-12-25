@@ -479,27 +479,16 @@ pub fn optimize_portfolio_math_extended(
         }
         if locked_set.contains(&up) {
             if let Some((mn, mx, tg)) = parsed_tb {
-                let conflict_reason = if let Some(tv) = tg {
-                    if (tv - w0[i]).abs() > TOL_BOX {
-                        Some((tv, format!("target {:.2}%", tv * 100.0)))
-                    } else {
-                        None
-                    }
-                } else if let Some(a) = mn {
-                    if w0[i] < a - TOL_BOX {
-                        Some((a, format!("min {:.2}%", a * 100.0)))
-                    } else {
-                        None
-                    }
-                } else if let Some(c) = mx {
-                    if w0[i] > c + TOL_BOX {
-                        Some((c, format!("max {:.2}%", c * 100.0)))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let conflict_reason = [
+                    tg.filter(|tv| (tv - w0[i]).abs() > TOL_BOX)
+                        .map(|v| (v, "target")),
+                    mn.filter(|a| w0[i] < a - TOL_BOX).map(|v| (v, "min")),
+                    mx.filter(|c| w0[i] > c + TOL_BOX).map(|v| (v, "max")),
+                ]
+                .into_iter()
+                .flatten()
+                .next()
+                .map(|(v, name)| (v, format!("{name} {:.2}%", v * 100.0)));
                 if let Some((lim, desc)) = conflict_reason {
                     proven_infeasible = true;
                     let msg = format!(
@@ -1117,7 +1106,13 @@ pub fn optimize_portfolio_math_extended(
     let (opt_summary, opt_mrc, opt_pcr) = summarize_portfolio(&model, w_opt, input.scenarios);
 
     let turnover_one_way = final_val.turnover_one_way;
-    let estimated_cost_bps = turnover_one_way * tc_bps;
+    // The rate applies to each amount bought or sold, as in the executable plan. One-way
+    // turnover counts a switch between two holdings once, so it would halve that cost.
+    let traded_weight: f64 = (0..n)
+        .filter(|&i| !model.is_cash[i])
+        .map(|i| (w_opt[i] - w0[i]).abs())
+        .sum();
+    let estimated_cost_bps = traded_weight * tc_bps;
     // Keep `*_usd` strictly in USD across all 9 reporting currencies while also emitting
     // `*_reporting` in the run's reporting currency (Blocker D1).
     let usd_to_rep_rate: Option<f64> = if let Some(exec) = executable_input {

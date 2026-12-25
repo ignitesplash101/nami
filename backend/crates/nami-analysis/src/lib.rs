@@ -11,4 +11,5 @@ pub mod compare;
 pub mod format;
 pub mod matrix;
 pub mod nl;
+pub mod nl_shocks;
 pub mod sizing;

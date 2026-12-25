@@ -397,7 +397,9 @@ impl FirestoreRestStore {
 
     fn list_page_size_for_collection(collection_path: &str) -> usize {
         match collection_path {
-            COL_PS_RUNS | COL_PS_RUN_BACKUPS | COL_ANALYSIS_RUNS => HEAVY_DOC_LIST_PAGE_SIZE,
+            COL_PS_RUNS | COL_PS_RUN_BACKUPS | COL_ANALYSIS_RUNS | COL_PW_IMPORTS | COL_PW_RUNS => {
+                HEAVY_DOC_LIST_PAGE_SIZE
+            }
             _ => DEFAULT_LIST_PAGE_SIZE,
         }
     }
@@ -406,6 +408,23 @@ impl FirestoreRestStore {
         &self,
         collection_path: &str,
     ) -> Result<Vec<FirestoreDocument>> {
+        let (all, truncated) = self.list_documents_paged(collection_path).await?;
+        if truncated {
+            tracing::warn!(
+                collection = %collection_path,
+                max_pages = MAX_LIST_PAGES,
+                returned = all.len(),
+                "Firestore list_all_documents hit MAX_LIST_PAGES ceiling; results may be truncated"
+            );
+        }
+        Ok(all)
+    }
+
+    /// Scan a collection. The flag is true when the page ceiling stopped the scan early.
+    pub(super) async fn list_documents_paged(
+        &self,
+        collection_path: &str,
+    ) -> Result<(Vec<FirestoreDocument>, bool)> {
         let page_size = Self::list_page_size_for_collection(collection_path);
         let mut all = Vec::new();
         let mut page_token: Option<String> = None;
@@ -458,16 +477,7 @@ impl FirestoreRestStore {
             }
         }
 
-        if page_token.is_some() {
-            tracing::warn!(
-                collection = %collection_path,
-                max_pages = MAX_LIST_PAGES,
-                returned = all.len(),
-                "Firestore list_all_documents hit MAX_LIST_PAGES ceiling; results may be truncated"
-            );
-        }
-
-        Ok(all)
+        Ok((all, page_token.is_some()))
     }
 
     pub(super) async fn begin_transaction(&self) -> Result<String> {
@@ -547,7 +557,10 @@ impl FirestoreRestStore {
             return Ok(true);
         }
         let text = read_text_limited(resp, 64 * 1024).await.unwrap_or_default();
-        if status == reqwest::StatusCode::CONFLICT || text.to_ascii_uppercase().contains("ABORTED")
+        let reason = text.to_ascii_uppercase();
+        if status == reqwest::StatusCode::CONFLICT
+            || reason.contains("ABORTED")
+            || reason.contains("FAILED_PRECONDITION")
         {
             return Ok(false);
         }

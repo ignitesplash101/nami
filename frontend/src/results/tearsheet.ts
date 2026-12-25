@@ -222,7 +222,8 @@ export async function renderTearsheetBlob({
   const sortedDrivers = Object.entries(attributionValues)
     .filter(([, v]) => Math.abs(v) > 1e-6)
     .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
-  const topDriver = sortedDrivers[0];
+  // Same choice as the on-screen headline: a factor that gained did not drive a loss.
+  const topDriver = sortedDrivers.find(([, v]) => v * totalPnl > 0) ?? sortedDrivers[0];
 
   const kpis: Array<{ label: string; value: string; sub: string; color: string }> = [
     {

@@ -351,7 +351,7 @@ async function installPersonalWealthMocks(
       return;
     }
     if (url.includes("/cashflows")) {
-      await route.fulfill({ json: { entries: [] } });
+      await route.fulfill({ json: { entries: [], commitments: [], rules: [], reserves: [] } });
       return;
     }
     if (url.includes("/stress")) {

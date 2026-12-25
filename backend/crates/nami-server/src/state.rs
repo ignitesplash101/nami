@@ -162,6 +162,13 @@ impl AppState {
             .map_err(|err| ApiError::rate_limited(err.to_string()))
     }
 
+    /// Same rate as unlock, counted separately so failed MCP tokens never block sign-in.
+    pub fn check_mcp_auth_limit(&self, ctx: &RequestContext) -> std::result::Result<(), ApiError> {
+        self.unlock_limiter
+            .check(&format!("mcp:{}", ctx.client_ip))
+            .map_err(|err| ApiError::rate_limited(err.to_string()))
+    }
+
     /// Enforce per-IP sliding-window limit on anonymous feature-interest signals.
     pub fn check_interest_limit(&self, ctx: &RequestContext) -> std::result::Result<(), ApiError> {
         self.interest_limiter

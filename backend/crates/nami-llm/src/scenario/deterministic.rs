@@ -48,7 +48,10 @@ pub fn compute_deterministic_preset_cache_key(
     let rspec = default_regression_spec(config.beta_lookback_weeks, config.ridge_alpha);
     let ev_ver = events_version()?;
     Ok(scenario_cache_key(&ScenarioCacheKeyInput {
-        scenario_text: &format!("deterministic_preset:{sample_scenario_key}"),
+        scenario_text: &format!(
+            "deterministic_preset:{sample_scenario_key}:{}",
+            scenario_fallback_recipe(sample_scenario_key)
+        ),
         portfolio_key,
         portfolio_holdings: &holdings_bt,
         market_date: effective_as_of,
@@ -68,7 +71,7 @@ pub fn compute_deterministic_preset_cache_key(
 /// Deterministic zero-AI fixed-shock replay for curated preset scenarios.
 ///
 /// Reuses read-only cached macro shocks (for live runs only, never invoking an LLM) or
-/// derives empirical historical-analog medians from crisis episodes ending on or before
+/// derives shocks from the preset's past crisis episodes ending on or before
 /// `effective_as_of`. Fails closed with a clear message if no eligible historical analogs
 /// exist for the requested date; never falls through to a metered provider.
 pub async fn run_deterministic_preset_scenario(
@@ -253,16 +256,9 @@ pub async fn run_deterministic_preset_scenario(
                 template.summary,
             )
         } else {
-            let raw_tags = scenario_fallback_tags(sample.key);
-            let tags: &[&str] = if raw_tags.is_empty() {
-                &["volatility"]
-            } else {
-                raw_tags
-            };
-            let preferred_ids = scenario_fallback_events(sample.key);
-            let (emp_shocks, matched_ids) =
-                empirical_shocks_for_tags(&full_matrix, &events, tags, preferred_ids);
-            ("historical_median", emp_shocks, matched_ids, None)
+            let basis = fit_equity_relative_basis(&factor_returns)?;
+            let fallback = scenario_fallback_shocks(&full_matrix, &events, sample.key, &basis);
+            (fallback.source, fallback.shocks, fallback.analog_ids, None)
         };
 
     if raw_shocks.is_empty() {
@@ -330,6 +326,11 @@ pub async fn run_deterministic_preset_scenario(
         vintage_dropped_factors.iter().map(String::as_str).collect();
     let mut applied_factor_shocks: IndexMap<String, f64> = IndexMap::new();
     let mut factor_shocks: Vec<FactorShock> = Vec::new();
+    let (blend_en, blend_ja) = if shock_source == FallbackBlend::EpisodeAverage.source() {
+        ("average", "平均")
+    } else {
+        ("median", "中央値")
+    };
     let shock_reason = if shock_source == "cached_macro_shocks" {
         if req.language == SupportedLanguage::Ja {
             format!(
@@ -344,12 +345,12 @@ pub async fn run_deterministic_preset_scenario(
         }
     } else if req.language == SupportedLanguage::Ja {
         format!(
-            "過去{}件の類似危機エピソードの中央値ショックを適用（AI呼び出し 0 回）。",
+            "過去{}件の類似危機エピソードの{blend_ja}ショックを適用（AI呼び出し 0 回）。",
             final_ids.len()
         )
     } else {
         format!(
-            "Historical-analog median shock across {} crisis episodes (zero AI calls).",
+            "Historical-analog {blend_en} shock across {} crisis episodes (zero AI calls).",
             final_ids.len()
         )
     };
@@ -459,14 +460,14 @@ pub async fn run_deterministic_preset_scenario(
         }
     } else if req.language == SupportedLanguage::Ja {
         format!(
-            "【固定ショック試算・AI不使用（0回）】{} 以前の過去{}件の類似危機エピソード（「{}」）の中央値ファクターショックを選択中ポートフォリオへ直接適用しました。AIナラティブ生成やライブ検索は行っていません。",
+            "【固定ショック試算・AI不使用（0回）】{} 以前の過去{}件の類似危機エピソード（「{}」）の{blend_ja}ファクターショックを選択中ポートフォリオへ直接適用しました。AIナラティブ生成やライブ検索は行っていません。",
             effective_as_of.format("%Y-%m-%d"),
             final_ids.len(),
             sample.name
         )
     } else {
         format!(
-            "Deterministic fixed-shock replay (zero AI calls) for '{}' using empirical median factor shocks across {} historical crisis episodes on or before {}. No AI inference or live web search was invoked.",
+            "Deterministic fixed-shock replay (zero AI calls) for '{}' using empirical {blend_en} factor shocks across {} historical crisis episodes on or before {}. No AI inference or live web search was invoked.",
             sample.name,
             final_ids.len(),
             effective_as_of.format("%Y-%m-%d")

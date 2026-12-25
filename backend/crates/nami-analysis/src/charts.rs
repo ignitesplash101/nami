@@ -16,6 +16,103 @@ use crate::format::{
     build_provenance, format_money, format_signed_money, make_opaque_id, translate_run_amount,
 };
 
+/// Risk ticker -> account -> share of that ticker's contribution (shares sum to one).
+pub type AccountShares = IndexMap<String, IndexMap<String, f64>>;
+
+const UNASSIGNED_ACCOUNT: &str = "";
+
+/// Split each risk ticker between accounts by the exposure the risk engine used
+/// (`reporting_market_value x risk_proxy_weights`), so a holding modeled through a proxy, and cash,
+/// follow the account that owns them. Records without valuations fall back to position quantities.
+/// Returns `None` when no position names an account.
+pub fn account_shares_by_ticker(run: &AnalysisRunRecord) -> Option<AccountShares> {
+    let mut exposure = AccountShares::new();
+    let mut add = |ticker: &str, account: Option<&str>, amount: f64| {
+        *exposure
+            .entry(ticker.trim().to_ascii_uppercase())
+            .or_default()
+            .entry(account.unwrap_or(UNASSIGNED_ACCOUNT).trim().to_string())
+            .or_insert(0.0) += amount;
+    };
+    let valued = run
+        .payload
+        .get("valuation_positions")
+        .and_then(Value::as_array)
+        .filter(|rows| !rows.is_empty());
+    if let Some(rows) = valued {
+        for row in rows {
+            let Some(value) = row.get("reporting_market_value").and_then(Value::as_f64) else {
+                continue;
+            };
+            let account = row.get("account").and_then(Value::as_str);
+            let proxies = row
+                .get("risk_proxy_weights")
+                .and_then(Value::as_object)
+                .filter(|m| !m.is_empty());
+            if let Some(proxies) = proxies {
+                for (ticker, weight) in proxies {
+                    add(ticker, account, value * weight.as_f64().unwrap_or(0.0));
+                }
+            } else if let Some(ticker) = row.get("ticker").and_then(Value::as_str) {
+                add(ticker, account, value);
+            }
+        }
+    } else {
+        for pos in &run.resolved_positions {
+            add(&pos.ticker, pos.account.as_deref(), pos.quantity);
+        }
+    }
+    if !exposure
+        .values()
+        .any(|accounts| accounts.keys().any(|a| a != UNASSIGNED_ACCOUNT))
+    {
+        return None;
+    }
+    // Offsetting long and short exposure nets to a contribution that no share can describe.
+    exposure.retain(|_, accounts| {
+        let net: f64 = accounts.values().sum();
+        let gross: f64 = accounts.values().map(|v| v.abs()).sum();
+        if net.abs() <= gross * 1e-9 {
+            return false;
+        }
+        accounts.values_mut().for_each(|v| *v /= net);
+        true
+    });
+    Some(exposure)
+}
+
+/// Sum per-ticker contributions by account; contributions no account owns are reported under the
+/// localized "no account" caption.
+pub fn split_by_account(
+    by_ticker: &IndexMap<String, f64>,
+    shares: &AccountShares,
+    lang: &str,
+) -> IndexMap<String, f64> {
+    let unassigned = if lang == "ja" {
+        "口座未設定"
+    } else {
+        "Unassigned"
+    };
+    let mut out: IndexMap<String, f64> = IndexMap::new();
+    for (ticker, value) in by_ticker {
+        match shares.get(&ticker.to_ascii_uppercase()) {
+            Some(accounts) => {
+                for (account, share) in accounts {
+                    let label = if account == UNASSIGNED_ACCOUNT {
+                        unassigned
+                    } else {
+                        account
+                    };
+                    *out.entry(label.to_string()).or_insert(0.0) += value * share;
+                }
+            }
+            None => *out.entry(unassigned.to_string()).or_insert(0.0) += value,
+        }
+    }
+    out.sort_keys();
+    out
+}
+
 /// Shared versioned `nami-chart-v1` chart specification builder used identically by Web UI and MCP Apps hosts.
 #[allow(clippy::too_many_arguments)]
 pub fn build_chart_spec_for_run(
@@ -55,26 +152,13 @@ pub fn build_chart_spec_for_run_with_baseline(
     lang: &str,
     compared_runs: &[AnalysisRunRecord],
 ) -> AnalysisChartSpec {
-    let target_ccy = display_currency
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_ascii_uppercase())
-        .unwrap_or_else(|| run.reporting_currency.clone());
-    let (nav_disp, effective_ccy, translated) = match run.nav_reporting {
-        Some(n) => match translate_run_amount(run, n, &target_ccy) {
-            Some((v, c, tr)) => (Some(v), c, tr),
-            None => (Some(n), run.reporting_currency.clone(), false),
-        },
-        None => (None, run.reporting_currency.clone(), false),
-    };
-    let chart_id = make_opaque_id(
-        "ch",
-        &format!("{}:{chart_type:?}:{effective_ccy}", run.run_id),
-    );
-    let deep_link_path = format!(
-        "/?analysis={}&run={}&chart={}",
-        run.analysis_id, run.run_id, chart_id
-    );
-    let prov = build_provenance(run, &effective_ccy, translated);
+    let ChartFrame {
+        nav_disp,
+        effective_ccy,
+        chart_id,
+        deep_link_path,
+        prov,
+    } = chart_frame(run, chart_type, display_currency);
 
     match chart_type {
         AnalysisChartType::PnlWaterfall => build_waterfall_chart_spec(
@@ -84,6 +168,7 @@ pub fn build_chart_spec_for_run_with_baseline(
             nav_disp,
             top_n,
             group_by.unwrap_or("holding"),
+            None,
             selected_id,
             lang,
             prov,
@@ -272,6 +357,90 @@ pub fn build_chart_spec_for_run_with_baseline(
     }
 }
 
+struct ChartFrame {
+    nav_disp: Option<f64>,
+    effective_ccy: String,
+    chart_id: String,
+    deep_link_path: String,
+    prov: ChartProvenance,
+}
+
+fn chart_frame(
+    run: &AnalysisRunRecord,
+    chart_type: AnalysisChartType,
+    display_currency: Option<&str>,
+) -> ChartFrame {
+    let target_ccy = display_currency
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_else(|| run.reporting_currency.clone());
+    let (nav_disp, effective_ccy, translated) = match run.nav_reporting {
+        Some(n) => match translate_run_amount(run, n, &target_ccy) {
+            Some((v, c, tr)) => (Some(v), c, tr),
+            None => (Some(n), run.reporting_currency.clone(), false),
+        },
+        None => (None, run.reporting_currency.clone(), false),
+    };
+    let chart_id = make_opaque_id(
+        "ch",
+        &format!("{}:{chart_type:?}:{effective_ccy}", run.run_id),
+    );
+    let deep_link_path = format!(
+        "/?analysis={}&run={}&chart={}",
+        run.analysis_id, run.run_id, chart_id
+    );
+    let prov = build_provenance(run, &effective_ccy, translated);
+    ChartFrame {
+        nav_disp,
+        effective_ccy,
+        chart_id,
+        deep_link_path,
+        prov,
+    }
+}
+
+/// Order contributions for a Top-N list. Text and chart share it so both name the same holdings.
+pub(crate) fn rank_contributions<T>(
+    items: &mut [T],
+    ranking_mode: Option<&str>,
+    value: impl Fn(&T) -> f64,
+    key: impl Fn(&T) -> String,
+) {
+    items.sort_by(|a, b| {
+        let (va, vb) = (value(a), value(b));
+        match ranking_mode {
+            Some("helped_most") => vb.total_cmp(&va),
+            Some("largest_loss") | Some("hurt_most") => va.total_cmp(&vb),
+            _ => vb.abs().total_cmp(&va.abs()),
+        }
+        .then_with(|| key(a).cmp(&key(b)))
+    });
+}
+
+/// P&L waterfall of one run's Top-N holdings in the order the question asked for.
+pub(crate) fn build_ranked_holding_waterfall(
+    run: &AnalysisRunRecord,
+    ccy: &str,
+    limit: usize,
+    ranking_mode: Option<&str>,
+    lang: &str,
+) -> AnalysisChartSpec {
+    let frame = chart_frame(run, AnalysisChartType::PnlWaterfall, Some(ccy));
+    build_waterfall_chart_spec(
+        run,
+        frame.chart_id,
+        &frame.effective_ccy,
+        frame.nav_disp,
+        Some(limit),
+        "holding",
+        ranking_mode,
+        None,
+        lang,
+        frame.prov,
+        frame.deep_link_path,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_waterfall_chart_spec(
     run: &AnalysisRunRecord,
@@ -280,11 +449,30 @@ fn build_waterfall_chart_spec(
     nav_disp: Option<f64>,
     top_n: Option<usize>,
     group_by: &str,
+    ranking_mode: Option<&str>,
     selected_id: Option<&str>,
     lang: &str,
     prov: ChartProvenance,
     deep_link_path: String,
 ) -> AnalysisChartSpec {
+    let mut warnings = run.warnings.clone();
+    let account_shares = if group_by == "account" {
+        account_shares_by_ticker(run)
+    } else {
+        None
+    };
+    let group_by = if group_by == "account" && account_shares.is_none() {
+        warnings.push(if lang == "ja" {
+            "このランには口座ごとの保有明細がないため、口座別ではなく銘柄別に表示しています。"
+                .to_string()
+        } else {
+            "This run has no account-level positions, so contributions are shown by holding instead of by account."
+                .to_string()
+        });
+        "holding"
+    } else {
+        group_by
+    };
     let pnl = run.payload.get("portfolio_pnl");
     if pnl.is_none() || pnl == Some(&Value::Null) {
         let req_msg = if lang == "ja" {
@@ -351,31 +539,15 @@ fn build_waterfall_chart_spec(
                 }
             }
         }
-    } else if group_by == "account" && !run.resolved_positions.is_empty() {
-        let by_tk = pnl
+    } else if let Some(shares) = account_shares {
+        let by_ticker: IndexMap<String, f64> = pnl
             .and_then(|p| p.get("by_ticker_total"))
-            .and_then(Value::as_object);
-        let mut by_acct: IndexMap<String, f64> = IndexMap::new();
-        let mut ticker_total_qty: HashMap<String, f64> = HashMap::new();
-        for pos in &run.resolved_positions {
-            *ticker_total_qty
-                .entry(pos.ticker.to_ascii_uppercase())
-                .or_insert(0.0) += pos.quantity.abs();
-        }
-        for pos in &run.resolved_positions {
-            let tk = pos.ticker.to_ascii_uppercase();
-            let tk_pnl = by_tk
-                .and_then(|m| m.get(&tk))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let denom = ticker_total_qty.get(&tk).copied().unwrap_or(1.0).max(1e-9);
-            let share = pos.quantity.abs() / denom;
-            let acct = pos
-                .account
-                .clone()
-                .unwrap_or_else(|| "Unassigned".to_string());
-            *by_acct.entry(acct).or_insert(0.0) += tk_pnl * share;
-        }
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| v.as_f64().map(|f| (k.clone(), f)))
+            .collect();
+        let by_acct = split_by_account(&by_ticker, &shares, lang);
         for (acct, val) in by_acct {
             if val.abs() > 1e-7 {
                 raw_items.push((acct.clone(), acct, val, false));
@@ -401,8 +573,7 @@ fn build_waterfall_chart_spec(
         }
     }
 
-    // Sort by absolute impact descending
-    raw_items.sort_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
+    rank_contributions(&mut raw_items, ranking_mode, |i| i.2, |i| i.0.clone());
     let limit = top_n.unwrap_or(8).clamp(1, 20);
     let mut kept = Vec::new();
     let mut other_sum = 0.0_f64;
@@ -613,7 +784,12 @@ fn build_waterfall_chart_spec(
         value_domain: [min_y.min(-0.01), max_y.max(0.01)],
         aggregation: format!("top_{limit}_plus_other_by_{group_by}"),
         precision: 2,
-        ordering: "abs_impact_desc".to_string(),
+        ordering: match ranking_mode {
+            Some("helped_most") => "signed_impact_desc",
+            Some("largest_loss") | Some("hurt_most") => "signed_impact_asc",
+            _ => "abs_impact_desc",
+        }
+        .to_string(),
         color_semantics: "gain_loss_total".to_string(),
         selected_id: selected_id.map(str::to_string),
         series: Vec::new(),
@@ -623,7 +799,7 @@ fn build_waterfall_chart_spec(
         comparison_bridge: None,
         table_columns,
         table_rows,
-        warnings: run.warnings.clone(),
+        warnings,
         data_requirement: None,
         provenance: prov,
         deep_link_path,
@@ -648,7 +824,7 @@ fn build_risk_scatter_chart_spec(
         .and_then(Value::as_object);
     let risk_obj = run.payload.get("risk_analytics").or(Some(&run.payload));
     let mut points = Vec::new();
-    let mut max_axis = 0.05_f64;
+    let (mut min_axis, mut max_axis) = (0.0_f64, 0.05_f64);
 
     if let Some(arr) = risk_obj
         .and_then(|r| r.get("risk_vs_capital"))
@@ -673,7 +849,8 @@ fn build_risk_scatter_chart_spec(
                 .and_then(Value::as_f64)
                 .unwrap_or_else(|| if w.abs() > 1e-6 { rs / w.abs() } else { 0.0 });
             let sc_loss = by_tk.and_then(|m| m.get(&ticker)).and_then(Value::as_f64);
-            max_axis = max_axis.max(w.abs()).max(rs.abs());
+            min_axis = min_axis.min(w).min(rs);
+            max_axis = max_axis.max(w).max(rs);
             points.push(ScatterPoint {
                 id: ticker.clone(),
                 ticker: ticker.clone(),
@@ -829,7 +1006,7 @@ fn build_risk_scatter_chart_spec(
         language: lang.to_string(),
         reporting_currency: ccy.to_string(),
         units: "pct".to_string(),
-        value_domain: [0.0, (max_axis * 1.15).min(1.0)],
+        value_domain: [min_axis * 1.15, (max_axis * 1.15).min(max_axis.max(1.0))],
         aggregation: "all_modeled_holdings".to_string(),
         precision: 2,
         ordering: "risk_share_desc".to_string(),
@@ -1229,8 +1406,17 @@ fn build_allocation_chart_spec(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(tk);
-            let w = p.get("weight").and_then(Value::as_f64).unwrap_or(0.0);
             let mv_base = p.get("reporting_market_value").and_then(Value::as_f64);
+            let w = p
+                .get("weight_nav")
+                .or_else(|| p.get("weight"))
+                .and_then(Value::as_f64)
+                .or_else(|| {
+                    mv_base
+                        .zip(run.nav_reporting.filter(|n| n.abs() > 1e-9))
+                        .map(|(v, n)| v / n)
+                })
+                .unwrap_or(0.0);
             let mv_disp = mv_base
                 .and_then(|v| translate_run_amount(run, v, ccy).map(|(tr, _, _)| tr))
                 .or_else(|| nav_disp.map(|n| w * n));

@@ -11,8 +11,56 @@ pub(super) struct TrajectoryOutput {
     pub(super) first_deficit_date: Option<NaiveDate>,
     pub(super) first_deficit_amount: Option<f64>,
     pub(super) first_deficit_currency: Option<String>,
+    /// Unpaid part of each goal, in the goal's own currency.
     pub(super) goal_shortfalls: Vec<f64>,
     pub(super) goal_funded_on_time: Vec<bool>,
+}
+
+/// Goals a run of this length can test, plus a note for each goal or event it leaves out.
+/// An untested goal must never be reported as funded.
+fn testable_goals(
+    goals: &[FinancialGoalRecord],
+    events: &[TimelineEvent],
+    rep_ccy: &str,
+    fx_per_usd: &IndexMap<String, f64>,
+    as_of_date: NaiveDate,
+    horizon_months: u32,
+) -> (Vec<FinancialGoalRecord>, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut tested = Vec::new();
+    for goal in goals.iter().filter(|g| !g.archived) {
+        if goal
+            .deadline_date
+            .is_some_and(|d| months_between(as_of_date, d) > horizon_months)
+        {
+            notes.push(format!(
+                "Goal '{}' was not tested: it is due after this {horizon_months}-month projection ends. Use a longer horizon.",
+                goal.name
+            ));
+        } else if fx_rate_between(&goal.currency, rep_ccy, fx_per_usd).is_none() {
+            notes.push(format!(
+                "Goal '{}' was not tested: no FX rate {} -> {rep_ccy} is available.",
+                goal.name, goal.currency
+            ));
+        } else {
+            tested.push(goal.clone());
+        }
+    }
+    tested.sort_by_key(|g| g.priority);
+    for event in events {
+        if event.date <= as_of_date {
+            notes.push(format!(
+                "The {} event is left out: it is not after {as_of_date}, so today's balances are taken to include it.",
+                event.date
+            ));
+        } else if fx_rate_between(&event.currency, rep_ccy, fx_per_usd).is_none() {
+            notes.push(format!(
+                "The {} event is left out: no FX rate {} -> {rep_ccy} is available.",
+                event.date, event.currency
+            ));
+        }
+    }
+    (tested, notes)
 }
 
 /// Shared monthly simulation kernel executed by BOTH deterministic planning and every
@@ -77,10 +125,8 @@ pub(super) fn run_trajectory_kernel(
         .filter(|i| !i.is_liability && i.liquidity_tier == WealthLiquidityTier::Restricted)
         .filter_map(|i| i.reporting_value.map(|v| (v, i.available_from_date)))
         .collect();
-    let illiquid_assets = balance_sheet.illiquid_assets;
-    let mut liabilities = balance_sheet.liabilities;
-    let mut monthly_debt_pmt = balance_sheet.monthly_debt_service;
-    let mut debt_apr = 0.025_f64;
+    let mut illiquid_assets = balance_sheet.illiquid_assets;
+    let mut loans = LoanBook::open(balance_sheet, fx_per_usd, |_| true);
 
     // Base monthly cashflow streams converted to reporting currency
     let mut monthly_income: f64 = plan
@@ -110,21 +156,41 @@ pub(super) fn run_trajectory_kernel(
         .iter()
         .map(|g| {
             g.deadline_date
-                .map(|d| months_between(as_of_date, d))
+                .map(|d| months_between(as_of_date, d).max(1))
                 .unwrap_or(h)
         })
         .collect();
     let mut goal_shortfalls = vec![0.0_f64; active_goals.len()];
-    let mut goal_funded_on_time = vec![true; active_goals.len()];
+    let mut goal_funded_on_time = vec![false; active_goals.len()];
 
     // Pre-index timeline events by month index 1..=h
     let mut events_by_month: HashMap<u32, Vec<&TimelineEvent>> = HashMap::new();
+    // Part of each goal that dated instalments pay, so the final payment covers only the rest
+    let mut paid_by_installments = vec![0.0_f64; active_goals.len()];
+    let goal_paid_by = |ev: &TimelineEvent| {
+        (ev.kind == TimelineEventKind::GoalInstallment)
+            .then(|| {
+                active_goals
+                    .iter()
+                    .position(|g| ev.target_goal_id.as_deref() == Some(g.goal_id.as_str()))
+            })
+            .flatten()
+    };
     for ev in &plan.events {
-        let m = months_between(as_of_date, ev.date).max(1);
-        if m <= h {
-            events_by_month.entry(m).or_default().push(ev);
+        let Some(m) = monthly_step_for(as_of_date, ev.date).filter(|m| *m <= h) else {
+            continue;
+        };
+        events_by_month.entry(m).or_default().push(ev);
+        if let Some(idx) = goal_paid_by(ev) {
+            if let Some(rate) =
+                fx_rate_between(&ev.currency, &active_goals[idx].currency, fx_per_usd)
+            {
+                paid_by_installments[idx] += ev.amount.abs() * rate;
+            }
         }
     }
+    // Money a reached reserve goal keeps aside; later goals cannot spend it
+    let mut held_for_reserve_goals = 0.0_f64;
 
     // Monthly deterministic growth & volatility rates
     let dt = 1.0 / 12.0;
@@ -178,9 +244,12 @@ pub(super) fn run_trajectory_kernel(
         // Step 1: Dated timeline events affecting recurring streams or one-off flows
         let mut one_off_inflow = 0.0_f64;
         let mut one_off_outflow = 0.0_f64;
+        let mut installments: Vec<(usize, f64)> = Vec::new();
         if let Some(evs) = events_by_month.get(&m) {
             for ev in evs {
-                let base_fx = fx_rate_between(&ev.currency, rep_ccy, fx_per_usd).unwrap_or(1.0);
+                let Some(base_fx) = fx_rate_between(&ev.currency, rep_ccy, fx_per_usd) else {
+                    continue;
+                };
                 let eff_fx = if ev.currency.eq_ignore_ascii_case(rep_ccy) {
                     base_fx
                 } else {
@@ -205,26 +274,18 @@ pub(super) fn run_trajectory_kernel(
                     | TimelineEventKind::Relocation => {
                         one_off_outflow += amt_rep.abs();
                     }
-                    TimelineEventKind::GoalInstallment => {
-                        one_off_outflow += amt_rep.abs();
-                    }
+                    TimelineEventKind::GoalInstallment => match goal_paid_by(ev) {
+                        Some(idx) => installments.push((idx, amt_rep.abs())),
+                        None => one_off_outflow += amt_rep.abs(),
+                    },
                     TimelineEventKind::MortgageDrawdown => {
-                        liabilities += amt_rep.abs();
-                        if let Some(apr) = ev.new_apr {
-                            debt_apr = apr;
-                        }
-                        monthly_debt_pmt = monthly_mortgage_payment(liabilities, debt_apr, 300);
+                        // The drawn money buys the property, so assets rise with the debt
+                        illiquid_assets += amt_rep.abs();
+                        loans.draw_mortgage(amt_rep.abs(), ev.new_apr);
                     }
                     TimelineEventKind::RateReset => {
                         if let Some(new_apr) = ev.new_apr {
-                            debt_apr = new_apr.max(0.0);
-                            if liabilities > 0.0 {
-                                monthly_debt_pmt = monthly_mortgage_payment(
-                                    liabilities,
-                                    debt_apr,
-                                    (h.saturating_sub(m)).max(60),
-                                );
-                            }
+                            loans.reset_rate(ev.target_account_id.as_deref(), new_apr);
                         }
                     }
                     TimelineEventKind::ContributionChange => {
@@ -239,24 +300,33 @@ pub(super) fn run_trajectory_kernel(
         let expenses_total =
             (monthly_essential + monthly_discretionary) * cum_inflation + one_off_outflow;
 
-        let mut actual_debt_service = 0.0_f64;
-        if liabilities > 1e-6 {
-            let interest = liabilities * (debt_apr / 12.0);
-            let pmt = if monthly_debt_pmt > 0.0 {
-                monthly_debt_pmt.min(liabilities + interest)
-            } else {
-                interest
-            };
-            let principal_paid = (pmt - interest).max(0.0).min(liabilities);
-            liabilities = (liabilities - principal_paid).max(0.0);
-            actual_debt_service = pmt;
-        }
+        let actual_debt_service = loans.pay_month(step_date);
 
         // Step 3: Goal payments due in month m
         let mut goal_payments = 0.0_f64;
+        let mut spendable = (liquid_cash + inflow_total
+            - expenses_total
+            - actual_debt_service
+            - protected_reserve_floor
+            - held_for_reserve_goals
+            + investable_eq
+            + investable_bond)
+            .max(0.0);
+        for (idx, amount_rep) in installments {
+            goal_payments += amount_rep;
+            let unpaid_rep = (amount_rep - spendable).max(0.0);
+            spendable = (spendable - amount_rep).max(0.0);
+            if let Some(goal_fx) = fx_rate_between(&active_goals[idx].currency, rep_ccy, fx_per_usd)
+            {
+                goal_shortfalls[idx] += unpaid_rep / goal_fx;
+            }
+            goal_funded_on_time[idx] &= unpaid_rep <= 1e-6;
+        }
         for (idx, g) in active_goals.iter().enumerate() {
             if goal_deadlines[idx] == m {
-                let base_fx = fx_rate_between(&g.currency, rep_ccy, fx_per_usd).unwrap_or(1.0);
+                let Some(base_fx) = fx_rate_between(&g.currency, rep_ccy, fx_per_usd) else {
+                    continue;
+                };
                 let eff_fx = if g.currency.eq_ignore_ascii_case(rep_ccy) {
                     base_fx
                 } else {
@@ -270,19 +340,16 @@ pub(super) fn run_trajectory_kernel(
                 } else {
                     g.target_amount
                 };
-                let needed_rep = target_native * eff_fx;
-                let spendable_now = (liquid_cash - protected_reserve_floor).max(0.0)
-                    + investable_eq
-                    + investable_bond;
-                if spendable_now + 1e-6 >= needed_rep {
-                    goal_payments += needed_rep;
-                    goal_funded_on_time[idx] = true;
-                    goal_shortfalls[idx] = 0.0;
+                let needed_rep = (target_native - paid_by_installments[idx]).max(0.0) * eff_fx;
+                let paid = needed_rep.min(spendable);
+                spendable -= paid;
+                if g.goal_kind == GoalKind::EmergencyReserve {
+                    held_for_reserve_goals += paid;
                 } else {
-                    goal_payments += spendable_now;
-                    goal_funded_on_time[idx] = false;
-                    goal_shortfalls[idx] = (needed_rep - spendable_now).max(0.0);
+                    goal_payments += paid;
                 }
+                goal_shortfalls[idx] += (needed_rep - paid) / eff_fx;
+                goal_funded_on_time[idx] = goal_shortfalls[idx] <= 1e-6;
             }
         }
 
@@ -341,6 +408,7 @@ pub(super) fn run_trajectory_kernel(
         for (bal, _) in &mut restricted_buckets {
             *bal = (*bal * bond_growth).max(0.0);
         }
+        let liabilities = loans.balance();
 
         if record_points {
             let restricted_total: f64 = restricted_buckets.iter().map(|(b, _)| *b).sum();
@@ -396,9 +464,11 @@ pub fn run_deterministic_projection(
 ) -> DeterministicProjectionResult {
     let rep_ccy = balance_sheet.reporting_currency.clone();
     let h = horizon_months.clamp(1, 600);
+    let (tested_goals, mut notes) =
+        testable_goals(goals, &plan.events, &rep_ccy, fx_per_usd, as_of_date, h);
     let mut main = run_trajectory_kernel(
         balance_sheet,
-        goals,
+        &tested_goals,
         plan,
         &plan.assumptions,
         fx_per_usd,
@@ -417,7 +487,7 @@ pub fn run_deterministic_projection(
     zero_ret_assump.annual_tax_drag = 0.0;
     let zero_base = run_trajectory_kernel(
         balance_sheet,
-        goals,
+        &tested_goals,
         plan,
         &zero_ret_assump,
         fx_per_usd,
@@ -456,6 +526,14 @@ pub fn run_deterministic_projection(
         as_of_date,
     );
 
+    notes.extend(assumed_loan_terms_note(balance_sheet));
+    if !has_monthly_flows(plan) {
+        notes.push(
+            "This plan states no monthly income or spending, so the projection covers only balances, debts, goals and dated events."
+                .to_string(),
+        );
+    }
+
     let mut manifest = balance_sheet.manifest.clone();
     manifest.plan_id = Some(plan.plan_id.clone());
     manifest.plan_version = Some(plan.version);
@@ -484,7 +562,10 @@ pub fn run_deterministic_projection(
         terminal_net_worth_real: term_real,
         terminal_zero_return_net_worth: term_zero,
         goal_outcomes: goal_summary.assessments,
-        warnings: goal_summary.warnings,
+        warnings: {
+            notes.extend(goal_summary.warnings);
+            notes
+        },
         disclaimer: PERSONAL_WEALTH_DISCLAIMER.to_string(),
     }
 }
@@ -563,15 +644,25 @@ pub fn run_long_horizon_monte_carlo(
         .as_ref()
         .unwrap_or(&plan.assumptions);
 
+    // Overridden assumptions apply to both plans, so a comparison differs only by the plans.
+    let comparison = comparison_plan.map(|cplan| {
+        let assumptions = config.assumptions_override.as_ref();
+        (cplan, assumptions.unwrap_or(&cplan.assumptions))
+    });
+
     let zero_vol = assump.expected_equity_vol <= 0.0
         && assump.expected_bond_vol <= 0.0
         && assump.annual_fx_vol <= 0.0;
 
     let det_ref = if zero_vol {
+        let plan_as_run = WealthPlanRecord {
+            assumptions: assump.clone(),
+            ..plan.clone()
+        };
         Some(run_deterministic_projection(
             balance_sheet,
             goals,
-            plan,
+            &plan_as_run,
             fx_per_usd,
             as_of_date,
             h,
@@ -593,7 +684,14 @@ pub fn run_long_horizon_monte_carlo(
         .map(|(i, &m)| (m, i))
         .collect();
 
-    let active_goals: Vec<&FinancialGoalRecord> = goals.iter().filter(|g| !g.archived).collect();
+    let (active_goals, mut warnings) =
+        testable_goals(goals, &plan.events, &rep_ccy, fx_per_usd, as_of_date, h);
+    if active_goals.is_empty() {
+        warnings.push(
+            "No goal was tested, so the joint goal success probability carries no information."
+                .to_string(),
+        );
+    }
     let n_goals = active_goals.len();
 
     let mut nw_nom_matrix: Vec<Vec<f64>> = vec![Vec::with_capacity(num_paths); num_cp];
@@ -650,7 +748,7 @@ pub fn run_long_horizon_monte_carlo(
 
             let out = run_trajectory_kernel(
                 balance_sheet,
-                goals,
+                &active_goals,
                 plan,
                 assump,
                 fx_per_usd,
@@ -691,12 +789,12 @@ pub fn run_long_horizon_monte_carlo(
             }
 
             // Matched random paths for optional plan comparison!
-            if let Some(cplan) = comparison_plan {
+            if let Some((cplan, cplan_assump)) = comparison {
                 let comp_out = run_trajectory_kernel(
                     balance_sheet,
-                    goals,
+                    &active_goals,
                     cplan,
-                    &cplan.assumptions,
+                    cplan_assump,
                     fx_per_usd,
                     as_of_date,
                     h,
@@ -781,8 +879,8 @@ pub fn run_long_horizon_monte_carlo(
             deadline_date: g.deadline_date,
             on_time_funding_probability: (prob * 10_000.0).round() / 10_000.0,
             probability_standard_error: (se * 10_000.0).round() / 10_000.0,
-            mean_shortfall_when_underfunded: round_currency(mean_sf, &rep_ccy),
-            p90_shortfall_when_underfunded: round_currency(p90_sf, &rep_ccy),
+            mean_shortfall_when_underfunded: round_currency(mean_sf, &g.currency),
+            p90_shortfall_when_underfunded: round_currency(p90_sf, &g.currency),
         });
     }
 
@@ -816,6 +914,7 @@ pub fn run_long_horizon_monte_carlo(
     };
 
     let mut missing_coverage_notes = Vec::new();
+    missing_coverage_notes.extend(assumed_loan_terms_note(balance_sheet));
     if balance_sheet.unknown_value_count > 0 {
         missing_coverage_notes.push(format!(
             "{} balance-sheet item(s) lack valuation or FX and are excluded from simulated opening wealth.",
@@ -871,7 +970,7 @@ pub fn run_long_horizon_monte_carlo(
         runtime_ms: started.elapsed().as_millis() as u64,
         peak_batch_memory_bytes: peak_batch_bytes,
         missing_coverage_notes,
-        warnings: vec![],
+        warnings,
         disclaimer: PERSONAL_WEALTH_DISCLAIMER.to_string(),
     })
 }

@@ -50,7 +50,7 @@ const MAX_LIST_PAGES: usize = 200;
 /// Default `pageSize` for small-document Firestore collection scans.
 const DEFAULT_LIST_PAGE_SIZE: usize = 300;
 /// Smaller `pageSize` for heavy-document collections (`predictive_stress_runs`,
-/// `predictive_stress_run_backups`, `analysis_runs`) where individual Firestore REST JSON
+/// `predictive_stress_run_backups`, `analysis_runs`, `pw_imports`, `pw_runs`) where individual Firestore REST JSON
 /// documents routinely span 200–600 KiB. Keeps per-page HTTP responses well below container RAM
 /// budgets while Firestore's own list envelope can still reach ~20 MiB on dense collections.
 const HEAVY_DOC_LIST_PAGE_SIZE: usize = 15;
@@ -86,6 +86,8 @@ const COL_HOUSEHOLD_MIGRATION_BACKUPS: &str = "household_migration_backups";
 const COL_PS_FORECASTS: &str = "predictive_stress_forecasts";
 const COL_PS_USAGE: &str = "predictive_stress_usage";
 const COL_ANALYSIS_RUNS: &str = "analysis_runs";
+const COL_PW_IMPORTS: &str = PersonalWealthCollection::Imports.as_collection_name();
+const COL_PW_RUNS: &str = PersonalWealthCollection::Runs.as_collection_name();
 const COL_ANALYSIS_THREADS: &str = "analysis_threads";
 const COL_ANALYSIS_PREVIEWS: &str = "analysis_previews";
 /// Tagged single-key Firestore map sentinel preserving unsigned 64-bit integers strictly

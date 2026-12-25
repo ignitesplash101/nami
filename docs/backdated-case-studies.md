@@ -117,7 +117,7 @@ For now these are honest reproducibility receipts, not capability claims.
 The understatement documented above has two candidate sources: the linear factor engine
 itself, and the severity of the LLM-proposed, envelope-banded shocks. The LLM-free
 engine-replay harness ([`docs/engine-replay-validation.md`](engine-replay-validation.md),
-regenerated via `scripts/run_engine_replay.py`) isolates the first layer by pushing each
+run with `cargo run --bin nami-eval -- engine-replay`) isolates the first layer by pushing each
 event's REALIZED factor returns through vintage betas across every (registry event ×
 sample book) pair. Where the engine tracks realized returns closely on that harness, the
 full-run gap seen in these case studies localizes to the shock-severity layer — the

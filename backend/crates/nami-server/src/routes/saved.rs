@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::extract::{Extension, Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,12 +21,13 @@ use nami_core::schemas::{
     SavePortfolioRequest, SaveScenarioRequest, SavedPortfolioRecord, SavedScenarioListItem,
     SavedScenarioRecord, SharedSnapshotRecord, UpdatePortfolioRequest,
 };
+use nami_core::wealth::{PositionInputMode, PositionRecord};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::Deserialize;
 
 use crate::context::RequestContext;
-use crate::errors::{map_store_error, ApiError, AppJson, AppQuery};
+use crate::errors::{map_free_engine_error, map_store_error, ApiError, AppJson, AppQuery};
 use crate::routes::extract_context;
 use crate::state::AppState;
 
@@ -230,7 +233,7 @@ pub async fn create_validated_portfolio(
         holdings_mode: body.holdings_mode,
         holdings,
         position_quantities,
-        positions: body.positions,
+        positions: with_position_ids(body.positions),
         benchmark,
         default_nav,
         reporting_currency,
@@ -243,6 +246,17 @@ pub async fn create_validated_portfolio(
         sort_order: body.sort_order,
         portfolio_role: body.portfolio_role,
     };
+
+    // A book sent only as positions still needs the ticker maps the lists and editors read.
+    if !rec.positions.is_empty()
+        && rec.holdings.is_empty()
+        && rec
+            .position_quantities
+            .as_ref()
+            .is_none_or(IndexMap::is_empty)
+    {
+        crate::wealth_service::sync_legacy_maps_from_positions(&mut rec);
+    }
 
     let pid = state
         .store
@@ -259,6 +273,96 @@ pub async fn create_validated_portfolio(
         .audit("portfolio.create", "portfolio", Some(pid), ctx)
         .await;
     Ok(rec)
+}
+
+/// Consolidation drops positions that share an ID, so a blank one must never be stored.
+fn with_position_ids(mut positions: Vec<PositionRecord>) -> Vec<PositionRecord> {
+    for position in positions
+        .iter_mut()
+        .filter(|p| p.position_id.trim().is_empty())
+    {
+        position.position_id = crate::wealth_service::new_position_id();
+    }
+    positions
+}
+
+/// Apply an edited ticker map to stored positions, which every engine reads first.
+/// Lots keep their account, cost and tags; positions the map never listed are left alone.
+fn positions_with_amounts(
+    existing: &SavedPortfolioRecord,
+    mode: PortfolioHoldingsMode,
+    holdings: &IndexMap<String, f64>,
+    quantities: &Option<IndexMap<String, f64>>,
+) -> Result<Vec<PositionRecord>, ApiError> {
+    let weights = mode == PortfolioHoldingsMode::Weights;
+    let stored_as_weights = existing
+        .positions
+        .iter()
+        .all(|p| p.input_mode == PositionInputMode::Weight);
+    if weights != stored_as_weights {
+        return Err(ApiError::unprocessable(format!(
+            "This portfolio stores {} detailed positions in {}. Save the {} version as a new portfolio, or send 'positions'.",
+            existing.positions.len(),
+            if weights { "shares" } else { "weights" },
+            mode.as_str()
+        )));
+    }
+    let empty = IndexMap::new();
+    let (sent, listed) = if weights {
+        (holdings, Some(&existing.holdings))
+    } else {
+        (
+            quantities.as_ref().unwrap_or(&empty),
+            existing.position_quantities.as_ref(),
+        )
+    };
+    let key_of = |p: &PositionRecord| {
+        let name = if p.ticker.trim().is_empty() {
+            &p.instrument_name
+        } else {
+            &p.ticker
+        };
+        name.trim().to_uppercase()
+    };
+    let sent: IndexMap<String, f64> = sent.iter().map(|(k, &v)| (k.to_uppercase(), v)).collect();
+    let listed: HashSet<String> = listed
+        .map(|m| m.keys().map(|k| k.to_uppercase()).collect())
+        .unwrap_or_default();
+
+    let mut positions = existing.positions.clone();
+    positions.retain(|p| {
+        let key = key_of(p);
+        sent.contains_key(&key) || !listed.contains(&key)
+    });
+    for (key, &amount) in &sent {
+        let lots: Vec<usize> = (0..positions.len())
+            .filter(|&at| &key_of(&positions[at]) == key)
+            .collect();
+        let held: f64 = lots.iter().map(|&at| positions[at].quantity).sum();
+        match lots.first() {
+            None => positions.push(PositionRecord::from_legacy_entry(
+                &existing.id,
+                key,
+                amount,
+                mode,
+                existing.owner_label.as_deref(),
+                existing.account.as_deref().or(Some(existing.name.as_str())),
+                Utc::now(),
+            )),
+            Some(_) if (held - amount).abs() <= 1e-12 => {}
+            Some(_) if held.abs() > 1e-12 => {
+                for at in lots {
+                    positions[at].quantity *= amount / held;
+                    positions[at].updated_at = Utc::now();
+                }
+            }
+            Some(&at) => {
+                positions[at].quantity = amount;
+                positions[at].updated_at = Utc::now();
+            }
+        }
+    }
+    Ok(positions)
 }
 
 /// Validate and apply a partial or full update to an existing admin portfolio (shared by HTTP and MCP).
@@ -321,6 +425,8 @@ pub async fn update_validated_portfolio(
         None => existing.tags.clone(),
     };
     let holdings_mode = body.holdings_mode.unwrap_or(existing.holdings_mode);
+    let amounts_sent = body.holdings.as_ref().is_some_and(|h| !h.is_empty())
+        || matches!(&body.position_quantities, Some(Some(q)) if !q.is_empty());
     let raw_holdings = body.holdings.unwrap_or_else(|| existing.holdings.clone());
     let raw_quantities = match body.position_quantities {
         Some(opt) => opt,
@@ -332,7 +438,13 @@ pub async fn update_validated_portfolio(
         raw_quantities.as_ref(),
     )?;
     let is_default = body.is_default.unwrap_or(existing.is_default);
-    let positions = body.positions.unwrap_or(existing.positions);
+    let positions = match body.positions {
+        Some(p) => with_position_ids(p),
+        None if amounts_sent && !existing.positions.is_empty() => {
+            positions_with_amounts(&existing, holdings_mode, &holdings, &position_quantities)?
+        }
+        None => existing.positions.clone(),
+    };
     let archived = body.archived.unwrap_or(existing.archived);
     let account = match body.account {
         Some(opt) => opt,
@@ -806,6 +918,7 @@ pub async fn create_validated_snapshot(
     let mut pricing_complete: Option<bool> = None;
     let mut missing_price_tickers: Vec<String> = Vec::new();
     let mut used_current_fallback = false;
+    let mut corporate_action_basis = body.corporate_action_basis.clone();
 
     for cf in &body.cash_flows {
         if !cf.amount.is_finite() || cf.amount < 0.0 {
@@ -826,9 +939,38 @@ pub async fn create_validated_snapshot(
         }
     }
 
+    if let Some(basis) = corporate_action_basis.as_deref() {
+        const BASES: [&str; 3] = [
+            "split_adjusted_current",
+            nami_data::UNADJUSTED_AS_OF_DATE,
+            "unspecified",
+        ];
+        // Names an earlier web form sent.
+        const LEGACY: [&str; 3] = [
+            "unadjusted_raw_units",
+            "split_adjusted",
+            "total_return_adjusted",
+        ];
+        if !BASES.contains(&basis) && !LEGACY.contains(&basis) {
+            return Err(ApiError::bad_request(format!(
+                "Unsupported corporate_action_basis '{basis}'. Valid: {}.",
+                BASES.join(", ")
+            )));
+        }
+    }
+
     if has_share_or_pos_data {
         holdings_mode = PortfolioHoldingsMode::Shares;
-        if positions.is_empty() && position_quantities.as_ref().is_none_or(|q| q.is_empty()) {
+        // A plain list of the book's own quantities says nothing about hand-valued assets, cash or
+        // loans, so it stands for the current holdings themselves.
+        let is_current_book = position_quantities.as_ref().is_none_or(|sent| {
+            sent.is_empty()
+                || existing_pf
+                    .position_quantities
+                    .as_ref()
+                    .is_some_and(|held| same_quantities(sent, held))
+        });
+        if positions.is_empty() && is_current_book {
             positions = existing_pf.positions.clone();
             position_quantities = existing_pf.position_quantities.clone();
             used_current_fallback = true;
@@ -845,6 +987,26 @@ pub async fn create_validated_snapshot(
             }
             position_quantities = Some(valid_qtys);
         }
+        if used_current_fallback
+            && body.corporate_action_basis.as_deref() == Some(nami_data::UNADJUSTED_AS_OF_DATE)
+            && body.as_of_date < today_effective
+        {
+            return Err(ApiError::bad_request(format!(
+                "corporate_action_basis '{}' needs the quantities held on {}; the portfolio's current units were not counted on that date.",
+                nami_data::UNADJUSTED_AS_OF_DATE,
+                body.as_of_date
+            )));
+        }
+        corporate_action_basis.get_or_insert_with(|| {
+            // Units typed in for a past date may be counted either way, so say so.
+            let counted_today = used_current_fallback || body.as_of_date >= today_effective;
+            if counted_today {
+                "split_adjusted_current"
+            } else {
+                "unspecified"
+            }
+            .to_string()
+        });
         let needs_mtm = nav.is_none()
             || mark_prices.is_none()
             || fx_rates.is_none()
@@ -854,38 +1016,64 @@ pub async fn create_validated_snapshot(
                 .clone()
                 .or_else(|| existing_pf.reporting_currency.clone())
                 .unwrap_or_else(|| "USD".to_string());
-            let snap_items: Vec<nami_data::valuation::PositionContext> = if !positions.is_empty() {
-                positions
+            let mut valued: Vec<nami_core::wealth::PositionRecord> = if !positions.is_empty() {
+                positions.clone()
+            } else {
+                position_quantities
                     .iter()
-                    .map(|p| nami_data::valuation::PositionContext {
-                        portfolio_id: portfolio_id.to_string(),
-                        portfolio_name: existing_pf.name.clone(),
-                        portfolio_tags: existing_pf.tags.clone(),
-                        position: p.clone(),
-                        lineage_note: None,
-                    })
-                    .collect()
-            } else if let Some(ref qtys) = position_quantities {
-                qtys.iter()
-                    .map(|(tk, &qty)| nami_data::valuation::PositionContext {
-                        portfolio_id: portfolio_id.to_string(),
-                        portfolio_name: existing_pf.name.clone(),
-                        portfolio_tags: existing_pf.tags.clone(),
-                        position: nami_core::wealth::PositionRecord::from_legacy_entry(
+                    .flatten()
+                    .map(|(tk, &qty)| {
+                        nami_core::wealth::PositionRecord::from_legacy_entry(
                             portfolio_id,
                             tk,
                             qty,
                             PortfolioHoldingsMode::Shares,
                             existing_pf.owner_label.as_deref(),
                             None,
-                            Utc::now(),
-                        ),
-                        lineage_note: None,
+                            existing_pf.updated_at.unwrap_or(existing_pf.created_at),
+                        )
                     })
                     .collect()
-            } else {
-                Vec::new()
             };
+            let recorded_units: Vec<f64> = valued.iter().map(|p| p.quantity).collect();
+            let mut split_notes = Vec::new();
+            let counted_as_of_date =
+                corporate_action_basis.as_deref() == Some(nami_data::UNADJUSTED_AS_OF_DATE);
+            if counted_as_of_date {
+                split_notes = nami_data::restate_for_splits(
+                    &mut valued,
+                    body.as_of_date,
+                    state.deps.market.as_ref(),
+                )
+                .await
+                .map_err(map_free_engine_error)?;
+            }
+            let split_factor_by_ticker: std::collections::HashMap<String, f64> = valued
+                .iter()
+                .zip(&recorded_units)
+                .filter(|(_, recorded)| **recorded != 0.0)
+                .map(|(p, recorded)| (p.ticker.to_ascii_uppercase(), p.quantity / recorded))
+                .collect();
+            let basis_unstated = !corporate_action_basis
+                .as_deref()
+                .is_some_and(|b| b.starts_with("split_adjusted") || b == "total_return_adjusted");
+            let snap_items: Vec<nami_data::valuation::PositionContext> = valued
+                .into_iter()
+                .map(|position| nami_data::valuation::PositionContext {
+                    portfolio_id: portfolio_id.to_string(),
+                    portfolio_name: existing_pf.name.clone(),
+                    portfolio_tags: existing_pf.tags.clone(),
+                    units_recorded_on: if counted_as_of_date {
+                        None
+                    } else if used_current_fallback {
+                        Some(position.updated_at.date_naive())
+                    } else {
+                        basis_unstated.then_some(body.as_of_date)
+                    },
+                    position,
+                    lineage_note: None,
+                })
+                .collect();
             let custom_instruments = state.store.list_instruments().await.unwrap_or_default();
             let basis_str = if used_current_fallback
                 && body.as_of_date < nami_core::calendar::latest_market_date()
@@ -948,7 +1136,9 @@ pub async fn create_validated_snapshot(
                         let mut mp = IndexMap::new();
                         for p in &val.positions {
                             if let Some(px) = p.current_price_local {
-                                mp.insert(p.ticker.clone(), px);
+                                // Per recorded share, so units x mark is still the value.
+                                let factor = split_factor_by_ticker.get(&p.ticker).unwrap_or(&1.0);
+                                mp.insert(p.ticker.clone(), px * factor);
                             }
                         }
                         if !mp.is_empty() {
@@ -979,7 +1169,10 @@ pub async fn create_validated_snapshot(
                             .as_ref()
                             .and_then(|m| m.effective_fx_date.clone());
                     }
-                    valuation_manifest = val.run_manifest;
+                    valuation_manifest = val.run_manifest.map(|mut manifest| {
+                        manifest.assumptions.extend(split_notes);
+                        manifest
+                    });
                 }
                 Err(_) => {
                     pricing_complete = Some(false);
@@ -997,6 +1190,7 @@ pub async fn create_validated_snapshot(
             return Err(ApiError::bad_request_errors(errors));
         }
         holdings = valid_holdings;
+        corporate_action_basis.get_or_insert_with(|| "split_adjusted_current".to_string());
     }
 
     let snapshot_provenance = body.snapshot_provenance.clone().or_else(|| {
@@ -1006,11 +1200,6 @@ pub async fn create_validated_snapshot(
             Some("recorded_point_in_time".to_string())
         }
     });
-    let corporate_action_basis = body
-        .corporate_action_basis
-        .clone()
-        .or_else(|| Some("split_adjusted_current".to_string()));
-
     let mut snap = PortfolioSnapshotRecord {
         id: "pending".to_string(),
         portfolio_id: portfolio_id.to_string(),
@@ -1050,6 +1239,19 @@ pub async fn create_validated_snapshot(
 
     snap.id = sid;
     Ok(snap)
+}
+
+fn same_quantities(a: &IndexMap<String, f64>, b: &IndexMap<String, f64>) -> bool {
+    let normalized = |m: &IndexMap<String, f64>| -> std::collections::BTreeMap<String, f64> {
+        m.iter()
+            .map(|(k, v)| (k.trim().to_ascii_uppercase(), *v))
+            .collect()
+    };
+    let (a, b) = (normalized(a), normalized(b));
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|((ka, va), (kb, vb))| ka == kb && (va - vb).abs() <= 1e-9 * vb.abs().max(1.0))
 }
 
 /// `POST /api/portfolios/{portfolio_id}/snapshots` — admin-only dated holdings snapshot

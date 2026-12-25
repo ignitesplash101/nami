@@ -1,6 +1,6 @@
 import { AUTO_HORIZON_PROMPT_EN, AUTO_HORIZON_PROMPT_JA } from "../holdings";
 import { scenarioLength } from "../scenarioInput";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Download,
   GitMerge,
@@ -33,6 +33,7 @@ import { FullscreenButton } from "../FullscreenButton";
 import { useLanguage } from "../i18n";
 import { saveLocalHorizonPath, triggerJsonDownload } from "../localLibrary";
 import type { LocalSavedScenario } from "../localLibrary";
+import { NumberField } from "../numberField";
 import { HorizonTrajectoryChart } from "../results/HorizonTrajectoryChart";
 import { TableScroll } from "../TableScroll";
 import type {
@@ -52,6 +53,10 @@ import type { SessionRunEntry } from "./CompareArea";
 type HorizonBuilderMode = "llm" | "sandbox" | "merge";
 type HorizonPresetKey = "tactical" | "institutional";
 type MatrixViewMode = "cumulative" | "leg";
+/** What Retry repeats. It runs with the current inputs, never the ones captured at the failure. */
+type HorizonRetryAction =
+  | { kind: "ai" | "recalculate" | "merge" | "aiMerge" }
+  | { kind: "preset"; preset: MacroSandboxPreset };
 type AttributionRollupMode = "group" | "factor";
 
 const HORIZON_GRID_PRESETS: Record<HorizonPresetKey, HorizonSlotInput[]> = {
@@ -413,8 +418,8 @@ export function HorizonsArea({
   isAdmin,
   scenarios,
   factorMeta,
-  nav,
-  currency,
+  nav: activeNav,
+  currency: activeCurrency,
   localScenarios,
   runHistory,
   initialPath,
@@ -468,7 +473,7 @@ export function HorizonsArea({
   const [draftCheckpoints, setDraftCheckpoints] = useState<HorizonCheckpointInput[]>([]);
   const [draftDirty, setDraftDirty] = useState(false);
   const [recalcBusy, setRecalcBusy] = useState(false);
-  const lastActionRef = useRef<(() => Promise<void>) | null>(null);
+  const lastActionRef = useRef<HorizonRetryAction | null>(null);
 
   // Merge-mode slot assignments: scenarioId -> horizon_weeks
   const [mergeSlots, setMergeSlots] = useState<Record<string, number>>({});
@@ -490,15 +495,30 @@ export function HorizonsArea({
     [activeGroupId, isAdmin, savedPortfolioId, isCustomBook, portfolioKey]
   );
 
-  // Abort any in-flight horizon simulation when the active portfolio scope or date changes.
-  useEffect(() => {
+  // The aborted request skips its own cleanup, so whoever stops it clears its progress flags.
+  const stopRequest = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
-  }, [activeScopeKey, asOfDate]);
+    setBusy(false);
+    setRecalcBusy(false);
+    setReconnecting(false);
+    setStageText(null);
+  }, []);
+
+  // Abort any in-flight horizon simulation when the active portfolio scope or date changes.
+  useEffect(() => {
+    stopRequest();
+  }, [activeScopeKey, asOfDate, stopRequest]);
 
   // Sync externally opened saved horizon path from Local Library.
   useEffect(() => {
     if (initialPath) {
+      stopRequest();
+      setError(null);
+      lastActionRef.current = null;
+      setActivePresetKey(null);
+      setSavedNotice(false);
+      setWeightMode(initialPath.weight_mode);
       setPathResult(initialPath);
       setDraftCheckpoints(
         initialPath.checkpoints.map((cp) => ({
@@ -512,7 +532,7 @@ export function HorizonsArea({
       );
       setDraftDirty(false);
     }
-  }, [initialPath]);
+  }, [initialPath, stopRequest]);
 
   // Sync merge picks routed from Browser Local Library.
   useEffect(() => {
@@ -575,9 +595,9 @@ export function HorizonsArea({
 
   function portfolioPayload() {
     const adminMtmExtras =
-      isAdmin && (liveMtmCurrency || currency)
+      isAdmin && (liveMtmCurrency || activeCurrency)
         ? {
-            reporting_currency: liveMtmCurrency || currency,
+            reporting_currency: liveMtmCurrency || activeCurrency,
             portfolio_nav:
               liveMtmNav != null && Number.isFinite(liveMtmNav) && liveMtmNav > 0
                 ? liveMtmNav
@@ -630,11 +650,20 @@ export function HorizonsArea({
     setSavedNotice(false);
   }
 
-  function handleCancelRun() {
-    abortRef.current?.abort();
-    setBusy(false);
-    setReconnecting(false);
-    setStageText(null);
+  function startRequest(): AbortController {
+    stopRequest();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    return controller;
+  }
+
+  function retryLastAction() {
+    const action = lastActionRef.current;
+    if (action?.kind === "ai") void handleRunLlmHorizons();
+    else if (action?.kind === "preset") void handleRunSandboxPreset(action.preset);
+    else if (action?.kind === "recalculate") void handleRecalculateDraft();
+    else if (action?.kind === "merge") void handleMergeSelectedScenarios();
+    else if (action?.kind === "aiMerge") void handleSynthesizeMergedLlm();
   }
 
   // Flipping Buy & hold <-> Rebalanced immediately recalculates an active trajectory ($0 LLM)
@@ -642,9 +671,8 @@ export function HorizonsArea({
   async function handleWeightModeChange(nextMode: HorizonWeightMode) {
     setWeightMode(nextMode);
     if (!pathResult || !draftCheckpoints.length || busy) return;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+    lastActionRef.current = { kind: "recalculate" };
+    const controller = startRequest();
     setRecalcBusy(true);
     setError(null);
     try {
@@ -679,7 +707,7 @@ export function HorizonsArea({
   const isAutoPrompt = promptMode === "auto";
   const validPrompt = isAutoPrompt || scenarioLength(promptText).valid;
   async function handleRunLlmHorizons() {
-    lastActionRef.current = handleRunLlmHorizons;
+    lastActionRef.current = { kind: "ai" };
     if (!validPrompt) {
       setError(
         lang === "ja"
@@ -696,9 +724,7 @@ export function HorizonsArea({
       );
       return;
     }
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+    const controller = startRequest();
     setBusy(true);
     setBusyUsesAi(true);
     setReconnecting(false);
@@ -772,10 +798,8 @@ export function HorizonsArea({
   }
 
   async function handleRunSandboxPreset(preset: MacroSandboxPreset) {
-    lastActionRef.current = () => handleRunSandboxPreset(preset);
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+    lastActionRef.current = { kind: "preset", preset };
+    const controller = startRequest();
     setBusy(true);
     setBusyUsesAi(false);
     setError(null);
@@ -813,6 +837,7 @@ export function HorizonsArea({
   }
 
   async function handleMergeSelectedScenarios() {
+    lastActionRef.current = { kind: "merge" };
     const picked = mergeCandidates
       .filter((c) => mergeSlots[c.id] != null && mergeSlots[c.id] > 0)
       .map((c) => ({ candidate: c, weeks: mergeSlots[c.id] }))
@@ -879,9 +904,7 @@ export function HorizonsArea({
       };
     });
 
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+    const controller = startRequest();
     setBusy(true);
     setBusyUsesAi(false);
     setError(null);
@@ -917,6 +940,7 @@ export function HorizonsArea({
   }
 
   async function handleSynthesizeMergedLlm() {
+    lastActionRef.current = { kind: "aiMerge" };
     const picked = mergeCandidates
       .filter((c) => mergeSlots[c.id] != null && mergeSlots[c.id] > 0)
       .map((c) => ({ candidate: c, weeks: mergeSlots[c.id] }))
@@ -962,9 +986,7 @@ export function HorizonsArea({
             .map(({ candidate, weeks }, idx) => `${slotDefs[idx].label} (${weeks}w): ${candidate.result.scenario_text || candidate.name}`)
             .join("\n")}`;
 
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+    const controller = startRequest();
     setBusy(true);
     setBusyUsesAi(true);
     setReconnecting(false);
@@ -1018,13 +1040,10 @@ export function HorizonsArea({
     }
   }
 
-  function handleEditCell(cpIndex: number, factor: string, rawInput: string) {
-    const trimmed = rawInput.trim();
-    const isBlank = trimmed === "";
-    const parsed = isBlank ? 0 : Number(trimmed);
-    if (!Number.isFinite(parsed)) return;
+  function handleEditCell(cpIndex: number, factor: string, value: number | null) {
+    const isBlank = value === null;
     // Input units: bps for YieldChange, exact % move `(exp(v)-1)*100` for LogReturn, % for SimpleReturn.
-    const decimal = isBlank ? 0 : inputValueToFactorShock(factor, parsed, factorMeta);
+    const decimal = isBlank ? 0 : inputValueToFactorShock(factor, value, factorMeta);
     setDraftCheckpoints((prev) =>
       prev.map((cp, idx) => {
         if (idx !== cpIndex) return cp;
@@ -1048,9 +1067,8 @@ export function HorizonsArea({
 
   async function handleRecalculateDraft() {
     if (!pathResult || !draftCheckpoints.length) return;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+    lastActionRef.current = { kind: "recalculate" };
+    const controller = startRequest();
     setRecalcBusy(true);
     setError(null);
     try {
@@ -1082,18 +1100,28 @@ export function HorizonsArea({
     const defaultName =
       pathResult.scenario_text.trim().slice(0, 60) ||
       `${pathResult.portfolio_name} (${pathResult.checkpoints.map((c) => c.label).join("→")})`;
-    await saveLocalHorizonPath({
-      name: defaultName,
-      tags: ["multi-horizon", pathResult.source_mode],
-      notes: pathResult.macro_assumptions.join(" · "),
-      portfolioName: pathResult.portfolio_name,
-      portfolioKey: pathResult.portfolio_key,
-      asOfDate: pathResult.as_of,
-      troughPnl: pathResult.summary.trough_pnl,
-      terminalPnl: pathResult.summary.terminal_pnl,
-      horizonLabels: pathResult.checkpoints.map((c) => c.label),
-      payload: pathResult
-    });
+    try {
+      await saveLocalHorizonPath({
+        name: defaultName,
+        tags: ["multi-horizon", pathResult.source_mode],
+        notes: pathResult.macro_assumptions.join(" · "),
+        portfolioName: pathResult.portfolio_name,
+        portfolioKey: pathResult.portfolio_key,
+        asOfDate: pathResult.as_of,
+        troughPnl: pathResult.summary.trough_pnl,
+        terminalPnl: pathResult.summary.terminal_pnl,
+        horizonLabels: pathResult.checkpoints.map((c) => c.label),
+        payload: pathResult
+      });
+    } catch {
+      lastActionRef.current = null;
+      setError(
+        lang === "ja"
+          ? "この推移をブラウザに保存できませんでした。JSONで書き出して保管してください。"
+          : "This path could not be saved in the browser. Export it as JSON to keep a copy."
+      );
+      return;
+    }
     setSavedNotice(true);
     onSavedPath?.();
   }
@@ -1126,6 +1154,12 @@ export function HorizonsArea({
       .map(([f]) => f);
   }, [pathResult]);
 
+  // A saved path for another book is stated on that book's own value and currency.
+  const pathIsActiveBook = !pathResult || pathResult.portfolio_key === activeScopeKey;
+  const nav = pathIsActiveBook ? activeNav : pathResult.portfolio_nav ?? null;
+  const currency = pathIsActiveBook
+    ? activeCurrency
+    : ((pathResult.reporting_currency as DisplayCurrency | null) ?? activeCurrency);
   const showMoney = Boolean(chartUnits === "money" && nav != null && nav > 0);
   const fmtPnl = (pct: number, digits = 2) =>
     showMoney && nav != null ? formatSignedCurrency(pct * nav, currency) : signedPct(pct, digits);
@@ -1162,7 +1196,7 @@ export function HorizonsArea({
                 <span>
                   {lang === "ja" ? "現在MTM純資産 (NAV):" : "Live MTM NAV:"}{" "}
                   <strong>
-                    {formatCurrency(liveMtmNav, liveMtmCurrency ?? currency ?? "USD")}
+                    {formatCurrency(liveMtmNav, liveMtmCurrency ?? activeCurrency ?? "USD")}
                   </strong>
                 </span>
                 <span className="muted">
@@ -1525,7 +1559,7 @@ export function HorizonsArea({
                 </span>
               </div>
             </div>
-            <button type="button" className="ghost-button" onClick={handleCancelRun}>
+            <button type="button" className="ghost-button" onClick={stopRequest}>
               <X size={13} aria-hidden="true" /> {t("Cancel")}
             </button>
           </div>
@@ -1535,7 +1569,7 @@ export function HorizonsArea({
           <ErrorNotice
             variant="inline"
             error={error}
-            onRetry={lastActionRef.current ? () => void lastActionRef.current?.() : undefined}
+            onRetry={lastActionRef.current ? retryLastAction : undefined}
           />
         ) : null}
       </div>
@@ -1947,14 +1981,11 @@ export function HorizonsArea({
                             <td key={`${factor}-${cp.label}`} className="num">
                               {matrixView === "cumulative" ? (
                                 <div className="hz-edit">
-                                  <input
-                                    type="number"
+                                  <NumberField
                                     step={isYield ? 5 : 0.5}
                                     value={inputDisplay}
                                     aria-label={`${factor} ${cp.label}`}
-                                    onChange={(e) =>
-                                      handleEditCell(cpIdx, factor, e.target.value)
-                                    }
+                                    onCommit={(n) => handleEditCell(cpIdx, factor, n)}
                                   />
                                   <span
                                     className={`hz-tag ${

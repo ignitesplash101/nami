@@ -15,7 +15,7 @@ use chrono::NaiveDate;
 use serde_json::{json, Map, Value};
 
 use nami_core::personal_wealth::{
-    EntityViewMode, GoalAllocationRequest, HouseholdStressSpec, MonteCarloConfig,
+    EntityViewMode, GoalAllocationRequest, HouseholdStressSpec, ImportRowIssue, MonteCarloConfig,
 };
 use nami_core::security::{
     SCOPE_ANALYTICS_RUN, SCOPE_OPTIMIZE_RUN, SCOPE_PORTFOLIO_ADMIN, SCOPE_PORTFOLIO_READ,
@@ -27,9 +27,7 @@ use crate::errors::ApiError;
 use crate::oauth::McpCaller;
 use crate::personal_wealth_service::{
     self, CreateSnapshotInput, ImportApplyInput, ImportPreviewInput, ProjectWealthInput,
-    RecordCashflowInput, UpdateHouseholdInput, UpsertAccountInput, UpsertCashflowRuleInput,
-    UpsertCommitmentInput, UpsertGoalInput, UpsertPlanInput, UpsertReserveInput,
-    WealthQueryOptions, DEFAULT_PW_OWNER_ID,
+    UpdateHouseholdInput, WealthQueryOptions, DEFAULT_PW_OWNER_ID,
 };
 use crate::state::AppState;
 
@@ -322,6 +320,7 @@ pub fn personal_wealth_tool_definitions(enabled: bool) -> Vec<Value> {
                     "raw_text": { "type": "string" },
                     "structured_rows": { "type": "array", "items": { "type": "object" } },
                     "allow_removals_proposal": { "type": "boolean", "default": false },
+                    "include_probable_duplicates": { "type": "boolean", "default": false, "description": "Also import transactions that look the same as already saved ones (skipped by default)." },
                     "preview_id": { "type": "string" },
                     "confirm_apply": { "type": "boolean", "default": false },
                     "idempotency_key": { "type": "string" },
@@ -390,12 +389,12 @@ pub fn personal_wealth_tool_definitions(enabled: bool) -> Vec<Value> {
                     "deadline_date": { "type": "string" },
                     "priority": { "type": "integer", "default": 10 },
                     "inflation_indexed": { "type": "boolean", "default": false },
-                    "eligible_account_ids": { "type": "array", "items": { "type": "string" } },
+                    "eligible_account_ids": { "type": "array", "items": { "type": "string" }, "description": "Only these accounts may fund the goal, investments included. Empty: any cash." },
                     "reserved_account_ids": { "type": "array", "items": { "type": "string" } },
                     "reserved_amount_override": { "type": "number" },
                     "contribution_rule": { "type": "object" },
                     "allow_restricted_assets_after": { "type": "string" },
-                    "funding_restrictions": { "type": "array", "items": { "type": "string" } },
+                    "funding_restrictions": { "type": "array", "items": { "type": "string" }, "description": "no_fx_conversion is applied; anything else is kept as a note." },
                     "home_purchase_plan": { "type": "object" }
                 }
             },
@@ -570,7 +569,7 @@ pub fn personal_wealth_tool_definitions(enabled: bool) -> Vec<Value> {
                     "bundle": { "type": "object", "description": "Required when action='restore'." }
                 }
             },
-            "annotations": tool_annotations("Export or Restore Household Wealth Report", true, false, true),
+            "annotations": tool_annotations("Export or Restore Household Wealth Report", false, true, false),
         }),
     ]
 }
@@ -765,10 +764,13 @@ fn parse_query_options(args: &Map<String, Value>) -> Result<WealthQueryOptions, 
         ),
         _ => None,
     };
-    let entity_view = match args.get("entity_view").and_then(Value::as_str) {
-        Some("business_only") => EntityViewMode::BusinessOnly,
-        Some("combined") => EntityViewMode::Combined,
-        _ => EntityViewMode::HouseholdOnly,
+    let entity_view = match args.get("entity_view") {
+        None | Some(Value::Null) => EntityViewMode::HouseholdOnly,
+        Some(view) => serde_json::from_value(view.clone()).map_err(|_| {
+            format!(
+                "Invalid entity_view {view}. Use one of: household_only, business_only, combined."
+            )
+        })?,
     };
     let plan_id = args
         .get("plan_id")
@@ -785,6 +787,40 @@ fn parse_query_options(args: &Map<String, Value>) -> Result<WealthQueryOptions, 
         plan_id,
         horizon_months,
     })
+}
+
+/// The first rows an import could not use, so a skipped row is never just a number.
+fn describe_issues(issues: &[ImportRowIssue]) -> String {
+    let mut text: String = issues
+        .iter()
+        .take(3)
+        .map(|issue| format!(" Row {}: {}", issue.row_number, issue.message))
+        .collect();
+    if issues.len() > 3 {
+        text.push_str(&format!(" {} more in issues.", issues.len() - 3));
+    }
+    text
+}
+
+/// Record to save from a tool call: the nested object plus the record id and expected revision
+/// that the tool also accepts as top-level arguments.
+fn upsert_payload(args: &Map<String, Value>, key: &str, id_field: &str) -> Value {
+    let mut payload = args.get(key).cloned().unwrap_or_else(|| json!({}));
+    if let Some(fields) = payload.as_object_mut() {
+        if let Some(id) = args
+            .get(id_field)
+            .or(args.get("id"))
+            .filter(|v| v.is_string())
+        {
+            fields.insert(id_field.to_string(), id.clone());
+        }
+        if let Some(revision) = args.get("expected_revision").filter(|v| !v.is_null()) {
+            fields
+                .entry("expected_revision")
+                .or_insert_with(|| revision.clone());
+        }
+    }
+    payload
 }
 
 /// Dispatch any of the 20 Personal Wealth MCP tools through `personal_wealth_service`.
@@ -915,7 +951,7 @@ pub async fn dispatch_personal_wealth_tool(
                 Err(e) => tool_err(api_err_text(e)),
             },
             "update_household" => {
-                let payload = args.get("household").cloned().unwrap_or_else(|| json!({}));
+                let payload = upsert_payload(args, "household", "household_id");
                 let input: UpdateHouseholdInput = match serde_json::from_value(payload) {
                     Ok(v) => v,
                     Err(e) => return tool_err(format!("Invalid household payload: {e}")),
@@ -929,11 +965,7 @@ pub async fn dispatch_personal_wealth_tool(
                 }
             }
             "upsert" => {
-                let payload = args.get("account").cloned().unwrap_or_else(|| json!({}));
-                let input: UpsertAccountInput = match serde_json::from_value(payload) {
-                    Ok(v) => v,
-                    Err(e) => return tool_err(format!("Invalid account payload: {e}")),
-                };
+                let input = upsert_payload(args, "account", "account_id");
                 match personal_wealth_service::upsert_account(state, &scope, &input, ctx).await {
                     Ok(rec) => tool_ok(
                         format!("Saved account '{}' ({}, rev {}).", rec.name, rec.account_id, rec.revision),
@@ -1061,6 +1093,11 @@ pub async fn dispatch_personal_wealth_tool(
 
         "import_wealth_snapshot" => match action.as_str() {
             "apply" => {
+                if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                    return tool_err(
+                        "Nothing was applied: action 'apply' saves the import, but dry_run is true. Leave dry_run out to apply it.",
+                    );
+                }
                 let input = ImportApplyInput {
                     household_id: req_hh.map(ToString::to_string),
                     preview_id: args
@@ -1119,13 +1156,14 @@ pub async fn dispatch_personal_wealth_tool(
                 match personal_wealth_service::preview_import(state, &scope, &input, ctx).await {
                     Ok(prev) => tool_ok(
                         format!(
-                            "Preview '{}' ready ({} additions, {} updates, {} unchanged, {} skipped, {} warnings). Call action='apply' with confirm_apply=true to commit.",
+                            "Preview '{}' ready ({} additions, {} updates, {} unchanged, {} skipped, {} warnings).{} Call action='apply' with confirm_apply=true to commit.",
                             prev.preview_id,
                             prev.diff.additions,
                             prev.diff.updates,
                             prev.diff.unchanged,
                             prev.diff.skipped_rows,
-                            prev.diff.warnings.len()
+                            prev.diff.warnings.len(),
+                            describe_issues(&prev.diff.issues)
                         ),
                         serde_json::to_value(prev).unwrap_or(Value::Null),
                     ),
@@ -1140,11 +1178,7 @@ pub async fn dispatch_personal_wealth_tool(
                 Err(e) => tool_err(api_err_text(e)),
             },
             "record" => {
-                let payload = args.get("entry").cloned().unwrap_or_else(|| json!({}));
-                let input: RecordCashflowInput = match serde_json::from_value(payload) {
-                    Ok(v) => v,
-                    Err(e) => return tool_err(format!("Invalid cashflow entry: {e}")),
-                };
+                let input = upsert_payload(args, "entry", "entry_id");
                 match personal_wealth_service::upsert_cashflow_entry(state, &scope, &input, ctx).await {
                     Ok(rec) => tool_ok(
                         format!("Recorded cashflow '{}' ({:?} {:.2} {}).", rec.entry_id, rec.kind, rec.amount, rec.currency),
@@ -1154,11 +1188,7 @@ pub async fn dispatch_personal_wealth_tool(
                 }
             }
             "upsert_commitment" => {
-                let payload = args.get("commitment").cloned().unwrap_or_else(|| json!({}));
-                let input: UpsertCommitmentInput = match serde_json::from_value(payload) {
-                    Ok(v) => v,
-                    Err(e) => return tool_err(format!("Invalid commitment: {e}")),
-                };
+                let input = upsert_payload(args, "commitment", "commitment_id");
                 match personal_wealth_service::upsert_commitment(state, &scope, &input, ctx).await {
                     Ok(rec) => tool_ok(
                         format!("Saved commitment '{}'.", rec.name),
@@ -1168,11 +1198,7 @@ pub async fn dispatch_personal_wealth_tool(
                 }
             }
             "upsert_reserve" => {
-                let payload = args.get("reserve").cloned().unwrap_or_else(|| json!({}));
-                let input: UpsertReserveInput = match serde_json::from_value(payload) {
-                    Ok(v) => v,
-                    Err(e) => return tool_err(format!("Invalid reserve policy: {e}")),
-                };
+                let input = upsert_payload(args, "reserve", "reserve_id");
                 match personal_wealth_service::upsert_reserve(state, &scope, &input, ctx).await {
                     Ok(rec) => tool_ok(
                         format!("Saved reserve '{}' ({:.2} {}).", rec.name, rec.target_amount, rec.currency),
@@ -1182,11 +1208,7 @@ pub async fn dispatch_personal_wealth_tool(
                 }
             }
             "upsert_rule" => {
-                let payload = args.get("rule").cloned().unwrap_or_else(|| json!({}));
-                let input: UpsertCashflowRuleInput = match serde_json::from_value(payload) {
-                    Ok(v) => v,
-                    Err(e) => return tool_err(format!("Invalid rule: {e}")),
-                };
+                let input = upsert_payload(args, "rule", "rule_id");
                 match personal_wealth_service::upsert_cashflow_rule(state, &scope, &input, ctx).await {
                     Ok(rec) => tool_ok(
                         format!("Saved rule '{}'.", rec.name),
@@ -1239,10 +1261,7 @@ pub async fn dispatch_personal_wealth_tool(
         },
 
         "create_financial_goal" => {
-            let input: UpsertGoalInput = match serde_json::from_value(Value::Object(args.clone())) {
-                Ok(v) => v,
-                Err(e) => return tool_err(format!("Invalid financial goal arguments: {e}")),
-            };
+            let input = Value::Object(args.clone());
             match personal_wealth_service::upsert_goal(state, &scope, &input, ctx).await {
                 Ok(rec) => tool_ok(
                     format!("Created goal '{}' ({}, target {:.2} {}).", rec.name, rec.goal_id, rec.target_amount, rec.currency),
@@ -1278,14 +1297,7 @@ pub async fn dispatch_personal_wealth_tool(
                 Err(e) => tool_err(api_err_text(e)),
             },
             "update" => {
-                let payload = args.get("goal").cloned().unwrap_or_else(|| json!({}));
-                let mut input: UpsertGoalInput = match serde_json::from_value(payload) {
-                    Ok(v) => v,
-                    Err(e) => return tool_err(format!("Invalid goal payload: {e}")),
-                };
-                if let Some(gid) = args.get("goal_id").and_then(Value::as_str) {
-                    input.goal_id = Some(gid.to_string());
-                }
+                let input = upsert_payload(args, "goal", "goal_id");
                 match personal_wealth_service::upsert_goal(state, &scope, &input, ctx).await {
                     Ok(rec) => tool_ok(
                         format!("Updated goal '{}' (rev {}).", rec.name, rec.revision),
@@ -1331,14 +1343,7 @@ pub async fn dispatch_personal_wealth_tool(
                 }
             }
             "upsert" => {
-                let payload = args.get("plan").cloned().unwrap_or_else(|| json!({}));
-                let mut input: UpsertPlanInput = match serde_json::from_value(payload) {
-                    Ok(v) => v,
-                    Err(e) => return tool_err(format!("Invalid plan payload: {e}")),
-                };
-                if let Some(pid) = args.get("plan_id").and_then(Value::as_str) {
-                    input.plan_id = Some(pid.to_string());
-                }
+                let input = upsert_payload(args, "plan", "plan_id");
                 match personal_wealth_service::upsert_plan(state, &scope, &input, ctx).await {
                     Ok(rec) => tool_ok(
                         format!("Saved plan '{}' (v{}, rev {}).", rec.name, rec.version, rec.revision),
@@ -1407,7 +1412,7 @@ pub async fn dispatch_personal_wealth_tool(
             match personal_wealth_service::simulate_wealth_paths(state, &scope, &cfg, ctx).await {
                 Ok((res, job, saved_run_id)) => tool_ok(
                     format!(
-                        "Long-horizon MC ({}m x {} paths, seed {}): P10 {:.2}, P50 {:.2}, P90 {:.2} {}, joint goal success {:.1}%.",
+                        "Long-horizon MC ({}m x {} paths, seed {}): P10 {:.2}, P50 {:.2}, P90 {:.2} {}, {}.{}",
                         res.horizon_months,
                         res.num_paths,
                         res.seed,
@@ -1415,7 +1420,15 @@ pub async fn dispatch_personal_wealth_tool(
                         res.terminal_net_worth_p50_nominal,
                         res.terminal_net_worth_p90_nominal,
                         res.reporting_currency,
-                        res.joint_goal_success_probability * 100.0
+                        if res.goal_outcomes.is_empty() {
+                            "no goals were tested".to_string()
+                        } else {
+                            format!(
+                                "joint goal success {:.1}%",
+                                res.joint_goal_success_probability * 100.0
+                            )
+                        },
+                        res.warnings.iter().map(|w| format!(" {w}")).collect::<String>()
                     ),
                     json!({ "result": res, "job": job, "saved_run_id": saved_run_id }),
                 ),

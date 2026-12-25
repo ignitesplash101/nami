@@ -732,7 +732,7 @@ export interface StressPackScenarioRow {
   key: string;
   name: string;
   text: string;
-  source: "cached_macro_shocks" | "historical_median";
+  source: "cached_macro_shocks" | "historical_median" | "historical_average";
   total_pnl: number;
   benchmark_pnl: number | null;
   active_return: number | null;
@@ -755,6 +755,7 @@ export interface StressPackSummary {
   most_fragile_ticker: string | null;
   n_cached_macro: number;
   n_historical_median: number;
+  n_historical_average?: number;
 }
 
 export interface StressPackResponse {
@@ -1419,6 +1420,8 @@ export interface ValuedPosition {
   cost_basis_reporting?: number | null;
   current_price_local?: number | null;
   prev_price_local?: number | null;
+  /** Minor unit a typed manual price is read in ("GBp": pence); absent when it is the currency itself. */
+  manual_price_unit?: string | null;
   price_source: string;
   valuation_date?: string | null;
   fx_rate_to_reporting?: number | null;
@@ -1958,7 +1961,8 @@ export type WhatIfAction =
   | { type: "set_weight"; ticker: string; weight: number }
   | { type: "cashflow"; amount_reporting: number; currency?: string | null }
   | { type: "fx_override"; currency: string; rate_to_reporting: number }
-  | { type: "price_shock"; ticker: string; pct_change: number };
+  | { type: "price_shock"; ticker: string; pct_change: number }
+  | { type: "rebalance_to_target"; target_weights: Record<string, number> };
 
 export interface WhatIfSimulationResponse {
   scope_label: string;
@@ -1972,6 +1976,7 @@ export interface WhatIfSimulationResponse {
   worst_stress_before?: number | null;
   worst_stress_after?: number | null;
   applied_actions: number;
+  notes?: string[];
 }
 
 export interface WhatIfScenarioRecord {
@@ -2004,6 +2009,7 @@ export interface ReconciliationReport {
   changed_count: number;
   unchanged_count: number;
   duplicate_skipped_count: number;
+  ambiguous_skipped_count?: number;
   warnings: string[];
   diffs: Array<{
     change_kind: string;

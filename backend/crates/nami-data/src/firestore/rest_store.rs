@@ -1,5 +1,13 @@
 use super::*;
 
+/// Write precondition: the document is still the one that was read.
+fn unchanged_since(read: &FirestoreDocument) -> Value {
+    match &read.update_time {
+        Some(time) => serde_json::json!({ "updateTime": time }),
+        None => serde_json::json!({ "exists": true }),
+    }
+}
+
 #[async_trait]
 impl PersistenceStore for FirestoreRestStore {
     async fn save_scenario(&self, record: &SavedScenarioRecord) -> Result<String> {
@@ -368,6 +376,18 @@ impl PersistenceStore for FirestoreRestStore {
     async fn count_oauth_clients(&self) -> Result<usize> {
         let docs = self.list_all_documents(COL_OAUTH_CLIENTS).await?;
         Ok(docs.len())
+    }
+
+    async fn list_oauth_clients(&self) -> Result<Vec<OAuthClientRecord>> {
+        let docs = self.list_all_documents(COL_OAUTH_CLIENTS).await?;
+        docs.iter()
+            .map(|doc| {
+                let map = firestore_fields_to_json(&doc.fields);
+                serde_json::from_value(Value::Object(map)).map_err(|e| {
+                    NamiError::StoreUnavailable(format!("Failed to decode an OAuth client: {e}"))
+                })
+            })
+            .collect()
     }
 
     async fn save_oauth_code(&self, record: &OAuthAuthCodeRecord) -> Result<()> {
@@ -2142,71 +2162,81 @@ impl PersistenceStore for FirestoreRestStore {
             doc_id,
             payload,
         )?;
-        let existing = self.get_document_raw(&rel, None).await?;
-        let now = Utc::now();
-        let (created_at, next_rev) = if let Some(raw) = existing {
-            let map = firestore_fields_to_json(&raw.fields);
-            let existing_owner = map.get("owner_id").and_then(Value::as_str).unwrap_or("");
-            let existing_hh = map
-                .get("household_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if existing_owner != owner_id || existing_hh != household_id {
-                return Err(NamiError::Forbidden(
-                    "Personal wealth document belongs to another principal or household."
-                        .to_string(),
-                ));
-            }
-            let cur_rev = map.get("revision").and_then(Value::as_u64).unwrap_or(1);
-            if let Some(exp) = expected_revision {
-                if exp != cur_rev {
-                    return Err(NamiError::Conflict(format!(
-                        "Revision conflict on '{doc_id}': expected {exp}, current {cur_rev}."
-                    )));
+        let rel_raw = format!("{col}/{composite_id}");
+        for attempt in 0..TX_MAX_ATTEMPTS {
+            let existing = self.get_document_raw(&rel, None).await?;
+            let now = Utc::now();
+            let (created_at, next_rev, precondition) = if let Some(raw) = existing {
+                let map = firestore_fields_to_json(&raw.fields);
+                let existing_owner = map.get("owner_id").and_then(Value::as_str).unwrap_or("");
+                let existing_hh = map
+                    .get("household_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if existing_owner != owner_id || existing_hh != household_id {
+                    return Err(NamiError::Forbidden(
+                        "Personal wealth document belongs to another principal or household."
+                            .to_string(),
+                    ));
                 }
-            }
-            let created = map
-                .get("created_at")
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or(now);
-            (created, cur_rev.saturating_add(1))
-        } else {
-            if let Some(exp) = expected_revision {
-                if exp != 0 {
-                    return Err(NamiError::Conflict(format!(
-                        "Revision conflict on new document '{doc_id}': expected {exp}, current 0."
-                    )));
+                let cur_rev = map.get("revision").and_then(Value::as_u64).unwrap_or(1);
+                if let Some(exp) = expected_revision {
+                    if exp != cur_rev {
+                        return Err(NamiError::Conflict(format!(
+                            "Revision conflict on '{doc_id}': expected {exp}, current {cur_rev}."
+                        )));
+                    }
                 }
-            }
-            (now, 1)
-        };
+                let created = map
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or(now);
+                (created, cur_rev.saturating_add(1), unchanged_since(&raw))
+            } else {
+                if let Some(exp) = expected_revision {
+                    if exp != 0 {
+                        return Err(NamiError::Conflict(format!(
+                            "Revision conflict on new document '{doc_id}': expected {exp}, current 0."
+                        )));
+                    }
+                }
+                (now, 1, serde_json::json!({ "exists": false }))
+            };
 
-        let mut fields = Map::new();
-        fields.insert("doc_id".to_string(), Value::String(doc_id.to_string()));
-        fields.insert("owner_id".to_string(), Value::String(owner_id.to_string()));
-        fields.insert(
-            "household_id".to_string(),
-            Value::String(household_id.to_string()),
-        );
-        fields.insert("revision".to_string(), Value::Number(next_rev.into()));
-        fields.insert(
-            "schema_version".to_string(),
-            Value::Number(PERSONAL_WEALTH_SCHEMA_VERSION.into()),
-        );
-        fields.insert("payload".to_string(), encoded_payload);
-        fields.insert(
-            "created_at".to_string(),
-            Value::String(created_at.to_rfc3339_opts(SecondsFormat::Micros, true)),
-        );
-        fields.insert(
-            "updated_at".to_string(),
-            Value::String(now.to_rfc3339_opts(SecondsFormat::Micros, true)),
-        );
-        check_doc_size(&Value::Object(fields.clone()), "Personal wealth document")?;
-        self.upsert_document(&rel, &fields).await?;
-        Ok(next_rev)
+            let mut fields = Map::new();
+            fields.insert("doc_id".to_string(), Value::String(doc_id.to_string()));
+            fields.insert("owner_id".to_string(), Value::String(owner_id.to_string()));
+            fields.insert(
+                "household_id".to_string(),
+                Value::String(household_id.to_string()),
+            );
+            fields.insert("revision".to_string(), Value::Number(next_rev.into()));
+            fields.insert(
+                "schema_version".to_string(),
+                Value::Number(PERSONAL_WEALTH_SCHEMA_VERSION.into()),
+            );
+            fields.insert("payload".to_string(), encoded_payload.clone());
+            fields.insert(
+                "created_at".to_string(),
+                Value::String(created_at.to_rfc3339_opts(SecondsFormat::Micros, true)),
+            );
+            fields.insert(
+                "updated_at".to_string(),
+                Value::String(now.to_rfc3339_opts(SecondsFormat::Micros, true)),
+            );
+            check_doc_size(&Value::Object(fields.clone()), "Personal wealth document")?;
+            let mut write = self.build_merge_write(&rel_raw, &fields, None);
+            write["currentDocument"] = precondition;
+            if self.commit_writes(None, vec![write]).await? {
+                return Ok(next_rev);
+            }
+            self.tx_backoff(attempt).await;
+        }
+        Err(NamiError::Conflict(format!(
+            "'{doc_id}' is being changed by another request; try again."
+        )))
     }
 
     async fn pw_get_doc(
@@ -2280,7 +2310,12 @@ impl PersistenceStore for FirestoreRestStore {
         validate_document_id(owner_id)?;
         validate_document_id(household_id)?;
         let col = collection.as_collection_name();
-        let raw_docs = self.list_all_documents(col).await?;
+        let (raw_docs, truncated) = self.list_documents_paged(col).await?;
+        if truncated {
+            return Err(NamiError::StoreUnavailable(format!(
+                "'{col}' holds more records than can be read completely."
+            )));
+        }
         let mut out = Vec::new();
         for raw in raw_docs {
             let map = firestore_fields_to_json(&raw.fields);
@@ -2336,7 +2371,7 @@ impl PersistenceStore for FirestoreRestStore {
                 .cmp(&a.updated_at)
                 .then_with(|| a.doc_id.cmp(&b.doc_id))
         });
-        out.truncate(limit.clamp(1, 2_000));
+        out.truncate(limit);
         Ok(out)
     }
 
@@ -2348,32 +2383,46 @@ impl PersistenceStore for FirestoreRestStore {
         household_id: &str,
         expected_revision: Option<u64>,
     ) -> Result<bool> {
-        let Some(existing) = self
-            .pw_get_doc(collection, doc_id, owner_id, household_id)
-            .await?
-        else {
-            return Ok(false);
-        };
-        if let Some(exp) = expected_revision {
-            if exp != existing.revision {
-                return Err(NamiError::Conflict(format!(
-                    "Revision conflict deleting '{doc_id}': expected {exp}, current {}.",
-                    existing.revision
-                )));
-            }
-        }
+        validate_pw_identifiers(doc_id, owner_id, household_id)?;
         let col = collection.as_collection_name();
         let composite_id = format!("{owner_id}__{household_id}__{doc_id}");
+        validate_document_id(&composite_id)?;
         let rel = format!("{col}/{}", percent_encode_component(&composite_id));
-        self.delete_document(&rel).await?;
-        Ok(true)
+        for attempt in 0..TX_MAX_ATTEMPTS {
+            let Some(raw) = self.get_document_raw(&rel, None).await? else {
+                return Ok(false);
+            };
+            let map = firestore_fields_to_json(&raw.fields);
+            if map.get("owner_id").and_then(Value::as_str) != Some(owner_id)
+                || map.get("household_id").and_then(Value::as_str) != Some(household_id)
+            {
+                return Ok(false);
+            }
+            let current = map.get("revision").and_then(Value::as_u64).unwrap_or(1);
+            if let Some(exp) = expected_revision.filter(|exp| *exp != current) {
+                return Err(NamiError::Conflict(format!(
+                    "Revision conflict deleting '{doc_id}': expected {exp}, current {current}."
+                )));
+            }
+            let write = serde_json::json!({
+                "delete": self.doc_resource_name(&format!("{col}/{composite_id}")),
+                "currentDocument": unchanged_since(&raw),
+            });
+            if self.commit_writes(None, vec![write]).await? {
+                return Ok(true);
+            }
+            self.tx_backoff(attempt).await;
+        }
+        Err(NamiError::Conflict(format!(
+            "'{doc_id}' is being changed by another request; try again."
+        )))
     }
 
     async fn pw_export_household(&self, owner_id: &str, household_id: &str) -> Result<Value> {
         let mut by_col = IndexMap::new();
         for col in PersonalWealthCollection::ALL {
             let docs = self
-                .pw_list_docs(col, owner_id, household_id, 2_000)
+                .pw_list_docs(col, owner_id, household_id, usize::MAX)
                 .await?;
             by_col.insert(col, docs);
         }

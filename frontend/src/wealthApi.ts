@@ -368,6 +368,7 @@ export function reconcilePortfolio(payload: {
   raw_text?: string;
   dry_run?: boolean;
   mark_missing_removed?: boolean;
+  confirm_remove_missing?: boolean;
 }): Promise<ReconciliationReport> {
   return adminJson("/api/reconcile", { method: "POST", body: JSON.stringify(payload) });
 }

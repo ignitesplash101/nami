@@ -808,6 +808,61 @@ async fn llm_free_analytics_profile_replay_completion_and_stress_pack() {
 }
 
 #[tokio::test]
+async fn ai_selloff_preset_and_stress_pack_average_the_same_episodes() {
+    let deps = make_deps(
+        Arc::new(MockMarketProvider::new()),
+        Arc::new(InMemoryCache::new()),
+    );
+    let mut h = IndexMap::new();
+    h.insert("AAPL".to_string(), 0.6);
+    h.insert("MSFT".to_string(), 0.4);
+    let book = Portfolio::new("Tech", "test", h, None).unwrap();
+
+    let pack = compute_stress_pack(&deps, &book, None).await.unwrap();
+    assert_eq!(pack.summary.n_historical_average, 1);
+    assert_eq!(pack.summary.n_historical_median, 8);
+    let row = pack
+        .scenarios
+        .iter()
+        .find(|s| s.key == "ai_capex_unwind")
+        .unwrap();
+    assert_eq!(row.source, "historical_average");
+
+    let replay = compute_events_replay(&deps, &book).await.unwrap();
+    let losses: Vec<f64> = replay
+        .per_event
+        .iter()
+        .filter(|e| row.analog_ids.contains(&e.event_id))
+        .map(|e| e.replay_pnl)
+        .collect();
+    assert_eq!(losses.len(), row.analog_ids.len());
+    let average = losses.iter().sum::<f64>() / losses.len() as f64;
+    assert!((row.total_pnl - average).abs() < 1e-9);
+
+    let preset = run_deterministic_preset_scenario(
+        &deps,
+        &RunDeterministicPresetRequest {
+            sample_scenario_key: "ai_capex_unwind".to_string(),
+            portfolio: book,
+            portfolio_key: "custom".to_string(),
+            market_date: None,
+            position_quantities: None,
+            portfolio_nav: None,
+            reporting_currency: None,
+            benchmark: None,
+            language: SupportedLanguage::En,
+            skip_cache: true,
+        },
+        &nami_core::traits::NoopProgress,
+    )
+    .await
+    .unwrap();
+    assert!((preset.portfolio_pnl.total_pnl - row.total_pnl).abs() < 1e-9);
+    assert!(preset.factor_shocks[0].reasoning.contains("analog average"));
+    assert!(preset.narrative.contains("empirical average"));
+}
+
+#[tokio::test]
 async fn single_flight_serializes_same_key_allows_parallel_distinct_keys_and_handles_cap() {
     let sf = Arc::new(ScenarioSingleFlight::new());
 
@@ -1248,4 +1303,56 @@ fn deterministic_preset_cache_key_is_invariant_to_llm_model_and_thinking_config(
     )
     .unwrap();
     assert_eq!(k_a, k_b);
+}
+
+#[tokio::test]
+async fn an_unreadable_saved_result_is_recomputed() {
+    let cache = Arc::new(ConfigurableCache::new(true));
+    let deps = make_deps(Arc::new(MockMarketProvider::new()), cache.clone());
+    let transport = Arc::new(DispatchGeminiTransport::standard(
+        vec![
+            "covid-crash-2020".to_string(),
+            "lehman-gfc-2008".to_string(),
+        ],
+        vec![("SPY", -0.14)],
+    ));
+    let gemini = GeminiService::new(transport.clone(), &deps.config);
+    let req = base_req(two_stock_portfolio(None), "custom");
+    let first = run_scenario(&deps, &gemini, &req, &NoopProgress)
+        .await
+        .unwrap();
+    let key = compute_scenario_cache_key(
+        &req.scenario_text,
+        &req.portfolio_key,
+        &req.portfolio.holdings,
+        &deps.config,
+        Some(first.market_date),
+        None,
+        None,
+        SupportedLanguage::En,
+    )
+    .unwrap();
+    let broken = json!({"written_by": "another build"});
+    cache.put_json(&key, &broken).await.unwrap();
+    deps.warm_cache.put_hot_scenario(&key, broken);
+    let calls = transport.call_count();
+    run_scenario(&deps, &gemini, &req, &NoopProgress)
+        .await
+        .expect("recomputed");
+    assert!(transport.call_count() > calls);
+}
+
+#[tokio::test]
+async fn a_failed_background_step_stops_the_run_before_the_next_paid_call() {
+    let failed: AbortOnDrop<Result<u8>> = AbortOnDrop::new(tokio::spawn(async {
+        Err(NamiError::Unavailable("no prices".to_string()))
+    }));
+    let working: AbortOnDrop<Result<u8>> = AbortOnDrop::new(tokio::spawn(async { Ok(7) }));
+    tokio::time::sleep(StdDuration::from_millis(10)).await;
+    assert!(matches!(
+        failed.stop_if_failed("Test").await,
+        Err(NamiError::Unavailable(_))
+    ));
+    let working = working.stop_if_failed("Test").await.unwrap();
+    assert_eq!(working.join().await.unwrap().unwrap(), 7);
 }

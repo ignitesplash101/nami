@@ -17,6 +17,7 @@ use nami_core::analysis::{
     PortfolioCrossMarketSummary, ThresholdRuleChangeSummary, ThresholdRuleMutation,
 };
 use nami_core::portfolio::is_usd_cash_ticker;
+use nami_core::universe::is_relativized_equity_factor;
 use serde_json::Value;
 
 use crate::format::{format_factor_val, format_money, format_signed_money, translate_run_amount};
@@ -162,13 +163,36 @@ pub fn canonical_portfolio_sig(run: &AnalysisRunRecord) -> String {
     base
 }
 
-/// Canonical order-independent economic shock signature (sorted non-zero shocks rounded to 1e-7).
+/// True when `factor` is unset in `shocks` but still moves, because relativized equity factors
+/// follow a shocked SPY until they are pinned (an explicit 0% is a pin).
+pub fn unset_factor_follows_spy(shocks: &IndexMap<String, f64>, factor: &str) -> bool {
+    !shocks.contains_key(factor)
+        && is_relativized_equity_factor(factor)
+        && shocks.get("SPY").is_some_and(|v| v.abs() > 1e-9)
+}
+
+/// True when the two shock maps give `factor` a different economic move.
+pub fn factor_shock_differs(
+    a: &IndexMap<String, f64>,
+    b: &IndexMap<String, f64>,
+    factor: &str,
+) -> bool {
+    let va = a.get(factor).copied().unwrap_or(0.0);
+    let vb = b.get(factor).copied().unwrap_or(0.0);
+    (va - vb).abs() > 1e-8
+        || (a.contains_key(factor) && unset_factor_follows_spy(b, factor))
+        || (b.contains_key(factor) && unset_factor_follows_spy(a, factor))
+}
+
+/// Canonical order-independent economic shock signature (sorted shocks rounded to 1e-7; zeros are
+/// dropped unless they pin an equity factor that would otherwise follow SPY).
 /// Ignores lock metadata and branch labels so lock-only differences map to the same shock column.
 pub fn canonical_shock_sig(run: &AnalysisRunRecord) -> String {
+    let spy_shocked = run.factor_shocks.get("SPY").is_some_and(|v| v.abs() > 1e-9);
     let mut entries: Vec<(String, i64)> = run
         .factor_shocks
         .iter()
-        .filter(|(_, &v)| v.abs() > 1e-9)
+        .filter(|(k, &v)| v.abs() > 1e-9 || (spy_shocked && is_relativized_equity_factor(k)))
         .map(|(k, &v)| (k.trim().to_ascii_uppercase(), (v * 1e7).round() as i64))
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -184,11 +208,7 @@ pub fn shocks_economically_equal(a: &IndexMap<String, f64>, b: &IndexMap<String,
     let mut keys: Vec<String> = a.keys().chain(b.keys()).cloned().collect();
     keys.sort();
     keys.dedup();
-    keys.into_iter().all(|k| {
-        let va = a.get(&k).copied().unwrap_or(0.0);
-        let vb = b.get(&k).copied().unwrap_or(0.0);
-        (va - vb).abs() <= 1e-8
-    })
+    keys.into_iter().all(|k| !factor_shock_differs(a, b, &k))
 }
 
 /// Compare two normalized holdings weight maps cleanly (ignoring zero-weight entries).
@@ -225,11 +245,7 @@ fn count_differing_shocks(a: &IndexMap<String, f64>, b: &IndexMap<String, f64>) 
     keys.sort();
     keys.dedup();
     keys.into_iter()
-        .filter(|k| {
-            let va = a.get(*k).copied().unwrap_or(0.0);
-            let vb = b.get(*k).copied().unwrap_or(0.0);
-            (va - vb).abs() > 1e-8
-        })
+        .filter(|k| factor_shock_differs(a, b, k))
         .count()
 }
 
@@ -433,9 +449,8 @@ fn describe_shock_col(
     keys.sort();
     keys.dedup();
     for fk in keys {
-        let a = ref_run.factor_shocks.get(&fk).copied().unwrap_or(0.0);
-        let b = col_run.factor_shocks.get(&fk).copied().unwrap_or(0.0);
-        if (b - a).abs() > 1e-8 {
+        if factor_shock_differs(&ref_run.factor_shocks, &col_run.factor_shocks, &fk) {
+            let b = col_run.factor_shocks.get(&fk).copied().unwrap_or(0.0);
             changed.push((fk, b));
         }
     }
@@ -622,10 +637,7 @@ fn resolve_canonical_axes(
     //   2. Lower cash-proceeds weight first (Full book before Trimmed before Full Exit)
     //   3. More non-cash holdings first
     //   4. Lexical signature tiebreaker
-    let mut row_sigs: Vec<String> = by_portfolio.keys().cloned().collect();
-    row_sigs.sort_by(|sa, sb| {
-        let exp_a = explicit_ref_psig.as_deref() == Some(sa.as_str());
-        let exp_b = explicit_ref_psig.as_deref() == Some(sb.as_str());
+    let natural_row_order = |sa: &String, sb: &String| {
         let ra = &by_portfolio[sa];
         let rb = &by_portfolio[sb];
         let orig_a = ra
@@ -638,19 +650,21 @@ fn resolve_canonical_axes(
         let cash_b = (cash_weight_sum(rb[0]) * 1e6).round() as i64;
         let n_a = non_cash_holding_count(ra[0]);
         let n_b = non_cash_holding_count(rb[0]);
-        exp_b
-            .cmp(&exp_a)
-            .then_with(|| orig_b.cmp(&orig_a))
+        orig_b
+            .cmp(&orig_a)
             .then_with(|| cash_a.cmp(&cash_b))
             .then_with(|| n_b.cmp(&n_a))
             .then_with(|| sa.cmp(sb))
-    });
+    };
+    let mut row_sigs: Vec<String> = by_portfolio.keys().cloned().collect();
+    row_sigs.sort_by(natural_row_order);
+    // A pinned reference comes first, but captions keep describing the original book and market:
+    // a trimmed portfolio chosen as the reference is still a trim, not the "Full book".
+    let natural_row_sig = row_sigs.first().cloned();
+    row_sigs.sort_by_key(|s| explicit_ref_psig.as_ref() != Some(s));
 
     // Determine anchor column first (explicit reference shock, else Origin shock, else most-negative regime)
-    let mut col_sigs: Vec<String> = by_shock.keys().cloned().collect();
-    col_sigs.sort_by(|sa, sb| {
-        let exp_a = explicit_ref_ssig.as_deref() == Some(sa.as_str());
-        let exp_b = explicit_ref_ssig.as_deref() == Some(sb.as_str());
+    let natural_col_order = |sa: &String, sb: &String| {
         let ra = &by_shock[sa];
         let rb = &by_shock[sb];
         let orig_a = ra
@@ -663,13 +677,16 @@ fn resolve_canonical_axes(
         let sign_b = shock_column_regime_sign(rb);
         let locks_a = ra.iter().map(|r| r.locked_factors.len()).min().unwrap_or(0);
         let locks_b = rb.iter().map(|r| r.locked_factors.len()).min().unwrap_or(0);
-        exp_b
-            .cmp(&exp_a)
-            .then_with(|| orig_b.cmp(&orig_a))
+        orig_b
+            .cmp(&orig_a)
             .then_with(|| sign_a.cmp(&sign_b))
             .then_with(|| locks_a.cmp(&locks_b))
             .then_with(|| sa.cmp(sb))
-    });
+    };
+    let mut col_sigs: Vec<String> = by_shock.keys().cloned().collect();
+    col_sigs.sort_by(natural_col_order);
+    let natural_col_sig = col_sigs.first().cloned();
+    col_sigs.sort_by_key(|s| explicit_ref_ssig.as_ref() != Some(s));
 
     // With Col 0 anchored, order remaining columns deterministically:
     //   1. Same regime sign as Col 0 first (keeps sell-offs together before rebounds!)
@@ -701,15 +718,32 @@ fn resolve_canonical_axes(
         });
     }
 
-    let ref_row_run = row_sigs
-        .first()
+    let ref_row_run = natural_row_sig
+        .as_ref()
         .and_then(|s| by_portfolio[s].first().copied());
+    // Separately entered portfolios are different books, so neither is a version of the other's
+    // "Full book"; each keeps its own name.
+    let own_book = |sig: &String| {
+        by_portfolio[sig]
+            .iter()
+            .find(|r| r.operation_kind == AnalysisOperationKind::Origin)
+            .map(|r| r.scope_label.clone())
+    };
+    let mut book_names: Vec<String> = row_sigs.iter().filter_map(own_book).collect();
+    book_names.sort();
+    book_names.dedup();
+    let several_books = book_names.len() > 1;
     let mut row_labels = IndexMap::new();
     let mut used_row_lbls: IndexMap<String, usize> = IndexMap::new();
-    for (idx, sig) in row_sigs.iter().enumerate() {
+    for sig in &row_sigs {
         let sample = by_portfolio[sig][0];
-        let mut lbl = ref_row_run
-            .map(|rr| describe_portfolio_row(rr, sample, idx == 0, lang))
+        let mut lbl = own_book(sig)
+            .filter(|_| several_books)
+            .or_else(|| {
+                ref_row_run.map(|rr| {
+                    describe_portfolio_row(rr, sample, Some(sig) == natural_row_sig.as_ref(), lang)
+                })
+            })
             .unwrap_or_else(|| sample.branch_label.clone());
         let count = used_row_lbls.entry(lbl.clone()).or_insert(0);
         *count += 1;
@@ -719,13 +753,23 @@ fn resolve_canonical_axes(
         row_labels.insert(sig.clone(), lbl);
     }
 
-    let ref_col_run = col_sigs.first().and_then(|s| by_shock[s].first().copied());
+    let ref_col_run = natural_col_sig
+        .as_ref()
+        .and_then(|s| by_shock[s].first().copied());
     let mut col_labels = IndexMap::new();
     let mut used_col_lbls: IndexMap<String, usize> = IndexMap::new();
     for (idx, sig) in col_sigs.iter().enumerate() {
         let samples = &by_shock[sig];
         let mut lbl = ref_col_run
-            .map(|rc| describe_shock_col(rc, samples, idx == 0, idx, lang))
+            .map(|rc| {
+                describe_shock_col(
+                    rc,
+                    samples,
+                    Some(sig) == natural_col_sig.as_ref(),
+                    idx,
+                    lang,
+                )
+            })
             .unwrap_or_else(|| samples[0].branch_label.clone());
         let count = used_col_lbls.entry(lbl.clone()).or_insert(0);
         *count += 1;
@@ -2737,21 +2781,22 @@ fn evaluate_threshold_rules(
 
         // Resolve target market columns explicitly from `market_col_keys`, `market_run_ids`, or `market_role`.
         let mut target_col_indices: Vec<usize> = Vec::new();
+        let mut absent_markets: Vec<&str> = Vec::new();
         for ck in &rule.market_col_keys {
-            if let Some(ci) = cols.iter().position(|c| &c.key == ck) {
-                if !target_col_indices.contains(&ci) {
-                    target_col_indices.push(ci);
-                }
+            match cols.iter().position(|c| &c.key == ck) {
+                Some(ci) if target_col_indices.contains(&ci) => {}
+                Some(ci) => target_col_indices.push(ci),
+                None => absent_markets.push(ck),
             }
         }
         for rid in &rule.market_run_ids {
-            for ((_, ci), r) in grid {
-                if &r.run_id == rid && !target_col_indices.contains(ci) {
-                    target_col_indices.push(*ci);
-                }
+            match grid.iter().find(|(_, r)| &r.run_id == rid) {
+                Some(((_, ci), _)) if target_col_indices.contains(ci) => {}
+                Some(((_, ci), _)) => target_col_indices.push(*ci),
+                None => absent_markets.push(rid),
             }
         }
-        if target_col_indices.is_empty() {
+        if target_col_indices.is_empty() && absent_markets.is_empty() {
             let role = rule.market_role.as_deref().unwrap_or("");
             for ci in 0..cols.len() {
                 let col_runs: Vec<&AnalysisRunRecord> = (0..rows.len())
@@ -2770,7 +2815,16 @@ fn evaluate_threshold_rules(
             }
         }
 
-        if target_col_indices.is_empty() {
+        let unmatched: Vec<Option<&str>> = if absent_markets.is_empty() {
+            target_col_indices
+                .is_empty()
+                .then_some(None)
+                .into_iter()
+                .collect()
+        } else {
+            absent_markets.into_iter().map(Some).collect()
+        };
+        for absent in unmatched {
             checks.push(ComparisonThresholdCheck {
                 rule_id: rule.rule_id.clone(),
                 label: rule.label.clone(),
@@ -2798,14 +2852,18 @@ fn evaluate_threshold_rules(
                 observed_display: "—".to_string(),
                 threshold_display: format_threshold_val(Some(eff_threshold), &rule.unit, ccy),
                 margin_display: "—".to_string(),
-                missing_reason: Some(if lang == "ja" {
-                    "選択されたケースに対象市場が含まれていません。".to_string()
-                } else {
-                    "No matching market was found in the selected cases.".to_string()
+                missing_reason: Some(match (absent, lang) {
+                    (Some(id), "ja") => {
+                        format!("このルールが指定する市場「{id}」が選択されたケースに含まれていません。")
+                    }
+                    (Some(id), _) => {
+                        format!("The market '{id}' named by this rule is not in the selected cases.")
+                    }
+                    (None, "ja") => "選択されたケースに対象市場が含まれていません。".to_string(),
+                    (None, _) => "No matching market was found in the selected cases.".to_string(),
                 }),
                 formula: None,
             });
-            continue;
         }
 
         for ci in target_col_indices {
@@ -3021,7 +3079,9 @@ fn evaluate_threshold_rules(
             .margin
             .map(|m| format_precise_abs_gap(m.abs(), &f.unit, ccy, lang))
             .unwrap_or_else(|| "—".to_string());
-        if f.kind == "max_upside_cost" || f.kind == "max_drag_vs_baseline" {
+        if let Some(outcome) = describe_level_limit(f, &gap, lang) {
+            outcome
+        } else if f.kind == "max_upside_cost" || f.kind == "max_drag_vs_baseline" {
             if lang == "ja" {
                 format!(
                     "{}: 利益減少 {} が上限 {} を {} 超過",
@@ -3296,6 +3356,44 @@ fn format_limit_changes_clause(changes: &[ThresholdRuleChangeSummary], lang: &st
     }
 }
 
+/// Outcome of a limit on a level (regret cap, P&L floor) rather than on loss avoided or upside
+/// given up; `None` for the kinds the caller words itself.
+fn describe_level_limit(c: &ComparisonThresholdCheck, gap: &str, lang: &str) -> Option<String> {
+    let (observed, limit) = (&c.observed_display, &c.threshold_display);
+    let passed = c.status == "pass";
+    Some(match (c.kind.as_str(), lang == "ja", passed) {
+        ("max_regret", true, true) => {
+            format!("市場横断の最大リグレットは {observed} で、上限 {limit} 以内です（余裕 {gap}）")
+        }
+        ("max_regret", true, false) => {
+            format!("市場横断の最大リグレットは {observed} で、上限 {limit} を {gap} 超えました")
+        }
+        ("max_regret", false, true) => format!(
+            "The largest regret across markets was {observed}, within your {limit} cap by {gap}"
+        ),
+        ("max_regret", false, false) => format!(
+            "The largest regret across markets was {observed}, exceeding your {limit} cap by {gap}"
+        ),
+        ("min_absolute_pnl", true, true) => format!(
+            "{}の損益は {observed} で、下限 {limit} を {gap} 上回りました",
+            c.market_label
+        ),
+        ("min_absolute_pnl", true, false) => format!(
+            "{}の損益は {observed} で、下限 {limit} を {gap} 下回りました",
+            c.market_label
+        ),
+        ("min_absolute_pnl", false, true) => format!(
+            "P&L under {} was {observed}, above your {limit} floor by {gap}",
+            c.market_label
+        ),
+        ("min_absolute_pnl", false, false) => format!(
+            "P&L under {} was {observed}, below your {limit} floor by {gap}",
+            c.market_label
+        ),
+        _ => return None,
+    })
+}
+
 fn build_threshold_headline(
     overall_status: &str,
     has_known_failure_with_incomplete_coverage: bool,
@@ -3395,7 +3493,9 @@ fn build_threshold_headline(
                         .margin
                         .map(|m| format_precise_abs_gap(m.abs(), &f.unit, ccy, lang))
                         .unwrap_or_else(|| "—".to_string());
-                    if f.kind == "max_upside_cost" || f.kind == "max_drag_vs_baseline" {
+                    if let Some(outcome) = describe_level_limit(f, &gap, lang) {
+                        outcome
+                    } else if f.kind == "max_upside_cost" || f.kind == "max_drag_vs_baseline" {
                         if lang == "ja" {
                             format!(
                                 "{}では {} の利益を失い上限 {} を {} 超過",
@@ -3516,7 +3616,13 @@ fn build_threshold_headline(
             .iter()
             .filter(|c| c.status == "pass")
             .map(|p| {
-                if p.kind == "max_upside_cost" || p.kind == "max_drag_vs_baseline" {
+                let gap = p
+                    .margin
+                    .map(|m| format_precise_abs_gap(m.abs(), &p.unit, ccy, lang))
+                    .unwrap_or_else(|| "—".to_string());
+                if let Some(outcome) = describe_level_limit(p, &gap, lang) {
+                    outcome
+                } else if p.kind == "max_upside_cost" || p.kind == "max_drag_vs_baseline" {
                     if lang == "ja" {
                         format!(
                             "{}の利益減少は {}（上限 {} に対し余裕 {}）",
@@ -3575,6 +3681,13 @@ fn build_threshold_headline(
         } else {
             "No."
         };
+        if let Some(outcome) = describe_level_limit(only_fail, &gap, lang) {
+            return if lang == "ja" {
+                format!("{prefix}{outcome}。{pass_clause}{incomplete_tail}{change_clause}")
+            } else {
+                format!("{prefix} {outcome}.{pass_clause}{incomplete_tail}{change_clause}")
+            };
+        }
         return if lang == "ja" {
             format!(
                 "{prefix}{} は実測 {} で下限 {} を {} 下回りました。{pass_clause}{incomplete_tail}{change_clause}",
@@ -3963,8 +4076,10 @@ pub fn build_multi_case_headline_markdown(
         if comparison_mode == "multi_case" || is_matrix_mode {
             if let Some(winner_row) = rk.rows.first() {
                 if winner_row.pnl_pct.is_some() {
+                    // Cases rank on % of NAV; with different NAVs the money gap can point the other way.
                     let lead_s = rk
                         .lead_over_runner_up_reporting
+                        .filter(|v| rk.lead_over_runner_up_pct.is_none_or(|p| p * v >= 0.0))
                         .map(|v| format_money(v.abs(), ccy))
                         .or_else(|| {
                             rk.lead_over_runner_up_pct
@@ -3997,7 +4112,25 @@ pub fn build_multi_case_headline_markdown(
                             .map(|v| format_signed_money(v, ccy))
                             .or_else(|| ru_row.and_then(|r| r.pnl_pct).map(format_signed_pct))
                             .unwrap_or_else(|| "—".to_string());
-                        if lang == "ja" {
+                        if rk.metric == "largest_loss" {
+                            let worst_loses = winner_row.pnl_pct.is_some_and(|v| v < 0.0);
+                            let (n, lbl) = (rk.case_count, &rk.winner_label);
+                            let diff = &rk.winner_vs_runner_up_diff_summary;
+                            md.push_str(&match (lang == "ja", worst_loses) {
+                                (true, true) => format!(
+                                    "**損失が最も大きいケース（{ccy}・全{n}ケース）:** **{lbl}**（{winner_val_s}）。次に損失が大きい **{ru_lbl}**（{ru_val_s}）との差は **{lead_s}** です。{diff}\n"
+                                ),
+                                (true, false) => format!(
+                                    "**損失となったケースはありません（{ccy}・全{n}ケース）:** 損益が最も低いのは **{lbl}**（{winner_val_s}）で、次に低い **{ru_lbl}**（{ru_val_s}）との差は **{lead_s}** です。{diff}\n"
+                                ),
+                                (false, true) => format!(
+                                    "**Largest loss ({ccy} · {n} cases):** **{lbl}** ({winner_val_s}), worse than the next case **{ru_lbl}** ({ru_val_s}) by **{lead_s}**. {diff}\n"
+                                ),
+                                (false, false) => format!(
+                                    "**No case loses money ({ccy} · {n} cases):** the lowest result is **{lbl}** ({winner_val_s}), below the next case **{ru_lbl}** ({ru_val_s}) by **{lead_s}**. {diff}\n"
+                                ),
+                            });
+                        } else if lang == "ja" {
                             let metric_ja = if winner_is_gain {
                                 "最も高いプラス損益"
                             } else {

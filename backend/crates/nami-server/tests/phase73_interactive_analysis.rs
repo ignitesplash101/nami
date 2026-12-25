@@ -1580,3 +1580,48 @@ impl TestStoreExt for InMemoryFirestoreStore {
         0
     }
 }
+
+#[tokio::test]
+async fn ask_and_chart_tools_accept_a_portfolio_key() {
+    let h = TestHarness::new(true, 5.0);
+    let cookie = h.unlock_admin().await;
+    let token = h
+        .mint_oauth_token("portfolio:read portfolio:write analytics:run optimize:run scenario:run")
+        .await;
+    let group_id = h.seed_synthetic_three_account_household(&cookie).await;
+    let call = |tool: &str, arguments: Value| {
+        let params = json!({"name": tool, "arguments": arguments});
+        let (h, token) = (&h, &token);
+        async move { h.mcp_call(token, "tools/call", params).await }
+    };
+
+    let asked = call(
+        "ask_analysis",
+        json!({"prompt": "What if SPY drops 30%?", "portfolio_key": "us_tech_growth"}),
+    )
+    .await;
+    assert_eq!(asked["isError"], json!(false), "{asked}");
+    let sample_name = nami_core::portfolio::get_sample_portfolio("us_tech_growth")
+        .unwrap()
+        .name;
+    let spec = &asked["_meta"]["chart_spec"];
+    assert_eq!(spec["provenance"]["scope_label"], json!(sample_name));
+
+    let charted = call(
+        "visualize_analysis",
+        json!({"portfolio_key": format!("group:{group_id}"), "scenario_key": "ai_capex_unwind"}),
+    )
+    .await;
+    assert_eq!(charted["isError"], json!(false), "{charted}");
+
+    for arguments in [
+        json!({"prompt": "What if SPY drops 30%?", "portfolio_key": "no_such_book"}),
+        json!({"prompt": "What if SPY drops 30%?", "portfolio_key": "us_tech_growth",
+            "group_id": group_id}),
+        json!({"prompt": "What if SPY drops 30%?", "portfolio_key": "us_tech_growth",
+            "portfolio_holdings": {"SPY": 1.0}}),
+    ] {
+        let refused = call("ask_analysis", arguments.clone()).await;
+        assert_eq!(refused["isError"], json!(true), "{arguments}: {refused}");
+    }
+}

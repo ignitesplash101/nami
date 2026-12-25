@@ -50,19 +50,23 @@ Predictive Stress Testing separates **scenario generation** from **portfolio sim
   2. Absolute-basis factor vectors map to relative-basis `ridge-rel-v4` betas via exact basis transpose $B_{\text{abs}} = T^\top B_{\text{rel}}$, avoiding `SPY` double-counting.
   3. Security residuals are orthogonal to factors by regression construction.
   4. Non-USD equity regressions are estimated in USD returns; terminal USD values convert to `reporting_currency` once via $\exp(g_{\text{rep}}(\omega))$. `JPY` cash and `JPY` reporting bind directly to factor `USDJPY` (`r_cash = exp(g_rep - g_c) - 1`), so `JPY` cash in a `JPY` book has exact `0.0` P&L and `JPY` cash in a `USD` book gains `exp(-s_USDJPY) - 1` on yen appreciation.
+  5. A currency hedge removes the move between USD and the currency hedged **to**, and nothing else: the return is $(1 + r_{\text{USD}})\,\exp(g_{\text{rep}} - g_{\text{hedge}}) - 1$. A JPY-hedged fund therefore has no currency move in a `JPY` book and still loses to a weaker yen in a `USD` book. When only part of a fund is hedged, `risk_proxy.unhedged_proxies` names the legs that keep their currency exposure (the built-in balanced fund's equity sleeve, for example).
+
+### Missing Currency History
+- Every currency that a cash balance, a hedge or the reporting currency depends on needs enough weekly exchange-rate history. If any is missing, the run fails with an error naming the currency. It is never treated as a currency that does not move.
 
 ### Seeded Sampler, Shared Paths & Bounded Memory
 - Sampler: deterministic `StdRng` (`ChaCha12`, `sampler_version = "fhs-mc-v1"`), with **isolated market RNG (`market_rng`) vs per-ticker SHA-256-seeded residual RNG streams (`resid_rngs`)** so shared instruments receive identical residual draws regardless of book ordering, ticker additions, or batch size.
 - Tiers: **10,000 paths** (preview) and **100,000 paths** (detailed), with Manistre–Hancock ES standard errors, paired influence-function `delta_es_99_pct_se`, exact `div_ceil` tail rank, `median == p50`, and explicit `methodology_conventions` disclosure.
 - **Shared outcomes:** All selected books and Before/After hypothetical edits share the exact same market outcomes per path, processed in bounded batches (`PREDICTIVE_STRESS_BATCH_SIZE=2500` default) via two-pass deterministic tail attribution (including genuine Pass-2 tail attribution for `weighted_mixture` regimes and duplicate-factor rejection) so peak memory stays well below Cloud Run's `512 MiB` limit with **zero network requests inside the path loop**.
-- **No double-summing books:** Every selected book is revalued independently; duplicate books or overlapping consolidated groups + component portfolios emit `books_overlap = true` + `overlap_warning` and provide a position-deduplicated consolidated summary.
+- **No double-summing books:** Every selected book is revalued independently; duplicate books or overlapping consolidated groups + component portfolios emit `books_overlap = true` + `overlap_warning` and provide a position-deduplicated consolidated summary, which lists the stale, missing and excluded positions of every book in it.
 - **Retry, single-flight & walk-forward safety:** Scenario-set refreshes invoke `generate_content_single_attempt` so `PREDICTIVE_STRESS_MAX_ATTEMPTS = 3` strictly bounds total upstream paid attempts (`<= 3`, never nested `3×3`), `SingleFlightLeaderGuard` prevents waiter deadlocks on leader cancellation, corrupt Firestore monthly usage records fail closed, and walk-forward forecasts deduplicate by `(book_id, forecast_date)` while rejecting premature outcomes (`422` before `target_date`) and duplicate overwrites (`409`).
 
 ### Scenario Separation, Judgmental Mixtures & Calibration
 - Scenarios are kept strictly separate unless the caller explicitly provides `scenario_weights` summing to `1.0`.
 - User-weighted mixtures are labeled `scenario_weighted_stress_result` (`is_predictive_var = false`) with a mandatory disclosure that independent probability calibration and walk-forward validation are required before treating any mixture as predictive portfolio VaR.
 - AI outputs carrying `probability`, `likelihood`, `confidence`, or `weight` keys are rejected fail-closed by the validator.
-- Every run records forecast dates and baseline 95%/99% VaR/ES in `predictive_stress_forecasts`. Realized 1-week outcomes can be recorded via `POST /api/predictive-stress/forecasts/outcome` (or MCP `record_predictive_stress_outcome`) to compute sample sizes, Wilson 95% CIs, and Christoffersen breach clustering (`n00, n01, n10, n11`, max consecutive breaches, clustering ratio). Passing the calibration gate requires at least **52** evaluated weekly observations.
+- Every run records forecast dates and baseline 95%/99% VaR/ES in `predictive_stress_forecasts`. Realized 1-week outcomes can be recorded via `POST /api/predictive-stress/forecasts/outcome` (or MCP `record_predictive_stress_outcome`) to compute sample sizes, Wilson 95% CIs, and Christoffersen breach clustering (`n00, n01, n10, n11`, max consecutive breaches, clustering ratio). Passing the calibration gate requires at least **52** evaluated weekly observations. Those come from **one book** (the one with the most history, named in the summary) and from forecast windows that **do not overlap**: several books over the same weeks, or daily forecasts of a one-week loss, repeat the same market moves and would make the sample look larger than it is.
 
 ---
 
@@ -143,7 +147,7 @@ Representative tail path seeds and RNG seeds are unsigned 64-bit integers (`u64`
 
 ## 6. Known Validation Gaps
 
-1. **Walk-forward sample accumulation:** Newly deployed instances start with `0` evaluated out-of-sample weekly realizations (`calibration_gate_passed = false`); at least 52 weekly realizations are required before claiming calibrated baseline VaR coverage.
+1. **Walk-forward sample accumulation:** Newly deployed instances start with `0` evaluated out-of-sample weekly realizations (`calibration_gate_passed = false`); at least 52 separate weekly realizations for one book are required before claiming calibrated baseline VaR coverage.
 2. **Conditional scenario probability calibration:** AI-generated scenarios carry no empirical occurrence probabilities; user-supplied weights are strictly judgmental and uncalibrated.
 3. **1-week weekly-bar horizon:** Sub-weekly (1-day) VaR cannot be derived from weekly bars; supporting 1D would require an aligned daily return store and daily factor covariance curation.
 4. **Live Gemini evaluation:** All automated CI and pre-release tests use deterministic mocked Gemini responses; live Vertex AI evaluation and production enablement require explicit separate authorization.

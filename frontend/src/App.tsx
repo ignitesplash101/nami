@@ -189,6 +189,7 @@ export default function App() {
   const [savedPortfolioId, setSavedPortfolioId] = useState<string | null>(null);
   const [editingSavedPortfolioId, setEditingSavedPortfolioId] = useState<string | null>(null);
   const [savedPortfoliosEpoch, setSavedPortfoliosEpoch] = useState(0);
+  const [booksLoadFailed, setBooksLoadFailed] = useState(false);
   const [portfolioGroups, setPortfolioGroups] = useState<PortfolioGroupRecord[]>([]);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [groupsEpoch, setGroupsEpoch] = useState(0);
@@ -232,6 +233,7 @@ export default function App() {
   const [sharedSnapshotNotice, setSharedSnapshotNotice] = useState<{
     name: string;
     expiresAt: string;
+    result: ScenarioResult;
   } | null>(null);
   const [runHistory, setRunHistory] = useState<SessionRunEntry[]>([]);
   const [localScenarios, setLocalScenarios] = useState<LocalSavedScenario[]>([]);
@@ -283,7 +285,7 @@ export default function App() {
   const [paletteMounted, setPaletteMounted] = useState(false);
   const [resultsTab, setResultsTab] = useState<ResultsTabKey>("drivers");
   const lastFailedActionRef = useRef<
-    "run" | "decompose" | "boot" | "profile" | "replay" | "stressPack" | null
+    "run" | "decompose" | "boot" | "profile" | "replay" | "stressPack" | "books" | null
   >(null);
   const passcodeInputRef = useRef<HTMLInputElement>(null);
   // Focus target for the palette's desktop-only "setup" path (focusSetup) —
@@ -300,7 +302,7 @@ export default function App() {
   const reportError = useCallback(
     (
       exc: unknown,
-      action: "run" | "decompose" | "boot" | "profile" | "replay" | "stressPack" | null = null
+      action: "run" | "decompose" | "boot" | "profile" | "replay" | "stressPack" | "books" | null = null
     ) => {
       let err = toApiError(exc);
       if (err.kind === "cancelled") return;
@@ -439,10 +441,10 @@ export default function App() {
   // headline; errors are announced by the toast/notice components themselves.
   const runAnnouncement = isRunning
     ? cacheHit
-      ? "Loading cached result"
-      : (currentStage && stageLabel(currentStage)) || "Running scenario"
+      ? t("Loading cached result")
+      : t((currentStage && stageLabel(currentStage)) || "Running scenario")
     : resultEnvelope
-      ? `Scenario complete: modeled portfolio P&L ${formatPercent(
+      ? `${t("Scenario complete")}: ${t("modeled portfolio P&L")} ${formatPercent(
           resultEnvelope.result.portfolio_pnl.total_pnl
         )}`
       : "";
@@ -610,15 +612,17 @@ export default function App() {
             setCanonicalSnapshot(rec.result);
             setSharedSnapshotNotice({
               name: rec.name,
-              expiresAt: rec.expires_at.slice(0, 10)
+              expiresAt: rec.expires_at.slice(0, 10),
+              result: rec.result
             });
             pushSessionHistory(sharedEnvelope, rec.result);
           },
           (exc) => {
+            lastFailedActionRef.current = null;
             setError(
-              `This shared snapshot link is unavailable or expired: ${
-                exc instanceof Error ? exc.message : exc
-              }`
+              toApiError(exc).kind === "network"
+                ? "Could not reach nami to open this shared snapshot. Check your connection and reload."
+                : "This shared snapshot link is unavailable or expired."
             );
           }
         );
@@ -639,7 +643,7 @@ export default function App() {
             pushSessionHistory(savedEnvelope, rec.result);
           },
           (exc) => {
-            setError(`Could not load saved scenario: ${exc instanceof Error ? exc.message : exc}`);
+            reportError(exc);
           }
         );
       }
@@ -994,6 +998,20 @@ export default function App() {
       import("./wealthApi").then((m) => m.listPortfolioGroups())
     ]).then(([pfRes, grpRes]) => {
       if (!active) return;
+      const failed = [pfRes, grpRes].find((res) => res.status === "rejected");
+      setBooksLoadFailed(failed !== undefined);
+      if (failed) {
+        // An unreadable list is not an empty one: keep what is on screen and offer Retry.
+        if (pfRes.status === "fulfilled") setSavedPortfolios(pfRes.value);
+        if (grpRes.status === "fulfilled") setPortfolioGroups(grpRes.value);
+        setAdminBooksReady(true);
+        reportError(failed.reason, "books");
+        return;
+      }
+      if (lastFailedActionRef.current === "books") {
+        lastFailedActionRef.current = null;
+        setError(null);
+      }
       const list = pfRes.status === "fulfilled" ? pfRes.value : [];
       const groups = grpRes.status === "fulfilled" ? grpRes.value : [];
       setSavedPortfolios(list);
@@ -1060,7 +1078,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [isAdmin, adminDataEpoch, savedPortfoliosEpoch, groupsEpoch]);
+  }, [isAdmin, adminDataEpoch, savedPortfoliosEpoch, groupsEpoch, reportError]);
 
   const [describeCoverageMod, setDescribeCoverageMod] = useState<
     ((val: PortfolioValuationResponse | null, l: SupportedLanguage) => CoverageStatusSummary) | null
@@ -1151,6 +1169,7 @@ export default function App() {
     else if (action === "profile") void handleProfileBook();
     else if (action === "replay") void handleEventsReplay();
     else if (action === "stressPack") void handleStressPack();
+    else if (action === "books") setSavedPortfoliosEpoch((epoch) => epoch + 1);
   }
 
   function focusUnlock() {
@@ -1379,6 +1398,7 @@ export default function App() {
       return null;
     }
     if (portfolioMode === "saved" && !activeSavedPortfolio && !activeGroup) {
+      lastFailedActionRef.current = null;
       setError(t("Select a saved portfolio before running."));
       return null;
     }
@@ -1843,12 +1863,16 @@ export default function App() {
             ? null
             : prev
         );
-        setAskLaunchIntent(null);
-        setAskDockOpen(false);
-        setSessionIsolationEpoch((e) => e + 1);
+        // Remounting drops private data. Between two public sample books there is none, and
+        // it would throw away the narrative the visitor typed.
+        if (portfolioMode !== "sample") {
+          setAskLaunchIntent(null);
+          setAskDockOpen(false);
+          setSessionIsolationEpoch((e) => e + 1);
+        }
       }
     },
-    [scenarioDraftSource, scenarios, scenarioKey, lang, ja, resultOrigin]
+    [scenarioDraftSource, scenarios, scenarioKey, lang, ja, resultOrigin, portfolioMode]
   );
 
   const handleChangePortfolioMode = useCallback(
@@ -2388,6 +2412,12 @@ export default function App() {
     selectedPortfolio
   ]);
 
+  const resultSample =
+    lang === "ja"
+      ? scenarios.find((item) => item.text.trim() === resultEnvelope?.result.scenario_text.trim())
+      : undefined;
+  const resultScenarioText = resultSample ? ja?.samples[resultSample.key]?.text : undefined;
+
   const scenarioOutput = !resultEnvelope && !isRunning ? (
     <EmptyResults
       isRunning={false}
@@ -2400,6 +2430,7 @@ export default function App() {
     <ResultsPanel
       envelope={resultEnvelope}
       factorMeta={factorMeta}
+      scenarioText={resultScenarioText}
       displayMode={displayMode}
       setDisplayMode={setDisplayMode}
       selectedCurrency={effectiveCurrency}
@@ -2670,6 +2701,7 @@ export default function App() {
   const varArea =
     isAdmin && varMounted ? (
       <PanelErrorBoundary
+        lang={lang}
         panelName={t("Risk & VaR")}
         resetKey={`risk-${activeScopeResetKey}`}
         onReturnOverview={returnToDefaultOverview}
@@ -2713,6 +2745,7 @@ export default function App() {
   const wealthArea =
     isAdmin && Boolean(access?.personal_wealth_enabled) && wealthMounted ? (
       <PanelErrorBoundary
+        lang={lang}
         panelName={t("Wealth")}
         resetKey={`wealth-${activeScopeResetKey}`}
         onReturnOverview={returnToDefaultOverview}
@@ -2738,6 +2771,7 @@ export default function App() {
 
   const optimizeArea = isAdmin && optimizeMounted ? (
     <PanelErrorBoundary
+      lang={lang}
       panelName={t("Optimize")}
       resetKey={`optimize-${activeScopeResetKey}`}
       onReturnOverview={returnToDefaultOverview}
@@ -2780,46 +2814,54 @@ export default function App() {
       {t("Enter portfolio weights or select a saved portfolio. For share quantities, save the portfolio and select it to use market values.")}
     </section>
   ) : horizonsMounted ? (
-    <Suspense fallback={null}>
-      <HorizonsArea
-        key={`horizons-${sessionIsolationEpoch}`}
-        portfolioKey={portfolioKey}
-        savedPortfolioId={activeSavedPortfolio?.id ?? null}
-        activeGroupId={isAdmin ? activeGroup?.id ?? null : null}
-        liveMtmNav={isAdmin ? activeMtmValuation?.nav ?? null : null}
-        liveMtmCurrency={isAdmin ? activeMtmValuation?.reporting_currency ?? adminCurrency : null}
-        portfolioName={activePortfolioDisplayName}
-        isCustomBook={portfolioMode === "custom"}
-        customHoldings={customHoldingsMemo}
-        benchmark={
-          activeGroup
-            ? activeGroup.benchmark
-            : activeSavedPortfolio
-              ? activeSavedPortfolio.benchmark
-              : portfolioMode === "custom"
-                ? customBenchmark
-                : selectedPortfolio?.benchmark
-        }
-        asOfDate={asOfDate && asOfDate !== access?.latest_market_date ? asOfDate : undefined}
-        isAdmin={isAdmin}
-        scenarios={scenarios}
-        factorMeta={factorMeta}
-        nav={isAdmin && activeMtmValuation ? activeMtmValuation.nav : activeNotionalNav}
-        currency={
-          isAdmin &&
-          activeMtmValuation &&
-          (DISPLAY_CURRENCIES as readonly string[]).includes(activeMtmValuation.reporting_currency)
-            ? (activeMtmValuation.reporting_currency as DisplayCurrency)
-            : activeCurrency
-        }
-        localScenarios={localScenarios}
-        runHistory={runHistory}
-        initialPath={activeHorizonPath}
-        initialMergeIds={pendingMergeIds}
-        onClearInitialMerge={clearPendingMerge}
-        onSavedPath={refreshLocalLibrary}
-      />
-    </Suspense>
+    <PanelErrorBoundary
+      lang={lang}
+      panelName={t("Horizons")}
+      resetKey={`horizons-${activeScopeResetKey}`}
+      onRetry={() => setActiveHorizonPath(null)}
+      onReturnOverview={isAdmin ? returnToDefaultOverview : undefined}
+    >
+      <Suspense fallback={null}>
+        <HorizonsArea
+          key={`horizons-${sessionIsolationEpoch}`}
+          portfolioKey={portfolioKey}
+          savedPortfolioId={activeSavedPortfolio?.id ?? null}
+          activeGroupId={isAdmin ? activeGroup?.id ?? null : null}
+          liveMtmNav={isAdmin ? activeMtmValuation?.nav ?? null : null}
+          liveMtmCurrency={isAdmin ? activeMtmValuation?.reporting_currency ?? adminCurrency : null}
+          portfolioName={activePortfolioDisplayName}
+          isCustomBook={portfolioMode === "custom"}
+          customHoldings={customHoldingsMemo}
+          benchmark={
+            activeGroup
+              ? activeGroup.benchmark
+              : activeSavedPortfolio
+                ? activeSavedPortfolio.benchmark
+                : portfolioMode === "custom"
+                  ? customBenchmark
+                  : selectedPortfolio?.benchmark
+          }
+          asOfDate={asOfDate && asOfDate !== access?.latest_market_date ? asOfDate : undefined}
+          isAdmin={isAdmin}
+          scenarios={scenarios}
+          factorMeta={factorMeta}
+          nav={isAdmin && activeMtmValuation ? activeMtmValuation.nav : activeNotionalNav}
+          currency={
+            isAdmin &&
+            activeMtmValuation &&
+            (DISPLAY_CURRENCIES as readonly string[]).includes(activeMtmValuation.reporting_currency)
+              ? (activeMtmValuation.reporting_currency as DisplayCurrency)
+              : activeCurrency
+          }
+          localScenarios={localScenarios}
+          runHistory={runHistory}
+          initialPath={activeHorizonPath}
+          initialMergeIds={pendingMergeIds}
+          onClearInitialMerge={clearPendingMerge}
+          onSavedPath={refreshLocalLibrary}
+        />
+      </Suspense>
+    </PanelErrorBoundary>
   ) : null;
 
   const comparisonHistory = useMemo(() => comparisonEntries(runHistory, localScenarios), [runHistory, localScenarios]);
@@ -2863,7 +2905,8 @@ export default function App() {
                 setResultsTab("drivers");
               }}
               onOpenHorizonPath={(path) => {
-                setActiveHorizonPath(path);
+                // A new object each time, so reopening the same path replaces a later run.
+                setActiveHorizonPath({ ...path });
                 setHorizonsMounted(true);
                 prepareProgrammaticNavigation(isAdmin ? "scenario" : "horizons");
                 if (isAdmin) navigateArea("scenario", { stressSub: "horizons" });
@@ -2885,6 +2928,7 @@ export default function App() {
 
   const compareArea = compareMounted ? (
     <PanelErrorBoundary
+      lang={lang}
       panelName={isAdmin ? t("Reports & Comparison") : t("Compare")}
       resetKey={`compare-${activeScopeResetKey}`}
       onReturnOverview={returnToDefaultOverview}
@@ -2925,6 +2969,7 @@ export default function App() {
 
   const adminStressArea = isAdmin ? (
     <PanelErrorBoundary
+      lang={lang}
       panelName={t("Stress")}
       resetKey={`stress-${stressSubView}-${activeScopeResetKey}`}
       onReturnOverview={returnToDefaultOverview}
@@ -2968,6 +3013,7 @@ export default function App() {
     </PanelErrorBoundary>
   ) : (
     <PanelErrorBoundary
+      lang={lang}
       panelName={t("Scenario")}
       resetKey={`scenario-${activeScopeResetKey}`}
       onReturnOverview={returnToDefaultOverview}
@@ -2992,6 +3038,7 @@ export default function App() {
           savedReloadKey={savedReloadKey}
           savedPortfolios={savedPortfolios}
           portfolioGroups={portfolioGroups}
+          booksLoadFailed={booksLoadFailed}
           adminCurrency={adminCurrency}
           activeMtmValuation={activeMtmValuation}
           activePortfolioDisplayName={activePortfolioDisplayName}
@@ -3141,6 +3188,7 @@ export default function App() {
     headlinePnl: resultEnvelope
       ? formatPercent(resultEnvelope.result.portfolio_pnl.total_pnl)
       : "",
+    t,
     pushToast,
     // The completion-toast "View" action jumps areas — collapse any expanded
     // card first so hiding its host area can't strand it invisibly.
@@ -3591,7 +3639,7 @@ export default function App() {
           </div>
         ) : null}
 
-        {sharedSnapshotNotice ? (
+        {sharedSnapshotNotice && resultEnvelope?.result === sharedSnapshotNotice.result ? (
           <div className="notice shared-banner">
             <span>
               {t("Viewing shared read-only snapshot")} <strong>{sharedSnapshotNotice.name}</strong> ·{" "}
@@ -3608,7 +3656,11 @@ export default function App() {
         ) : null}
 
         {error ? (
-          <ErrorNotice error={error} onRetry={retryLastAction} onUnlock={focusUnlock} />
+          <ErrorNotice
+            error={error}
+            onRetry={lastFailedActionRef.current ? retryLastAction : undefined}
+            onUnlock={focusUnlock}
+          />
         ) : null}
 
         <div className="area-tabs work-area-panels">
@@ -3690,6 +3742,7 @@ export default function App() {
 
       {interactiveAnalysisEnabled && askDockOpen ? (
         <PanelErrorBoundary
+          lang={lang}
           panelName="Ask Nami"
           onReturnOverview={() => {
             setAskDockOpen(false);

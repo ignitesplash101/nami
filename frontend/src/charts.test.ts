@@ -304,6 +304,18 @@ describe("chart data helpers", () => {
     expect(readout.citationCount).toBe(0);
   });
 
+  it("names a factor that moved the same way as the total", () => {
+    const result = fixtureResult();
+    result.portfolio_pnl.total_pnl = -0.04;
+    result.portfolio_pnl.by_factor_naive = { TLT: 0.05, SPY: -0.03, XLK: -0.06 };
+    expect(topContributor(result, "naive").factor).toBe("XLK");
+    result.portfolio_pnl.by_factor_naive = { TLT: 0.05, SPY: -0.03 };
+    expect(buildReadout(result, "naive").headline).toMatch(/loses 4.*driven mostly by .*SPY/);
+    // Only single-name moves explain this loss, so the largest factor is still reported.
+    result.portfolio_pnl.by_factor_naive = { TLT: 0.05 };
+    expect(topContributor(result, "naive").factor).toBe("TLT");
+  });
+
   it("flags a roughly-flat result as flat", () => {
     const result = fixtureResult();
     result.portfolio_pnl.total_pnl = 0.0001;
@@ -441,6 +453,8 @@ describe("parseNav", () => {
     expect(parseNav("")).toBeNull();
     expect(parseNav("abc")).toBeNull();
     expect(parseNav("1x")).toBeNull();
+    expect(parseNav("¥1,000,000")).toBeNull();
+    expect(parseNav("€500k")).toBeNull();
     expect(parseNav("0")).toBeNull();
     expect(parseNav("-5")).toBeNull();
   });

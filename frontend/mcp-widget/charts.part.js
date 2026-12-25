@@ -83,13 +83,20 @@
     if (!pts.length) return "";
     const W = 680, H = 300, padL = 54, padR = 24, padT = 18, padB = 38;
     const plotW = W - padL - padR, plotH = H - padT - padB;
-    const maxV = Math.max(0.05, ...pts.map(p => Math.max(Math.abs(p.capital_weight), Math.abs(p.risk_share)))) * 1.12;
-    const toX = (v) => padL + (Math.max(0, v) / maxV) * plotW;
-    const toY = (v) => padT + plotH - (Math.max(0, v) / maxV) * plotH;
+    // Short positions and hedges have a negative weight or risk share, so the axes extend below zero.
+    const coords = pts.flatMap((p) => [p.capital_weight, p.risk_share]);
+    const maxV = Math.max(0.05, ...coords) * 1.12;
+    const minV = Math.min(0, ...coords) * 1.12;
+    const toX = (v) => padL + ((v - minV) / (maxV - minV)) * plotW;
+    const toY = (v) => padT + plotH - ((v - minV) / (maxV - minV)) * plotH;
 
     let svg = '<svg class="chart-svg" id="nami-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(spec.title) + '">';
     svg += '<rect x="' + padL + '" y="' + padT + '" width="' + plotW + '" height="' + plotH + '" fill="none" stroke="var(--line)" />';
-    svg += '<line x1="' + toX(0) + '" y1="' + toY(0) + '" x2="' + toX(maxV) + '" y2="' + toY(maxV) + '" stroke="var(--line-strong)" stroke-dasharray="4 4" />';
+    svg += '<line x1="' + toX(minV) + '" y1="' + toY(minV) + '" x2="' + toX(maxV) + '" y2="' + toY(maxV) + '" stroke="var(--line-strong)" stroke-dasharray="4 4" />';
+    if (minV < 0) {
+      svg += '<line x1="' + toX(0) + '" y1="' + padT + '" x2="' + toX(0) + '" y2="' + (padT + plotH) + '" stroke="var(--line)" />';
+      svg += '<line x1="' + padL + '" y1="' + toY(0) + '" x2="' + (padL + plotW) + '" y2="' + toY(0) + '" stroke="var(--line)" />';
+    }
     svg += '<text x="' + (padL + plotW / 2) + '" y="' + (H - 8) + '" text-anchor="middle" fill="var(--muted)" font-size="11">Capital Weight (%)</text>';
     svg += '<text x="14" y="' + (padT + plotH / 2) + '" text-anchor="middle" fill="var(--muted)" font-size="11" transform="rotate(-90 14 ' + (padT + plotH / 2) + ')">Risk Share (%)</text>';
     pts.forEach((p) => {

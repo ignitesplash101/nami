@@ -188,25 +188,85 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
-function isValidEnvelope(value: unknown): value is ScenarioRunResponse {
-  if (!isPlainRecord(value)) return false;
-  const result = value.result;
-  if (!isPlainRecord(result)) return false;
-  const pnl = result.portfolio_pnl;
-  if (!isPlainRecord(pnl)) return false;
-  return (
-    typeof result.scenario_text === "string" &&
-    typeof result.portfolio_name === "string" &&
-    typeof result.portfolio_key === "string" &&
-    typeof result.market_date === "string" &&
-    Array.isArray(result.factor_shocks) &&
-    isPlainRecord(result.portfolio_holdings) &&
-    typeof pnl.total_pnl === "number" &&
-    Number.isFinite(pnl.total_pnl) &&
-    isPlainRecord(pnl.by_factor_naive) &&
-    isPlainRecord(pnl.by_ticker_periphery) &&
-    isPlainRecord(value.analog_events)
+function isNumberMap(value: unknown): value is Record<string, number> {
+  return isPlainRecord(value) && Object.values(value).every((v) => Number.isFinite(v));
+}
+
+function hasNumbers(record: Record<string, unknown>, keys: string[]): boolean {
+  return keys.every((key) => Number.isFinite(record[key]));
+}
+
+/**
+ * Fill in lists and maps that older saves lack, or return null when one holds the wrong type.
+ * Missing numbers are never filled: a made-up 0 would read as a real result.
+ */
+function withCollections(
+  record: Record<string, unknown>,
+  lists: string[],
+  numberMaps: string[]
+): Record<string, unknown> | null {
+  const out = { ...record };
+  for (const key of lists) {
+    out[key] ??= [];
+    if (!Array.isArray(out[key])) return null;
+  }
+  for (const key of numberMaps) {
+    out[key] ??= {};
+    if (!isNumberMap(out[key])) return null;
+  }
+  return out;
+}
+
+function normalizeResult(value: unknown): ScenarioResult | null {
+  if (!isPlainRecord(value)) return null;
+  const result = withCollections(
+    value,
+    [
+      "analogs_selected",
+      "factor_shocks",
+      "periphery_shocks",
+      "citations",
+      "adjustment_history",
+      "selected_event_ids"
+    ],
+    ["portfolio_holdings"]
   );
+  const pnl =
+    isPlainRecord(value.portfolio_pnl) &&
+    withCollections(
+      value.portfolio_pnl,
+      [],
+      ["by_factor_naive", "by_ticker_factor", "by_ticker_periphery", "by_ticker_total"]
+    );
+  if (!result || !pnl || !hasNumbers(pnl, ["total_pnl"])) return null;
+  const texts = ["scenario_text", "portfolio_name", "portfolio_key", "market_date"];
+  if (!texts.every((key) => typeof result[key] === "string")) return null;
+  const isShock = (s: unknown, key: string) =>
+    isPlainRecord(s) && typeof s[key] === "string" && Number.isFinite(s.shock);
+  if (!(result.factor_shocks as unknown[]).every((s) => isShock(s, "factor"))) return null;
+  if (!(result.periphery_shocks as unknown[]).every((s) => isShock(s, "ticker"))) return null;
+  if (![...(result.analogs_selected as unknown[]), ...(result.adjustment_history as unknown[])].every(isPlainRecord)) {
+    return null;
+  }
+  for (const key of [
+    "by_factor_conditional_shapley",
+    "by_factor_conditional_shapley_explicit",
+    "by_factor_conditional_shapley_grouped"
+  ]) {
+    pnl[key] ??= null;
+    if (pnl[key] !== null && !isNumberMap(pnl[key])) return null;
+  }
+  result.narrative ??= "";
+  result.factor_envelope ??= {};
+  if (typeof result.narrative !== "string" || !isPlainRecord(result.factor_envelope)) return null;
+  result.portfolio_pnl = pnl;
+  return result as unknown as ScenarioResult;
+}
+
+function normalizeEnvelope(value: unknown): ScenarioRunResponse | null {
+  if (!isPlainRecord(value) || !isPlainRecord(value.analog_events)) return null;
+  const result = normalizeResult(value.result);
+  return result ? ({ ...value, result } as unknown as ScenarioRunResponse) : null;
 }
 
 function safeJsonParse(rawText: string): unknown {
@@ -245,24 +305,78 @@ function sanitizeHorizonPayload(payload: unknown): Record<string, unknown> | nul
   if (!isPlainRecord(payload)) return null;
   const checkpoints = payload.checkpoints;
   if (!Array.isArray(checkpoints) || checkpoints.length === 0) return null;
-  for (const cp of checkpoints) {
-    if (!isPlainRecord(cp)) return null;
-    if (typeof cp.label !== "string" || !cp.label.trim()) return null;
-    if (typeof cp.horizon_weeks !== "number" || !Number.isFinite(cp.horizon_weeks) || cp.horizon_weeks <= 0) {
-      return null;
+  const safeCheckpoints = checkpoints.map((raw) => {
+    const cp =
+      isPlainRecord(raw) &&
+      withCollections(
+        raw,
+        ["rolling_envelope_breaches"],
+        [
+          "macro_anchors",
+          "overrides",
+          "periphery_shocks",
+          "completed_shocks",
+          "implied_shocks",
+          "macro_only_completed_shocks",
+          "leg_shocks",
+          "by_factor_cumulative",
+          "by_factor_leg",
+          "by_group_cumulative",
+          "by_group_leg",
+          "by_ticker_cumulative_pnl",
+          "by_ticker_cumulative_return",
+          "by_ticker_notional"
+        ]
+      );
+    if (!cp || typeof cp.label !== "string" || !cp.label.trim()) return null;
+    const numbers = [
+      "horizon_weeks",
+      "cumulative_pnl",
+      "leg_pnl",
+      "drawdown_from_peak",
+      "idio_band_1sigma",
+      "macro_implied_cumulative_pnl",
+      "override_delta_cumulative_pnl",
+      "periphery_cumulative_pnl",
+      "macro_implied_leg_pnl",
+      "override_delta_leg_pnl",
+      "periphery_leg_pnl"
+    ];
+    if (!hasNumbers(cp, numbers) || (cp.horizon_weeks as number) <= 0) return null;
+    for (const key of ["cumulative_plausibility", "leg_plausibility"]) {
+      const fit = isPlainRecord(cp[key]) && withCollections(cp[key], ["tensioned_shocks"], []);
+      if (!fit || !hasNumbers(fit, ["mahalanobis_distance", "dof"])) return null;
+      cp[key] = fit;
     }
-  }
+    return cp;
+  });
   const summary = payload.summary;
+  const safePayload = withCollections(
+    payload,
+    ["macro_assumptions", "citations", "holdings_trajectory", "diagnostics"],
+    ["portfolio_holdings"]
+  );
   if (
+    !safePayload ||
+    safeCheckpoints.includes(null) ||
     !isPlainRecord(summary) ||
-    typeof summary.trough_pnl !== "number" ||
-    !Number.isFinite(summary.trough_pnl) ||
-    typeof summary.terminal_pnl !== "number" ||
-    !Number.isFinite(summary.terminal_pnl)
+    !hasNumbers(summary, ["trough_pnl", "terminal_pnl", "trough_drawdown"]) ||
+    typeof summary.trough_horizon !== "string" ||
+    !(safePayload.holdings_trajectory as unknown[]).every(
+      (h) =>
+        isPlainRecord(h) &&
+        typeof h.ticker === "string" &&
+        Array.isArray(h.cumulative_pnls) &&
+        Array.isArray(h.cumulative_returns)
+    )
   ) {
     return null;
   }
-  const safePayload: Record<string, unknown> = { ...payload };
+  safePayload.checkpoints = safeCheckpoints;
+  safePayload.scenario_text ??= "";
+  safePayload.narrative ??= "";
+  safePayload.rolling_envelopes ??= {};
+  if (safePayload.weight_mode !== "rebalanced") safePayload.weight_mode = "buy_and_hold";
   if (Array.isArray(payload.citations)) {
     safePayload.citations = sanitizeCitations(
       payload.citations as Array<{ url: string; title?: string | null }>
@@ -271,7 +385,11 @@ function sanitizeHorizonPayload(payload: unknown): Record<string, unknown> | nul
   return safePayload;
 }
 
-function normalizeHorizonPathRecord(raw: unknown, preserveId = false): LocalSavedHorizonPath | null {
+function storedId(value: unknown): string | null {
+  return typeof value === "string" && /^[\w:.-]{1,100}$/.test(value) ? value : null;
+}
+
+function normalizeHorizonPathRecord(raw: unknown): LocalSavedHorizonPath | null {
   if (!isPlainRecord(raw)) return null;
   const obj = raw;
   const safePayload = sanitizeHorizonPayload(obj.payload);
@@ -322,10 +440,7 @@ function normalizeHorizonPathRecord(raw: unknown, preserveId = false): LocalSave
         .map((l) => l.trim().slice(0, 24))
         .slice(0, 8)
     : (payloadObj.checkpoints as Array<{ label: string }>).map((cp) => cp.label.slice(0, 24)).slice(0, 8);
-  const id =
-    preserveId && typeof obj.id === "string" && obj.id.trim()
-      ? obj.id.trim()
-      : generateLocalId("hp");
+  const id = storedId(obj.id) ?? generateLocalId("hp");
   return {
     id,
     schemaVersion: LOCAL_LIBRARY_SCHEMA_VERSION,
@@ -333,8 +448,8 @@ function normalizeHorizonPathRecord(raw: unknown, preserveId = false): LocalSave
     tags,
     notes,
     savedAt:
-      typeof obj.savedAt === "string" && obj.savedAt.trim()
-        ? obj.savedAt.trim()
+      typeof obj.savedAt === "string" && !Number.isNaN(Date.parse(obj.savedAt))
+        ? obj.savedAt
         : new Date().toISOString(),
     portfolioName,
     portfolioKey,
@@ -385,9 +500,9 @@ async function idbPutWithQuotaEviction<T extends { id: string; savedAt: string }
 function normalizeScenarioRecord(raw: unknown): LocalSavedScenario | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
-  if (!isValidEnvelope(obj.envelope)) return null;
-  const env = obj.envelope;
-  const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : generateLocalId("loc");
+  const env = normalizeEnvelope(obj.envelope);
+  if (!env) return null;
+  const id = storedId(obj.id) ?? generateLocalId("loc");
   const name =
     typeof obj.name === "string" && obj.name.trim()
       ? obj.name.trim().slice(0, 200)
@@ -401,17 +516,14 @@ function normalizeScenarioRecord(raw: unknown): LocalSavedScenario | null {
     : [];
   const notes = typeof obj.notes === "string" ? obj.notes.slice(0, 4000) : "";
   const savedAt =
-    typeof obj.savedAt === "string" && obj.savedAt.trim()
+    typeof obj.savedAt === "string" && !Number.isNaN(Date.parse(obj.savedAt))
       ? obj.savedAt
       : new Date().toISOString();
   const cleanEnv = sanitizeEnvelope(env);
-  const canonical =
-    obj.canonical && typeof obj.canonical === "object"
-      ? {
-          ...(obj.canonical as ScenarioResult),
-          citations: sanitizeCitations((obj.canonical as ScenarioResult).citations)
-        }
-      : cleanEnv.result;
+  const rawCanonical = normalizeResult(obj.canonical);
+  const canonical = rawCanonical
+    ? { ...rawCanonical, citations: sanitizeCitations(rawCanonical.citations) }
+    : cleanEnv.result;
   return {
     id,
     schemaVersion:
@@ -486,7 +598,13 @@ export async function listLocalScenarios(): Promise<LocalSavedScenario[]> {
   return sortBySavedDesc(Array.from(memoryScenarios.values()));
 }
 
-export async function saveLocalScenario(input: {
+/** Kept when a backup is imported, so importing it twice does not duplicate anything. */
+interface SavedIdentity {
+  id?: string;
+  savedAt?: string;
+}
+
+export async function saveLocalScenario(input: SavedIdentity & {
   name: string;
   tags?: string[];
   notes?: string;
@@ -495,12 +613,12 @@ export async function saveLocalScenario(input: {
 }): Promise<LocalSavedScenario> {
   const cleanEnv = sanitizeEnvelope(input.envelope);
   const record: LocalSavedScenario = {
-    id: generateLocalId("loc"),
+    id: input.id ?? generateLocalId("loc"),
     schemaVersion: LOCAL_LIBRARY_SCHEMA_VERSION,
     name: input.name.trim().slice(0, 200),
     tags: (input.tags ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 16),
     notes: (input.notes ?? "").trim().slice(0, 4000),
-    savedAt: new Date().toISOString(),
+    savedAt: input.savedAt ?? new Date().toISOString(),
     portfolioName: cleanEnv.result.portfolio_name,
     portfolioKey: cleanEnv.result.portfolio_key,
     marketDate: cleanEnv.result.market_date,
@@ -588,7 +706,7 @@ export async function listLocalHorizonPaths(): Promise<LocalSavedHorizonPath[]> 
     try {
       const rows = await idbGetAll<unknown>(db, STORE_HORIZON_PATHS);
       const valid = rows
-        .map((r) => normalizeHorizonPathRecord(r, true))
+        .map((r) => normalizeHorizonPathRecord(r))
         .filter((item): item is LocalSavedHorizonPath => item !== null);
       return sortBySavedDesc(valid);
     } catch {
@@ -601,14 +719,14 @@ export async function listLocalHorizonPaths(): Promise<LocalSavedHorizonPath[]> 
   if (Array.isArray(lsRows)) {
     return sortBySavedDesc(
       lsRows
-        .map((r) => normalizeHorizonPathRecord(r, true))
+        .map((r) => normalizeHorizonPathRecord(r))
         .filter((item): item is LocalSavedHorizonPath => item !== null)
     );
   }
   return sortBySavedDesc(Array.from(memoryHorizonPaths.values()));
 }
 
-export async function saveLocalHorizonPath(input: {
+export async function saveLocalHorizonPath(input: SavedIdentity & {
   name: string;
   tags?: string[];
   notes?: string;
@@ -625,12 +743,12 @@ export async function saveLocalHorizonPath(input: {
     throw new Error("Invalid horizon path payload.");
   }
   const record: LocalSavedHorizonPath = {
-    id: generateLocalId("hp"),
+    id: input.id ?? generateLocalId("hp"),
     schemaVersion: LOCAL_LIBRARY_SCHEMA_VERSION,
     name: input.name.trim().slice(0, 200),
     tags: (input.tags ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 16),
     notes: (input.notes ?? "").trim().slice(0, 4000),
-    savedAt: new Date().toISOString(),
+    savedAt: input.savedAt ?? new Date().toISOString(),
     portfolioName: input.portfolioName,
     portfolioKey: input.portfolioKey,
     asOfDate: input.asOfDate,
@@ -687,15 +805,13 @@ export async function deleteLocalHorizonPath(id: string): Promise<void> {
 }
 
 function sanitizeRunHistoryEntry(raw: unknown): SessionRunEntry | null {
-  if (!isPlainRecord(raw) || typeof raw.id !== "string" || !isValidEnvelope(raw.envelope)) {
-    return null;
-  }
-  const cleanEnv = sanitizeEnvelope(raw.envelope);
-  const canonical = isPlainRecord(raw.canonical)
-    ? ({
-        ...(raw.canonical as unknown as ScenarioResult),
-        citations: sanitizeCitations((raw.canonical as unknown as ScenarioResult).citations)
-      } as ScenarioResult)
+  if (!isPlainRecord(raw) || typeof raw.id !== "string") return null;
+  const env = normalizeEnvelope(raw.envelope);
+  if (!env) return null;
+  const cleanEnv = sanitizeEnvelope(env);
+  const rawCanonical = normalizeResult(raw.canonical);
+  const canonical = rawCanonical
+    ? { ...rawCanonical, citations: sanitizeCitations(rawCanonical.citations) }
     : cleanEnv.result;
   return {
     id: raw.id,
@@ -836,12 +952,8 @@ export function parseImportedScenariosJson(rawText: string): {
         envelope: envCandidate
       });
       if (norm) outScenarios.push(norm);
-    } else if (isValidEnvelope(obj)) {
-      const norm = normalizeScenarioRecord({
-        id: generateLocalId("loc"),
-        name: obj.result.scenario_text.slice(0, 64),
-        envelope: obj
-      });
+    } else if (isPlainRecord(obj.result)) {
+      const norm = normalizeScenarioRecord({ envelope: obj });
       if (norm) outScenarios.push(norm);
     } else {
       const norm = normalizeScenarioRecord(obj);
@@ -856,13 +968,49 @@ export function parseImportedScenariosJson(rawText: string): {
   return { scenarios: outScenarios, horizonPaths: outPaths };
 }
 
+/** Records to add: not already saved, newest first, and only as many as there is room for. */
+function selectImports<T extends { id: string; savedAt: string }>(
+  incoming: T[],
+  existing: T[],
+  capacity: number
+): { fresh: T[]; duplicates: number; noRoom: number } {
+  const known = new Set(existing.map((item) => item.id));
+  const unique = sortBySavedDesc(incoming).filter((item) => {
+    if (known.has(item.id)) return false;
+    known.add(item.id);
+    return true;
+  });
+  const fresh = unique.slice(0, Math.max(0, capacity - existing.length));
+  return {
+    fresh,
+    duplicates: incoming.length - unique.length,
+    noRoom: unique.length - fresh.length
+  };
+}
+
 export async function importLocalScenariosJson(rawText: string): Promise<{
   importedScenarios: number;
   importedHorizonPaths: number;
+  skippedDuplicates: number;
+  skippedNoRoom: number;
 }> {
-  const { scenarios, horizonPaths } = parseImportedScenariosJson(rawText);
+  const parsed = parseImportedScenariosJson(rawText);
+  const pickedScenarios = selectImports(
+    parsed.scenarios,
+    await listLocalScenarios(),
+    MAX_LOCAL_SCENARIOS
+  );
+  const pickedPaths = selectImports(
+    parsed.horizonPaths,
+    await listLocalHorizonPaths(),
+    MAX_LOCAL_HORIZON_PATHS
+  );
+  const scenarios = pickedScenarios.fresh;
+  const horizonPaths = pickedPaths.fresh;
   for (const item of scenarios) {
     await saveLocalScenario({
+      id: item.id,
+      savedAt: item.savedAt,
       name: item.name,
       tags: item.tags,
       notes: item.notes,
@@ -872,6 +1020,8 @@ export async function importLocalScenariosJson(rawText: string): Promise<{
   }
   for (const hp of horizonPaths) {
     await saveLocalHorizonPath({
+      id: hp.id,
+      savedAt: hp.savedAt,
       name: hp.name,
       tags: hp.tags,
       notes: hp.notes,
@@ -886,7 +1036,9 @@ export async function importLocalScenariosJson(rawText: string): Promise<{
   }
   return {
     importedScenarios: scenarios.length,
-    importedHorizonPaths: horizonPaths.length
+    importedHorizonPaths: horizonPaths.length,
+    skippedDuplicates: pickedScenarios.duplicates + pickedPaths.duplicates,
+    skippedNoRoom: pickedScenarios.noRoom + pickedPaths.noRoom
   };
 }
 

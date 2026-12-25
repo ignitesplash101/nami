@@ -19,16 +19,18 @@ use nami_core::portfolio::is_usd_cash_ticker;
 use nami_core::universe::factor_by_name;
 use serde_json::Value;
 
-use crate::charts::build_chart_spec_for_run;
+use crate::charts::{
+    account_shares_by_ticker, build_ranked_holding_waterfall, rank_contributions, split_by_account,
+};
 use crate::format::{
     build_provenance, format_factor_val, format_money, format_signed_money, make_opaque_id,
     translate_run_amount,
 };
 use crate::matrix::{
     build_distinguishable_labels_with_ref, build_matched_matrix_with_context,
-    build_multi_case_headline_markdown, build_ranking_summary_with_ref,
+    build_multi_case_headline_markdown, build_ranking_summary_with_ref, factor_shock_differs,
     holdings_economically_equal, run_net_pnl_pct_and_rep, shocks_economically_equal,
-    ThresholdEvalContext,
+    unset_factor_follows_spy, ThresholdEvalContext,
 };
 use crate::sizing::compute_feasible_position_size;
 use nami_core::errors::NamiError;
@@ -201,7 +203,7 @@ struct ComparabilityContext<'a> {
     lang: &'a str,
 }
 
-type PositionMetaTriple = (Option<String>, Option<String>, Option<String>);
+type PositionMeta = (Option<String>, Option<String>);
 
 fn estimate_standalone_return_from_betas(
     run: &AnalysisRunRecord,
@@ -246,6 +248,24 @@ fn find_counterfactual_asset_return(
         }
     }
     None
+}
+
+fn input_difference(
+    label: (&str, &str),
+    baseline: Option<&str>,
+    target: Option<&str>,
+    lang: &str,
+) -> String {
+    let (label, missing) = if lang == "ja" {
+        (label.1, "記録なし")
+    } else {
+        (label.0, "not recorded")
+    };
+    format!(
+        "{label}: {} → {}",
+        baseline.unwrap_or(missing),
+        target.unwrap_or(missing)
+    )
 }
 
 fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparability {
@@ -360,33 +380,43 @@ fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparabili
         }
     }
     if !same_pricing_date {
-        diffs.push(format!(
-            "Pricing date differs: {:?} → {:?}",
-            baseline.effective_pricing_date, target.effective_pricing_date
+        diffs.push(input_difference(
+            ("Pricing date differs", "価格基準日が異なります"),
+            baseline.effective_pricing_date.as_deref(),
+            target.effective_pricing_date.as_deref(),
+            lang,
         ));
     }
     if !same_fx_date {
-        diffs.push(format!(
-            "FX date differs: {:?} → {:?}",
-            baseline.effective_fx_date, target.effective_fx_date
+        diffs.push(input_difference(
+            ("FX date differs", "為替基準日が異なります"),
+            baseline.effective_fx_date.as_deref(),
+            target.effective_fx_date.as_deref(),
+            lang,
         ));
     }
     if !same_factor_date {
-        diffs.push(format!(
-            "Factor date differs: {:?} → {:?}",
-            baseline.effective_factor_date, target.effective_factor_date
+        diffs.push(input_difference(
+            ("Factor date differs", "ファクター基準日が異なります"),
+            baseline.effective_factor_date.as_deref(),
+            target.effective_factor_date.as_deref(),
+            lang,
         ));
     }
     if !same_model_version {
-        diffs.push(format!(
-            "Model version differs: {} → {}",
-            baseline.model_version, target.model_version
+        diffs.push(input_difference(
+            ("Model version differs", "モデルバージョンが異なります"),
+            Some(&baseline.model_version),
+            Some(&target.model_version),
+            lang,
         ));
     }
     if !same_horizon {
-        diffs.push(format!(
-            "Horizon differs: {} → {}",
-            baseline.horizon_label, target.horizon_label
+        diffs.push(input_difference(
+            ("Horizon differs", "想定期間が異なります"),
+            Some(&baseline.horizon_label),
+            Some(&target.horizon_label),
+            lang,
         ));
     }
 
@@ -420,7 +450,8 @@ fn compute_comparability(ctx: ComparabilityContext<'_>) -> ComparisonComparabili
     let reference_book_label = Some(baseline.branch_label.clone());
     let reference_scenario_label = Some(baseline.branch_label.clone());
 
-    let (alloc_eff, shock_eff, inter_res) = if !same_holdings {
+    let (alloc_eff, shock_eff, inter_res) = if !same_holdings && pnl_a.is_some() && pnl_b.is_some()
+    {
         let total_d = pnl_b.unwrap_or(0.0) - pnl_a.unwrap_or(0.0);
         if same_shocks {
             // Identical economic shocks => shock effect = 0 and position-by-shock interaction = 0
@@ -1457,65 +1488,103 @@ pub fn compute_comparison_set(
         }
     });
 
+    let member = |id: &str| {
+        deduped.iter().find(|r| r.run_id == id).ok_or_else(|| {
+            NamiError::Conflict(if lang == "ja" {
+                format!("ケース '{id}' はこの比較に含まれていないため、基準または対象にできません。")
+            } else {
+                format!("Run '{id}' is not part of this comparison, so it cannot be its baseline or target.")
+            })
+        })
+    };
+    let explicit_baseline = explicit_baseline_id.map(member).transpose()?;
+    let explicit_target = explicit_target_id.map(member).transpose()?;
+
     // Resolve active bridge pair (baseline -> target) WITHOUT losing any run from `deduped`!
-    let (pair_base, pair_targ) =
-        if let (Some(bid), Some(tid)) = (explicit_baseline_id, explicit_target_id) {
-            let b = deduped
+    let (default_base, default_targ) = if resolved_mode == "multi_case" {
+        // Ranking question (e.g., A, B, C): compare Runner-up (B) -> Winner (C) so the bridge
+        // directly explains what changed between the top two cases!
+        if let Some(rk) = &ranking {
+            let win = deduped
                 .iter()
-                .find(|r| r.run_id == bid)
+                .find(|r| r.run_id == rk.winner_run_id)
                 .unwrap_or(&deduped[0]);
-            let t = deduped
-                .iter()
-                .find(|r| r.run_id == tid)
-                .unwrap_or_else(|| deduped.last().unwrap());
-            (b.clone(), t.clone())
-        } else if resolved_mode == "multi_case" {
-            // Ranking question (e.g., A, B, C): compare Runner-up (B) -> Winner (C) so the bridge
-            // directly explains what changed between the top two cases!
-            if let Some(rk) = &ranking {
-                let win = deduped
-                    .iter()
-                    .find(|r| r.run_id == rk.winner_run_id)
-                    .unwrap_or(&deduped[0]);
-                let ru = rk
-                    .runner_up_run_id
-                    .as_deref()
-                    .and_then(|id| deduped.iter().find(|r| r.run_id == id))
-                    .unwrap_or(&deduped[0]);
-                (ru.clone(), win.clone())
-            } else {
-                (deduped[0].clone(), deduped[1].clone())
-            }
-        } else if resolved_mode == "matrix" || resolved_mode == "matrix_2x2" {
-            // Matched matrix: default active pair to primary column's matched portfolio pair (A -> C),
-            // or first available matched pair across columns.
-            let find_cell = |ri: usize, ci: usize| -> Option<&AnalysisRunRecord> {
-                matrix.as_ref().and_then(|m| {
-                    m.cells
-                        .iter()
-                        .find(|c| c.row_idx == ri && c.col_idx == ci)
-                        .and_then(|c| c.run_id.as_deref())
-                        .and_then(|id| deduped.iter().find(|r| r.run_id == id))
-                })
-            };
-            let n_cols = matrix.as_ref().map(|m| m.cols.len()).unwrap_or(2);
-            let mut matched_pair = None;
-            for ci in 0..n_cols {
-                if let (Some(a), Some(c)) = (find_cell(0, ci), find_cell(1, ci)) {
-                    matched_pair = Some((a.clone(), c.clone()));
-                    break;
-                }
-            }
-            if let Some(pair) = matched_pair {
-                pair
-            } else if let (Some(a), Some(b)) = (find_cell(0, 0), find_cell(0, 1)) {
-                (a.clone(), b.clone())
-            } else {
-                (deduped[0].clone(), deduped[1].clone())
-            }
+            let ru = rk
+                .runner_up_run_id
+                .as_deref()
+                .and_then(|id| deduped.iter().find(|r| r.run_id == id))
+                .unwrap_or(&deduped[0]);
+            (ru.clone(), win.clone())
         } else {
             (deduped[0].clone(), deduped[1].clone())
+        }
+    } else if resolved_mode == "matrix" || resolved_mode == "matrix_2x2" {
+        // Matched matrix: default active pair to primary column's matched portfolio pair (A -> C),
+        // or first available matched pair across columns.
+        let find_cell = |ri: usize, ci: usize| -> Option<&AnalysisRunRecord> {
+            matrix.as_ref().and_then(|m| {
+                m.cells
+                    .iter()
+                    .find(|c| c.row_idx == ri && c.col_idx == ci)
+                    .and_then(|c| c.run_id.as_deref())
+                    .and_then(|id| deduped.iter().find(|r| r.run_id == id))
+            })
         };
+        let n_cols = matrix.as_ref().map(|m| m.cols.len()).unwrap_or(2);
+        let mut matched_pair = None;
+        for ci in 0..n_cols {
+            if let (Some(a), Some(c)) = (find_cell(0, ci), find_cell(1, ci)) {
+                matched_pair = Some((a.clone(), c.clone()));
+                break;
+            }
+        }
+        if let Some(pair) = matched_pair {
+            pair
+        } else if let (Some(a), Some(b)) = (find_cell(0, 0), find_cell(0, 1)) {
+            (a.clone(), b.clone())
+        } else {
+            (deduped[0].clone(), deduped[1].clone())
+        }
+    } else {
+        (deduped[0].clone(), deduped[1].clone())
+    };
+    // With only one side named, pair it with a case that differs by the portfolio alone, then by the
+    // market alone, then with whichever default case it is not.
+    let partner = |named: &AnalysisRunRecord| {
+        let differs_once = |portfolio: bool| {
+            matrix.as_ref().and_then(|m| {
+                let at = m
+                    .cells
+                    .iter()
+                    .find(|c| c.run_id.as_deref() == Some(named.run_id.as_str()))?;
+                m.cells
+                    .iter()
+                    .filter(|c| {
+                        (c.row_idx != at.row_idx) == portfolio
+                            && (c.col_idx != at.col_idx) != portfolio
+                    })
+                    .find_map(|c| c.run_id.as_deref())
+                    .and_then(|id| deduped.iter().find(|r| r.run_id == id))
+            })
+        };
+        (resolved_mode != "multi_case")
+            .then(|| differs_once(true).or_else(|| differs_once(false)))
+            .flatten()
+            .cloned()
+            .unwrap_or_else(|| {
+                if default_targ.run_id != named.run_id {
+                    default_targ.clone()
+                } else {
+                    default_base.clone()
+                }
+            })
+    };
+    let (pair_base, pair_targ) = match (explicit_baseline, explicit_target) {
+        (Some(b), Some(t)) => (b.clone(), t.clone()),
+        (Some(b), None) => (b.clone(), partner(b)),
+        (None, Some(t)) => (partner(t), t.clone()),
+        (None, None) => (default_base, default_targ),
+    };
 
     let mut set_opts = opts.clone();
     set_opts.comparison_mode = Some(resolved_mode.clone());
@@ -1662,7 +1731,18 @@ fn compute_ordered_comparison_inner(
     for fk in &all_shock_factors {
         let a = baseline.factor_shocks.get(fk).copied().unwrap_or(0.0);
         let b = target.factor_shocks.get(fk).copied().unwrap_or(0.0);
-        if (b - a).abs() > 1e-8 {
+        if factor_shock_differs(&baseline.factor_shocks, &target.factor_shocks, fk) {
+            let display = |shocks: &IndexMap<String, f64>, value: f64| {
+                if unset_factor_follows_spy(shocks, fk) {
+                    if lang == "ja" {
+                        "未設定（SPYに連動）".to_string()
+                    } else {
+                        "not set (moves with SPY)".to_string()
+                    }
+                } else {
+                    format_factor_val(fk, value)
+                }
+            };
             let unit = factor_by_name(fk)
                 .map(|f| f.unit.as_str())
                 .unwrap_or("simple_return");
@@ -1675,8 +1755,8 @@ fn compute_ordered_comparison_inner(
                 before: Some(a),
                 after: Some(b),
                 delta: Some(b - a),
-                before_display: format_factor_val(fk, a),
-                after_display: format_factor_val(fk, b),
+                before_display: display(&baseline.factor_shocks, a),
+                after_display: display(&target.factor_shocks, b),
                 locked: target
                     .locked_factors
                     .iter()
@@ -1686,12 +1766,21 @@ fn compute_ordered_comparison_inner(
         }
     }
 
-    let by_tk_a = run_map_f64(baseline, "by_ticker_total");
-    let by_tk_b = run_map_f64(target, "by_ticker_total");
-    let by_fac_a = run_map_f64(baseline, "by_factor_naive");
-    let by_fac_b = run_map_f64(target, "by_factor_naive");
-    let by_shap_a = run_map_f64(baseline, "by_factor_conditional_shapley");
-    let by_shap_b = run_map_f64(target, "by_factor_conditional_shapley");
+    // One missing total leaves nothing to subtract, so no contribution may appear as a change.
+    let both_modeled = delta_pct_opt.is_some();
+    let attribution = |run: &AnalysisRunRecord, field: &str| {
+        if both_modeled {
+            run_map_f64(run, field)
+        } else {
+            IndexMap::new()
+        }
+    };
+    let by_tk_a = attribution(baseline, "by_ticker_total");
+    let by_tk_b = attribution(target, "by_ticker_total");
+    let by_fac_a = attribution(baseline, "by_factor_naive");
+    let by_fac_b = attribution(target, "by_factor_naive");
+    let by_shap_a = attribution(baseline, "by_factor_conditional_shapley");
+    let by_shap_b = attribution(target, "by_factor_conditional_shapley");
 
     let comparability = compute_comparability(ComparabilityContext {
         baseline,
@@ -1709,8 +1798,29 @@ fn compute_ordered_comparison_inner(
         lang,
     });
 
+    let mut accounts_by_ticker: IndexMap<String, Vec<String>> = IndexMap::new();
+    for p in target
+        .resolved_positions
+        .iter()
+        .chain(baseline.resolved_positions.iter())
+    {
+        if let Some(account) = p
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            let named = accounts_by_ticker
+                .entry(p.ticker.trim().to_ascii_uppercase())
+                .or_default();
+            if !named.iter().any(|a| a == account) {
+                named.push(account.to_string());
+            }
+        }
+    }
+
     // Build per-holding metadata index (preserving distinct instruments/accounts/proxies)
-    let mut pos_meta_b: IndexMap<String, PositionMetaTriple> = IndexMap::new();
+    let mut pos_meta_b: IndexMap<String, PositionMeta> = IndexMap::new();
     for p in target
         .resolved_positions
         .iter()
@@ -1719,7 +1829,6 @@ fn compute_ordered_comparison_inner(
         let key = p.ticker.trim().to_ascii_uppercase();
         pos_meta_b.entry(key).or_insert_with(|| {
             (
-                p.account.clone(),
                 p.instrument_id.clone(),
                 p.risk_proxy.as_ref().map(|rp| format!("{:?}", rp.mode)),
             )
@@ -1742,6 +1851,9 @@ fn compute_ordered_comparison_inner(
         .collect();
     holding_keys.sort();
     holding_keys.dedup();
+    if !both_modeled {
+        holding_keys.clear();
+    }
 
     let mut holding_rows = Vec::with_capacity(holding_keys.len());
     for tk in holding_keys {
@@ -1792,10 +1904,13 @@ fn compute_ordered_comparison_inner(
             }
         }
 
-        let (account, instrument_id, risk_proxy) = pos_meta_b
+        let (instrument_id, risk_proxy) = pos_meta_b
             .get(&tk.to_ascii_uppercase())
             .cloned()
-            .unwrap_or((None, None, None));
+            .unwrap_or((None, None));
+        let account = accounts_by_ticker
+            .get(&tk.to_ascii_uppercase())
+            .map(|accounts| accounts.join(", "));
 
         holding_rows.push(ComparisonBridgeRow {
             id: tk.clone(),
@@ -2190,8 +2305,8 @@ fn compute_ordered_comparison_inner(
             ser.points = full_ordered_set
                 .iter()
                 .enumerate()
-                .map(|(idx, r)| {
-                    let p = run_total_pnl(r).unwrap_or(0.0);
+                .filter_map(|(idx, r)| {
+                    let p = run_total_pnl(r)?;
                     let nr = run_nav_in_ccy(r, &ccy).map(|n| p * n);
                     let lbl = if full_ordered_set.len() >= 3 {
                         dist_labels
@@ -2201,7 +2316,7 @@ fn compute_ordered_comparison_inner(
                     } else {
                         r.branch_label.clone()
                     };
-                    ChartDataPoint {
+                    Some(ChartDataPoint {
                         id: r.run_id.clone(),
                         label: lbl,
                         value: p,
@@ -2225,9 +2340,14 @@ fn compute_ordered_comparison_inner(
                         )),
                         infeasible: false,
                         is_reference: idx == 0,
-                    }
+                    })
                 })
                 .collect();
+        }
+        if !both_modeled {
+            ch.waterfall_bars.clear();
+            ch.table_rows.clear();
+            ch.data_requirement = Some(missing_pnl_note(baseline, target, lang));
         }
     }
 
@@ -2263,8 +2383,8 @@ fn compute_ordered_comparison_inner(
         &holdings_breakdown,
         &factors_direct_breakdown,
         factors_shapley_breakdown.as_ref(),
-        pnl_a.unwrap_or(0.0),
-        pnl_b.unwrap_or(0.0),
+        pnl_a,
+        pnl_b,
         rep_a,
         rep_b,
         &ccy,
@@ -2312,28 +2432,30 @@ fn compute_ordered_comparison_inner(
             ),
         })
         .collect();
-    facts.push(TraceableFact {
-        label: if lang == "ja" {
-            format!("変化要因分解（銘柄別 B − A · {ccy}）")
-        } else {
-            format!("Change Attribution by Holding (B − A · {ccy})")
-        },
-        value_display: format!(
-            "{} ({delta_pp:+.6} pp)",
-            delta_rep
-                .map(|v| format_signed_money(v, &ccy))
-                .unwrap_or_else(|| format!("{delta_pp:+.6} pp"))
-        ),
-        run_id: target.run_id.clone(),
-        metric: "comparison_holding_delta".to_string(),
-        formula: "Delta_i = by_ticker_total_B(i) * NAV_B - by_ticker_total_A(i) * NAV_A; Sum(Delta_i) + Residual = Total_B - Total_A".to_string(),
-        denominator: nav_b.map(|n| format!("Pinned NAV {}", format_money(n, &ccy))),
-        sign_convention: holdings_breakdown.sign_explanation.clone(),
-        currency: ccy.clone(),
-        horizon: target.horizon_label.clone(),
-        exclusions: comparability.differences.clone(),
-        rows: headline_rows,
-    });
+    if both_modeled {
+        facts.push(TraceableFact {
+            label: if lang == "ja" {
+                format!("変化要因分解（銘柄別 B − A · {ccy}）")
+            } else {
+                format!("Change Attribution by Holding (B − A · {ccy})")
+            },
+            value_display: format!(
+                "{} ({delta_pp:+.6} pp)",
+                delta_rep
+                    .map(|v| format_signed_money(v, &ccy))
+                    .unwrap_or_else(|| format!("{delta_pp:+.6} pp"))
+            ),
+            run_id: target.run_id.clone(),
+            metric: "comparison_holding_delta".to_string(),
+            formula: "Delta_i = by_ticker_total_B(i) * NAV_B - by_ticker_total_A(i) * NAV_A; Sum(Delta_i) + Residual = Total_B - Total_A".to_string(),
+            denominator: nav_b.map(|n| format!("Pinned NAV {}", format_money(n, &ccy))),
+            sign_convention: holdings_breakdown.sign_explanation.clone(),
+            currency: ccy.clone(),
+            horizon: target.horizon_label.clone(),
+            exclusions: comparability.differences.clone(),
+            rows: headline_rows,
+        });
+    }
 
     if !factors_direct_breakdown.rows.is_empty() {
         let fac_calc_rows: Vec<TraceableCalculationRow> = factors_direct_breakdown
@@ -2632,13 +2754,18 @@ fn build_comparison_summary_markdown(
     holdings: &ComparisonBreakdownView,
     factors_direct: &ComparisonBreakdownView,
     factors_shapley: Option<&ComparisonBreakdownView>,
-    pnl_a: f64,
-    pnl_b: f64,
+    pnl_a: Option<f64>,
+    pnl_b: Option<f64>,
     rep_a: Option<f64>,
     rep_b: Option<f64>,
     ccy: &str,
     lang: &str,
 ) -> String {
+    let (Some(pnl_a), Some(pnl_b)) = (pnl_a, pnl_b) else {
+        let mut md = format!("**{}**\n", missing_pnl_note(baseline, target, lang));
+        push_case_list(&mut md, summaries, ccy, lang);
+        return md;
+    };
     let delta_pct = pnl_b - pnl_a;
     let delta_pp = delta_pct * 100.0;
     let delta_rep = match (rep_a, rep_b) {
@@ -2686,6 +2813,56 @@ fn build_comparison_summary_markdown(
 
     let helped_names = fmt_list(&helpers);
     let hurt_names = fmt_list(&hurts);
+    // "Smaller/deeper losses" is only true of holdings that lose money in both cases.
+    let losing_in_both = |items: &[&ComparisonBridgeRow]| {
+        items
+            .iter()
+            .take(4)
+            .all(|r| r.baseline_pct <= 0.0 && r.target_pct <= 0.0)
+    };
+    let (helped_en, helped_ja) = if losing_in_both(&helpers) {
+        ("smaller losses on", "損失縮小")
+    } else {
+        ("better results on", "損益改善")
+    };
+    let (hurt_en, hurt_ja) = if losing_in_both(&hurts) {
+        ("deeper losses on", "損失拡大")
+    } else {
+        ("weaker results on", "損益悪化")
+    };
+    let improved = delta_pct > 0.0;
+    let movers = match (lang == "ja", improved) {
+        _ if (improved && helped_names.is_empty()) || (!improved && hurt_names.is_empty()) => {
+            String::new()
+        }
+        (true, true) if hurt_names.is_empty() => {
+            format!(" {helped_names} の{helped_ja}が改善を牽引しました。")
+        }
+        (true, true) => {
+            format!(" {helped_names} の{helped_ja}が {hurt_names} の{hurt_ja}を上回りました。")
+        }
+        (true, false) if helped_names.is_empty() => {
+            format!(" {hurt_names} の{hurt_ja}が主な要因です。")
+        }
+        (true, false) => {
+            format!(" {hurt_names} の{hurt_ja}が {helped_names} の{helped_ja}を上回りました。")
+        }
+        (false, true) if hurt_names.is_empty() => format!(
+            " {} {helped_names} drove the improvement.",
+            capitalize(helped_en)
+        ),
+        (false, true) => format!(
+            " {} {helped_names} more than offset {hurt_en} {hurt_names}.",
+            capitalize(helped_en)
+        ),
+        (false, false) if helped_names.is_empty() => {
+            format!(" {} {hurt_names} drove the move.", capitalize(hurt_en))
+        }
+        (false, false) => format!(
+            " {} {hurt_names} outweighed {helped_en} {helped_names}.",
+            capitalize(hurt_en)
+        ),
+    };
     let max_offset = holdings
         .all_rows
         .iter()
@@ -2727,70 +2904,53 @@ fn build_comparison_summary_markdown(
             ));
         } else {
             md.push_str(&format!(
-                "**Net change is near zero ({delta_pp:+.6} pp / {})**, masking large offsetting moves: improvements in {helped_names} nearly offset deeper losses in {hurt_names}.\n",
+                "**Net change is near zero ({delta_pp:+.6} pp / {})**, masking large offsetting moves: improvements in {helped_names} nearly offset declines in {hurt_names}.\n",
                 delta_rep.map(|v| format_signed_money(v, ccy)).unwrap_or_default()
             ));
         }
-    } else if delta_pct > 0.0 && pnl_a < 0.0 && pnl_b < 0.0 {
-        if lang == "ja" {
-            md.push_str(&format!(
-                "**損失は {abs_a_str} から {abs_b_str} へ {abs_d_str}（NAV比 {delta_pp:+.6} pp）縮小しました。**"
-            ));
-            if !helped_names.is_empty() && !hurt_names.is_empty() {
-                md.push_str(&format!(
-                    " {helped_names} の損失縮小が {hurt_names} の損失拡大を上回りました。\n"
-                ));
-            } else if !helped_names.is_empty() {
-                md.push_str(&format!(
-                    " {helped_names} の損失縮小が改善を牽引しました。\n"
-                ));
-            } else {
-                md.push('\n');
-            }
+    } else if delta_rep
+        .is_some_and(|d| d * delta_pct < 0.0 && is_material_delta(delta_pct, Some(d), ccy))
+    {
+        let money = |v: Option<f64>| v.map(|v| format_signed_money(v, ccy)).unwrap_or_default();
+        let (a_s, b_s, d_s) = (money(rep_a), money(rep_b), money(delta_rep));
+        let (a_pp, b_pp) = (pnl_a * 100.0, pnl_b * 100.0);
+        md.push_str(&match (lang == "ja", improved) {
+            (true, _) => format!(
+                "**損益は {a_s}（{a_pp:+.2}%）から {b_s}（{b_pp:+.2}%）になりました。** NAV比では {delta_pp:+.6} pp {}しましたが、金額では {d_s} です。2つのケースの基準NAVが異なるためです。\n",
+                if improved { "改善" } else { "悪化" }
+            ),
+            (false, _) => format!(
+                "**P&L went from {a_s} ({a_pp:+.2}%) to {b_s} ({b_pp:+.2}%).** That is {} as a share of NAV ({delta_pp:+.6} percentage points) but {d_s} in money, because the two cases start from different NAVs.\n",
+                if improved { "better" } else { "worse" }
+            ),
+        });
+    } else if pnl_a < 0.0 && pnl_b < 0.0 {
+        md.push_str(&if lang == "ja" {
+            format!(
+                "**損失は {abs_a_str} から {abs_b_str} へ {abs_d_str}（NAV比 {delta_pp:+.6} pp）{}しました。**{movers}\n",
+                if improved { "縮小" } else { "拡大" }
+            )
         } else {
-            md.push_str(&format!(
-                "**The loss narrowed by {abs_d_str}, from {abs_a_str} to {abs_b_str}** ({delta_pp:+.6} percentage points of NAV)."
-            ));
-            if !helped_names.is_empty() && !hurt_names.is_empty() {
-                md.push_str(&format!(
-                    " Smaller losses on {helped_names} more than offset deeper losses on {hurt_names}.\n"
-                ));
-            } else if !helped_names.is_empty() {
-                md.push_str(&format!(
-                    " Smaller losses on {helped_names} drove the improvement.\n"
-                ));
-            } else {
-                md.push('\n');
-            }
-        }
-    } else if delta_pct < 0.0 && pnl_b < 0.0 {
-        if lang == "ja" {
-            md.push_str(&format!(
-                "**損失は {abs_a_str} から {abs_b_str} へ {abs_d_str}（NAV比 {delta_pp:+.6} pp）拡大しました。**"
-            ));
-            if !hurt_names.is_empty() && !helped_names.is_empty() {
-                md.push_str(&format!(
-                    " {hurt_names} の損失拡大が {helped_names} の改善を上回りました。\n"
-                ));
-            } else if !hurt_names.is_empty() {
-                md.push_str(&format!(" {hurt_names} の損失拡大が主な要因です。\n"));
-            } else {
-                md.push('\n');
-            }
-        } else {
-            md.push_str(&format!(
-                "**The loss deepened by {abs_d_str}, from {abs_a_str} to {abs_b_str}** ({delta_pp:+.6} percentage points of NAV)."
-            ));
-            if !hurt_names.is_empty() && !helped_names.is_empty() {
-                md.push_str(&format!(
-                    " Deeper losses on {hurt_names} outweighed smaller losses on {helped_names}.\n"
-                ));
-            } else if !hurt_names.is_empty() {
-                md.push_str(&format!(" Deeper losses on {hurt_names} drove the move.\n"));
-            } else {
-                md.push('\n');
-            }
-        }
+            format!(
+                "**The loss {} by {abs_d_str}, from {abs_a_str} to {abs_b_str}** ({delta_pp:+.6} percentage points of NAV).{movers}\n",
+                if improved { "narrowed" } else { "deepened" }
+            )
+        });
+    } else if pnl_a * pnl_b < 0.0 {
+        md.push_str(&match (lang == "ja", improved) {
+            (true, true) => format!(
+                "**{abs_a_str} の損失から {abs_b_str} の利益に転じました**（変化 +{abs_d_str}、NAV比 {delta_pp:+.6} pp）。{movers}\n"
+            ),
+            (true, false) => format!(
+                "**{abs_a_str} の利益から {abs_b_str} の損失に転じました**（変化 -{abs_d_str}、NAV比 {delta_pp:+.6} pp）。{movers}\n"
+            ),
+            (false, true) => format!(
+                "**A loss of {abs_a_str} became a gain of {abs_b_str}**, a change of +{abs_d_str} ({delta_pp:+.6} percentage points of NAV).{movers}\n"
+            ),
+            (false, false) => format!(
+                "**A gain of {abs_a_str} became a loss of {abs_b_str}**, a change of -{abs_d_str} ({delta_pp:+.6} percentage points of NAV).{movers}\n"
+            ),
+        });
     } else {
         let sign_d = delta_rep
             .map(|v| format_signed_money(v, ccy))
@@ -2841,12 +3001,16 @@ fn build_comparison_summary_markdown(
             comparability.return_change_effect_reporting,
             comparability.common_nav_delta_reporting,
         ) {
-            md.push_str(&format!(
-                "  - NAV bridge: size effect {} + return change {} · Common-NAV delta (on A's NAV): {}\n",
+            let (sz, rt, cm) = (
                 format_signed_money(sz, ccy),
                 format_signed_money(rt, ccy),
-                format_signed_money(cm, ccy)
-            ));
+                format_signed_money(cm, ccy),
+            );
+            md.push_str(&if lang == "ja" {
+                format!("  - NAV差の分解: 規模効果 {sz} + リターン変化 {rt} · 同一NAV換算の差（AのNAV基準）: {cm}\n")
+            } else {
+                format!("  - NAV bridge: size effect {sz} + return change {rt} · Common-NAV delta (on A's NAV): {cm}\n")
+            });
         }
         if let (Some(al), Some(sh), Some(ir)) = (
             comparability.allocation_effect_pct,
@@ -2991,34 +3155,80 @@ fn build_comparison_summary_markdown(
         }
     }
 
-    if summaries.len() > 2 {
-        md.push_str(if lang == "ja" {
-            "\n**全ケース一覧:**\n"
-        } else {
-            "\n**All Compared Cases:**\n"
-        });
-        let base_p = summaries[0].headline_pct.unwrap_or(0.0);
-        for (idx, s) in summaries.iter().enumerate() {
-            let p = s.headline_pct.unwrap_or(0.0);
-            let money = s
-                .headline_reporting
-                .map(|v| format_signed_money(v, ccy))
-                .unwrap_or_else(|| "NAV unavailable".to_string());
-            md.push_str(&format!(
-                "- **{}** (`{}`): **{:.2}%** ({money}){}\n",
-                s.branch_label,
-                s.run_id,
-                p * 100.0,
-                if idx == 0 {
-                    " · Baseline".to_string()
-                } else {
-                    format!(" · {:+.2} pp vs baseline", (p - base_p) * 100.0)
-                }
-            ));
-        }
-    }
+    push_case_list(&mut md, summaries, ccy, lang);
 
     md
+}
+
+fn capitalize(phrase: &str) -> String {
+    let mut chars = phrase.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+fn missing_pnl_note(
+    baseline: &AnalysisRunRecord,
+    target: &AnalysisRunRecord,
+    lang: &str,
+) -> String {
+    let missing: Vec<String> = [baseline, target]
+        .iter()
+        .filter(|r| run_total_pnl(r).is_none())
+        .map(|r| format!("{} (`{}`)", r.branch_label, r.run_id))
+        .collect();
+    if lang == "ja" {
+        format!(
+            "変化を計算できません。シナリオ損益の記録がないケース: {}（0としては扱いません）。",
+            missing.join("、")
+        )
+    } else {
+        format!(
+            "No change can be computed: {} has no recorded scenario P&L (it is not treated as zero).",
+            missing.join(" and ")
+        )
+    }
+}
+
+fn push_case_list(md: &mut String, summaries: &[AnalysisRunSummary], ccy: &str, lang: &str) {
+    if summaries.len() <= 2 {
+        return;
+    }
+    let ja = lang == "ja";
+    md.push_str(if ja {
+        "\n**全ケース一覧:**\n"
+    } else {
+        "\n**All Compared Cases:**\n"
+    });
+    let base = summaries[0].headline_pct;
+    for (idx, s) in summaries.iter().enumerate() {
+        let result = match s.headline_pct {
+            Some(p) => {
+                let money = s
+                    .headline_reporting
+                    .map(|v| format_signed_money(v, ccy))
+                    .unwrap_or_else(|| if ja { "NAVなし" } else { "NAV unavailable" }.to_string());
+                format!("**{:.2}%** ({money})", p * 100.0)
+            }
+            None => if ja {
+                "損益の記録なし"
+            } else {
+                "P&L not recorded"
+            }
+            .to_string(),
+        };
+        let versus = match (idx, base.zip(s.headline_pct)) {
+            (0, _) => if ja { " · 基準" } else { " · Baseline" }.to_string(),
+            (_, Some((b, p))) if ja => format!(" · 基準比 {:+.2} pp", (p - b) * 100.0),
+            (_, Some((b, p))) => format!(" · {:+.2} pp vs baseline", (p - b) * 100.0),
+            (_, None) => String::new(),
+        };
+        md.push_str(&format!(
+            "- **{}** (`{}`): {result}{versus}\n",
+            s.branch_label, s.run_id
+        ));
+    }
 }
 
 /// Explain a clicked/asked holding or factor bar on an ordered A -> B comparison
@@ -3029,29 +3239,56 @@ pub fn explain_comparison_mark(
     lang: &str,
 ) -> Option<(String, Vec<TraceableFact>)> {
     let norm_id = mark_id.trim().to_ascii_uppercase();
-    let stripped = norm_id
-        .strip_prefix("FACTOR:")
-        .or_else(|| norm_id.strip_prefix("SHAPLEY:"))
-        .unwrap_or(&norm_id);
+    let (kind, stripped) = match norm_id.split_once(':') {
+        Some((kind @ ("FACTOR" | "SHAPLEY"), key)) => (kind, key),
+        _ => ("", norm_id.as_str()),
+    };
     let ccy = &cmp.reporting_currency;
-    let total_d_pct = cmp.headline_delta_pct.unwrap_or(0.0);
+    let total_d_pct = cmp.headline_delta_pct?;
     let total_d_rep = cmp.headline_delta_reporting;
 
-    let row = cmp
-        .holdings_breakdown
-        .as_ref()
-        .and_then(|b| {
-            b.all_rows.iter().find(|r| {
-                r.key.eq_ignore_ascii_case(stripped) || r.id.eq_ignore_ascii_case(&norm_id)
-            })
-        })
-        .or_else(|| {
-            cmp.factors_direct_breakdown.as_ref().and_then(|b| {
-                b.all_rows.iter().find(|r| {
+    let find = |breakdown: &Option<ComparisonBreakdownView>| {
+        breakdown.as_ref().and_then(|b| {
+            b.all_rows
+                .iter()
+                .find(|r| {
                     r.key.eq_ignore_ascii_case(stripped) || r.id.eq_ignore_ascii_case(&norm_id)
                 })
-            })
-        })?;
+                .cloned()
+        })
+    };
+    // A ticker and a factor can share a name (SPY, GLD), so the prefix decides which one is meant.
+    let table = match kind {
+        "SHAPLEY" => &cmp.factors_shapley_breakdown,
+        _ => &cmp.factors_direct_breakdown,
+    };
+    let row = match kind {
+        "" => find(&cmp.holdings_breakdown).or_else(|| find(table)),
+        _ => find(table),
+    };
+    let Some(row) = row else {
+        if kind.is_empty() || factor_by_name(stripped).is_none() {
+            return None;
+        }
+        let md = if table.is_none() && lang == "ja" {
+            format!(
+                "`{stripped}` ファクターの寄与は両方のケースには記録されていないため、変化額を示せません（読取専用・$0）。\n"
+            )
+        } else if table.is_none() {
+            format!(
+                "The `{stripped}` factor contribution is not recorded for both cases, so its share of the change cannot be shown (read-only · $0).\n"
+            )
+        } else if lang == "ja" {
+            format!(
+                "`{stripped}` ファクターの寄与は、基準 A と対象 B で変わっていません。変化の要因には含まれません（読取専用・$0）。\n"
+            )
+        } else {
+            format!(
+                "The `{stripped}` factor contributed the same amount in Baseline A and Target B, so none of the change came from it (read-only · $0).\n"
+            )
+        };
+        return Some((md, Vec::new()));
+    };
 
     let a_m = row
         .baseline_reporting
@@ -3086,7 +3323,11 @@ pub fn explain_comparison_mark(
             total_d_pct * 100.0
         ));
         if row.contrarian {
-            md.push_str("- **逆方向の動き:** ポートフォリオ全体が改善する一方で、この銘柄は悪化（相殺要因）しました。全体の改善を牽引したのは他銘柄です。\n");
+            md.push_str(&if total_d_pct > 0.0 {
+                format!("- **逆方向の動き:** ポートフォリオ全体が改善する一方で、`{}` は悪化（相殺要因）しました。全体の改善を牽引したのはほかの要因です。\n", row.label)
+            } else {
+                format!("- **逆方向の動き:** ポートフォリオ全体が悪化する一方で、`{}` は改善し、悪化の一部を相殺しました。全体の悪化を招いたのはほかの要因です。\n", row.label)
+            });
         }
     } else {
         md.push_str(&format!(
@@ -3105,8 +3346,13 @@ pub fn explain_comparison_mark(
         ));
         if row.contrarian {
             md.push_str(&format!(
-                "- **Contrarian Offset:** `{}` moved **opposite** to the overall portfolio change ({book_m}); it was an adverse offset rather than a driver of the improvement.\n",
-                row.label
+                "- **Contrarian Offset:** `{}` moved **opposite** to the overall portfolio change ({book_m}); it {}.\n",
+                row.label,
+                if total_d_pct > 0.0 {
+                    "was an adverse offset rather than a driver of the improvement"
+                } else {
+                    "improved and cushioned part of the decline rather than causing it"
+                }
             ));
         }
     }
@@ -3141,7 +3387,9 @@ pub fn explain_comparison_mark(
         },
     ];
 
-    if row.group_kind.starts_with("factor") {
+    // The two factor methods each reconcile on their own scale, so a conditional Shapley mark never
+    // lists direct contributions as its counterparts.
+    if row.group_kind == "factor_direct" {
         if let Some(ref fb) = cmp.factors_direct_breakdown {
             let others: Vec<&ComparisonBridgeRow> = fb
                 .all_rows
@@ -3411,6 +3659,82 @@ pub fn explain_comparison_mark(
     Some((md, facts))
 }
 
+/// Change per account, from each case's own positions and NAV. Markdown to append to an A -> B answer.
+pub fn describe_change_by_account(
+    baseline: &AnalysisRunRecord,
+    target: &AnalysisRunRecord,
+    cmp: &AnalysisComparisonResponse,
+    lang: &str,
+) -> String {
+    let ja = lang == "ja";
+    let ccy = &cmp.reporting_currency;
+    let same_scope = cmp.comparability.as_ref().is_some_and(|c| c.same_scope);
+    let (shares_a, shares_b, borrowed) = match (
+        account_shares_by_ticker(baseline),
+        account_shares_by_ticker(target),
+    ) {
+        (Some(a), Some(b)) => (a, b, false),
+        (Some(s), None) | (None, Some(s)) if same_scope => (s.clone(), s, true),
+        _ => {
+            return if ja {
+                "\n> *口座別集計不可:* このランはウェイト基準（単一・仮想構成比）のため、複数口座の保有明細データがありません。口座別に集計するには保存済みの複数口座ポートフォリオまたはグループを選択してください。\n"
+            } else {
+                "\n> *Account grouping unavailable:* This run is weights-only (`holdings_basis = hypothetical_weights`) with no recorded account-level positions. Select a saved multi-account portfolio or household group to break changes down by account.\n"
+            }
+            .to_string();
+        }
+    };
+    let Some(total_pct) = cmp.headline_delta_pct else {
+        return String::new();
+    };
+    let by_a = split_by_account(&run_map_f64(baseline, "by_ticker_total"), &shares_a, lang);
+    let by_b = split_by_account(&run_map_f64(target, "by_ticker_total"), &shares_b, lang);
+    let navs = run_nav_in_ccy(baseline, ccy).zip(run_nav_in_ccy(target, ccy));
+
+    let mut accounts: Vec<&String> = by_a.keys().chain(by_b.keys()).collect();
+    accounts.sort();
+    accounts.dedup();
+    let mut md = if ja {
+        "\n**口座別グループ集計:**\n"
+    } else {
+        "\n**Grouped by Account (from recorded multi-account positions):**\n"
+    }
+    .to_string();
+    let mut push = |label: &str, pct: f64, money: Option<f64>| {
+        let money = money
+            .map(|v| format!("**{}** ", format_signed_money(v, ccy)))
+            .unwrap_or_default();
+        md.push_str(&format!("- {label}: {money}({:+.4} pp)\n", pct * 100.0));
+    };
+    let (mut sum_pct, mut sum_money) = (0.0, 0.0);
+    for account in accounts {
+        let a = by_a.get(account).copied().unwrap_or(0.0);
+        let b = by_b.get(account).copied().unwrap_or(0.0);
+        let money = navs.map(|(nav_a, nav_b)| b * nav_b - a * nav_a);
+        sum_pct += b - a;
+        sum_money += money.unwrap_or(0.0);
+        push(&format!("`{account}`"), b - a, money);
+    }
+    let rest_pct = total_pct - sum_pct;
+    let rest_money = cmp.headline_delta_reporting.map(|t| t - sum_money);
+    if is_material_delta(rest_pct, rest_money, ccy) {
+        let label = if ja {
+            "口座に割り当てられない分（手数料・残差）"
+        } else {
+            "Not attributable to an account (fees, residual)"
+        };
+        push(label, rest_pct, rest_money);
+    }
+    if borrowed {
+        md.push_str(if ja {
+            "> *注:* 一方のケースは構成比のみで口座の明細がないため、もう一方のケースの口座別保有割合で按分しています。どの口座で売買するかは決めていません。\n"
+        } else {
+            "> *Note:* one case records weights only, so its changes are split using the other case's account shares of each holding. It does not say which account would trade.\n"
+        });
+    }
+    md
+}
+
 /// Explain a single run's ranked Top-N holdings + Other in the exact requested display currency
 /// (e.g. "元のケースで損失への寄与が最も大きい銘柄は？上位2銘柄とその他に分けて、シンガポールドルで教えて。").
 /// Never emits a spurious identity FX conversion note when `run.reporting_currency == ccy`.
@@ -3425,15 +3749,7 @@ pub fn explain_single_run_ranked(
     let total_pnl = run_total_pnl(run).unwrap_or(0.0);
     let by_tk = run_map_f64(run, "by_ticker_total");
     let mut items: Vec<(String, f64)> = by_tk.into_iter().collect();
-    match ranking_mode {
-        Some("helped_most") => {
-            items.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)))
-        }
-        Some("largest_loss") | Some("hurt_most") => {
-            items.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-        }
-        _ => items.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()).then_with(|| a.0.cmp(&b.0))),
-    }
+    rank_contributions(&mut items, ranking_mode, |i| i.1, |i| i.0.clone());
 
     let limit = top_n.max(1).min(items.len().max(1));
     let head = &items[..limit.min(items.len())];
@@ -3554,16 +3870,7 @@ pub fn explain_single_run_ranked(
         rows,
     }];
 
-    let chart = build_chart_spec_for_run(
-        run,
-        AnalysisChartType::PnlWaterfall,
-        Some(ccy),
-        Some(limit),
-        Some("holding"),
-        None,
-        lang,
-        &[],
-    );
+    let chart = build_ranked_holding_waterfall(run, ccy, limit, ranking_mode, lang);
 
     (md, facts, chart)
 }

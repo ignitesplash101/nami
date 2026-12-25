@@ -168,6 +168,27 @@ impl MeteredGeminiTransport {
         }
     }
 
+    /// Runs on its own task, so a caller that disconnects now cannot lose the booking.
+    async fn settle(&self, reserved: f64, actual: f64, tokens_in: u64, tokens_out: u64) {
+        let store = Arc::clone(&self.store);
+        let day = self.day.clone();
+        let booking = tokio::spawn(async move {
+            if let Err(err) = store
+                .settle_budget(&day, reserved, actual, tokens_in, tokens_out)
+                .await
+            {
+                tracing::error!(
+                    day = %day,
+                    reserved,
+                    actual,
+                    error = %err,
+                    "Failed to book LLM spend"
+                );
+            }
+        });
+        let _ = booking.await;
+    }
+
     fn release_run_count(&self) {
         let mut counted = self.run_counted.lock().unwrap_or_else(|e| e.into_inner());
         *counted = false;
@@ -274,10 +295,7 @@ impl GeminiTransport for MeteredGeminiTransport {
             Err(err) => {
                 cancel_guard.disarm();
                 // Conservative reconcile: book the estimate so failed calls still count.
-                let _ = self
-                    .store
-                    .settle_budget(&self.day, reserved_amt, self.estimate, 0, 0)
-                    .await;
+                self.settle(reserved_amt, self.estimate, 0, 0).await;
                 self.telemetry.record(0, 0, self.estimate);
                 return Err(err);
             }
@@ -286,10 +304,13 @@ impl GeminiTransport for MeteredGeminiTransport {
         cancel_guard.disarm();
         let tokens_in = response.usage.tokens_in;
         let tokens_out = response.usage.tokens_out;
-        let actual = cost_usd(tokens_in, tokens_out, &self.config);
-        let _ = self
-            .store
-            .settle_budget(&self.day, reserved_amt, actual, tokens_in, tokens_out)
+        // A reply without token counts was still billed, so book the estimate for it.
+        let actual = if tokens_in == 0 && tokens_out == 0 {
+            self.estimate
+        } else {
+            cost_usd(tokens_in, tokens_out, &self.config)
+        };
+        self.settle(reserved_amt, actual, tokens_in, tokens_out)
             .await;
         self.telemetry.record(tokens_in, tokens_out, actual);
         Ok(response)
@@ -339,10 +360,7 @@ impl GeminiTransport for MeteredGeminiTransport {
             Ok(resp) => resp,
             Err(err) => {
                 cancel_guard.disarm();
-                let _ = self
-                    .store
-                    .settle_budget(&self.day, reserved_amt, self.estimate, 0, 0)
-                    .await;
+                self.settle(reserved_amt, self.estimate, 0, 0).await;
                 self.telemetry.record(0, 0, self.estimate);
                 return Err(err);
             }
@@ -351,10 +369,13 @@ impl GeminiTransport for MeteredGeminiTransport {
         cancel_guard.disarm();
         let tokens_in = response.usage.tokens_in;
         let tokens_out = response.usage.tokens_out;
-        let actual = cost_usd(tokens_in, tokens_out, &self.config);
-        let _ = self
-            .store
-            .settle_budget(&self.day, reserved_amt, actual, tokens_in, tokens_out)
+        // A reply without token counts was still billed, so book the estimate for it.
+        let actual = if tokens_in == 0 && tokens_out == 0 {
+            self.estimate
+        } else {
+            cost_usd(tokens_in, tokens_out, &self.config)
+        };
+        self.settle(reserved_amt, actual, tokens_in, tokens_out)
             .await;
         self.telemetry.record(tokens_in, tokens_out, actual);
         Ok(response)
@@ -387,6 +408,7 @@ mod tests {
         fail_reserve: bool,
         fail_usage_daily: bool,
         settle_calls: Vec<(String, f64, f64, u64, u64)>,
+        settle_delay: std::time::Duration,
         increment_run_calls: u64,
     }
 
@@ -514,6 +536,8 @@ mod tests {
             tokens_in: u64,
             tokens_out: u64,
         ) -> Result<()> {
+            let delay = self.state.lock().unwrap().settle_delay;
+            tokio::time::sleep(delay).await;
             let mut st = self.state.lock().unwrap();
             st.settle_calls
                 .push((day.to_string(), reserved, actual, tokens_in, tokens_out));
@@ -842,5 +866,51 @@ mod tests {
             "cancelled call must release reserved budget, got {}",
             doc.reserved
         );
+    }
+
+    #[tokio::test]
+    async fn spend_is_booked_when_the_caller_leaves_during_settlement_or_no_tokens_are_reported() {
+        let metered = |store: &Arc<StubStore>, usage: UsageTokens| {
+            MeteredGeminiTransport::new(
+                Arc::new(StubTransport {
+                    result: Mutex::new(Ok(GenerateContentResponse {
+                        text: Some("ok".to_string()),
+                        usage,
+                        ..Default::default()
+                    })),
+                }),
+                store.clone(),
+                Config::default(),
+                Arc::new(RunTelemetry::new()),
+                Some(DAY.to_string()),
+            )
+        };
+        let used = UsageTokens {
+            tokens_in: 10_000,
+            tokens_out: 5_000,
+            thinking: 0,
+        };
+        let expected = cost_usd(10_000, 5_000, &Config::default());
+
+        let store = Arc::new(StubStore::new());
+        store.state.lock().unwrap().settle_delay = std::time::Duration::from_millis(40);
+        let call = metered(&store, used);
+        let req = dummy_req();
+        let left_early = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            call.generate_content(&req),
+        )
+        .await;
+        assert!(left_early.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let day = store.usage_daily(DAY).await.unwrap();
+        assert!(day.reserved.abs() < 1e-12, "{day:?}");
+        assert!((day.spent - expected).abs() < 1e-12, "{day:?}");
+
+        let store = Arc::new(StubStore::new());
+        let call = metered(&store, UsageTokens::default());
+        call.generate_content(&req).await.unwrap();
+        let day = store.usage_daily(DAY).await.unwrap();
+        assert!((day.spent - call.estimate()).abs() < 1e-12, "{day:?}");
     }
 }

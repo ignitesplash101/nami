@@ -10,6 +10,7 @@ export interface RunCompletionSignals {
   isScenarioArea: boolean;
   /** Pre-formatted headline P&L for the completion toast message. */
   headlinePnl: string;
+  t: (english: string) => string;
   pushToast: (toast: ToastInput) => void;
   goToScenarioArea: () => void;
   scrollToResults: () => void;
@@ -27,6 +28,7 @@ export function useRunCompletionSignals({
   runSerial,
   isScenarioArea,
   headlinePnl,
+  t,
   pushToast,
   goToScenarioArea,
   scrollToResults
@@ -39,6 +41,7 @@ export function useRunCompletionSignals({
   const latestRef = useRef({
     isScenarioArea,
     headlinePnl,
+    t,
     pushToast,
     goToScenarioArea,
     scrollToResults
@@ -46,6 +49,7 @@ export function useRunCompletionSignals({
   latestRef.current = {
     isScenarioArea,
     headlinePnl,
+    t,
     pushToast,
     goToScenarioArea,
     scrollToResults
@@ -59,6 +63,7 @@ export function useRunCompletionSignals({
     const {
       isScenarioArea: inScenarioArea,
       headlinePnl: pnl,
+      t: translate,
       pushToast: toast,
       goToScenarioArea: goToScenario,
       scrollToResults: scroll
@@ -70,8 +75,8 @@ export function useRunCompletionSignals({
       toast({
         variant: "success",
         silent: true,
-        message: `Scenario complete — ${pnl}`,
-        actionLabel: "View",
+        message: `${translate("Scenario complete")} — ${pnl}`,
+        actionLabel: translate("View"),
         onAction: goToScenario
       });
     }

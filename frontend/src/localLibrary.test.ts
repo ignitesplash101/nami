@@ -15,6 +15,26 @@ import {
 } from "./localLibrary";
 import type { ScenarioRunResponse } from "./types";
 
+function makeCheckpoint(label: string, weeks: number) {
+  const fit = { mahalanobis_distance: 1, dof: 3 };
+  return {
+    label,
+    horizon_weeks: weeks,
+    cumulative_pnl: -0.1,
+    leg_pnl: -0.1,
+    drawdown_from_peak: -0.1,
+    idio_band_1sigma: 0.01,
+    macro_implied_cumulative_pnl: -0.1,
+    override_delta_cumulative_pnl: 0,
+    periphery_cumulative_pnl: 0,
+    macro_implied_leg_pnl: -0.1,
+    override_delta_leg_pnl: 0,
+    periphery_leg_pnl: 0,
+    cumulative_plausibility: fit,
+    leg_plausibility: fit
+  };
+}
+
 function makeSampleEnvelope(overrides?: {
   text?: string;
   portfolioName?: string;
@@ -119,12 +139,13 @@ describe("localLibrary (browser storage)", () => {
       terminalPnl: -0.08,
       horizonLabels: ["1M", "3M", "1Y"],
       payload: {
-        checkpoints: [
-          { label: "1M", horizon_weeks: 4 },
-          { label: "3M", horizon_weeks: 13 },
-          { label: "1Y", horizon_weeks: 52 }
-        ],
-        summary: { trough_pnl: -0.14, terminal_pnl: -0.08 },
+        checkpoints: [makeCheckpoint("1M", 4), makeCheckpoint("3M", 13), makeCheckpoint("1Y", 52)],
+        summary: {
+          trough_pnl: -0.14,
+          trough_drawdown: -0.14,
+          trough_horizon: "3M",
+          terminal_pnl: -0.08
+        },
         citations: [
           { title: "Bad", url: "javascript:alert(1)" },
           { title: "Good", url: "https://example.com/boj" }
@@ -144,6 +165,15 @@ describe("localLibrary (browser storage)", () => {
     const counts = await importLocalScenariosJson(bundleJson);
     expect(counts.importedScenarios).toBe(1);
     expect(counts.importedHorizonPaths).toBe(1);
+    const [restored] = await listLocalScenarios();
+    expect([restored.id, restored.savedAt]).toEqual([rec.id, rec.savedAt]);
+    // Importing the same backup again adds nothing.
+    expect(await importLocalScenariosJson(bundleJson)).toEqual({
+      importedScenarios: 0,
+      importedHorizonPaths: 0,
+      skippedDuplicates: 2,
+      skippedNoRoom: 0
+    });
     expect((await listLocalScenarios())[0].name).toBe("Exportable Stress");
     expect((await listLocalHorizonPaths())[0].name).toBe("BoJ 1M-1Y Path");
 
@@ -172,6 +202,48 @@ describe("localLibrary (browser storage)", () => {
     expect(() => parseImportedScenariosJson(JSON.stringify({ hello: "world" }))).toThrow(
       /No valid nami scenario/i
     );
+  });
+
+  it("fills lists older saves lack, and rejects values that would break a screen", () => {
+    const load = (change: (result: Record<string, unknown>) => void) => {
+      const envelope = makeSampleEnvelope();
+      change(envelope.result as unknown as Record<string, unknown>);
+      return parseImportedScenariosJson(JSON.stringify(envelope)).scenarios[0].envelope.result;
+    };
+    const older = load((r) => {
+      delete r.adjustment_history;
+      delete (r.portfolio_pnl as Record<string, unknown>).by_ticker_total;
+    });
+    expect(older.adjustment_history).toEqual([]);
+    expect(older.portfolio_pnl.by_ticker_total).toEqual({});
+    for (const [key, bad] of [
+      ["analogs_selected", "none"],
+      ["factor_shocks", [{ factor: "SPY" }]],
+      ["portfolio_holdings", { SPY: "half" }],
+      ["narrative", 5]
+    ] as const) {
+      expect(() => load((r) => void (r[key] = bad)), key).toThrow(/No valid nami scenario/i);
+    }
+  });
+
+  it("never pushes out saved work to make room for an import", async () => {
+    await clearLocalLibrary();
+    for (let i = 0; i < 99; i += 1) {
+      await saveLocalScenario({ name: `Mine ${i}`, envelope: makeSampleEnvelope() });
+    }
+    const backup = [1, 2, 3].map((day) => ({
+      id: `loc_old_${day}`,
+      name: `Old ${day}`,
+      savedAt: `2026-01-0${day}T00:00:00Z`,
+      envelope: makeSampleEnvelope()
+    }));
+    const counts = await importLocalScenariosJson(JSON.stringify(backup));
+    expect([counts.importedScenarios, counts.skippedNoRoom]).toEqual([1, 2]);
+    const names = (await listLocalScenarios()).map((s) => s.name);
+    expect(names).toHaveLength(100);
+    expect(names).toContain("Mine 0");
+    expect(names).toContain("Old 3");
+    await clearLocalLibrary();
   });
 
   it("strips unsafe javascript: citation URLs and prototype pollution keys on import", () => {

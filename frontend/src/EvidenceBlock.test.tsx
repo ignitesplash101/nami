@@ -116,6 +116,31 @@ describe("EvidenceBlock", () => {
     expect(screen.getByText("19/26 factors")).toBeInTheDocument();
   });
 
+  it("describes a scaled ladder by its multipliers, not as an analog bound", () => {
+    render(
+      <EvidenceBlock
+        result={makeResult({
+          severity_ladder: {
+            worst_pnl: -0.12,
+            base_pnl: -0.08,
+            best_pnl: -0.044,
+            n_banded: 3,
+            n_held: 1,
+            mild_scale: 0.55,
+            severe_scale: 1.5
+          }
+        })}
+        analogEvents={EVENTS}
+        showDollars={false}
+        nav={null}
+        currency="USD"
+      />
+    );
+    expect(screen.getByText("0.55× to 1.50×")).toBeInTheDocument();
+    expect(screen.getByText(/not how likely it is/)).toBeInTheDocument();
+    expect(screen.queryByText(/Envelope bounds/)).toBeNull();
+  });
+
   it("renders partial layers on older payloads and drops their caption clauses", () => {
     render(
       <EvidenceBlock

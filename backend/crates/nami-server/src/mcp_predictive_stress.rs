@@ -255,6 +255,10 @@ pub async fn dispatch_predictive_stress_tool(
     if let Err(err) = predictive_stress_service::require_feature_enabled(state) {
         return api_err_to_mcp(err);
     }
+    // Checked here because the typed parser reports a bad date without naming the field.
+    if let Err(msg) = crate::mcp::opt_date(args, "as_of_date") {
+        return tool_err(msg);
+    }
     let owner_id = owner_id_for_mcp_caller(caller);
     let args_val = Value::Object(args.clone());
 

@@ -259,8 +259,8 @@ export const ScenarioPanel = memo(function ScenarioPanel({
                     : "Fixed-shock replay ($0 · No AI)",
                 title:
                   lang === "ja"
-                    ? "サーバー側でAI呼び出しを完全に遮断し、キャッシュ済みまたは過去類似イベント中央値の固定ショックで試算します"
-                    : "Server-guaranteed zero AI calls: replays cached macro shocks or vintage-filtered historical analog medians"
+                    ? "サーバー側でAI呼び出しを完全に遮断し、キャッシュ済みまたは過去類似イベントに基づく固定ショックで試算します"
+                    : "Server-guaranteed zero AI calls: replays cached macro shocks or shocks from vintage-filtered historical analogs"
               }
             ]}
           />

@@ -12,15 +12,16 @@
 //! - Zero raw financial details, labels, or transaction descriptions ever enter logs.
 //! - Zero proprietary third-party vendor names in any code, copy, or schema.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use indexmap::IndexMap;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use nami_core::calendar::latest_market_date;
@@ -49,16 +50,22 @@ use nami_core::wealth::{
     AssetClass, HouseholdOptimizerConstraints, LiquidityTier, ShareRoundingMode,
     UnifiedPortfolioSelector,
 };
+use nami_data::personal_wealth_store::parse_and_validate_restore_bundle;
 use nami_data::validate_document_id;
 use nami_math::personal_wealth::{
     analyze_cashflows, compare_plans, compute_household_balance_sheet, compute_liquidity_runway,
     compute_wealth_history_and_waterfall, compute_wealth_insights, evaluate_goals,
-    run_deterministic_projection, run_household_stress, run_long_horizon_monte_carlo,
-    BalanceSheetInput, LinkedPortfolioItem,
+    mark_unresolved_sources, run_deterministic_projection, run_household_stress,
+    run_long_horizon_monte_carlo, BalanceSheetInput, LinkedPortfolioItem,
 };
 
 use crate::context::RequestContext;
 use crate::errors::{map_store_error, ApiError};
+use crate::personal_wealth_import::{
+    classify_account_kind, classify_cashflow, detect_delimiter, infer_day_order,
+    infer_decimal_mark, parse_amount, parse_currency_cell, parse_date_cell, parse_delimited,
+    parse_month_cell, CurrencyHint, DayOrder, DecimalMark, ParsedAmount,
+};
 use crate::state::AppState;
 use crate::wealth_service;
 
@@ -66,6 +73,10 @@ pub const DEFAULT_PW_OWNER_ID: &str = "admin";
 pub const DEFAULT_PW_HOUSEHOLD_ID: &str = "default";
 const DEFAULT_STALE_DAYS: i64 = 30;
 const MAX_RUNTIME_JOBS: usize = 256;
+/// List limit for records that feed a calculation: a silent cut-off would make every total wrong.
+const ALL_RECORDS: usize = usize::MAX;
+/// Largest preview that still fits one stored document once it is encrypted and encoded.
+const MAX_IMPORT_PREVIEW_BYTES: usize = 670_000;
 
 /// Server-derived authorization scope for every Personal Wealth operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,80 +350,111 @@ pub struct UpdateHouseholdInput {
     pub expected_revision: Option<u64>,
 }
 
+const HOUSEHOLD_WRITE_ATTEMPTS: u32 = 5;
+
+/// Read, change and write the household settings. The write only succeeds on the revision that
+/// was read; without a caller-supplied revision a lost race is repeated on the fresh record, so
+/// two simultaneous changes never overwrite each other.
+async fn change_household_config(
+    state: &AppState,
+    scope: &PrincipalScope,
+    expected_revision: Option<u64>,
+    change: impl Fn(&mut HouseholdConfigRecord) -> Result<(), ApiError>,
+) -> Result<HouseholdConfigRecord, ApiError> {
+    let mut attempt = 1;
+    loop {
+        let mut cfg = load_household_config(state, scope).await?;
+        change(&mut cfg)?;
+        cfg.owner_id = scope.owner_id.clone();
+        cfg.household_id = scope.household_id.clone();
+        cfg.updated_at = Utc::now();
+        let val = serde_json::to_value(&cfg)
+            .map_err(|e| ApiError::internal(format!("Failed to serialize household: {e}")))?;
+        let written = state
+            .store
+            .pw_upsert_doc(
+                PersonalWealthCollection::Households,
+                &scope.household_id,
+                &scope.owner_id,
+                &scope.household_id,
+                Some(expected_revision.unwrap_or(cfg.revision)),
+                &val,
+            )
+            .await;
+        match written {
+            Ok(revision) => {
+                cfg.revision = revision;
+                return Ok(cfg);
+            }
+            Err(NamiError::Conflict(_))
+                if expected_revision.is_none() && attempt < HOUSEHOLD_WRITE_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            Err(e) => return Err(map_store_error(e)),
+        }
+    }
+}
+
 pub async fn update_household_config(
     state: &AppState,
     scope: &PrincipalScope,
     input: &UpdateHouseholdInput,
     ctx: Option<&RequestContext>,
 ) -> Result<HouseholdConfigRecord, ApiError> {
-    let mut cfg = load_household_config(state, scope).await?;
-    if let Some(ref name) = input.name {
-        let clean = sanitize_text(name, "name")?;
-        if clean.is_empty() {
-            return Err(ApiError::unprocessable("Household name cannot be empty."));
-        }
-        cfg.name = clean;
-    }
-    if let Some(ref ccy) = input.base_reporting_currency {
-        cfg.base_reporting_currency =
-            normalize_currency(ccy).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    }
-    if let Some(ref members) = input.members {
-        cfg.members = members.clone();
-    }
-    if let Some(ref pids) = input.linked_portfolio_ids {
-        for id in pids {
-            validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-        }
-        cfg.linked_portfolio_ids = pids.clone();
-    }
-    if let Some(ref gids) = input.linked_group_ids {
-        for id in gids {
-            validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-        }
-        cfg.linked_group_ids = gids.clone();
-    }
-    if let Some(ref filters) = input.linked_tag_filters {
-        cfg.linked_tag_filters = filters.clone();
-    }
-    if let Some(ref fx) = input.manual_fx_per_usd {
-        let mut clean_fx = IndexMap::new();
-        for (k, &v) in fx {
-            let norm = normalize_currency(k).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-            if !v.is_finite() || v <= 0.0 {
-                return Err(ApiError::unprocessable(format!(
-                    "FX rate for {norm} must be positive and finite."
-                )));
+    let cfg = change_household_config(state, scope, input.expected_revision, |cfg| {
+        if let Some(ref name) = input.name {
+            let clean = sanitize_text(name, "name")?;
+            if clean.is_empty() {
+                return Err(ApiError::unprocessable("Household name cannot be empty."));
             }
-            clean_fx.insert(norm, v);
+            cfg.name = clean;
         }
-        cfg.manual_fx_per_usd = clean_fx;
-    }
-    if input.fx_as_of_date.is_some() {
-        cfg.fx_as_of_date = input.fx_as_of_date;
-    }
-    if let Some(ref assump) = input.default_assumptions {
-        cfg.default_assumptions = assump.clone();
-    }
-    cfg.owner_id = scope.owner_id.clone();
-    cfg.household_id = scope.household_id.clone();
-    cfg.updated_at = Utc::now();
-
-    let val = serde_json::to_value(&cfg)
-        .map_err(|e| ApiError::internal(format!("Failed to serialize household config: {e}")))?;
-    let new_rev = state
-        .store
-        .pw_upsert_doc(
-            PersonalWealthCollection::Households,
-            &scope.household_id,
-            &scope.owner_id,
-            &scope.household_id,
-            input.expected_revision,
-            &val,
-        )
-        .await
-        .map_err(map_store_error)?;
-    cfg.revision = new_rev;
+        if let Some(ref ccy) = input.base_reporting_currency {
+            cfg.base_reporting_currency =
+                normalize_currency(ccy).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+        }
+        if let Some(ref members) = input.members {
+            cfg.members = members.clone();
+        }
+        if let Some(ref pids) = input.linked_portfolio_ids {
+            for id in pids {
+                validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+            }
+            cfg.linked_portfolio_ids = pids.clone();
+        }
+        if let Some(ref gids) = input.linked_group_ids {
+            for id in gids {
+                validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+            }
+            cfg.linked_group_ids = gids.clone();
+        }
+        if let Some(ref filters) = input.linked_tag_filters {
+            cfg.linked_tag_filters = filters.clone();
+        }
+        if let Some(ref fx) = input.manual_fx_per_usd {
+            let mut clean_fx = IndexMap::new();
+            for (k, &v) in fx {
+                let norm =
+                    normalize_currency(k).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(ApiError::unprocessable(format!(
+                        "FX rate for {norm} must be positive and finite."
+                    )));
+                }
+                clean_fx.insert(norm, v);
+            }
+            cfg.manual_fx_per_usd = clean_fx;
+        }
+        if input.fx_as_of_date.is_some() {
+            cfg.fx_as_of_date = input.fx_as_of_date;
+        }
+        if let Some(ref assump) = input.default_assumptions {
+            cfg.default_assumptions = assump.clone();
+        }
+        Ok(())
+    })
+    .await?;
     state
         .audit(
             "personal_wealth.household.update",
@@ -477,6 +519,15 @@ fn map_liquidity_tier(lt: LiquidityTier) -> WealthLiquidityTier {
     }
 }
 
+/// Positions of the linked portfolios. `unresolved` counts links that could not be read; their
+/// value is missing from every total.
+#[derive(Debug, Default)]
+pub struct LinkedHoldings {
+    pub items: Vec<LinkedPortfolioItem>,
+    pub warnings: Vec<String>,
+    pub unresolved: usize,
+}
+
 /// Small typed adapter bridging `wealth_service::evaluate_selector_mtm` into
 /// `nami-math::personal_wealth::LinkedPortfolioItem` without duplicating valuation logic.
 pub async fn gather_linked_portfolio_items(
@@ -484,9 +535,10 @@ pub async fn gather_linked_portfolio_items(
     household: &HouseholdConfigRecord,
     as_of_date: NaiveDate,
     reporting_currency: &str,
-) -> (Vec<LinkedPortfolioItem>, Vec<String>) {
+) -> LinkedHoldings {
     let mut items = Vec::new();
     let mut warnings = Vec::new();
+    let mut unresolved = 0_usize;
     let mut selectors: Vec<UnifiedPortfolioSelector> = Vec::new();
 
     if !household.linked_portfolio_ids.is_empty() {
@@ -517,15 +569,16 @@ pub async fn gather_linked_portfolio_items(
         });
     }
 
-    for sel in selectors {
-        let mut fx_overrides: HashMap<String, f64> = HashMap::new();
-        for (c, &per_usd) in &household.manual_fx_per_usd {
-            if per_usd > 0.0 {
-                // `evaluate_selector_mtm` expects USD per 1 unit of currency
-                fx_overrides.insert(c.clone(), 1.0 / per_usd);
-            }
-        }
-        match wealth_service::evaluate_selector_mtm(state, &sel, fx_overrides).await {
+    // `evaluate_selector_mtm` expects USD per 1 unit of currency
+    let fx_overrides: HashMap<String, f64> = household
+        .manual_fx_per_usd
+        .iter()
+        .filter(|(_, per_usd)| **per_usd > 0.0)
+        .map(|(c, per_usd)| (c.clone(), 1.0 / per_usd))
+        .collect();
+    let mut queue: VecDeque<UnifiedPortfolioSelector> = selectors.into();
+    while let Some(sel) = queue.pop_front() {
+        match wealth_service::evaluate_selector_mtm(state, &sel, fx_overrides.clone()).await {
             Ok((_resolved, val)) => {
                 if let Some(ref manifest) = val.run_manifest {
                     for mark in &manifest.affected_instruments {
@@ -615,10 +668,48 @@ pub async fn gather_linked_portfolio_items(
                     });
                 }
             }
+            // One unreadable portfolio must not hide the others. Those are valued together again,
+            // because holdings they share count once only within one valuation.
+            Err(_) if sel.portfolio_ids.len() > 1 => {
+                let mut readable = Vec::new();
+                let mut unreadable = Vec::new();
+                for id in &sel.portfolio_ids {
+                    let alone = UnifiedPortfolioSelector {
+                        portfolio_ids: vec![id.clone()],
+                        ..sel.clone()
+                    };
+                    let value =
+                        wealth_service::evaluate_selector_mtm(state, &alone, fx_overrides.clone());
+                    if value.await.is_ok() {
+                        readable.push(id.clone());
+                    } else {
+                        unreadable.push(alone);
+                    }
+                }
+                if unreadable.is_empty() {
+                    queue.extend(readable.into_iter().map(|id| UnifiedPortfolioSelector {
+                        portfolio_ids: vec![id],
+                        ..sel.clone()
+                    }));
+                } else {
+                    queue.extend(unreadable);
+                    if !readable.is_empty() {
+                        queue.push_back(UnifiedPortfolioSelector {
+                            portfolio_ids: readable,
+                            ..sel
+                        });
+                    }
+                }
+            }
             Err(err) => {
+                unresolved += 1;
+                let link = match (&sel.group_id, sel.portfolio_ids.first()) {
+                    (Some(group), _) => format!("group '{group}'"),
+                    (None, Some(id)) => format!("portfolio '{id}'"),
+                    (None, None) => "tag filter".to_string(),
+                };
                 warnings.push(format!(
-                    "Linked portfolio selector degraded ({}): {}",
-                    err.status.as_u16(),
+                    "Linked {link} could not be read, so its value is missing from these totals: {}",
                     err.body
                         .get("detail")
                         .and_then(Value::as_str)
@@ -628,7 +719,11 @@ pub async fn gather_linked_portfolio_items(
         }
     }
 
-    (items, warnings)
+    LinkedHoldings {
+        items,
+        warnings,
+        unresolved,
+    }
 }
 
 // ============================================================================
@@ -645,7 +740,7 @@ async fn load_accounts(
             PersonalWealthCollection::Accounts,
             &scope.owner_id,
             &scope.household_id,
-            2_000,
+            ALL_RECORDS,
         )
         .await
         .map_err(map_store_error)?;
@@ -669,7 +764,7 @@ async fn load_snapshots(
             PersonalWealthCollection::Snapshots,
             &scope.owner_id,
             &scope.household_id,
-            2_000,
+            ALL_RECORDS,
         )
         .await
         .map_err(map_store_error)?;
@@ -701,7 +796,7 @@ async fn load_cashflow_bundle(
             PersonalWealthCollection::Cashflows,
             &scope.owner_id,
             &scope.household_id,
-            2_000,
+            ALL_RECORDS,
         )
         .await
         .map_err(map_store_error)?;
@@ -745,7 +840,7 @@ async fn load_goals(
             PersonalWealthCollection::Goals,
             &scope.owner_id,
             &scope.household_id,
-            500,
+            ALL_RECORDS,
         )
         .await
         .map_err(map_store_error)?;
@@ -769,7 +864,7 @@ async fn load_plans(
             PersonalWealthCollection::Plans,
             &scope.owner_id,
             &scope.household_id,
-            500,
+            ALL_RECORDS,
         )
         .await
         .map_err(map_store_error)?;
@@ -806,6 +901,158 @@ async fn load_runs(
         out.push(rec);
     }
     Ok(out)
+}
+
+// ============================================================================
+// Create-or-update requests
+// ============================================================================
+
+/// Fields of a saved record that only the server sets; all others are also input fields.
+const SERVER_MANAGED_FIELDS: [&str; 12] = [
+    "record_type",
+    "owner_id",
+    "household_id",
+    "version",
+    "linked_expense_entry_id",
+    "dedup_key",
+    "source_label",
+    "archived",
+    "schema_version",
+    "revision",
+    "created_at",
+    "updated_at",
+];
+
+struct UpsertRequest<I, R> {
+    doc_id: String,
+    input: I,
+    saved: Option<R>,
+    revision: u64,
+    created_at: DateTime<Utc>,
+}
+
+/// Which record an upsert addresses: collection, id field, id prefix for new records, and the
+/// `record_type` tag where several kinds share one collection.
+struct UpsertTarget {
+    collection: PersonalWealthCollection,
+    id_field: &'static str,
+    id_prefix: &'static str,
+    record_type: Option<&'static str>,
+}
+
+/// Read a create-or-update request. When the record already exists, fields the caller left out
+/// keep their saved value and an explicit null clears them. `refresh` drops saved fields that
+/// the supplied ones make outdated.
+async fn read_upsert<I: DeserializeOwned, R: DeserializeOwned>(
+    state: &AppState,
+    scope: &PrincipalScope,
+    target: UpsertTarget,
+    payload: &Value,
+    refresh: fn(&mut Map<String, Value>, &Map<String, Value>),
+) -> Result<UpsertRequest<I, R>, ApiError> {
+    let supplied = payload
+        .as_object()
+        .ok_or_else(|| ApiError::unprocessable("Expected a JSON object."))?;
+    let requested_id = supplied
+        .get(target.id_field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let saved_doc = match requested_id {
+        Some(id) => {
+            validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+            state
+                .store
+                .pw_get_doc(target.collection, id, &scope.owner_id, &scope.household_id)
+                .await
+                .map_err(map_store_error)?
+        }
+        None => None,
+    };
+    let doc_id = requested_id.map_or_else(|| new_pw_id(target.id_prefix), str::to_string);
+
+    let mut fields = Map::new();
+    if let Some(ref doc) = saved_doc {
+        let saved = doc.payload.as_object().cloned().unwrap_or_default();
+        if saved.get("record_type").and_then(Value::as_str) != target.record_type {
+            return Err(ApiError::conflict(format!(
+                "'{doc_id}' is already used by another kind of record."
+            )));
+        }
+        fields = saved;
+        for managed in SERVER_MANAGED_FIELDS {
+            fields.remove(managed);
+        }
+        refresh(&mut fields, supplied);
+    }
+    fields.extend(supplied.clone());
+    let input = serde_json::from_value(Value::Object(fields))
+        .map_err(|e| ApiError::unprocessable(format!("Invalid request: {e}")))?;
+    let revision = saved_doc.as_ref().map_or(0, |d| d.revision);
+    let created_at = saved_doc.as_ref().map_or_else(Utc::now, |d| {
+        serde_json::from_value(d.payload["created_at"].clone()).unwrap_or(d.created_at)
+    });
+    let saved = saved_doc
+        .map(|d| serde_json::from_value(d.payload))
+        .transpose()
+        .map_err(|e| ApiError::internal(format!("Corrupt record '{doc_id}': {e}")))?;
+    Ok(UpsertRequest {
+        doc_id,
+        input,
+        saved,
+        revision,
+        created_at,
+    })
+}
+
+fn keep_saved_fields(_saved: &mut Map<String, Value>, _supplied: &Map<String, Value>) {}
+
+/// A changed account kind re-derives the settings that follow from it, and a newly stated value
+/// replaces the previous one as a whole instead of being mixed with the old price or date.
+fn refresh_account_fields(saved: &mut Map<String, Value>, supplied: &Map<String, Value>) {
+    let given = |field: &str| supplied.get(field).is_some_and(|v| !v.is_null());
+    if given("account_kind") && supplied.get("account_kind") != saved.get("account_kind") {
+        for derived in [
+            "is_liability",
+            "is_future_commitment",
+            "quote_basis",
+            "liquidity_tier",
+            "risk_modeled",
+        ] {
+            saved.remove(derived);
+        }
+    }
+    let (value, units, price) = (given("reported_value"), given("units"), given("unit_price"));
+    if value && !units && !price {
+        saved.remove("unit_price");
+    }
+    let has = |field: &str| {
+        supplied
+            .get(field)
+            .or(saved.get(field))
+            .is_some_and(|v| !v.is_null())
+    };
+    if !value && (units || price) && has("units") && has("unit_price") {
+        saved.remove("reported_value");
+    }
+    if value || units || price {
+        let dated = saved
+            .get("valuation_as_of")
+            .and_then(Value::as_str)
+            .and_then(|d| d.parse::<NaiveDate>().ok());
+        if let Some(date) = dated {
+            saved.insert(
+                "valuation_as_of".to_string(),
+                json!(date.max(latest_market_date())),
+            );
+        }
+    }
+}
+
+fn refresh_entry_fields(saved: &mut Map<String, Value>, supplied: &Map<String, Value>) {
+    if supplied.contains_key("date") {
+        saved.remove("period_month");
+    }
 }
 
 // ============================================================================
@@ -911,9 +1158,23 @@ pub async fn get_account(
 pub async fn upsert_account(
     state: &AppState,
     scope: &PrincipalScope,
-    input: &UpsertAccountInput,
+    payload: &Value,
     ctx: Option<&RequestContext>,
 ) -> Result<WealthAccountRecord, ApiError> {
+    let request = read_upsert::<UpsertAccountInput, WealthAccountRecord>(
+        state,
+        scope,
+        UpsertTarget {
+            collection: PersonalWealthCollection::Accounts,
+            id_field: "account_id",
+            id_prefix: "pwa",
+            record_type: None,
+        },
+        payload,
+        refresh_account_fields,
+    )
+    .await?;
+    let input = &request.input;
     let clean_name = sanitize_text(&input.name, "name")?;
     if clean_name.is_empty() {
         return Err(ApiError::unprocessable("Account name cannot be empty."));
@@ -921,31 +1182,8 @@ pub async fn upsert_account(
     let currency = normalize_currency(input.currency.as_deref().unwrap_or("JPY"))
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
 
-    let account_id = match input
-        .account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(id) => {
-            validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-            id.to_string()
-        }
-        None => new_pw_id("pwa"),
-    };
-
-    let existing = state
-        .store
-        .pw_get_doc(
-            PersonalWealthCollection::Accounts,
-            &account_id,
-            &scope.owner_id,
-            &scope.household_id,
-        )
-        .await
-        .map_err(map_store_error)?;
+    let account_id = request.doc_id.clone();
     let now = Utc::now();
-    let created_at = existing.as_ref().map(|d| d.created_at).unwrap_or(now);
 
     let is_liab = input
         .is_liability
@@ -1016,10 +1254,10 @@ pub async fn upsert_account(
             }),
         tags: input.tags.clone(),
         notes: input.notes.clone(),
-        archived: false,
+        archived: request.saved.as_ref().is_some_and(|a| a.archived),
         schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
         revision: 1,
-        created_at,
+        created_at: request.created_at,
         updated_at: now,
     };
 
@@ -1032,7 +1270,7 @@ pub async fn upsert_account(
             &account_id,
             &scope.owner_id,
             &scope.household_id,
-            input.expected_revision,
+            Some(input.expected_revision.unwrap_or(request.revision)),
             &val,
         )
         .await
@@ -1070,7 +1308,7 @@ pub async fn set_account_archived(
             account_id,
             &scope.owner_id,
             &scope.household_id,
-            expected_revision,
+            Some(expected_revision.unwrap_or(rec.revision)),
             &val,
         )
         .await
@@ -1105,6 +1343,19 @@ pub async fn delete_account(
             "Permanent deletion requires explicit confirm=true.",
         ));
     }
+    // Dated balances outlive the account record and would keep counting in every total.
+    let dated_balances = load_snapshots(state, scope)
+        .await?
+        .iter()
+        .filter(|s| !s.archived)
+        .flat_map(|s| &s.items)
+        .filter(|i| i.account_id.as_deref() == Some(account_id))
+        .count();
+    if dated_balances > 0 {
+        return Err(ApiError::conflict(format!(
+            "This account has {dated_balances} dated balance(s) in imported snapshots, which would stay in your totals. Archive the account instead: that removes them too."
+        )));
+    }
     let deleted = state
         .store
         .pw_delete_doc(
@@ -1134,22 +1385,9 @@ async fn bump_household_revision(
     state: &AppState,
     scope: &PrincipalScope,
 ) -> Result<u64, ApiError> {
-    let mut cfg = load_household_config(state, scope).await?;
-    cfg.updated_at = Utc::now();
-    let val = serde_json::to_value(&cfg)
-        .map_err(|e| ApiError::internal(format!("Failed to serialize household: {e}")))?;
-    state
-        .store
-        .pw_upsert_doc(
-            PersonalWealthCollection::Households,
-            &scope.household_id,
-            &scope.owner_id,
-            &scope.household_id,
-            None,
-            &val,
-        )
+    change_household_config(state, scope, None, |_| Ok(()))
         .await
-        .map_err(map_store_error)
+        .map(|cfg| cfg.revision)
 }
 
 // ============================================================================
@@ -1384,6 +1622,9 @@ pub struct ImportPreviewInput {
     pub structured_rows: Option<Vec<Value>>,
     #[serde(default)]
     pub allow_removals_proposal: bool,
+    /// Import rows that look like transactions already saved from another statement.
+    #[serde(default)]
+    pub include_probable_duplicates: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1415,44 +1656,6 @@ pub struct ImportApplyResponse {
     pub summary: String,
 }
 
-fn split_delimited_line(line: &str, delim: char) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            if in_quotes && chars.peek() == Some(&'"') {
-                cur.push('"');
-                chars.next();
-            } else {
-                in_quotes = !in_quotes;
-            }
-        } else if ch == delim && !in_quotes {
-            fields.push(cur.trim().to_string());
-            cur.clear();
-        } else {
-            cur.push(ch);
-        }
-    }
-    fields.push(cur.trim().to_string());
-    fields
-}
-
-fn parse_number_cell(raw: &str) -> Option<f64> {
-    let cleaned: String = raw
-        .trim()
-        .replace([',', '¥', '$', '€', '£', ' '], "")
-        .replace("SGD", "")
-        .replace("HKD", "")
-        .replace("JPY", "")
-        .replace("USD", "");
-    if cleaned.is_empty() || cleaned == "-" || cleaned.eq_ignore_ascii_case("n/a") {
-        return None;
-    }
-    cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
-}
-
 fn looks_like_aggregate_label(label: &str) -> bool {
     let low = label.trim().to_ascii_lowercase();
     low.contains("total")
@@ -1464,105 +1667,42 @@ fn looks_like_aggregate_label(label: &str) -> bool {
         || label.contains("総資産")
 }
 
-fn infer_account_kind_from_category(cat: &str, reported: Option<f64>) -> WealthAccountKind {
-    let low = cat.to_ascii_lowercase();
-    if low.contains("card") || cat.contains("カード") {
-        WealthAccountKind::CreditCard
-    } else if low.contains("mortgage") || low.contains("loan") || cat.contains("ローン") {
-        WealthAccountKind::Mortgage
-    } else if low.contains("pension")
-        || low.contains("ideco")
-        || low.contains("dc")
-        || cat.contains("年金")
-    {
-        WealthAccountKind::Pension
-    } else if low.contains("property") || low.contains("real estate") || cat.contains("不動産") {
-        WealthAccountKind::Property
-    } else if low.contains("crypto") || low.contains("digital") || cat.contains("暗号") {
-        WealthAccountKind::DigitalAsset
-    } else if low.contains("mmf") || low.contains("money market") {
-        WealthAccountKind::ForeignMmf
-    } else if low.contains("mutual") || low.contains("trust") || cat.contains("投資信託") {
-        WealthAccountKind::MutualFundPer10k
-    } else if low.contains("equity")
-        || low.contains("stock")
-        || low.contains("etf")
-        || cat.contains("株式")
-    {
-        WealthAccountKind::Equity
-    } else if low.contains("commitment") || low.contains("future") {
-        WealthAccountKind::FutureCommitment
-    } else if low.contains("brokerage") || cat.contains("証券") {
-        WealthAccountKind::BrokerageInvestment
-    } else if low.contains("bank")
-        || low.contains("cash")
-        || low.contains("deposit")
-        || cat.contains("預金")
-    {
-        WealthAccountKind::BankCash
-    } else if reported.is_some_and(|v| v < 0.0) {
-        WealthAccountKind::ManualLiability
-    } else {
-        WealthAccountKind::ManualAsset
+/// One import row and the 1-based line (or array position) it came from.
+struct ImportRow {
+    line: usize,
+    cells: IndexMap<String, String>,
+    /// The row has more filled cells than the header has columns.
+    overflow: bool,
+}
+
+/// A row that cannot be imported: the issue code and the explanation shown to the user.
+type RowError = (&'static str, String);
+
+fn row_issue(
+    line: usize,
+    severity: &str,
+    code: &str,
+    message: impl Into<String>,
+) -> ImportRowIssue {
+    ImportRowIssue {
+        row_number: line,
+        severity: severity.into(),
+        code: code.into(),
+        message: message.into(),
     }
 }
 
-fn infer_cashflow_kind(raw_kind: &str, cat: &str, amount_signed: f64) -> CashflowKind {
-    let low = format!(
-        "{} {}",
-        raw_kind.to_ascii_lowercase(),
-        cat.to_ascii_lowercase()
-    );
-    if low.contains("card_settlement")
-        || low.contains("card settlement")
-        || low.contains("card_repayment")
-    {
-        CashflowKind::CardSettlement
-    } else if low.contains("card_purchase") || low.contains("card purchase") {
-        CashflowKind::CardPurchase
-    } else if low.contains("internal_transfer") || low.contains("transfer") || cat.contains("振替")
-    {
-        CashflowKind::InternalTransfer
-    } else if low.contains("owner_distribution") || low.contains("distribution") {
-        CashflowKind::OwnerDistribution
-    } else if low.contains("gross_business_revenue")
-        || low.contains("revenue")
-        || low.contains("sales")
-    {
-        CashflowKind::GrossBusinessRevenue
-    } else if low.contains("business_tax") {
-        CashflowKind::BusinessTax
-    } else if low.contains("business_expense") {
-        CashflowKind::BusinessExpense
-    } else if low.contains("loan_interest")
-        || low.contains("mortgage_interest")
-        || low.contains("interest")
-    {
-        CashflowKind::LoanInterest
-    } else if low.contains("loan_principal") || low.contains("principal") {
-        CashflowKind::LoanPrincipal
-    } else if low.contains("reimbursement") || low.contains("refund") {
-        CashflowKind::Reimbursement
-    } else if low.contains("exceptional") || low.contains("one_off") {
-        CashflowKind::ExceptionalCost
-    } else if low.contains("income")
-        || low.contains("salary")
-        || low.contains("take_home")
-        || amount_signed > 0.0 && raw_kind.is_empty() && low.contains("payroll")
-    {
-        CashflowKind::TakeHomeIncome
-    } else if low.contains("tax") {
-        CashflowKind::TaxPayment
-    } else if low.contains("fee") {
-        CashflowKind::Fee
-    } else {
-        CashflowKind::Expense
-    }
+fn too_many_rows() -> ApiError {
+    ApiError::too_large(format!(
+        "One import can hold at most {MAX_IMPORT_ROWS} rows. Split the file, for example by month, and import the parts one after another."
+    ))
 }
 
-fn rows_from_input(
-    input: &ImportPreviewInput,
-) -> Result<(Vec<IndexMap<String, String>>, String), ApiError> {
+fn normalize_header(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace([' ', '-'], "_")
+}
+
+fn rows_from_input(input: &ImportPreviewInput) -> Result<(Vec<ImportRow>, String), ApiError> {
     if let Some(ref raw) = input.raw_text {
         if raw.len() > MAX_IMPORT_BYTES {
             return Err(ApiError::too_large(format!(
@@ -1570,12 +1710,15 @@ fn rows_from_input(
                 MAX_IMPORT_BYTES
             )));
         }
-        let cleaned = raw.trim_start_matches('\u{feff}').trim();
-        if cleaned.is_empty() {
+        let cleaned = raw
+            .trim_start_matches('\u{feff}')
+            .trim_start_matches(['\r', '\n'])
+            .trim_end();
+        if cleaned.trim().is_empty() {
             return Err(ApiError::unprocessable("Import raw_text cannot be empty."));
         }
         // Try structured JSON first if it starts with '[' or '{'
-        if cleaned.starts_with('[') || cleaned.starts_with('{') {
+        if cleaned.trim_start().starts_with(['[', '{']) {
             let parsed: Value = serde_json::from_str(cleaned)
                 .map_err(|e| ApiError::unprocessable(format!("Invalid import JSON: {e}")))?;
             let arr = match parsed {
@@ -1595,39 +1738,30 @@ fn rows_from_input(
             return normalize_json_rows(&arr);
         }
 
-        let lines: Vec<&str> = cleaned
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.len() < 2 {
+        let delim = detect_delimiter(cleaned.lines().next().unwrap_or_default());
+        let mut records = parse_delimited(cleaned, delim)
+            .map_err(ApiError::unprocessable)?
+            .into_iter();
+        let headers: Vec<String> = records
+            .next()
+            .map(|r| r.cells.iter().map(|h| normalize_header(h)).collect())
+            .unwrap_or_default();
+        if records.len() == 0 {
             return Err(ApiError::unprocessable(
                 "CSV/TSV import requires a header row and at least one data row.",
             ));
         }
-        if lines.len() - 1 > MAX_IMPORT_ROWS {
-            return Err(ApiError::too_large(format!(
-                "Import exceeds maximum row limit of {MAX_IMPORT_ROWS}."
-            )));
+        if records.len() > MAX_IMPORT_ROWS {
+            return Err(too_many_rows());
         }
-        let delim = if input.source_kind == ImportSourceKind::Tsv || lines[0].contains('\t') {
-            '\t'
-        } else {
-            ','
-        };
-        let headers: Vec<String> = split_delimited_line(lines[0], delim)
-            .into_iter()
-            .map(|h| h.trim().to_ascii_lowercase().replace([' ', '-'], "_"))
-            .collect();
-        let mut out = Vec::with_capacity(lines.len() - 1);
-        let mut canon_lines = Vec::with_capacity(lines.len());
+        let mut out = Vec::with_capacity(records.len());
+        let mut canon_lines = Vec::with_capacity(records.len() + 1);
         canon_lines.push(headers.join("|"));
-        for line in &lines[1..] {
-            let cols = split_delimited_line(line, delim);
+        for record in records {
             let mut map = IndexMap::new();
             let mut row_canon = Vec::with_capacity(headers.len());
             for (i, h) in headers.iter().enumerate() {
-                let val = cols.get(i).cloned().unwrap_or_default();
+                let val = record.cells.get(i).cloned().unwrap_or_default();
                 if val.chars().count() > MAX_TEXT_FIELD_CHARS {
                     return Err(ApiError::unprocessable(format!(
                         "Cell in column '{h}' exceeds {MAX_TEXT_FIELD_CHARS} characters."
@@ -1637,18 +1771,21 @@ fn rows_from_input(
                 map.insert(h.clone(), val);
             }
             canon_lines.push(row_canon.join("|"));
-            out.push(map);
+            out.push(ImportRow {
+                line: record.line,
+                cells: map,
+                overflow: record
+                    .cells
+                    .iter()
+                    .skip(headers.len())
+                    .any(|c| !c.is_empty()),
+            });
         }
         let digest = sha256_hex(canon_lines.join("\n").as_bytes());
         return Ok((out, digest));
     }
 
     if let Some(ref rows) = input.structured_rows {
-        if rows.len() > MAX_IMPORT_ROWS {
-            return Err(ApiError::too_large(format!(
-                "Import exceeds maximum row limit of {MAX_IMPORT_ROWS}."
-            )));
-        }
         return normalize_json_rows(rows);
     }
 
@@ -1657,15 +1794,16 @@ fn rows_from_input(
     ))
 }
 
-fn normalize_json_rows(
-    rows: &[Value],
-) -> Result<(Vec<IndexMap<String, String>>, String), ApiError> {
+fn normalize_json_rows(rows: &[Value]) -> Result<(Vec<ImportRow>, String), ApiError> {
     if rows.is_empty() {
         return Err(ApiError::unprocessable("Import rows cannot be empty."));
     }
+    if rows.len() > MAX_IMPORT_ROWS {
+        return Err(too_many_rows());
+    }
     let mut out = Vec::with_capacity(rows.len());
     let mut canon = Vec::with_capacity(rows.len());
-    for row in rows {
+    for (idx, row) in rows.iter().enumerate() {
         let Some(obj) = row.as_object() else {
             return Err(ApiError::unprocessable(
                 "Every import row must be a JSON object.",
@@ -1676,7 +1814,7 @@ fn normalize_json_rows(
         keys.sort();
         let mut parts = Vec::with_capacity(keys.len());
         for k in keys {
-            let norm_k = k.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+            let norm_k = normalize_header(k);
             let v_str = match &obj[k] {
                 Value::Null => String::new(),
                 Value::String(s) => s.trim().to_string(),
@@ -1691,7 +1829,11 @@ fn normalize_json_rows(
             map.insert(norm_k, v_str);
         }
         canon.push(parts.join("|"));
-        out.push(map);
+        out.push(ImportRow {
+            line: idx + 1,
+            cells: map,
+            overflow: false,
+        });
     }
     let digest = sha256_hex(canon.join("\n").as_bytes());
     Ok((out, digest))
@@ -1704,6 +1846,1413 @@ fn first_col<'a>(row: &'a IndexMap<String, String>, names: &[&str]) -> Option<&'
         }
     }
     None
+}
+
+const VALUE_COLUMNS: [&str; 5] = [
+    "balance",
+    "value",
+    "reported_value",
+    "market_value",
+    "amount",
+];
+const UNIT_COLUMNS: [&str; 3] = ["units", "quantity", "shares"];
+const PRICE_COLUMNS: [&str; 3] = ["unit_price", "price", "nav"];
+const CASHFLOW_AMOUNT_COLUMNS: [&str; 3] = ["amount", "value", "total"];
+const ACCOUNT_ID_COLUMNS: [&str; 3] = ["account_id", "external_key", "external_account_key"];
+const BALANCE_DATE_COLUMNS: [&str; 3] = ["date", "as_of_date", "valuation_date"];
+const CASHFLOW_DATE_COLUMNS: [&str; 2] = ["date", "tx_date"];
+const MONTH_COLUMNS: [&str; 3] = ["month", "period_month", "period"];
+
+/// File-wide conventions that a single cell cannot settle on its own.
+struct FileConventions {
+    decimal_mark: DecimalMark,
+    day_order: DayOrder,
+    default_currency: String,
+}
+
+impl FileConventions {
+    fn infer(rows: &[ImportRow], default_currency: String) -> Self {
+        let cells = |columns: &'static [&'static str]| {
+            rows.iter().flat_map(move |r| {
+                columns
+                    .iter()
+                    .filter_map(|c| r.cells.get(*c).map(String::as_str))
+            })
+        };
+        Self {
+            decimal_mark: infer_decimal_mark(
+                cells(&VALUE_COLUMNS)
+                    .chain(cells(&UNIT_COLUMNS))
+                    .chain(cells(&PRICE_COLUMNS))
+                    .chain(cells(&["total", "fee", "fee_amount", "fx_rate"])),
+            ),
+            day_order: infer_day_order(
+                cells(&BALANCE_DATE_COLUMNS)
+                    .chain(cells(&["tx_date"]))
+                    .chain(cells(&MONTH_COLUMNS)),
+            ),
+            default_currency,
+        }
+    }
+
+    fn amount(&self, row: &ImportRow, columns: &[&str]) -> Result<Option<ParsedAmount>, RowError> {
+        first_col(&row.cells, columns)
+            .map(|cell| parse_amount(cell, self.decimal_mark))
+            .transpose()
+            .map(Option::flatten)
+            .map_err(|e| ("unreadable_amount", e))
+    }
+
+    /// The currency the row states, from its currency column or from inside its amounts.
+    fn stated_currency(
+        &self,
+        row: &ImportRow,
+        amounts: &[&Option<ParsedAmount>],
+    ) -> Result<Option<String>, RowError> {
+        let mut stated = first_col(&row.cells, &["currency", "ccy"])
+            .map(parse_currency_cell)
+            .transpose()
+            .map_err(|e| ("unsupported_currency", e))?;
+        for hint in amounts
+            .iter()
+            .filter_map(|a| a.as_ref().and_then(|a| a.currency.as_ref()))
+        {
+            match (hint, &stated) {
+                (CurrencyHint::Code(code), Some(current)) if code != current => {
+                    return Err((
+                        "currency_mismatch",
+                        format!("the amount is written in {code} but the row says {current}"),
+                    ));
+                }
+                (CurrencyHint::Code(code), _) => stated = Some(code.clone()),
+                (CurrencyHint::Dollar, current) => {
+                    let currency = current.as_ref().unwrap_or(&self.default_currency);
+                    if !matches!(currency.as_str(), "USD" | "SGD" | "HKD" | "CAD" | "AUD") {
+                        return Err((
+                            "currency_mismatch",
+                            format!("the amount is written with '$' but its currency would be {currency}; add a currency column"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(stated)
+    }
+}
+
+/// Which side of the balance sheet a row states, when it does.
+fn stated_liability(row: &ImportRow, kind: Option<WealthAccountKind>) -> Option<bool> {
+    let flag = first_col(&row.cells, &["is_liability"]).map(|v| v.eq_ignore_ascii_case("true"));
+    match (flag, kind) {
+        (Some(true), _) => Some(true),
+        (_, Some(k)) => Some(k.is_default_liability()),
+        (flag, None) => flag,
+    }
+}
+
+fn name_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// Lower-case letters and digits of any script; everything else becomes `_`.
+fn slug(text: &str) -> String {
+    text.trim()
+        .chars()
+        .flat_map(|c| {
+            let keep = c.is_alphanumeric();
+            c.to_lowercase().map(move |l| if keep { l } else { '_' })
+        })
+        .collect()
+}
+
+fn has_lot_key(a: &WealthAccountRecord) -> bool {
+    a.source_lineage
+        .lot_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty())
+}
+
+fn base_key_of(a: &WealthAccountRecord) -> &str {
+    a.source_lineage
+        .external_account_key
+        .as_deref()
+        .unwrap_or(&a.account_id)
+}
+
+/// One readable balance row, before it is matched to a saved account.
+struct BalanceRow<'a> {
+    source: &'a ImportRow,
+    index: usize,
+    /// Label of the account the row belongs to.
+    account_label: &'a str,
+    /// Position inside that account, when the row names one.
+    holding: Option<&'a str>,
+    ticker: Option<&'a str>,
+    explicit_id: Option<&'a str>,
+    currency: Option<String>,
+    category: &'a str,
+    kind: Option<WealthAccountKind>,
+    liability: Option<bool>,
+    date: Option<NaiveDate>,
+    units: Option<f64>,
+    unit_price: Option<f64>,
+    value: Option<f64>,
+    base_key: String,
+    lot_key: Option<String>,
+    /// The lot key was derived from the position's name, not given by the file.
+    derived_lot: bool,
+}
+
+impl<'a> BalanceRow<'a> {
+    fn parse(
+        source: &'a ImportRow,
+        index: usize,
+        conventions: &FileConventions,
+    ) -> Result<Self, RowError> {
+        let row = &source.cells;
+        if source.overflow {
+            return Err((
+                "column_mismatch",
+                "the row has more cells than the header; put quotes around amounts such as \"1,200,000\"".into(),
+            ));
+        }
+        let account_label = first_col(row, &["account", "name", "holding", "asset", "security"])
+            .ok_or(("missing_name", "the row has no account or name".to_string()))?;
+        let units = conventions.amount(source, &UNIT_COLUMNS)?;
+        let unit_price = conventions.amount(source, &PRICE_COLUMNS)?;
+        let value = conventions.amount(source, &VALUE_COLUMNS)?;
+        let currency = conventions.stated_currency(source, &[&unit_price, &value])?;
+        let date = first_col(row, &BALANCE_DATE_COLUMNS)
+            .map(|d| parse_date_cell(d, conventions.day_order))
+            .transpose()
+            .map_err(|e| ("unrecognized_date", e))?;
+        let category = first_col(
+            row,
+            &["category", "account_kind", "kind", "asset_class", "type"],
+        )
+        .unwrap_or("");
+        let kind = classify_account_kind(category);
+        let explicit_id = first_col(row, &ACCOUNT_ID_COLUMNS);
+        let holding = ["holding", "security", "asset", "name"]
+            .iter()
+            .filter_map(|c| first_col(row, &[c]))
+            .find(|h| explicit_id.is_some() || name_key(h) != name_key(account_label));
+        Ok(Self {
+            source,
+            index,
+            account_label,
+            holding,
+            ticker: first_col(row, &["ticker", "symbol"]),
+            explicit_id,
+            currency,
+            category,
+            kind,
+            liability: stated_liability(source, kind),
+            date,
+            units: units.map(|a| a.value),
+            unit_price: unit_price.map(|a| a.value),
+            value: value.map(|a| a.value),
+            base_key: String::new(),
+            lot_key: first_col(row, &["lot_key", "lot"]).map(ToString::to_string),
+            derived_lot: false,
+        })
+    }
+
+    fn is_aggregate(&self) -> bool {
+        first_col(&self.source.cells, &["is_aggregate", "row_type"])
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("total"))
+            || looks_like_aggregate_label(self.account_label)
+            || looks_like_aggregate_label(self.category)
+    }
+
+    fn full_key(&self) -> String {
+        match &self.lot_key {
+            Some(lot) => format!("{}::{lot}", self.base_key),
+            None => self.base_key.clone(),
+        }
+    }
+
+    fn position_label(&self) -> Option<&'a str> {
+        self.holding.or(self.ticker)
+    }
+
+    fn display_name(&self) -> String {
+        let position = if self.derived_lot {
+            self.position_label()
+        } else {
+            self.holding.filter(|_| self.lot_key.is_some())
+        };
+        match position {
+            Some(p) if name_key(p) != name_key(self.account_label) => {
+                format!("{} - {p}", self.account_label)
+            }
+            _ => self.account_label.to_string(),
+        }
+    }
+
+    fn is_position(&self, a: &WealthAccountRecord) -> bool {
+        self.ticker
+            .zip(a.ticker.as_deref())
+            .is_some_and(|(mine, theirs)| mine.eq_ignore_ascii_case(theirs))
+            || self
+                .holding
+                .is_some_and(|h| name_key(h) == name_key(&a.name))
+            || name_key(&self.display_name()) == name_key(&a.name)
+    }
+}
+
+/// Saved accounts indexed the ways an import row can refer to them.
+struct SavedAccounts<'a> {
+    by_key: HashMap<String, &'a WealthAccountRecord>,
+    lots_by_base: HashMap<&'a str, Vec<&'a WealthAccountRecord>>,
+    by_name: HashMap<String, Vec<&'a WealthAccountRecord>>,
+    archived_by_id: HashMap<&'a str, &'a WealthAccountRecord>,
+}
+
+impl<'a> SavedAccounts<'a> {
+    fn new(accounts: &'a [WealthAccountRecord]) -> Self {
+        let mut saved = Self {
+            by_key: HashMap::new(),
+            lots_by_base: HashMap::new(),
+            by_name: HashMap::new(),
+            archived_by_id: HashMap::new(),
+        };
+        for a in accounts {
+            if a.archived {
+                saved.archived_by_id.insert(a.account_id.as_str(), a);
+                continue;
+            }
+            let base = base_key_of(a);
+            match &a.source_lineage.lot_key {
+                Some(lot) if has_lot_key(a) => {
+                    saved.by_key.insert(format!("{base}::{lot}"), a);
+                    saved.lots_by_base.entry(base).or_default().push(a);
+                }
+                _ => {
+                    saved.by_key.insert(base.to_string(), a);
+                    saved.by_name.entry(name_key(&a.name)).or_default().push(a);
+                }
+            }
+            saved.by_key.insert(a.account_id.clone(), a);
+        }
+        saved
+    }
+
+    /// Match by name, for rows whose key is not already saved.
+    fn find_by_name(
+        &self,
+        row: &BalanceRow<'_>,
+        default_currency: &str,
+    ) -> Result<Option<&'a WealthAccountRecord>, RowError> {
+        let currency = row.currency.as_deref().unwrap_or(default_currency);
+        let mut candidates: Vec<&WealthAccountRecord> = self
+            .by_name
+            .get(&name_key(row.account_label))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|a| a.currency == currency)
+            .filter(|a| {
+                row.liability
+                    .is_none_or(|side| side == a.effective_is_liability())
+            })
+            // An account that already carries another provider id is a different account.
+            .filter(|a| {
+                let key = base_key_of(a);
+                row.explicit_id.is_none() || key == a.account_id || key.starts_with("imp_")
+            })
+            .collect();
+        match candidates.len() {
+            0 | 1 => Ok(candidates.pop()),
+            _ => Err((
+                "ambiguous_account",
+                format!(
+                    "{} saved accounts are named '{}'; add an account_id column to say which one this is",
+                    candidates.len(),
+                    row.account_label
+                ),
+            )),
+        }
+    }
+
+    fn find(
+        &self,
+        row: &BalanceRow<'_>,
+        default_currency: &str,
+    ) -> Result<Option<&'a WealthAccountRecord>, RowError> {
+        let by_key = self.by_key.get(&row.full_key()).copied();
+        if row.lot_key.is_some() {
+            let lots = self.lots_by_base.get(row.base_key.as_str());
+            return Ok(by_key.or_else(|| {
+                let mut same = lots?
+                    .iter()
+                    .filter(|a| row.derived_lot && row.is_position(a));
+                same.next().copied().filter(|_| same.next().is_none())
+            }));
+        }
+        if row.explicit_id.is_some() {
+            return match by_key {
+                Some(found) => Ok(Some(found)),
+                None => self.find_by_name(row, default_currency),
+            };
+        }
+        // Names come first: a saved account may have been renamed onto another row's old key.
+        Ok(self.find_by_name(row, default_currency)?.or(by_key))
+    }
+
+    fn same_name_on_other_side(&self, row: &BalanceRow<'_>, currency: &str) -> bool {
+        row.liability.is_some_and(|side| {
+            self.by_name
+                .get(&name_key(row.account_label))
+                .into_iter()
+                .flatten()
+                .any(|a| a.currency == currency && a.effective_is_liability() != side)
+        })
+    }
+}
+
+/// Give every row its account key and, where one account holds several positions, a lot key.
+fn assign_keys(rows: &mut [BalanceRow<'_>], saved: &SavedAccounts<'_>, default_currency: &str) {
+    for row in rows.iter_mut() {
+        row.base_key = match row.explicit_id {
+            Some(id) => id.to_string(),
+            None => {
+                let currency = row.currency.as_deref().unwrap_or(default_currency);
+                let key = format!(
+                    "imp_{}_{}",
+                    slug(row.account_label),
+                    currency.to_ascii_lowercase()
+                );
+                // An asset and a debt with the same name must not share a key.
+                let saved_side = saved.by_key.get(&key).map(|a| a.effective_is_liability());
+                match (row.liability, saved_side) {
+                    (Some(true), None | Some(false)) => format!("{key}_liability"),
+                    (Some(false), Some(true)) => format!("{key}_asset"),
+                    _ => key,
+                }
+            }
+        };
+    }
+    let mut labels: HashMap<String, HashSet<Option<String>>> = HashMap::new();
+    for row in rows.iter() {
+        labels
+            .entry(row.base_key.clone())
+            .or_default()
+            .insert(row.position_label().map(name_key));
+    }
+    for row in rows.iter_mut().filter(|r| r.lot_key.is_none()) {
+        let several_positions = labels[&row.base_key].len() > 1;
+        if several_positions || saved.lots_by_base.contains_key(row.base_key.as_str()) {
+            let currency = row.currency.as_deref().unwrap_or(default_currency);
+            row.lot_key = row
+                .position_label()
+                .map(|p| format!("{}_{}", slug(p), currency.to_ascii_lowercase()));
+            row.derived_lot = row.lot_key.is_some();
+        }
+    }
+}
+
+/// An account saved as one balance becomes one of its holdings once a file lists several,
+/// so the old total is not counted on top of the new positions.
+fn adopt_undivided_account<'a>(
+    rows: &[BalanceRow<'_>],
+    saved: &SavedAccounts<'a>,
+    default_currency: &str,
+) -> HashMap<usize, &'a WealthAccountRecord> {
+    let mut adopted = HashMap::new();
+    let mut bases: Vec<&str> = rows.iter().map(|r| r.base_key.as_str()).collect();
+    bases.sort_unstable();
+    bases.dedup();
+    for base in bases {
+        let group: Vec<&BalanceRow<'_>> = rows.iter().filter(|r| r.base_key == base).collect();
+        if group
+            .iter()
+            .any(|r| !r.derived_lot || saved.by_key.contains_key(&r.full_key()))
+        {
+            continue;
+        }
+        let undivided = saved
+            .by_key
+            .get(base)
+            .copied()
+            .or_else(|| saved.find_by_name(group[0], default_currency).ok()?)
+            .filter(|a| !has_lot_key(a));
+        let Some(undivided) = undivided else {
+            continue;
+        };
+        let same_position = group.iter().find(|r| r.is_position(undivided));
+        if let Some(row) = same_position.or(group.first()) {
+            adopted.insert(row.index, undivided);
+        }
+    }
+    adopted
+}
+
+struct ImportContext<'a> {
+    scope: &'a PrincipalScope,
+    source_label: &'a str,
+    as_of: NaiveDate,
+    now: DateTime<Utc>,
+}
+
+/// Build the account a row proposes: the saved record with only the supplied cells replaced,
+/// or a new record.
+fn merge_balance_row(
+    row: &BalanceRow<'_>,
+    saved: Option<&WealthAccountRecord>,
+    currency: &str,
+    ctx: &ImportContext<'_>,
+    diff: &mut ImportDiffSummary,
+) -> WealthAccountRecord {
+    let ImportContext {
+        scope,
+        source_label,
+        as_of,
+        now,
+    } = *ctx;
+    let cells = &row.source.cells;
+    let line = row.source.line;
+    let mut acct = match saved {
+        Some(prev) => prev.clone(),
+        None => {
+            let negative = row.value.is_some_and(|v| v < 0.0);
+            let kind = row.kind.unwrap_or(match row.liability {
+                Some(true) => WealthAccountKind::ManualLiability,
+                None if negative => WealthAccountKind::ManualLiability,
+                _ => WealthAccountKind::ManualAsset,
+            });
+            WealthAccountRecord {
+                account_id: format!("pwa_{}", &sha256_hex(row.full_key().as_bytes())[..10]),
+                owner_id: scope.owner_id.clone(),
+                household_id: scope.household_id.clone(),
+                name: row.display_name(),
+                institution_label: None,
+                account_kind: kind,
+                entity_scope: EntityScope::Household,
+                member_label: None,
+                currency: currency.to_string(),
+                is_liability: row.liability.unwrap_or(kind.is_default_liability()),
+                is_future_commitment: kind.is_future_commitment(),
+                units: None,
+                quote_basis: QuoteBasis::ValueOnly,
+                unit_price: None,
+                reported_value: None,
+                ticker: None,
+                valuation_source: source_label.to_string(),
+                valuation_as_of: Some(row.date.unwrap_or(as_of)),
+                liquidity_tier: kind.default_liquidity(),
+                available_from_date: None,
+                maturity_date: None,
+                restrictions: vec![],
+                tax_wrapper: None,
+                locked: false,
+                risk_modeled: import_kind_is_risk_modeled(kind),
+                mortgage_terms: None,
+                source_lineage: SourceLineage {
+                    source_system: source_label.to_string(),
+                    ..Default::default()
+                },
+                tags: vec![],
+                notes: None,
+                archived: false,
+                schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
+                revision: 1,
+                created_at: now,
+                updated_at: now,
+            }
+        }
+    };
+
+    if let Some(prev) = saved {
+        let was_liability = prev.effective_is_liability();
+        if row.liability.is_some_and(|side| side != was_liability) {
+            diff.conflicts.push(ImportConflict {
+                key: row.base_key.clone(),
+                field: "is_liability".into(),
+                existing_value: was_liability.to_string(),
+                proposed_value: (!was_liability).to_string(),
+                reason: "The file lists this account on the other side of the balance sheet. The saved kind was kept; edit the account if the file is right.".into(),
+            });
+        } else if let Some(kind) = row.kind.filter(|k| *k != prev.account_kind) {
+            if prev.liquidity_tier == prev.account_kind.default_liquidity() {
+                acct.liquidity_tier = kind.default_liquidity();
+            }
+            if prev.risk_modeled == import_kind_is_risk_modeled(prev.account_kind) {
+                acct.risk_modeled = import_kind_is_risk_modeled(kind);
+            }
+            acct.account_kind = kind;
+            acct.is_future_commitment = kind.is_future_commitment();
+        }
+        let base = base_key_of(prev);
+        if base == prev.account_id || base.starts_with("imp_") || row.explicit_id == Some(base) {
+            acct.source_lineage.external_account_key = Some(row.base_key.clone());
+        }
+        if row.lot_key.is_some() && !has_lot_key(prev) {
+            acct.name = row.display_name();
+        }
+        if prev.archived {
+            acct.archived = false;
+            diff.issues.push(row_issue(
+                line,
+                "warning",
+                "restores_archived_account",
+                format!(
+                    "'{}' is archived; importing this row restores it.",
+                    prev.name
+                ),
+            ));
+        }
+    } else {
+        acct.source_lineage.external_account_key = Some(row.base_key.clone());
+    }
+    if row.lot_key.is_some() && !(saved.is_some_and(has_lot_key)) {
+        acct.source_lineage.lot_key = row.lot_key.clone();
+    }
+
+    let text = |names: &[&str]| first_col(cells, names).map(ToString::to_string);
+    if let Some(v) = text(&["institution", "broker", "provider"]) {
+        acct.institution_label = Some(v);
+    }
+    if let Some(v) = text(&["member", "owner_label"]) {
+        acct.member_label = Some(v);
+    }
+    if let Some(v) = text(&["tax_wrapper", "wrapper"]) {
+        acct.tax_wrapper = Some(v);
+    }
+    if let Some(v) = text(&["ticker", "symbol"]) {
+        acct.ticker = Some(v.to_ascii_uppercase());
+    }
+    if let Some(v) = text(&["tags"]) {
+        acct.tags = v
+            .split(';')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string)
+            .collect();
+    }
+    let stated_basis = first_col(cells, &["quote_basis", "basis"]).map(|qb| {
+        if qb.contains("10000") || qb.contains("10k") {
+            QuoteBasis::Per10000Units
+        } else if qb.contains("unit") {
+            QuoteBasis::PerUnit
+        } else if qb.contains("face") {
+            QuoteBasis::FaceValue
+        } else {
+            QuoteBasis::ValueOnly
+        }
+    });
+
+    let units = row.units.or(acct.units);
+    let unit_price = row.unit_price.or(acct.unit_price);
+    let priced = (row.units.is_some() || row.unit_price.is_some())
+        && units.is_some()
+        && unit_price.is_some();
+    if row.value.is_some() || priced {
+        let saved_basis = acct.quote_basis;
+        if priced && row.unit_price.is_none() && row.value.is_none() {
+            diff.issues.push(row_issue(
+                line,
+                "warning",
+                "saved_price_reused",
+                "The row has units but no price; the price saved earlier is used.",
+            ));
+        }
+        // A saved price or unit count must not outvote the value the file reports.
+        let restated = row.value.is_none() || row.units.is_some() && row.unit_price.is_some();
+        acct.units = if restated { units } else { row.units };
+        acct.unit_price = if restated { unit_price } else { row.unit_price };
+        acct.reported_value = row.value;
+        acct.quote_basis = stated_basis.unwrap_or(match saved_basis {
+            _ if !restated => match saved_basis {
+                QuoteBasis::FaceValue => QuoteBasis::FaceValue,
+                _ => QuoteBasis::ValueOnly,
+            },
+            QuoteBasis::PerUnit | QuoteBasis::Per10000Units if saved.is_some() => saved_basis,
+            _ if acct.account_kind == WealthAccountKind::MutualFundPer10k => {
+                QuoteBasis::Per10000Units
+            }
+            _ => QuoteBasis::PerUnit,
+        });
+        if acct.effective_is_liability() {
+            acct.reported_value = acct.reported_value.map(f64::abs);
+        }
+        acct.valuation_source = source_label.to_string();
+        acct.valuation_as_of = Some(row.date.unwrap_or(as_of));
+    } else {
+        if saved.is_none() {
+            acct.units = row.units;
+            acct.unit_price = row.unit_price;
+        }
+        diff.issues.push(row_issue(
+            line,
+            "warning",
+            "no_value",
+            if saved.is_some() {
+                "The row has no value; the saved value and its date were kept."
+            } else {
+                "The row has no value; the account is added with an unknown value."
+            },
+        ));
+    }
+    acct.updated_at = now;
+    acct
+}
+
+fn import_kind_is_risk_modeled(kind: WealthAccountKind) -> bool {
+    matches!(
+        kind,
+        WealthAccountKind::Equity
+            | WealthAccountKind::BrokerageInvestment
+            | WealthAccountKind::MutualFundPer10k
+            | WealthAccountKind::DigitalAsset
+    )
+}
+
+fn signed_native_value(a: &WealthAccountRecord) -> f64 {
+    let value = a.native_valuation().unwrap_or(0.0);
+    if a.effective_is_liability() {
+        -value
+    } else {
+        value
+    }
+}
+
+/// What an account or holdings file would change.
+struct BalanceImport {
+    accounts: Vec<WealthAccountRecord>,
+    items: Vec<SnapshotItem>,
+    control_totals: Vec<ControlTotalEntry>,
+    removal_ids: Vec<String>,
+    as_of: NaiveDate,
+}
+
+fn preview_balance_rows(
+    input: &ImportPreviewInput,
+    rows: &[ImportRow],
+    conventions: &FileConventions,
+    saved_accounts: &[WealthAccountRecord],
+    scope: &PrincipalScope,
+    now: DateTime<Utc>,
+    diff: &mut ImportDiffSummary,
+) -> BalanceImport {
+    let source_label = if input.source_label.is_empty() {
+        "import"
+    } else {
+        input.source_label.as_str()
+    };
+    let saved = SavedAccounts::new(saved_accounts);
+    for a in saved_accounts.iter().filter(|a| !a.archived) {
+        if a.native_valuation().is_some() {
+            *diff
+                .currency_before_totals
+                .entry(a.currency.clone())
+                .or_insert(0.0) += signed_native_value(a);
+        }
+    }
+    diff.currency_after_totals = diff.currency_before_totals.clone();
+
+    let refuse = |diff: &mut ImportDiffSummary, line: usize, (code, message): RowError| {
+        diff.skipped_rows += 1;
+        diff.issues.push(row_issue(
+            line,
+            "error",
+            code,
+            format!("Not imported: {message}."),
+        ));
+    };
+
+    let mut parsed: Vec<BalanceRow<'_>> = Vec::with_capacity(rows.len());
+    for (index, source) in rows.iter().enumerate() {
+        match BalanceRow::parse(source, index, conventions) {
+            Ok(row) => parsed.push(row),
+            Err(e) => refuse(diff, source.line, e),
+        }
+    }
+    let (totals, mut parsed): (Vec<_>, Vec<_>) =
+        parsed.into_iter().partition(BalanceRow::is_aggregate);
+    let as_of = input
+        .balance_as_of_date
+        .or_else(|| parsed.iter().filter_map(|r| r.date).max())
+        .unwrap_or_else(latest_market_date);
+    let currency_or_default = |stated: &Option<String>| {
+        stated
+            .clone()
+            .unwrap_or_else(|| conventions.default_currency.clone())
+    };
+
+    let mut control_totals = Vec::new();
+    for row in &totals {
+        if let Some(v) = row.value {
+            control_totals.push(ControlTotalEntry {
+                label: row.account_label.to_string(),
+                category: row.category.to_string(),
+                reported_total: v,
+                currency: currency_or_default(&row.currency),
+                as_of_date: Some(row.date.unwrap_or(as_of)),
+            });
+        }
+        diff.warnings.push(format!(
+            "Row {} ('{}') detected as aggregate/control total; used strictly for verification, never summed.",
+            row.source.line, row.account_label
+        ));
+    }
+
+    assign_keys(&mut parsed, &saved, &conventions.default_currency);
+    let mut newest: HashMap<String, (NaiveDate, usize)> = HashMap::new();
+    for row in &parsed {
+        let date = row.date.unwrap_or(as_of);
+        let slot = newest.entry(row.full_key()).or_insert((date, 0));
+        match date.cmp(&slot.0) {
+            std::cmp::Ordering::Greater => *slot = (date, 1),
+            std::cmp::Ordering::Equal => slot.1 += 1,
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    parsed.retain(|row| {
+        let (date, count) = newest[&row.full_key()];
+        if row.date.unwrap_or(as_of) < date {
+            diff.skipped_rows += 1;
+            diff.issues.push(row_issue(
+                row.source.line,
+                "info",
+                "older_row_in_file",
+                format!("Not used: the file also has a newer balance for this account, dated {date}."),
+            ));
+            return false;
+        }
+        if count > 1 {
+            refuse(
+                diff,
+                row.source.line,
+                (
+                    "duplicate_account_row",
+                    format!(
+                        "{count} rows describe '{}' and nothing tells them apart; add an account_id, holding, or lot_key column",
+                        row.display_name()
+                    ),
+                ),
+            );
+            return false;
+        }
+        true
+    });
+    let adopted = adopt_undivided_account(&parsed, &saved, &conventions.default_currency);
+
+    let ctx = ImportContext {
+        scope,
+        source_label,
+        as_of,
+        now,
+    };
+    let mut accounts = Vec::new();
+    let mut items = Vec::new();
+    let mut itemized_by_currency: HashMap<String, f64> = HashMap::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut general_assets = 0_usize;
+    for row in &parsed {
+        let line = row.source.line;
+        let found = match adopted.get(&row.index) {
+            Some(prev) => Some(*prev),
+            None => match saved.find(row, &conventions.default_currency) {
+                Ok(found) => found,
+                Err(e) => {
+                    refuse(diff, line, e);
+                    continue;
+                }
+            },
+        };
+        if let Some(prev) = found {
+            if !seen_ids.insert(prev.account_id.clone()) {
+                refuse(
+                    diff,
+                    line,
+                    (
+                        "duplicate_account_row",
+                        format!("another row already updates '{}'", prev.name),
+                    ),
+                );
+                continue;
+            }
+            if let Some(ccy) = row.currency.as_ref().filter(|c| **c != prev.currency) {
+                diff.conflicts.push(ImportConflict {
+                    key: row.base_key.clone(),
+                    field: "currency".into(),
+                    existing_value: prev.currency.clone(),
+                    proposed_value: ccy.clone(),
+                    reason: "Imported currency differs from existing account currency.".into(),
+                });
+                refuse(
+                    diff,
+                    line,
+                    (
+                        "currency_mismatch",
+                        format!(
+                            "the row is in {ccy} but '{}' is kept in {}",
+                            prev.name, prev.currency
+                        ),
+                    ),
+                );
+                continue;
+            }
+        }
+        let currency = match found {
+            Some(prev) => {
+                if row.currency.is_none() && prev.currency != conventions.default_currency {
+                    diff.issues.push(row_issue(
+                        line,
+                        "warning",
+                        "currency_from_saved_account",
+                        format!(
+                            "The row has no currency; read as {}, the currency of the saved account.",
+                            prev.currency
+                        ),
+                    ));
+                }
+                prev.currency.clone()
+            }
+            None => currency_or_default(&row.currency),
+        };
+        let archived = match found {
+            Some(_) => None,
+            None => {
+                let id = format!("pwa_{}", &sha256_hex(row.full_key().as_bytes())[..10]);
+                saved
+                    .archived_by_id
+                    .get(id.as_str())
+                    .copied()
+                    .filter(|a| a.currency == currency)
+            }
+        };
+        if !row.category.is_empty() && row.kind.is_none() {
+            diff.issues.push(row_issue(
+                line,
+                "warning",
+                "unrecognized_category",
+                format!(
+                    "Category '{}' was not recognised; {}.",
+                    row.category,
+                    if found.is_some() {
+                        "the saved account kind was kept"
+                    } else {
+                        "the account is added as a general asset or liability"
+                    }
+                ),
+            ));
+        }
+        if found.is_none() && saved.same_name_on_other_side(row, &currency) {
+            diff.issues.push(row_issue(
+                line,
+                "warning",
+                "same_name_other_side",
+                format!(
+                    "A saved account with the same name is {}; this row is added as a separate {}.",
+                    if row.liability == Some(true) {
+                        "an asset"
+                    } else {
+                        "a debt"
+                    },
+                    if row.liability == Some(true) {
+                        "debt"
+                    } else {
+                        "asset"
+                    },
+                ),
+            ));
+        }
+        let acct = merge_balance_row(row, found.or(archived), &currency, &ctx, diff);
+        if found.is_none() && row.kind.is_none() && !acct.effective_is_liability() {
+            general_assets += 1;
+        }
+
+        let after = signed_native_value(&acct);
+        *itemized_by_currency.entry(currency.clone()).or_insert(0.0) += after;
+        items.push(SnapshotItem {
+            item_id: format!("si_{}_{}", row.index, acct.account_id),
+            account_id: Some(acct.account_id.clone()),
+            name: acct.name.clone(),
+            account_kind: acct.account_kind,
+            entity_scope: acct.entity_scope,
+            member_label: acct.member_label.clone(),
+            currency: acct.currency.clone(),
+            is_liability: acct.is_liability,
+            is_future_commitment: acct.is_future_commitment,
+            units: acct.units,
+            quote_basis: acct.quote_basis,
+            unit_price: acct.unit_price,
+            reported_value: acct.reported_value,
+            ticker: acct.ticker.clone(),
+            liquidity_tier: Some(acct.liquidity_tier),
+            risk_modeled: Some(acct.risk_modeled),
+            source_lineage: acct.source_lineage.clone(),
+            valuation_as_of: acct.valuation_as_of,
+            tags: acct.tags.clone(),
+        });
+
+        let before = found.map_or(0.0, signed_native_value);
+        if let Some(prev) = found {
+            let stated_date = row.date.or(input.balance_as_of_date);
+            let older = stated_date
+                .zip(prev.valuation_as_of)
+                .filter(|(stated, saved)| stated < saved && acct.valuation_as_of == Some(*stated));
+            if let Some((_, saved_date)) = older {
+                diff.unchanged += 1;
+                diff.issues.push(row_issue(
+                    line,
+                    "warning",
+                    "older_than_saved_balance",
+                    format!(
+                        "'{}' already has a balance dated {saved_date}; this older one is added to history only.",
+                        prev.name
+                    ),
+                ));
+                continue;
+            }
+        }
+        let delta = round_currency(after - before, &currency);
+        let unchanged = found.is_some() && delta.abs() <= 1e-6;
+        if found.is_none() {
+            diff.additions += 1;
+        } else if unchanged {
+            diff.unchanged += 1;
+        } else {
+            diff.updates += 1;
+        }
+        *diff
+            .currency_after_totals
+            .entry(currency.clone())
+            .or_insert(0.0) += delta;
+        diff.account_deltas.push(ImportAccountDelta {
+            account_key: row.full_key(),
+            account_name: acct.name.clone(),
+            currency: currency.clone(),
+            before_value: round_currency(before, &currency),
+            after_value: round_currency(after, &currency),
+            delta_value: delta,
+            action: if found.is_none() {
+                "add"
+            } else if unchanged {
+                "unchanged"
+            } else {
+                "update"
+            }
+            .into(),
+        });
+        accounts.push(acct);
+    }
+    if general_assets > 0 {
+        diff.warnings.push(format!(
+            "{general_assets} new account(s) have no recognised category and are added as general assets, which do not count as cash. Add a category column such as bank_cash or equity to change that."
+        ));
+    }
+
+    for ct in &control_totals {
+        let item_sum = *itemized_by_currency.get(&ct.currency).unwrap_or(&0.0);
+        let var = round_currency(ct.reported_total - item_sum, &ct.currency);
+        diff.control_total_checks.push(ControlCheckVariance {
+            label: ct.label.clone(),
+            currency: ct.currency.clone(),
+            control_total: round_currency(ct.reported_total, &ct.currency),
+            itemized_total: round_currency(item_sum, &ct.currency),
+            variance: var,
+            status: if var.abs() <= 1.0 {
+                "matched"
+            } else {
+                "variance"
+            }
+            .into(),
+        });
+    }
+
+    // Partial imports never remove absent entries, and a row that could not be read is not
+    // evidence that its account is gone.
+    let mut removal_ids = Vec::new();
+    if input.allow_removals_proposal {
+        let unread = diff.issues.iter().filter(|i| i.severity == "error").count();
+        if unread > 0 {
+            diff.warnings.push(format!(
+                "No removals are proposed because {unread} row(s) could not be read. Fix them and preview again."
+            ));
+        } else {
+            removal_ids = saved_accounts
+                .iter()
+                .filter(|a| !a.archived && !seen_ids.contains(&a.account_id))
+                .map(|a| a.account_id.clone())
+                .collect();
+            for a in saved_accounts
+                .iter()
+                .filter(|a| removal_ids.contains(&a.account_id))
+            {
+                let before = round_currency(signed_native_value(a), &a.currency);
+                diff.account_deltas.push(ImportAccountDelta {
+                    account_key: base_key_of(a).to_string(),
+                    account_name: a.name.clone(),
+                    currency: a.currency.clone(),
+                    before_value: before,
+                    after_value: 0.0,
+                    delta_value: -before,
+                    action: "remove".into(),
+                });
+            }
+        }
+        diff.proposed_removals = removal_ids.len();
+    }
+
+    BalanceImport {
+        accounts,
+        items,
+        control_totals,
+        removal_ids,
+        as_of,
+    }
+}
+
+/// Identity of a transaction as a statement shows it, used to notice that two overlapping
+/// statements list the same one.
+fn transaction_fingerprint(e: &CashflowEntryRecord) -> String {
+    let text = e
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .unwrap_or(&e.category);
+    format!(
+        "{}|{}|{}|{}",
+        e.date,
+        e.currency,
+        round_currency(e.amount, &e.currency),
+        name_key(text)
+    )
+}
+
+/// Identity of a monthly total: a later file replaces the total saved for the same month,
+/// category, and direction.
+fn summary_fingerprint(e: &CashflowEntryRecord) -> String {
+    format!(
+        "{}|{}|{:?}|{:?}|{}|{}",
+        e.period_month.as_deref().unwrap_or_default(),
+        e.currency,
+        e.entity_scope,
+        e.kind,
+        name_key(&e.category),
+        name_key(e.description.as_deref().unwrap_or_default())
+    )
+}
+
+fn has_transaction_id(e: &CashflowEntryRecord) -> bool {
+    e.dedup_key
+        .as_deref()
+        .is_some_and(|k| k.starts_with("txid::"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preview_cashflow_rows(
+    input: &ImportPreviewInput,
+    rows: &[ImportRow],
+    conventions: &FileConventions,
+    saved: &[CashflowEntryRecord],
+    rules: &[CashflowRuleRecord],
+    normalized_digest: &str,
+    scope: &PrincipalScope,
+    now: DateTime<Utc>,
+    diff: &mut ImportDiffSummary,
+) -> Vec<CashflowEntryRecord> {
+    let is_summary = input.data_shape == ImportDataShape::MonthlyCategorySummary;
+    let signed_file = rows.iter().any(
+        |r| matches!(conventions.amount(r, &CASHFLOW_AMOUNT_COLUMNS), Ok(Some(a)) if a.value < 0.0),
+    );
+    let active = || saved.iter().filter(|c| !c.archived);
+    let mut known_keys: HashSet<String> = active().filter_map(|c| c.dedup_key.clone()).collect();
+    let itemized_months: HashSet<String> = active()
+        .filter(|c| !c.is_summary_row)
+        .map(|c| {
+            c.period_month
+                .clone()
+                .unwrap_or_else(|| c.date.format("%Y-%m").to_string())
+        })
+        .collect();
+    let mut unmatched_saved: HashMap<String, Vec<&CashflowEntryRecord>> = HashMap::new();
+    for c in active().filter(|c| c.is_summary_row == is_summary) {
+        let key = if is_summary {
+            summary_fingerprint(c)
+        } else {
+            transaction_fingerprint(c)
+        };
+        unmatched_saved.entry(key).or_default().push(c);
+    }
+
+    let mut proposed = Vec::new();
+    for (idx, source) in rows.iter().enumerate() {
+        let line = source.line;
+        let mut entry = match parse_cashflow_row(
+            input,
+            source,
+            idx,
+            conventions,
+            signed_file,
+            normalized_digest,
+            scope,
+            now,
+        ) {
+            Ok((entry, review_reason)) => {
+                if let Some(reason) = review_reason {
+                    diff.issues.push(row_issue(
+                        line,
+                        "warning",
+                        "needs_review",
+                        format!("Please check: {reason}."),
+                    ));
+                }
+                entry
+            }
+            Err((code, message)) => {
+                diff.skipped_rows += 1;
+                diff.issues.push(row_issue(
+                    line,
+                    "error",
+                    code,
+                    format!("Not imported: {message}."),
+                ));
+                continue;
+            }
+        };
+        apply_cashflow_rules(&mut entry, rules);
+
+        let month = entry.period_month.clone().unwrap_or_default();
+        if is_summary && itemized_months.contains(&month) {
+            diff.warnings.push(format!(
+                "Row {line}: monthly summary for {month} overlaps existing itemized transactions (will not be double-counted)."
+            ));
+        }
+
+        let dedup_key = entry.dedup_key.clone().unwrap_or_default();
+        if !known_keys.insert(dedup_key) {
+            diff.duplicate_rows_detected += 1;
+            diff.unchanged += 1;
+            continue;
+        }
+
+        let fingerprint = if is_summary {
+            summary_fingerprint(&entry)
+        } else {
+            transaction_fingerprint(&entry)
+        };
+        let same = unmatched_saved.get_mut(&fingerprint).and_then(|matches| {
+            let position = matches
+                .iter()
+                .position(|c| !(has_transaction_id(&entry) && has_transaction_id(c)))?;
+            Some(matches.remove(position))
+        });
+        match same {
+            Some(prev) if is_summary => {
+                if round_currency(prev.amount - entry.amount, &entry.currency) == 0.0 {
+                    diff.duplicate_rows_detected += 1;
+                    diff.unchanged += 1;
+                    continue;
+                }
+                diff.issues.push(row_issue(
+                    line,
+                    "warning",
+                    "replaces_saved_total",
+                    format!(
+                        "Replaces the {month} total saved for '{}' ({} {}).",
+                        prev.category, prev.amount, prev.currency
+                    ),
+                ));
+                entry.entry_id = prev.entry_id.clone();
+                entry.created_at = prev.created_at;
+                entry.essential |= prev.essential;
+                diff.updates += 1;
+            }
+            Some(prev) if !input.include_probable_duplicates => {
+                diff.duplicate_rows_detected += 1;
+                diff.unchanged += 1;
+                diff.issues.push(row_issue(
+                    line,
+                    "warning",
+                    "probable_duplicate",
+                    format!(
+                        "Skipped: a saved transaction has the same date ({}), amount, and description.",
+                        prev.date
+                    ),
+                ));
+                continue;
+            }
+            _ => diff.additions += 1,
+        }
+        *diff
+            .currency_after_totals
+            .entry(entry.currency.clone())
+            .or_insert(0.0) += entry.amount;
+        proposed.push(entry);
+    }
+    proposed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_cashflow_row(
+    input: &ImportPreviewInput,
+    source: &ImportRow,
+    idx: usize,
+    conventions: &FileConventions,
+    signed_file: bool,
+    normalized_digest: &str,
+    scope: &PrincipalScope,
+    now: DateTime<Utc>,
+) -> Result<(CashflowEntryRecord, Option<&'static str>), RowError> {
+    let row = &source.cells;
+    if source.overflow {
+        return Err((
+            "column_mismatch",
+            "the row has more cells than the header; put quotes around amounts such as \"1,200,000\"".into(),
+        ));
+    }
+    let amount = conventions.amount(source, &CASHFLOW_AMOUNT_COLUMNS)?;
+    let fee = conventions.amount(source, &["fee", "fee_amount"])?;
+    let fx_rate = conventions.amount(source, &["fx_rate"])?;
+    let currency = conventions
+        .stated_currency(source, &[&amount, &fee])?
+        .unwrap_or_else(|| conventions.default_currency.clone());
+    let amount = amount
+        .ok_or(("invalid_amount", "the row has no amount".to_string()))?
+        .value;
+
+    let is_summary = input.data_shape == ImportDataShape::MonthlyCategorySummary;
+    let business = input.data_shape == ImportDataShape::BusinessSummary;
+    let date = if let Some(d) = first_col(row, &CASHFLOW_DATE_COLUMNS) {
+        parse_date_cell(d, conventions.day_order).map_err(|e| ("unrecognized_date", e))?
+    } else if let Some(m) = first_col(row, &MONTH_COLUMNS) {
+        parse_month_cell(m, conventions.day_order).map_err(|e| ("unrecognized_date", e))?
+    } else {
+        // A summary may describe the statement's own period; a transaction needs its own date.
+        input
+            .period_start
+            .or(input.balance_as_of_date)
+            .filter(|_| is_summary || business)
+            .ok_or(("missing_date", "the row has no date or month".to_string()))?
+    };
+
+    let category = first_col(row, &["category", "group"]).unwrap_or("Uncategorized");
+    let raw_kind = first_col(row, &["kind", "type", "direction"]).unwrap_or("");
+    let description = first_col(row, &["description", "memo", "note"]);
+    let class = classify_cashflow(
+        raw_kind,
+        category,
+        description.unwrap_or(""),
+        amount,
+        signed_file,
+        business,
+    );
+    let needs_review =
+        class.review_reason.is_some() || raw_kind.is_empty() && category == "Uncategorized";
+    let entry = CashflowEntryRecord {
+        entry_id: new_pw_id("pwcf"),
+        owner_id: scope.owner_id.clone(),
+        household_id: scope.household_id.clone(),
+        date,
+        entity_scope: if business {
+            EntityScope::Business
+        } else {
+            EntityScope::Household
+        },
+        kind: class.kind,
+        amount: amount.abs(),
+        currency,
+        account_id: first_col(row, &["account", "account_id"]).map(ToString::to_string),
+        counterparty_account_id: first_col(row, &["counterparty", "counterparty_account_id"])
+            .map(ToString::to_string),
+        category: category.to_string(),
+        essential: first_col(row, &["essential"])
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1"),
+        description: description.map(ToString::to_string),
+        is_summary_row: is_summary,
+        period_month: Some(date.format("%Y-%m").to_string()),
+        fee_amount: fee.map_or(0.0, |f| f.value.abs()),
+        fx_rate_at_tx: fx_rate.map(|r| r.value),
+        linked_expense_entry_id: None,
+        splits: vec![],
+        review_status: if needs_review {
+            ReviewStatus::NeedsReview
+        } else {
+            ReviewStatus::Confirmed
+        },
+        // The row index keeps identical same-day purchases apart while an exact replay of the
+        // same file still matches.
+        dedup_key: Some(match first_col(row, &["tx_id", "transaction_id", "id"]) {
+            Some(tid) => format!("txid::{tid}"),
+            None => format!("file::{normalized_digest}::row::{idx}"),
+        }),
+        source_label: Some(input.source_label.clone()).filter(|s| !s.is_empty()),
+        archived: false,
+        schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
+        revision: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    Ok((entry, class.review_reason))
+}
+
+/// Apply user-defined classification rules; a rule that names a kind settles the review.
+fn apply_cashflow_rules(entry: &mut CashflowEntryRecord, rules: &[CashflowRuleRecord]) {
+    let description = entry.description.as_deref().unwrap_or("").to_lowercase();
+    let category = entry.category.clone();
+    for rule in rules.iter().filter(|r| r.enabled) {
+        let text_hit = !rule.match_substring.is_empty()
+            && description.contains(&rule.match_substring.to_lowercase());
+        let cat_hit = rule
+            .match_category
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&category));
+        if !text_hit && !cat_hit {
+            continue;
+        }
+        if let Some(sc) = rule.assign_entity_scope {
+            entry.entity_scope = sc;
+        }
+        if let Some(k) = rule.assign_kind {
+            entry.kind = k;
+            entry.review_status = ReviewStatus::Confirmed;
+        }
+        if let Some(ref c) = rule.assign_category {
+            entry.category = c.clone();
+        }
+        if let Some(e) = rule.assign_essential {
+            entry.essential = e;
+        }
+    }
+}
+
+/// Exchange rates to store with a balance snapshot, so later history does not restate it at
+/// a different day's rates. Empty when the day's rates are not available.
+async fn fx_table_for_snapshot(
+    state: &AppState,
+    household: &HouseholdConfigRecord,
+    as_of: NaiveDate,
+) -> IndexMap<String, f64> {
+    if as_of >= latest_market_date() {
+        return resolve_fx_table(state, household).await;
+    }
+    let mut fx = IndexMap::new();
+    let display = state
+        .deps
+        .warm_cache
+        .get_display_fx_rates(Some(as_of), state.deps.market.as_ref())
+        .await;
+    for (k, v) in display.rates {
+        if v.is_finite() && v > 0.0 {
+            fx.insert(k.to_ascii_uppercase(), v);
+        }
+    }
+    if household.fx_as_of_date.is_none_or(|d| d == as_of) {
+        for (k, &v) in &household.manual_fx_per_usd {
+            if v.is_finite() && v > 0.0 {
+                fx.insert(k.to_ascii_uppercase(), v);
+            }
+        }
+    }
+    if !fx.is_empty() {
+        fx.insert("USD".to_string(), 1.0);
+    }
+    fx
 }
 
 /// Preview an import across all 6 data shapes without writing any accounts, snapshots, or cashflows.
@@ -1735,20 +3284,26 @@ pub async fn preview_import(
             .unwrap_or(&household.base_reporting_currency),
     )
     .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let conventions = FileConventions::infer(&rows, default_ccy);
 
     let mut diff = ImportDiffSummary::default();
     let mut mapped_fields = IndexMap::new();
     let now = Utc::now();
-    let as_of = input.balance_as_of_date.unwrap_or_else(latest_market_date);
+    let mut as_of = input.balance_as_of_date.unwrap_or_else(latest_market_date);
 
     // Detect repeated identical file upload across prior applied imports
-    let mut prior_file_match = false;
+    let reverted_previews: HashSet<String> = prior_imports
+        .iter()
+        .filter_map(|d| serde_json::from_value::<ImportAuditRecord>(d.payload.clone()).ok())
+        .filter(|a| a.reverted_at.is_some())
+        .map(|a| a.preview_id)
+        .collect();
     for doc in &prior_imports {
         if let Ok(prev) = serde_json::from_value::<ImportPreviewRecord>(doc.payload.clone()) {
             if prev.status == ImportPreviewStatus::Applied
+                && !reverted_previews.contains(&prev.preview_id)
                 && prev.normalized_input_digest == normalized_digest
             {
-                prior_file_match = true;
                 diff.warnings.push(format!(
                     "Repeated import detected: input digest matches previously applied preview '{}'. Existing records will remain unchanged rather than duplicated.",
                     prev.preview_id
@@ -1784,575 +3339,67 @@ pub async fn preview_import(
     let mut proposed_snapshot: Option<WealthSnapshotRecord> = None;
     let mut proposed_cashflows: Vec<CashflowEntryRecord> = Vec::new();
     let mut proposed_removal_ids: Vec<String> = Vec::new();
-    let mut seen_account_keys: HashSet<String> = HashSet::new();
 
     if !is_cashflow_shape {
         mapped_fields.insert("account".into(), "name / external_account_key".into());
         mapped_fields.insert("balance_or_value".into(), "reported_value".into());
         mapped_fields.insert("currency".into(), "currency".into());
 
-        // Compute before totals by currency and build stable lookup indexes
-        let mut existing_by_key: HashMap<String, &WealthAccountRecord> = HashMap::new();
-        let mut existing_by_name_ccy: HashMap<
-            (String, String, bool),
-            Option<&WealthAccountRecord>,
-        > = HashMap::new();
-        for a in existing_accounts.iter().filter(|a| !a.archived) {
-            if let Some(nv) = a.native_valuation() {
-                let sign = if a.effective_is_liability() {
-                    -1.0
-                } else {
-                    1.0
-                };
-                *diff
-                    .currency_before_totals
-                    .entry(a.currency.clone())
-                    .or_insert(0.0) += sign * nv;
-            }
-            let base_key = a
-                .source_lineage
-                .external_account_key
-                .clone()
-                .unwrap_or_else(|| a.account_id.clone());
-            let full_existing_key = match &a.source_lineage.lot_key {
-                Some(lk) if !lk.trim().is_empty() => format!("{base_key}::{lk}"),
-                _ => base_key.clone(),
-            };
-            existing_by_key.insert(full_existing_key, a);
-            existing_by_key.insert(a.account_id.clone(), a);
-            if a.source_lineage
-                .lot_key
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-            {
-                let nk = (
-                    a.name.trim().to_ascii_lowercase(),
-                    a.currency.to_ascii_uppercase(),
-                    a.effective_is_liability(),
-                );
-                existing_by_name_ccy
-                    .entry(nk)
-                    .and_modify(|slot| *slot = None)
-                    .or_insert(Some(a));
-            }
-        }
-        diff.currency_after_totals = diff.currency_before_totals.clone();
-
-        let mut snap_items: Vec<SnapshotItem> = Vec::new();
-        let mut control_totals: Vec<ControlTotalEntry> = Vec::new();
-        let mut itemized_after_by_ccy: HashMap<String, f64> = HashMap::new();
-
-        for (idx, row) in rows.iter().enumerate() {
-            let row_no = idx + 2;
-            let name = match first_col(row, &["account", "name", "holding", "asset", "security"]) {
-                Some(n) => n.to_string(),
-                None => {
-                    diff.skipped_rows += 1;
-                    diff.issues.push(ImportRowIssue {
-                        row_number: row_no,
-                        severity: "warning".into(),
-                        code: "missing_name".into(),
-                        message: "Row missing account/name column; skipped.".into(),
-                    });
-                    continue;
-                }
-            };
-            let category = first_col(
-                row,
-                &["category", "account_kind", "kind", "asset_class", "type"],
-            )
-            .unwrap_or("");
-            let ccy = first_col(row, &["currency", "ccy"])
-                .and_then(|c| normalize_currency(c).ok())
-                .unwrap_or_else(|| default_ccy.clone());
-            let row_date = first_col(row, &["date", "as_of_date", "valuation_date"])
-                .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-                .unwrap_or(as_of);
-
-            let units =
-                first_col(row, &["units", "quantity", "shares"]).and_then(parse_number_cell);
-            let unit_price =
-                first_col(row, &["unit_price", "price", "nav"]).and_then(parse_number_cell);
-            let raw_val = first_col(
-                row,
-                &[
-                    "balance",
-                    "value",
-                    "reported_value",
-                    "market_value",
-                    "amount",
-                ],
-            )
-            .and_then(parse_number_cell);
-
-            // Detect aggregate / control total row
-            let is_agg = first_col(row, &["is_aggregate", "row_type"])
-                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("total"))
-                || looks_like_aggregate_label(&name)
-                || looks_like_aggregate_label(category);
-
-            if is_agg {
-                if let Some(v) = raw_val {
-                    control_totals.push(ControlTotalEntry {
-                        label: name.clone(),
-                        category: category.to_string(),
-                        reported_total: v,
-                        currency: ccy.clone(),
-                        as_of_date: Some(row_date),
-                    });
-                }
-                diff.warnings.push(format!(
-                    "Row {row_no} ('{name}') detected as aggregate/control total; used strictly for verification, never summed."
-                ));
-                continue;
-            }
-
-            let kind = infer_account_kind_from_category(category, raw_val);
-            let quote_basis = if let Some(qb) = first_col(row, &["quote_basis", "basis"]) {
-                if qb.contains("10000") || qb.contains("10k") {
-                    QuoteBasis::Per10000Units
-                } else if qb.contains("unit") {
-                    QuoteBasis::PerUnit
-                } else if qb.contains("face") {
-                    QuoteBasis::FaceValue
-                } else {
-                    QuoteBasis::ValueOnly
-                }
-            } else if units.is_some() && unit_price.is_some() {
-                if kind == WealthAccountKind::MutualFundPer10k {
-                    QuoteBasis::Per10000Units
-                } else {
-                    QuoteBasis::PerUnit
-                }
-            } else {
-                QuoteBasis::ValueOnly
-            };
-            let is_liab = kind.is_default_liability()
-                || first_col(row, &["is_liability"])
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            let lot_key = first_col(row, &["lot_key", "lot"]).map(ToString::to_string);
-            let ext_key = first_col(row, &["account_id", "external_key", "external_account_key"])
-                .map(ToString::to_string)
-                .unwrap_or_else(|| {
-                    let slug: String = name
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_alphanumeric() {
-                                c.to_ascii_lowercase()
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    format!("imp_{slug}_{}", ccy.to_ascii_lowercase())
-                });
-            let full_key = match &lot_key {
-                Some(lk) => format!("{ext_key}::{lk}"),
-                None => ext_key.clone(),
-            };
-            seen_account_keys.insert(ext_key.clone());
-
-            let ticker = first_col(row, &["ticker", "symbol"]).map(|t| t.to_ascii_uppercase());
-            let matched_existing: Option<&WealthAccountRecord> = existing_by_key
-                .get(&full_key)
-                .copied()
-                .or_else(|| {
-                    if lot_key.is_none() {
-                        existing_by_key.get(&ext_key).copied()
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    if lot_key.is_none() {
-                        existing_by_name_ccy
-                            .get(&(name.trim().to_ascii_lowercase(), ccy.clone(), is_liab))
-                            .and_then(|opt| *opt)
-                    } else {
-                        None
-                    }
-                });
-            let mut acct = WealthAccountRecord {
-                account_id: matched_existing
-                    .map(|e| e.account_id.clone())
-                    .unwrap_or_else(|| format!("pwa_{}", &sha256_hex(full_key.as_bytes())[..10])),
+        let import = preview_balance_rows(
+            input,
+            &rows,
+            &conventions,
+            &existing_accounts,
+            scope,
+            now,
+            &mut diff,
+        );
+        as_of = import.as_of;
+        proposed_accounts = import.accounts;
+        proposed_removal_ids = import.removal_ids;
+        if !import.items.is_empty() || !import.control_totals.is_empty() {
+            proposed_snapshot = Some(WealthSnapshotRecord {
+                snapshot_id: new_pw_id("pwsnap"),
                 owner_id: scope.owner_id.clone(),
                 household_id: scope.household_id.clone(),
-                name: name.clone(),
-                institution_label: first_col(row, &["institution", "broker", "provider"])
-                    .map(ToString::to_string),
-                account_kind: kind,
-                entity_scope: if input.data_shape == ImportDataShape::BusinessSummary {
-                    EntityScope::Business
+                as_of_date: as_of,
+                holdings_as_of_date: input.holdings_as_of_date,
+                source_kind: input.source_kind,
+                data_shape: input.data_shape,
+                source_label: sanitize_text(&input.source_label, "source_label")?,
+                snapshot_scope: if input.data_shape == ImportDataShape::LatestNamedHoldings {
+                    SnapshotScope::HoldingsLatest
                 } else {
-                    EntityScope::Household
+                    SnapshotScope::AccountItemized
                 },
-                member_label: first_col(row, &["member", "owner_label"]).map(ToString::to_string),
-                currency: ccy.clone(),
-                is_liability: is_liab,
-                is_future_commitment: kind.is_future_commitment(),
-                units,
-                quote_basis,
-                unit_price,
-                reported_value: raw_val.map(|v| if is_liab { v.abs() } else { v }),
-                ticker: ticker.clone(),
-                valuation_source: if input.source_label.is_empty() {
-                    "import".to_string()
-                } else {
-                    input.source_label.clone()
-                },
-                valuation_as_of: Some(row_date),
-                liquidity_tier: kind.default_liquidity(),
-                available_from_date: None,
-                maturity_date: None,
-                restrictions: vec![],
-                tax_wrapper: first_col(row, &["tax_wrapper", "wrapper"]).map(ToString::to_string),
-                locked: false,
-                risk_modeled: matches!(
-                    kind,
-                    WealthAccountKind::Equity
-                        | WealthAccountKind::BrokerageInvestment
-                        | WealthAccountKind::MutualFundPer10k
-                        | WealthAccountKind::DigitalAsset
-                ),
-                mortgage_terms: None,
-                source_lineage: SourceLineage {
-                    source_system: if input.source_label.is_empty() {
-                        "import".to_string()
-                    } else {
-                        input.source_label.clone()
-                    },
-                    external_account_key: Some(ext_key.clone()),
-                    lot_key: lot_key.clone(),
-                    ..Default::default()
-                },
-                tags: first_col(row, &["tags"])
-                    .map(|s| {
-                        s.split(';')
-                            .map(str::trim)
-                            .filter(|t| !t.is_empty())
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                notes: None,
+                items: import.items,
+                control_totals: import.control_totals,
+                fx_rates_per_usd: fx_table_for_snapshot(state, &household, as_of).await,
+                input_digest: Some(normalized_digest.clone()),
+                replaces_snapshot_id: None,
                 archived: false,
                 schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
                 revision: 1,
                 created_at: now,
                 updated_at: now,
-            };
-
-            let new_val = acct.native_valuation().unwrap_or(0.0);
-            let sign = if is_liab { -1.0 } else { 1.0 };
-            *itemized_after_by_ccy.entry(ccy.clone()).or_insert(0.0) += sign * new_val;
-
-            if let Some(prev) = matched_existing {
-                if !prev.source_lineage.source_system.is_empty() {
-                    acct.source_lineage.source_system = prev.source_lineage.source_system.clone();
-                }
-                let prev_val = prev.native_valuation().unwrap_or(0.0);
-                let prev_sign = if prev.effective_is_liability() {
-                    -1.0
-                } else {
-                    1.0
-                };
-                let delta = round_currency(sign * new_val - prev_sign * prev_val, &ccy);
-                if prev.currency != ccy {
-                    diff.conflicts.push(ImportConflict {
-                        key: ext_key.clone(),
-                        field: "currency".into(),
-                        existing_value: prev.currency.clone(),
-                        proposed_value: ccy.clone(),
-                        reason: "Imported currency differs from existing account currency.".into(),
-                    });
-                }
-                if delta.abs() <= 1e-6 && !prior_file_match {
-                    diff.unchanged += 1;
-                } else if prior_file_match && delta.abs() <= 1e-6 {
-                    diff.duplicate_rows_detected += 1;
-                    diff.unchanged += 1;
-                } else {
-                    diff.updates += 1;
-                    *diff.currency_after_totals.entry(ccy.clone()).or_insert(0.0) += delta;
-                }
-                diff.account_deltas.push(ImportAccountDelta {
-                    account_key: ext_key.clone(),
-                    account_name: name.clone(),
-                    currency: ccy.clone(),
-                    before_value: round_currency(prev_sign * prev_val, &ccy),
-                    after_value: round_currency(sign * new_val, &ccy),
-                    delta_value: delta,
-                    action: if delta.abs() <= 1e-6 {
-                        "unchanged"
-                    } else {
-                        "update"
-                    }
-                    .into(),
-                });
-                acct.created_at = prev.created_at;
-            } else {
-                diff.additions += 1;
-                *diff.currency_after_totals.entry(ccy.clone()).or_insert(0.0) += sign * new_val;
-                diff.account_deltas.push(ImportAccountDelta {
-                    account_key: ext_key.clone(),
-                    account_name: name.clone(),
-                    currency: ccy.clone(),
-                    before_value: 0.0,
-                    after_value: round_currency(sign * new_val, &ccy),
-                    delta_value: round_currency(sign * new_val, &ccy),
-                    action: "add".into(),
-                });
-            }
-
-            snap_items.push(SnapshotItem {
-                item_id: format!("si_{}_{}", idx, acct.account_id),
-                account_id: Some(acct.account_id.clone()),
-                name: acct.name.clone(),
-                account_kind: acct.account_kind,
-                entity_scope: acct.entity_scope,
-                member_label: acct.member_label.clone(),
-                currency: acct.currency.clone(),
-                is_liability: acct.is_liability,
-                is_future_commitment: acct.is_future_commitment,
-                units: acct.units,
-                quote_basis: acct.quote_basis,
-                unit_price: acct.unit_price,
-                reported_value: acct.reported_value,
-                ticker: acct.ticker.clone(),
-                liquidity_tier: Some(acct.liquidity_tier),
-                risk_modeled: Some(acct.risk_modeled),
-                source_lineage: acct.source_lineage.clone(),
-                valuation_as_of: acct.valuation_as_of,
-                tags: acct.tags.clone(),
-            });
-            proposed_accounts.push(acct);
-        }
-
-        // Control total checks
-        for ct in &control_totals {
-            let item_sum = *itemized_after_by_ccy.get(&ct.currency).unwrap_or(&0.0);
-            let var = round_currency(ct.reported_total - item_sum, &ct.currency);
-            diff.control_total_checks.push(ControlCheckVariance {
-                label: ct.label.clone(),
-                currency: ct.currency.clone(),
-                control_total: round_currency(ct.reported_total, &ct.currency),
-                itemized_total: round_currency(item_sum, &ct.currency),
-                variance: var,
-                status: if var.abs() <= 1.0 {
-                    "matched"
-                } else {
-                    "variance"
-                }
-                .into(),
             });
         }
-
-        // Only propose removals when explicitly requested (partial imports NEVER remove absent entries!)
-        if input.allow_removals_proposal {
-            for a in existing_accounts.iter().filter(|a| !a.archived) {
-                let key = a
-                    .source_lineage
-                    .external_account_key
-                    .as_deref()
-                    .unwrap_or(&a.account_id);
-                if !seen_account_keys.contains(key) {
-                    proposed_removal_ids.push(a.account_id.clone());
-                }
-            }
-            diff.proposed_removals = proposed_removal_ids.len();
-        }
-
-        proposed_snapshot = Some(WealthSnapshotRecord {
-            snapshot_id: new_pw_id("pwsnap"),
-            owner_id: scope.owner_id.clone(),
-            household_id: scope.household_id.clone(),
-            as_of_date: as_of,
-            holdings_as_of_date: input.holdings_as_of_date,
-            source_kind: input.source_kind,
-            data_shape: input.data_shape,
-            source_label: sanitize_text(&input.source_label, "source_label")?,
-            snapshot_scope: if input.data_shape == ImportDataShape::LatestNamedHoldings {
-                SnapshotScope::HoldingsLatest
-            } else {
-                SnapshotScope::AccountItemized
-            },
-            items: snap_items,
-            control_totals,
-            fx_rates_per_usd: IndexMap::new(),
-            input_digest: Some(normalized_digest.clone()),
-            replaces_snapshot_id: None,
-            archived: false,
-            schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
-            revision: 1,
-            created_at: now,
-            updated_at: now,
-        });
     } else {
         // Cashflow / monthly summary / business summary import
         mapped_fields.insert("date_or_month".into(), "date / period_month".into());
         mapped_fields.insert("category".into(), "category".into());
         mapped_fields.insert("amount".into(), "amount".into());
-
-        let existing_dedup_keys: HashSet<String> = existing_cfs
-            .iter()
-            .filter(|c| !c.archived)
-            .filter_map(|c| c.dedup_key.clone())
-            .collect();
-        let itemized_months: HashSet<String> = existing_cfs
-            .iter()
-            .filter(|c| !c.archived && !c.is_summary_row)
-            .map(|c| {
-                c.period_month
-                    .clone()
-                    .unwrap_or_else(|| c.date.format("%Y-%m").to_string())
-            })
-            .collect();
-
-        let is_summary = input.data_shape == ImportDataShape::MonthlyCategorySummary;
-
-        for (idx, row) in rows.iter().enumerate() {
-            let row_no = idx + 2;
-            let raw_amt =
-                match first_col(row, &["amount", "value", "total"]).and_then(parse_number_cell) {
-                    Some(v) => v,
-                    None => {
-                        diff.skipped_rows += 1;
-                        diff.issues.push(ImportRowIssue {
-                            row_number: row_no,
-                            severity: "warning".into(),
-                            code: "invalid_amount".into(),
-                            message: "Row missing numeric amount; skipped.".into(),
-                        });
-                        continue;
-                    }
-                };
-            let ccy = first_col(row, &["currency", "ccy"])
-                .and_then(|c| normalize_currency(c).ok())
-                .unwrap_or_else(|| default_ccy.clone());
-            let (date, period_month) = if let Some(d_str) = first_col(row, &["date", "tx_date"]) {
-                let parsed = NaiveDate::parse_from_str(d_str, "%Y-%m-%d").unwrap_or(as_of);
-                (parsed, parsed.format("%Y-%m").to_string())
-            } else if let Some(m_str) = first_col(row, &["month", "period_month", "period"]) {
-                let d =
-                    NaiveDate::parse_from_str(&format!("{m_str}-01"), "%Y-%m-%d").unwrap_or(as_of);
-                (d, m_str.to_string())
-            } else {
-                (as_of, as_of.format("%Y-%m").to_string())
-            };
-
-            let category = first_col(row, &["category", "group"])
-                .unwrap_or("Uncategorized")
-                .to_string();
-            let raw_kind = first_col(row, &["kind", "type", "direction"]).unwrap_or("");
-            let desc = first_col(row, &["description", "memo", "note"]).map(ToString::to_string);
-            let mut kind = infer_cashflow_kind(raw_kind, &category, raw_amt);
-            let mut entity_scope = if input.data_shape == ImportDataShape::BusinessSummary {
-                EntityScope::Business
-            } else {
-                EntityScope::Household
-            };
-            let mut essential = first_col(row, &["essential"])
-                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-            let mut final_cat = category.clone();
-
-            // Apply user-defined classification rules automatically
-            for rule in rules.iter().filter(|r| r.enabled) {
-                let text_hit = !rule.match_substring.is_empty()
-                    && desc
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .contains(&rule.match_substring.to_ascii_lowercase());
-                let cat_hit = rule
-                    .match_category
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case(&category));
-                if text_hit || cat_hit {
-                    if let Some(sc) = rule.assign_entity_scope {
-                        entity_scope = sc;
-                    }
-                    if let Some(k) = rule.assign_kind {
-                        kind = k;
-                    }
-                    if let Some(ref c) = rule.assign_category {
-                        final_cat = c.clone();
-                    }
-                    if let Some(e) = rule.assign_essential {
-                        essential = e;
-                    }
-                }
-            }
-
-            if is_summary && itemized_months.contains(&period_month) {
-                diff.warnings.push(format!(
-                    "Row {row_no}: monthly summary for {period_month} overlaps existing itemized transactions (will not be double-counted)."
-                ));
-            }
-
-            // Dedup key preserves legitimate identical same-day purchases when row index/tx_id differs,
-            // while catching exact file replays via normalized_digest + row index.
-            let explicit_tx_id = first_col(row, &["tx_id", "transaction_id", "id"]);
-            let dedup_key = match explicit_tx_id {
-                Some(tid) => format!("txid::{tid}"),
-                None => format!("file::{normalized_digest}::row::{idx}"),
-            };
-            if existing_dedup_keys.contains(&dedup_key) {
-                diff.duplicate_rows_detected += 1;
-                diff.unchanged += 1;
-                continue;
-            }
-
-            let cf = CashflowEntryRecord {
-                entry_id: new_pw_id("pwcf"),
-                owner_id: scope.owner_id.clone(),
-                household_id: scope.household_id.clone(),
-                date,
-                entity_scope,
-                kind,
-                amount: raw_amt.abs(),
-                currency: ccy.clone(),
-                account_id: first_col(row, &["account", "account_id"]).map(ToString::to_string),
-                counterparty_account_id: first_col(
-                    row,
-                    &["counterparty", "counterparty_account_id"],
-                )
-                .map(ToString::to_string),
-                category: final_cat,
-                essential,
-                description: desc,
-                is_summary_row: is_summary,
-                period_month: Some(period_month),
-                fee_amount: first_col(row, &["fee", "fee_amount"])
-                    .and_then(parse_number_cell)
-                    .unwrap_or(0.0)
-                    .abs(),
-                fx_rate_at_tx: first_col(row, &["fx_rate"]).and_then(parse_number_cell),
-                linked_expense_entry_id: None,
-                splits: vec![],
-                review_status: if raw_kind.is_empty() && category == "Uncategorized" {
-                    ReviewStatus::NeedsReview
-                } else {
-                    ReviewStatus::Confirmed
-                },
-                dedup_key: Some(dedup_key),
-                source_label: if input.source_label.is_empty() {
-                    None
-                } else {
-                    Some(input.source_label.clone())
-                },
-                archived: false,
-                schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
-                revision: 1,
-                created_at: now,
-                updated_at: now,
-            };
-            diff.additions += 1;
-            *diff.currency_after_totals.entry(ccy).or_insert(0.0) += raw_amt.abs();
-            proposed_cashflows.push(cf);
-        }
+        proposed_cashflows = preview_cashflow_rows(
+            input,
+            &rows,
+            &conventions,
+            &existing_cfs,
+            &rules,
+            &normalized_digest,
+            scope,
+            now,
+            &mut diff,
+        );
     }
 
     let preview_id = new_pw_id("pwimp");
@@ -2408,20 +3455,14 @@ pub async fn preview_import(
         updated_at: now,
     };
 
-    let val = serde_json::to_value(&preview)
-        .map_err(|e| ApiError::internal(format!("Serialize import preview: {e}")))?;
-    state
-        .store
-        .pw_upsert_doc(
-            PersonalWealthCollection::Imports,
-            &preview_id,
-            &scope.owner_id,
-            &scope.household_id,
-            None,
-            &val,
-        )
-        .await
-        .map_err(map_store_error)?;
+    store_import_preview(state, scope, &preview)
+        .await?
+        .map_err(|parts| {
+            ApiError::too_large(format!(
+                "This file is too large for one import ({} rows). Split it into {parts} parts and import them one after another.",
+                rows.len()
+            ))
+        })?;
     state
         .audit(
             "personal_wealth.import.preview",
@@ -2433,8 +3474,168 @@ pub async fn preview_import(
     Ok(preview)
 }
 
-/// Apply an explicitly confirmed, unexpired import preview atomically and idempotently.
-/// Concurrent duplicate apply submissions coalesce onto a single write.
+/// Optional fields read back the same whether absent or null.
+fn drop_nulls(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|_, v| !v.is_null());
+            fields.values_mut().for_each(drop_nulls);
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_nulls),
+        _ => {}
+    }
+}
+
+/// Store a preview, without its nulls so that more rows fit. The inner error is the number of
+/// parts to split the file into when it does not fit one document.
+async fn store_import_preview(
+    state: &AppState,
+    scope: &PrincipalScope,
+    preview: &ImportPreviewRecord,
+) -> Result<Result<(), usize>, ApiError> {
+    let mut val = serde_json::to_value(preview)
+        .map_err(|e| ApiError::internal(format!("Serialize import preview: {e}")))?;
+    drop_nulls(&mut val);
+    let parts = (val.to_string().len() / MAX_IMPORT_PREVIEW_BYTES + 1).max(2);
+    if val.to_string().len() > MAX_IMPORT_PREVIEW_BYTES {
+        return Ok(Err(parts));
+    }
+    let stored = state
+        .store
+        .pw_upsert_doc(
+            PersonalWealthCollection::Imports,
+            &preview.preview_id,
+            &scope.owner_id,
+            &scope.household_id,
+            None,
+            &val,
+        )
+        .await;
+    match stored {
+        Ok(_) => Ok(Ok(())),
+        Err(NamiError::TooLarge(_)) => Ok(Err(parts)),
+        Err(e) => Err(map_store_error(e)),
+    }
+}
+
+/// Audit record of an import; its id follows from the preview so an interrupted apply finds it.
+fn import_audit_id(preview_id: &str) -> String {
+    format!(
+        "pwaud_{}",
+        preview_id.strip_prefix("pwimp_").unwrap_or(preview_id)
+    )
+}
+
+async fn load_import_audit(
+    state: &AppState,
+    scope: &PrincipalScope,
+    audit_id: &str,
+) -> Result<Option<ImportAuditRecord>, ApiError> {
+    state
+        .store
+        .pw_get_doc(
+            PersonalWealthCollection::Imports,
+            audit_id,
+            &scope.owner_id,
+            &scope.household_id,
+        )
+        .await
+        .map_err(map_store_error)?
+        .map(|doc| {
+            serde_json::from_value(doc.payload)
+                .map_err(|e| ApiError::internal(format!("Corrupt import audit record: {e}")))
+        })
+        .transpose()
+}
+
+async fn store_record<T: Serialize>(
+    state: &AppState,
+    scope: &PrincipalScope,
+    collection: PersonalWealthCollection,
+    doc_id: &str,
+    record: &T,
+) -> Result<u64, ApiError> {
+    let val = serde_json::to_value(record)
+        .map_err(|e| ApiError::internal(format!("Serialize '{doc_id}': {e}")))?;
+    state
+        .store
+        .pw_upsert_doc(
+            collection,
+            doc_id,
+            &scope.owner_id,
+            &scope.household_id,
+            None,
+            &val,
+        )
+        .await
+        .map_err(map_store_error)
+}
+
+/// Everything a preview writes, in the order it is written.
+fn planned_import_writes(
+    preview: &ImportPreviewRecord,
+) -> Result<Vec<(PersonalWealthCollection, String, Value)>, ApiError> {
+    let serialize = |r: Result<Value, serde_json::Error>| {
+        r.map_err(|e| ApiError::internal(format!("Serialize import record: {e}")))
+    };
+    let mut writes = Vec::new();
+    for acct in &preview.proposed_accounts {
+        writes.push((
+            PersonalWealthCollection::Accounts,
+            acct.account_id.clone(),
+            serialize(serde_json::to_value(acct))?,
+        ));
+    }
+    if let Some(ref snap) = preview.proposed_snapshot {
+        writes.push((
+            PersonalWealthCollection::Snapshots,
+            snap.snapshot_id.clone(),
+            serialize(serde_json::to_value(snap))?,
+        ));
+    }
+    for cf in &preview.proposed_cashflows {
+        writes.push((
+            PersonalWealthCollection::Cashflows,
+            cf.entry_id.clone(),
+            serialize(serde_json::to_value(CashflowCollectionItem::Entry(
+                cf.clone(),
+            )))?,
+        ));
+    }
+    Ok(writes)
+}
+
+/// Current stored versions of the documents an import touches.
+async fn stored_docs_by_ref(
+    state: &AppState,
+    scope: &PrincipalScope,
+    collections: impl IntoIterator<Item = PersonalWealthCollection>,
+) -> Result<HashMap<(PersonalWealthCollection, String), PersonalWealthStoredDoc>, ApiError> {
+    let mut out = HashMap::new();
+    for collection in collections.into_iter().collect::<HashSet<_>>() {
+        let docs = state
+            .store
+            .pw_list_docs(
+                collection,
+                &scope.owner_id,
+                &scope.household_id,
+                ALL_RECORDS,
+            )
+            .await
+            .map_err(map_store_error)?;
+        out.extend(
+            docs.into_iter()
+                .map(|d| ((collection, d.doc_id.clone()), d)),
+        );
+    }
+    Ok(out)
+}
+
+/// Apply an explicitly confirmed, unexpired import preview idempotently.
+///
+/// The audit record with the prior state is stored before the first change, so an apply that is
+/// interrupted can be finished by repeating the call, or undone with a revert. Concurrent
+/// duplicate submissions coalesce onto a single write.
 pub async fn apply_import(
     state: &AppState,
     scope: &PrincipalScope,
@@ -2493,20 +3694,21 @@ pub async fn apply_import(
             "Import preview was already applied under a different idempotency key.",
         ));
     }
+    let audit_id = import_audit_id(&preview.preview_id);
+    let interrupted = load_import_audit(state, scope, &audit_id).await?;
+    if preview.status == ImportPreviewStatus::Reverted
+        || interrupted
+            .as_ref()
+            .is_some_and(|a| a.reverted_at.is_some())
+    {
+        return Err(ApiError::conflict(
+            "This import was reverted. Preview the file again to import it once more.",
+        ));
+    }
 
-    if Utc::now() > preview.expires_at {
+    if interrupted.is_none() && Utc::now() > preview.expires_at {
         preview.status = ImportPreviewStatus::Expired;
-        let _ = state
-            .store
-            .pw_upsert_doc(
-                PersonalWealthCollection::Imports,
-                &preview.preview_id,
-                &scope.owner_id,
-                &scope.household_id,
-                None,
-                &serde_json::to_value(&preview).unwrap_or(Value::Null),
-            )
-            .await;
+        let _ = store_import_preview(state, scope, &preview).await;
         return Err(ApiError::gone(format!(
             "Import preview '{}' has expired; generate a fresh preview before applying.",
             preview.preview_id
@@ -2524,10 +3726,15 @@ pub async fn apply_import(
     // Revalidate household revision fail-closed so stale previews are rejected
     let household = load_household_config(state, scope).await?;
     if household.revision != preview.expected_household_revision {
-        return Err(ApiError::conflict(format!(
-            "Stale import preview: household revision changed from {} to {}. Re-preview before applying.",
-            preview.expected_household_revision, household.revision
-        )));
+        return Err(ApiError::conflict(match interrupted {
+            Some(_) => format!(
+                "This import stopped part-way and the household changed since. Revert import '{audit_id}', then preview the file again."
+            ),
+            None => format!(
+                "Stale import preview: household revision changed from {} to {}. Re-preview before applying.",
+                preview.expected_household_revision, household.revision
+            ),
+        }));
     }
 
     if input.allow_removals && !input.confirm_removals {
@@ -2536,166 +3743,140 @@ pub async fn apply_import(
         ));
     }
 
-    // Capture pre-apply state for reversible audit trail (without retaining raw source files)
-    let mut prior_docs: Vec<PersonalWealthStoredDoc> = Vec::new();
-    let mut created_doc_refs: Vec<(PersonalWealthCollection, String)> = Vec::new();
+    let writes = planned_import_writes(&preview)?;
+    let touched = writes.iter().map(|(collection, _, _)| *collection).chain(
+        (!preview.proposed_removal_ids.is_empty()).then_some(PersonalWealthCollection::Accounts),
+    );
+    let stored = stored_docs_by_ref(state, scope, touched).await?;
+
+    let mut audit_rec = match interrupted {
+        Some(audit_rec) => audit_rec,
+        None => {
+            // Capture pre-apply state for reversible audit trail (without retaining raw source files)
+            let removed_doc_ids: Vec<String> = if input.allow_removals && input.confirm_removals {
+                preview
+                    .proposed_removal_ids
+                    .iter()
+                    .filter(|id| {
+                        stored.contains_key(&(PersonalWealthCollection::Accounts, (*id).clone()))
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                vec![]
+            };
+            let mut prior_docs = Vec::new();
+            let mut created_doc_refs = Vec::new();
+            for (collection, id, _) in &writes {
+                match stored.get(&(*collection, id.clone())) {
+                    Some(prev) => prior_docs.push(prev.clone()),
+                    None => created_doc_refs.push((*collection, id.clone())),
+                }
+            }
+            prior_docs.extend(removed_doc_ids.iter().filter_map(|id| {
+                stored
+                    .get(&(PersonalWealthCollection::Accounts, id.clone()))
+                    .cloned()
+            }));
+            let audit_rec = ImportAuditRecord {
+                audit_id: audit_id.clone(),
+                preview_id: preview.preview_id.clone(),
+                owner_id: scope.owner_id.clone(),
+                household_id: scope.household_id.clone(),
+                normalized_input_digest: preview.normalized_input_digest.clone(),
+                idempotency_key: idem_key.clone(),
+                applied_at: Utc::now(),
+                reverted_at: None,
+                created_doc_refs,
+                prior_docs,
+                removed_doc_ids,
+                completed: false,
+                summary: "Import started.".to_string(),
+            };
+            store_record(
+                state,
+                scope,
+                PersonalWealthCollection::Imports,
+                &audit_id,
+                &audit_rec,
+            )
+            .await?;
+            audit_rec
+        }
+    };
+
     let mut writes_performed = 0_usize;
     let mut removals_performed = 0_usize;
-
-    for acct in &preview.proposed_accounts {
-        if let Some(prev) = state
-            .store
-            .pw_get_doc(
-                PersonalWealthCollection::Accounts,
-                &acct.account_id,
-                &scope.owner_id,
-                &scope.household_id,
-            )
-            .await
-            .map_err(map_store_error)?
-        {
-            prior_docs.push(prev);
-        } else {
-            created_doc_refs.push((PersonalWealthCollection::Accounts, acct.account_id.clone()));
-        }
-        let val = serde_json::to_value(acct)
-            .map_err(|e| ApiError::internal(format!("Serialize account: {e}")))?;
-        state
-            .store
-            .pw_upsert_doc(
-                PersonalWealthCollection::Accounts,
-                &acct.account_id,
-                &scope.owner_id,
-                &scope.household_id,
-                None,
-                &val,
-            )
-            .await
-            .map_err(map_store_error)?;
-        writes_performed += 1;
-    }
-
-    if let Some(ref snap) = preview.proposed_snapshot {
-        created_doc_refs.push((
-            PersonalWealthCollection::Snapshots,
-            snap.snapshot_id.clone(),
-        ));
-        let val = serde_json::to_value(snap)
-            .map_err(|e| ApiError::internal(format!("Serialize snapshot: {e}")))?;
-        state
-            .store
-            .pw_upsert_doc(
-                PersonalWealthCollection::Snapshots,
-                &snap.snapshot_id,
-                &scope.owner_id,
-                &scope.household_id,
-                None,
-                &val,
-            )
-            .await
-            .map_err(map_store_error)?;
-        writes_performed += 1;
-    }
-
-    for cf in &preview.proposed_cashflows {
-        created_doc_refs.push((PersonalWealthCollection::Cashflows, cf.entry_id.clone()));
-        let wrapped = CashflowCollectionItem::Entry(cf.clone());
-        let val = serde_json::to_value(&wrapped)
-            .map_err(|e| ApiError::internal(format!("Serialize cashflow: {e}")))?;
-        state
-            .store
-            .pw_upsert_doc(
-                PersonalWealthCollection::Cashflows,
-                &cf.entry_id,
-                &scope.owner_id,
-                &scope.household_id,
-                None,
-                &val,
-            )
-            .await
-            .map_err(map_store_error)?;
-        writes_performed += 1;
-    }
-
-    // Only remove entries if BOTH flags are explicitly set
-    if input.allow_removals && input.confirm_removals {
-        for rem_id in &preview.proposed_removal_ids {
-            if let Some(prev) = state
-                .store
-                .pw_get_doc(
-                    PersonalWealthCollection::Accounts,
-                    rem_id,
-                    &scope.owner_id,
-                    &scope.household_id,
-                )
-                .await
-                .map_err(map_store_error)?
-            {
-                prior_docs.push(prev);
+    if !audit_rec.completed {
+        let prior_revision: HashMap<(PersonalWealthCollection, &str), u64> = audit_rec
+            .prior_docs
+            .iter()
+            .map(|d| ((d.collection, d.doc_id.as_str()), d.revision))
+            .collect();
+        for (collection, id, val) in &writes {
+            // On a repeated call, documents the interrupted apply already wrote are ahead of
+            // their recorded prior revision.
+            let before = prior_revision
+                .get(&(*collection, id.as_str()))
+                .copied()
+                .unwrap_or(0);
+            let current = stored
+                .get(&(*collection, id.clone()))
+                .map_or(0, |d| d.revision);
+            if current == before {
                 state
                     .store
-                    .pw_delete_doc(
-                        PersonalWealthCollection::Accounts,
-                        rem_id,
+                    .pw_upsert_doc(
+                        *collection,
+                        id,
                         &scope.owner_id,
                         &scope.household_id,
-                        None,
+                        Some(before),
+                        val,
                     )
                     .await
                     .map_err(map_store_error)?;
-                removals_performed += 1;
             }
+            writes_performed += 1;
         }
-    }
-
-    let now = Utc::now();
-    let audit_id = new_pw_id("pwaud");
-    let audit_rec = ImportAuditRecord {
-        audit_id: audit_id.clone(),
-        preview_id: preview.preview_id.clone(),
-        owner_id: scope.owner_id.clone(),
-        household_id: scope.household_id.clone(),
-        normalized_input_digest: preview.normalized_input_digest.clone(),
-        idempotency_key: idem_key.clone(),
-        applied_at: now,
-        reverted_at: None,
-        created_doc_refs,
-        prior_docs,
-        summary: format!(
+        for id in &audit_rec.removed_doc_ids {
+            state
+                .store
+                .pw_delete_doc(
+                    PersonalWealthCollection::Accounts,
+                    id,
+                    &scope.owner_id,
+                    &scope.household_id,
+                    None,
+                )
+                .await
+                .map_err(map_store_error)?;
+            removals_performed += 1;
+        }
+        audit_rec.applied_at = Utc::now();
+        audit_rec.completed = true;
+        audit_rec.summary = format!(
             "Applied {writes_performed} write(s) and {removals_performed} removal(s) from preview '{}'.",
             preview.preview_id
-        ),
-    };
-    state
-        .store
-        .pw_upsert_doc(
+        );
+        store_record(
+            state,
+            scope,
             PersonalWealthCollection::Imports,
             &audit_id,
-            &scope.owner_id,
-            &scope.household_id,
-            None,
-            &serde_json::to_value(&audit_rec).unwrap_or(Value::Null),
+            &audit_rec,
         )
-        .await
-        .map_err(map_store_error)?;
+        .await?;
+    }
 
     preview.status = ImportPreviewStatus::Applied;
     preview.applied_idempotency_key = Some(idem_key);
-    preview.applied_at = Some(now);
+    preview.applied_at = Some(audit_rec.applied_at);
     preview.audit_record_id = Some(audit_id.clone());
-    preview.updated_at = now;
-    state
-        .store
-        .pw_upsert_doc(
-            PersonalWealthCollection::Imports,
-            &preview.preview_id,
-            &scope.owner_id,
-            &scope.household_id,
-            None,
-            &serde_json::to_value(&preview).unwrap_or(Value::Null),
-        )
-        .await
-        .map_err(map_store_error)?;
+    preview.updated_at = audit_rec.applied_at;
+    store_import_preview(state, scope, &preview)
+        .await?
+        .map_err(|_| ApiError::too_large("This import preview is too large to update."))?;
 
     let new_hh_rev = bump_household_revision(state, scope).await?;
     state
@@ -2719,7 +3900,17 @@ pub async fn apply_import(
     })
 }
 
+fn stored_doc_label(doc: &PersonalWealthStoredDoc) -> String {
+    ["name", "description", "source_label", "category"]
+        .iter()
+        .filter_map(|field| doc.payload.get(*field).and_then(Value::as_str))
+        .find(|s| !s.is_empty())
+        .unwrap_or(&doc.doc_id)
+        .to_string()
+}
+
 /// Revert a previously applied import using its reversible `ImportAuditRecord`.
+/// Refuses, changing nothing, when a record the import wrote was edited or deleted since.
 pub async fn revert_import(
     state: &AppState,
     scope: &PrincipalScope,
@@ -2727,25 +3918,79 @@ pub async fn revert_import(
     ctx: Option<&RequestContext>,
 ) -> Result<Value, ApiError> {
     validate_document_id(audit_id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    let doc = state
+    let mut audit_rec = load_import_audit(state, scope, audit_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("Import audit record '{audit_id}' not found."))
+        })?;
+    let lock = import_apply_lock(state, scope, &audit_rec.preview_id);
+    let _guard = lock.lock().await;
+    if audit_rec.reverted_at.is_some() {
+        return Err(ApiError::conflict(
+            "Import audit record was already reverted.",
+        ));
+    }
+    let mut preview: Option<ImportPreviewRecord> = state
         .store
         .pw_get_doc(
             PersonalWealthCollection::Imports,
-            audit_id,
+            &audit_rec.preview_id,
             &scope.owner_id,
             &scope.household_id,
         )
         .await
         .map_err(map_store_error)?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("Import audit record '{audit_id}' not found."))
-        })?;
-    let mut audit_rec: ImportAuditRecord = serde_json::from_value(doc.payload)
-        .map_err(|e| ApiError::internal(format!("Corrupt import audit record: {e}")))?;
-    if audit_rec.reverted_at.is_some() {
-        return Err(ApiError::conflict(
-            "Import audit record was already reverted.",
-        ));
+        .and_then(|d| serde_json::from_value(d.payload).ok());
+
+    let stored = stored_docs_by_ref(
+        state,
+        scope,
+        audit_rec
+            .created_doc_refs
+            .iter()
+            .map(|(collection, _)| *collection)
+            .chain(audit_rec.prior_docs.iter().map(|d| d.collection)),
+    )
+    .await?;
+    let removed: HashSet<&str> = audit_rec
+        .removed_doc_ids
+        .iter()
+        .chain(preview.iter().flat_map(|p| &p.proposed_removal_ids))
+        .map(String::as_str)
+        .collect();
+
+    // An import writes each record once, so any further revision is a later edit.
+    let mut changed: Vec<String> = Vec::new();
+    for (collection, id) in &audit_rec.created_doc_refs {
+        if let Some(doc) = stored
+            .get(&(*collection, id.clone()))
+            .filter(|d| d.revision > 1)
+        {
+            changed.push(stored_doc_label(doc));
+        }
+    }
+    for prior in &audit_rec.prior_docs {
+        match stored.get(&(prior.collection, prior.doc_id.clone())) {
+            Some(doc) if doc.payload == prior.payload => {}
+            Some(doc) if doc.revision > prior.revision + 1 => changed.push(stored_doc_label(doc)),
+            None if !removed.contains(prior.doc_id.as_str()) => {
+                changed.push(format!("{} (deleted)", stored_doc_label(prior)));
+            }
+            _ => {}
+        }
+    }
+    if !changed.is_empty() {
+        let shown = changed.iter().take(5).cloned().collect::<Vec<_>>();
+        let more = changed.len().saturating_sub(shown.len());
+        return Err(ApiError::conflict(format!(
+            "This import cannot be reverted because records it wrote were changed afterwards: {}{}. Nothing was changed; correct those records by hand.",
+            shown.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        )));
     }
 
     let mut deleted_count = 0_usize;
@@ -2761,34 +4006,34 @@ pub async fn revert_import(
     }
     let mut restored_count = 0_usize;
     for prior in &audit_rec.prior_docs {
-        state
-            .store
-            .pw_upsert_doc(
-                prior.collection,
-                &prior.doc_id,
-                &scope.owner_id,
-                &scope.household_id,
-                None,
-                &prior.payload,
-            )
-            .await
-            .map_err(map_store_error)?;
+        store_record(
+            state,
+            scope,
+            prior.collection,
+            &prior.doc_id,
+            &prior.payload,
+        )
+        .await?;
         restored_count += 1;
     }
 
-    audit_rec.reverted_at = Some(Utc::now());
-    state
-        .store
-        .pw_upsert_doc(
-            PersonalWealthCollection::Imports,
-            audit_id,
-            &scope.owner_id,
-            &scope.household_id,
-            None,
-            &serde_json::to_value(&audit_rec).unwrap_or(Value::Null),
-        )
-        .await
-        .map_err(map_store_error)?;
+    let now = Utc::now();
+    audit_rec.reverted_at = Some(now);
+    store_record(
+        state,
+        scope,
+        PersonalWealthCollection::Imports,
+        audit_id,
+        &audit_rec,
+    )
+    .await?;
+    if let Some(preview) = preview.as_mut() {
+        preview.status = ImportPreviewStatus::Reverted;
+        preview.updated_at = now;
+        store_import_preview(state, scope, preview)
+            .await?
+            .map_err(|_| ApiError::too_large("This import preview is too large to update."))?;
+    }
     let new_rev = bump_household_revision(state, scope).await?;
     state
         .audit(
@@ -2855,9 +4100,23 @@ pub struct RecordCashflowInput {
 pub async fn upsert_cashflow_entry(
     state: &AppState,
     scope: &PrincipalScope,
-    input: &RecordCashflowInput,
+    payload: &Value,
     ctx: Option<&RequestContext>,
 ) -> Result<CashflowEntryRecord, ApiError> {
+    let request = read_upsert::<RecordCashflowInput, CashflowEntryRecord>(
+        state,
+        scope,
+        UpsertTarget {
+            collection: PersonalWealthCollection::Cashflows,
+            id_field: "entry_id",
+            id_prefix: "pwcf",
+            record_type: Some("entry"),
+        },
+        payload,
+        refresh_entry_fields,
+    )
+    .await?;
+    let input = &request.input;
     if !input.amount.is_finite() || input.amount < 0.0 {
         return Err(ApiError::unprocessable(
             "Cashflow amount must be finite and non-negative (use kind for direction).",
@@ -2865,18 +4124,7 @@ pub async fn upsert_cashflow_entry(
     }
     let ccy = normalize_currency(input.currency.as_deref().unwrap_or("JPY"))
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    let entry_id = match input
-        .entry_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(id) => {
-            validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-            id.to_string()
-        }
-        None => new_pw_id("pwcf"),
-    };
+    let entry_id = request.doc_id.clone();
     let now = Utc::now();
     let mut rec = CashflowEntryRecord {
         entry_id: entry_id.clone(),
@@ -2902,15 +4150,21 @@ pub async fn upsert_cashflow_entry(
             .or_else(|| Some(input.date.format("%Y-%m").to_string())),
         fee_amount: input.fee_amount.abs(),
         fx_rate_at_tx: input.fx_rate_at_tx,
-        linked_expense_entry_id: None,
+        linked_expense_entry_id: request
+            .saved
+            .as_ref()
+            .and_then(|e| e.linked_expense_entry_id.clone()),
         splits: input.splits.clone(),
         review_status: input.review_status,
-        dedup_key: None,
-        source_label: Some("manual".to_string()),
-        archived: false,
+        dedup_key: request.saved.as_ref().and_then(|e| e.dedup_key.clone()),
+        source_label: request
+            .saved
+            .as_ref()
+            .map_or_else(|| Some("manual".to_string()), |e| e.source_label.clone()),
+        archived: request.saved.as_ref().is_some_and(|e| e.archived),
         schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
         revision: 1,
-        created_at: now,
+        created_at: request.created_at,
         updated_at: now,
     };
     let wrapped = CashflowCollectionItem::Entry(rec.clone());
@@ -2923,11 +4177,12 @@ pub async fn upsert_cashflow_entry(
             &entry_id,
             &scope.owner_id,
             &scope.household_id,
-            input.expected_revision,
+            Some(input.expected_revision.unwrap_or(request.revision)),
             &val,
         )
         .await
         .map_err(map_store_error)?;
+    bump_household_revision(state, scope).await?;
     state
         .audit(
             "personal_wealth.cashflow.upsert",
@@ -2978,21 +4233,24 @@ fn default_true_fn() -> bool {
 pub async fn upsert_commitment(
     state: &AppState,
     scope: &PrincipalScope,
-    input: &UpsertCommitmentInput,
+    payload: &Value,
     ctx: Option<&RequestContext>,
 ) -> Result<RecurringCommitmentRecord, ApiError> {
-    let cid = match input
-        .commitment_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(id) => {
-            validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-            id.to_string()
-        }
-        None => new_pw_id("pwcom"),
-    };
+    let request = read_upsert::<UpsertCommitmentInput, RecurringCommitmentRecord>(
+        state,
+        scope,
+        UpsertTarget {
+            collection: PersonalWealthCollection::Cashflows,
+            id_field: "commitment_id",
+            id_prefix: "pwcom",
+            record_type: Some("commitment"),
+        },
+        payload,
+        keep_saved_fields,
+    )
+    .await?;
+    let input = &request.input;
+    let cid = request.doc_id.clone();
     let ccy = normalize_currency(input.currency.as_deref().unwrap_or("JPY"))
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let now = Utc::now();
@@ -3011,10 +4269,10 @@ pub async fn upsert_commitment(
         end_date: input.end_date,
         essential: input.essential,
         account_id: input.account_id.clone(),
-        archived: false,
+        archived: request.saved.as_ref().is_some_and(|c| c.archived),
         schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
         revision: 1,
-        created_at: now,
+        created_at: request.created_at,
         updated_at: now,
     };
     let wrapped = CashflowCollectionItem::Commitment(rec.clone());
@@ -3025,7 +4283,7 @@ pub async fn upsert_commitment(
             &cid,
             &scope.owner_id,
             &scope.household_id,
-            input.expected_revision,
+            Some(input.expected_revision.unwrap_or(request.revision)),
             &serde_json::to_value(&wrapped).unwrap_or(Value::Null),
         )
         .await
@@ -3067,44 +4325,59 @@ pub struct UpsertReserveInput {
 pub async fn upsert_reserve(
     state: &AppState,
     scope: &PrincipalScope,
-    input: &UpsertReserveInput,
+    payload: &Value,
     ctx: Option<&RequestContext>,
 ) -> Result<ReservePolicyRecord, ApiError> {
+    let request = read_upsert::<UpsertReserveInput, ReservePolicyRecord>(
+        state,
+        scope,
+        UpsertTarget {
+            collection: PersonalWealthCollection::Cashflows,
+            id_field: "reserve_id",
+            id_prefix: "pwres",
+            record_type: Some("reserve"),
+        },
+        payload,
+        keep_saved_fields,
+    )
+    .await?;
+    let input = &request.input;
     if !input.target_amount.is_finite() || input.target_amount < 0.0 {
         return Err(ApiError::unprocessable(
             "Reserve target_amount must be non-negative and finite.",
         ));
     }
-    let rid = match input
-        .reserve_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(id) => {
-            validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-            id.to_string()
-        }
-        None => new_pw_id("pwres"),
-    };
+    let rid = request.doc_id.clone();
     let ccy = normalize_currency(input.currency.as_deref().unwrap_or("JPY"))
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let name = sanitize_text(&input.name, "name")?;
+    if request.saved.is_none() && input.reserve_id.is_none() {
+        let (_, _, _, reserves) = load_cashflow_bundle(state, scope).await?;
+        if let Some(same) = reserves.iter().find(|r| {
+            !r.archived && r.currency == ccy && r.name.to_lowercase() == name.to_lowercase()
+        }) {
+            return Err(ApiError::conflict(format!(
+                "A reserve named '{}' in {ccy} already exists ({}). Change that one, or use another name for a separate reserve.",
+                same.name, same.reserve_id
+            )));
+        }
+    }
     let now = Utc::now();
     let mut rec = ReservePolicyRecord {
         reserve_id: rid.clone(),
         owner_id: scope.owner_id.clone(),
         household_id: scope.household_id.clone(),
-        name: sanitize_text(&input.name, "name")?,
+        name,
         currency: ccy,
         target_amount: input.target_amount,
         target_months_essential: input.target_months_essential,
         account_ids: input.account_ids.clone(),
         protected_from_spending: input.protected_from_spending,
         protected_from_investing: input.protected_from_investing,
-        archived: false,
+        archived: request.saved.as_ref().is_some_and(|r| r.archived),
         schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
         revision: 1,
-        created_at: now,
+        created_at: request.created_at,
         updated_at: now,
     };
     let wrapped = CashflowCollectionItem::Reserve(rec.clone());
@@ -3115,7 +4388,7 @@ pub async fn upsert_reserve(
             &rid,
             &scope.owner_id,
             &scope.household_id,
-            input.expected_revision,
+            Some(input.expected_revision.unwrap_or(request.revision)),
             &serde_json::to_value(&wrapped).unwrap_or(Value::Null),
         )
         .await
@@ -3158,21 +4431,24 @@ pub struct UpsertCashflowRuleInput {
 pub async fn upsert_cashflow_rule(
     state: &AppState,
     scope: &PrincipalScope,
-    input: &UpsertCashflowRuleInput,
+    payload: &Value,
     ctx: Option<&RequestContext>,
 ) -> Result<CashflowRuleRecord, ApiError> {
-    let rid = match input
-        .rule_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(id) => {
-            validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-            id.to_string()
-        }
-        None => new_pw_id("pwrule"),
-    };
+    let request = read_upsert::<UpsertCashflowRuleInput, CashflowRuleRecord>(
+        state,
+        scope,
+        UpsertTarget {
+            collection: PersonalWealthCollection::Cashflows,
+            id_field: "rule_id",
+            id_prefix: "pwrule",
+            record_type: Some("rule"),
+        },
+        payload,
+        keep_saved_fields,
+    )
+    .await?;
+    let input = &request.input;
+    let rid = request.doc_id.clone();
     let now = Utc::now();
     let mut rec = CashflowRuleRecord {
         rule_id: rid.clone(),
@@ -3188,7 +4464,7 @@ pub async fn upsert_cashflow_rule(
         enabled: input.enabled,
         schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
         revision: 1,
-        created_at: now,
+        created_at: request.created_at,
         updated_at: now,
     };
     let wrapped = CashflowCollectionItem::Rule(rec.clone());
@@ -3199,11 +4475,12 @@ pub async fn upsert_cashflow_rule(
             &rid,
             &scope.owner_id,
             &scope.household_id,
-            None,
+            Some(request.revision),
             &serde_json::to_value(&wrapped).unwrap_or(Value::Null),
         )
         .await
         .map_err(map_store_error)?;
+    bump_household_revision(state, scope).await?;
     state
         .audit("personal_wealth.rule.upsert", "pw_cashflow", Some(rid), ctx)
         .await;
@@ -3246,6 +4523,7 @@ pub async fn delete_cashflow_doc(
         .await
         .map_err(map_store_error)?;
     if deleted {
+        bump_household_revision(state, scope).await?;
         state
             .audit(
                 "personal_wealth.cashflow.delete",
@@ -3325,9 +4603,23 @@ pub async fn list_goals(
 pub async fn upsert_goal(
     state: &AppState,
     scope: &PrincipalScope,
-    input: &UpsertGoalInput,
+    payload: &Value,
     ctx: Option<&RequestContext>,
 ) -> Result<FinancialGoalRecord, ApiError> {
+    let request = read_upsert::<UpsertGoalInput, FinancialGoalRecord>(
+        state,
+        scope,
+        UpsertTarget {
+            collection: PersonalWealthCollection::Goals,
+            id_field: "goal_id",
+            id_prefix: "pwgoal",
+            record_type: None,
+        },
+        payload,
+        keep_saved_fields,
+    )
+    .await?;
+    let input = &request.input;
     if !input.target_amount.is_finite() || input.target_amount <= 0.0 {
         return Err(ApiError::unprocessable(
             "Goal target_amount must be positive and finite.",
@@ -3339,18 +4631,7 @@ pub async fn upsert_goal(
     }
     let ccy = normalize_currency(input.currency.as_deref().unwrap_or("JPY"))
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    let goal_id = match input
-        .goal_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(id) => {
-            validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-            id.to_string()
-        }
-        None => new_pw_id("pwgoal"),
-    };
+    let goal_id = request.doc_id.clone();
     let now = Utc::now();
     let mut contrib = input.contribution_rule.clone();
     contrib.source_currency =
@@ -3377,10 +4658,10 @@ pub async fn upsert_goal(
         funding_restrictions: input.funding_restrictions.clone(),
         home_purchase_plan: input.home_purchase_plan.clone(),
         notes: input.notes.clone(),
-        archived: false,
+        archived: request.saved.as_ref().is_some_and(|g| g.archived),
         schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
         revision: 1,
-        created_at: now,
+        created_at: request.created_at,
         updated_at: now,
     };
     rec.revision = state
@@ -3390,7 +4671,7 @@ pub async fn upsert_goal(
             &goal_id,
             &scope.owner_id,
             &scope.household_id,
-            input.expected_revision,
+            Some(input.expected_revision.unwrap_or(request.revision)),
             &serde_json::to_value(&rec).unwrap_or(Value::Null),
         )
         .await
@@ -3536,9 +4817,23 @@ pub async fn list_plans(
 pub async fn upsert_plan(
     state: &AppState,
     scope: &PrincipalScope,
-    input: &UpsertPlanInput,
+    payload: &Value,
     ctx: Option<&RequestContext>,
 ) -> Result<WealthPlanRecord, ApiError> {
+    let request = read_upsert::<UpsertPlanInput, WealthPlanRecord>(
+        state,
+        scope,
+        UpsertTarget {
+            collection: PersonalWealthCollection::Plans,
+            id_field: "plan_id",
+            id_prefix: "pwplan",
+            record_type: None,
+        },
+        payload,
+        keep_saved_fields,
+    )
+    .await?;
+    let input = &request.input;
     let name = sanitize_text(&input.name, "name")?;
     if name.is_empty() {
         return Err(ApiError::unprocessable("Plan name cannot be empty."));
@@ -3551,34 +4846,9 @@ pub async fn upsert_plan(
             .unwrap_or(&hh.base_reporting_currency),
     )
     .map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    let plan_id = match input
-        .plan_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(id) => {
-            validate_document_id(id).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-            id.to_string()
-        }
-        None => new_pw_id("pwplan"),
-    };
-    let existing = state
-        .store
-        .pw_get_doc(
-            PersonalWealthCollection::Plans,
-            &plan_id,
-            &scope.owner_id,
-            &scope.household_id,
-        )
-        .await
-        .map_err(map_store_error)?;
+    let plan_id = request.doc_id.clone();
     let now = Utc::now();
-    let next_version = existing
-        .as_ref()
-        .and_then(|d| d.payload.get("version").and_then(Value::as_u64))
-        .unwrap_or(0)
-        + 1;
+    let next_version = request.saved.as_ref().map_or(0, |p| p.version) + 1;
 
     let mut rec = WealthPlanRecord {
         plan_id: plan_id.clone(),
@@ -3604,10 +4874,10 @@ pub async fn upsert_plan(
             .monthly_business_distribution_by_currency
             .clone(),
         notes: input.notes.clone(),
-        archived: false,
+        archived: request.saved.as_ref().is_some_and(|p| p.archived),
         schema_version: PERSONAL_WEALTH_SCHEMA_VERSION,
         revision: 1,
-        created_at: existing.as_ref().map(|d| d.created_at).unwrap_or(now),
+        created_at: request.created_at,
         updated_at: now,
     };
 
@@ -3618,7 +4888,7 @@ pub async fn upsert_plan(
             &plan_id,
             &scope.owner_id,
             &scope.household_id,
-            input.expected_revision,
+            Some(input.expected_revision.unwrap_or(request.revision)),
             &serde_json::to_value(&rec).unwrap_or(Value::Null),
         )
         .await
@@ -3752,14 +5022,13 @@ pub async fn compute_balance_sheet(
     let snapshots = load_snapshots(state, scope).await?;
     let (_, _, _, reserves) = load_cashflow_bundle(state, scope).await?;
     let goals = load_goals(state, scope).await?;
-    let (linked, link_warns) =
-        gather_linked_portfolio_items(state, &household, as_of, &rep_ccy).await;
+    let linked = gather_linked_portfolio_items(state, &household, as_of, &rep_ccy).await;
 
     let mut bs = compute_household_balance_sheet(&BalanceSheetInput {
         household: &household,
         accounts: &accounts,
         snapshots: &snapshots,
-        linked_positions: &linked,
+        linked_positions: &linked.items,
         reserves: &reserves,
         goals: &goals,
         fx_per_usd: &fx,
@@ -3768,7 +5037,8 @@ pub async fn compute_balance_sheet(
         entity_view: opts.entity_view,
         stale_days_threshold: DEFAULT_STALE_DAYS,
     });
-    bs.warnings.extend(link_warns);
+    mark_unresolved_sources(&mut bs, linked.unresolved);
+    bs.warnings.extend(linked.warnings);
     Ok(bs)
 }
 
@@ -3823,13 +5093,13 @@ pub async fn compute_wealth_history(
     let snapshots = load_snapshots(state, scope).await?;
     let (entries, _, _, reserves) = load_cashflow_bundle(state, scope).await?;
     let goals = load_goals(state, scope).await?;
-    let (linked, _) = gather_linked_portfolio_items(state, &household, as_of, &rep_ccy).await;
+    let linked = gather_linked_portfolio_items(state, &household, as_of, &rep_ccy).await;
 
-    Ok(compute_wealth_history_and_waterfall(
+    let mut history = compute_wealth_history_and_waterfall(
         &household,
         &accounts,
         &snapshots,
-        &linked,
+        &linked.items,
         &reserves,
         &goals,
         &entries,
@@ -3837,7 +5107,14 @@ pub async fn compute_wealth_history(
         as_of,
         &rep_ccy,
         opts.entity_view,
-    ))
+    );
+    if linked.unresolved > 0 {
+        if let Some(latest) = history.points.last_mut() {
+            latest.unknown_value_count += linked.unresolved;
+        }
+        history.warnings.extend(linked.warnings);
+    }
+    Ok(history)
 }
 
 pub async fn compute_cashflow_analysis(
@@ -4359,9 +5636,10 @@ pub async fn propose_goal_allocation(
         );
     }
 
-    // Baseline candidate evaluation
+    // Rearranging investments changes nothing about what the goals lack today, so every
+    // candidate carries the same shortfall.
     let base_shortfall = goal_summary.total_uncovered_today_reporting;
-    let baseline = AllocationCandidateEvaluation {
+    let mut baseline = AllocationCandidateEvaluation {
         candidate_id: "baseline_current".into(),
         label: "Current allocation (no change)".into(),
         evaluation_kind: "baseline".into(),
@@ -4459,6 +5737,12 @@ pub async fn propose_goal_allocation(
         match wealth_service::run_wealth_optimization_sync(state, &opt_req).await {
             Ok(opt_resp) => {
                 upstream_used = true;
+                baseline.expected_return_annual = opt_resp.current.expected_return_annual;
+                baseline.expected_vol_annual = opt_resp.current.annualized_vol;
+                baseline.worst_stress_loss_reporting = round_currency(
+                    investable_surplus * opt_resp.current.worst_stress_pnl.abs(),
+                    &rep_ccy,
+                );
                 let rounded_turnover = opt_resp
                     .executable_plan
                     .as_ref()
@@ -4564,10 +5848,7 @@ pub async fn propose_goal_allocation(
                         investable_surplus * opt_resp.optimized.worst_stress_pnl.abs(),
                         &rep_ccy,
                     ),
-                    goal_shortfall_reporting: round_currency(
-                        (base_shortfall - investable_surplus * 0.05).max(0.0),
-                        &rep_ccy,
-                    ),
+                    goal_shortfall_reporting: base_shortfall,
                     turnover_pct: rounded_turnover,
                     estimated_cost_reporting: est_cost,
                     feasible: upstream_ok,
@@ -4591,7 +5872,12 @@ pub async fn propose_goal_allocation(
     }
 
     // Heuristic comparison candidates on matched assumptions (explicitly labeled non-certified heuristic!)
-    for (cid, label, ret, vol, stress_pct, turn, sf_mult) in [
+    warnings.push(if upstream_used {
+        "The defensive and balanced sleeves show fixed rule-of-thumb return, volatility and stress figures, not figures measured from your holdings.".into()
+    } else {
+        "All candidates, including the current allocation, show fixed rule-of-thumb return, volatility and stress figures, not figures measured from your holdings.".into()
+    });
+    for (cid, label, ret, vol, stress_pct, turn) in [
         (
             "heuristic_defensive",
             "Defensive surplus sleeve (lower downside risk)",
@@ -4599,7 +5885,6 @@ pub async fn propose_goal_allocation(
             0.075,
             0.12,
             0.20_f64.min(max_turnover),
-            0.96,
         ),
         (
             "heuristic_balanced",
@@ -4608,7 +5893,6 @@ pub async fn propose_goal_allocation(
             0.105,
             0.17,
             0.25_f64.min(max_turnover),
-            0.92,
         ),
     ] {
         let est_cost = round_currency(investable_surplus * turn * (cost_bps / 10_000.0), &rep_ccy);
@@ -4619,7 +5903,7 @@ pub async fn propose_goal_allocation(
             expected_return_annual: ret,
             expected_vol_annual: vol,
             worst_stress_loss_reporting: round_currency(investable_surplus * stress_pct, &rep_ccy),
-            goal_shortfall_reporting: round_currency(base_shortfall * sf_mult, &rep_ccy),
+            goal_shortfall_reporting: base_shortfall,
             turnover_pct: turn,
             estimated_cost_reporting: est_cost,
             feasible: investable_surplus > 0.0 && turn <= max_turnover + 1e-6,
@@ -5065,12 +6349,66 @@ pub async fn export_wealth_report(
     }
 }
 
+/// Check that a backup record can be read back as the type its collection holds, so a malformed
+/// file is refused before anything is written instead of breaking every later read.
+fn validate_backup_record(
+    collection: PersonalWealthCollection,
+    doc_id: &str,
+    payload: &Value,
+) -> Result<(), ApiError> {
+    fn read<T: DeserializeOwned>(payload: &Value) -> Result<T, String> {
+        serde_json::from_value(payload.clone()).map_err(|e| e.to_string())
+    }
+    let record_id = match collection {
+        PersonalWealthCollection::Households => {
+            read::<HouseholdConfigRecord>(payload).map(|_| doc_id.to_string())
+        }
+        PersonalWealthCollection::Accounts => {
+            read::<WealthAccountRecord>(payload).map(|r| r.account_id)
+        }
+        PersonalWealthCollection::Snapshots => {
+            read::<WealthSnapshotRecord>(payload).map(|r| r.snapshot_id)
+        }
+        PersonalWealthCollection::Cashflows => {
+            read::<CashflowCollectionItem>(payload).map(|r| match r {
+                CashflowCollectionItem::Entry(e) => e.entry_id,
+                CashflowCollectionItem::Commitment(c) => c.commitment_id,
+                CashflowCollectionItem::Rule(r) => r.rule_id,
+                CashflowCollectionItem::Reserve(r) => r.reserve_id,
+            })
+        }
+        PersonalWealthCollection::Goals => read::<FinancialGoalRecord>(payload).map(|r| r.goal_id),
+        PersonalWealthCollection::Plans => read::<WealthPlanRecord>(payload).map(|r| r.plan_id),
+        PersonalWealthCollection::Runs => read::<WealthRunRecord>(payload).map(|r| r.run_id),
+        PersonalWealthCollection::Imports if payload.get("audit_id").is_some() => {
+            read::<ImportAuditRecord>(payload).map(|r| r.audit_id)
+        }
+        PersonalWealthCollection::Imports => {
+            read::<ImportPreviewRecord>(payload).map(|r| r.preview_id)
+        }
+    };
+    let problem = match record_id {
+        Ok(id) if id == doc_id => return Ok(()),
+        Ok(id) => format!("it is stored under a different id ('{id}')"),
+        Err(e) => e,
+    };
+    Err(ApiError::unprocessable(format!(
+        "Nothing was restored: record '{doc_id}' in '{}' is not valid: {problem}.",
+        collection.as_collection_name()
+    )))
+}
+
 pub async fn restore_household_backup(
     state: &AppState,
     scope: &PrincipalScope,
     bundle: &Value,
     ctx: Option<&RequestContext>,
 ) -> Result<PersonalWealthRestoreSummary, ApiError> {
+    let records = parse_and_validate_restore_bundle(&scope.owner_id, &scope.household_id, bundle)
+        .map_err(map_store_error)?;
+    for (collection, doc_id, _, payload, _) in &records {
+        validate_backup_record(*collection, doc_id, payload)?;
+    }
     let summary = state
         .store
         .pw_restore_household(&scope.owner_id, &scope.household_id, bundle)

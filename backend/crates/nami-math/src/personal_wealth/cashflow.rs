@@ -65,26 +65,26 @@ pub fn analyze_cashflows(
         let mut biz_tax = 0.0_f64;
         let mut owner_dist = 0.0_f64;
         let mut liquid_cash_movement = 0.0_f64;
+        let mut net_investment = 0.0_f64;
 
         for entry in month_entries {
             if has_itemized && entry.is_summary_row {
                 ignored_summaries += 1;
                 continue;
             }
-            let rate = match entry.fx_rate_at_tx.filter(|r| {
-                r.is_finite() && *r > 0.0 && entry.currency.eq_ignore_ascii_case(&rep_ccy)
-            }) {
-                Some(r) => r,
-                None => match fx_rate_between(&entry.currency, &rep_ccy, fx_per_usd) {
-                    Some(r) => r,
-                    None => {
-                        month_warnings.push(format!(
-                            "Missing FX rate {} -> {} for cashflow '{}'; skipped from totals.",
-                            entry.currency, rep_ccy, entry.entry_id
-                        ));
-                        continue;
-                    }
-                },
+            // The recorded rate names no direction or target currency, so it is trusted only
+            // when it is close to the market rate for this conversion.
+            let market = fx_rate_between(&entry.currency, &rep_ccy, fx_per_usd);
+            let recorded = entry.fx_rate_at_tx.filter(|r| {
+                !entry.currency.eq_ignore_ascii_case(&rep_ccy)
+                    && market.is_some_and(|m| (0.5..=2.0).contains(&(r / m)))
+            });
+            let Some(rate) = recorded.or(market) else {
+                month_warnings.push(format!(
+                    "Missing FX rate {} -> {} for cashflow '{}'; skipped from totals.",
+                    entry.currency, rep_ccy, entry.entry_id
+                ));
+                continue;
             };
 
             // Expand splits when present; otherwise evaluate entry itself
@@ -236,6 +236,7 @@ pub fn analyze_cashflows(
                     }
                     CashflowKind::InvestmentBuy => {
                         liquid_cash_movement -= amt + fee_rep;
+                        net_investment += amt;
                         if fee_rep > 0.0 {
                             transfer_fees += fee_rep;
                             actual_spending += fee_rep;
@@ -244,6 +245,7 @@ pub fn analyze_cashflows(
                     }
                     CashflowKind::InvestmentSell => {
                         liquid_cash_movement += (amt - fee_rep).max(0.0);
+                        net_investment -= amt;
                         if fee_rep > 0.0 {
                             transfer_fees += fee_rep;
                             actual_spending += fee_rep;
@@ -252,8 +254,6 @@ pub fn analyze_cashflows(
                     }
                     CashflowKind::Reimbursement => {
                         reimbursements += amt;
-                        actual_spending = (actual_spending - amt).max(0.0);
-                        normalized_spending = (normalized_spending - amt).max(0.0);
                         liquid_cash_movement += amt;
                     }
                     CashflowKind::ExceptionalCost => {
@@ -278,6 +278,9 @@ pub fn analyze_cashflows(
                 }
             }
         }
+
+        let actual_spending = (actual_spending - reimbursements).max(0.0);
+        let normalized_spending = (normalized_spending - reimbursements).max(0.0);
 
         let biz_net_profit = biz_gross_rev - biz_exp - biz_tax;
         let effective_income = match entity_view {
@@ -342,6 +345,7 @@ pub fn analyze_cashflows(
             owner_distributions: round_currency(owner_dist, &rep_ccy),
             economic_saving: round_currency(economic_saving, &rep_ccy),
             liquid_cash_movement: round_currency(liquid_cash_movement, &rep_ccy),
+            net_investment: round_currency(net_investment, &rep_ccy),
             saving_rate,
             saving_rate_denominator: denom_label,
             data_detail_status: detail_status,
@@ -350,13 +354,20 @@ pub fn analyze_cashflows(
         });
     }
 
-    let n = months_out.len() as f64;
+    let averaged = months_to_average(&months_out, as_of_date);
+    if averaged.len() < months_out.len() {
+        warnings.push(format!(
+            "{} is not over yet, so it is left out of the monthly averages.",
+            as_of_date.format("%Y-%m")
+        ));
+    }
+    let n = averaged.len() as f64;
     let (avg_inc, avg_act, avg_norm, avg_ess, avg_sav, overall_sr) = if n > 0.0 {
-        let sum_inc: f64 = months_out.iter().map(|m| m.income).sum();
-        let sum_act: f64 = months_out.iter().map(|m| m.actual_spending).sum();
-        let sum_norm: f64 = months_out.iter().map(|m| m.normalized_spending).sum();
-        let sum_ess: f64 = months_out.iter().map(|m| m.essential_spending).sum();
-        let sum_sav: f64 = months_out.iter().map(|m| m.economic_saving).sum();
+        let sum_inc: f64 = averaged.iter().map(|m| m.income).sum();
+        let sum_act: f64 = averaged.iter().map(|m| m.actual_spending).sum();
+        let sum_norm: f64 = averaged.iter().map(|m| m.normalized_spending).sum();
+        let sum_ess: f64 = averaged.iter().map(|m| m.essential_spending).sum();
+        let sum_sav: f64 = averaged.iter().map(|m| m.economic_saving).sum();
         let sr = if sum_inc > 1e-6 {
             Some(sum_sav / sum_inc)
         } else {
@@ -435,6 +446,26 @@ pub fn analyze_cashflows(
     }
 }
 
+/// Months fit for an average: the month still in progress counts only when there is no full one.
+fn months_to_average(
+    months: &[CashflowMonthlySummary],
+    as_of_date: NaiveDate,
+) -> Vec<&CashflowMonthlySummary> {
+    let current = as_of_date.format("%Y-%m").to_string();
+    let month_over = as_of_date
+        .succ_opt()
+        .is_some_and(|next| next.month() != as_of_date.month());
+    let full: Vec<_> = months
+        .iter()
+        .filter(|m| month_over || m.month < current)
+        .collect();
+    if full.is_empty() {
+        months.iter().collect()
+    } else {
+        full
+    }
+}
+
 /// Compute dual liquidity runway (income-stop essential coverage vs projected forward cash calendar).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_liquidity_runway(
@@ -450,42 +481,94 @@ pub fn compute_liquidity_runway(
     let horizon = horizon_months.clamp(1, 120);
     let mut warnings = Vec::new();
 
-    // Essential monthly burn: prefer explicit plan essential expenses, else cashflow history, else recurring essential commitments
-    let plan_essential: f64 = plan
-        .map(|p| {
-            p.monthly_essential_expense_by_currency
-                .iter()
-                .filter_map(|(c, amt)| fx_rate_between(c, &rep_ccy, fx_per_usd).map(|r| amt * r))
-                .sum()
-        })
-        .unwrap_or(0.0);
-    let commitment_essential: f64 = commitments
+    // Income and spending come from the plan when it has any, else from saved bills, else from
+    // the recorded history.
+    let plan_with_flows = plan.filter(|p| has_monthly_flows(p));
+    let bills: Vec<&RecurringCommitmentRecord> = commitments
         .iter()
-        .filter(|c| !c.archived && c.essential && is_outflow_kind(c.kind))
-        .filter_map(|c| {
-            let monthly = cadence_to_monthly(c.amount, c.cadence);
-            fx_rate_between(&c.currency, &rep_ccy, fx_per_usd).map(|r| monthly * r)
+        .filter(|c| !c.archived && c.end_date.is_none_or(|end| end > as_of_date))
+        .collect();
+    let use_bills = plan_with_flows.is_none() && !bills.is_empty();
+    // A loan repaid through a saved bill must not be charged a second time from its own terms.
+    let billed_loans: HashSet<&str> = bills
+        .iter()
+        .filter(|c| use_bills && is_outflow_kind(c.kind))
+        .filter_map(|c| c.account_id.as_deref())
+        .collect();
+    let is_billed =
+        |i: &BalanceSheetInclusion| billed_loans.iter().any(|id| belongs_to_account(i, id));
+    let mut loans = LoanBook::open(balance_sheet, fx_per_usd, |i| {
+        i.loan_terms.is_some() && !is_billed(i)
+    });
+    let monthly_debt_service = loans.clone().pay_month(add_months(as_of_date, 1));
+    let unpaid_loans: Vec<&str> = balance_sheet
+        .inclusions
+        .iter()
+        .filter(|i| {
+            i.is_liability
+                && i.loan_terms.is_none()
+                && i.account_kind != WealthAccountKind::CreditCard
+                && !is_billed(i)
         })
-        .sum();
-    let history_essential = if !cashflow_analysis.months.is_empty() {
-        Some(cashflow_analysis.average_essential_spending)
-    } else {
-        None
-    };
+        .map(|i| i.name.as_str())
+        .collect();
+    if !unpaid_loans.is_empty() {
+        warnings.push(format!(
+            "No repayment terms or linked bill are saved for {}; its loan payments are missing from this runway.",
+            unpaid_loans.join(", ")
+        ));
+    }
 
-    let monthly_essential_burn = if plan_essential > 0.0 {
-        Some(round_currency(
-            plan_essential + balance_sheet.monthly_debt_service,
-            &rep_ccy,
-        ))
-    } else if commitment_essential > 0.0 {
-        Some(round_currency(
-            commitment_essential + balance_sheet.monthly_debt_service,
-            &rep_ccy,
-        ))
-    } else {
-        history_essential.map(|h| round_currency(h + balance_sheet.monthly_debt_service, &rep_ccy))
+    let mut unconverted: BTreeSet<String> = BTreeSet::new();
+    let mut in_reporting = |amount: f64, currency: &str| {
+        fx_rate_between(currency, &rep_ccy, fx_per_usd).map_or_else(
+            || {
+                unconverted.insert(currency.to_ascii_uppercase());
+                0.0
+            },
+            |rate| amount * rate,
+        )
     };
+    let plan_essential: f64 = plan_with_flows.map_or(0.0, |p| {
+        p.monthly_essential_expense_by_currency
+            .iter()
+            .map(|(c, amount)| in_reporting(*amount, c))
+            .sum()
+    });
+    let bills_essential: f64 = bills
+        .iter()
+        .filter(|c| is_outflow_kind(c.kind))
+        .filter(|c| {
+            c.essential
+                || c.account_id.as_deref().is_some_and(|id| {
+                    balance_sheet
+                        .inclusions
+                        .iter()
+                        .any(|i| i.is_liability && belongs_to_account(i, id))
+                })
+        })
+        .map(|c| in_reporting(cadence_to_monthly(c.amount, c.cadence), &c.currency))
+        .sum();
+    if !unconverted.is_empty() {
+        warnings.push(format!(
+            "No FX rate to {rep_ccy} is available for {}; those expenses are missing from the essential burn.",
+            unconverted.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    // Recorded spending already contains the interest part of loan payments.
+    let recorded_interest = {
+        let months = months_to_average(&cashflow_analysis.months, as_of_date);
+        let total: f64 = months.iter().map(|m| m.loan_interest_expense).sum();
+        (total / months.len().max(1) as f64).min(monthly_debt_service)
+    };
+    let history_essential = (!cashflow_analysis.months.is_empty())
+        .then_some(cashflow_analysis.average_essential_spending - recorded_interest);
+
+    let monthly_essential_burn = [plan_essential, bills_essential]
+        .into_iter()
+        .find(|essential| *essential > 0.0)
+        .or(history_essential)
+        .map(|essential| round_currency(essential + monthly_debt_service, &rep_ccy));
 
     let available_cash = balance_sheet.available_cash_after_commitments_all_ccy_spot;
     let (income_stop_months, income_stop_status, income_stop_explanation) =
@@ -544,70 +627,98 @@ pub fn compute_liquidity_runway(
         }
     }
 
+    let mut recurring_change: BTreeMap<String, f64> = BTreeMap::new();
     for step in 1..=horizon {
+        let since = add_months(as_of_date, step - 1);
         let month_date = add_months(as_of_date, step);
-        // Apply plan recurring monthly flows if available, else commitments, else cashflow averages
         let mut month_in_by_ccy: BTreeMap<String, f64> = BTreeMap::new();
         let mut month_out_by_ccy: BTreeMap<String, f64> = BTreeMap::new();
 
-        if let Some(p) = plan {
-            for (c, amt) in &p.monthly_income_by_currency {
-                *month_in_by_ccy.entry(c.to_ascii_uppercase()).or_insert(0.0) += *amt;
+        if let Some(p) = plan_with_flows {
+            for (c, amount) in p
+                .monthly_income_by_currency
+                .iter()
+                .chain(&p.monthly_business_distribution_by_currency)
+            {
+                *month_in_by_ccy.entry(c.to_ascii_uppercase()).or_insert(0.0) += *amount;
             }
-            for (c, amt) in &p.monthly_business_distribution_by_currency {
-                *month_in_by_ccy.entry(c.to_ascii_uppercase()).or_insert(0.0) += *amt;
-            }
-            for (c, amt) in &p.monthly_essential_expense_by_currency {
+            for (c, amount) in p
+                .monthly_essential_expense_by_currency
+                .iter()
+                .chain(&p.monthly_discretionary_expense_by_currency)
+            {
                 *month_out_by_ccy
                     .entry(c.to_ascii_uppercase())
-                    .or_insert(0.0) += *amt;
+                    .or_insert(0.0) += *amount;
             }
-            for (c, amt) in &p.monthly_discretionary_expense_by_currency {
-                *month_out_by_ccy
-                    .entry(c.to_ascii_uppercase())
-                    .or_insert(0.0) += *amt;
-            }
-            for ev in &p.events {
-                if ev.date.year() == month_date.year() && ev.date.month() == month_date.month() {
-                    let c = ev.currency.to_ascii_uppercase();
-                    match ev.kind {
-                        TimelineEventKind::OneOffExpense
-                        | TimelineEventKind::GoalInstallment
-                        | TimelineEventKind::TaxPayment => {
-                            *month_out_by_ccy.entry(c).or_insert(0.0) += ev.amount.abs();
-                        }
-                        TimelineEventKind::OneOffInflow | TimelineEventKind::Bonus => {
-                            *month_in_by_ccy.entry(c).or_insert(0.0) += ev.amount.abs();
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        } else if !commitments.is_empty() {
-            for c in commitments.iter().filter(|c| !c.archived) {
-                if month_date < c.start_date || c.end_date.is_some_and(|e| month_date > e) {
+        } else if use_bills {
+            for bill in &bills {
+                let by_ccy = if is_inflow_kind(bill.kind) {
+                    &mut month_in_by_ccy
+                } else if is_outflow_kind(bill.kind) {
+                    &mut month_out_by_ccy
+                } else {
                     continue;
-                }
-                if !commitment_fires_in_month(c, month_date) {
-                    continue;
-                }
-                let ccy = c.currency.to_ascii_uppercase();
-                if is_inflow_kind(c.kind) {
-                    *month_in_by_ccy.entry(ccy).or_insert(0.0) += c.amount.abs();
-                } else if is_outflow_kind(c.kind) {
-                    *month_out_by_ccy.entry(ccy).or_insert(0.0) += c.amount.abs();
-                }
+                };
+                let due = payments_due(bill, since, month_date);
+                *by_ccy
+                    .entry(bill.currency.to_ascii_uppercase())
+                    .or_insert(0.0) += bill.amount.abs() * f64::from(due);
             }
         } else if !cashflow_analysis.months.is_empty() {
             *month_in_by_ccy.entry(rep_ccy.clone()).or_insert(0.0) +=
                 cashflow_analysis.average_monthly_income;
             *month_out_by_ccy.entry(rep_ccy.clone()).or_insert(0.0) +=
-                cashflow_analysis.average_actual_spending;
+                cashflow_analysis.average_actual_spending - recorded_interest;
         }
 
-        if balance_sheet.monthly_debt_service > 0.0 {
-            *month_out_by_ccy.entry(rep_ccy.clone()).or_insert(0.0) +=
-                balance_sheet.monthly_debt_service;
+        for ev in plan.iter().flat_map(|p| &p.events) {
+            if monthly_step_for(as_of_date, ev.date) != Some(step) {
+                continue;
+            }
+            let ccy = ev.currency.to_ascii_uppercase();
+            match ev.kind {
+                TimelineEventKind::SalaryChange | TimelineEventKind::BusinessIncomeChange => {
+                    *recurring_change.entry(ccy).or_insert(0.0) += ev.amount;
+                }
+                TimelineEventKind::HousingSupportLoss => {
+                    *recurring_change.entry(ccy).or_insert(0.0) -= ev.amount.abs();
+                }
+                TimelineEventKind::OneOffExpense
+                | TimelineEventKind::GoalInstallment
+                | TimelineEventKind::TaxPayment
+                | TimelineEventKind::Relocation => {
+                    *month_out_by_ccy.entry(ccy).or_insert(0.0) += ev.amount.abs();
+                }
+                TimelineEventKind::OneOffInflow | TimelineEventKind::Bonus => {
+                    *month_in_by_ccy.entry(ccy).or_insert(0.0) += ev.amount.abs();
+                }
+                TimelineEventKind::RateReset => {
+                    if let Some(apr) = ev.new_apr {
+                        loans.reset_rate(ev.target_account_id.as_deref(), apr);
+                    }
+                }
+                TimelineEventKind::MortgageDrawdown => {
+                    if let Some(rate) = fx_rate_between(&ccy, &rep_ccy, fx_per_usd) {
+                        loans.draw_mortgage(ev.amount.abs() * rate, ev.new_apr);
+                    }
+                }
+                // Moving money into goals or investments is not part of the cash calendar.
+                TimelineEventKind::ContributionChange => {}
+            }
+        }
+        for (ccy, change) in &recurring_change {
+            let income = month_in_by_ccy.entry(ccy.clone()).or_insert(0.0);
+            *income += change;
+            if *income < 0.0 {
+                *month_out_by_ccy.entry(ccy.clone()).or_insert(0.0) -= *income;
+                *income = 0.0;
+            }
+        }
+
+        let debt_service = loans.pay_month(month_date);
+        if debt_service > 0.0 {
+            *month_out_by_ccy.entry(rep_ccy.clone()).or_insert(0.0) += debt_service;
         }
 
         let mut currencies: HashSet<String> = cash_by_ccy.keys().cloned().collect();
@@ -654,7 +765,7 @@ pub fn compute_liquidity_runway(
             "deficit_projected".to_string(),
             format!("First projected cash buffer shortfall occurs on {d} for {amt:.2} {ccy}."),
         )
-    } else if plan.is_none() && commitments.is_empty() && cashflow_analysis.months.is_empty() {
+    } else if plan_with_flows.is_none() && !use_bills && cashflow_analysis.months.is_empty() {
         warnings.push("No income/expense path configured; forward cash calendar reflects opening balances only.".into());
         (
             "no_path_configured".to_string(),
@@ -723,15 +834,44 @@ pub(super) fn cadence_to_monthly(amount: f64, cadence: RecurrenceCadence) -> f64
     }
 }
 
-pub(super) fn commitment_fires_in_month(c: &RecurringCommitmentRecord, d: NaiveDate) -> bool {
-    let diff = months_between(c.start_date, d);
-    match c.cadence {
-        RecurrenceCadence::Monthly => true,
-        RecurrenceCadence::Quarterly => diff.is_multiple_of(3),
-        RecurrenceCadence::Semiannual => diff.is_multiple_of(6),
-        RecurrenceCadence::Annual => diff.is_multiple_of(12),
+/// Payments of a bill dated after `since` and no later than `until`. A first due day that falls
+/// before the start date is paid on the start date.
+fn payments_due(bill: &RecurringCommitmentRecord, since: NaiveDate, until: NaiveDate) -> u32 {
+    let every = match bill.cadence {
+        RecurrenceCadence::Monthly => 1,
+        RecurrenceCadence::Quarterly => 3,
+        RecurrenceCadence::Semiannual => 6,
+        RecurrenceCadence::Annual => 12,
         RecurrenceCadence::OneOff => {
-            c.start_date.year() == d.year() && c.start_date.month() == d.month()
+            return u32::from(bill.start_date > since && bill.start_date <= until);
+        }
+    };
+    let first_month = bill.start_date.with_day(1).unwrap_or(bill.start_date);
+    let mut due = 0;
+    for payment in 0.. {
+        let month = add_months(first_month, payment * every);
+        if month > until {
+            break;
+        }
+        let day = bill
+            .day_of_month
+            .clamp(1, days_in_month(month.year(), month.month()));
+        let date = month.with_day(day).unwrap_or(month).max(bill.start_date);
+        if date > since && date <= until && bill.end_date.is_none_or(|end| date <= end) {
+            due += 1;
         }
     }
+    due
+}
+
+/// Whether a plan states any monthly income or spending.
+pub(super) fn has_monthly_flows(plan: &WealthPlanRecord) -> bool {
+    [
+        &plan.monthly_income_by_currency,
+        &plan.monthly_business_distribution_by_currency,
+        &plan.monthly_essential_expense_by_currency,
+        &plan.monthly_discretionary_expense_by_currency,
+    ]
+    .iter()
+    .any(|flows| flows.values().any(|amount| amount.abs() > 1e-9))
 }
