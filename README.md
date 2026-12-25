@@ -181,7 +181,7 @@ python3 -m unittest discover -s scripts         # deploy gate: CI runs every che
 
 ## Deploying to Cloud Run
 
-Cloud Build trigger `nami-main-push` rebuilds + redeploys on every push to `main`. One-time setup per GCP project:
+Cloud Build trigger `nami-main-push` redeploys on every push to `main` that passes the tests. It uses the test results and the image from CI, or tests and builds by itself if CI gives none. One-time setup per GCP project:
 
 ```bash
 # 1. Service account
@@ -221,6 +221,10 @@ gcloud run jobs add-iam-policy-binding nami-curate-factors \
     --region=asia-northeast1 \
     --member="serviceAccount:nami-sa@$PROJECT_ID.iam.gserviceaccount.com" \
     --role="roles/run.invoker"
+
+# 6. CI publishes the image as a package of this repository. The package must be
+#    public (one-time check, after CI's first run on main), or every deployment
+#    compiles its own image, which takes about 12 minutes longer.
 ```
 
 Then push to main and the trigger handles the rest.

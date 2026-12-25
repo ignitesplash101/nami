@@ -134,3 +134,49 @@ jobs:
 
       - name: Deterministic browser suite
         run: npm run e2e -- --shard=${{ matrix.part }}/${{ strategy.job-total }}
+
+  # The deployment uses this image, because its own machine needs several times
+  # as long to build one. It builds its own if this is missing, so a problem
+  # here does not fail CI.
+  image:
+    name: production image
+    if: github.event_name == 'push'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}
+      DEPENDENCIES: ghcr.io/${{ github.repository }}:dependencies
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The time limit is on the step: a job that runs out of time is cancelled,
+      # and a cancelled CI run stops the deployment.
+      - name: Build
+        timeout-minutes: 10
+        # The first command gets the compiled dependencies of the last run, or
+        # compiles them if they changed. The second one continues from there.
+        run: |
+          docker build --target backend-dependencies --cache-from "$DEPENDENCIES" \
+            --build-arg BUILDKIT_INLINE_CACHE=1 -t "$DEPENDENCIES" .
+          docker build -t "$IMAGE" .
+
+      # Signs in only now, so that nothing in the build can publish.
+      - name: Publish
+        timeout-minutes: 3
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          # ci_result.py reads this note, so that the deployment uses exactly this image.
+          echo "::notice title=image::$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+
+      - name: Keep the compiled dependencies for the next run
+        continue-on-error: true
+        timeout-minutes: 3
+        run: docker push "$DEPENDENCIES"
