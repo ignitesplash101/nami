@@ -39,9 +39,9 @@ use nami_core::samples::{sample_scenario_by_key, scenario_fallback_events, SAMPL
 use nami_core::schemas::{
     HorizonCheckpointInput, HorizonPathResponse, HorizonWeightMode, OptimizationBookMode,
     OptimizationGoal, OptimizerBound, OptimizerView, PortfolioHoldingsMode,
-    PortfolioOptimizeResponse, PortfolioSnapshotRequest, SavePortfolioRequest,
-    SavedPortfolioRecord, ScenarioResult, ScenarioRunResponse, SupportedLanguage,
-    UpdatePortfolioRequest,
+    PortfolioOptimizeResponse, PortfolioSnapshotRecord, PortfolioSnapshotRequest,
+    SavePortfolioRequest, SavedPortfolioRecord, ScenarioResult, ScenarioRunResponse,
+    SupportedLanguage, UpdatePortfolioRequest,
 };
 use nami_core::traits::NoopProgress;
 use nami_core::universe::factor_metadata;
@@ -1757,6 +1757,7 @@ fn tool_definitions() -> Vec<Value> {
                     "snapshot_provenance": { "type": "string", "enum": ["recorded_point_in_time", "backfilled_from_current", "hypothetical_backcast"] },
                     "effective_pricing_date": { "type": "string" },
                     "effective_fx_date": { "type": "string" },
+                    "replaces_same_date": { "type": "boolean", "description": "Needed when that date already has a snapshot with cash flows; ask the user if unclear. true: corrects it, so only this snapshot counts for that date. false: the cash flows of both count." },
                     "notes": { "type": "string" },
                     "owner_label": { "type": "string" }
                 }
@@ -3131,6 +3132,22 @@ async fn tool_list_portfolios(
     })
 }
 
+/// Marks the snapshots that a later one of their date replaces, so that a reader does not add up
+/// cash flows that no longer count.
+fn marked_snapshots(newest_first: &[PortfolioSnapshotRecord]) -> serde_json::Result<Vec<Value>> {
+    let in_effect = PortfolioSnapshotRecord::in_effect(newest_first.to_vec());
+    newest_first
+        .iter()
+        .map(|snapshot| {
+            let mut value = serde_json::to_value(snapshot)?;
+            if !in_effect.iter().any(|kept| kept.id == snapshot.id) {
+                value["replaced"] = json!(true);
+            }
+            Ok(value)
+        })
+        .collect()
+}
+
 async fn tool_get_portfolio(
     state: &AppState,
     args: &Map<String, Value>,
@@ -3193,12 +3210,18 @@ async fn tool_get_portfolio(
                 let _ = writeln!(md, "- `{t}`: {:.2}%", w * 100.0);
             }
         }
+        let marked = marked_snapshots(&snapshots).map_err(|e| e.to_string())?;
         if !snapshots.is_empty() {
             let _ = writeln!(md, "\n**Snapshots ({}):**", snapshots.len());
-            for s in snapshots.iter().take(10) {
+            for (s, value) in snapshots.iter().zip(&marked).take(10) {
+                let replaced = if value.get("replaced").is_some() {
+                    ", replaced by a later one"
+                } else {
+                    ""
+                };
                 let _ = writeln!(
                     md,
-                    "- `{}` ({}, {} holdings) {}",
+                    "- `{}` ({}, {} holdings{replaced}) {}",
                     s.id,
                     s.as_of_date.format("%Y-%m-%d"),
                     s.holdings.len(),
@@ -3212,7 +3235,7 @@ async fn tool_get_portfolio(
             structured: json!({
                 "kind": "saved",
                 "portfolio": rec,
-                "snapshots": snapshots,
+                "snapshots": marked,
             }),
         });
     }
@@ -3399,6 +3422,8 @@ async fn tool_update_portfolio(
             snapshot_provenance: Some("recorded_point_in_time".to_string()),
             effective_pricing_date: None,
             effective_fx_date: None,
+            // New holdings say nothing about the cash flows of the day, so those keep counting.
+            replaces_same_date: Some(false),
             notes: snap_notes,
             owner_label: updated.owner_label.clone(),
         };
@@ -3558,6 +3583,7 @@ async fn tool_save_portfolio_snapshot(
         snapshot_provenance: opt_str(args, "snapshot_provenance").map(str::to_string),
         effective_pricing_date: opt_str(args, "effective_pricing_date").map(str::to_string),
         effective_fx_date: opt_str(args, "effective_fx_date").map(str::to_string),
+        replaces_same_date: opt_bool_strict(args, "replaces_same_date")?,
         notes: opt_str(args, "notes").unwrap_or("").to_string(),
         owner_label: opt_str(args, "owner_label").map(str::to_string),
     };
@@ -3567,7 +3593,7 @@ async fn tool_save_portfolio_snapshot(
 
     Ok(ToolOutcome {
         text: format!(
-            "Saved {:?} snapshot `{}` for portfolio `{}` as of {} ({} holdings{}).",
+            "Saved {:?} snapshot `{}` for portfolio `{}` as of {} ({} holdings{}).{}",
             snap.holdings_mode,
             snap.id,
             portfolio_id,
@@ -3579,7 +3605,12 @@ async fn tool_save_portfolio_snapshot(
                     n,
                     snap.reporting_currency.as_deref().unwrap_or("USD")
                 ))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            if snap.replaces_same_date {
+                " Earlier snapshots of that date no longer count."
+            } else {
+                ""
+            }
         ),
         structured: json!({ "snapshot": snap }),
     })
@@ -5601,7 +5632,7 @@ async fn tool_fetch(
                 .map_err(|e| api_error_text(map_store_error(e)))?;
             let body = serde_json::to_string_pretty(&json!({
                 "portfolio": rec,
-                "snapshots": snaps,
+                "snapshots": marked_snapshots(&snaps).map_err(|e| e.to_string())?,
             }))
             .map_err(|e| e.to_string())?;
             json!({
@@ -5878,9 +5909,11 @@ async fn handle_resources_read(
             .list_snapshots(pid)
             .await
             .map_err(|e| (JSONRPC_INTERNAL_ERROR, api_error_text(map_store_error(e))))?;
+        let marked =
+            marked_snapshots(&snapshots).map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?;
         let text = serde_json::to_string_pretty(&json!({
             "portfolio": rec,
-            "snapshots": snapshots,
+            "snapshots": marked,
         }))
         .map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?;
         return Ok(json!({

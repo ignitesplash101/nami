@@ -1003,6 +1003,7 @@ export function createPortfolioSnapshot(
       fee?: number | null;
       tax?: number | null;
     }>;
+    replaces_same_date?: boolean;
     notes: string;
     owner_label: string | null;
   }

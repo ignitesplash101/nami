@@ -254,6 +254,43 @@ async fn a_share_book_keeps_its_counts_until_weights_are_sent() {
 }
 
 #[tokio::test]
+async fn weights_a_share_book_would_ignore_are_refused() {
+    let c = Client::new().await;
+    let counts = json!({"AAPL": 10.0, "MSFT": 5.0});
+    let weights = json!({"AAPL": 0.2, "MSFT": 0.8});
+    let saved = c
+        .post(
+            "/api/portfolios",
+            json!({"name": "Shares", "position_quantities": counts}),
+        )
+        .await;
+    let id = saved["id"].as_str().unwrap();
+    for change in [
+        json!({"holdings": weights}),
+        json!({"holdings": weights, "holdings_mode": "shares"}),
+        json!({"holdings": weights, "position_quantities": null}),
+    ] {
+        let uri = format!("/api/portfolios/{id}");
+        let (status, reply) = c.send(Method::PATCH, &uri, change.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{change}: {reply}");
+        assert!(reply.to_string().contains("position_quantities"), "{reply}");
+        let mut args = change;
+        args["portfolio_id"] = json!(id);
+        let error = c.tool("update_portfolio", args).await.unwrap_err();
+        assert!(error.contains("position_quantities"), "{error}");
+    }
+    let book = c.book("Shares").await.unwrap();
+    assert_eq!(book["position_quantities"], counts, "{book}");
+    assert_eq!(book["holdings"], saved["holdings"], "{book}");
+
+    let new = json!({"name": "Ignored", "holdings_mode": "shares", "holdings": weights});
+    let (status, reply) = c.send(Method::POST, "/api/portfolios", new.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    c.tool("create_portfolio", new).await.unwrap_err();
+    assert_eq!(c.book("Ignored").await, None);
+}
+
+#[tokio::test]
 async fn weight_positions_can_replace_a_share_book() {
     let c = Client::new().await;
     let id = c.save("Shares", json!([shares("a", "AAPL", 10.0)])).await;

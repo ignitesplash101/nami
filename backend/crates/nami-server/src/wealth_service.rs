@@ -19,7 +19,7 @@ use nami_core::instruments::builtin_instruments;
 use nami_core::portfolio::{sample_portfolios, Portfolio, CASH_TICKER};
 use nami_core::schemas::{
     PortfolioHoldingsMode, PortfolioOptimizeRequest, PortfolioOptimizeResponse,
-    SavedPortfolioRecord,
+    PortfolioSnapshotRecord, SavedPortfolioRecord,
 };
 use nami_core::traits::NoopProgress;
 use nami_core::wealth::{
@@ -2420,12 +2420,10 @@ pub async fn compute_selector_performance(
             .list_snapshots(pid)
             .await
             .map_err(map_store_error)?;
-        for s in psnaps {
+        for s in PortfolioSnapshotRecord::in_effect(psnaps) {
             if s.pricing_complete == Some(false) {
                 skipped_incomplete_snaps += 1;
-                continue;
-            }
-            if let Some(s_nav) = s.nav.filter(|v| v.is_finite() && *v > 0.0) {
+            } else if let Some(s_nav) = s.nav.filter(|v| v.is_finite() && *v > 0.0) {
                 let s_ccy = s
                     .reporting_currency
                     .as_deref()
@@ -2573,7 +2571,7 @@ pub async fn compute_selector_performance(
     }
     if skipped_incomplete_snaps > 0 {
         prereqs.push(format!(
-            "Excluded {skipped_incomplete_snaps} snapshot(s) with missing prices from TWR/XIRR/drawdown calculation."
+            "Excluded the value of {skipped_incomplete_snaps} snapshot(s) with missing prices from TWR/XIRR/drawdown calculation. Their cash flows still count."
         ));
     }
     resp.prerequisites = prereqs;

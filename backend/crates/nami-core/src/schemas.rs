@@ -1201,6 +1201,10 @@ pub struct PortfolioSnapshotRequest {
     pub effective_pricing_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_fx_date: Option<String>,
+    /// `true`: corrects the earlier snapshots of its date, which then no longer count.
+    /// `false`: the cash flows of all of them count. Needed when an earlier one has cash flows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_same_date: Option<bool>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -1249,6 +1253,9 @@ pub struct PortfolioSnapshotRecord {
     pub missing_price_tickers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valuation_manifest: Option<crate::wealth::RunManifest>,
+    /// The earlier snapshots of this date no longer count. See [`Self::in_effect`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaces_same_date: bool,
     #[serde(default)]
     pub notes: String,
     pub created_at: DateTime<Utc>,
@@ -1256,6 +1263,24 @@ pub struct PortfolioSnapshotRecord {
     pub created_by: String,
     #[serde(default)]
     pub owner_label: Option<String>,
+}
+
+impl PortfolioSnapshotRecord {
+    /// Leaves out the snapshots that a later one of their date replaces. Expects the order in
+    /// which the store lists them, newest first.
+    pub fn in_effect(newest_first: Vec<Self>) -> Vec<Self> {
+        let mut replaced_dates = std::collections::HashSet::new();
+        newest_first
+            .into_iter()
+            .filter(|snapshot| {
+                let counts = !replaced_dates.contains(&snapshot.as_of_date);
+                if snapshot.replaces_same_date {
+                    replaced_dates.insert(snapshot.as_of_date);
+                }
+                counts
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

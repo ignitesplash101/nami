@@ -929,6 +929,195 @@ async fn a_backdated_mcp_snapshot_says_its_units_are_the_current_ones() {
     assert_eq!(snapshot["corporate_action_basis"], "split_adjusted_current");
 }
 
+fn deposit(amount: f64) -> Value {
+    json!({"date": "2026-11-02", "kind": "deposit", "amount": amount, "currency": "USD"})
+}
+
+/// A book of ten shares that was also valued on October 1, before the deposits on November 2.
+async fn book_with_history(c: &Client, name: &str) -> (String, String) {
+    let id = c
+        .save(name, json!({"position_quantities": {"AAPL": 10.0}}))
+        .await;
+    let snapshots = format!("/api/portfolios/{id}/snapshots");
+    c.post(&snapshots, snapshot_of("2026-10-01", json!([])))
+        .await;
+    (id, snapshots)
+}
+
+fn snapshot_of(date: &str, cash_flows: Value) -> Value {
+    json!({"as_of_date": date, "holdings_mode": "shares",
+        "position_quantities": {"AAPL": 10.0}, "cash_flows": cash_flows})
+}
+
+/// Every figure that a deposit changes, the net deposits first.
+async fn returns(c: &Client, book: &str) -> Value {
+    let p = c
+        .post("/api/performance", json!({"portfolio_id": book}))
+        .await;
+    [
+        "net_external_cashflows",
+        "ytd_return",
+        "twr_total",
+        "mwr_xirr",
+        "nav_history",
+    ]
+    .iter()
+    .map(|field| p[*field].clone())
+    .collect()
+}
+
+#[tokio::test]
+async fn a_corrected_snapshot_counts_only_its_own_deposit() {
+    let c = Client::new().await;
+    let (right, snapshots) = book_with_history(&c, "Right the first time").await;
+    c.post(
+        &snapshots,
+        snapshot_of("2026-11-02", json!([deposit(150.0)])),
+    )
+    .await;
+
+    let (fixed, snapshots) = book_with_history(&c, "Corrected").await;
+    c.post(
+        &snapshots,
+        snapshot_of("2026-11-02", json!([deposit(100.0)])),
+    )
+    .await;
+    let mut correction = snapshot_of("2026-11-02", json!([deposit(150.0)]));
+    let (status, reply) = c.send(Method::POST, &snapshots, correction.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    let detail = reply["detail"].as_str().unwrap();
+    assert!(detail.contains("deposit 100 USD"), "{detail}");
+    assert!(detail.contains("replaces_same_date"), "{detail}");
+    assert_eq!(c.get(&snapshots).await.as_array().unwrap().len(), 2);
+
+    correction["replaces_same_date"] = json!(true);
+    let saved = c.post(&snapshots, correction.clone()).await;
+    assert_eq!(returns(&c, &fixed).await, returns(&c, &right).await);
+
+    // The earlier snapshot is kept, so deleting the correction brings it back.
+    let uri = format!("{snapshots}/{}", saved["id"].as_str().unwrap());
+    let (status, reply) = c.send(Method::DELETE, &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    close(num(&returns(&c, &fixed).await[0]), 100.0);
+
+    // With the wrong date, the deposit to correct would stay and the new one would be added.
+    correction["as_of_date"] = json!("2026-11-03");
+    let (status, reply) = c.send(Method::POST, &snapshots, correction).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(reply.to_string().contains("2026-11-03"), "{reply}");
+    assert_eq!(c.get(&snapshots).await.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn cash_flows_of_one_day_add_up_when_the_caller_says_so() {
+    let c = Client::new().await;
+    let (book, snapshots) = book_with_history(&c, "Two deposits").await;
+    let mut last = Value::Null;
+    for (flows, replaces, counted) in [
+        (json!([deposit(100.0)]), None, 100.0),
+        (json!([deposit(40.0)]), Some(false), 140.0),
+        (json!([]), Some(true), 0.0),
+        // Nothing counts for that day any more, so there is nothing to ask.
+        (json!([deposit(70.0)]), None, 70.0),
+    ] {
+        let mut snapshot = snapshot_of("2026-11-02", flows);
+        if let Some(replaces) = replaces {
+            snapshot["replaces_same_date"] = json!(replaces);
+        }
+        last = c.post(&snapshots, snapshot).await;
+        close(num(&returns(&c, &book).await[0]), counted);
+        // Only corrections carry the field, so earlier versions can still read the others.
+        let stored = last.get("replaces_same_date").and_then(Value::as_bool);
+        assert_eq!(stored, replaces.filter(|r| *r), "{last}");
+    }
+    // A snapshot without cash flows would leave that deposit in place, or was meant to remove it.
+    let unclear = snapshot_of("2026-11-02", json!([]));
+    let (status, reply) = c.send(Method::POST, &snapshots, unclear).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply} after {last}");
+}
+
+#[tokio::test]
+async fn a_cash_flow_repeated_with_its_key_needs_no_answer() {
+    let c = Client::new().await;
+    let (book, snapshots) = book_with_history(&c, "Keyed").await;
+    for amount in [100.0, 150.0] {
+        let mut flow = deposit(amount);
+        flow["idempotency_key"] = json!("november-deposit");
+        c.post(&snapshots, snapshot_of("2026-11-02", json!([flow])))
+            .await;
+        close(num(&returns(&c, &book).await[0]), amount);
+    }
+}
+
+#[tokio::test]
+async fn a_deposit_counts_even_when_its_snapshot_lacks_a_price() {
+    let c = Client::new().await;
+    let (book, snapshots) = book_with_history(&c, "Unpriced fund").await;
+    let mut snapshot = snapshot_of("2026-11-02", json!([deposit(100.0)]));
+    snapshot["positions"] = json!([aapl(10.0), {"position_id": "fund", "instrument_name": "Fund",
+        "asset_class": "manual_asset", "input_mode": "manual_valuation",
+        "valuation_method": "manual_total"}]);
+    let saved = c.post(&snapshots, snapshot).await;
+    assert_eq!(saved["pricing_complete"], json!(false), "{saved}");
+    close(num(&returns(&c, &book).await[0]), 100.0);
+}
+
+#[tokio::test]
+async fn the_connector_asks_whether_a_snapshot_is_a_correction() {
+    let c = Client::new().await;
+    let (book, _) = book_with_history(&c, "Connector").await;
+    let token =
+        mint_oauth_token_with_scope(&c.app, PASSCODE, "portfolio:read portfolio:write").await;
+    let save = |extra: Value| {
+        let mut args = json!({"portfolio_id": book, "as_of_date": "2026-11-02",
+            "cash_flows": [deposit(100.0)]});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (app, token) = (&c.app, &token);
+        async move { mcp_call(app, token, "save_portfolio_snapshot", args).await }
+    };
+    let first = save(json!({})).await;
+    assert_eq!(first["isError"], json!(false), "{first}");
+    let unclear = save(json!({})).await;
+    assert_eq!(unclear["isError"], json!(true), "{unclear}");
+    let text = unclear["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("replaces_same_date"), "{text}");
+
+    let fixed = save(json!({"replaces_same_date": true})).await;
+    assert_eq!(fixed["isError"], json!(false), "{fixed}");
+    close(num(&returns(&c, &book).await[0]), 100.0);
+    let ids = [&first, &fixed].map(|saved| &saved["structuredContent"]["snapshot"]["id"]);
+    for (tool, args) in [
+        ("get_portfolio", json!({"portfolio_id": book})),
+        ("fetch", json!({"id": format!("portfolio:{book}")})),
+    ] {
+        let listed = mcp_call(&c.app, &token, tool, args).await;
+        let mut data = listed["structuredContent"].clone();
+        if tool == "fetch" {
+            data = serde_json::from_str(data["text"].as_str().unwrap()).unwrap();
+        }
+        // An assistant that adds up the listed deposits must see which one no longer counts.
+        let marks = ids.map(|id| {
+            let mut snapshots = data["snapshots"].as_array().unwrap().iter();
+            snapshots.find(|s| &s["id"] == id).unwrap()["replaced"].clone()
+        });
+        assert_eq!(marks, [json!(true), Value::Null], "{listed}");
+    }
+
+    // Recording new holdings with a portfolio change says nothing about the day's deposit.
+    let updated = mcp_call(
+        &c.app,
+        &token,
+        "update_portfolio",
+        json!({"portfolio_id": book, "position_quantities": {"AAPL": 12.0},
+            "save_snapshot": true, "snapshot_date": "2026-11-02"}),
+    )
+    .await;
+    assert_eq!(updated["isError"], json!(false), "{updated}");
+    close(num(&returns(&c, &book).await[0]), 100.0);
+}
+
 /// Every kind of result that names its factor data, with the snapshot it names. The cases are
 /// derived from `parent`.
 async fn named_snapshots(c: &Client, book: &str, parent: &Value) -> Vec<(&'static str, Value)> {

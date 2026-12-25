@@ -17,7 +17,7 @@ import { formatCurrency } from "./charts";
 import { ErrorNotice } from "./ErrorNotice";
 import { useLanguage } from "./i18n";
 import { useToasts } from "./toast";
-import type { PortfolioSnapshotRecord, SavedPortfolioRecord } from "./types";
+import type { PortfolioSnapshotRecord, SavedPortfolioRecord, SnapshotCashFlow } from "./types";
 
 interface PortfolioHistoryPanelProps {
   currentHoldings: Record<string, number>;
@@ -34,6 +34,33 @@ interface PortfolioHistoryPanelProps {
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+const CASH_FLOW_NAMES: Record<string, string> = {
+  deposit: "Deposit",
+  withdrawal: "Withdrawal",
+  dividend: "Dividend",
+  interest: "Interest",
+  fee: "Fee",
+  tax: "Tax",
+  transfer: "Transfer"
+};
+
+/** A replaced snapshot stays saved, but its value and its cash flows no longer count. New snapshots
+ *  go to the top of the list whatever their date, so only `created_at` tells which one is later. */
+function isReplaced(snap: PortfolioSnapshotRecord, all: PortfolioSnapshotRecord[]): boolean {
+  return all.some(
+    (other) =>
+      other.replaces_same_date === true &&
+      other.as_of_date === snap.as_of_date &&
+      Date.parse(other.created_at) > Date.parse(snap.created_at)
+  );
+}
+
+function cashFlowsOn(date: string, all: PortfolioSnapshotRecord[]): SnapshotCashFlow[] {
+  return all
+    .filter((snap) => snap.as_of_date === date && !isReplaced(snap, all))
+    .flatMap((snap) => snap.cash_flows ?? []);
 }
 
 export function PortfolioHistoryPanel({
@@ -62,6 +89,7 @@ export function PortfolioHistoryPanel({
   const [snapCorpActionBasis, setSnapCorpActionBasis] = useState("split_adjusted_current");
   const [snapCashFlowKind, setSnapCashFlowKind] = useState<"none" | "deposit" | "withdrawal" | "dividend" | "fee">("none");
   const [snapCashFlowAmt, setSnapCashFlowAmt] = useState("");
+  const [askedFor, setAskedFor] = useState<string | null>(null);
   const [error, setError] = useState<ApiError | string | null>(null);
   const [loading, setLoading] = useState(false);
   const { push } = useToasts();
@@ -210,7 +238,13 @@ export function PortfolioHistoryPanel({
     }
   }
 
-  async function handleSnapshot() {
+  const flowText = (flow: SnapshotCashFlow) =>
+    `${t(CASH_FLOW_NAMES[flow.kind] ?? flow.kind)} ${flow.currency} ${flow.amount.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+  const flowsThatDay = cashFlowsOn(snapDate, snapshots);
+  const thisDay = `${activeId} ${snapDate}`;
+  const asking = askedFor === thisDay && flowsThatDay.length > 0;
+
+  async function handleSnapshot(replacesSameDate?: boolean) {
     if (busyId === "snapshot") return;
     if (snapshotDisabledReason) {
       setError(snapshotDisabledReason);
@@ -231,6 +265,10 @@ export function PortfolioHistoryPanel({
         : targetPortfolio?.position_quantities ?? null;
     if (!isShares && Object.keys(currentHoldings).length === 0) {
       setError("Active portfolio editor is empty; nothing to snapshot.");
+      return;
+    }
+    if (replacesSameDate === undefined && flowsThatDay.length > 0) {
+      setAskedFor(thisDay);
       return;
     }
     const cfAmt = Number(snapCashFlowAmt);
@@ -257,6 +295,7 @@ export function PortfolioHistoryPanel({
         reporting_currency: targetPortfolio?.reporting_currency ?? null,
         corporate_action_basis: isShares ? snapCorpActionBasis : null,
         cash_flows: cashFlows,
+        replaces_same_date: replacesSameDate,
         notes: snapNotes,
         owner_label: null
       });
@@ -264,6 +303,7 @@ export function PortfolioHistoryPanel({
       if (activeIdRef.current === targetPortfolioId) {
         setSnapshots((s) => [snap, ...s]);
       }
+      setAskedFor(null);
       setSnapNotes("");
       setSnapCashFlowAmt("");
       setSnapCashFlowKind("none");
@@ -272,7 +312,20 @@ export function PortfolioHistoryPanel({
         message: lang === "ja" ? "スナップショットを保存しました。" : "Snapshot saved."
       });
     } catch (exc) {
-      if (mountedRef.current) reportError(exc);
+      // A conflict means that the snapshots of this day changed elsewhere since the list was loaded.
+      const latest =
+        toApiError(exc).status === 409
+          ? await listPortfolioSnapshots(targetPortfolioId).catch(() => null)
+          : null;
+      if (!mountedRef.current) return;
+      if (latest && activeIdRef.current === targetPortfolioId) {
+        setSnapshots(latest);
+        if (cashFlowsOn(snapDate, latest).length > 0) {
+          setAskedFor(thisDay);
+          return;
+        }
+      }
+      reportError(exc);
     } finally {
       if (mountedRef.current) setBusyId(null);
     }
@@ -538,10 +591,10 @@ export function PortfolioHistoryPanel({
                           }
                         >
                           <option value="none">{lang === "ja" ? "なし" : "None"}</option>
-                          <option value="deposit">{lang === "ja" ? "入金" : "Deposit"}</option>
-                          <option value="withdrawal">{lang === "ja" ? "出金" : "Withdrawal"}</option>
-                          <option value="dividend">{lang === "ja" ? "配当" : "Dividend"}</option>
-                          <option value="fee">{lang === "ja" ? "手数料" : "Fee"}</option>
+                          <option value="deposit">{t("Deposit")}</option>
+                          <option value="withdrawal">{t("Withdrawal")}</option>
+                          <option value="dividend">{t("Dividend")}</option>
+                          <option value="fee">{t("Fee")}</option>
                         </select>
                         {snapCashFlowKind !== "none" ? (
                           <input
@@ -558,15 +611,51 @@ export function PortfolioHistoryPanel({
                     </label>
                   </>
                 ) : null}
-                <button
-                  type="button"
-                  className="primary-button"
-                  onClick={() => void handleSnapshot()}
-                  disabled={Boolean(snapshotDisabledReason) || busyId === "snapshot"}
-                  title={snapshotDisabledReason}
-                >
-                  {t("Save current holdings as snapshot")}
-                </button>
+                {asking ? (
+                  <div className="notice snap-question" role="alert">
+                    <p>
+                      {lang === "ja"
+                        ? `${snapDate} にはすでに次のキャッシュフローが保存されています: ${flowsThatDay.map(flowText).join("、")}。置き換えると、その日は新しいスナップショットだけが計上されます。両方残すと、すべてのキャッシュフローが計上されます。`
+                        : `Cash flows already saved for ${snapDate}: ${flowsThatDay.map(flowText).join(", ")}. If you replace them, only the new snapshot counts for that day. If you keep both, all cash flows count.`}
+                    </p>
+                    <div className="button-row">
+                      <button
+                        type="button"
+                        className="primary-button"
+                        onClick={() => void handleSnapshot(true)}
+                        disabled={Boolean(snapshotDisabledReason) || busyId === "snapshot"}
+                      >
+                        {t("Replace")}
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        onClick={() => void handleSnapshot(false)}
+                        disabled={Boolean(snapshotDisabledReason) || busyId === "snapshot"}
+                      >
+                        {t("Keep both")}
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost-button"
+                        onClick={() => setAskedFor(null)}
+                        disabled={busyId === "snapshot"}
+                      >
+                        {t("Cancel")}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => void handleSnapshot()}
+                    disabled={Boolean(snapshotDisabledReason) || busyId === "snapshot"}
+                    title={snapshotDisabledReason}
+                  >
+                    {t("Save current holdings as snapshot")}
+                  </button>
+                )}
                 {snapshotDisabledReason ? (
                   <p className="muted" style={{ gridColumn: "1 / -1", margin: 0 }}>
                     {snapshotDisabledReason}
@@ -602,6 +691,8 @@ export function PortfolioHistoryPanel({
                                 ? " · 遡及試算"
                                 : " · Backfilled"
                               : ""}
+                            {(snap.cash_flows ?? []).map((flow) => ` · ${flowText(flow)}`).join("")}
+                            {isReplaced(snap, snapshots) ? ` · ${t("Replaced")}` : ""}
                           </span>
                           <div className="button-row">
                             <button

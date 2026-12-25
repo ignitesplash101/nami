@@ -284,6 +284,7 @@ async fn in_memory_store_enforces_all_invariants() {
                 effective_fx_date: None,
                 pricing_complete: None,
                 missing_price_tickers: Vec::new(),
+                replaces_same_date: false,
             },
         )
         .await

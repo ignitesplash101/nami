@@ -97,11 +97,11 @@ Every analytical tool accepts the unified server-side selector (`portfolio_id`, 
 | Tool | Purpose |
 | --- | --- |
 | `list_portfolios` | List all saved admin portfolios (weights, shares, multi-asset mixed books) and curated sample books |
-| `get_portfolio` | Fetch full holdings, multi-asset positions, benchmark, default NAV, metadata, and dated snapshots |
+| `get_portfolio` | Fetch full holdings, multi-asset positions, benchmark, default NAV, metadata, and dated snapshots. A snapshot that a later one replaced is marked `replaced`: its value and cash flows no longer count |
 | `create_portfolio` | Create a saved admin portfolio (`weights`, `shares`, or mixed multi-asset `positions` across 9 currencies) |
-| `update_portfolio` | Partial/full update of holdings, quantities, multi-asset positions, benchmark, tags, account/tax wrapper, plus optional dated snapshot |
+| `update_portfolio` | Partial/full update of holdings, quantities, multi-asset positions, benchmark, tags, account/tax wrapper, plus optional dated snapshot. A portfolio kept in shares needs share counts: weights alone are refused, because they would change nothing |
 | `delete_portfolio` | Permanently delete a saved portfolio and its snapshots (requires `confirm: true`) |
-| `save_portfolio_snapshot` | Record a dated point-in-time holdings snapshot (`as_of_date <= latest NYSE close`). Use `corporate_action_basis = "unadjusted_as_of_date"` for units as held on that date; later splits are then applied when it is valued |
+| `save_portfolio_snapshot` | Record a dated point-in-time holdings snapshot (`as_of_date <= latest NYSE close`). Use `corporate_action_basis = "unadjusted_as_of_date"` for units as held on that date; later splits are then applied when it is valued. If that date already has a snapshot with cash flows, say what the new one is: `replaces_same_date = true` corrects it, so only the new snapshot counts for that date; `false` counts the cash flows of both |
 | `manage_positions` | Multi-asset position CRUD (`add`, `update`, `bulk_update`, `update_quantity`, `update_valuation`, `remove`; `position_id` can sit beside or inside `position`) + portfolio lifecycle (`duplicate_portfolio`, `archive_portfolio`, `restore_portfolio`). A duplicate is a book of its own and adds to combined totals until archived |
 | `manage_portfolio_groups` | Static nested & dynamic Boolean tag portfolio groups (`list`, `get`, `create`, `update`, `delete`, `preview`, `save_snapshot`, `list_snapshots`, `compare`) with cycle prevention and double-count elimination. If a member portfolio was deleted, the total is marked incomplete and says so |
 | `manage_tags` | First-class tag catalog, merge, bulk assignment, and auto-classification rules (`list`, `create`, `update`, `delete`, `merge`, `bulk_assign`, `list_rules`, `save_rule`, `delete_rule`). `update` changes only the fields sent |

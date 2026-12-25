@@ -19,7 +19,7 @@ use nami_core::schemas::{
     AuditEntry, CreateShareSnapshotRequest, CreateShareSnapshotResponse, PortfolioHoldingsMode,
     PortfolioSnapshotRecord, PortfolioSnapshotRequest, PurgeRequest, PurgeResponse,
     SavePortfolioRequest, SaveScenarioRequest, SavedPortfolioRecord, SavedScenarioListItem,
-    SavedScenarioRecord, SharedSnapshotRecord, UpdatePortfolioRequest,
+    SavedScenarioRecord, SharedSnapshotRecord, SnapshotCashFlow, UpdatePortfolioRequest,
 };
 use nami_core::wealth::{PositionInputMode, PositionRecord};
 use rand::rngs::OsRng;
@@ -162,6 +162,27 @@ fn holdings_mode_for(
     }
 }
 
+/// A share book is calculated from its share counts, so weights sent alone would be stored and
+/// then ignored.
+fn refuse_ignored_weights(
+    mode: PortfolioHoldingsMode,
+    weights: Option<&IndexMap<String, f64>>,
+    quantities: Option<&IndexMap<String, f64>>,
+    positions_sent: bool,
+) -> Result<(), ApiError> {
+    let sent = |amounts: Option<&IndexMap<String, f64>>| amounts.is_some_and(|a| !a.is_empty());
+    if mode == PortfolioHoldingsMode::Shares
+        && sent(weights)
+        && !sent(quantities)
+        && !positions_sent
+    {
+        return Err(ApiError::bad_request(
+            "Weights have no effect on a portfolio kept in shares. Send share counts as 'position_quantities', or set holdings_mode to 'weights' to keep it in weights instead, which discards any share counts it has.",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_portfolio_holdings_for_mode(
     mode: PortfolioHoldingsMode,
     raw_holdings: &IndexMap<String, f64>,
@@ -233,6 +254,12 @@ pub async fn create_validated_portfolio(
         body.holdings_mode,
         body.position_quantities.as_ref(),
         PortfolioHoldingsMode::default(),
+    )?;
+    refuse_ignored_weights(
+        holdings_mode,
+        Some(&body.holdings),
+        body.position_quantities.as_ref(),
+        !body.positions.is_empty(),
     )?;
     let (holdings, position_quantities) = validate_portfolio_holdings_for_mode(
         holdings_mode,
@@ -452,6 +479,12 @@ pub async fn update_validated_portfolio(
         existing.holdings_mode,
     )?;
     let positions_sent = body.positions.as_ref().is_some_and(|p| !p.is_empty());
+    refuse_ignored_weights(
+        holdings_mode,
+        body.holdings.as_ref(),
+        body.position_quantities.as_ref().and_then(Option::as_ref),
+        positions_sent,
+    )?;
     let loses_quantities = holdings_mode == PortfolioHoldingsMode::Weights
         && existing.holdings_mode == PortfolioHoldingsMode::Shares
         && existing
@@ -1005,6 +1038,8 @@ pub async fn create_validated_snapshot(
         }
     }
 
+    check_same_date_snapshots(state, portfolio_id, &body).await?;
+
     if has_share_or_pos_data {
         holdings_mode = PortfolioHoldingsMode::Shares;
         // A plain list of the book's own quantities says nothing about hand-valued assets, cash or
@@ -1268,6 +1303,7 @@ pub async fn create_validated_snapshot(
         pricing_complete,
         missing_price_tickers,
         valuation_manifest,
+        replaces_same_date: body.replaces_same_date == Some(true),
         notes: body.notes,
         created_at: Utc::now(),
         created_by: "admin".to_string(),
@@ -1285,6 +1321,57 @@ pub async fn create_validated_snapshot(
 
     snap.id = sid;
     Ok(snap)
+}
+
+/// The cash flows of every snapshot of a date count, so a correction that repeats a deposit would
+/// count it twice. Only the caller knows whether a snapshot corrects the earlier one or adds to it.
+async fn check_same_date_snapshots(
+    state: &AppState,
+    portfolio_id: &str,
+    body: &PortfolioSnapshotRequest,
+) -> Result<(), ApiError> {
+    if body.replaces_same_date == Some(false) {
+        return Ok(());
+    }
+    let mut same_date = state
+        .store
+        .list_snapshots(portfolio_id)
+        .await
+        .map_err(map_store_error)?;
+    same_date.retain(|snapshot| snapshot.as_of_date == body.as_of_date);
+    if body.replaces_same_date == Some(true) {
+        if !same_date.is_empty() {
+            return Ok(());
+        }
+        return Err(ApiError::conflict(format!(
+            "There is no snapshot of {} to replace, so nothing was saved. Check the date, or save \
+             this as a new snapshot (without replaces_same_date).",
+            body.as_of_date
+        )));
+    }
+    let repeated_by_key = |flow: &SnapshotCashFlow| {
+        flow.idempotency_key.is_some()
+            && body
+                .cash_flows
+                .iter()
+                .any(|sent| sent.idempotency_key == flow.idempotency_key)
+    };
+    let recorded: Vec<String> = PortfolioSnapshotRecord::in_effect(same_date)
+        .iter()
+        .flat_map(|snapshot| &snapshot.cash_flows)
+        .filter(|flow| !repeated_by_key(flow))
+        .map(|flow| format!("{} {} {}", flow.kind, flow.amount, flow.currency))
+        .collect();
+    if recorded.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::conflict(format!(
+        "A snapshot of {} already has cash flows: {}. Set replaces_same_date to true if this \
+         snapshot corrects it, so that only this one counts, or to false to count those cash \
+         flows as well.",
+        body.as_of_date,
+        recorded.join(", ")
+    )))
 }
 
 fn same_quantities(a: &IndexMap<String, f64>, b: &IndexMap<String, f64>) -> bool {

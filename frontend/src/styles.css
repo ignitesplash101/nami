@@ -4008,8 +4008,23 @@ th.sortable.num button {
 .snap-create label {
   margin: 0;
 }
-.snap-create .primary-button {
+.snap-create .primary-button,
+.snap-question {
   grid-column: 1 / -1;
+}
+.snap-question {
+  margin: 0;
+}
+.snap-question p {
+  margin: 0 0 8px;
+}
+.snap-question .button-row {
+  flex-wrap: wrap;
+}
+.snap-question button,
+.snap-row button,
+.snap-date {
+  white-space: nowrap;
 }
 .snap-list h4 {
   margin: 12px 0 8px;

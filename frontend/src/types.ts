@@ -461,6 +461,8 @@ export interface PortfolioSnapshotRecord {
   effective_fx_date?: string | null;
   pricing_complete?: boolean | null;
   missing_price_tickers?: string[];
+  /** The earlier snapshots of this date no longer count. */
+  replaces_same_date?: boolean | null;
   notes: string;
   created_at: string;
   created_by: string;
