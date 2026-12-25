@@ -53,3 +53,12 @@ nami-core = { path = "crates/nami-core" }
 nami-math = { path = "crates/nami-math" }
 nami-data = { path = "crates/nami-data" }
 nami-llm = { path = "crates/nami-llm" }
+
+# Tests run the Monte Carlo and stress maths; unoptimized, that takes longer
+# than compiling it. Overflow checks and debug assertions stay on.
+[profile.dev.package]
+nami-math.opt-level = 1
+matrixmultiply.opt-level = 1
+ppv-lite86.opt-level = 1
+rand_chacha.opt-level = 1
+statrs.opt-level = 1

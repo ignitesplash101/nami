@@ -29,6 +29,10 @@ steps:
       - GOOGLE_CLOUD_PROJECT=ci-dummy-project
       - VERTEX_AI_LOCATION=global
       - GCS_BUCKET=ci-dummy-bucket
+      # The build machine is used once: debug info and incremental files only
+      # cost compile time and about 11 GB of disk writes.
+      - CARGO_PROFILE_DEV_DEBUG=0
+      - CARGO_INCREMENTAL=0
 
   - id: frontend-tests
     name: node:22-slim
@@ -51,7 +55,12 @@ steps:
 
   - id: build
     name: gcr.io/cloud-builders/docker
-    waitFor: ['backend-tests', 'frontend-tests']
+    # Starts with the tests to use idle CPU. Nothing is published until they
+    # pass: see waitFor on the push step.
+    waitFor: ['-']
+    # Builds the frontend and backend stages in parallel. Without this, the
+    # engine depends on the Docker version of the build host.
+    env: ['DOCKER_BUILDKIT=1']
     args:
       - build
       - -t
@@ -62,13 +71,15 @@ steps:
 
   - id: push
     name: gcr.io/cloud-builders/docker
+    # The deploy gate: do not remove a test step from this list.
+    waitFor: ['build', 'backend-tests', 'frontend-tests']
     args:
       - push
       - --all-tags
       - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE}
 
   - id: deploy
-    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     waitFor: ['push']
     entrypoint: gcloud
     args:
@@ -100,7 +111,7 @@ steps:
       - --update-secrets=PASSCODE=nami-passcode:latest
 
   - id: deploy-curator-job
-    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     waitFor: ['push']
     entrypoint: gcloud
     args:
@@ -120,7 +131,7 @@ steps:
       - --update-env-vars=GOOGLE_CLOUD_PROJECT=${PROJECT_ID},VERTEX_AI_LOCATION=global,GCS_BUCKET=nami-cache-${PROJECT_ID},ENVIRONMENT=prod,LOG_LEVEL=INFO
 
   - id: describe-release
-    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     waitFor: ['deploy', 'deploy-curator-job']
     entrypoint: sh
     args:
