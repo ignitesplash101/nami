@@ -76,10 +76,11 @@ pub async fn generate_sensitivity_heatmap_run(
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
 
     let completion = parent.completion_enabled.unwrap_or(false);
-    let (factor_date, grid_pnls) = if completion {
+    let (factor_date, snapshot_as_of, grid_pnls) = if completion {
         // The shared grid evaluator never completes unspecified factors, so a completed parent
         // is repriced cell by cell; otherwise the grid could not contain its own parent.
         let mut factor_date = String::new();
+        let mut snapshot_as_of = None;
         let mut cells = Vec::with_capacity(x_native.len() * y_native.len());
         for (ri, &yv) in y_native.iter().enumerate() {
             for (ci, &xv) in x_native.iter().enumerate() {
@@ -98,10 +99,11 @@ pub async fn generate_sensitivity_heatmap_run(
                 .await
                 .map_err(map_free_engine_error)?;
                 factor_date = outcome.factor_date;
+                snapshot_as_of = outcome.snapshot_as_of;
                 cells.push((ri, ci, outcome.pnl));
             }
         }
-        (factor_date, cells)
+        (factor_date, snapshot_as_of, cells)
     } else {
         evaluate_two_factor_grid_for_portfolio(
             &state.deps,
@@ -404,7 +406,7 @@ pub async fn generate_sensitivity_heatmap_run(
             &parent.reporting_currency,
             AnalysisKind::SensitivityHeatmap,
         ),
-        run_manifest: parent.run_manifest.clone(),
+        run_manifest: manifest_on_factor_data(parent.run_manifest.clone(), snapshot_as_of),
         coverage: parent.coverage.clone(),
         warnings: run_warnings,
         payload: json!({
@@ -989,7 +991,10 @@ pub async fn complete_matrix_cell_run(
             &shock_parent.reporting_currency,
             AnalysisKind::WhatIf,
         ),
-        run_manifest: shock_parent.run_manifest.clone(),
+        run_manifest: manifest_on_factor_data(
+            shock_parent.run_manifest.clone(),
+            outcome.snapshot_as_of,
+        ),
         coverage: portfolio_source
             .coverage
             .clone()

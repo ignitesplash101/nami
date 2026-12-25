@@ -3409,7 +3409,7 @@ pub async fn run_wealth_optimization(
     .map_err(map_free_engine_error)?;
 
     // Merge full MTM valuation RunManifest (pricing close, FX close, coverage, affected instruments,
-    // holdings basis, input_pin_hash) with the factor model's weekly bar date!
+    // holdings basis, input_pin_hash) with the factor model's weekly bar date and data source!
     if let Some(mut vm) = val.run_manifest {
         let factor_date = resp
             .run_manifest
@@ -3421,6 +3421,10 @@ pub async fn run_wealth_optimization(
             .as_ref()
             .and_then(|m| m.events_version.clone());
         vm.effective_factor_date = Some(factor_date.clone());
+        vm.curated_snapshot_as_of = resp
+            .run_manifest
+            .as_ref()
+            .and_then(|m| m.curated_snapshot_as_of.clone());
         if events_ver.is_some() {
             vm.events_version = events_ver;
         }

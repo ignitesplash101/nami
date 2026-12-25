@@ -4,12 +4,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use async_trait::async_trait;
 use serde_json::json;
 
+use nami_core::curated::{
+    CuratedManifest, CuratedQaReport, CuratedSnapshotBundle, CURATED_SCHEMA_VERSION,
+};
 use nami_core::traits::{
-    GeminiTransport, GenerateContentRequest, GenerateContentResponse, GroundingWebChunk,
-    UsageTokens,
+    CuratedFactorStore, GeminiTransport, GenerateContentRequest, GenerateContentResponse,
+    GroundingWebChunk, UsageTokens,
 };
 use nami_core::universe::{factor_unit_for_column, FactorReturnUnit};
-use nami_data::InMemoryCache;
+use nami_data::{
+    fetch_factor_returns, snapshot_object_path, InMemoryCache, InMemoryCuratedFactorStore,
+    ARTIFACT_FACTOR_RETURNS_WEEKLY,
+};
 
 #[derive(Debug, Clone)]
 pub struct WeeklyCallRecord {
@@ -541,4 +547,93 @@ pub fn make_deps(
         decomposition_cache: Arc::new(InMemoryCache::new()),
         single_flight: Arc::new(ScenarioSingleFlight::new()),
     }
+}
+
+pub const SNAPSHOT_RETURNS_SCALE: f64 = 0.9;
+
+/// Engine whose warm cache reads a curated snapshot of the latest market date. The snapshot's
+/// factor returns are the live ones times [`SNAPSHOT_RETURNS_SCALE`], so every figure shows
+/// which of the two sources it was calculated from.
+pub async fn make_deps_with_snapshot(
+    market: Arc<MockMarketProvider>,
+) -> (ScenarioEngineDeps, InMemoryCuratedFactorStore) {
+    let mut deps = make_deps(market.clone(), Arc::new(InMemoryCache::new()));
+    let lookback_weeks = deps.config.beta_lookback_weeks;
+    let mut returns = fetch_factor_returns(market.as_ref(), None, None, Some(lookback_weeks))
+        .await
+        .unwrap();
+    for value in returns.rows.iter_mut().flatten() {
+        *value *= SNAPSHOT_RETURNS_SCALE;
+    }
+    let (covariance, shrinkage_delta) = shrunk_covariance(&returns).unwrap();
+    let as_of = snapshot_as_of();
+    let bundle = CuratedSnapshotBundle {
+        manifest: CuratedManifest {
+            schema_version: CURATED_SCHEMA_VERSION.to_string(),
+            generated_at: format!("{as_of}T21:15:29Z"),
+            as_of_date: as_of,
+            published: true,
+            lookback_weeks,
+            factor_count: returns.n_cols(),
+            event_count: 0,
+            fred_series_count: 0,
+            fred_as_of_date: None,
+            jgb_series_count: 0,
+            jgb_as_of_date: None,
+            factor_universe_version: factor_universe_version().to_string(),
+            events_version: "without-events".to_string(),
+            market_cache_version: nami_core::MARKET_CACHE_VERSION.to_string(),
+            shrinkage_delta: Some(shrinkage_delta),
+            cov_condition_number: None,
+            cov_min_eigenvalue: None,
+            storage_bytes_total: 0,
+            artifacts: IndexMap::new(),
+            qa: CuratedQaReport {
+                passed: true,
+                blocking_failures: Vec::new(),
+                advisory_warnings: Vec::new(),
+                checks: Vec::new(),
+            },
+        },
+        factor_prices_weekly: returns.clone(),
+        factor_returns_weekly: returns,
+        factor_cov_156w: covariance,
+        orthogonal_diagnostics: Vec::new(),
+        event_returns_matrix: EventReturnsMatrix {
+            event_ids: Vec::new(),
+            factors: Vec::new(),
+            rows: Vec::new(),
+        },
+        regime_indicators: None,
+        macro_curves_fred: None,
+        macro_curves_jgb: None,
+        display_fx_rates: None,
+    };
+    let store = InMemoryCuratedFactorStore::new();
+    store.publish_snapshot(&bundle).await.unwrap();
+    deps.warm_cache = Arc::new(WarmCache::with_curated_store(Arc::new(store.clone())));
+    (deps, store)
+}
+
+pub fn snapshot_as_of() -> String {
+    latest_market_date().format("%Y-%m-%d").to_string()
+}
+
+/// Makes the snapshot's factor returns unreadable and returns what [`repair_snapshot`] needs.
+pub fn break_snapshot_returns(store: &InMemoryCuratedFactorStore) -> Vec<u8> {
+    let path = snapshot_object_path(&snapshot_as_of(), ARTIFACT_FACTOR_RETURNS_WEEKLY);
+    let healthy = store.object_bytes(&path).unwrap();
+    store.put_raw_bytes(path, b"{".to_vec());
+    healthy
+}
+
+/// Makes the snapshot readable again and spares the test the wait before the next try.
+pub fn repair_snapshot(
+    deps: &ScenarioEngineDeps,
+    store: &InMemoryCuratedFactorStore,
+    healthy: Vec<u8>,
+) {
+    let path = snapshot_object_path(&snapshot_as_of(), ARTIFACT_FACTOR_RETURNS_WEEKLY);
+    store.put_raw_bytes(path, healthy);
+    deps.warm_cache.clear();
 }

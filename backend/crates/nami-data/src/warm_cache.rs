@@ -1,4 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
@@ -57,6 +60,15 @@ pub async fn fetch_factor_returns(
         .await?;
     let returns = prices.compute_factor_returns_weekly();
     Ok(returns.rename_columns(&factor_name_by_ticker()))
+}
+
+/// Weekly factor returns together with the data source they really came from.
+#[derive(Debug, Clone)]
+pub struct SourcedFactorReturns {
+    pub raw: TimeSeriesMatrix,
+    pub history: Option<TimeSeriesMatrix>,
+    /// `as_of_date` of the curated snapshot, `None` for live market data.
+    pub snapshot_as_of: Option<String>,
 }
 
 /// Drop factor columns with fewer than `min_obs` finite observations (for pre-2019 backdating
@@ -258,12 +270,16 @@ fn round_4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
-fn has_valid_display_fx_rates(resp: &DisplayFxRatesResponse) -> bool {
-    DISPLAY_FX_CURRENCIES.iter().all(|&ccy| {
-        resp.rates
-            .get(ccy)
-            .is_some_and(|&r| r.is_finite() && r > 0.0)
-    })
+fn has_display_fx_rate(resp: &DisplayFxRatesResponse, ccy: &str) -> bool {
+    resp.rates
+        .get(ccy)
+        .is_some_and(|&r| r.is_finite() && r > 0.0)
+}
+
+fn has_core_display_fx_rates(resp: &DisplayFxRatesResponse) -> bool {
+    ["JPY", "EUR", "GBP", "SGD", "HKD"]
+        .iter()
+        .all(|ccy| has_display_fx_rate(resp, ccy))
 }
 
 fn valid_curated_covariance(cov: &CovarianceMatrix) -> bool {
@@ -277,32 +293,115 @@ fn valid_curated_covariance(cov: &CovarianceMatrix) -> bool {
 }
 
 type FactorCacheKey = (usize, NaiveDate);
-type BenchCacheKey = (String, NaiveDate, usize, u64);
+type CovCacheKey = (usize, NaiveDate, Option<String>);
+type BenchCacheKey = (String, NaiveDate, usize, u64, u64);
+
+/// Identifies the exact factor returns of a fit, whichever source they came from.
+fn returns_fingerprint(returns: &TimeSeriesMatrix) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    returns.dates.hash(&mut hasher);
+    returns.columns.hash(&mut hasher);
+    for value in returns.rows.iter().flatten() {
+        value.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// One file of the curated snapshot, kept under the snapshot's `as_of_date`. A file that could
+/// not be used is requested again only after [`CURATED_MANIFEST_TTL_ERROR_SECONDS`], so that an
+/// outage does not make every caller wait for a failing download of its own.
+struct SnapshotFile<T> {
+    entry: StdRwLock<Option<SnapshotFileEntry<T>>>,
+    fetch_lock: AsyncMutex<()>,
+}
+
+struct SnapshotFileEntry<T> {
+    as_of: String,
+    content: Option<T>,
+    retry_at: Instant,
+}
+
+impl<T: Clone> SnapshotFile<T> {
+    fn new() -> Self {
+        Self {
+            entry: StdRwLock::new(None),
+            fetch_lock: AsyncMutex::new(()),
+        }
+    }
+
+    /// `Some(None)` means that the file could not be used and is not due for another try.
+    fn known(&self, as_of: &str) -> Option<Option<T>> {
+        let guard = self.entry.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.as_ref().filter(|entry| entry.as_of == as_of)?;
+        (entry.content.is_some() || Instant::now() < entry.retry_at).then(|| entry.content.clone())
+    }
+
+    async fn get_or_load(&self, as_of: &str, load: impl Future<Output = Option<T>>) -> Option<T> {
+        if let Some(known) = self.known(as_of) {
+            return known;
+        }
+        let _flight = self.fetch_lock.lock().await;
+        if let Some(known) = self.known(as_of) {
+            return known;
+        }
+        let content = load.await;
+        *self.entry.write().unwrap_or_else(|e| e.into_inner()) = Some(SnapshotFileEntry {
+            as_of: as_of.to_string(),
+            content: content.clone(),
+            retry_at: Instant::now() + Duration::from_secs(CURATED_MANIFEST_TTL_ERROR_SECONDS),
+        });
+        content
+    }
+
+    fn clear(&self) {
+        *self.entry.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// The content of a snapshot file when it can be used; anything else is logged once per load.
+fn usable_snapshot_file<T>(
+    file: &str,
+    as_of: &str,
+    loaded: Result<Option<T>>,
+    is_usable: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    let problem = match loaded {
+        Ok(Some(content)) if is_usable(&content) => return Some(content),
+        Ok(Some(_)) => "incomplete".to_string(),
+        Ok(None) => "missing".to_string(),
+        Err(err) => err.to_string(),
+    };
+    tracing::warn!(file, as_of, %problem, "Curated snapshot file not usable — continuing without it");
+    None
+}
 
 /// Process-lifetime in-memory warm cache suite covering all 7 universe/hot caches,
 /// optional 30-day persistent storage for the full historical event returns matrix,
 /// and optional curated nightly factor store reads with transparent live fallback.
+///
+/// Factor returns, regime indicators and display FX keep live copies apart from the snapshot's
+/// files, and every read asks the snapshot first. A live copy fetched while the snapshot could
+/// not be read can therefore never hide it.
 pub struct WarmCache {
-    // 1. Single-flight factor returns + demeaned history cache (FIFO, max 8)
+    // 1. Single-flight live factor returns + demeaned history cache (FIFO, max 8)
     factor_cache: StdRwLock<IndexMap<FactorCacheKey, (TimeSeriesMatrix, TimeSeriesMatrix)>>,
     factor_fetch_lock: AsyncMutex<()>,
 
-    // 2. Ledoit-Wolf shrunk covariance cache (FIFO, max 8)
-    cov_cache: StdRwLock<IndexMap<FactorCacheKey, (CovarianceMatrix, f64)>>,
-    cov_fetch_lock: AsyncMutex<()>,
+    // 2. Computed Ledoit-Wolf shrunk covariances, also keyed by the snapshot their returns
+    // came from (FIFO, max 8)
+    cov_cache: StdRwLock<IndexMap<CovCacheKey, (CovarianceMatrix, f64)>>,
 
     // 3. 30-day event returns matrix cache (single-flight for full matrix only)
     event_cache: StdRwLock<HashMap<String, EventReturnsMatrix>>,
     event_fetch_lock: AsyncMutex<()>,
     event_persistent_cache: Option<Arc<dyn JsonCache>>,
 
-    // 4. Single-flight regime indicators cache (^VIX, ^VIX3M, ^TNX)
+    // 4. Single-flight live regime indicators cache (^VIX, ^VIX3M, ^TNX)
     regime_cache: StdRwLock<HashMap<FactorCacheKey, TimeSeriesMatrix>>,
     regime_fetch_lock: AsyncMutex<()>,
 
-    // 5. Single-flight display FX rates cache (JPY, EUR, GBP, SGD, HKD), keyed by
-    // (target_day, is_live) so curated live snapshots and explicit dated fetches never overwrite each other.
-    fx_display_cache: StdRwLock<HashMap<(NaiveDate, bool), DisplayFxRatesResponse>>,
+    // 5. Single-flight live display FX rates cache
+    fx_display_cache: StdRwLock<HashMap<NaiveDate, DisplayFxRatesResponse>>,
     fx_display_fetch_lock: AsyncMutex<()>,
 
     // 6. Benchmark betas LRU(32)
@@ -311,7 +410,7 @@ pub struct WarmCache {
     // 7. Hot scenario cache LRU(128, 1800s TTL)
     hot_scenario_cache: StdMutex<IndexMap<String, (Instant, Value)>>,
 
-    // 8. Optional curated nightly factor store + TTL-bounded manifest & FRED caches
+    // 8. Optional curated nightly factor store + TTL-bounded manifest & snapshot files
     curated_store: Option<Arc<dyn CuratedFactorStore>>,
     manifest_cache: StdRwLock<Option<(Instant, Option<CuratedManifest>)>>,
     manifest_fetch_lock: AsyncMutex<()>,
@@ -319,8 +418,10 @@ pub struct WarmCache {
     fred_fetch_lock: AsyncMutex<()>,
     jgb_cache: StdRwLock<Option<(String, TimeSeriesMatrix)>>,
     jgb_fetch_lock: AsyncMutex<()>,
-    full_returns_cache: StdRwLock<Option<(String, TimeSeriesMatrix)>>,
-    full_returns_fetch_lock: AsyncMutex<()>,
+    curated_returns: SnapshotFile<TimeSeriesMatrix>,
+    curated_covariance: SnapshotFile<CovarianceMatrix>,
+    curated_regime: SnapshotFile<TimeSeriesMatrix>,
+    curated_display_fx: SnapshotFile<DisplayFxRatesResponse>,
 }
 
 impl Default for WarmCache {
@@ -346,7 +447,6 @@ impl WarmCache {
             factor_cache: StdRwLock::new(IndexMap::new()),
             factor_fetch_lock: AsyncMutex::new(()),
             cov_cache: StdRwLock::new(IndexMap::new()),
-            cov_fetch_lock: AsyncMutex::new(()),
             event_cache: StdRwLock::new(HashMap::new()),
             event_fetch_lock: AsyncMutex::new(()),
             event_persistent_cache,
@@ -363,8 +463,10 @@ impl WarmCache {
             fred_fetch_lock: AsyncMutex::new(()),
             jgb_cache: StdRwLock::new(None),
             jgb_fetch_lock: AsyncMutex::new(()),
-            full_returns_cache: StdRwLock::new(None),
-            full_returns_fetch_lock: AsyncMutex::new(()),
+            curated_returns: SnapshotFile::new(),
+            curated_covariance: SnapshotFile::new(),
+            curated_regime: SnapshotFile::new(),
+            curated_display_fx: SnapshotFile::new(),
         }
     }
 
@@ -421,55 +523,33 @@ impl WarmCache {
             }
             Ok(None) => (None, CURATED_MANIFEST_TTL_ERROR_SECONDS),
             Err(err) => {
+                // Its date still limits how long the last known manifest can be used.
+                let last_known = self
+                    .manifest_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|(_, manifest)| manifest.clone());
                 tracing::warn!(
-                    "Curated manifest fetch failed ({err}) — falling back to live market data"
+                    last_known = last_known.as_ref().map(|m| m.as_of_date.as_str()),
+                    "Curated manifest fetch failed ({err}) — using the last known one, or live market data without one"
                 );
-                (None, CURATED_MANIFEST_TTL_ERROR_SECONDS)
+                (last_known, CURATED_MANIFEST_TTL_ERROR_SECONDS)
             }
         };
 
         let expires_at = Instant::now() + Duration::from_secs(ttl_secs);
-        let prev_as_of = {
-            let mut guard = self
-                .manifest_cache
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let prev = guard
-                .as_ref()
-                .and_then(|(_, m)| m.as_ref().map(|mm| mm.as_of_date.clone()));
-            *guard = Some((expires_at, result.clone()));
-            prev
-        };
-        // If a newly curated fresh manifest arrived after an earlier live-fallback warm
-        // for `today`, evict the live-pinned in-memory entries so subsequent calls read
-        // from the freshly published curated snapshot without waiting for a container restart.
-        if let Some(ref manifest) = result {
-            if manifest.is_fresh_for(today)
-                && prev_as_of.as_deref() != Some(manifest.as_of_date.as_str())
-            {
-                self.factor_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                self.cov_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                self.regime_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                self.fx_display_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                self.bench_betas_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-            }
-        }
+        *self
+            .manifest_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some((expires_at, result.clone()));
         result
+    }
+
+    async fn fresh_curated_manifest(&self, market_date: NaiveDate) -> Option<CuratedManifest> {
+        self.get_curated_manifest_for_date(market_date)
+            .await
+            .filter(|manifest| manifest.is_fresh_for(market_date))
     }
 
     /// Public/admin status projection for the configured curated factor store.
@@ -583,53 +663,20 @@ impl WarmCache {
         }
     }
 
-    /// Shared single-flight cached loader for the curated multi-decade weekly factor archive
-    /// keyed by `as_of_date`, reused across live, multi-horizon, and backdated vintage slices
-    /// so repeated backdated calls never re-download the full archive from GCS.
-    async fn load_curated_full_returns_cached(
-        &self,
-        as_of: &str,
-    ) -> Result<Option<TimeSeriesMatrix>> {
-        let Some(store) = self.curated_store.as_ref() else {
-            return Ok(None);
-        };
-        {
-            let guard = self
-                .full_returns_cache
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_as_of, mat)) = guard.as_ref() {
-                if cached_as_of == as_of {
-                    return Ok(Some(mat.clone()));
-                }
-            }
-        }
-
-        let _flight = self.full_returns_fetch_lock.lock().await;
-        {
-            let guard = self
-                .full_returns_cache
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_as_of, mat)) = guard.as_ref() {
-                if cached_as_of == as_of {
-                    return Ok(Some(mat.clone()));
-                }
-            }
-        }
-
-        match store.load_factor_returns_weekly(as_of).await {
-            Ok(Some(mat)) if !mat.is_empty() => {
-                let mut guard = self
-                    .full_returns_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                *guard = Some((as_of.to_string(), mat.clone()));
-                Ok(Some(mat))
-            }
-            Ok(_) => Ok(None),
-            Err(err) => Err(err),
-        }
+    /// Curated multi-decade weekly factor archive, reused across live, multi-horizon, and
+    /// backdated vintage slices so repeated backdated calls never re-download it.
+    async fn curated_factor_archive(&self, as_of: &str) -> Option<TimeSeriesMatrix> {
+        let store = self.curated_store.as_ref()?;
+        self.curated_returns
+            .get_or_load(as_of, async {
+                usable_snapshot_file(
+                    "factor_returns_weekly",
+                    as_of,
+                    store.load_factor_returns_weekly(as_of).await,
+                    |returns| !returns.is_empty(),
+                )
+            })
+            .await
     }
 
     /// Read the complete 1999-present curated weekly factor returns matrix (used for rolling
@@ -642,18 +689,7 @@ impl WarmCache {
         if !manifest.published || manifest.schema_version != CURATED_SCHEMA_VERSION {
             return None;
         }
-        match self
-            .load_curated_full_returns_cached(&manifest.as_of_date)
-            .await
-        {
-            Ok(opt) => opt,
-            Err(err) => {
-                tracing::warn!(
-                    "Curated full factor returns load failed ({err}) — continuing without"
-                );
-                None
-            }
-        }
+        self.curated_factor_archive(&manifest.as_of_date).await
     }
 
     fn insert_factor_cache(
@@ -678,7 +714,7 @@ impl WarmCache {
         guard.insert(key, (raw, hist));
     }
 
-    fn insert_cov_cache(&self, key: FactorCacheKey, cov: CovarianceMatrix, delta: f64) {
+    fn insert_cov_cache(&self, key: CovCacheKey, cov: CovarianceMatrix, delta: f64) {
         let mut guard = self.cov_cache.write().unwrap_or_else(|e| e.into_inner());
         if !guard.contains_key(&key) && guard.len() >= MAX_FACTOR_ENTRIES {
             guard.shift_remove_index(0);
@@ -705,84 +741,94 @@ impl WarmCache {
         market_date: NaiveDate,
         market: &dyn MarketDataProvider,
     ) -> Result<(TimeSeriesMatrix, Option<TimeSeriesMatrix>)> {
+        let returns = self
+            .get_sourced_factor_returns_for_date(lookback_weeks, market_date, market)
+            .await?;
+        Ok((returns.raw, returns.history))
+    }
+
+    pub async fn get_sourced_factor_returns_for_date(
+        &self,
+        lookback_weeks: usize,
+        market_date: NaiveDate,
+        market: &dyn MarketDataProvider,
+    ) -> Result<SourcedFactorReturns> {
+        if let Some(returns) = self
+            .snapshot_factor_returns(lookback_weeks, market_date)
+            .await
+        {
+            return Ok(returns);
+        }
+
         let key = (lookback_weeks, market_date);
-        {
-            let guard = self.factor_cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some((raw, hist)) = guard.get(&key) {
-                return Ok((raw.clone(), Some(hist.clone())));
-            }
+        if let Some(returns) = self.cached_live_factor_returns(&key) {
+            return Ok(returns);
         }
-
         let _flight = self.factor_fetch_lock.lock().await;
-        {
-            let guard = self.factor_cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some((raw, hist)) = guard.get(&key) {
-                return Ok((raw.clone(), Some(hist.clone())));
-            }
+        if let Some(returns) = self.cached_live_factor_returns(&key) {
+            return Ok(returns);
         }
 
-        let cutoff_exclusive = market_date.checked_add_days(chrono::Days::new(1));
-
-        // Curated-first read capped strictly at `< market_date + 1 day` so Monday/holiday
-        // open bars past the effective market close can never poison the warm factor cache.
-        if self.curated_store.is_some() {
-            if let Some(manifest) = self.get_curated_manifest_for_date(market_date).await {
-                if manifest.is_fresh_for(market_date) {
-                    match self
-                        .load_curated_full_returns_cached(&manifest.as_of_date)
-                        .await
-                    {
-                        Ok(Some(full_returns)) => {
-                            let (raw, hist_opt) = slice_curated_factor_returns_with_history(
-                                &full_returns,
-                                cutoff_exclusive,
-                                lookback_weeks,
-                            );
-                            if raw.n_cols() >= FACTORS.len() {
-                                if let Some(hist) = hist_opt {
-                                    self.insert_factor_cache(key, raw.clone(), hist.clone());
-                                    return Ok((raw, Some(hist)));
-                                }
-                            }
-                            tracing::warn!(
-                                as_of = %manifest.as_of_date,
-                                cols = raw.n_cols(),
-                                rows = raw.n_rows(),
-                                "Curated factor_returns_weekly incomplete — falling back to live fetch"
-                            );
-                        }
-                        Ok(None) => {
-                            tracing::warn!(
-                                as_of = %manifest.as_of_date,
-                                "Curated factor_returns_weekly missing — falling back to live fetch"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "Curated factor_returns_weekly load failed ({err}) — falling back to live fetch"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        let (raw, history_opt) = fetch_factor_returns_with_history(
+        let (raw, history) = fetch_factor_returns_with_history(
             market,
             lookback_weeks,
-            cutoff_exclusive,
+            market_date.checked_add_days(chrono::Days::new(1)),
             DEFAULT_MIN_COMPLETE_HISTORY_ROWS,
         )
         .await?;
 
         // NEVER cache degraded `(raw, None)` OR incomplete factor-universe live fetches!
         if raw.n_cols() >= FACTORS.len() {
-            if let Some(ref hist) = history_opt {
+            if let Some(ref hist) = history {
                 self.insert_factor_cache(key, raw.clone(), hist.clone());
             }
         }
 
-        Ok((raw, history_opt))
+        Ok(SourcedFactorReturns {
+            raw,
+            history,
+            snapshot_as_of: None,
+        })
+    }
+
+    fn cached_live_factor_returns(&self, key: &FactorCacheKey) -> Option<SourcedFactorReturns> {
+        let guard = self.factor_cache.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(key).map(|(raw, history)| SourcedFactorReturns {
+            raw: raw.clone(),
+            history: Some(history.clone()),
+            snapshot_as_of: None,
+        })
+    }
+
+    /// Factor returns of the curated snapshot for the window that ends with `market_date`, or
+    /// `None` when live data has to be used. Capped strictly at `< market_date + 1 day` so
+    /// Monday/holiday open bars past the effective market close never enter the window.
+    pub async fn snapshot_factor_returns(
+        &self,
+        lookback_weeks: usize,
+        market_date: NaiveDate,
+    ) -> Option<SourcedFactorReturns> {
+        let manifest = self.fresh_curated_manifest(market_date).await?;
+        let archive = self.curated_factor_archive(&manifest.as_of_date).await?;
+        let (raw, history) = slice_curated_factor_returns_with_history(
+            &archive,
+            market_date.checked_add_days(chrono::Days::new(1)),
+            lookback_weeks,
+        );
+        if raw.n_cols() < FACTORS.len() || history.is_none() {
+            tracing::warn!(
+                as_of = %manifest.as_of_date,
+                cols = raw.n_cols(),
+                rows = raw.n_rows(),
+                "Curated factor_returns_weekly incomplete — falling back to live fetch"
+            );
+            return None;
+        }
+        Some(SourcedFactorReturns {
+            raw,
+            history,
+            snapshot_as_of: Some(manifest.as_of_date),
+        })
     }
 
     /// Curated-first vintage factor returns + demeaned history for backdated runs (`end_exclusive`).
@@ -795,56 +841,77 @@ impl WarmCache {
         end_exclusive: NaiveDate,
         market: &dyn MarketDataProvider,
     ) -> Result<(TimeSeriesMatrix, Option<TimeSeriesMatrix>)> {
-        if self.curated_store.is_some() {
-            if let Some(manifest) = self
-                .get_curated_manifest_for_date(latest_market_date())
-                .await
-            {
-                let schema_ok = manifest.published
-                    && manifest.qa.passed
-                    && manifest.schema_version == CURATED_SCHEMA_VERSION
-                    && manifest.factor_universe_version == factor_universe_version();
-                let covers_cutoff = NaiveDate::parse_from_str(&manifest.as_of_date, "%Y-%m-%d")
-                    .is_ok_and(|as_of| as_of + chrono::Duration::days(1) >= end_exclusive);
-                if schema_ok && covers_cutoff {
-                    match self
-                        .load_curated_full_returns_cached(&manifest.as_of_date)
-                        .await
-                    {
-                        Ok(Some(full_returns)) => {
-                            let (raw, hist_opt) = slice_curated_factor_returns_with_history(
-                                &full_returns,
-                                Some(end_exclusive),
-                                lookback_weeks,
-                            );
-                            if !raw.is_empty() && raw.n_rows() >= MIN_REGRESSION_WEEKS {
-                                return Ok((raw, hist_opt));
-                            }
-                            tracing::warn!(
-                                as_of = %manifest.as_of_date,
-                                end_exclusive = %end_exclusive,
-                                rows = raw.n_rows(),
-                                "Curated vintage slice had insufficient depth — falling back to live fetch"
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            tracing::warn!(
-                                "Curated vintage factor load failed ({err}) — falling back to live fetch"
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        let returns = self
+            .get_sourced_vintage_factor_returns(lookback_weeks, end_exclusive, market)
+            .await?;
+        Ok((returns.raw, returns.history))
+    }
 
-        fetch_factor_returns_with_history(
+    pub async fn get_sourced_vintage_factor_returns(
+        &self,
+        lookback_weeks: usize,
+        end_exclusive: NaiveDate,
+        market: &dyn MarketDataProvider,
+    ) -> Result<SourcedFactorReturns> {
+        if let Some(returns) = self
+            .snapshot_vintage_factor_returns(lookback_weeks, end_exclusive)
+            .await
+        {
+            return Ok(returns);
+        }
+        let (raw, history) = fetch_factor_returns_with_history(
             market,
             lookback_weeks,
             Some(end_exclusive),
             DEFAULT_MIN_COMPLETE_HISTORY_ROWS,
         )
-        .await
+        .await?;
+        Ok(SourcedFactorReturns {
+            raw,
+            history,
+            snapshot_as_of: None,
+        })
+    }
+
+    /// Factor returns of the curated snapshot before `end_exclusive`, or `None` when live data
+    /// has to be used.
+    pub async fn snapshot_vintage_factor_returns(
+        &self,
+        lookback_weeks: usize,
+        end_exclusive: NaiveDate,
+    ) -> Option<SourcedFactorReturns> {
+        let manifest = self
+            .get_curated_manifest_for_date(latest_market_date())
+            .await?;
+        let schema_ok = manifest.published
+            && manifest.qa.passed
+            && manifest.schema_version == CURATED_SCHEMA_VERSION
+            && manifest.factor_universe_version == factor_universe_version();
+        let covers_cutoff = NaiveDate::parse_from_str(&manifest.as_of_date, "%Y-%m-%d")
+            .is_ok_and(|as_of| as_of + chrono::Duration::days(1) >= end_exclusive);
+        if !schema_ok || !covers_cutoff {
+            return None;
+        }
+        let archive = self.curated_factor_archive(&manifest.as_of_date).await?;
+        let (raw, history) = slice_curated_factor_returns_with_history(
+            &archive,
+            Some(end_exclusive),
+            lookback_weeks,
+        );
+        if raw.is_empty() || raw.n_rows() < MIN_REGRESSION_WEEKS {
+            tracing::warn!(
+                as_of = %manifest.as_of_date,
+                end_exclusive = %end_exclusive,
+                rows = raw.n_rows(),
+                "Curated vintage slice had insufficient depth — falling back to live fetch"
+            );
+            return None;
+        }
+        Some(SourcedFactorReturns {
+            raw,
+            history,
+            snapshot_as_of: Some(manifest.as_of_date),
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -905,59 +972,42 @@ impl WarmCache {
     where
         F: FnOnce(&TimeSeriesMatrix) -> Result<(CovarianceMatrix, f64)>,
     {
-        let key = (lookback_weeks, market_date);
-        {
-            let guard = self.cov_cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard.get(&key) {
-                return Ok(hit.clone());
-            }
-        }
-
-        let _flight = self.cov_fetch_lock.lock().await;
-        {
-            let guard = self.cov_cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard.get(&key) {
-                return Ok(hit.clone());
-            }
-        }
-
         // Curated-first read when lookback matches the curated snapshot and manifest is fresh.
-        if let Some(store) = self.curated_store.as_ref() {
-            if let Some(manifest) = self.get_curated_manifest_for_date(market_date).await {
-                if manifest.is_fresh_for(market_date) && lookback_weeks == manifest.lookback_weeks {
-                    if let Some(delta) = manifest.shrinkage_delta.filter(|d| d.is_finite()) {
-                        match store.load_factor_covariance(&manifest.as_of_date).await {
-                            Ok(Some(cov)) if valid_curated_covariance(&cov) => {
-                                self.insert_cov_cache(key, cov.clone(), delta);
-                                return Ok((cov, delta));
-                            }
-                            Ok(Some(_)) => {
-                                tracing::warn!(
-                                    as_of = %manifest.as_of_date,
-                                    "Curated factor_cov_156w invalid/incomplete — falling back to live covariance"
-                                );
-                            }
-                            Ok(None) => {
-                                tracing::warn!(
-                                    as_of = %manifest.as_of_date,
-                                    "Curated factor_cov_156w missing — falling back to live covariance"
-                                );
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    "Curated factor_cov_156w load failed ({err}) — falling back to live covariance"
-                                );
-                            }
-                        }
-                    }
+        if let (Some(store), Some(manifest)) = (
+            self.curated_store.as_ref(),
+            self.fresh_curated_manifest(market_date).await,
+        ) {
+            let as_of = manifest.as_of_date.as_str();
+            let delta = manifest.shrinkage_delta.filter(|d| d.is_finite());
+            if let Some(delta) = delta.filter(|_| lookback_weeks == manifest.lookback_weeks) {
+                let curated = self
+                    .curated_covariance
+                    .get_or_load(as_of, async {
+                        usable_snapshot_file(
+                            "factor_cov_156w",
+                            as_of,
+                            store.load_factor_covariance(as_of).await,
+                            valid_curated_covariance,
+                        )
+                    })
+                    .await;
+                if let Some(cov) = curated {
+                    return Ok((cov, delta));
                 }
             }
         }
 
-        let (factor_returns, _history) = self
-            .get_factor_returns_with_history_for_date(lookback_weeks, market_date, market)
+        let returns = self
+            .get_sourced_factor_returns_for_date(lookback_weeks, market_date, market)
             .await?;
-        let (cov, delta) = compute_cov(&factor_returns)?;
+        let key = (lookback_weeks, market_date, returns.snapshot_as_of);
+        {
+            let guard = self.cov_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.get(&key) {
+                return Ok(hit.clone());
+            }
+        }
+        let (cov, delta) = compute_cov(&returns.raw)?;
 
         self.insert_cov_cache(key, cov.clone(), delta);
 
@@ -1205,6 +1255,49 @@ impl WarmCache {
         market_date: NaiveDate,
         market: &dyn MarketDataProvider,
     ) -> Option<TimeSeriesMatrix> {
+        // Curated-first read whenever the curated manifest is fresh for `market_date`
+        // (`as_of_date <= market_date` within freshness window), strictly slicing rows `<= market_date`
+        // so there is never look-ahead leakage and date-pinned calls stay wall-clock deterministic.
+        if let (Some(store), Some(manifest)) = (
+            self.curated_store.as_ref(),
+            self.fresh_curated_manifest(market_date).await,
+        ) {
+            let as_of = manifest.as_of_date.as_str();
+            let curated = self
+                .curated_regime
+                .get_or_load(as_of, async {
+                    usable_snapshot_file(
+                        "regime_indicators",
+                        as_of,
+                        store.load_regime_indicators(as_of).await,
+                        |levels| !levels.is_empty(),
+                    )
+                })
+                .await;
+            if let Some(mat) = curated {
+                let mut kept_dates = Vec::with_capacity(mat.dates.len());
+                let mut kept_rows = Vec::with_capacity(mat.rows.len());
+                for (d, r) in mat.dates.into_iter().zip(mat.rows) {
+                    if d <= market_date {
+                        kept_dates.push(d);
+                        kept_rows.push(r);
+                    }
+                }
+                if !kept_dates.is_empty() {
+                    let start = if lookback_weeks > 0 && kept_dates.len() > lookback_weeks {
+                        kept_dates.len() - lookback_weeks
+                    } else {
+                        0
+                    };
+                    return Some(TimeSeriesMatrix {
+                        dates: kept_dates[start..].to_vec(),
+                        columns: mat.columns,
+                        rows: kept_rows[start..].to_vec(),
+                    });
+                }
+            }
+        }
+
         let key = (lookback_weeks, market_date);
         {
             let guard = self.regime_cache.read().unwrap_or_else(|e| e.into_inner());
@@ -1218,54 +1311,6 @@ impl WarmCache {
             let guard = self.regime_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.get(&key) {
                 return Some(hit.clone());
-            }
-        }
-
-        // Curated-first read whenever the curated manifest is fresh for `market_date`
-        // (`as_of_date <= market_date` within freshness window), strictly slicing rows `<= market_date`
-        // so there is never look-ahead leakage and date-pinned calls stay wall-clock deterministic.
-        if let Some(store) = self.curated_store.as_ref() {
-            if let Some(manifest) = self.get_curated_manifest_for_date(market_date).await {
-                if manifest.is_fresh_for(market_date) {
-                    match store.load_regime_indicators(&manifest.as_of_date).await {
-                        Ok(Some(mat)) if !mat.is_empty() => {
-                            let mut kept_dates = Vec::with_capacity(mat.dates.len());
-                            let mut kept_rows = Vec::with_capacity(mat.rows.len());
-                            for (d, r) in mat.dates.into_iter().zip(mat.rows) {
-                                if d <= market_date {
-                                    kept_dates.push(d);
-                                    kept_rows.push(r);
-                                }
-                            }
-                            if !kept_dates.is_empty() {
-                                let start =
-                                    if lookback_weeks > 0 && kept_dates.len() > lookback_weeks {
-                                        kept_dates.len() - lookback_weeks
-                                    } else {
-                                        0
-                                    };
-                                let sliced = TimeSeriesMatrix {
-                                    dates: kept_dates[start..].to_vec(),
-                                    columns: mat.columns,
-                                    rows: kept_rows[start..].to_vec(),
-                                };
-                                let mut guard =
-                                    self.regime_cache.write().unwrap_or_else(|e| e.into_inner());
-                                if guard.len() >= 16 {
-                                    guard.clear();
-                                }
-                                guard.insert(key, sliced.clone());
-                                return Some(sliced);
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            tracing::warn!(
-                                "Curated regime_indicators load failed ({err}) — falling back to live fetch"
-                            );
-                        }
-                    }
-                }
             }
         }
 
@@ -1302,15 +1347,21 @@ impl WarmCache {
         today: NaiveDate,
         market: &dyn MarketDataProvider,
     ) -> DisplayFxRatesResponse {
-        let is_live = as_of.is_none();
         let target_day = as_of.unwrap_or(today);
-        let cache_key = (target_day, is_live);
+
+        // Curated-first read for live (as_of=None) requests when snapshot is fresh.
+        if as_of.is_none() {
+            if let Some(fx) = self.curated_display_fx_rates(today, market).await {
+                return fx;
+            }
+        }
+
         {
             let guard = self
                 .fx_display_cache
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard.get(&cache_key) {
+            if let Some(hit) = guard.get(&target_day) {
                 return hit.clone();
             }
         }
@@ -1321,90 +1372,8 @@ impl WarmCache {
                 .fx_display_cache
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard.get(&cache_key) {
+            if let Some(hit) = guard.get(&target_day) {
                 return hit.clone();
-            }
-        }
-
-        // Curated-first read for live (as_of=None) requests when snapshot is fresh and complete.
-        if is_live {
-            if let Some(store) = self.curated_store.as_ref() {
-                if let Some(manifest) = self.get_curated_manifest_for_date(today).await {
-                    if manifest.is_fresh_for(today) {
-                        match store.load_display_fx_rates(&manifest.as_of_date).await {
-                            Ok(Some(fx)) if has_valid_display_fx_rates(&fx) => {
-                                let mut guard = self
-                                    .fx_display_cache
-                                    .write()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if guard.len() >= 16 {
-                                    guard.clear();
-                                }
-                                guard.insert(cache_key, fx.clone());
-                                return fx;
-                            }
-                            Ok(Some(mut fx))
-                                if ["JPY", "EUR", "GBP", "SGD", "HKD"].iter().all(|c| {
-                                    fx.rates.get(*c).is_some_and(|v| v.is_finite() && *v > 0.0)
-                                }) =>
-                            {
-                                // Legacy 5-currency curated nightly snapshot: backfill only missing
-                                // extended currencies (CAD/AUD/CHF) from live market without
-                                // throwing away the curated core rates.
-                                let missing: Vec<String> = DISPLAY_FX_CURRENCIES
-                                    .iter()
-                                    .filter(|c| {
-                                        !fx.rates
-                                            .get(**c)
-                                            .is_some_and(|v| v.is_finite() && *v > 0.0)
-                                    })
-                                    .map(|c| (*c).to_string())
-                                    .collect();
-                                if !missing.is_empty() {
-                                    if let Ok(extra) =
-                                        fetch_fx_to_usd(&missing, target_day, market).await
-                                    {
-                                        for ccy in &missing {
-                                            if let Some(&(usd_per_unit, fx_date)) = extra.get(ccy) {
-                                                if usd_per_unit > 0.0 && usd_per_unit.is_finite() {
-                                                    fx.rates.insert(
-                                                        ccy.clone(),
-                                                        round_4(1.0 / usd_per_unit),
-                                                    );
-                                                    fx.as_of.insert(
-                                                        ccy.clone(),
-                                                        fx_date.format("%Y-%m-%d").to_string(),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                let mut guard = self
-                                    .fx_display_cache
-                                    .write()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if guard.len() >= 16 {
-                                    guard.clear();
-                                }
-                                guard.insert(cache_key, fx.clone());
-                                return fx;
-                            }
-                            Ok(Some(_)) => {
-                                tracing::warn!(
-                                    as_of = %manifest.as_of_date,
-                                    "Curated display_fx_rates missing valid display rates — falling back to live fetch"
-                                );
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                tracing::warn!(
-                                    "Curated display_fx_rates load failed ({err}) — falling back to live fetch"
-                                );
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -1418,27 +1387,74 @@ impl WarmCache {
             if guard.len() >= 16 {
                 guard.clear();
             }
-            guard.insert(cache_key, payload.clone());
+            guard.insert(target_day, payload.clone());
         }
         payload
+    }
+
+    async fn curated_display_fx_rates(
+        &self,
+        today: NaiveDate,
+        market: &dyn MarketDataProvider,
+    ) -> Option<DisplayFxRatesResponse> {
+        let store = self.curated_store.as_ref()?;
+        let manifest = self.fresh_curated_manifest(today).await?;
+        let as_of = manifest.as_of_date.as_str();
+        self.curated_display_fx
+            .get_or_load(as_of, async {
+                let mut fx = usable_snapshot_file(
+                    "display_fx_rates",
+                    as_of,
+                    store.load_display_fx_rates(as_of).await,
+                    has_core_display_fx_rates,
+                )?;
+                // Legacy 5-currency curated nightly snapshot: backfill only missing
+                // extended currencies (CAD/AUD/CHF) from live market without
+                // throwing away the curated core rates.
+                let missing: Vec<String> = DISPLAY_FX_CURRENCIES
+                    .iter()
+                    .filter(|ccy| !has_display_fx_rate(&fx, ccy))
+                    .map(|ccy| (*ccy).to_string())
+                    .collect();
+                if !missing.is_empty() {
+                    if let Ok(extra) = fetch_fx_to_usd(&missing, today, market).await {
+                        for ccy in &missing {
+                            if let Some(&(usd_per_unit, fx_date)) = extra.get(ccy) {
+                                if usd_per_unit > 0.0 && usd_per_unit.is_finite() {
+                                    fx.rates.insert(ccy.clone(), round_4(1.0 / usd_per_unit));
+                                    fx.as_of.insert(
+                                        ccy.clone(),
+                                        fx_date.format("%Y-%m-%d").to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(fx)
+            })
+            .await
     }
 
     // -----------------------------------------------------------------------
     // 6. Benchmark betas LRU(32)
     // -----------------------------------------------------------------------
 
+    /// Benchmark betas that were fitted on exactly these `factor_returns`.
     pub fn get_cached_benchmark_betas(
         &self,
         benchmark_ticker: &str,
         market_date: NaiveDate,
         lookback_weeks: usize,
         alpha: f64,
+        factor_returns: &TimeSeriesMatrix,
     ) -> Option<BetaMatrix> {
         let key = (
             benchmark_ticker.to_ascii_uppercase(),
             market_date,
             lookback_weeks,
             canonical_alpha_bits(alpha),
+            returns_fingerprint(factor_returns),
         );
         let mut guard = self
             .bench_betas_cache
@@ -1455,6 +1471,7 @@ impl WarmCache {
         market_date: NaiveDate,
         lookback_weeks: usize,
         alpha: f64,
+        factor_returns: &TimeSeriesMatrix,
         betas: BetaMatrix,
     ) {
         let key = (
@@ -1462,6 +1479,7 @@ impl WarmCache {
             market_date,
             lookback_weeks,
             canonical_alpha_bits(alpha),
+            returns_fingerprint(factor_returns),
         );
         let mut guard = self
             .bench_betas_cache
@@ -1553,10 +1571,10 @@ impl WarmCache {
             .unwrap_or_else(|e| e.into_inner()) = None;
         *self.fred_cache.write().unwrap_or_else(|e| e.into_inner()) = None;
         *self.jgb_cache.write().unwrap_or_else(|e| e.into_inner()) = None;
-        *self
-            .full_returns_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.curated_returns.clear();
+        self.curated_covariance.clear();
+        self.curated_regime.clear();
+        self.curated_display_fx.clear();
     }
 }
 
@@ -2075,16 +2093,25 @@ mod tests {
             rows: vec![vec![1.0]],
         };
 
+        let returns = make_weekly_factor_prices(60, d(2024, 1, 1)).pct_change_weekly();
+        let remember = |name: &str| {
+            wc.remember_benchmark_betas(name, md, 156, 0.1, &returns, mk_beta(name));
+        };
+        let is_cached = |name: &str| {
+            wc.get_cached_benchmark_betas(name, md, 156, 0.1, &returns)
+                .is_some()
+        };
+
         for i in 0..33_usize {
-            wc.remember_benchmark_betas(&format!("B{i}"), md, 156, 0.1, mk_beta(&format!("B{i}")));
+            remember(&format!("B{i}"));
         }
         // B0 evicted (LRU size 32), case-insensitive lookup works on b1
-        assert!(wc.get_cached_benchmark_betas("B0", md, 156, 0.1).is_none());
+        assert!(!is_cached("B0"));
         // Touching b1 promotes it to MRU so adding B33 evicts B2, NOT b1!
-        assert!(wc.get_cached_benchmark_betas("b1", md, 156, 0.1).is_some());
-        wc.remember_benchmark_betas("B33", md, 156, 0.1, mk_beta("B33"));
-        assert!(wc.get_cached_benchmark_betas("B1", md, 156, 0.1).is_some());
-        assert!(wc.get_cached_benchmark_betas("B2", md, 156, 0.1).is_none());
+        assert!(is_cached("b1"));
+        remember("B33");
+        assert!(is_cached("B1"));
+        assert!(!is_cached("B2"));
 
         // Hot scenario TTL expiry & LRU
         wc.put_hot_scenario_with_ttl("expired", serde_json::json!({"a": 1}), Duration::ZERO);
@@ -2103,7 +2130,7 @@ mod tests {
 
         wc.clear();
         assert!(wc.get_hot_scenario("k2").is_none());
-        assert!(wc.get_cached_benchmark_betas("b1", md, 156, 0.1).is_none());
+        assert!(!is_cached("b1"));
     }
 
     #[tokio::test]
@@ -2181,7 +2208,11 @@ mod tests {
     // Curated-first integration & live-fallback tests
     // -----------------------------------------------------------------------
 
-    use crate::curated_store::InMemoryCuratedFactorStore;
+    use crate::curated_store::{
+        latest_manifest_object_path, snapshot_object_path, InMemoryCuratedFactorStore,
+        ARTIFACT_DISPLAY_FX_RATES, ARTIFACT_FACTOR_COV_156W, ARTIFACT_FACTOR_RETURNS_WEEKLY,
+        ARTIFACT_REGIME_INDICATORS,
+    };
     use nami_core::curated::{CuratedQaReport, CuratedSnapshotBundle};
 
     fn make_curated_bundle(
@@ -2323,6 +2354,16 @@ mod tests {
         inner: InMemoryCuratedFactorStore,
         manifest_loads: Arc<AtomicUsize>,
         fred_loads: Arc<AtomicUsize>,
+        /// Factor returns, covariance, regime indicators and display FX.
+        fallback_loads: Arc<AtomicUsize>,
+    }
+
+    impl CountingCuratedStore {
+        /// Lets another caller run before the load goes on, as a download would.
+        async fn count_fallback_load(&self) {
+            self.fallback_loads.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+        }
     }
 
     #[async_trait]
@@ -2335,12 +2376,14 @@ mod tests {
             &self,
             as_of: &str,
         ) -> Result<Option<TimeSeriesMatrix>> {
+            self.count_fallback_load().await;
             self.inner.load_factor_returns_weekly(as_of).await
         }
         async fn load_factor_prices_weekly(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>> {
             self.inner.load_factor_prices_weekly(as_of).await
         }
         async fn load_factor_covariance(&self, as_of: &str) -> Result<Option<CovarianceMatrix>> {
+            self.count_fallback_load().await;
             self.inner.load_factor_covariance(as_of).await
         }
         async fn load_event_returns_matrix(
@@ -2350,6 +2393,7 @@ mod tests {
             self.inner.load_event_returns_matrix(as_of).await
         }
         async fn load_regime_indicators(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>> {
+            self.count_fallback_load().await;
             self.inner.load_regime_indicators(as_of).await
         }
         async fn load_macro_curves_fred(&self, as_of: &str) -> Result<Option<TimeSeriesMatrix>> {
@@ -2360,6 +2404,7 @@ mod tests {
             &self,
             as_of: &str,
         ) -> Result<Option<DisplayFxRatesResponse>> {
+            self.count_fallback_load().await;
             self.inner.load_display_fx_rates(as_of).await
         }
         async fn publish_snapshot(
@@ -2451,6 +2496,7 @@ mod tests {
             inner,
             manifest_loads: manifest_loads.clone(),
             fred_loads: fred_loads.clone(),
+            fallback_loads: Arc::new(AtomicUsize::new(0)),
         });
 
         let wc = WarmCache::with_curated_store(store);
@@ -2713,5 +2759,369 @@ mod tests {
             .unwrap();
         assert_eq!(r3.n_cols(), 28);
         assert_eq!(live_calls.load(Ordering::SeqCst), 2);
+    }
+
+    const SNAPSHOT_AS_OF: &str = "2026-12-10";
+    const SNAPSHOT_FILES_WITH_FALLBACK: [&str; 4] = [
+        ARTIFACT_FACTOR_RETURNS_WEEKLY,
+        ARTIFACT_FACTOR_COV_156W,
+        ARTIFACT_REGIME_INDICATORS,
+        ARTIFACT_DISPLAY_FX_RATES,
+    ];
+
+    /// What each store with a live fallback handed out. The stand-in market has 79 weekly
+    /// returns and one regime row; a covariance that had to be computed consists of zeros and
+    /// reports the number of weekly returns it was computed from as its delta.
+    #[derive(Debug, PartialEq)]
+    struct Used {
+        returns_rows: usize,
+        first_variance: f64,
+        covariance_delta: f64,
+        regime_rows: usize,
+        fx_source: String,
+    }
+
+    impl Used {
+        fn live() -> Self {
+            Self {
+                returns_rows: 79,
+                first_variance: 0.0,
+                covariance_delta: 79.0,
+                regime_rows: 1,
+                fx_source: DISPLAY_FX_SOURCE.to_string(),
+            }
+        }
+
+        fn snapshot() -> Self {
+            Self {
+                returns_rows: 156,
+                first_variance: 0.0005,
+                covariance_delta: 0.0715,
+                regime_rows: 52,
+                fx_source: "curated-nightly".to_string(),
+            }
+        }
+    }
+
+    async fn used_by(wc: &WarmCache) -> Used {
+        let today = d(2026, 12, 11);
+        let market = ZeroCallMarket {
+            weekly_calls: Arc::default(),
+            daily_calls: Arc::default(),
+        };
+        let (returns, _) = wc
+            .get_factor_returns_with_history_for_date(156, today, &market)
+            .await
+            .unwrap();
+        let (covariance, covariance_delta) = wc
+            .get_factor_covariance_for_date(156, today, &market, covariance_from_rows)
+            .await
+            .unwrap();
+        let regime = wc
+            .get_regime_indicators_for_date(52, today, &market)
+            .await
+            .unwrap();
+        let fx = wc
+            .get_display_fx_rates_for_today(None, today, &market)
+            .await;
+        Used {
+            returns_rows: returns.n_rows(),
+            first_variance: covariance.data[0][0],
+            covariance_delta,
+            regime_rows: regime.n_rows(),
+            fx_source: fx.source,
+        }
+    }
+
+    fn covariance_from_rows(raw: &TimeSeriesMatrix) -> Result<(CovarianceMatrix, f64)> {
+        Ok((
+            CovarianceMatrix {
+                factors: raw.columns.clone(),
+                data: vec![vec![0.0; raw.n_cols()]; raw.n_cols()],
+            },
+            raw.n_rows() as f64,
+        ))
+    }
+
+    async fn published_snapshot() -> InMemoryCuratedFactorStore {
+        let store = InMemoryCuratedFactorStore::new();
+        store
+            .publish_snapshot(&make_curated_bundle(
+                SNAPSHOT_AS_OF,
+                &two_event_registry(),
+                "ev-v1",
+                true,
+            ))
+            .await
+            .unwrap();
+        store
+    }
+
+    /// Also returns the counter of the loads of the files that have a live fallback.
+    fn counting_cache(inner: InMemoryCuratedFactorStore) -> (WarmCache, Arc<AtomicUsize>) {
+        let fallback_loads = Arc::new(AtomicUsize::new(0));
+        let wc = WarmCache::with_curated_store(Arc::new(CountingCuratedStore {
+            inner,
+            manifest_loads: Arc::default(),
+            fred_loads: Arc::default(),
+            fallback_loads: fallback_loads.clone(),
+        }));
+        (wc, fallback_loads)
+    }
+
+    /// Makes every read of `path` fail and returns the bytes that repair it.
+    fn break_object(store: &InMemoryCuratedFactorStore, path: &str) -> Vec<u8> {
+        let healthy = store.object_bytes(path).unwrap();
+        store.put_raw_bytes(path, b"{".to_vec());
+        healthy
+    }
+
+    /// Ends every waiting time for the snapshot now.
+    fn expire_snapshot_waits(wc: &WarmCache) {
+        fn expire<T>(file: &SnapshotFile<T>) {
+            if let Some(entry) = file.entry.write().unwrap().as_mut() {
+                entry.retry_at = Instant::now();
+            }
+        }
+        if let Some((expires_at, _)) = wc.manifest_cache.write().unwrap().as_mut() {
+            *expires_at = Instant::now();
+        }
+        expire(&wc.curated_returns);
+        expire(&wc.curated_covariance);
+        expire(&wc.curated_regime);
+        expire(&wc.curated_display_fx);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_becomes_readable_replaces_live_data_in_every_store() {
+        let store = published_snapshot().await;
+        let healthy = break_object(&store, &latest_manifest_object_path());
+        let wc = WarmCache::with_curated_store(Arc::new(store.clone()));
+        assert_eq!(used_by(&wc).await, Used::live());
+
+        store.put_raw_bytes(latest_manifest_object_path(), healthy);
+        expire_snapshot_waits(&wc);
+
+        assert_eq!(used_by(&wc).await, Used::snapshot());
+    }
+
+    #[tokio::test]
+    async fn snapshot_files_that_failed_are_read_again() {
+        let store = published_snapshot().await;
+        let broken = SNAPSHOT_FILES_WITH_FALLBACK.map(|file| {
+            let path = snapshot_object_path(SNAPSHOT_AS_OF, file);
+            let healthy = break_object(&store, &path);
+            (path, healthy)
+        });
+        let wc = WarmCache::with_curated_store(Arc::new(store.clone()));
+        assert_eq!(used_by(&wc).await, Used::live());
+
+        for (path, healthy) in broken {
+            store.put_raw_bytes(path, healthy);
+        }
+        expire_snapshot_waits(&wc);
+
+        assert_eq!(used_by(&wc).await, Used::snapshot());
+    }
+
+    #[tokio::test]
+    async fn the_next_nightly_snapshot_replaces_every_file_of_the_previous_one() {
+        let store = published_snapshot().await;
+        let wc = WarmCache::with_curated_store(Arc::new(store.clone()));
+        assert_eq!(used_by(&wc).await, Used::snapshot());
+
+        let mut next = make_curated_bundle("2026-12-11", &two_event_registry(), "ev-v1", true);
+        next.factor_returns_weekly.dates.truncate(100);
+        next.factor_returns_weekly.rows.truncate(100);
+        next.factor_cov_156w.data[0][0] = 0.0009;
+        next.manifest.shrinkage_delta = Some(0.05);
+        let regime = next.regime_indicators.as_mut().unwrap();
+        regime.dates.truncate(40);
+        regime.rows.truncate(40);
+        next.display_fx_rates.as_mut().unwrap().source = "next-night".to_string();
+        store.publish_snapshot(&next).await.unwrap();
+        expire_snapshot_waits(&wc);
+
+        assert_eq!(
+            used_by(&wc).await,
+            Used {
+                returns_rows: 100,
+                first_variance: 0.0009,
+                covariance_delta: 0.05,
+                regime_rows: 40,
+                fx_source: "next-night".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_snapshot_files_are_not_used() {
+        let mut bundle = make_curated_bundle(SNAPSHOT_AS_OF, &two_event_registry(), "ev-v1", false);
+        let one_factor = factor_names()[..1].to_vec();
+        bundle.factor_returns_weekly = bundle
+            .factor_returns_weekly
+            .select_columns(&one_factor, false);
+        bundle.factor_cov_156w = CovarianceMatrix {
+            factors: one_factor,
+            data: vec![vec![0.0005]],
+        };
+        bundle.regime_indicators = Some(TimeSeriesMatrix::empty());
+        let store = InMemoryCuratedFactorStore::new();
+        store.publish_snapshot(&bundle).await.unwrap();
+
+        let wc = WarmCache::with_curated_store(Arc::new(store));
+        assert_eq!(used_by(&wc).await, Used::live());
+    }
+
+    #[tokio::test]
+    async fn each_snapshot_file_is_loaded_once_until_the_cache_is_cleared() {
+        let (wc, fallback_loads) = counting_cache(published_snapshot().await);
+
+        let (one, other) = tokio::join!(used_by(&wc), used_by(&wc));
+        assert_eq!((one, other), (Used::snapshot(), Used::snapshot()));
+        assert_eq!(used_by(&wc).await, Used::snapshot());
+        assert_eq!(fallback_loads.load(Ordering::SeqCst), 4);
+
+        wc.clear();
+        assert_eq!(used_by(&wc).await, Used::snapshot());
+        assert_eq!(fallback_loads.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn a_failed_manifest_refresh_keeps_the_known_snapshot() {
+        let store = published_snapshot().await;
+        let wc = WarmCache::with_curated_store(Arc::new(store.clone()));
+        let today = d(2026, 12, 11);
+        assert_eq!(used_by(&wc).await, Used::snapshot());
+
+        break_object(&store, &latest_manifest_object_path());
+        expire_snapshot_waits(&wc);
+        assert_eq!(
+            wc.curated_factor_status_for_date(today)
+                .await
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert_eq!(used_by(&wc).await, Used::snapshot());
+        let (next_try, _) = wc.manifest_cache.read().unwrap().clone().unwrap();
+        let longest_wait = Duration::from_secs(CURATED_MANIFEST_TTL_ERROR_SECONDS);
+        assert!(next_try <= Instant::now() + longest_wait);
+
+        // A withdrawn snapshot is no failure: nothing of it may be used any more.
+        store.remove_object(&latest_manifest_object_path());
+        expire_snapshot_waits(&wc);
+        assert_eq!(
+            wc.curated_factor_status_for_date(today)
+                .await
+                .unwrap()
+                .status,
+            "unavailable"
+        );
+        assert_eq!(used_by(&wc).await, Used::live());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_snapshot_file_is_not_requested_by_every_call() {
+        let inner = published_snapshot().await;
+        for file in SNAPSHOT_FILES_WITH_FALLBACK {
+            break_object(&inner, &snapshot_object_path(SNAPSHOT_AS_OF, file));
+        }
+        let (wc, fallback_loads) = counting_cache(inner);
+
+        for _ in 0..3 {
+            assert_eq!(used_by(&wc).await, Used::live());
+        }
+        assert_eq!(fallback_loads.load(Ordering::SeqCst), 4);
+
+        expire_snapshot_waits(&wc);
+        assert_eq!(used_by(&wc).await, Used::live());
+        assert_eq!(fallback_loads.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn factor_returns_name_the_snapshot_they_came_from() {
+        let store = published_snapshot().await;
+        let wc = WarmCache::with_curated_store(Arc::new(store.clone()));
+        let market = ZeroCallMarket {
+            weekly_calls: Arc::default(),
+            daily_calls: Arc::default(),
+        };
+        let today = d(2026, 12, 11);
+        let backdated_end = d(2025, 6, 2);
+
+        let current = wc
+            .get_sourced_factor_returns_for_date(156, today, &market)
+            .await
+            .unwrap();
+        let backdated = wc
+            .get_sourced_vintage_factor_returns(156, backdated_end, &market)
+            .await
+            .unwrap();
+        assert_eq!(current.snapshot_as_of.as_deref(), Some(SNAPSHOT_AS_OF));
+        assert_eq!(backdated.snapshot_as_of.as_deref(), Some(SNAPSHOT_AS_OF));
+        assert_eq!(market.weekly_calls.load(Ordering::SeqCst), 0);
+
+        break_object(
+            &store,
+            &snapshot_object_path(SNAPSHOT_AS_OF, ARTIFACT_FACTOR_RETURNS_WEEKLY),
+        );
+        wc.clear();
+        let current = wc
+            .get_sourced_factor_returns_for_date(156, today, &market)
+            .await
+            .unwrap();
+        let backdated = wc
+            .get_sourced_vintage_factor_returns(156, backdated_end, &market)
+            .await
+            .unwrap();
+        assert_eq!(current.snapshot_as_of, None);
+        assert_eq!(backdated.snapshot_as_of, None);
+        assert_eq!(market.weekly_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_covariance_of_live_returns_is_not_kept_for_the_snapshot() {
+        let store = published_snapshot().await;
+        break_object(
+            &store,
+            &snapshot_object_path(SNAPSHOT_AS_OF, ARTIFACT_FACTOR_COV_156W),
+        );
+        let manifest = break_object(&store, &latest_manifest_object_path());
+        let wc = WarmCache::with_curated_store(Arc::new(store.clone()));
+        assert_eq!(used_by(&wc).await.covariance_delta, 79.0);
+
+        store.put_raw_bytes(latest_manifest_object_path(), manifest);
+        expire_snapshot_waits(&wc);
+        assert_eq!(used_by(&wc).await.covariance_delta, 156.0);
+    }
+
+    #[tokio::test]
+    async fn covariance_is_computed_once_from_the_snapshot_returns_when_only_its_file_fails() {
+        let store = published_snapshot().await;
+        break_object(
+            &store,
+            &snapshot_object_path(SNAPSHOT_AS_OF, ARTIFACT_FACTOR_COV_156W),
+        );
+        let wc = WarmCache::with_curated_store(Arc::new(store));
+        let market = ZeroCallMarket {
+            weekly_calls: Arc::default(),
+            daily_calls: Arc::default(),
+        };
+        let computed = AtomicUsize::new(0);
+
+        for _ in 0..2 {
+            let (_, delta) = wc
+                .get_factor_covariance_for_date(156, d(2026, 12, 11), &market, |raw| {
+                    computed.fetch_add(1, Ordering::SeqCst);
+                    covariance_from_rows(raw)
+                })
+                .await
+                .unwrap();
+            assert!((delta - 156.0).abs() < 1e-12);
+        }
+
+        assert_eq!(computed.load(Ordering::SeqCst), 1);
+        assert_eq!(market.weekly_calls.load(Ordering::SeqCst), 0);
     }
 }

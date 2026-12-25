@@ -80,10 +80,6 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
         || status.is_server_error()
 }
 
-fn is_retryable_reqwest_err(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SerializedCovarianceMatrix {
     factors: Vec<String>,
@@ -383,50 +379,56 @@ impl GcsCuratedFactorStore {
         percent_encode_component(&self.bucket)
     }
 
-    async fn send_with_retries<F>(&self, op_name: &str, mut build: F) -> Result<reqwest::Response>
+    /// Every attempt covers the sign-in token, the request and the whole response body: right
+    /// after a start, the container can stall in any of the three.
+    async fn send_with_retries<F>(
+        &self,
+        op_name: &str,
+        build: F,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>)>
     where
-        F: FnMut(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+        F: Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+    {
+        let mut delays = self.retry_delays_ms.iter();
+        loop {
+            let outcome = self.send_once(op_name, &build).await;
+            let reason = match &outcome {
+                Ok((status, _)) if is_retryable_status(*status) => format!("HTTP {status}"),
+                Err(NamiError::Unavailable(err)) => err.clone(),
+                _ => return outcome,
+            };
+            let Some(&delay_ms) = delays.next() else {
+                return outcome;
+            };
+            tracing::warn!(op = op_name, %reason, "Curated store attempt failed — trying again");
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+
+    async fn send_once<F>(&self, op_name: &str, build: &F) -> Result<(reqwest::StatusCode, Vec<u8>)>
+    where
+        F: Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
     {
         let token = self.auth.access_token().await?;
-        let total_attempts = 1 + self.retry_delays_ms.len();
-        let mut last_err: Option<String> = None;
-
-        for attempt in 0..total_attempts {
-            let req = build(&self.client, &token);
-            match req.send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if is_retryable_status(status) && attempt + 1 < total_attempts {
-                        let body = crate::read_text_limited(resp, 64 * 1024)
-                            .await
-                            .unwrap_or_default();
-                        tracing::warn!(op = op_name, status = %status, body = %body, "Retryable curated store status");
-                        last_err = Some(format!("HTTP {status}"));
-                        tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt]))
-                            .await;
-                        continue;
-                    }
-                    return Ok(resp);
-                }
-                Err(err) => {
-                    let safe_err = err.without_url();
-                    if is_retryable_reqwest_err(&safe_err) && attempt + 1 < total_attempts {
-                        last_err = Some(safe_err.to_string());
-                        tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt]))
-                            .await;
-                        continue;
-                    }
-                    return Err(NamiError::Unavailable(format!(
-                        "curated store {op_name} request failed: {safe_err}"
-                    )));
-                }
-            }
+        let resp = build(&self.client, &token).send().await.map_err(|e| {
+            NamiError::Unavailable(format!(
+                "curated store {op_name} request failed: {}",
+                e.without_url()
+            ))
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = crate::read_bytes_limited(resp, 64 * 1024)
+                .await
+                .unwrap_or_default();
+            return Ok((status, body));
         }
-
-        Err(NamiError::Unavailable(format!(
-            "GCS curated store {op_name} failed after retries: {}",
-            last_err.unwrap_or_else(|| "unknown error".to_string())
-        )))
+        let body = crate::read_bytes_limited(resp, crate::MAX_CURATED_ARTIFACT_BYTES)
+            .await
+            .map_err(|e| {
+                NamiError::Unavailable(format!("curated store {op_name} read failed: {e}"))
+            })?;
+        Ok((status, body))
     }
 
     async fn download_json<T: DeserializeOwned>(&self, object_path: &str) -> Result<Option<T>> {
@@ -436,30 +438,24 @@ impl GcsCuratedFactorStore {
             self.encoded_bucket(),
             percent_encode_component(object_path)
         );
-        let resp = self
+        let (status, body) = self
             .send_with_retries("download", |client, token| {
                 client.get(&url).bearer_auth(token)
             })
             .await?;
 
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = crate::read_text_limited(resp, 64 * 1024)
-                .await
-                .unwrap_or_default();
+        if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             tracing::warn!(object_path, status = %status, body = %body, "Curated download failed");
             return Err(NamiError::Unavailable(format!(
                 "Curated download returned HTTP {status}"
             )));
         }
 
-        let bytes = crate::read_bytes_limited(resp, crate::MAX_CURATED_ARTIFACT_BYTES)
-            .await
-            .map_err(|e| NamiError::Unavailable(format!("Curated read failed: {e}")))?;
-        let parsed: T = serde_json::from_slice(&bytes).map_err(|e| {
+        let parsed: T = serde_json::from_slice(&body).map_err(|e| {
             NamiError::Unavailable(format!(
                 "GCS curated JSON decode failed for {object_path}: {e}"
             ))
@@ -474,7 +470,7 @@ impl GcsCuratedFactorStore {
             self.encoded_bucket(),
             percent_encode_component(object_path)
         );
-        let resp = self
+        let (status, body) = self
             .send_with_retries("upload", |client, token| {
                 client
                     .post(&upload_url)
@@ -484,13 +480,10 @@ impl GcsCuratedFactorStore {
             })
             .await?;
 
-        if resp.status().is_success() {
+        if status.is_success() {
             Ok(())
         } else {
-            let status = resp.status();
-            let body = crate::read_text_limited(resp, 64 * 1024)
-                .await
-                .unwrap_or_default();
+            let body = String::from_utf8_lossy(&body);
             tracing::warn!(object_path, status = %status, body = %body, "Curated upload failed");
             Err(NamiError::Unavailable(format!(
                 "Curated upload returned HTTP {status}"
@@ -802,10 +795,74 @@ mod tests {
     use nami_core::curated::{CuratedQaReport, CURATED_SCHEMA_VERSION};
     use nami_core::universe::{factor_names, factor_universe_version};
     use nami_core::MARKET_CACHE_VERSION;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    /// Refuses the first `failures` token requests with the error that `error` builds.
+    struct FailingTokenProvider {
+        calls: AtomicUsize,
+        failures: usize,
+        error: fn(String) -> NamiError,
+    }
+
+    impl FailingTokenProvider {
+        fn new(failures: usize, error: fn(String) -> NamiError) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                failures,
+                error,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AccessTokenProvider for FailingTokenProvider {
+        async fn access_token(&self) -> Result<String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.failures {
+                return Err((self.error)("token request timed out".to_string()));
+            }
+            Ok("tok-late".to_string())
+        }
+
+        async fn verify_ready(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Announces the whole `body` for every request, but hangs up halfway through it for the
+    /// first `broken` ones. Returns the base URL and the request counter.
+    async fn serve_breaking_off(body: String, broken: usize) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let sent = if seen.fetch_add(1, Ordering::SeqCst) < broken {
+                    &body[..body.len() / 2]
+                } else {
+                    &body[..]
+                };
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sent}",
+                    body.len()
+                );
+                let _ = stream.write_all(wire.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (base_url, requests)
+    }
+
+    fn manifest_json(as_of: &str) -> String {
+        serde_json::to_string(&sample_bundle(as_of).manifest).unwrap()
     }
 
     fn sample_bundle(as_of: &str) -> CuratedSnapshotBundle {
@@ -1131,6 +1188,99 @@ mod tests {
                 .as_of_date,
             "2026-12-10"
         );
+    }
+
+    #[tokio::test]
+    async fn a_token_that_fails_at_first_is_requested_again() {
+        let server = MockServer::start(|req| {
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("Bearer tok-late")
+            );
+            MockResponse::text(200, manifest_json("2026-12-10"))
+        })
+        .await;
+        let auth = FailingTokenProvider::new(2, NamiError::Unavailable);
+        let store =
+            GcsCuratedFactorStore::with_base_url("nami-test", auth.clone(), server.base_url())
+                .unwrap()
+                .with_retry_delays(vec![0, 0]);
+
+        let manifest = store.load_latest_manifest().await.unwrap().unwrap();
+
+        assert_eq!(manifest.as_of_date, "2026-12-10");
+        assert_eq!(auth.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_busy_store_is_asked_again() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let server = MockServer::start(move |_| match seen.fetch_add(1, Ordering::SeqCst) {
+            0 => MockResponse::text(503, "busy"),
+            _ => MockResponse::text(200, manifest_json("2026-12-10")),
+        })
+        .await;
+        let auth = Arc::new(StaticTokenProvider::new("tok"));
+        let store = GcsCuratedFactorStore::with_base_url("nami-test", auth, server.base_url())
+            .unwrap()
+            .with_retry_delays(vec![0, 0]);
+
+        let manifest = store.load_latest_manifest().await.unwrap().unwrap();
+
+        assert_eq!(manifest.as_of_date, "2026-12-10");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_breaks_off_is_started_again() {
+        let (base_url, requests) = serve_breaking_off(manifest_json("2026-12-10"), 1).await;
+        let auth = Arc::new(StaticTokenProvider::new("tok"));
+        let store = GcsCuratedFactorStore::with_base_url("nami-test", auth, base_url)
+            .unwrap()
+            .with_retry_delays(vec![0, 0]);
+
+        let manifest = store.load_latest_manifest().await.unwrap().unwrap();
+
+        assert_eq!(manifest.as_of_date, "2026-12-10");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_lasting_outage_ends_after_three_attempts() {
+        let (base_url, requests) =
+            serve_breaking_off(manifest_json("2026-12-10"), usize::MAX).await;
+
+        let no_token = FailingTokenProvider::new(usize::MAX, NamiError::Unavailable);
+        let store = GcsCuratedFactorStore::with_base_url("nami-test", no_token.clone(), &base_url)
+            .unwrap()
+            .with_retry_delays(vec![0, 0]);
+        let err = store.load_latest_manifest().await.unwrap_err();
+        assert!(matches!(err, NamiError::Unavailable(_)));
+        assert_eq!(no_token.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        let auth = Arc::new(StaticTokenProvider::new("tok"));
+        let store = GcsCuratedFactorStore::with_base_url("nami-test", auth, base_url)
+            .unwrap()
+            .with_retry_delays(vec![0, 0]);
+        let err = store.load_latest_manifest().await.unwrap_err();
+        assert!(matches!(err, NamiError::Unavailable(_)));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_configuration_error_is_reported_at_once() {
+        let auth = FailingTokenProvider::new(usize::MAX, NamiError::Config);
+        let store =
+            GcsCuratedFactorStore::with_base_url("nami-test", auth.clone(), "http://127.0.0.1:9")
+                .unwrap()
+                .with_retry_delays(vec![0, 0]);
+
+        let err = store.load_latest_manifest().await.unwrap_err();
+
+        assert!(matches!(err, NamiError::Config(_)));
+        assert_eq!(auth.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

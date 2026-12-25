@@ -82,6 +82,7 @@ pub(super) async fn fit_benchmark_betas_for_horizon(
             as_of,
             deps.config.beta_lookback_weeks,
             deps.config.ridge_alpha,
+            factor_returns,
         ) {
             return Some(cached);
         }
@@ -117,6 +118,7 @@ pub(super) async fn fit_benchmark_betas_for_horizon(
             as_of,
             deps.config.beta_lookback_weeks,
             deps.config.ridge_alpha,
+            factor_returns,
             betas.clone(),
         );
     }

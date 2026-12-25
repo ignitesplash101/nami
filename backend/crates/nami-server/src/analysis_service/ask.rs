@@ -1648,7 +1648,10 @@ pub(super) async fn ask_analysis_inner(
                         &base_run.reporting_currency,
                         AnalysisKind::WhatIf,
                     ),
-                    run_manifest: base_run.run_manifest.clone(),
+                    run_manifest: manifest_on_factor_data(
+                        base_run.run_manifest.clone(),
+                        outcome.snapshot_as_of,
+                    ),
                     coverage: base_run.coverage.clone(),
                     warnings: base_run.warnings.clone(),
                     payload: next_payload,

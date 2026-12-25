@@ -41,7 +41,10 @@ use nami_core::wealth::{
     PricingStatus, RiskCoverageStatus, RiskProxyMode, UnifiedPortfolioSelector,
 };
 use nami_core::MIN_REGRESSION_WEEKS;
-use nami_data::{convert_weekly_returns_to_usd, fetch_fx_to_usd, fx_pair_for_currency, mark_book};
+use nami_data::{
+    convert_weekly_returns_to_usd, fetch_fx_to_usd, fx_pair_for_currency, mark_book,
+    SourcedFactorReturns,
+};
 use nami_llm::predictive_stress::{
     estimate_refresh_cost, refresh_predictive_scenario_set, RefreshScenarioSetOutcome,
     RefreshScenarioSetRequest,
@@ -267,11 +270,15 @@ async fn load_aligned_market_context(
         None
     };
 
-    let (factor_returns_weekly, _) = if is_backdated {
+    let SourcedFactorReturns {
+        raw: factor_returns_weekly,
+        snapshot_as_of: curated_as_of,
+        ..
+    } = if is_backdated {
         state
             .deps
             .warm_cache
-            .get_vintage_factor_returns_with_history(
+            .get_sourced_vintage_factor_returns(
                 lookback,
                 end_exclusive.unwrap(),
                 state.deps.market.as_ref(),
@@ -282,7 +289,7 @@ async fn load_aligned_market_context(
         state
             .deps
             .warm_cache
-            .get_factor_returns_with_history(lookback, state.deps.market.as_ref())
+            .get_sourced_factor_returns_for_date(lookback, latest_mkt, state.deps.market.as_ref())
             .await
             .map_err(map_free_engine_error)?
     };
@@ -376,8 +383,6 @@ async fn load_aligned_market_context(
         .get_display_fx_rates(is_backdated.then_some(as_of), state.deps.market.as_ref())
         .await;
     let usdjpy_spot = fx_disp.rates.get("JPY").copied();
-    let curated_status = state.deps.warm_cache.curated_factor_status().await;
-    let curated_as_of = curated_status.and_then(|s| s.as_of_date);
 
     let canonical_snap_payload = format!(
         "as_of={}|latest_factor={}|rows={}|univ={}|curated={}",

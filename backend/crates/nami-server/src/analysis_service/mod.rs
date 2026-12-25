@@ -32,8 +32,8 @@ use nami_core::portfolio::{Portfolio, CASH_USD_TICKER};
 use nami_core::schemas::{OptimizationBookMode, OptimizationGoal, PortfolioOptimizeRequest};
 use nami_core::universe::{factor_by_name, is_relativized_equity_factor, FactorReturnUnit};
 use nami_core::wealth::{
-    AssetClass, PositionInputMode, PositionRecord, RiskAnalyticsResponse, ShareRoundingMode,
-    UnifiedPortfolioSelector, ValuationMethod,
+    AssetClass, PositionInputMode, PositionRecord, RiskAnalyticsResponse, RunManifest,
+    ShareRoundingMode, UnifiedPortfolioSelector, ValuationMethod,
 };
 use nami_core::NAMI_ENGINE_VERSION;
 use nami_data::fetch_fx_to_usd;
@@ -73,6 +73,18 @@ pub use nami_analysis::format::{
     build_provenance, compute_input_pin_hash, format_factor_val, format_money, format_signed_money,
     make_opaque_id, preset_stress_shocks, translate_run_amount,
 };
+
+/// Provenance of a case: the valuation that priced its holdings, with the curated snapshot that
+/// its own factor model was fitted on.
+fn manifest_on_factor_data(
+    valuation: Option<RunManifest>,
+    snapshot_as_of: Option<String>,
+) -> Option<RunManifest> {
+    valuation.map(|manifest| RunManifest {
+        curated_snapshot_as_of: snapshot_as_of,
+        ..manifest
+    })
+}
 
 fn run_blocking_if_mt<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {

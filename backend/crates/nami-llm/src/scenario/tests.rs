@@ -1356,3 +1356,241 @@ async fn a_failed_background_step_stops_the_run_before_the_next_paid_call() {
     let working = working.stop_if_failed("Test").await.unwrap();
     assert_eq!(working.join().await.unwrap().unwrap(), 7);
 }
+
+fn optimize_request(book: &Portfolio, benchmark: Option<&str>) -> OptimizePortfolioEngineRequest {
+    OptimizePortfolioEngineRequest {
+        portfolio: book.clone(),
+        portfolio_key: "custom".to_string(),
+        benchmark: benchmark.map(ToString::to_string),
+        portfolio_nav: None,
+        as_of_date: None,
+        goal: OptimizationGoal::MinVolatility,
+        book_mode: OptimizationBookMode::LongOnly,
+        candidate_tickers: Vec::new(),
+        max_weight: None,
+        min_weight: None,
+        max_gross_exposure: None,
+        max_turnover: None,
+        min_position_weight: 0.0,
+        transaction_cost_bps: 0.0,
+        risk_aversion: None,
+        factor_bounds: IndexMap::new(),
+        ticker_bounds: IndexMap::new(),
+        locked_tickers: Vec::new(),
+        excluded_tickers: Vec::new(),
+        max_stress_loss: None,
+        stress_scenario_keys: Vec::new(),
+        custom_stress_shocks: None,
+        views: Vec::new(),
+        include_frontier: false,
+    }
+}
+
+/// The snapshot that each free calculation names as its data source.
+async fn named_snapshots(
+    deps: &ScenarioEngineDeps,
+    book: &Portfolio,
+) -> [(&'static str, Option<String>); 6] {
+    let profile = compute_book_profile(deps, book).await.unwrap();
+    let replay = compute_events_replay(deps, book).await.unwrap();
+    let pack = compute_stress_pack(deps, book, None).await.unwrap();
+    let risk = compute_book_risk_analytics(deps, book, "USD", None, None, 1.0)
+        .await
+        .unwrap();
+    let reverse = compute_book_reverse_stress(
+        deps,
+        book,
+        "USD",
+        None,
+        None,
+        Some(0.2),
+        None,
+        4.0,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let optimized = optimize_portfolio(deps, &optimize_request(book, None), &NoopProgress)
+        .await
+        .unwrap();
+    [
+        ("profile", profile.run_manifest),
+        ("events replay", replay.run_manifest),
+        ("stress pack", pack.run_manifest),
+        ("risk", risk.run_manifest),
+        ("reverse stress", reverse.run_manifest),
+        ("optimizer", optimized.run_manifest),
+    ]
+    .map(|(name, manifest)| (name, manifest.unwrap().curated_snapshot_as_of))
+}
+
+#[tokio::test]
+async fn results_name_the_source_their_model_was_fitted_on() {
+    let (deps, store) = make_deps_with_snapshot(Arc::new(MockMarketProvider::new())).await;
+    let book = two_stock_portfolio(None);
+
+    let healthy = break_snapshot_returns(&store);
+    for (calculation, snapshot) in named_snapshots(&deps, &book).await {
+        assert_eq!(snapshot, None, "{calculation} was calculated on live data");
+    }
+
+    repair_snapshot(&deps, &store, healthy);
+    for (calculation, snapshot) in named_snapshots(&deps, &book).await {
+        assert_eq!(
+            snapshot,
+            Some(snapshot_as_of()),
+            "{calculation} was calculated on the snapshot"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_model_fitted_on_live_data_gives_way_to_the_snapshot() {
+    let market = Arc::new(MockMarketProvider::new());
+    let (deps, store) = make_deps_with_snapshot(market.clone()).await;
+    let book = two_stock_portfolio(None);
+    let exposures = |deps: ScenarioEngineDeps| {
+        let book = book.clone();
+        async move {
+            compute_book_profile(&deps, &book)
+                .await
+                .unwrap()
+                .factor_exposures
+        }
+    };
+
+    let healthy = break_snapshot_returns(&store);
+    let live = exposures(deps.clone()).await;
+    let fetches = market.weekly_calls.lock().unwrap().len();
+    assert_eq!(exposures(deps.clone()).await, live);
+    assert_eq!(
+        market.weekly_calls.lock().unwrap().len(),
+        fetches,
+        "without the snapshot, the kept model saves the second fetch"
+    );
+
+    repair_snapshot(&deps, &store, healthy);
+    let (fresh_deps, _) = make_deps_with_snapshot(Arc::new(MockMarketProvider::new())).await;
+    let from_snapshot = exposures(fresh_deps).await;
+    assert_ne!(from_snapshot, live);
+    assert_eq!(exposures(deps).await, from_snapshot);
+}
+
+#[test]
+fn a_live_result_does_not_inherit_the_snapshot_of_its_valuation() {
+    let holdings = two_stock_portfolio(None).holdings;
+    let valuation = build_engine_run_manifest(
+        None,
+        "2026-12-21",
+        None,
+        "USD",
+        None,
+        Some("2026-12-24".to_string()),
+        &holdings,
+    );
+
+    let risk = build_engine_run_manifest(
+        None,
+        "2026-12-21",
+        Some(&valuation),
+        "USD",
+        None,
+        None,
+        &holdings,
+    );
+
+    assert_eq!(risk.curated_snapshot_as_of, None);
+}
+
+#[tokio::test]
+async fn kept_benchmark_betas_only_serve_the_factor_returns_they_were_fitted_on() {
+    let new_deps = || {
+        make_deps(
+            Arc::new(MockMarketProvider::new()),
+            Arc::new(InMemoryCache::new()),
+        )
+    };
+    let deps = new_deps();
+    let (live, _) = deps
+        .warm_cache
+        .get_factor_returns_with_history(deps.config.beta_lookback_weeks, deps.market.as_ref())
+        .await
+        .unwrap();
+    let mut other = live.clone();
+    for value in other.rows.iter_mut().flatten() {
+        *value *= SNAPSHOT_RETURNS_SCALE;
+    }
+
+    let betas = |deps: ScenarioEngineDeps, returns: TimeSeriesMatrix| async move {
+        let basis = fit_equity_relative_basis(&returns).unwrap();
+        fit_benchmark_betas_for_horizon(
+            &deps,
+            Some("URTH"),
+            latest_market_date(),
+            false,
+            None,
+            &returns,
+            &basis,
+        )
+        .await
+        .unwrap()
+        .rows
+    };
+    let on_live = betas(deps.clone(), live.clone()).await;
+    let on_other = betas(deps.clone(), other.clone()).await;
+    assert_ne!(on_other, on_live);
+    assert_eq!(on_other, betas(new_deps(), other.clone()).await);
+
+    let scenario = run_deterministic_preset_scenario(
+        &deps,
+        &RunDeterministicPresetRequest {
+            sample_scenario_key: "ai_capex_unwind".to_string(),
+            portfolio: two_stock_portfolio(None),
+            portfolio_key: "custom".to_string(),
+            market_date: None,
+            position_quantities: None,
+            portfolio_nav: None,
+            reporting_currency: None,
+            benchmark: None,
+            language: SupportedLanguage::En,
+            skip_cache: true,
+        },
+        &NoopProgress,
+    )
+    .await
+    .unwrap();
+    let benchmark_pnl = |deps: ScenarioEngineDeps, returns: TimeSeriesMatrix| {
+        let scenario = scenario.clone();
+        async move {
+            benchmark_overlay(scenario, Some("EFA"), &deps, Some(&returns), None)
+                .await
+                .benchmark_pnl
+                .unwrap()
+                .total_pnl
+        }
+    };
+    let on_live = benchmark_pnl(deps.clone(), live).await;
+    let on_other = benchmark_pnl(deps, other.clone()).await;
+    assert_ne!(on_other, on_live);
+    assert_eq!(on_other, benchmark_pnl(new_deps(), other).await);
+}
+
+#[tokio::test]
+async fn repeating_an_optimization_reports_the_same_tracking_error() {
+    let deps = make_deps(
+        Arc::new(MockMarketProvider::new()),
+        Arc::new(InMemoryCache::new()),
+    );
+    let request = optimize_request(&two_stock_portfolio(None), Some("URTH"));
+
+    let first = optimize_portfolio(&deps, &request, &NoopProgress)
+        .await
+        .unwrap();
+    let second = optimize_portfolio(&deps, &request, &NoopProgress)
+        .await
+        .unwrap();
+
+    assert!(first.current.tracking_error.is_some());
+    assert_eq!(second.current.tracking_error, first.current.tracking_error);
+}

@@ -457,9 +457,7 @@ pub(super) fn build_engine_run_manifest(
         if events_ver.is_some() {
             m.events_version = events_ver;
         }
-        if curated_snapshot_as_of.is_some() {
-            m.curated_snapshot_as_of = curated_snapshot_as_of;
-        }
+        m.curated_snapshot_as_of = curated_snapshot_as_of;
         m
     } else {
         let mut pairs: Vec<String> = holdings
@@ -516,11 +514,13 @@ pub(super) fn build_engine_run_manifest(
     manifest
 }
 
+/// Fitted model of `book`, its factor date, and the `as_of_date` of the curated snapshot whose
+/// factor returns it was fitted on (`None` for live market data).
 pub(super) async fn book_betas_as_of(
     deps: &ScenarioEngineDeps,
     book: &Portfolio,
     as_of_date: Option<NaiveDate>,
-) -> Result<(FittedBookModel, String)> {
+) -> Result<(FittedBookModel, String, Option<String>)> {
     let live_as_of = latest_market_date();
     let eff = match as_of_date {
         Some(d) => {
@@ -537,12 +537,15 @@ pub(super) async fn book_betas_as_of(
     let is_backdated = eff < live_as_of;
 
     let market_tickers = book.market_tickers();
-    let cache_key = {
+    // Models are kept per data source: one fitted on live data while the snapshot could not be
+    // read must not be served as soon as the snapshot is back.
+    let cache_key = |snapshot_as_of: Option<&str>| {
         let mut raw = format!(
-            "book_model|{}|{}|{:x}",
+            "book_model|{}|{}|{:x}|{}",
             eff.format("%Y-%m-%d"),
             deps.config.beta_lookback_weeks,
             deps.config.ridge_alpha.to_bits(),
+            snapshot_as_of.unwrap_or("live"),
         );
         let mut sorted: Vec<(&String, &f64)> = book.holdings.iter().collect();
         sorted.sort_by(|a, b| a.0.cmp(b.0));
@@ -551,8 +554,23 @@ pub(super) async fn book_betas_as_of(
         }
         nami_core::hashing::sha256_hex_16(&raw)
     };
-    if let Some(hit) = deps.single_flight.get_cached_book_model(&cache_key) {
-        return Ok(hit);
+    let snapshot_returns = if is_backdated {
+        deps.warm_cache
+            .snapshot_vintage_factor_returns(deps.config.beta_lookback_weeks, yf_end_date)
+            .await
+    } else {
+        deps.warm_cache
+            .snapshot_factor_returns(deps.config.beta_lookback_weeks, eff)
+            .await
+    };
+    let usable_snapshot = snapshot_returns
+        .as_ref()
+        .and_then(|returns| returns.snapshot_as_of.clone());
+    if let Some((model, as_of)) = deps
+        .single_flight
+        .get_cached_book_model(&cache_key(usable_snapshot.as_deref()))
+    {
+        return Ok((model, as_of, usable_snapshot));
     }
 
     let (prices_res, factors_res) = tokio::join!(
@@ -563,9 +581,11 @@ pub(super) async fn book_betas_as_of(
             Some(deps.config.beta_lookback_weeks),
         ),
         async {
-            if is_backdated {
+            if let Some(returns) = snapshot_returns {
+                Ok(returns)
+            } else if is_backdated {
                 deps.warm_cache
-                    .get_vintage_factor_returns_with_history(
+                    .get_sourced_vintage_factor_returns(
                         deps.config.beta_lookback_weeks,
                         yf_end_date,
                         deps.market.as_ref(),
@@ -573,7 +593,7 @@ pub(super) async fn book_betas_as_of(
                     .await
             } else {
                 deps.warm_cache
-                    .get_factor_returns_with_history_for_date(
+                    .get_sourced_factor_returns_for_date(
                         deps.config.beta_lookback_weeks,
                         eff,
                         deps.market.as_ref(),
@@ -583,7 +603,11 @@ pub(super) async fn book_betas_as_of(
         },
     );
     let prices = prices_res?;
-    let (factor_returns, _history) = factors_res?;
+    let SourcedFactorReturns {
+        raw: factor_returns,
+        snapshot_as_of,
+        ..
+    } = factors_res?;
     let local_returns = prices.pct_change_weekly();
     let ticker_returns =
         convert_weekly_returns_to_usd(&local_returns, deps.market.as_ref(), yf_end).await?;
@@ -647,7 +671,10 @@ pub(super) async fn book_betas_as_of(
         })?;
     let as_of = fitted_max.format("%Y-%m-%d").to_string();
 
-    deps.single_flight
-        .put_cached_book_model(cache_key, model.clone(), as_of.clone());
-    Ok((model, as_of))
+    deps.single_flight.put_cached_book_model(
+        cache_key(snapshot_as_of.as_deref()),
+        model.clone(),
+        as_of.clone(),
+    );
+    Ok((model, as_of, snapshot_as_of))
 }

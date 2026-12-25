@@ -13,11 +13,16 @@ use axum::http::{header, Method, Request, StatusCode};
 use chrono::{Duration, NaiveDate};
 use common::{
     build_analysis_test_state, mcp_call, mint_admin_cookie, mint_oauth_token_with_scope,
-    CountingNoCallGemini, SyntheticMarket, TEST_HOST,
+    publish_factor_returns, CountingNoCallGemini, SyntheticMarket, TEST_HOST,
 };
 use nami_core::calendar::latest_market_date;
 use nami_core::matrix::TimeSeriesMatrix;
 use nami_core::traits::{MarketDataProvider, SplitEvent};
+use nami_data::{
+    fetch_factor_returns, snapshot_object_path, InMemoryCuratedFactorStore, WarmCache,
+    ARTIFACT_FACTOR_RETURNS_WEEKLY,
+};
+use nami_llm::ScenarioEngineDeps;
 use nami_server::build_router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -35,10 +40,21 @@ impl Client {
     }
 
     async fn on(market: Arc<dyn MarketDataProvider>) -> Self {
+        Self::with_warm_cache(market, Arc::new(WarmCache::new(None))).await
+    }
+
+    async fn with_warm_cache(
+        market: Arc<dyn MarketDataProvider>,
+        warm_cache: Arc<WarmCache>,
+    ) -> Self {
         let gemini = Arc::new(CountingNoCallGemini {
             calls: Arc::new(AtomicUsize::new(0)),
         });
         let mut state = build_analysis_test_state(market, gemini, PASSCODE);
+        state.deps = Arc::new(ScenarioEngineDeps {
+            warm_cache,
+            ..state.deps.as_ref().clone()
+        });
         state.llm_limiter = Arc::new(nami_server::ratelimit::InMemoryRateLimiter::with_disabled(
             state.llm_limiter.spec(),
             true,
@@ -70,6 +86,12 @@ impl Client {
 
     async fn post(&self, uri: &str, body: Value) -> Value {
         let (status, reply) = self.send(Method::POST, uri, body).await;
+        assert!(status.is_success(), "{uri}: {status} {reply}");
+        reply
+    }
+
+    async fn get(&self, uri: &str) -> Value {
+        let (status, reply) = self.send(Method::GET, uri, Value::Null).await;
         assert!(status.is_success(), "{uri}: {status} {reply}");
         reply
     }
@@ -905,4 +927,113 @@ async fn a_backdated_mcp_snapshot_says_its_units_are_the_current_ones() {
         "{reply}"
     );
     assert_eq!(snapshot["corporate_action_basis"], "split_adjusted_current");
+}
+
+/// Every kind of result that names its factor data, with the snapshot it names. The cases are
+/// derived from `parent`.
+async fn named_snapshots(c: &Client, book: &str, parent: &Value) -> Vec<(&'static str, Value)> {
+    let rerun = |of: &Value, mode: &str, mut options: Value| {
+        options["run_id"] = of["run_id"].clone();
+        options["mode"] = json!(mode);
+        async move { c.post("/api/analysis/rerun", options).await }
+    };
+    let grid = json!({"x_factor": "SPY", "y_factor": "USDJPY"});
+    let edit = json!({"factor_overrides": {"XLK": -0.2}, "complete_unspecified": true});
+
+    let edited = rerun(parent, "branch", edit).await["run"].clone();
+    let heatmap = rerun(parent, "heatmap", grid.clone()).await["run"].clone();
+    let completed_heatmap = rerun(&edited, "heatmap", grid).await["run"].clone();
+    let trim = c
+        .post(
+            "/api/analysis/ask",
+            json!({"run_id": parent["run_id"], "analysis_id": parent["analysis_id"],
+                   "prompt": "Cut AAPL by 50% of current holding and park proceeds in USD cash as a hypothetical"}),
+        )
+        .await;
+    let trimmed = c
+        .get(&format!(
+            "/api/analysis/runs/{}",
+            trim["run_id"].as_str().unwrap()
+        ))
+        .await;
+    let source = json!({"portfolio_source_run_id": trimmed["run_id"]});
+    let matched = rerun(&edited, "complete_matrix_cell", source).await["run"].clone();
+    let size = json!({"parent_run_ids": [parent["run_id"]], "size_label": "Smaller AAPL",
+                      "proposed_weights": {"AAPL": 0.4, "MSFT": 0.4, "CASH-USD": 0.2}});
+    let sized = rerun(parent, "test_size_across_markets", size).await["created_runs"][0].clone();
+    let optimized = c
+        .post(
+            "/api/portfolios/optimize",
+            json!({"saved_portfolio_id": book}),
+        )
+        .await;
+    let scenarios = c
+        .post(
+            "/api/predictive-stress/scenario-sets/refresh",
+            json!({"use_fallback_no_ai": true}),
+        )
+        .await;
+
+    let mut named: Vec<(&'static str, Value)> = [
+        ("case", parent),
+        ("edited case", &edited),
+        ("heatmap", &heatmap),
+        ("completed heatmap", &completed_heatmap),
+        ("trimmed case", &trimmed),
+        ("matched case", &matched),
+        ("size test", &sized),
+        ("optimizer", &optimized),
+    ]
+    .into_iter()
+    .map(|(name, result)| {
+        let manifest = &result["run_manifest"];
+        assert!(manifest.is_object(), "{name}: {result}");
+        (name, manifest["curated_snapshot_as_of"].clone())
+    })
+    .collect();
+    let market = &scenarios["scenario_set"]["market_snapshot_summary"];
+    assert!(market.is_object(), "{scenarios}");
+    named.push(("scenario set", market["curated_snapshot_as_of"].clone()));
+    named
+}
+
+#[tokio::test]
+async fn results_name_the_factor_data_they_were_calculated_from() {
+    let returns = fetch_factor_returns(
+        &SyntheticMarket,
+        None,
+        latest_market_date().succ_opt(),
+        Some(156),
+    )
+    .await
+    .unwrap();
+    let snapshots = InMemoryCuratedFactorStore::new();
+    let as_of = publish_factor_returns(&snapshots, returns).await;
+    let warm_cache = Arc::new(WarmCache::with_curated_store(Arc::new(snapshots.clone())));
+    let c = Client::with_warm_cache(Arc::new(SyntheticMarket), warm_cache.clone()).await;
+    let shares = json!({"AAPL": 10.0, "MSFT": 5.0});
+    let book = c.save("Book", json!({"position_quantities": shares})).await;
+
+    // The snapshot is published, but its returns cannot be read: calculations run on live data.
+    let path = snapshot_object_path(&as_of, ARTIFACT_FACTOR_RETURNS_WEEKLY);
+    let healthy = snapshots.object_bytes(&path).unwrap();
+    snapshots.put_raw_bytes(path.clone(), b"{".to_vec());
+    let stress = |spy: f64| {
+        let body = json!({"selector": {"portfolio_id": book}, "factor_shocks": {"SPY": spy}});
+        c.post("/api/analysis/runs", body)
+    };
+    let on_live_data = stress(-0.1).await;
+    let also_on_live_data = stress(-0.15).await;
+    let named = named_snapshots(&c, &book, &on_live_data).await;
+    let wrong: Vec<_> = named.iter().filter(|(_, of)| !of.is_null()).collect();
+    assert!(wrong.is_empty(), "ran on live data: {wrong:?}");
+
+    snapshots.put_raw_bytes(path, healthy);
+    warm_cache.clear();
+    let on_snapshot = stress(-0.05).await;
+    let mut named = named_snapshots(&c, &book, &on_snapshot).await;
+    // A new case names its own source, not the one of the case it was derived from.
+    named.extend_from_slice(&named_snapshots(&c, &book, &also_on_live_data).await[1..]);
+    let wrong: Vec<_> = named.iter().filter(|(_, of)| of != &as_of).collect();
+    assert!(wrong.is_empty(), "ran on the snapshot: {wrong:?}");
 }

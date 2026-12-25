@@ -58,10 +58,10 @@ pub use valuation::{evaluate_positions_mtm, MtmOptions, PositionContext};
 pub use warm_cache::{
     cacheable_event_matrix, demean_factor_history, fetch_factor_returns,
     fetch_factor_returns_with_history, fetch_regime_indicators, healthy_event_matrix,
-    select_vintage_factors, transient_hole_events, WarmCache, CURATED_MANIFEST_TTL_ERROR_SECONDS,
-    CURATED_MANIFEST_TTL_FRESH_SECONDS, CURATED_MANIFEST_TTL_STALE_SECONDS,
-    DEFAULT_MIN_COMPLETE_HISTORY_ROWS, DISPLAY_FX_CURRENCIES, EVENT_MATRIX_CACHE_PREFIX,
-    EVENT_MATRIX_CACHE_TTL_HOURS, REGIME_INDICATOR_TICKERS,
+    select_vintage_factors, transient_hole_events, SourcedFactorReturns, WarmCache,
+    CURATED_MANIFEST_TTL_ERROR_SECONDS, CURATED_MANIFEST_TTL_FRESH_SECONDS,
+    CURATED_MANIFEST_TTL_STALE_SECONDS, DEFAULT_MIN_COMPLETE_HISTORY_ROWS, DISPLAY_FX_CURRENCIES,
+    EVENT_MATRIX_CACHE_PREFIX, EVENT_MATRIX_CACHE_TTL_HOURS, REGIME_INDICATOR_TICKERS,
 };
 
 /// RFC 3986 percent-encoding for a single URL path segment or query parameter value

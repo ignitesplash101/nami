@@ -1812,7 +1812,10 @@ pub async fn execute_multi_market_size_test(
                     &parent.reporting_currency,
                     AnalysisKind::WhatIf,
                 ),
-                run_manifest: parent.run_manifest.clone(),
+                run_manifest: manifest_on_factor_data(
+                    parent.run_manifest.clone(),
+                    outcome.snapshot_as_of,
+                ),
                 coverage: parent.coverage.clone(),
                 warnings: parent.warnings.clone(),
                 payload: next_payload,

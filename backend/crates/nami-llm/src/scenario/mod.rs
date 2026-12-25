@@ -54,7 +54,10 @@ use nami_core::wealth::{
     PortfolioValuationResponse, ReverseStressResponse, RiskAnalyticsResponse, RunManifest,
 };
 use nami_core::{HORIZON_PROMPT_VERSION, MIN_REGRESSION_WEEKS, REGRESSION_ESTIMATOR_ID};
-use nami_data::{convert_weekly_returns_to_usd, fetch_regime_indicators, mark_book, WarmCache};
+use nami_data::{
+    convert_weekly_returns_to_usd, fetch_regime_indicators, mark_book, SourcedFactorReturns,
+    WarmCache,
+};
 use nami_math::{
     analog_replay_pnl_in_basis, build_market_regime_context, build_universe_fitting_portfolio,
     complete_and_score_shocks, compute_envelope_from_matrix, compute_horizon_path,
@@ -824,17 +827,6 @@ async fn try_benchmark_overlay(
     bench_holdings.insert(benchmark_ticker.to_string(), 1.0);
     let bench_portfolio = Portfolio::new(benchmark_ticker, "Benchmark", bench_holdings, None)?;
 
-    let cached_betas = if !is_backdated && prefetched_benchmark_returns.is_none() {
-        deps.warm_cache.get_cached_benchmark_betas(
-            benchmark_ticker,
-            result.market_date,
-            deps.config.beta_lookback_weeks,
-            deps.config.ridge_alpha,
-        )
-    } else {
-        None
-    };
-
     let owned_factor_returns;
     let factor_returns: &TimeSeriesMatrix = match prefetched_factor_returns {
         Some(fr) => fr,
@@ -861,6 +853,17 @@ async fn try_benchmark_overlay(
     };
     let basis = fit_equity_relative_basis(factor_returns)?;
 
+    let cached_betas = if !is_backdated && prefetched_benchmark_returns.is_none() {
+        deps.warm_cache.get_cached_benchmark_betas(
+            benchmark_ticker,
+            result.market_date,
+            deps.config.beta_lookback_weeks,
+            deps.config.ridge_alpha,
+            factor_returns,
+        )
+    } else {
+        None
+    };
     let bench_betas = match cached_betas {
         Some(b) => b,
         None => {
@@ -899,6 +902,7 @@ async fn try_benchmark_overlay(
                     result.market_date,
                     deps.config.beta_lookback_weeks,
                     deps.config.ridge_alpha,
+                    factor_returns,
                     betas.clone(),
                 );
             }

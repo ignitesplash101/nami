@@ -15,12 +15,7 @@ pub async fn compute_book_profile_as_of(
     portfolio: &Portfolio,
     as_of_date: Option<NaiveDate>,
 ) -> Result<BookProfileResponse> {
-    let (model, as_of) = book_betas_as_of(deps, portfolio, as_of_date).await?;
-    let curated_as_of = deps
-        .warm_cache
-        .curated_factor_status()
-        .await
-        .and_then(|s| s.as_of_date);
+    let (model, as_of, curated_as_of) = book_betas_as_of(deps, portfolio, as_of_date).await?;
     let rel_exposures = model.betas_rel.portfolio_exposures(&portfolio.holdings);
     let factor_exposures = model.basis.exposures_to_absolute(&rel_exposures);
     let (idio_band_weekly, _, _) = portfolio_idio_band_empirical(
@@ -98,14 +93,9 @@ pub async fn compute_events_replay_as_of(
         deps.warm_cache
             .get_event_returns_matrix(deps.market.as_ref()),
     );
-    let (model, as_of) = model_res?;
+    let (model, as_of, curated_as_of) = model_res?;
     let matrix = matrix_res?;
     let events = load_events()?;
-    let curated_as_of = deps
-        .warm_cache
-        .curated_factor_status()
-        .await
-        .and_then(|s| s.as_of_date);
 
     let mut per_event = Vec::with_capacity(matrix.event_ids.len());
     for (idx, event_id) in matrix.event_ids.iter().enumerate() {
@@ -200,7 +190,7 @@ pub async fn compute_shock_completion(
                 book_betas_as_of(deps, book, as_of_date),
             );
             let (cov, delta) = cov_res?;
-            let (model, _as_of) = model_res?;
+            let (model, ..) = model_res?;
             let rel_exp = model.betas_rel.portfolio_exposures(&book.holdings);
             let resolved_exposures = model.basis.exposures_to_absolute(&rel_exp);
             let vintage_anchors = filter_vintage_anchors(&cov);
@@ -428,7 +418,6 @@ pub async fn compute_stress_pack_as_of(
         }
         None => live_as_of,
     };
-    let is_backdated = effective_date < live_as_of;
 
     let (model_res, matrix_res, bench_betas) = tokio::join!(
         book_betas_as_of(deps, portfolio, as_of_date),
@@ -436,34 +425,13 @@ pub async fn compute_stress_pack_as_of(
             .get_event_returns_matrix(deps.market.as_ref()),
         async {
             let bt = benchmark_ticker.as_deref()?;
-            if !is_backdated {
-                if let Some(cached) = deps.warm_cache.get_cached_benchmark_betas(
-                    bt,
-                    live_as_of,
-                    deps.config.beta_lookback_weeks,
-                    deps.config.ridge_alpha,
-                ) {
-                    return Some(cached);
-                }
-            }
             let mut h = IndexMap::new();
             h.insert(bt.to_string(), 1.0);
             let Ok(bench_portfolio) = Portfolio::new(bt, format!("Benchmark {bt}"), h, None) else {
                 return None;
             };
             match book_betas_as_of(deps, &bench_portfolio, as_of_date).await {
-                Ok((b_model, _as_of)) => {
-                    if !is_backdated {
-                        deps.warm_cache.remember_benchmark_betas(
-                            bt,
-                            live_as_of,
-                            deps.config.beta_lookback_weeks,
-                            deps.config.ridge_alpha,
-                            b_model.betas_rel.clone(),
-                        );
-                    }
-                    Some(b_model.betas_rel)
-                }
+                Ok((b_model, ..)) => Some(b_model.betas_rel),
                 Err(err) => {
                     tracing::warn!("Stress-pack benchmark betas unavailable for {bt}: {err}");
                     None
@@ -472,18 +440,13 @@ pub async fn compute_stress_pack_as_of(
         },
     );
 
-    let (model, as_of) = model_res?;
+    let (model, as_of, curated_as_of) = model_res?;
     let matrix = matrix_res?;
     let events = load_events()?;
     let samples = sample_portfolios()?;
     let specs =
         collect_stress_pack_specs(deps, &matrix, events, &model.basis, samples, effective_date)
             .await;
-    let curated_as_of = deps
-        .warm_cache
-        .curated_factor_status()
-        .await
-        .and_then(|s| s.as_of_date);
 
     let mut resp = score_stress_pack_in_basis(
         portfolio,
@@ -588,14 +551,9 @@ pub async fn compute_book_risk_analytics(
             }
         },
     );
-    let (model, as_of) = model_res?;
+    let (model, as_of, curated_as_of) = model_res?;
     let (cov_1w, _delta) = cov_res?;
     let factor_returns_opt = fr_res.ok().map(|(fr, hist)| hist.unwrap_or(fr));
-    let curated_as_of = deps
-        .warm_cache
-        .curated_factor_status()
-        .await
-        .and_then(|s| s.as_of_date);
 
     let scope_label = portfolio.name.clone();
     let rep_ccy = reporting_currency.to_string();
@@ -640,6 +598,8 @@ pub struct EvaluatedShockOutcome {
     pub pnl: nami_core::schemas::PortfolioPnL,
     pub completed_shocks: IndexMap<String, f64>,
     pub factor_date: String,
+    /// Curated snapshot the model was fitted on, `None` for live market data.
+    pub snapshot_as_of: Option<String>,
     pub ticker_betas_rel: IndexMap<String, IndexMap<String, f64>>,
     pub shrinkage_delta: f64,
 }
@@ -696,7 +656,7 @@ pub async fn evaluate_shocks_for_portfolio(
             }
         },
     );
-    let (model, factor_date) = model_res?;
+    let (model, factor_date, snapshot_as_of) = model_res?;
     let (cov_1w, shrinkage_delta) = match cov_res {
         Ok((c, d)) => (Some(c), d),
         Err(_) => (None, 0.0),
@@ -753,6 +713,7 @@ pub async fn evaluate_shocks_for_portfolio(
             .map(|c| c.completed_shocks)
             .unwrap_or_else(|| explicit_shocks.clone()),
         factor_date,
+        snapshot_as_of,
         ticker_betas_rel,
         shrinkage_delta,
     })
@@ -760,7 +721,8 @@ pub async fn evaluate_shocks_for_portfolio(
 
 /// Exact two-factor sensitivity grid evaluation: fits `book_betas_as_of` ONCE and reprices
 /// EVERY `(x_val, y_val)` cell in memory via `portfolio_pnl_direct_relative` (zero network
-/// calls inside the grid loop, bounded <= 7×7 = 49 cells).
+/// calls inside the grid loop, bounded <= 7×7 = 49 cells). Returns the factor date, the curated
+/// snapshot the model was fitted on (`None` for live market data), and the priced cells.
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate_two_factor_grid_for_portfolio(
     deps: &ScenarioEngineDeps,
@@ -775,6 +737,7 @@ pub async fn evaluate_two_factor_grid_for_portfolio(
     as_of_date: Option<NaiveDate>,
 ) -> Result<(
     String,
+    Option<String>,
     Vec<(usize, usize, nami_core::schemas::PortfolioPnL)>,
 )> {
     if x_values_native.is_empty()
@@ -787,7 +750,8 @@ pub async fn evaluate_two_factor_grid_for_portfolio(
                 .to_string(),
         ));
     }
-    let (model, factor_date) = book_betas_as_of(deps, portfolio, as_of_date).await?;
+    let (model, factor_date, snapshot_as_of) =
+        book_betas_as_of(deps, portfolio, as_of_date).await?;
     let mut results = Vec::with_capacity(x_values_native.len() * y_values_native.len());
     for (ri, &yv) in y_values_native.iter().enumerate() {
         for (ci, &xv) in x_values_native.iter().enumerate() {
@@ -808,7 +772,7 @@ pub async fn evaluate_two_factor_grid_for_portfolio(
             results.push((ri, ci, res.pnl));
         }
     }
-    Ok((factor_date, results))
+    Ok((factor_date, snapshot_as_of, results))
 }
 
 /// Zero-LLM closed-form minimum-Mahalanobis reverse stress test.
@@ -844,13 +808,8 @@ pub async fn compute_book_reverse_stress(
             shrunk_covariance,
         ),
     );
-    let (model, as_of) = model_res?;
+    let (model, as_of, curated_as_of) = model_res?;
     let (cov_1w, _delta) = cov_res?;
-    let curated_as_of = deps
-        .warm_cache
-        .curated_factor_status()
-        .await
-        .and_then(|s| s.as_of_date);
     let rel_exp = model.betas_rel.portfolio_exposures(&portfolio.holdings);
     let abs_exp = model.basis.exposures_to_absolute(&rel_exp);
 
@@ -981,32 +940,13 @@ pub async fn optimize_portfolio_extended(
                 return None;
             }
             let bt = benchmark_ticker.as_deref()?;
-            if !is_backdated {
-                if let Some(cached) = deps.warm_cache.get_cached_benchmark_betas(
-                    bt,
-                    live_as_of,
-                    deps.config.beta_lookback_weeks,
-                    deps.config.ridge_alpha,
-                ) {
-                    return Some((cached, None));
-                }
-            }
             let mut h = IndexMap::new();
             h.insert(bt.to_string(), 1.0);
             let Ok(bench_portfolio) = Portfolio::new(bt, format!("Benchmark {bt}"), h, None) else {
                 return None;
             };
             match book_betas_as_of(deps, &bench_portfolio, req.as_of_date).await {
-                Ok((b_model, _)) => {
-                    if !is_backdated {
-                        deps.warm_cache.remember_benchmark_betas(
-                            bt,
-                            live_as_of,
-                            deps.config.beta_lookback_weeks,
-                            deps.config.ridge_alpha,
-                            b_model.betas_rel.clone(),
-                        );
-                    }
+                Ok((b_model, ..)) => {
                     let idio = b_model.stats.get(bt).map(|s| s.idio_vol_weekly);
                     Some((b_model.betas_rel, idio))
                 }
@@ -1019,7 +959,7 @@ pub async fn optimize_portfolio_extended(
     );
     progress.stage("market", "done");
 
-    let (model, as_of) = model_res?;
+    let (model, as_of, curated_as_of) = model_res?;
     let cov_1w_abs = cov_res?;
     let matrix = matrix_res?;
 
@@ -1035,11 +975,6 @@ pub async fn optimize_portfolio_extended(
         effective_as_of,
     )
     .await;
-    let curated_as_of = deps
-        .warm_cache
-        .curated_factor_status()
-        .await
-        .and_then(|s| s.as_of_date);
     let mut scenarios = scenario_inputs_from_stress_pack(&specs, &req.stress_scenario_keys);
     if let Some(ref custom_shocks) = req.custom_stress_shocks {
         if !custom_shocks.is_empty() {
@@ -1225,7 +1160,7 @@ pub async fn compute_book_monte_carlo(
                     .await
             }
         });
-    let (model, as_of_str) = model_res?;
+    let (model, as_of_str, _) = model_res?;
     let (mut factor_returns, _) = fr_res?;
     let _ = apply_vintage_factor_filter(&mut factor_returns, &mut None, None);
 

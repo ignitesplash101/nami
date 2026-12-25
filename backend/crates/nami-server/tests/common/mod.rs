@@ -15,13 +15,18 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, NaiveDate};
 use indexmap::IndexMap;
+use nami_core::calendar::latest_market_date;
 use nami_core::config::Config;
-use nami_core::matrix::TimeSeriesMatrix;
-use nami_core::traits::{
-    GeminiTransport, GenerateContentRequest, GenerateContentResponse, MarketDataProvider,
-    UsageTokens,
+use nami_core::curated::{
+    CuratedManifest, CuratedQaReport, CuratedSnapshotBundle, CURATED_SCHEMA_VERSION,
 };
-use nami_data::{InMemoryCache, InMemoryFirestoreStore, WarmCache};
+use nami_core::matrix::{CovarianceMatrix, EventReturnsMatrix, TimeSeriesMatrix};
+use nami_core::traits::{
+    CuratedFactorStore, GeminiTransport, GenerateContentRequest, GenerateContentResponse,
+    MarketDataProvider, UsageTokens,
+};
+use nami_core::universe::factor_universe_version;
+use nami_data::{InMemoryCache, InMemoryCuratedFactorStore, InMemoryFirestoreStore, WarmCache};
 use nami_llm::{PredictiveRefreshSingleFlight, ScenarioEngineDeps, ScenarioSingleFlight};
 use nami_server::ratelimit::{InMemoryRateLimiter, RateLimitSpec};
 use nami_server::spa::SpaConfig;
@@ -172,6 +177,62 @@ pub fn build_analysis_test_state(
         analysis_review_cache: Arc::new(nami_llm::AnalysisReviewCache::new()),
         analysis_run_reviews: Arc::new(Mutex::new(HashMap::new())),
     }
+}
+
+/// Publishes a curated snapshot of the latest market date that holds the given weekly factor
+/// returns and nothing else, and returns its date.
+pub async fn publish_factor_returns(
+    store: &InMemoryCuratedFactorStore,
+    returns: TimeSeriesMatrix,
+) -> String {
+    let as_of = latest_market_date().format("%Y-%m-%d").to_string();
+    let bundle = CuratedSnapshotBundle {
+        manifest: CuratedManifest {
+            schema_version: CURATED_SCHEMA_VERSION.to_string(),
+            as_of_date: as_of.clone(),
+            generated_at: format!("{as_of}T21:15:29Z"),
+            published: true,
+            lookback_weeks: returns.n_rows(),
+            factor_count: returns.n_cols(),
+            event_count: 0,
+            fred_series_count: 0,
+            fred_as_of_date: None,
+            jgb_series_count: 0,
+            jgb_as_of_date: None,
+            factor_universe_version: factor_universe_version().to_string(),
+            events_version: "without-events".to_string(),
+            market_cache_version: nami_core::MARKET_CACHE_VERSION.to_string(),
+            shrinkage_delta: None,
+            cov_condition_number: None,
+            cov_min_eigenvalue: None,
+            storage_bytes_total: 0,
+            artifacts: IndexMap::new(),
+            qa: CuratedQaReport {
+                passed: true,
+                blocking_failures: Vec::new(),
+                advisory_warnings: Vec::new(),
+                checks: Vec::new(),
+            },
+        },
+        factor_prices_weekly: returns.clone(),
+        factor_returns_weekly: returns,
+        factor_cov_156w: CovarianceMatrix {
+            factors: Vec::new(),
+            data: Vec::new(),
+        },
+        orthogonal_diagnostics: Vec::new(),
+        event_returns_matrix: EventReturnsMatrix {
+            event_ids: Vec::new(),
+            factors: Vec::new(),
+            rows: Vec::new(),
+        },
+        regime_indicators: None,
+        macro_curves_fred: None,
+        macro_curves_jgb: None,
+        display_fx_rates: None,
+    };
+    store.publish_snapshot(&bundle).await.unwrap();
+    as_of
 }
 
 pub async fn mint_admin_cookie(app: &axum::Router, passcode: &str) -> String {
