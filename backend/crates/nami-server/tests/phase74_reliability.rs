@@ -28,14 +28,17 @@ use nami_core::config::Config;
 use nami_core::errors::Result;
 use nami_core::matrix::TimeSeriesMatrix;
 use nami_core::portfolio::Portfolio;
-use nami_core::schemas::{PortfolioHoldingsMode, PortfolioOptimizeRequest, SavedPortfolioRecord};
+use nami_core::schemas::{
+    PortfolioHoldingsMode, PortfolioOptimizeRequest, PortfolioSnapshotRecord, SavedPortfolioRecord,
+};
 use nami_core::traits::{
     GeminiTransport, GenerateContentRequest, GenerateContentResponse, MarketDataProvider,
     UsageTokens,
 };
 use nami_core::wealth::{
-    AssetClass, LiquidityTier, PortfolioRole, PositionInputMode, PositionRecord, RiskProxyConfig,
-    RiskProxyMode, UnifiedPortfolioSelector, ValuationMethod,
+    AssetClass, GroupSnapshotRecord, LiquidityTier, PortfolioGroupRecord, PortfolioRole,
+    PositionInputMode, PositionRecord, RiskProxyConfig, RiskProxyMode, UnifiedPortfolioSelector,
+    ValuationMethod,
 };
 use nami_data::{InMemoryCache, InMemoryFirestoreStore, WarmCache};
 use nami_llm::{
@@ -1997,6 +2000,144 @@ async fn p1_6_dated_share_snapshots_performance_and_ops_error_separation() {
     assert_eq!(win.totals.provider_errors, 1);
     assert_eq!(win.totals.model_errors, 1);
     assert_eq!(win.totals.server_errors, 1);
+}
+
+/// A corrected snapshot saved for an already-snapshotted date must supersede the earlier one in
+/// performance history, whichever of the two the store happens to assign the lower document ID.
+#[tokio::test]
+async fn same_date_snapshots_use_newest_nav_in_performance_history() {
+    let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let stale = ("2026-12-02T01:00:00Z", 20_000.0);
+    let corrected = ("2026-12-02T02:00:00Z", 21_000.0);
+
+    for saves in [[stale, corrected], [corrected, stale]] {
+        let state = make_test_state();
+        let portfolio: SavedPortfolioRecord = serde_json::from_value(json!({
+            "id": "ignored",
+            "name": "Corrected Book",
+            "holdings_mode": "shares",
+            "holdings": {},
+            "position_quantities": { "NVDA": 50.0, "MSFT": 20.0 },
+            "reporting_currency": "USD",
+            "created_at": "2026-12-01T00:00:00Z",
+        }))
+        .unwrap();
+        let pid = state.store.create_portfolio(&portfolio).await.unwrap();
+        let group: PortfolioGroupRecord = serde_json::from_value(json!({
+            "id": "ignored",
+            "name": "Corrected Group",
+            "member_portfolio_ids": [pid.clone()],
+        }))
+        .unwrap();
+        let gid = state.store.create_group(&group).await.unwrap();
+
+        for (created_at, nav) in saves {
+            let snap: PortfolioSnapshotRecord = serde_json::from_value(json!({
+                "id": "ignored",
+                "portfolio_id": pid.clone(),
+                "as_of_date": day,
+                "reporting_currency": "USD",
+                "nav": nav,
+                "created_at": created_at,
+            }))
+            .unwrap();
+            state.store.save_snapshot(&pid, &snap).await.unwrap();
+            let group_snap: GroupSnapshotRecord = serde_json::from_value(json!({
+                "id": "ignored",
+                "group_id": gid.clone(),
+                "as_of_date": day,
+                "reporting_currency": "USD",
+                "nav": nav,
+                "gross_assets": nav,
+                "total_liabilities": 0.0,
+                "created_at": created_at,
+            }))
+            .unwrap();
+            state
+                .store
+                .save_group_snapshot(&gid, &group_snap)
+                .await
+                .unwrap();
+        }
+
+        for selector in [
+            UnifiedPortfolioSelector {
+                portfolio_id: Some(pid.clone()),
+                ..Default::default()
+            },
+            UnifiedPortfolioSelector {
+                group_id: Some(gid.clone()),
+                ..Default::default()
+            },
+        ] {
+            let perf = compute_selector_performance(&state, &selector)
+                .await
+                .unwrap();
+            let navs: Vec<f64> = perf
+                .nav_history
+                .iter()
+                .filter(|p| p.date == day.to_string())
+                .map(|p| p.nav)
+                .collect();
+            assert_eq!(navs, vec![corrected.1], "saves={saves:?} {selector:?}");
+            // Two snapshots of one date are one dated observation, not a two-point history.
+            assert_eq!(
+                perf.history_provenance.as_deref(),
+                Some("insufficient_history"),
+                "saves={saves:?} {selector:?}"
+            );
+        }
+    }
+}
+
+/// Superseding is by the newest *usable* snapshot: one saved with missing prices is excluded from
+/// performance history, so it must not also hide an earlier complete snapshot of that date.
+#[tokio::test]
+async fn same_date_incomplete_snapshot_does_not_hide_complete_one() {
+    let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let state = make_test_state();
+    let portfolio: SavedPortfolioRecord = serde_json::from_value(json!({
+        "id": "ignored",
+        "name": "Partly Priced Book",
+        "holdings_mode": "shares",
+        "holdings": {},
+        "position_quantities": { "NVDA": 50.0 },
+        "reporting_currency": "USD",
+        "created_at": "2026-12-01T00:00:00Z",
+    }))
+    .unwrap();
+    let pid = state.store.create_portfolio(&portfolio).await.unwrap();
+    for (created_at, nav, complete) in [
+        ("2026-12-02T01:00:00Z", 20_000.0, true),
+        ("2026-12-02T02:00:00Z", 5_000.0, false),
+    ] {
+        let snap: PortfolioSnapshotRecord = serde_json::from_value(json!({
+            "id": "ignored",
+            "portfolio_id": pid.clone(),
+            "as_of_date": day,
+            "reporting_currency": "USD",
+            "nav": nav,
+            "pricing_complete": complete,
+            "created_at": created_at,
+        }))
+        .unwrap();
+        state.store.save_snapshot(&pid, &snap).await.unwrap();
+    }
+
+    let selector = UnifiedPortfolioSelector {
+        portfolio_id: Some(pid),
+        ..Default::default()
+    };
+    let perf = compute_selector_performance(&state, &selector)
+        .await
+        .unwrap();
+    let navs: Vec<f64> = perf
+        .nav_history
+        .iter()
+        .filter(|p| p.date == day.to_string())
+        .map(|p| p.nav)
+        .collect();
+    assert_eq!(navs, vec![20_000.0]);
 }
 
 /// Section 7: Retain all verified Phase 73 fixes:

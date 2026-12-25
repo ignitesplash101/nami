@@ -309,6 +309,9 @@ impl PersistenceStore for FirestoreRestStore {
                 })?;
             out.push(rec);
         }
+        // The query breaks `as_of_date` ties by random document ID; a second `orderBy` field would
+        // need a composite index.
+        out.sort_by_key(|s| std::cmp::Reverse((s.as_of_date, s.created_at)));
         Ok(out)
     }
 
@@ -1129,7 +1132,7 @@ impl PersistenceStore for FirestoreRestStore {
                 })?;
             out.push(rec);
         }
-        out.sort_by_key(|a| std::cmp::Reverse(a.as_of_date));
+        out.sort_by_key(|s| std::cmp::Reverse((s.as_of_date, s.created_at)));
         Ok(out)
     }
 

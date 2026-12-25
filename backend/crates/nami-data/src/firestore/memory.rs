@@ -322,7 +322,7 @@ impl PersistenceStore for InMemoryFirestoreStore {
             .get(portfolio_id)
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default();
-        items.sort_by_key(|a| std::cmp::Reverse(a.as_of_date));
+        items.sort_by_key(|s| std::cmp::Reverse((s.as_of_date, s.created_at)));
         Ok(items)
     }
 
@@ -696,7 +696,7 @@ impl PersistenceStore for InMemoryFirestoreStore {
             .get(group_id)
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default();
-        items.sort_by_key(|a| std::cmp::Reverse(a.as_of_date));
+        items.sort_by_key(|s| std::cmp::Reverse((s.as_of_date, s.created_at)));
         Ok(items)
     }
 

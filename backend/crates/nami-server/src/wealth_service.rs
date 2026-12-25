@@ -2385,6 +2385,8 @@ pub async fn compute_selector_performance(
     let mut snapshot_provenances: Vec<String> = Vec::new();
     let mut skipped_incomplete_snaps = 0_usize;
     let mut skipped_currencies: Vec<String> = Vec::new();
+    // Snapshots list newest first, so the first usable one for a date supersedes the rest.
+    let mut observed_dates: HashSet<NaiveDate> = HashSet::new();
     if let Some(ref gid) = selector.group_id {
         let gsnaps = state
             .store
@@ -2404,8 +2406,10 @@ pub async fn compute_selector_performance(
             };
             match rate {
                 Some(fx) => {
-                    nav_obs.push((s.as_of_date, s.nav * fx));
-                    snapshot_provenances.push("recorded_point_in_time".to_string());
+                    if observed_dates.insert(s.as_of_date) {
+                        nav_obs.push((s.as_of_date, s.nav * fx));
+                        snapshot_provenances.push("recorded_point_in_time".to_string());
+                    }
                 }
                 None => skipped_currencies.push(s.reporting_currency.clone()),
             }
@@ -2440,12 +2444,14 @@ pub async fn compute_selector_performance(
                     val.fx_rates_to_reporting.get(&s_ccy).copied()
                 };
                 if let Some(fx) = conv {
-                    nav_obs.push((s.as_of_date, s_nav * fx));
-                    snapshot_provenances.push(
-                        s.snapshot_provenance
-                            .clone()
-                            .unwrap_or_else(|| "recorded_point_in_time".to_string()),
-                    );
+                    if observed_dates.insert(s.as_of_date) {
+                        nav_obs.push((s.as_of_date, s_nav * fx));
+                        snapshot_provenances.push(
+                            s.snapshot_provenance
+                                .clone()
+                                .unwrap_or_else(|| "recorded_point_in_time".to_string()),
+                        );
+                    }
                 }
             }
             for (idx, cf) in s.cash_flows.iter().enumerate() {

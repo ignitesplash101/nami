@@ -1130,3 +1130,167 @@ async fn personal_wealth_lists_refuse_to_return_part_of_a_collection() {
     let listed = store.pw_list_docs(accounts, "o", "h", usize::MAX).await;
     assert!(matches!(listed, Err(NamiError::StoreUnavailable(_))));
 }
+
+fn ts(rfc3339: &str) -> DateTime<Utc> {
+    rfc3339.parse().unwrap()
+}
+
+fn dated_snapshot(as_of: NaiveDate, created_at: &str, notes: &str) -> PortfolioSnapshotRecord {
+    serde_json::from_value(serde_json::json!({
+        "id": "ignored",
+        "portfolio_id": "ignored",
+        "as_of_date": as_of,
+        "notes": notes,
+        "created_at": created_at,
+    }))
+    .unwrap()
+}
+
+fn dated_group_snapshot(as_of: NaiveDate, created_at: &str, notes: &str) -> GroupSnapshotRecord {
+    GroupSnapshotRecord {
+        id: "ignored".to_string(),
+        group_id: "ignored".to_string(),
+        as_of_date: as_of,
+        reporting_currency: "USD".to_string(),
+        nav: 1.0,
+        gross_assets: 1.0,
+        total_liabilities: 0.0,
+        member_portfolio_ids: Vec::new(),
+        holdings: IndexMap::new(),
+        notes: notes.to_string(),
+        created_at: ts(created_at),
+    }
+}
+
+/// Saved in neither creation order nor its reverse, so no ID-derived order can pass by luck.
+const SAME_DATE_SAVES: [(&str, &str); 3] = [
+    ("2026-12-25T01:00:00Z", "first"),
+    ("2026-12-25T03:00:00Z", "third"),
+    ("2026-12-25T02:00:00Z", "second"),
+];
+
+#[tokio::test]
+async fn in_memory_same_date_snapshots_list_newest_created_first() {
+    let store = InMemoryFirestoreStore::new();
+    let portfolio: SavedPortfolioRecord = serde_json::from_value(serde_json::json!({
+        "id": "ignored",
+        "name": "Book",
+        "holdings": { "AAPL": 1.0 },
+        "created_at": "2026-12-01T00:00:00Z",
+    }))
+    .unwrap();
+    let pid = store.create_portfolio(&portfolio).await.unwrap();
+    let group: PortfolioGroupRecord = serde_json::from_value(serde_json::json!({
+        "id": "ignored",
+        "name": "Household",
+        "member_portfolio_ids": [pid.clone()],
+    }))
+    .unwrap();
+    let gid = store.create_group(&group).await.unwrap();
+
+    for (created_at, notes) in SAME_DATE_SAVES {
+        let day = d(2026, 12, 24);
+        store
+            .save_snapshot(&pid, &dated_snapshot(day, created_at, notes))
+            .await
+            .unwrap();
+        store
+            .save_group_snapshot(&gid, &dated_group_snapshot(day, created_at, notes))
+            .await
+            .unwrap();
+    }
+    // Created last but dated earlier: `as_of_date` stays the primary key.
+    let earlier = d(2026, 12, 23);
+    store
+        .save_snapshot(
+            &pid,
+            &dated_snapshot(earlier, "2026-12-25T09:00:00Z", "earlier date"),
+        )
+        .await
+        .unwrap();
+    store
+        .save_group_snapshot(
+            &gid,
+            &dated_group_snapshot(earlier, "2026-12-25T09:00:00Z", "earlier date"),
+        )
+        .await
+        .unwrap();
+
+    let want = ["third", "second", "first", "earlier date"];
+    let snaps = store.list_snapshots(&pid).await.unwrap();
+    assert_eq!(
+        snaps.iter().map(|s| s.notes.as_str()).collect::<Vec<_>>(),
+        want
+    );
+    let group_snaps = store.list_group_snapshots(&gid).await.unwrap();
+    assert_eq!(
+        group_snaps
+            .iter()
+            .map(|s| s.notes.as_str())
+            .collect::<Vec<_>>(),
+        want
+    );
+}
+
+#[tokio::test]
+async fn rest_store_same_date_snapshots_list_newest_created_first() {
+    let server = MockServer::start(move |req| {
+        let root = "projects/proj/databases/(default)/documents";
+        let docs = |parent: &str| -> Vec<Value> {
+            SAME_DATE_SAVES
+                .iter()
+                .enumerate()
+                .map(|(i, (created_at, notes))| {
+                    serde_json::json!({
+                        "name": format!("{root}/{parent}/snapshots/doc{i}"),
+                        "fields": {
+                            "as_of_date": { "stringValue": "2026-12-24" },
+                            "reporting_currency": { "stringValue": "USD" },
+                            "nav": { "doubleValue": 1.0 },
+                            "gross_assets": { "doubleValue": 1.0 },
+                            "total_liabilities": { "doubleValue": 0.0 },
+                            "notes": { "stringValue": notes },
+                            "created_at": { "timestampValue": created_at }
+                        }
+                    })
+                })
+                .collect()
+        };
+        if req.path == format!("/v1/{root}/portfolios/p1:runQuery") {
+            let rows: Vec<Value> = docs("portfolios/p1")
+                .into_iter()
+                .map(|doc| serde_json::json!({ "document": doc }))
+                .collect();
+            return MockResponse::json(200, Value::Array(rows));
+        }
+        if req.path.starts_with(&format!("/v1/{root}/")) && req.path.contains("/g1/snapshots?") {
+            return MockResponse::json(
+                200,
+                serde_json::json!({ "documents": docs("portfolio_groups/g1") }),
+            );
+        }
+        MockResponse::text(404, "unexpected path")
+    })
+    .await;
+    let store = FirestoreRestStore::with_base_url(
+        "proj",
+        Arc::new(StaticTokenProvider::new("tok")),
+        server.base_url(),
+    )
+    .unwrap();
+
+    let want = ["third", "second", "first"];
+    let snaps = store.list_snapshots("p1").await.unwrap();
+    assert_eq!(
+        snaps.iter().map(|s| s.notes.as_str()).collect::<Vec<_>>(),
+        want
+    );
+    let group_snaps = store.list_group_snapshots("g1").await.unwrap();
+    assert_eq!(
+        group_snaps
+            .iter()
+            .map(|s| s.notes.as_str())
+            .collect::<Vec<_>>(),
+        want
+    );
+}
