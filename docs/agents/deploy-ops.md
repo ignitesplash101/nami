@@ -17,7 +17,7 @@ here → update this doc in the same commit.
   - **Manual builds** always test and build here, because they upload files that may differ from the commit.
   - **To add or change a check,** edit `cloudbuild.yaml`, `.github/workflows/ci.yml` and `CHECKS` in the script together. `scripts/test_ci_result.py` compares them, and CI fails if they differ.
 
-- **(2026-12-25) Faster CI with the same checks (`.github/workflows/ci.yml`).** It took 4.7 minutes and now takes about 3. Its machines differ in speed by up to 40%. A deployment waits for CI, so CI now sets the pace: with the image from CI, a deployment should take 5 to 6 minutes instead of 13.6. That is an estimate from trial runs, so measure the first ones.
+- **(2026-12-25) Faster CI with the same checks (`.github/workflows/ci.yml`).** It took 4.7 minutes and now takes about 3. Its machines differ in speed by up to 40%. A deployment waits for CI, so CI now sets the pace: with the image from CI, the first deployment took 4.4 minutes instead of 13.6.
   - **Rust job (279s, now 134 to 185s):** one build is both the lint gate and the test build, without debug info, as in `backend-tests`.
   - **Browser tests (now 94 to 118s):** they run one at a time, so they are split by file into three jobs on their own machines. `strategy.job-total` keeps the parts complete when you change their number.
   - **`npm ci --no-audit`:** npm's own audit downloads about 50 MB of package data, takes 40s and never fails. The audit gate is the separate `npm audit` step.
