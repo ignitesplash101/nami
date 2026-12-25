@@ -21,6 +21,7 @@ import ci_result
 ROOT = Path(__file__).resolve().parent.parent
 CLOUDBUILD = (ROOT / "cloudbuild.yaml").read_text(encoding="utf-8")
 CI = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+DOCKERFILE = (ROOT / "Dockerfile").read_text(encoding="utf-8")
 COMMIT = "a" * 40
 IMAGE = "ghcr.io/owner/name@sha256:" + "1" * 64
 
@@ -267,6 +268,7 @@ class DeployGateTest(unittest.TestCase):
         self.assertIn("\n    name: production image\n", image)
         self.assertIn("\n      IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}\n", image)
         self.assertIn("::notice title=image::", image)
+        self.assertIn(f" AS {re.search('--target ([a-z-]+) ', image)[1]}\n", DOCKERFILE)
         self.assertIn("\n    continue-on-error: true\n", image)
         self.assertIn("\n      packages: write\n", image)
         # A step that is allowed to fail would still count as passed.

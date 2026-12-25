@@ -113,7 +113,7 @@ jobs:
       fail-fast: false
       matrix:
         # These tests run one at a time, so each part gets its own machine.
-        part: [1, 2]
+        part: [1, 2, 3]
     defaults:
       run:
         working-directory: frontend
@@ -157,9 +157,8 @@ jobs:
         run: |
           docker run -d -p 5000:5000 registry:2 && sleep 3
           docker build --target backend-dependencies --build-arg BUILDKIT_INLINE_CACHE=1 -t "$DEPENDENCIES" .
-          time docker push "$DEPENDENCIES"
+          docker push "$DEPENDENCIES"
           docker rmi "$DEPENDENCIES" && docker builder prune -af > /dev/null && docker image prune -af > /dev/null
-          docker images
 
       # The time limit is on the step: a job that runs out of time is cancelled,
       # and a cancelled CI run stops the deployment.
