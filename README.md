@@ -224,7 +224,7 @@ gcloud run jobs add-iam-policy-binding nami-curate-factors \
 
 # 6. CI publishes the image as a package of this repository. The package must be
 #    public (one-time check, after CI's first run on main), or every deployment
-#    compiles its own image, which takes about 12 minutes longer.
+#    compiles its own image, which takes about 10 minutes longer.
 ```
 
 Then push to main and the trigger handles the rest.

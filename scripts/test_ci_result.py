@@ -275,6 +275,20 @@ class DeployGateTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", rest)
         self.assertNotIn(": write", rest)
 
+    def test_a_refused_image_is_sent_again(self):
+        script = textwrap.dedent(re.search(r"\n      - name: Publish\n(?:.*\n)+?        run: \|\n((?: {10}.*\n)+)", CI)[1])
+        for refusals, published in ((0, True), (1, True), (9, False)):
+            with self.subTest(refusals), tempfile.TemporaryDirectory() as folder:
+                log, docker = Path(folder, "log"), Path(folder, "docker")
+                docker.write_text(f'#!/bin/sh\necho "$@" >> {log}\n[ "$1" != inspect ] || echo {IMAGE}\n'
+                                  f'[ "$1" != push ] || [ "$(grep -c ^push {log})" -gt {refusals} ]\n')
+                docker.chmod(0o755)
+                Path(folder, "sleep").symlink_to("/bin/true")
+                step = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+                                      env={"PATH": f"{folder}:/usr/bin:/bin", "IMAGE": "name:tag"})
+                self.assertEqual(step.returncode == 0, published)
+                self.assertEqual(f"::notice title=image::{IMAGE}\n" in step.stdout, published)
+
     def test_the_browser_jobs_together_run_the_whole_suite(self):
         parts = re.search(r"\n        part: \[(.+)\]\n", CI)[1].split(", ")
         self.assertEqual(parts, [str(number) for number in range(1, len(parts) + 1)])
