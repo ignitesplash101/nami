@@ -129,8 +129,19 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
+      # The system packages once took 19 minutes instead of seconds. The machine leaves a
+      # package mirror that stops answering, but not one that is slow. So each download has
+      # a time limit and a second attempt, which keeps the finished files. Stopping an
+      # installation could break the package system, so the first command only downloads.
       - name: Install browser runtime
-        run: npx playwright install --with-deps chromium firefox webkit
+        run: |
+          browsers="chromium firefox webkit"
+          echo 'APT::Get::Download-Only "true";' > "$RUNNER_TEMP/download-only"
+          sudo timeout -k 10 60 env "PATH=$PATH" "APT_CONFIG=$RUNNER_TEMP/download-only" \
+            npx playwright install-deps $browsers ||
+            sudo sed -i '/priority:1$/d' /etc/apt/apt-mirrors.txt || true
+          npx playwright install-deps $browsers
+          timeout -k 10 90 npx playwright install $browsers || npx playwright install $browsers
 
       - name: Deterministic browser suite
         run: npm run e2e -- --shard=${{ matrix.part }}/${{ strategy.job-total }}
