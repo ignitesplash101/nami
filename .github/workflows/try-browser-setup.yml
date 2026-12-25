@@ -1,0 +1,61 @@
+name: Try the browser setup
+
+on:
+  push:
+    branches: [claude/try-browser-setup]
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    name: ${{ matrix.case }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [as before, normal, very slow mirror, slow mirror, silent mirror, slow browsers]
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Take the step from the CI file
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          python3 - <<'PY'
+          import os, re, textwrap
+          ci = open("../.github/workflows/ci.yml").read()
+          script = textwrap.dedent(re.search(r"- name: Install browser runtime\n        run: \|\n((?: {10}.*\n)+)", ci)[1])
+          case = os.environ["CASE"]
+          if case == "slow browsers":
+              assert script.count("timeout -k 10 90 ") == 1
+              script = script.replace("timeout -k 10 90 ", "timeout -k 10 4 ")
+          if case == "as before":
+              script = "npx playwright install --with-deps chromium firefox webkit\n"
+          open(os.environ["RUNNER_TEMP"] + "/setup.sh", "w").write(script)
+          print(script)
+          PY
+          cat /etc/apt/apt-mirrors.txt
+          limit() { printf 'Acquire::http::Dl-Limit "%s";\nAcquire::https::Dl-Limit "0";\n' "$1" | sudo tee /etc/apt/apt.conf.d/zzz-slow; }
+          case "$CASE" in
+            "very slow mirror") limit 126 ;;
+            "slow mirror") limit 3000 ;;
+            "silent mirror") echo "10.255.255.1 $(sed -n 's#^http://\([^/]*\)/.*priority:1$#\1#p' /etc/apt/apt-mirrors.txt)" | sudo tee -a /etc/hosts ;;
+          esac
+      - name: Install browser runtime
+        run: time bash -e "$RUNNER_TEMP/setup.sh"
+      - name: What is left
+        run: cat /etc/apt/apt-mirrors.txt; sudo dpkg --audit; pgrep -a apt || echo "no package manager is running"
+      - name: Tests in all three browsers
+        run: npm run e2e -- --grep @smoke

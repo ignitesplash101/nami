@@ -289,6 +289,38 @@ class DeployGateTest(unittest.TestCase):
                 self.assertEqual(step.returncode == 0, published)
                 self.assertEqual(f"::notice title=image::{IMAGE}\n" in step.stdout, published)
 
+    def browser_setup(self, slow=None):
+        """Run the browser setup with stand-ins for its commands. The first attempt at `slow` takes too long.
+
+        Return the commands with their time limits, and the package mirrors that are left.
+        """
+        script = re.search(r"\n      - name: Install browser runtime\n(?: {8}.*\n)*? {8}run: (?:\|\n)?((?:.*\n)+?)(?=\n)", CI)[1]
+        with tempfile.TemporaryDirectory() as folder:
+            log, mirrors = Path(folder, "log"), Path(folder, "apt-mirrors.txt")
+            log.touch()
+            mirrors.write_text("http://near/\tpriority:1\nhttps://far/\tpriority:2\n")
+            commands = {
+                "sudo": 'exec "$@"',
+                "timeout": 'shift 2; LIMIT="$1s "; export LIMIT; shift; exec /usr/bin/timeout 0.2 "$@"',
+                "npx": f'[ -z "$APT_CONFIG" ] || only="fetch only "; echo "$LIMIT$only$*" >> {log}\n'
+                       f'[ -z "$LIMIT" ] || [ "$2" != "{slow}" ] || exec sleep 5',
+            }
+            for name, body in commands.items():
+                Path(folder, name).write_text(f"#!/bin/sh\n{body}\n")
+                Path(folder, name).chmod(0o755)
+            script = textwrap.dedent(script).replace("/etc/apt/", f"{folder}/")
+            subprocess.run(["bash", "-e", "-c", script], check=True,
+                           env={"PATH": f"{folder}:/usr/bin:/bin", "RUNNER_TEMP": folder})
+            return log.read_text().splitlines(), re.findall(r"//(\w+)/", mirrors.read_text())
+
+    def test_a_slow_download_for_the_browser_tests_is_tried_again(self):
+        browsers = "chromium firefox webkit"
+        fetch, packages = (f"{how}playwright install-deps {browsers}" for how in ("60s fetch only ", ""))
+        limited, unlimited = (f"{how}playwright install {browsers}" for how in ("90s ", ""))
+        self.assertEqual(self.browser_setup(), ([fetch, packages, limited], ["near", "far"]))
+        self.assertEqual(self.browser_setup("install-deps"), ([fetch, packages, limited], ["far"]))
+        self.assertEqual(self.browser_setup("install"), ([fetch, packages, limited, unlimited], ["near", "far"]))
+
     def test_the_browser_jobs_together_run_the_whole_suite(self):
         parts = re.search(r"\n        part: \[(.+)\]\n", CI)[1].split(", ")
         self.assertEqual(parts, [str(number) for number in range(1, len(parts) + 1)])
