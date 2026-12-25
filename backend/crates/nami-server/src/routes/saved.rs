@@ -145,6 +145,23 @@ fn normalize_portfolio_tags(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
 
 type ValidatedHoldingsPair = (IndexMap<String, f64>, Option<IndexMap<String, f64>>);
 
+/// Weights mode has no place for share counts, so storing them there would save an empty book.
+/// They select `shares` when no mode is sent, and are refused when `weights` is.
+fn holdings_mode_for(
+    requested: Option<PortfolioHoldingsMode>,
+    quantities: Option<&IndexMap<String, f64>>,
+    current: PortfolioHoldingsMode,
+) -> Result<PortfolioHoldingsMode, ApiError> {
+    let has_quantities = quantities.is_some_and(|q| !q.is_empty());
+    match requested {
+        Some(PortfolioHoldingsMode::Weights) if has_quantities => Err(ApiError::bad_request(
+            "holdings_mode 'weights' cannot store 'position_quantities'. Use 'shares', or send 'holdings' instead.",
+        )),
+        None if has_quantities => Ok(PortfolioHoldingsMode::Shares),
+        _ => Ok(requested.unwrap_or(current)),
+    }
+}
+
 fn validate_portfolio_holdings_for_mode(
     mode: PortfolioHoldingsMode,
     raw_holdings: &IndexMap<String, f64>,
@@ -212,8 +229,13 @@ pub async fn create_validated_portfolio(
         None => None,
     };
     let tags = normalize_portfolio_tags(body.tags)?;
-    let (holdings, position_quantities) = validate_portfolio_holdings_for_mode(
+    let holdings_mode = holdings_mode_for(
         body.holdings_mode,
+        body.position_quantities.as_ref(),
+        PortfolioHoldingsMode::default(),
+    )?;
+    let (holdings, position_quantities) = validate_portfolio_holdings_for_mode(
+        holdings_mode,
         &body.holdings,
         body.position_quantities.as_ref(),
     )?;
@@ -230,7 +252,7 @@ pub async fn create_validated_portfolio(
             .owner_label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
-        holdings_mode: body.holdings_mode,
+        holdings_mode,
         holdings,
         position_quantities,
         positions: with_position_ids(body.positions),
@@ -424,7 +446,26 @@ pub async fn update_validated_portfolio(
         Some(t) => normalize_portfolio_tags(t)?,
         None => existing.tags.clone(),
     };
-    let holdings_mode = body.holdings_mode.unwrap_or(existing.holdings_mode);
+    let holdings_mode = holdings_mode_for(
+        body.holdings_mode,
+        body.position_quantities.as_ref().and_then(Option::as_ref),
+        existing.holdings_mode,
+    )?;
+    let loses_quantities = holdings_mode == PortfolioHoldingsMode::Weights
+        && existing.holdings_mode == PortfolioHoldingsMode::Shares
+        && existing
+            .position_quantities
+            .as_ref()
+            .is_some_and(|q| !q.is_empty());
+    if loses_quantities
+        && body.holdings.is_none()
+        && body.position_quantities.is_none()
+        && body.positions.is_none()
+    {
+        return Err(ApiError::bad_request(
+            "This portfolio stores share counts. Send 'holdings' with the weights to switch it to weights.",
+        ));
+    }
     let amounts_sent = body.holdings.as_ref().is_some_and(|h| !h.is_empty())
         || matches!(&body.position_quantities, Some(Some(q)) if !q.is_empty());
     let raw_holdings = body.holdings.unwrap_or_else(|| existing.holdings.clone());
